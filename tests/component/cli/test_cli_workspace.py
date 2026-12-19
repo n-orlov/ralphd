@@ -156,6 +156,29 @@ def test_resume_remounts_named_workspaces(ctl, tmp_path):
     assert "RALPHD_WORKSPACES=alpha,beta" in ev
 
 
+def test_resume_with_named_workspaces_keeps_job_container_name(ctl, tmp_path):
+    """The named-workspace mount loop must not rebind the job container's
+    name: `docker run --name` and RALPHD_SELF_CONTAINER_ID stay
+    `ralphd-<run>`, never a workspace name such as `beta`."""
+    a = tmp_path / "repo-a"
+    b = tmp_path / "repo-b"
+    a.mkdir()
+    b.mkdir()
+    run_id = "tst-resume-name"
+    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
+                  "--run-id", run_id,
+                  "--workspace", f"{a}:alpha", "--workspace", f"{b}:beta")
+    assert res.returncode == 0, res.stderr
+
+    res2 = ctl.run("resume", run_id)
+    assert res2.returncode == 0, res2.stderr
+    argv = docker_run_argv_nth(ctl, -1)
+    expected = f"ralphd-{run_id}"
+    assert argv[argv.index("--name") + 1] == expected
+    assert f"RALPHD_SELF_CONTAINER_ID={expected}" in env_vars(argv)
+    assert f"{b}:/workspace/beta" in argv
+
+
 # --------------------------------------------------------------------------
 # Engine-side: prompts list the mounted workspace names
 def test_prompt_lists_mounted_workspace_names(engine_factory):

@@ -270,7 +270,9 @@ def test_logs_follow_shows_tool_invocation_before_tool_ends(live, tmp_path):
     proc = _spawn(run)
     try:
         invocation_line = None
-        deadline = time.time() + 30
+        seen: list[str] = []
+        started = time.time()
+        deadline = started + 30
         while time.time() < deadline:
             line = _try_read_line(proc, 1.0)
             if line is None:
@@ -279,10 +281,18 @@ def test_logs_follow_shows_tool_invocation_before_tool_ends(live, tmp_path):
                 continue
             if line == "" and proc.poll() is not None:
                 break
+            seen.append(line.rstrip("\n"))
             if "bash $" in line and "→" in line:
                 invocation_line = line
                 break
-        assert invocation_line is not None, "tool invocation line never appeared"
+        # The context a red run needs to be diagnosed (an intermittent miss
+        # under a loaded parallel run): did the follower exit, how far did
+        # the job get, and what had the stream shown by then.
+        assert invocation_line is not None, (
+            "tool invocation line never appeared: "
+            f"after {time.time() - started:.1f}s, follower exit "
+            f"{proc.poll()!r}, job state {_job_state(run)!r}, last lines "
+            f"{seen[-10:]!r}")
         # No outcome yet -- the matching tool_execution_end has not been
         # emitted (this is the plain-non-TTY start line, task 004).
         assert "✓" not in invocation_line and "✗" not in invocation_line

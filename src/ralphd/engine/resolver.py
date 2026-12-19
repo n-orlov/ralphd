@@ -156,6 +156,106 @@ def rejection_reasons(events: Iterable[dict], task: dict) -> list[dict]:
     return out
 
 
+def failure_ts(events: Iterable[dict], task_id: str) -> str | None:
+    """When the task last moved to `failed` (the `ts` of its latest `task`
+    event naming that status), or None when no such event is recorded (a 0.41
+    run dir, or a task that has not failed)."""
+    ev = _failure_event(events, task_id)
+    return None if ev is None else str(ev["ts"])
+
+
+def _ts_epoch(ts: Any) -> float | None:
+    try:
+        return state.parse_utc(str(ts))
+    except (ValueError, TypeError):
+        return None
+
+
+def _failure_event(events: Iterable[dict], task_id: str) -> dict | None:
+    """The task's latest `task` event moving it to `failed` (see `failure_ts`)."""
+    found = None
+    for ev in events:
+        if (ev.get("type") == TASK_EVENT and ev.get("taskId") == task_id
+                and ev.get("newStatus") == "failed" and ev.get("ts")):
+            found = ev
+    return found
+
+
+def recorded_after(entry: dict, failure: dict) -> bool:
+    """Whether a ruling was recorded strictly AFTER the failure event. Both
+    stamps are second-resolution `ts`, so when each also carries a usable
+    sub-second `tsEpoch` (`state.precise_epoch`) those decide; otherwise the
+    ruling must fall in a LATER second, because inside one second the order
+    cannot be shown and a ruling that may predate the failure is never
+    carried as authority over it."""
+    fine_rec = state.precise_epoch(entry.get("ts"), entry.get("tsEpoch"))
+    fine_fail = state.precise_epoch(failure.get("ts"), failure.get("tsEpoch"))
+    if fine_rec is not None and fine_fail is not None:
+        return fine_rec > fine_fail
+    rec, failed = _ts_epoch(entry.get("ts")), _ts_epoch(failure.get("ts"))
+    return rec is not None and failed is not None and rec > failed
+
+
+def covering_amendment(task_id: str, events: Iterable[dict],
+                       amendments: Iterable[dict] | None, approach: Any,
+                       applied_reopens: Iterable[str] = ()) -> dict | None:
+    """The operator's replacement ruling that covers a dead-end task: the
+    LATEST `amendment_entries` entry whose structured `taskId` is the task, whose
+    mode is a replacement (`replace`, or a `reopen` the engine applied), that was
+    recorded in this approach (an entry stamped with another approach never
+    covers; one with no stamp is read as this approach, like review does) and
+    after the task's failure (`recorded_after`). A task with no recorded
+    failure has nothing a ruling could post-date, so nothing covers it."""
+    failure = _failure_event(events, task_id)
+    if failure is None or _ts_epoch(failure.get("ts")) is None:
+        return None
+    applied = set(applied_reopens)
+    chosen = None
+    for entry in amendments or []:
+        if str(entry.get("taskId")) != task_id:
+            continue
+        mode = entry.get("mode")
+        if mode == state.AMENDMENT_MODE_REOPEN:
+            if str(entry.get("file")) not in applied:
+                continue
+        elif mode != state.AMENDMENT_MODE_REPLACE:
+            continue
+        if entry.get("approach") is not None and entry["approach"] != approach:
+            continue
+        if not recorded_after(entry, failure):
+            continue
+        chosen = entry
+    return chosen
+
+
+def covering_amendments(task_ids: Iterable[str], events: Iterable[dict],
+                        amendments: Iterable[dict] | None, approach: Any,
+                        applied_reopens: Iterable[str] = ()
+                        ) -> dict[str, dict]:
+    """`covering_amendment` for every task of a dead end that has one, keyed by
+    task id."""
+    events = list(events)
+    amendments = list(amendments or [])
+    applied = list(applied_reopens)
+    out: dict[str, dict] = {}
+    for tid in task_ids:
+        entry = covering_amendment(str(tid), events, amendments, approach,
+                                   applied)
+        if entry is not None:
+            out[str(tid)] = entry
+    return out
+
+
+def _ruling_section(entry: dict) -> list[str]:
+    return [
+        f"- operator ruling covering this task: `{entry.get('file')}` "
+        f"(mode {entry.get('mode')}, recorded {entry.get('ts')}). A recorded "
+        "ruling is authority, not a question: do not escalate or petition "
+        "what it already decides. The text below is the criteria the operator "
+        "ruled for this task; a successor you insert carries all of it:",
+        _fenced(str(entry.get("text") or ""))]
+
+
 def _fenced(text: str) -> str:
     fence = "```"
     while fence in text:
@@ -168,7 +268,8 @@ def _list(items: Iterable[Any]) -> str:
     return ", ".join(items) if items else "(none)"
 
 
-def _task_section(task: dict, tasks: list[dict], events: list[dict]) -> str:
+def _task_section(task: dict, tasks: list[dict], events: list[dict],
+                  ruling: dict | None = None) -> str:
     tid = str(task.get("id"))
     lines = [f"\n### Task {tid}: {task.get('title') or '(untitled)'}\n",
              f"- status: {task.get('status')}",
@@ -194,6 +295,8 @@ def _task_section(task: dict, tasks: list[dict], events: list[dict]) -> str:
             lines.append(_fenced(r["reason"]))
     else:
         lines.append("  - (none recorded)")
+    if ruling is not None:
+        lines.extend(_ruling_section(ruling))
     return "\n".join(lines) + "\n"
 
 
@@ -212,14 +315,18 @@ def build_context(*, kind: str, task_ids: Iterable[str], tasks_doc: dict,
                   events: list[dict], open_petitions: list[dict],
                   approach: Any, run_limit: int, task_limit: int,
                   status: dict | None = None,
-                  detail: dict | None = None) -> str:
+                  detail: dict | None = None,
+                  amendments: list[dict] | None = None,
+                  applied_reopens: Iterable[str] = ()) -> str:
     """The `## Dead end` block of the resolver's prompt, as Markdown.
 
     `kind` is one of `dead_end.DEAD_END_KINDS`; `task_ids` the tasks the
     dead end names; `tasks_doc` the parsed tasks.json; `events` the run's
     event log; `open_petitions` the petitions nobody has adjudicated;
     `status` the parsed status.json (the budgets' counters); `detail` any
-    extra engine facts for the kind (rendered as `key: value` lines).
+    extra engine facts for the kind (rendered as `key: value` lines);
+    `amendments` the operator's recorded rulings (`state.amendment_entries`),
+    of which each task carries the one that covers it (`covering_amendment`).
     """
     if kind not in dead_end.DEAD_END_KINDS:
         raise ValueError(f"unknown dead-end kind {kind!r}")
@@ -236,7 +343,10 @@ def build_context(*, kind: str, task_ids: Iterable[str], tasks_doc: dict,
     for key, value in sorted((detail or {}).items()):
         parts.append(f"- {key}: {value}")
     parts.append("\n### Tasks involved\n")
-    parts.extend(_task_section(by_id[i], tasks, events) if i in by_id else
+    parts.extend(_task_section(
+        by_id[i], tasks, events,
+        covering_amendment(i, events, amendments, approach, applied_reopens))
+        if i in by_id else
                  f"\n### Task {i}\n\n(not in the plan)\n" for i in ids)
     parts.append(_petition_section(open_petitions))
     parts.append(
@@ -661,6 +771,84 @@ def apply_through_steer(run: Any, plan_edit: dict, *, vigilant: bool
     return doc, summary, staged.events, []
 
 
+def _squash(text: Any) -> str:
+    return " ".join(str(text or "").split())
+
+
+def amendment_backing(plan_edit: dict, covering: dict[str, dict],
+                      tasks_doc: dict) -> tuple[list[dict], list[str]]:
+    """v0.42 B.6: the engine's check of what a plan edit says about the
+    operator rulings that cover the dead-end tasks (`covering`, task id ->
+    `covering_amendment` entry), against the plan as it stands (`tasks_doc`).
+    For each covered task:
+
+    - every successor the edit inserts for it (a `task-insert` naming it in
+      `supersedes`) must carry the ruling's text in full (whitespace-
+      insensitive) in its own `successCriteria`: a successor that drops it is
+      not amendment-backed, whichever other successor carries it, because a
+      dependent may be re-pointed onto that one alone;
+    - every dependent the edit re-points off it (a `task-update` whose new
+      `dependsOn` no longer names it, where the plan's did) must name at least
+      one successor that carries the ruling: the replacement the dependent
+      actually waits on is the one that must hold the ruled criteria.
+
+    Returns `(backed, errors)`; `errors` holds one message per breach, and an
+    edit with any is refused. `backed` lists one identity record per covered
+    task whose successors all carry the ruling: `taskId`, `file`, `mode`,
+    `ts`, `successor` (the first carrying successor's id) and `successors`
+    (every one). A covered task the edit neither inserts a successor for nor
+    re-points a dependent off is neither backed nor refused. Never mutates its
+    arguments and decides no task status."""
+    ops = [op for op in plan_edit.get("operations") or []
+           if isinstance(op, dict)]
+    inserts = [op["task"] for op in ops if op.get("op") == "task-insert"
+               and isinstance(op.get("task"), dict)]
+    updates = [op for op in ops if op.get("op") == "task-update"
+               and isinstance(op.get("changes"), dict)
+               and isinstance(op["changes"].get("dependsOn"), list)]
+    before = {str(t.get("id")): [str(d) for d in t.get("dependsOn") or []]
+              for t in (tasks_doc or {}).get("tasks") or []
+              if isinstance(t, dict)}
+    backed: list[dict] = []
+    errors: list[str] = []
+    for tid in sorted(covering):
+        entry = covering[tid]
+        wanted = _squash(entry.get("text"))
+        successors = [t for t in inserts
+                      if tid in [str(s) for s in t.get("supersedes") or []]]
+        carriers = [str(t.get("id")) for t in successors
+                    if wanted and wanted in _squash(t.get("successCriteria"))]
+        dropping = [str(t.get("id")) for t in successors
+                    if str(t.get("id")) not in carriers]
+        breached = False
+        if dropping:
+            breached = True
+            errors.append(
+                f"task {tid} is covered by the operator ruling "
+                f"{entry.get('file')}, which is authority: every successor "
+                "that supersedes it must carry that ruling's text in full in "
+                f"its successCriteria; {', '.join(dropping)} does not")
+        for op in updates:
+            dep = str(op.get("taskId"))
+            new = [str(d) for d in op["changes"]["dependsOn"]]
+            if tid not in before.get(dep, []) or tid in new:
+                continue
+            if not set(carriers) & set(new):
+                breached = True
+                errors.append(
+                    f"task {dep} is re-pointed off task {tid}, which the "
+                    f"operator ruling {entry.get('file')} covers: its "
+                    "dependsOn must name a successor that carries that "
+                    "ruling's text in full; "
+                    f"{', '.join(new) or 'its new dependsOn'} does not")
+        if breached or not carriers:
+            continue
+        backed.append({"taskId": tid, "file": entry.get("file"),
+                       "mode": entry.get("mode"), "ts": entry.get("ts"),
+                       "successor": carriers[0], "successors": carriers})
+    return backed, errors
+
+
 def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                    vigilant: bool) -> list[str]:
     """Decision 7's errors for `plan_edit` against `tasks_doc`; empty when the
@@ -672,6 +860,6 @@ def lint_plan_edit(plan_edit: dict, tasks_doc: dict, *,
 __all__ = ["HAT", "PROMPT_NAME", "REJECTED_EVENT", "BUDGET_STATUS_KEY",
            "next_task_id", "highest_numeric_id", "budget_counters",
            "budgets_left", "parse_reply", "apply_plan_edit", "lint_plan_edit",
-           "apply_through_steer",
+           "apply_through_steer", "amendment_backing", "covering_amendments",
            "ORIGIN", "RESOLVED_EVENT", "ESCALATED_EVENT", "action_of", "dependents_of",
            "status_history", "rejection_reasons", "build_context"]

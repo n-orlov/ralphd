@@ -1284,6 +1284,28 @@ def duplicate_petitions_review_context(workspace: Path, run=None) -> str:
     return "".join(lines)
 
 
+_TASK_NAMED_RE = re.compile(r"^task\s+([^\s:]+)(?::|\s|$)")
+
+
+def _task_named_by(norm: str) -> "str | None":
+    """The task id a normalised obligation opens with -- `task <id>: <title>`,
+    the shape `task_petition_obligation` files under -- or `None` for one that
+    names no task (a requirement or a clause)."""
+    match = _TASK_NAMED_RE.match(norm)
+    return match.group(1) if match else None
+
+
+def _name_different_tasks(a: "str | None", b: "str | None") -> bool:
+    """Two obligations that each open on a task id, and not the same one, are
+    different obligations whatever their text shares. A remedy cure's own
+    petition is filed as `Task cure-01-01: Task 001: <title>` (the cure is
+    titled with the obligation it remedies), so the ORIGINAL `Task 001: ...`
+    obligation is a substring of it: without this rule that one ruling
+    retired the cure's petition from the open list, and the cure's `remedyFor`
+    read as the next cure already being in the plan (PRD v0.42 B.2)."""
+    return a is not None and b is not None and a != b
+
+
 def _obligation_confirmed(obligation: str, confirmed: set[str]) -> bool:
     """Whether `obligation` (a petition's own free-text `Obligation`
     field) matches an already-run-scope-CONFIRMED obligation, using the
@@ -1304,7 +1326,11 @@ def _obligation_confirmed(obligation: str, confirmed: set[str]) -> bool:
     field cut at its first line, the workspace filing carried the full
     text)."""
     clause = _normalize_obligation(obligation)
-    return bool(clause) and any(clause in c or c in clause for c in confirmed)
+    named = _task_named_by(clause)
+    return bool(clause) and any(
+        (clause in c or c in clause)
+        and not _name_different_tasks(named, _task_named_by(c))
+        for c in confirmed)
 
 
 def open_unconfirmed_petitions(workspace: Path, run=None, *,
@@ -2349,7 +2375,7 @@ def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
                     or t.get("id") in handled):
                 continue
             own = _normalize_obligation(task_petition_obligation(t))
-            if own and (own in norm or norm in own):
+            if own and _obligation_confirmed(own, {norm}):
                 handled.add(t.get("id"))
                 t["status"] = "failed"
                 t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
@@ -2436,7 +2462,7 @@ def apply_confirmed_petition_adjudications(tasks_doc: dict, adjudications,
                     or t.get("id") in handled):
                 continue
             own = _normalize_obligation(task_petition_obligation(t))
-            if not (own and (own in norm or norm in own)):
+            if not (own and _obligation_confirmed(own, {norm})):
                 continue
             tid = t.get("id")
             handled.add(tid)
@@ -2525,9 +2551,9 @@ def record_refuted_adjudications(run, adjudications) -> list[str]:
 
 # #209 defect 4: the clause boundary and the clause bound a REFUTED remedy's
 # own `cured_when` is folded to below -- `plan_ingestion`'s `_CLAUSE_SPLIT_
-# RE`/`_MAX_CHECKABLE_CLAUSES` and `state._CURE_CLAUSE_SPLIT_RE`, character
-# for character. Duplicated rather than imported, for a harder reason than
-# the one state.py gives for the same duplication: `plan_ingestion` reaches
+# RE`/`_MAX_CHECKABLE_CLAUSES`, character for
+# character. Duplicated rather than imported, for a hard reason:
+# `plan_ingestion` reaches
 # `contract_enforcement` -> `contracts` -> `transitions`, and `transitions`
 # imports THIS module at module level, so an import here would close a
 # genuine cycle. `tests/test_petitions.py` pins a produced `cured_when`
@@ -2580,6 +2606,36 @@ def remedy_marker_fold(remedy: str) -> "tuple[str, list[str]] | None":
                in _REMEDY_CLAUSE_SPLIT_RE.split(remedy[match.end():])
                if c.strip()]
     return preamble, clauses
+
+
+def failed_task_covered_by_remedy(task: dict, tasks: list[dict]) -> bool:
+    """PRD v0.42 B.2: whether `task` -- a `failed` task whose petition was
+    REFUTED -- already has its remedy cure in the plan and that cure is still
+    live, so the failure is being worked rather than being a dead end.
+
+    A task is covered by a task whose `remedyFor` matches the obligation the
+    engine files for it (`task_petition_obligation`, by this module's one
+    obligation rule) when that cure has not itself `failed`/`skipped`; a cure
+    that did fail still covers it through the NEXT cure of the chain (the
+    remedy of the cure's own refuted petition), so the original donor stays
+    covered for as long as any link is live."""
+    dead = ("failed", "skipped")
+    by_id = {str(t.get("id")): t for t in tasks
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
+
+    def covered(t: dict, seen: set) -> bool:
+        own = _normalize_obligation(task_petition_obligation(t))
+        for c in by_id.values():
+            remedy_for = c.get("remedyFor")
+            if (not isinstance(remedy_for, str) or str(c.get("id")) in seen
+                    or not _obligation_confirmed(remedy_for, {own})):
+                continue
+            if c.get("status") not in dead or covered(
+                    c, seen | {str(c.get("id"))}):
+                return True
+        return False
+
+    return covered(task, {str(task.get("id"))})
 
 
 def refuted_remedy_cure_findings(adjudications, open_petitions,
@@ -2736,8 +2792,8 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     if not filed:
         return []
     tasks = tasks or []
-    seen = {_normalize_obligation(t["remedyFor"]) for t in tasks
-            if isinstance(t, dict) and isinstance(t.get("remedyFor"), str)}
+    seen = [_normalize_obligation(t["remedyFor"]) for t in tasks
+            if isinstance(t, dict) and isinstance(t.get("remedyFor"), str)]
     out: list[dict] = []
     for item in adjudications:
         if not isinstance(item, dict) or item.get("adjudication") != "REFUTED":
@@ -2780,7 +2836,7 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
         preamble, clauses = fold
         if not clauses or len(clauses) > _REMEDY_MAX_CLAUSES:
             continue
-        seen.add(norm)
+        seen.append(norm)
         # The preamble -- the text BEFORE the marker -- is the only remedy
         # text that ever reaches `evidence`, and therefore the cure task's
         # `description` (PRD C.1: "the text before it goes to the task's
@@ -2794,7 +2850,7 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
             if not isinstance(t, dict) or t.get("status") != "failed":
                 continue
             own = _normalize_obligation(task_petition_obligation(t))
-            if own and (own in norm or norm in own):
+            if own and _obligation_confirmed(own, {norm}):
                 suffix = f"(petition REFUTED for task {t.get('id')})"
                 evidence = f"{evidence} {suffix}" if evidence else suffix
                 petitioned_task_id = t.get("id")

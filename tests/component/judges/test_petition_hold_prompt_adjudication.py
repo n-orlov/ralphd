@@ -275,3 +275,77 @@ def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
     assert held["status"] == "failed"
     assert remedy in json.dumps(held)
     assert runner.phases_seen.count("review") == 1, runner.phases_seen
+
+
+def test_a_reopen_of_the_held_petitioned_task_releases_the_park_without_an_answer(
+        tmp_path):
+    """v0.42 B.3: `amend --reopen` moves the `petitioned` task to `pending`
+    with the ruling as its criteria, and the `petition_hold` park it caused is
+    released by the reopen itself -- no bare `answer`."""
+    import hashlib
+
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import state
+
+    sup = _supervisor(tmp_path)
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_judge([])], "worker": [_no_task_worker]}))
+    parked = _run_to_park(sup, runner)
+    assert parked["inputQuestion"]["kind"] == "petition_hold"
+
+    criteria = "criterion 2 is restated so that it can be met"
+    fname = state.write_amendment(loop_mod.CONFIG_DIR, HELD, criteria,
+                                  reopen=True, approach=1)
+    [decided] = sup.apply_operator_reopen_rulings()   # what POST /reopen runs
+
+    assert (decided["file"], decided["applied"], decided["previous"]) == (
+        fname, True, "petitioned")
+    status = sup.run.read_status()
+    assert status["state"] == "running" and status.get("inputQuestion") is None
+    row = next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == HELD)
+    assert row["status"] == "pending"
+    assert row["successCriteria"] == criteria
+    assert row["criteriaFingerprint"] == hashlib.sha256(
+        criteria.encode()).hexdigest()
+    answered = [json.loads(x) for x in
+                (sup.run.root / "events.jsonl").read_text().splitlines()
+                if '"input.answered"' in x]
+    assert [e["outcome"] for e in answered] == ["petition_hold_released"]
+    # a second ring decides nothing: the reopen is applied once
+    assert sup.apply_operator_reopen_rulings() == []
+
+
+def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
+        tmp_path):
+    """v0.42 B.2: `amend --waive`, `amend --status validated|skipped`,
+    `amend --reopen`, then a bare `answer` -- in the question text (which is
+    also the notification body), in the park's log line and in the refusal
+    a bare `unpause` of the park answers with."""
+    from ralphd.engine import state
+
+    sup = _supervisor(tmp_path)
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_judge([])], "worker": [_no_task_worker]}))
+    sent: list[str] = []
+    sup.notifier = sent.append
+    snapshot = _run_to_park(sup, runner)
+    run_id = sup.cfg.run_id
+    assert "--reopen --file" in sent[0], sent[0]    # the held-plan notice too
+    events = [json.loads(x) for x in
+              (sup.run.root / "events.jsonl").read_text().splitlines()
+              if x.strip()]
+    log = next(e["message"] for e in events
+               if e.get("type") == "log"
+               and "petition hold on" in e.get("message", ""))
+
+    for where, text in (("question", snapshot["inputQuestion"]["text"]),
+                        ("notification", next(m for m in sent if "parked in awaiting_input" in m)),
+                        ("log", log),
+                        ("unpause refusal", state.unpause_refusal(run_id, snapshot))):
+        positions = [text.find(needle) for needle in (
+            f"ralphctl amend {run_id} --waive",
+            "--status validated|skipped",
+            "--reopen --file",
+            f"bare `ralphctl answer {run_id}`")]
+        assert -1 not in positions, (where, positions, text)
+        assert positions == sorted(positions), (where, positions)

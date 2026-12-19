@@ -168,6 +168,31 @@ Steering is consumed at the next iteration boundary (`steering.received` →
 `steering.consumed`); `--now` also interrupts the current iteration, which
 throws away that iteration's work — justify it before using it.
 
+A `failed` or `petitioned` task, or a run parked on one (a `dead_end` or
+`petition_hold` park), is reopened with
+`ralphctl amend <run> <task> --reopen --file <ruling>`: the file is the task's
+replacement criteria, the task goes back to `pending` with its attempts reset,
+and a park that names the task (`inputQuestion.tasks` on a `dead_end` park,
+`inputQuestion.heldTasks` on a `petition_hold` park) is released by the reopen
+itself, so no bare `answer` follows; reopening a task the park does not name
+leaves the run parked, so `answer` it (or `ralphctl abort` it, which needs no
+answer). `--reopen` takes only a task id and `--file`, and is refused, naming the
+status, for any other status. Edit the plan through `steer` or `amend --reopen`,
+never by hand in `tasks.json`: the engine's own record is authoritative and
+overwrites a host edit. The overwrite is not silent: the engine's next plan
+write emits a `plan.external_edit_refused` event (in the run's `events.jsonl`)
+naming `steer` and `amend --reopen`, then restores the file -- whatever the
+edit left in it, including text that does not parse or is not shaped like a plan.
+
+A run parked in `awaiting_input` is answered with `ralphctl answer <run>`; a
+`--note-file <path>` (with `--name <slug>`) on it is recorded as a ruling under
+`rulings/` at every kind of park, the output names it (`rulingFile`), and a note
+that cannot be recorded is refused with the park still held, never dropped.
+An answer that waives every blocking finding of a final review is refused while
+a petition that review was put has no ruling: settle the petitioned task first.
+`ralphctl abort <run>` ends a parked or paused run `aborted`; `resume` still
+applies to it.
+
 A steer that lands well is written like a report, not a wish:
 
 - **Cite evidence.** Exact times, shas, event names, file paths. The run can
@@ -225,6 +250,9 @@ ralphctl abort <run>            # terminate the job
 ralphctl stop <run> --force     # stop refuses while the job is running
 ralphctl rm <run> --force       # rm refuses while the container still exists
 ```
+
+One `abort` is enough for a run parked in `awaiting_input` or paused: the run
+ends `aborted` without another dispatch, and the park or pause is not re-entered.
 
 An aborted or stopped run can still be continued with `resume`. **`rm` cannot be
 undone:** it deletes the run's registry and config dirs (history, tasks, notes,

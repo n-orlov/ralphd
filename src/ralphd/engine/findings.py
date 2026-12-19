@@ -527,7 +527,8 @@ def blocking_finding_clauses(findings: list[dict]) -> set[str]:
     return {f["clause"] for f in blocking if isinstance(f.get("clause"), str)}
 
 
-def reopened_root_finding_ids(findings: list[dict], tasks: list) -> set[str]:
+def reopened_root_finding_ids(findings: list[dict], tasks: list,
+                              current_pass_ids=None) -> set[str]:
     """Task 007 (PRD v0.27 requirement B.4, #274): on a CONFIRMATION
     review, `LoopSupervisor._review_cure_pass_available` compares by
     FINDING IDENTITY rather than by `clause` text -- this is the identity
@@ -553,7 +554,8 @@ def reopened_root_finding_ids(findings: list[dict], tasks: list) -> set[str]:
     for f in blocking:
         reopens = f.get("reopens")
         if isinstance(reopens, str) and reopens.strip():
-            roots.add(state.root_cure_task_id(tasks, reopens.strip()))
+            roots.add(state.root_cure_task_id(
+                tasks, reopens.strip(), current_pass_ids))
     return roots
 
 
@@ -683,9 +685,27 @@ def confirmation_review_exempt(finding: dict) -> bool:
     return finding.get("always_blocking_exception") in _ALWAYS_BLOCKING_EXCEPTIONS
 
 
+def _reopens_resolves_to_listed(reopens: str, listed, tasks: list,
+                                by_id: dict, current_pass_ids) -> bool:
+    """PRD v0.42 A.2: a `reopens` value links when it names a listed cure
+    task, or a task that is a cure by `state.is_review_cure` -- the one
+    predicate, resolved against `current_pass_ids`, the current pass --
+    whose lineage (`state.review_cure_lineage_ids`) reaches a listed one:
+    the finding reopened is still the cure's, though the task carrying it
+    moved."""
+    if reopens in listed:
+        return True
+    task = by_id.get(reopens)
+    if task is None or not state.is_review_cure(tasks, task, current_pass_ids):
+        return False
+    return any(i in listed for i in state.review_cure_lineage_ids(
+        tasks, reopens, current_pass_ids)[1:])
+
+
 def confirmation_review_downgrade_candidates(
         findings_list: list[dict],
-        listed_cure_task_ids) -> list[dict]:
+        listed_cure_task_ids, tasks: list | None = None,
+        current_pass_ids=None) -> list[dict]:
     """Task 006 (PRD requirement B.3); cure-01-02-2 (PRD B.3/B.5, DoD 2):
     every entry of `findings_list` that a confirmation review's downgrade
     rule applies to -- `severity: "blocking"`, carrying neither a
@@ -714,13 +734,16 @@ def confirmation_review_downgrade_candidates(
     no-progress comparison as a fabricated root either).
     """
     listed = frozenset(listed_cure_task_ids or ())
+    by_id = {t.get("id"): t for t in (tasks or []) if isinstance(t, dict)}
     out = []
     for f in findings_list:
         if not isinstance(f, dict) or f.get("severity") != "blocking":
             continue
         reopens = f.get("reopens")
         if (isinstance(reopens, str) and reopens.strip()
-                and reopens.strip() in listed):
+                and _reopens_resolves_to_listed(
+                    reopens.strip(), listed, tasks or [], by_id,
+                    current_pass_ids)):
             continue
         if f.get("regression") is True:
             continue
@@ -732,7 +755,8 @@ def confirmation_review_downgrade_candidates(
 
 def apply_confirmation_review_downgrade(
         findings_list: list[dict],
-        listed_cure_task_ids=()) -> tuple[list[dict], list[dict]]:
+        listed_cure_task_ids=(), tasks: list | None = None,
+        current_pass_ids=None) -> tuple[list[dict], list[dict]]:
     """Task 006 (PRD requirement B.3); cure-01-02-2 (PRD B.3/B.5, DoD 2):
     return `(new_list, downgraded)`, where `new_list` is a COPY of
     `findings_list` with every entry `confirmation_review_downgrade_
@@ -755,7 +779,7 @@ def apply_confirmation_review_downgrade(
     any-nonblank-string behaviour this task closes.
     """
     candidates = confirmation_review_downgrade_candidates(
-        findings_list, listed_cure_task_ids)
+        findings_list, listed_cure_task_ids, tasks, current_pass_ids)
     candidate_ids = {id(f) for f in candidates}
     if not candidate_ids:
         return list(findings_list), []

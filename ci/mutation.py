@@ -1452,6 +1452,9 @@ _REPORT_HEADER = re.compile(r"_+ \S.* _+$")
 _CAPTURED_HEADER = re.compile(r"-+ Captured \S.* -+$")
 _SECTION_HEADER = re.compile(r"=+ \S.* =+$")
 _SUMMARY_TITLE = "short test summary info"
+# the section that holds the failure reports (`==== FAILURES ====`, `==== ERRORS ====`). `--tb=line` prints no
+# per-test header in it: an `E` line, a message's later lines as the test wrote them, then `<path>:<line>: ...`.
+_REPORTS_TITLES = ("FAILURES", "ERRORS")
 _FINAL_COUNT = re.compile(r"\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)\b.* in [\d.]+s\b.*")
 
 
@@ -1486,7 +1489,7 @@ def environment_error(text: str, *, reports: bool = True) -> int | None:
             in_traceback, block = True, False
             continue
         if _CAPTURED_HEADER.match(line) or _SECTION_HEADER.match(line):
-            in_traceback, block = False, False
+            in_traceback, block = line.strip("= ") in _REPORTS_TITLES, False
             if _SUMMARY_TITLE in line:
                 counts = [after for after in range(at + 1, len(lines)) if _final_count(lines[after])]
                 skip_to = counts[-1] if counts else len(lines)
@@ -1781,7 +1784,9 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
         log.flush()
         text = _read_tail(log)
         # read here, while the evidence is still on disk: without a scratch it goes as the stack closes
-        typed = typed_environment_error(evidence) if code != 0 else None
+        # (also a run that exits 0: a failure an `xfail` marker matches is recorded, and the machine's own error
+        # under the domain exception the marker names is the machine's, whatever the exit status says)
+        typed = typed_environment_error(evidence)
         wrote_evidence = evidence.is_file()
     if scratch is not None:
         peak[0] = max(peak[0], tree_bytes(scratch))  # the run's TMPDIR and its log, both still in place
@@ -1791,13 +1796,13 @@ def run_mutant(root: Path, tree: Path, mutant_id: str, tests: Sequence[str], *,
     # The machine's failure is read first: a run that failed by an environment error, or that left its disk
     # without room, says nothing about its mutant whether it then went over its scratch limit, was killed for it
     # or ran out of time, so it is `infrastructure`, never a `timeout` it would share with a mutant's own hang.
-    if code != 0:
+    if code != 0 or typed is not None:
         # the exceptions the run raised, when pytest wrote them; else (a command that is not pytest, a child that
         # died before pytest ran) the output's own lines, a failure's report counting only when no evidence exists
-        found = typed or environment_error(text, reports=not wrote_evidence)
+        found = typed or (environment_error(text, reports=not wrote_evidence) if code != 0 else None)
         if found is not None:
             return MutantRun("infrastructure", code, tail, peak[0], found)
-        left = room(scratch if scratch is not None else root)
+        left = room(scratch if scratch is not None else root) if code != 0 else None
         if left is not None and left < LOW_ROOM_BYTES:
             return MutantRun("infrastructure", code,
                              (tail + f"\nmutation.py: {left} bytes left on the run's filesystem "
@@ -2766,11 +2771,17 @@ def clean_pass(root: Path, tree: Path, tests: Sequence[str], junit: Path,
     seconds = time.monotonic() - started
     if stopped:
         raise CleanPassStopped("the clean pass was stopped")
+    # A pass that exits 0 can still hold the machine's own error: a failure an `xfail` marker matches ends with exit
+    # status 0, and the evidence file records the exception behind it. That error is infrastructure, not a clean suite.
+    typed = typed_environment_error(evidence)
+    if code == 0 and typed is not None:
+        raise OSError(typed, f"the clean pass over the shard's covering tests held an environment error "
+                             f"({os.strerror(typed)}, [Errno {typed}]) under an xfail marker")
     if code != 0:
         cases, failed = junit_failures(junit, root)  # none: the child died before it wrote a junit
         # The evidence file exists once pytest started: then what the failures raised is typed, and the output's
         # reports are not read. Without it (the child died before pytest ran) there are no reports in the output.
-        found = typed_environment_error(evidence) or environment_error(output, reports=not evidence.is_file())
+        found = typed or environment_error(output, reports=not evidence.is_file())
         if found is None:
             left = room(scratch if scratch is not None else root)
             if left is not None and left < LOW_ROOM_BYTES:

@@ -294,16 +294,16 @@ non-terminal states, each with one owner:
 
 | `state` | Entered by | Left by |
 |---|---|---|
-| `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause` |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout |
+| `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end parked under `dead_end: pause` or escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout; `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
 No other engine path parks a run, and every stop is written to `status.json`
 before the engine waits on it. `awaiting_input` carries `inputQuestion`: its
-`kind` (`findings`, `secret`, `petition_hold` or `verified_unchanged`), `trigger`
+`kind` (`findings`, `secret`, `petition_hold`, `verified_unchanged` or `dead_end`), `trigger`
 (`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `commit_secret`,
-`petition_hold`, `verified_unchanged`), the
+`petition_hold`, `verified_unchanged`, `dead_end`), the
 blocking findings, this approach's cure rounds used and
 allowed, `expiresAt` and `onTimeout`. The commit-secret park (`kind: secret`) has
 one answer, `ralphctl answer <run> --secret-handled`, once the commit scan of the
@@ -446,14 +446,16 @@ flowchart TD
     Steer --> Work
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
-    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one"| Review["Whole-result review"]
-    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass)"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one; the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass (v0.42 B.1)"| Review["Whole-result review"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); under resolve also the no-progress guard firing, a graph fault with nothing blocked, or a validation-exhausted task"| DeadEnd["Dead-end handling: resolver, or park under pause"]
     Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
     DeadEnd -->|"productive plan edit, or an answered park"| Work
-    DeadEnd -->|"nothing resolves an unreachable plan, or pause is set"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"the resolver escalates (any kind), nothing resolves an unreachable plan, or pause is set (unreachable, validation_exhausted)"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"no progress and the resolver neither edited nor escalated: archive, approach + 1; none left: exhausted"| Replan
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
-    Work -->|"no progress on any approach: archive, approach + 1; none left: exhausted"| Replan
-    Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
+    DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
+    Work -->|"no progress under pause, or a split child spending its budget again: archive, approach + 1; none left: exhausted"| Replan
+    Work -->|"first dependency cycle or dangling edge on this approach, once the resolver (under resolve) made no task selectable and did not escalate: same-approach replan, uncharged"| Plan
     Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]
     Review -->|curable and cure pass available| Cure["Insert cure and retake tasks"]
     Cure --> Work
@@ -480,6 +482,8 @@ flowchart TD
     Work -. "budget or deadline at a step boundary" .-> Held["exhausted hold"]
     Held -->|resume with a fresh window| Work
     Work -. abort .-> Finish
+    Awaiting -. "abort (v0.42 B.4)" .-> Finish
+    DeadPark -. "abort (v0.42 B.4)" .-> Finish
     Finish --> Reflect{"Reflection enabled?"}
     Reflect -->|yes| Reflection["Bounded reflection tail"]
     Reflect -->|no| Terminal["Succeeded, failed or aborted"]
@@ -674,8 +678,10 @@ the verify that exhausted the task (ending that verify batch), before the schedu
 another; `no_selectable` before the graph-fault replan; the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
 same approach (after the guard, in a new episode; at `no_selectable` only when the
-scheduler then has a task to select); whatever else comes back, a spent budget included,
-follows the kind's 0.40 fallback, and an `unreachable` plan parks.
+scheduler then has a task to select); an `escalate` reply parks the run on the dead-end
+park whatever the kind (`inputQuestion.deadEndKind` names it, `stagnation` and
+`no_selectable` included); whatever else comes back, a spent budget included, follows the
+kind's 0.40 fallback, and an `unreachable` plan parks.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
@@ -691,6 +697,16 @@ a contract break that goes through the existing contract ladder. A plan edit
 restructures and never relaxes: it may not change a `successCriteria`, set a task
 `validated`, `completed`, `done` or `in-progress` (or any status but through `skip`), `skip` a task that no insert in the same edit
 `supersedes`, or leave a skipped task's dependent un-re-pointed.
+
+The resolver is also shown, per task of the dead end, the latest operator replacement
+amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach,
+and its prompt says a ruling is authority, not a question (v0.42 B.6). The engine checks that every
+successor that names such a task in `supersedes` carries the ruling's text in full in its own
+`successCriteria` (one carrier does not excuse a sibling successor that drops it), and that every
+dependent re-pointed off the task names at least one carrying successor in its new `dependsOn`
+(the dependent's own `successCriteria` stay as they were), and records the ruling's identity under
+`amendments` on `dead_end.resolved`. The reply schema is unchanged and the check decides no
+task's status.
 
 The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
 on a copy of the task table (the four refusals, the closed operation set, ids that
@@ -711,17 +727,22 @@ or `contract`), and the notifier receives every escalation.
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
-worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy;
+worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy
+(a `substance` remedy inserts the remedy cure; a remedy cure that is petitioned in its turn and
+REFUTED with another `substance` remedy gets the next remedy cure instead of parking the run);
 if the plan moved, the loop re-selects in the same pass, so a CONFIRMED outcome
 starts the first dependent immediately. The hold means the unsettled `petitioned`
 tasks the remainder waits on: a REFUTED task now `failed` is a dead dependency,
 not a hold, so it never parks the run. If the judge returns no adjudication, or
 the hold is unchanged, the run parks in `awaiting_input` (`inputQuestion.kind:
 petition_hold`, never expires) and does not route to the final review. The
-question names each petitioned task, its petition, its dependents and the two
-operator answers, `ralphctl amend <run> --waive <task>` and `ralphctl amend <run>
-<task> --status validated|skipped`; once the ruling is recorded, `ralphctl answer
-<run>` releases the park and the worker re-reads the plan. The hold reaches
+question names each petitioned task, its petition, its dependents and the three
+operator rulings, in this order: `ralphctl amend <run> --waive <task>`, `ralphctl amend <run>
+<task> --status validated|skipped` and `ralphctl amend <run> <task> --reopen --file <ruling>`
+(replacement criteria; a failed or petitioned task goes back to `pending`, and a park
+that names it in `inputQuestion.heldTasks` is released by the reopen itself, while a reopen
+of a task the park does not name leaves it held), followed by a bare `ralphctl answer <run>` for the
+first two, which releases the park so the worker re-reads the plan. The hold reaches
 through dependency chains: a task that waits on a task that waits on a
 `petitioned` one is held too (the engine reads the hold through
 `state.task_blocked_by_chain`, which names every petitioned or dead root a task
@@ -793,7 +814,12 @@ dependent beside that edge. A REFUTED adjudication fails the task instead
 never validation. A petitioned task reaches `validated` or `skipped` only through
 an operator status ruling (`ralphctl amend <run> <task> --status
 validated|skipped`), which takes either move in both the base and the vigilant
-table. A hat's report of the same move is refused. An operator `--status` ruling also takes the un-reopen edge for a task
+table, with one engine-only exception: when a `validated` task names the
+petitioned task in its `supersedes`, the engine itself moves it
+`petitioned -> skipped` (`transitions.ENGINE_SUPERSESSION_EXITS`,
+`state.apply_petition_supersession`), records the successor as `supersededBy`
+and re-points its dependents at that successor. A hat's report of either move is
+refused. An operator `--status` ruling also takes the un-reopen edge for a task
 a cure pass re-opened (`preCureStatuses`) and emits `task.un_reopened` with
 `source: "operator"`. The guard still refuses that edge from every hat.
 
@@ -833,7 +859,7 @@ stateDiagram-v2
     active --> skipped: unsatisfiable report
     petitioned --> failed: REFUTED, either remedy type (substance inserts a cure task, form records debt)
     petitioned --> validated: operator status ruling only
-    petitioned --> skipped: operator status ruling only
+    petitioned --> skipped: operator status ruling, or the engine when a validated task supersedes it
     active --> failed: work failure
     failed --> skipped: justified task_status relabel
 ```
@@ -1000,7 +1026,7 @@ flowchart TD
     Repair -->|all replies empty| Retry["Retry review; if still none, infra backoff and ask again"]
     Repair -->|channel unusable| FaultF["Infra backoff, ask review again: unusable findings"]
     Ladder -->|yes| Blocking{"Blocking findings after downgrades?"}
-    Blocking -->|none| Pending{"Steering, steering-origin or cure-origin task open?"}
+    Blocking -->|none| Pending{"Steering, steering-origin or cure task open?"}
     Pending -->|yes| Work["Return to worker"]
     Pending -->|no| Gate{"Peer verdict gate enabled?"}
     Gate -->|no| Finish["Succeeded"]
@@ -1009,8 +1035,8 @@ flowchart TD
     Blocking -->|yes| Budget{"Budget spent?"}
     Budget -->|yes| Exhausted["Exhausted hold"]
     Budget -->|no| Waived{"Every blocking finding waived?"}
-    Waived -->|yes| Gate
-    Waived -->|no| Park{"Incurable finding, reviewer gate, or cure rounds spent?"}
+    Waived -->|"yes, and no petition left unruled"| Gate
+    Waived -->|"no, or a petition is unruled: stored waivers withheld"| Park{"Incurable finding, reviewer gate, or cure rounds spent?"}
     Park -->|yes| Pause["Park in awaiting_input"]
     Park -->|no| Cure["Cure state: insert cure and retake tasks, count one round"]
     Cure --> Work
@@ -1023,8 +1049,10 @@ flowchart TD
 A verified verdict is deferred back to the worker, through a named guard, while
 any of three blockers is outstanding: an unsettled steering message, a non-terminal
 steering-origin task (`steering_pending_at_verified`), or a non-terminal
-review-cure-origin task, such as a remedy inserted for a REFUTED petition
-(`review_cure_pending_at_verified`). Only an empty blocker list reaches the success
+cure task, such as a remedy inserted for a REFUTED petition
+(`review_cure_pending_at_verified`). A cure task is a review-cure-origin task or,
+whatever its own origin, a replacement whose `supersedes` chain reaches a
+review-cure task of the current cure pass (`state.is_review_cure`, PRD v0.42 A.2). Only an empty blocker list reaches the success
 edge.
 
 ### Rejection ladder
@@ -1039,6 +1067,11 @@ The first matching rule wins.
 2. **Every blocking finding waived**: each blocking finding's `clause` falls under
    a stored waiver (`<run_root>/waivers/`). The rejection is treated as verified
    and takes the verified edge (the peer gate for review, success for the gate).
+   Waivers cover findings, never a petition: while a petition put to the final
+   review has no CONFIRMED/REFUTED ruling, review's contract ladder refuses the
+   verdict, and once its re-asks are spent the stored waivers are withheld for
+   that verdict (`rejection.waiver_withheld`) and the rejection climbs as an
+   unwaived one (v0.42 B.1).
 3. **Park** in `awaiting_input` when a blocking finding is `curable: false` (a
    rejection with no structured findings counts too), the reviewer set
    `raise_operator_gate: true`, or the current approach's cure rounds are spent.
@@ -1061,7 +1094,10 @@ against its PRD clause in `<run-root>/waivers/`, listed as an authoritative
 accepted, and the operator chooses K cure rounds (default 1, added to the current
 approach, curing now) or `--cure-rounds 0` (archive and replan the next approach
 over the current tree; `--approaches +N` grants approaches when none is left).
-Every blocking finding waived passes the verdict. `K >= 1` is refused for an
+Every blocking finding waived passes the verdict, except that a final review's
+answer waiving every finding is refused, with the park left held, while a
+petition the review was put has no ruling (`inputQuestion.unruledPetitions`;
+`amend --waive|--status|--reopen` on the petitioned task settles it first). `K >= 1` is refused for an
 accepted `curable: false` finding. `ralphctl rule <run> --file <ruling.md>`
 records a ruling at any time: rulings are keyed to the rejection signature, so
 they survive a replan, and they reach review, verify and planning, but a ruling
@@ -1137,6 +1173,14 @@ task lands, `_reconcile_pre_cure_heads` diffs the recorded `preCureHead` against
 HEAD. A reopened record that the real diff did not touch returns to its prior
 status. A sweep is never restored this way.
 
+A peer-gate cure carries the gate finding's own `cured_when` (v0.42 A.1): the verdict gate is asked
+for it on every curable finding, a finding that lacks a usable one goes through the review contract
+ladder, and the cure task's `successCriteria` is that whole text, never a fallback built from the
+finding's clause or evidence. A task whose `supersedes` ancestry reaches a review cure is itself a
+cure, whatever its own origin (v0.42 A.2): it keeps the root cure's id, `cured_when` and probe
+history while its own replacement criteria stay its criteria, and a confirmation review's matching
+and a `reopens` link resolve through the replacement.
+
 The ceiling is `cure_pass_ceiling`, which defaults to **3**. It bounds each
 approach's own count of cure rounds: review passes (`curePasses[approach]`) plus
 peer-gate passes (`gateCurePasses[approach]`), one count both channels draw on. A
@@ -1144,7 +1188,7 @@ new approach starts at zero, whatever an earlier approach spent.
 `ralphctl budget <run> --cure-passes +N` adds N rounds to the current approach's
 allowance only (`cureRoundTopUps`), while the run is live. The run-wide totals of
 both counters stay readable for display and gate nothing. Each granted pass is appended to
-`cure-lineage.json` with its findings keyed by cure task id and its `preCureHead`.
+`cure-lineage.json` with its findings keyed by cure task id and its `preCureHead` (plus `preCureRepoHeads`, one head per checkout, on a workspace whose root is not itself a checkout).
 Remedy insertions are tagged `remedy` and never count as a pass.
 
 Any all-curable rejection is granted a pass while the approach has rounds left.
@@ -1155,7 +1199,11 @@ and the round count alone bounds it.
 
 **Confirmation review.** Once an approach has a granted pass, the next review gets
 a `## Confirmation review` section. It lists the previous pass's findings and the
-diff range `preCureHead..HEAD`, and it asks for three checks in order: each listed
+diff range `preCureHead..HEAD` (on a workspace whose root is not itself a checkout, one range per
+git checkout, keyed by its workspace-relative path, from the heads the lineage records per checkout
+(v0.42 A.3); an endpoint that does not resolve is rendered `unknown`, never `None`, and when no
+head resolves at all the range is stated as unknown and a `diff_range.unknown` warning event is
+emitted), and it asks for three checks in order: each listed
 finding is closed at the level of its rule, the diff breaks nothing it touches, and
 the tier suite is green at HEAD. The reviewer is told not to re-audit untouched
 requirements. Every blocking finding must link to that pass in one of two ways:
@@ -1188,8 +1236,8 @@ flowchart TD
     Budget -->|no| Verified{"Verified?"}
     Verified -->|yes| Next["Review: peer gate if on, else finish. Gate: finish"]
     Verified -->|no| Waived{"Every blocking finding under a stored waiver?"}
-    Waived -->|yes| Next
-    Waived -->|no| Park{"Incurable finding, raise_operator_gate, or rounds spent?"}
+    Waived -->|"yes, and no petition left unruled (final review)"| Next
+    Waived -->|"no, or a final-review petition is unruled: waivers withheld"| Park{"Incurable finding, raise_operator_gate, or rounds spent?"}
     Park -->|yes| Input["awaiting_input"]
     Park -->|no| Cure["Cure pass: one round, then worker"]
 ```
@@ -1785,8 +1833,9 @@ least one non-steer iteration, and an exhausted message is marked
 settled-by-exhaustion with a warning. Every hat's prompt carries a read-only echo
 of recent operator messages and the steering ledger, which states that a steer
 is not a waiver. Review success is held back while steering is unsettled, while a
-steering-origin task is unfinished, or while an engine-inserted `review-cure`
-task is unfinished (`_terminal_success_blockers`). The run then defers once to
+steering-origin task is unfinished, or while a cure task is unfinished (an
+engine-inserted `review-cure` task, or a task of any origin that replaces a
+current-pass cure through `supersedes`) (`_terminal_success_blockers`). The run then defers once to
 `worker` through `steering_pending_at_verified` or
 `review_cure_pending_at_verified`.
 
@@ -1795,11 +1844,11 @@ task is unfinished (`_terminal_success_blockers`). The run then defers once to
 | Mechanism | Authority and behavior |
 |---|---|
 | Steering | Requests work or plan/context changes. Applied steering informs review, but does not itself waive an obligation. |
-| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (only an answer does); it buys no re-park and bounds nothing on the rejection ladder. |
-| Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Three kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
+| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (an answer, the input timeout, an `amend --reopen` of a task the park names or an `abort` does); it buys no re-park and bounds nothing on the rejection ladder. |
+| Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Four kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary; `--reopen --file` (v0.42 B.3) returns a `failed` or `petitioned` task to `pending` with the ruling as its replacement criteria, its attempts and fingerprint reset, refuses any other status by name, and is applied at once through `POST /reopen`, which releases the `dead_end` or `petition_hold` park the task caused. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
 | Impossibility petition | Worker declares an obligation impossible with a type and evidence. The engine files it in the run-scope `petitions.md`, never in the workspace (pre-committed workspace `artifacts/reports/*-petitions.md` files are still read), and refuses a duplicate or an out-of-vocabulary type. Independent adjudication must decide it. The types are `environmental`, `temporal`, `contradictory-clauses`, `external`, and `self-referential`. When the PRD declares a petition protocol, validation exhaustion files one too and moves the task to `petitioned` instead of `failed`. |
 | Confirmed petition | Removes the adjudicated obligation from the blocking set and settles the matching `petitioned` task in place: the task keeps the status `petitioned` and its dependents keep their edge to it. A confirmed petition is one of the three sources that settle a `petitioned` task for its dependents and for plan completion (see the task graph section). It is persisted across approaches and episodes with MAC-backed integrity records. |
-| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts one `review-cure` task. That task's criteria come from the remedy's `Done when:`/`Cured when:` marker, and a remedy without one is refused on the review contract ladder. A `form` remedy also moves the task to `failed`, records the remedy as debt and inserts no task; REFUTED never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated` or `skipped`, and only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
+| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts one `review-cure` task. That task's criteria come from the remedy's `Done when:`/`Cured when:` marker, and a remedy without one is refused on the review contract ladder. A `form` remedy also moves the task to `failed`, records the remedy as debt and inserts no task; REFUTED never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
 | Verification debt | Durable notes carried forward from verification/adjudication; explicit resolution records preserve what was addressed. |
 
 When a rejection would archive the approach, an `awaiting_input` park stops it
@@ -1961,7 +2010,8 @@ A worker completion claim does not directly succeed the job. Whole-result review
 the optional peer verdict gate, and the terminal-success blockers must clear
 first ([`_terminal_success_blockers`](../src/ralphd/engine/loop.py)). A steering
 file not yet processed, a steering-origin task not yet terminal, or a
-`review-cure`-origin task not yet terminal discards a `verified` verdict and
+cure task not yet terminal (`review-cure` origin, or a replacement whose
+`supersedes` chain reaches a current-pass cure) discards a `verified` verdict and
 routes the run back to `worker` (`steering_pending_at_verified` and its sibling
 guard in [`transitions.py`](../src/ralphd/engine/transitions.py)).
 A curable rejection can take a bounded cure pass over the same approach. Review and

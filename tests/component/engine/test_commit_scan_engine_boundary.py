@@ -1002,3 +1002,236 @@ def test_a_real_agent_uid_probe_cannot_plant_or_replace_the_protected_hooks_entr
     # ...and the read side the gate itself depends on still works.
     os.listdir(str(parent))
     assert parent.stat().st_mode & 0o007 == 0o5, oct(parent.stat().st_mode)
+
+
+# ---------------------------------------------------------------------------
+# C.4: a git read that outlives its bound (`subprocess.TimeoutExpired`) takes
+# the same fail-open path as an `OSError`, with one warning, never an engine
+# crash.
+# ---------------------------------------------------------------------------
+
+def _git_timeout_stub(real_run, *, allow: frozenset[str] = frozenset(),
+                      calls: list[list[str]] | None = None):
+    """A `subprocess.run` that raises `TimeoutExpired` for every `git`
+    invocation whose subcommand is not in `allow`, and passes everything else
+    through. Subcommand = the first argument after `-C <dir>` (and any
+    `-c <k=v>` pairs)."""
+    def _stub(args, **kwargs):
+        argv = [str(a) for a in args]
+        if argv and argv[0] == "git":
+            rest = argv[1:]
+            while rest and rest[0] in ("-C", "-c"):
+                rest = rest[2:]
+            if calls is not None:
+                calls.append(rest)
+            if not rest or rest[0] not in allow:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+        return real_run(args, **kwargs)
+    return _stub
+
+
+def test_git_timeout_bound_is_still_thirty_seconds():
+    assert commit_scan._GIT_TIMEOUT_S == 30
+
+
+def test_run_git_returns_none_on_timeout_exactly_as_on_oserror(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(["git"], 30)):
+        assert commit_scan._run_git(ws, "log", warn=lambda _r: None) is None
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=OSError("no git")):
+        assert commit_scan._run_git(ws, "log") is None
+
+
+def test_commit_scan_readers_return_their_read_failure_value_on_timeout(tmp_path):
+    ws = tmp_path / "ws"
+    base = _init_repo(ws)
+    head = _commit(ws, "a.txt", "a\n", "add a")
+    warnings: list[dict] = []
+    stub = _git_timeout_stub(subprocess.run)
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run", side_effect=stub):
+        assert commit_scan.commits_between(
+            ws, base, head, warn=warnings.append) == []
+        assert commit_scan.commit_message(
+            ws, head, warn=warnings.append) == ""
+        assert commit_scan.commit_diff(ws, head, warn=warnings.append) == ""
+
+    assert [(w["subcommand"], w["ref"]) for w in warnings] == [
+        ("log", f"{base}..{head}"), ("log", head), ("show", head)]
+    assert all(w["timeoutS"] == 30 for w in warnings)
+    assert all(w["command"][0] == "git" for w in warnings)
+
+
+def test_a_timeout_without_a_warning_sink_is_logged_not_raised(tmp_path, caplog):
+    ws = tmp_path / "ws"
+    _init_repo(ws)
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(subprocess.run)):
+        with caplog.at_level("WARNING", logger="ralphd.commit_scan"):
+            assert commit_scan.commit_message(ws, "deadbeef") == ""
+    assert len([r for r in caplog.records
+                if r.name == "ralphd.commit_scan"]) == 1
+
+
+def test_the_boundary_scan_fails_open_on_a_timeout_with_one_warning_event(
+        tmp_path, live_synthetic_map):
+    sup, run, workspace = _sup(tmp_path, "timeout-scan")
+    base = _init_repo(workspace)
+    head = _commit(workspace, "leak.txt", f"oops: {SYNTHETIC_VALUE}\n",
+                   "chore: paste a diagnostic value")
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(subprocess.run)):
+        assert sup._scan_task_boundary_commits(base, head) is None
+
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert len(warned) == 1
+    assert warned[0]["level"] == "warning"
+    assert warned[0]["subcommand"] == "log"
+    assert warned[0]["ref"] == f"{base}..{head}"
+    assert _events(run, LoopSupervisor.COMMIT_SECRET_SCAN_EVENT) == []
+
+
+def test_the_push_gates_caller_fails_open_on_scan_and_push_timeouts(
+        tmp_path, live_synthetic_map):
+    sup, run, workspace = _sup(tmp_path, "timeout-push",
+                               workspace_push_remote="origin",
+                               workspace_push_branch="main")
+    base = _init_repo(workspace)
+    head = _commit(workspace, "clean.txt", "nothing secret here\n",
+                   "chore: clean commit")
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(subprocess.run)):
+        assert sup._scan_task_boundary_commits(base, head) is None
+
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert [w["subcommand"] for w in warned] == ["log", "push"]
+    assert warned[1]["ref"] == head
+
+
+def test_push_if_clean_reports_an_unpushed_result_on_a_push_timeout(tmp_path):
+    ws = tmp_path / "ws"
+    base = _init_repo(ws)
+    head = _commit(ws, "clean.txt", "nothing secret here\n", "chore: clean")
+    warnings: list[dict] = []
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(subprocess.run,
+                                                  allow=frozenset({"log", "show"}))):
+        result = commit_scan.push_if_clean(
+            ws, base, head, secrets={SYNTHETIC_VALUE: f"env:{SYNTHETIC_NAME}"}, warn=warnings.append)
+    assert result == (False, None, None)
+    assert [w["subcommand"] for w in warnings] == ["push"]
+
+
+# An invented credential in a credential-bearing push remote: the push
+# timeout's warning names the subcommand and the sha, never the credential.
+_REMOTE_USER = "fixture-agent"
+_REMOTE_PASSWORD = "pw-c4-not-a-real-secret-7f3a9d"
+_CREDENTIAL_REMOTE = (
+    f"https://{_REMOTE_USER}:{_REMOTE_PASSWORD}@example.invalid/repo.git")
+
+
+def test_a_push_timeout_never_records_the_remote_urls_credential(
+        tmp_path, live_synthetic_map):
+    sup, run, workspace = _sup(tmp_path, "timeout-push-cred",
+                               workspace_push_remote=_CREDENTIAL_REMOTE,
+                               workspace_push_branch="main")
+    base = _init_repo(workspace)
+    head = _commit(workspace, "clean.txt", "nothing secret here\n",
+                   "chore: clean commit")
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(
+                        subprocess.run, allow=frozenset({"log", "show"}))):
+        assert sup._scan_task_boundary_commits(base, head) is None
+
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert len(warned) == 1
+    assert warned[0]["subcommand"] == "push"
+    assert warned[0]["ref"] == head
+    assert warned[0]["command"] == [
+        "git", "push", "https://***@example.invalid/repo.git", "main"]
+    persisted = (run.root / "events.jsonl").read_text()
+    assert _REMOTE_PASSWORD not in persisted
+    assert f"{_REMOTE_USER}:" not in persisted
+
+
+def test_push_if_clean_masks_a_url_credential_and_known_secrets_on_timeout(
+        tmp_path):
+    ws = tmp_path / "ws"
+    base = _init_repo(ws)
+    head = _commit(ws, "clean.txt", "nothing secret here\n", "chore: clean")
+    warnings: list[dict] = []
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run",
+                    side_effect=_git_timeout_stub(
+                        subprocess.run, allow=frozenset({"log", "show"}))):
+        result = commit_scan.push_if_clean(
+            ws, base, head, secrets={SYNTHETIC_VALUE: f"env:{SYNTHETIC_NAME}"},
+            remote=_CREDENTIAL_REMOTE, branch=f"br-{SYNTHETIC_VALUE}",
+            warn=warnings.append)
+    assert result == (False, None, None)
+    assert len(warnings) == 1
+    recorded = json.dumps(warnings[0])
+    assert _REMOTE_PASSWORD not in recorded
+    assert SYNTHETIC_VALUE not in recorded
+    assert warnings[0]["command"][:3] == [
+        "git", "push", "https://***@example.invalid/repo.git"]
+    assert warnings[0]["ref"] == head
+
+
+def test_redact_git_args_leaves_credential_free_arguments_unchanged():
+    args = ["push", "origin", "main", "https://example.invalid/r.git",
+            "a1b2c3..d4e5f6"]
+    assert commit_scan.redact_git_args(args) == args
+    assert commit_scan.redact_git_args(
+        ["fetch", "ssh://git@example.invalid/r.git"]) == [
+        "fetch", "ssh://***@example.invalid/r.git"]
+
+
+def test_workspace_head_sha_and_diff_paths_return_none_on_a_timeout(
+        tmp_path):
+    sup, run, workspace = _sup(tmp_path, "timeout-readers")
+    base = _init_repo(workspace)
+    head = _commit(workspace, "a.txt", "a\n", "add a")
+
+    with mock.patch("ralphd.engine.loop.subprocess.run",
+                    side_effect=_git_timeout_stub(subprocess.run)):
+        assert sup._workspace_head_sha() is None
+        assert sup._workspace_diff_paths(base, head) is None
+
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert [(w["subcommand"], w["ref"]) for w in warned] == [
+        ("rev-parse", None), ("diff", f"{base}..{head}")]
+    # the same reads are healthy without the stub: the None above is the
+    # timeout's doing, not a broken fixture.
+    assert sup._workspace_head_sha() == head
+    assert sup._workspace_diff_paths(base, head) == ["a.txt"]
+
+
+def test_the_worker_step_completes_when_the_commit_scan_times_out(
+        tmp_path, live_synthetic_map):
+    sup, run, workspace = _sup(tmp_path, "timeout-step")
+    _init_repo(workspace)
+    real_run = subprocess.run
+    sup.runner = _CommittingWorker(  # type: ignore[assignment]
+        workspace, "notes.md", "nothing secret here\n",
+        "docs: write a note", json.dumps({"verdict": "no_verdict"}))
+    calls: list[list[str]] = []
+    # `rev-parse` (the boundary's head reads) and the worker's own
+    # add/commit succeed; every other git read the engine takes times out.
+    stub = _git_timeout_stub(
+        real_run, allow=frozenset({"rev-parse", "add", "commit"}), calls=calls)
+
+    with mock.patch("ralphd.engine.commit_scan.subprocess.run", side_effect=stub):
+        asyncio.run(sup._step_worker())
+
+    assert sup.runner.calls == 1
+    assert any(c and c[0] == "log" for c in calls), "the scan never ran"
+    warned = _events(run, LoopSupervisor.GIT_TIMEOUT_EVENT)
+    assert [w["subcommand"] for w in warned if w["subcommand"] == "log"]
+    assert _events(run, LoopSupervisor.COMMIT_SECRET_SCAN_EVENT) == []
+    assert sup.run.read_status().get("state") != "failed"

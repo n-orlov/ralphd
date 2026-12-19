@@ -100,7 +100,12 @@ requirement demanded the petition in the first place, not as a free pass.
 
 ## Adjudication
 
-Review adjudicates every open petition as part of its verdict:
+Review adjudicates every open petition as part of its verdict. A plan whose only remaining
+blockers are petitioned tasks nobody has ruled on goes to the final review all the same, and
+review's `verified` is refused on its contract ladder, whatever else it waives, until
+`petition_adjudications` carries a CONFIRMED or REFUTED entry for every petition it was put. A
+ruling that fails the response contract (a `substance` remedy with no `Done when:`/`Cured when:`
+marker, for one) settles nothing: the petition stays outstanding:
 
 - **CONFIRMED** converts that obligation into a disclosed residual for the
   remainder of the run — every later approach inherits the adjudication and
@@ -134,7 +139,13 @@ Review adjudicates every open petition as part of its verdict:
   overlong `cured_when` already gets — and re-asked rather than silently
   truncated. Every dependent of the `petitioned` task the refutation
   just failed is re-pointed onto that task, so the refutation leaves no
-  doomed remainder. A `form` remedy — one that changes no deliverable, only
+  doomed remainder, and the failed task is not itself a dead end while a
+  live remedy cure covers it. A remedy cure that is petitioned in its turn
+  is adjudicated like any petition: REFUTED with another `substance`
+  remedy, it gets the next remedy cure through the same path (an
+  obligation that opens on a different task id is a different obligation,
+  however much text it shares), and only an adjudication that leaves the
+  hold unchanged parks the run. A `form` remedy — one that changes no deliverable, only
   how one is produced — is advice and needs no marker: it fails the
   `petitioned` task like a `substance` remedy does, becomes a debt row, and
   builds no cure task. A REFUTED petition never validates a task; only an

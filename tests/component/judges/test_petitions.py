@@ -2384,3 +2384,63 @@ def test_the_failed_petitioned_tasks_dependents_are_repointed_onto_the_remedy_ta
     assert by_id["44"]["status"] == "failed"
     assert by_id["45"]["dependsOn"] == [inserted[0]]
     assert by_id["13"]["dependsOn"] == ["12"]
+
+
+def test_a_remedy_cures_own_petition_gets_the_next_cure_and_the_original_one_stays_deduplicated():
+    """PRD v0.42 B.2. A remedy cure is titled with the obligation it remedies,
+    so its own petition (`Task cure-1: Task 44: ...`) contains the original
+    obligation as a substring. Gate 6 must not read the first cure's
+    `remedyFor` as the cure for that petition, the suffix must name the cure
+    that was just failed (not task 44), and the ORIGINAL obligation, a repeat
+    adjudication of it, must still collapse onto the one cure it has."""
+    cure_obligation = f"Task cure-1: {REMEDY_OBLIGATION}"
+    tasks = [
+        _remedy_task("44", status="failed"),
+        _remedy_task("cure-1", title=REMEDY_OBLIGATION, status="failed",
+                     origin="review-cure", remedyFor=REMEDY_OBLIGATION),
+    ]
+
+    nxt = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(obligation=cure_obligation)],
+        _filed(cure_obligation), tasks)
+    assert [f["remedy_for"] for f in nxt] == [cure_obligation]
+    assert nxt[0]["petitioned_task_id"] == "cure-1"
+    assert "(petition REFUTED for task cure-1)" in nxt[0]["evidence"]
+
+    assert petitions.refuted_remedy_cure_findings(
+        [_remedy_entry()], _filed(), tasks) == []
+    tasks.append(_remedy_task("cure-2", remedyFor=cure_obligation))
+    assert petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(obligation=cure_obligation)],
+        _filed(cure_obligation), tasks) == []
+
+
+def test_an_obligation_that_opens_on_another_task_is_not_a_settled_one(tmp_path):
+    """The rule behind it, on the open-petition filter too: a ruling on
+    `Task 44: ...` does not retire the petition of `Task cure-1: Task 44: ...`,
+    and wording that names the same task, or no task, still matches fuzzily."""
+    ruled = {petitions._normalize_obligation(REMEDY_OBLIGATION)}
+    assert not petitions._obligation_confirmed(
+        f"Task cure-1: {REMEDY_OBLIGATION}", ruled)
+    assert petitions._obligation_confirmed(REMEDY_OBLIGATION, ruled)
+    assert petitions._obligation_confirmed("Task 44: render the stacked", ruled)
+    assert petitions._obligation_confirmed("render the stacked frame", ruled)
+    assert not petitions._obligation_confirmed(
+        "Task 4: render the stacked frame without clipping", ruled)
+
+
+def test_a_failed_task_is_covered_while_any_link_of_its_remedy_chain_is_live():
+    cure_obligation = f"Task cure-1: {REMEDY_OBLIGATION}"
+    donor = _remedy_task("44", status="failed")
+    first = _remedy_task("cure-1", title=REMEDY_OBLIGATION, status="failed",
+                         origin="review-cure", remedyFor=REMEDY_OBLIGATION)
+    second = _remedy_task("cure-2", title=cure_obligation,
+                          origin="review-cure", remedyFor=cure_obligation)
+    covered = petitions.failed_task_covered_by_remedy
+    assert not covered(donor, [donor])
+    assert covered(donor, [donor, _remedy_task(
+        "cure-1", remedyFor=REMEDY_OBLIGATION)])
+    assert not covered(donor, [donor, first])          # the only cure died
+    assert covered(donor, [donor, first, second])      # the chain lives on
+    assert covered(first, [donor, first, second])
+    assert not covered(first, [donor, first, {**second, "status": "failed"}])

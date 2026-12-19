@@ -100,7 +100,7 @@ full walkthrough and [docs/cli.md](docs/cli.md) is the flag reference.
 
 ```
 approach 1..max_approaches (shared iteration budget)
-  PLANNING  1 iteration   read the PRD, write tasks.json + notes.md
+  PLANNING  1 iteration   read the PRD, propose the plan (the engine writes tasks.json) + notes.md
   WORKER    n iterations  one task at a time (vigilant mode adds a verify pass per task)
   REVIEW    1 iteration   re-check every PRD requirement independently
      verified  -> job succeeds
@@ -108,13 +108,18 @@ approach 1..max_approaches (shared iteration budget)
 budget or approaches exhausted -> job fails (state preserved)
 ```
 
-Run states are `starting`, `running`, `paused`, `finishing` and `exhausted`
-(non-terminal; a paused run waits for the operator, an exhausted run names the
+Run states are `starting`, `running`, `paused`, `awaiting_input`, `finishing` and
+`exhausted` (non-terminal; a paused run waits for the operator's `unpause`, a run
+`awaiting_input` is parked on a question for `ralphctl answer`, an exhausted run names the
 budget it spent -- iterations, time or approaches -- and resumes with a top-up of it),
-then `succeeded`, `failed` or `aborted`. Optional gates: `--peer-plan-review`,
-`--peer-verdict-gate`, `--mid-plan-review`, and `--reflect` for a post-mortem
-iteration. By default a rejection that would archive the approach pauses the run for an
-operator ruling (`ralphctl rule`, or `unpause`). See
+then `succeeded`, `failed` or `aborted`. `ralphctl abort` ends a paused or parked run
+`aborted`, and `ralphctl amend <run> <task> --reopen --file <ruling>` reopens a `failed` or
+`petitioned` task and releases a dead-end or petition-hold park that names it (a park that
+does not name it stays parked). Optional gates:
+`--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review`, and `--reflect` for a
+post-mortem iteration. By default a rejection that would archive the approach parks the run
+in `awaiting_input` for an operator answer (`ralphctl answer`; a bare `unpause` is refused
+there, and a `ralphctl rule` is recorded for the judges but releases nothing). See
 [docs/architecture.md](docs/architecture.md) for the full state model.
 
 ## LLM profiles, harnesses and cost

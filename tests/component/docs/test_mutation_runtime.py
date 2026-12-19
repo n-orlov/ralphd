@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ["pytester"]
+
 REPO = Path(__file__).resolve().parents[3]
 GIB = 2**30
 
@@ -1291,3 +1293,217 @@ def check_a_clean_pass_that_ran_pytest_does_not_read_its_failure_reports_as_the_
         mutation.clean_pass(tmp_path, tmp_path, ["t"], junit, room=nothing,
                             command=_print_and_exit(printed, 1, evidence=""))
     assert raised.value.errno == errno.ENOSPC
+
+
+# --- C.3 stage 1: a real ENOSPC is read from the exceptions pytest was handed, under every shape and exit status ---
+
+_FULL_DISK = '''\
+import errno
+import os
+
+import pytest
+
+
+def _full():
+    return OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), "state.json")
+
+
+class SnapshotPublishError(Exception):
+    pass
+
+
+def _published_over_a_full_disk():
+    try:
+        raise _full()
+    except OSError as exc:
+        raise SnapshotPublishError("publish failed") from exc
+'''
+_ENOSPC_SHAPES = {
+    "direct": ("def test_t():\n    raise _full()\n", 1),
+    "chained": ("def test_t():\n    _published_over_a_full_disk()\n", 1),
+    "grouped": ("def test_t():\n    raise ExceptionGroup('teardown', [ValueError('x'), _full()])\n", 1),
+    # the marker names the domain exception, so pytest reports the test as expected to fail and exits 0
+    "xfail-chained": ("@pytest.mark.xfail(raises=SnapshotPublishError)\n"
+                      "def test_t():\n    _published_over_a_full_disk()\n", 0),
+}
+
+
+def _pytest_run(pytester, monkeypatch, body: str) -> tuple[int, str]:
+    """(pytest's exit status, the evidence file its failure-evidence plugin wrote) for a planted test module, run
+    in-process as the mutation job runs its tests (the plugin the clean pass and a mutant run load)."""
+    evidence = pytester.path / "evidence.jsonl"
+    monkeypatch.setenv(mutation.EVIDENCE_ENV, str(evidence))
+    pytester.syspathinsert(mutation.PLUGIN_DIR)
+    pytester.makepyfile(test_planted=_FULL_DISK + "\n\n" + body)
+    result = pytester.runpytest_inprocess("-p", mutation.EVIDENCE_PLUGIN, "-p", "no:cacheprovider", "-p", "no:randomly",
+                                          "-p", "no:xdist")
+    monkeypatch.delenv(mutation.EVIDENCE_ENV)
+    return int(result.ret), evidence.read_text()
+
+
+@pytest.mark.parametrize("path", ["run_mutant", "clean_pass"])
+@pytest.mark.parametrize("shape", sorted(_ENOSPC_SHAPES))
+def test_a_real_enospc_is_infrastructure_whatever_its_shape_or_pytests_exit_status(
+        shape, path, pytester, monkeypatch, tmp_path):
+    """The machine's ENOSPC, raised directly, chained under a domain exception, inside an exception group, and under a
+    domain exception an xfail marker names (pytest exits 0), is infrastructure through the mutant run and through the
+    clean pass: never a survivor or a kill of the mutant, and never a suite that is not clean."""
+    import errno
+
+    body, expected_exit = _ENOSPC_SHAPES[shape]
+    code, evidence = _pytest_run(pytester, monkeypatch, body)
+    assert code == expected_exit  # the xfail case is the one whose exit status says nothing is wrong
+    assert mutation.typed_environment_error(Path(pytester.path) / "evidence.jsonl") == errno.ENOSPC
+    command = _print_and_exit("", code, evidence=evidence)
+    work = tmp_path / "work"
+    work.mkdir()
+    if path == "run_mutant":
+        run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=command, room=lambda where: 100 * GIB)
+        assert (run.status, run.environment) == ("infrastructure", errno.ENOSPC)
+        assert run.status not in ("survived", "killed")
+    else:
+        with pytest.raises(OSError) as raised:
+            mutation.clean_pass(work, work, ["t"], work / "junit.xml", command=command, room=lambda where: 100 * GIB)
+        assert raised.value.errno == errno.ENOSPC
+
+
+def test_the_infrastructure_exit_and_the_assertion_exit_of_a_clean_pass_stay_distinct(pytester, monkeypatch, tmp_path):
+    """A clean pass over a real ENOSPC raises an OSError (the shard exits 75); one over a failing assertion that only
+    quotes the words raises CleanPassFailed (exit 3), which is no OSError; an xfail-matched assertion is neither."""
+    import errno
+
+    quote = f"def test_t():\n    assert False, 'OSError: [Errno 28] {os.strerror(errno.ENOSPC)}'\n"
+    code, evidence = _pytest_run(pytester, monkeypatch, quote)
+    assert code == 1
+    assert mutation.INFRASTRUCTURE_EXIT == 75 and mutation.CLEAN_PASS_FAILED_EXIT == 3
+    assert not issubclass(mutation.CleanPassFailed, OSError)
+    work = tmp_path / "work"
+    work.mkdir()
+    junit = work / "junit.xml"
+    junit.write_text('<testsuite><testcase classname="t" name="test_t"><failure message="AssertionError: quoted">'
+                     "</failure></testcase></testsuite>")
+    with pytest.raises(mutation.CleanPassFailed):
+        mutation.clean_pass(work, work, ["t"], junit, command=_print_and_exit("", code, evidence=evidence),
+                            room=lambda where: 100 * GIB)
+    run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=_print_and_exit("", code, evidence=evidence),
+                              room=lambda where: 100 * GIB)
+    assert run.status == "killed"
+    # the same quote under an xfail marker that matches it: pytest exits 0 and the mutant survives, as before
+    marked = ("@pytest.mark.xfail(raises=AssertionError)\n" + quote)
+    code, evidence = _pytest_run(pytester, monkeypatch, marked)
+    assert code == 0
+    run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=_print_and_exit("", code, evidence=evidence),
+                              room=lambda where: 100 * GIB)
+    assert run.status == "survived"
+
+
+# --- C.3 stage 2: an assertion that only quotes the ENOSPC line is a test failure under every --tb format ---
+
+_QUOTED = "OSError: [Errno 28] No space left on device"
+_QUOTE_PLACES = {
+    "on the first line": f"raise AssertionError({_QUOTED!r})",
+    "indented": f"raise AssertionError('    ' + {_QUOTED!r})",
+    "across several lines": f"raise AssertionError('transcript:\\nstep 1 ok\\n  ' + {_QUOTED!r} + '\\nstep 3 skipped')",
+}
+_TRACEBACK_FORMATS = ("line", "short", "no")
+
+
+def _quoting_run(pytester, monkeypatch, place: str, tb: str) -> tuple[int, str, str]:
+    """(pytest's exit status, its printed output, the evidence its plugin wrote) for a planted test whose assertion
+    only quotes the ENOSPC line, run in-process under PYTEST_ADDOPTS=--tb=<tb> as a CI job sets it. The run is in
+    pytest's CI mode (as on Jenkins, where BUILD_NUMBER is set), whatever host runs this test: its short test summary
+    then prints the whole assertion message, so even --tb=no quotes the line there."""
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"--tb={tb}")
+    monkeypatch.setenv("CI", "true")
+    evidence = pytester.path / "evidence.jsonl"
+    monkeypatch.setenv(mutation.EVIDENCE_ENV, str(evidence))
+    pytester.syspathinsert(mutation.PLUGIN_DIR)
+    pytester.makepyfile(test_planted=f"def test_t():\n    {_QUOTE_PLACES[place]}\n")
+    result = pytester.runpytest_inprocess("-p", mutation.EVIDENCE_PLUGIN, "-p", "no:cacheprovider", "-p", "no:randomly",
+                                          "-p", "no:xdist")
+    monkeypatch.delenv(mutation.EVIDENCE_ENV)
+    return int(result.ret), result.stdout.str(), evidence.read_text()
+
+
+@pytest.mark.parametrize("path", ["run_mutant", "clean_pass"])
+@pytest.mark.parametrize("tb", _TRACEBACK_FORMATS)
+@pytest.mark.parametrize("place", sorted(_QUOTE_PLACES))
+def test_an_assertion_that_only_quotes_the_enospc_line_is_a_test_failure_under_every_traceback_format(
+        place, tb, path, pytester, monkeypatch, tmp_path):
+    """The quoted line is in the printed report (the first line, indented, across several lines): in the failure's
+    traceback under --tb=line and --tb=short, and under --tb=no only in the short test summary. Either way the run
+    failed by an assertion: a kill of the mutant, a clean pass that is not clean (CleanPassFailed, the shard's
+    exit 3), never infrastructure (an OSError, the shard's exit 75)."""
+    code, printed, evidence = _quoting_run(pytester, monkeypatch, place, tb)
+    assert code == 1
+    report, _, summary = printed.partition("short test summary info")
+    assert _QUOTED in summary  # pytest's CI-mode summary quotes the whole message, whatever --tb says
+    assert (_QUOTED in report) == (tb != "no")  # and the traceback quotes it wherever pytest prints one
+    assert mutation.typed_environment_error(Path(pytester.path) / "evidence.jsonl") is None
+    command = _print_and_exit(printed, code, evidence=evidence)
+    work = tmp_path / "work"
+    work.mkdir()
+    if path == "run_mutant":
+        run = mutation.run_mutant(work, work, "m.x_f__mutmut_1", ["t"], command=command, room=lambda where: 100 * GIB)
+        assert (run.status, run.environment) == ("killed", None)
+    else:
+        junit = work / "junit.xml"
+        junit.write_text('<testsuite><testcase classname="t" name="test_t"><failure message="AssertionError">'
+                         "</failure></testcase></testsuite>")
+        with pytest.raises(mutation.CleanPassFailed) as failed:
+            mutation.clean_pass(work, work, ["t"], junit, command=command, room=lambda where: 100 * GIB)
+        assert not isinstance(failed.value, OSError)
+
+
+def test_a_mutants_suspicious_outcome_stays_distinct_from_killed_beside_a_quoted_enospc(pytester, monkeypatch, tmp_path):
+    """Two mutants in one shard: one whose test really hit ENOSPC (suspicious, left out of the score, listed as
+    infrastructure) and one whose assertion only quotes the line (killed, scored): the quote never turns into the
+    machine's failure, and the machine's failure is never a kill."""
+    import errno
+
+    real_code, real_printed, real_evidence = _pytest_run_printed(pytester, monkeypatch, "def test_t():\n    raise _full()\n")
+    quote_code, quote_printed, quote_evidence = _quoting_run(pytester, monkeypatch, "on the first line", "short")
+    assert (real_code, quote_code) == (1, 1)
+    runs = {1: (real_printed, real_code, real_evidence), 2: (quote_printed, quote_code, quote_evidence)}
+    script = ("import os, sys\nn = int(os.environ['MUTANT_UNDER_TEST'].rpartition('_')[2])\n"
+              f"text, code, evidence = {runs!r}[n]\n"
+              "open(os.environ['RALPHD_FAILURE_EVIDENCE'], 'w').write(evidence)\nsys.stdout.write(text); sys.exit(code)\n")
+    out = _area(tmp_path, 2)
+
+    def runner(*args, command, **kwargs):
+        return mutation.run_mutant(*args, command=lambda tests: [sys.executable, "-c", script],
+                                   room=lambda where: 100 * GIB, **kwargs)
+
+    result = _quiet_shard(tmp_path, out, 2, runner=runner)
+    outcomes = {m["id"].rpartition("_")[2]: m["outcome"] for m in result["mutants"]}
+    assert outcomes == {"1": "suspicious", "2": "killed"}
+    assert outcomes["1"] != outcomes["2"]
+    assert result["infrastructure"] == ["ralphd.engine.pricing.x_cost__mutmut_1"]
+    merged = mutation.merge_results([result])
+    assert (merged["killed"], merged["suspicious"]) == (1, 1)
+
+
+def _pytest_run_printed(pytester, monkeypatch, body: str) -> tuple[int, str, str]:
+    """`_pytest_run`, with the report pytest printed as well."""
+    evidence = pytester.path / "evidence.jsonl"
+    monkeypatch.setenv(mutation.EVIDENCE_ENV, str(evidence))
+    pytester.syspathinsert(mutation.PLUGIN_DIR)
+    pytester.makepyfile(test_planted=_FULL_DISK + "\n\n" + body)
+    result = pytester.runpytest_inprocess("-p", mutation.EVIDENCE_PLUGIN, "-p", "no:cacheprovider", "-p", "no:randomly",
+                                          "-p", "no:xdist")
+    monkeypatch.delenv(mutation.EVIDENCE_ENV)
+    return int(result.ret), result.stdout.str(), evidence.read_text()
+
+
+def test_the_text_reading_of_a_tb_line_report_takes_the_exception_line_and_not_a_messages_later_lines():
+    """With no evidence file the report's text is all there is. `--tb=line` prints no per-test header: the message's
+    later lines are the test's, and only the first `E` line names what was raised."""
+    quoted = ("=== FAILURES ===\nE   AssertionError: transcript:\nstep 1 ok\n  " + _QUOTED + "\n"
+              "/w/test_x.py:2: AssertionError: transcript:\n=== short test summary info ===\n"
+              "FAILED test_x.py::test_t - AssertionError: transcript:\n1 failed in 0.1s\n")
+    raised = ("=== FAILURES ===\nE   " + _QUOTED + ": 'state.json'\n/w/test_x.py:3: " + _QUOTED + ": 'state.json'\n"
+              "=== short test summary info ===\nFAILED test_x.py::test_t - " + _QUOTED + "\n1 failed in 0.1s\n")
+    assert mutation.environment_error(quoted) is None
+    assert mutation.environment_error(raised) == 28
+    # what a program printed after the reports still counts
+    assert mutation.environment_error(quoted + "dd: error writing 'x': No space left on device\n") == 28

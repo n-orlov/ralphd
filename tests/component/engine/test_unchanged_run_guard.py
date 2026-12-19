@@ -34,7 +34,7 @@ GOLDEN = (Path(__file__).parent.parent.parent / "fixtures"
           / "unchanged_run_040" / "trace.json")
 
 # keys whose values differ between two runs of the same scenario
-VOLATILE = {"id", "ts", "engineVersion", "waitedS"}
+VOLATILE = {"id", "ts", "tsEpoch", "engineVersion", "waitedS"}
 STAMPS = {"until", "deadlineAt", "sleptUntil"}
 STATUS_KEYS = ("state", "phase", "verdict", "reason", "pauseReason",
                "approach", "iteration", "iterationsUsed")

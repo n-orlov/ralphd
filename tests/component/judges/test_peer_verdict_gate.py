@@ -989,3 +989,74 @@ def test_the_gate_cure_pass_edge_is_declared_only_under_the_peer_delta():
         # v0.41 A: an unreachable plan is a dead end, never judged.
         assert by_guard["unreachable_not_reviewed"] == "worker"
         assert len(edges) == 7
+
+
+# ---------------------------------------------------------------------------
+# A.1: the built verdict_gate prompt asks for `cured_when` in review's words,
+# for the final gate and the phase-scoped gate alike.
+# ---------------------------------------------------------------------------
+
+_REVIEW_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "review.md"
+
+# Phrases `review.md` uses to ask for `cured_when` and to give its example;
+# each must be in the built gate prompt in the same words.
+_CURED_WHEN_PHRASES = (
+    "A curable finding is a specification, not a description.",
+    "the finding also carries `cured_when` (required in that case)",
+    "the text `insert_cure_tasks` uses as the cure task's own `successCriteria`",
+    "so it must already read like a criterion rather than like a complaint",
+    "**File the rule, not the example.**",
+    'as the finding\'s `cured_when` (for example "a named settle reads only '
+    'the named session\'s own status cell", not "probe X fails with input Y")',
+    "When several of your probes fail for the same broken rule, that is "
+    "**one** finding with several examples in its `evidence`",
+)
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _assert_asks_for_cured_when(prompt: str):
+    review = _squash(_REVIEW_PROMPT.read_text())
+    built = _squash(prompt)
+    for phrase in _CURED_WHEN_PHRASES:
+        assert _squash(phrase) in review, f"review.md lost: {phrase}"
+        assert _squash(phrase) in built, f"the gate prompt lacks: {phrase}"
+    assert "curable blocking finding you file without `cured_when`" in built
+
+
+def test_the_built_final_gate_prompt_asks_for_cured_when(tmp_path):
+    seen: list[str] = []
+
+    def hat(sup, prompt=""):
+        seen.append(prompt)
+        return _verdict_gate_approves(sup, prompt)
+
+    RunDir(root=tmp_path / "run").update_status(state="starting")
+    sup = _supervisor(tmp_path / "run", {"verdict_gate": [hat]},
+                      peer_verdict_gate=True)
+    asyncio.run(sup._dispatch_verdict_gate())
+    (prompt,) = seen
+    assert "Peer verdict gate" in prompt
+    _assert_asks_for_cured_when(prompt)
+
+
+def test_the_built_phase_gate_prompt_asks_for_cured_when(tmp_path):
+    from tests.component.judges.test_phase_gate_cure import (
+        _seeded_sup, _verified)
+    seen: list[str] = []
+
+    def hat(sup, prompt=""):
+        seen.append(prompt)
+        return _verdict_gate_approves(sup, prompt)
+
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "run" / "prd.md").write_text("# PRD\n")
+    sup = _seeded_sup(tmp_path, {"review": [_verified],
+                                 "verdict_gate": [hat]},
+                      peer_verdict_gate=True)
+    asyncio.run(sup._run_phase_review("one"))
+    (prompt,) = seen
+    assert "## Phase review" in prompt
+    _assert_asks_for_cured_when(prompt)

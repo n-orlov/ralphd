@@ -1025,7 +1025,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         # three reach `LoopSupervisor.answer`. Body (all optional):
         # `{"waive": ["F1"], "accept": ["F2"], "cureRounds": 1,
         #   "approaches": 1, "note": "...", "name": "slug"}`; a `secret`
-        # question takes `{"secretHandled": true}` alone (C.5).
+        # question takes `{"secretHandled": true}` (C.5), optionally with
+        # `note`/`name`, recorded as a ruling (v0.42 B.5).
         if finished():
             raise problem(409, "job finished", "there is nothing to answer")
         body = body or {}
@@ -1038,6 +1039,19 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                 secret_handled=bool(body.get("secretHandled")))
         except AnswerRefused as exc:
             raise problem(exc.status, "answer refused", exc.message)
+
+    @app.post("/reopen")
+    async def reopen():
+        # v0.42 B.3: `ralphctl amend --reopen` records the ruling on the
+        # host, then rings this route so a parked run wakes at once. It
+        # applies every recorded `--reopen` ruling not yet decided on
+        # (`LoopSupervisor.apply_operator_reopen_rulings`: a failed or
+        # petitioned task goes to `pending`, the dead-end or petition-hold
+        # park it caused is released). Idempotent; nothing to apply is a 200
+        # with an empty list.
+        if finished():
+            raise problem(409, "job finished", "there is nothing to reopen")
+        return {"decided": loop.apply_operator_reopen_rulings()}
 
     @app.post("/resume")
     async def resume():

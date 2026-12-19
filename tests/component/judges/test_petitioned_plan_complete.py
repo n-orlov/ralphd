@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import petitions
 from ralphd.engine import state
 from ralphd.engine.config import JobConfig
@@ -186,15 +188,24 @@ def test_a_refuted_then_failed_task_still_blocks_plan_complete(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_an_unadjudicated_petitioned_task_blocks_plan_complete(tmp_path):
+def test_an_unadjudicated_petitioned_task_alone_sends_the_plan_to_review(tmp_path):
+    """PRD v0.42 requirement B.1 replaces the old completion refusal (the
+    former `test_an_unadjudicated_petitioned_task_blocks_plan_complete`): a
+    claim on a plan whose only blocker is an unruled petition is accepted and
+    the plan goes to final review, where the petition is ruled on. Any OTHER
+    outstanding task still refuses it, and the petition stays outstanding for
+    completion until a ruling settles it."""
     sup = _supervisor(tmp_path / "run")
     doc = {"version": 1, "tasks": [_task()]}
 
-    errors = sup._apply_worker_plan_complete_report(None, None, doc)
+    assert sup._apply_worker_plan_complete_report(None, None, doc) == []
+    assert [t["id"] for t in sup._leftover_petitions(doc)] == [TASK_ID]
 
-    assert errors
-    assert TASK_ID in errors[0]
-    assert "petitioned" in errors[0]
+    doc["tasks"].append({"id": "009", "title": "still to do",
+                         "status": "pending", "successCriteria": "x"})
+    errors = sup._apply_worker_plan_complete_report(None, None, doc)
+    assert errors and "009" in errors[0]
+    assert TASK_ID not in errors[0]
 
 
 def test_an_unadjudicated_petitioned_task_is_outstanding(tmp_path):
@@ -228,3 +239,94 @@ def test_a_tampered_adjudication_record_is_treated_as_no_confirmation(tmp_path):
     doc = sup.run.read_tasks()
     outstanding = sup._outstanding_for_completion(doc)
     assert [t["id"] for t in outstanding] == [TASK_ID]
+
+
+# ---------------------------------------------------------------------------
+# 4. the built worker prompt states the rule (PRD v0.42 requirement B.1)
+# ---------------------------------------------------------------------------
+
+
+def test_the_built_worker_prompt_says_leftover_petitions_go_to_final_review(tmp_path):
+    """The prompt built for an iteration with NOTHING assigned (the case
+    `plan_complete` is claimed in) says, in its `plan_complete` passage, that a
+    plan whose only blockers are leftover petitions goes to final review for a
+    ruling and is not failed by the stagnation guard."""
+    sup = _supervisor(tmp_path / "run")
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+
+    assert "No task is currently selectable" in prompt
+    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
+    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
+    assert "ONLY remaining blockers are petitioned tasks" in passage
+    assert "goes to final review for a ruling" in passage
+    assert "never failed as a stalled approach" in passage
+    assert "stagnation guard" in passage
+    # the passage sits in the completion-signal section, after `plan_complete`
+    head = prompt.split("**Leftover petitions go to final review.**", 1)[0]
+    assert '{"verdict": "plan_complete"}' in head
+
+
+def test_the_built_worker_prompt_says_a_superseded_petition_is_skipped_by_the_engine(
+        tmp_path):
+    """The `plan_complete` passage of the prompt built for an iteration with
+    nothing assigned says the engine skips a petition a validated task
+    supersedes (recording that task, re-pointing the dependents) and that
+    otherwise only the operator exits apply."""
+    sup = _supervisor(tmp_path / "run")
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+
+    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
+    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
+    assert "A petition that a `validated` task supersedes" in passage
+    assert "is skipped by the engine" in passage
+    assert "re-points the petitioned task's dependents" in passage
+    assert "Without such a validated successor, only the operator exits apply" in passage
+    for exit_ in ("amend --waive", "amend --status validated|skipped",
+                  "amend --reopen"):
+        assert exit_ in passage
+
+
+def _plan_complete_passage(sup: LoopSupervisor) -> str:
+    prompt = " ".join(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(None)).split())
+    assert "No task is currently selectable" in prompt
+    passage = prompt.split("## Completion signal", 1)[1]
+    return passage.split("**A refused `plan_complete` is work", 1)[0]
+
+
+@pytest.mark.parametrize("status", state.TASK_COMPLETION_NONBLOCKING_STATUSES)
+def test_the_built_worker_prompt_says_a_nonblocking_status_does_not_refuse_plan_complete(
+        tmp_path, status):
+    """The prompt built for an iteration with nothing assigned tells the
+    worker the same thing the engine does: a task in a nonblocking status
+    (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) does not refuse a
+    `plan_complete` claim, alone or beside a leftover petition. The engine
+    half is checked on the same plan, so the prompt can never again tell a
+    worker to withhold a claim the engine accepts."""
+    sup = _supervisor(tmp_path / "run")
+    passage = _plan_complete_passage(sup)
+
+    assert f"A task at `{status}`" in passage or f"a `{status}` task" in passage
+    assert "do not refuse the claim either" in passage
+    assert "or one of the nonblocking statuses below" in passage
+    assert "(an unsettled `petitioned` task alone excepted" not in passage
+    assert "An unsettled `petitioned` task does not block it either" in passage
+
+    done = {"id": "001", "title": "done", "status": "validated",
+            "successCriteria": "x"}
+    waiting = {"id": "003", "title": "nonblocking", "status": status,
+               "successCriteria": "x"}
+    assert sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, waiting]}) == []
+    petitioned = _task(id_="002")
+    assert sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, petitioned, waiting]}) == []
+    # control: a pending task still refuses the claim, as the passage says
+    pending = {"id": "004", "title": "to do", "status": "pending",
+               "successCriteria": "x"}
+    errors = sup._apply_worker_plan_complete_report(
+        None, None, {"version": 1, "tasks": [done, petitioned, waiting, pending]})
+    assert errors and "004" in errors[0]
+    assert "is not `completed`/`validated`/`skipped`, is refused" in passage

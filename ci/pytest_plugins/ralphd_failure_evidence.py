@@ -6,12 +6,17 @@ plugin writes, for every failed test, setup or collection, one JSON line naming 
 every exception it chains to (`__cause__`, `__context__`, the members of an exception group): the type, and for an
 `OSError` its errno and its `strerror`. `ci/mutation.py` (`typed_environment_error`) decides from those lines, in
 the file `RALPHD_FAILURE_EVIDENCE` names. The file is created when the session starts, so its absence says the
-child died before pytest ran. Standard library only: it runs inside the tree under test.
+child died before pytest ran. A failure an `xfail` marker matches is recorded too: pytest never offers it to
+`pytest_exception_interact` and ends the run with exit status 0, so the machine's own failure under a domain
+exception the marker names would otherwise leave no trace. Standard library and pytest only: it runs inside the
+tree under test.
 """
 from __future__ import annotations
 
 import json
 import os
+
+import pytest
 
 
 def _members(exc):
@@ -54,7 +59,7 @@ def pytest_sessionstart(session):
         open(path, "w").close()
 
 
-def pytest_exception_interact(node, call, report):
+def _record(report, call):
     path = _path()
     if not path or call.excinfo is None:
         return
@@ -62,3 +67,17 @@ def pytest_exception_interact(node, call, report):
             "exceptions": [_describe(exc) for exc in _chain(call.excinfo.value)]}
     with open(path, "a") as out:
         out.write(json.dumps(line, default=str) + "\n")
+
+
+def pytest_exception_interact(node, call, report):
+    _record(report, call)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    """The exception behind an xfail-matched outcome (`wasxfail`): pytest's xfail handling turns the failure into a
+    skipped report, and `pytest_exception_interact` is never called for it. Every other failure is recorded there."""
+    report = yield
+    if getattr(report, "wasxfail", None) is not None:
+        _record(report, call)
+    return report

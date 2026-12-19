@@ -36,7 +36,7 @@ The loop has three phase types drawing on one shared **iteration budget**
 ```
 job start
   └─ approach 1..max_approaches (shared budget):
-       ├─ PLANNING   (1 iteration)  read PRD → write tasks.json + notes.md
+       ├─ PLANNING   (1 iteration)  read PRD → propose the plan (engine writes tasks.json) + notes.md
        ├─ WORKER     (n iterations) execute tasks one at a time until a
        │                            "plan_complete" verdict is honoured
        │    └─ [vigilant mode] VERIFY after each newly completed task;
@@ -62,13 +62,19 @@ Design invariants:
 - **Fresh context per iteration.** Each iteration is a new `pi` process; continuity
   flows exclusively through state files (below). This bounds context growth and makes
   every iteration resumable and interruptible.
-- **`tasks.json` is the source of truth.** The engine's own writes to it
-  (fingerprints, validation notes, approach archiving) are atomic (write-temp +
-  rename), so killing an iteration mid-flight loses at most that iteration's
-  uncommitted reasoning, never task state. The *agent* writes it too, and its
-  writes are not atomic — which is why every reader goes through one hardened
-  read path (§3, "Reading `tasks.json`: unknown is not zero") instead of
-  assuming it can never catch a half-written file.
+- **The engine-owned protected plan is the source of truth; `tasks.json` is its
+  view.** The plan's authoritative record is the protected, root-owned copy
+  (SPEC.md §5.1.1) and the run directory's `tasks.json` is the view the engine
+  generates from it. The engine is the only writer: `RunDir.write_tasks`
+  replaces the record and then the view atomically (write-temp + rename), so
+  killing an iteration mid-flight loses at most that iteration's uncommitted
+  reasoning, never task state. No agent writes the plan. A direct edit of the
+  view is reported as `plan.external_edit_refused` and the view is restored
+  from the record on the next plan write; `ralphctl steer` and
+  `ralphctl amend --reopen` are the supported ways to change a plan. Readers of
+  the view still go through one hardened read path (§3, "Reading `tasks.json`:
+  unknown is not zero") instead of assuming it can never catch a half-written
+  file.
 - **The whole-plan claim is a contract verdict, not a bare sentinel** (v0.14
   requirement O, #100 -- the retired `<promise>COMPLETE</promise>` marker's
   successor). `worker`'s reply is parsed the same JSON-contract way `verify`
@@ -81,8 +87,14 @@ Design invariants:
   anywhere else is logged as "mentioned but did not end with it".
   And a `"plan_complete"` verdict, valid only when no task was assigned this
   iteration, is honoured only after the engine has cross-checked the plan it
-  just re-read: any task not `completed`/`skipped` refuses it and the worker loop
-  keeps going (SPEC §4.3). Narration never decides; the record does.
+  just re-read: any task not `completed`/`validated`/`skipped` refuses it and
+  the worker loop keeps going (SPEC §4.3). An `awaiting-validation` task or a
+  `superseded` forced-split parent (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`)
+  does not count as done but does not refuse the claim either, and a plan
+  whose only blockers are unsettled `petitioned` tasks goes to final review
+  for a ruling (the
+  stagnation guard hands it over the same way, and review cannot say VERIFIED
+  without a disposition of every one). Narration never decides; the record does.
 - **One task per worker iteration.** Checkpointing, steering application, and
   vigilant verification all key off iteration boundaries; a worker that batches
   several tasks into one iteration silently bypasses all three. The worker
@@ -236,8 +248,8 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 
 Guards whose declared condition is wider than their name (`transitions.GUARD_CONDITION_NOTES`, rendered here so the table states it instead of a reader inferring it):
 
-- `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
-- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2): the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one on the same approach ends the run `failed` with `ending: unschedulable_task_graph`.
+- `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, once the dead-end resolver (v0.41 C, `dead_end: resolve`, once per episode) neither repaired the plan nor escalated it to the dead-end park, or at once under `pause`; never on a plan finished but for unsettled petitions, whose first no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
+- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2), once the dead-end resolver (v0.41 C, `dead_end: resolve`) made no task selectable and did not escalate it to the dead-end park: the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one on the same approach ends the run `failed` with `ending: unschedulable_task_graph`.
 
 <!-- END GENERATED TRANSITION TABLE -->
 
@@ -513,7 +525,12 @@ stateDiagram-v2
 **Stagnation replans on every approach through one declared edge (v0.36
 requirement F.1).** `worker --> replan : stagnation_exhausted` in the
 step-state table and diagram above is the only stagnation edge: a stalled
-approach is archived and replanned on approach + 1 whether or not it
+approach whose no-progress guard the resolver did not resume (no productive
+plan edit under `dead_end: resolve`, once per episode) and did not escalate to
+the dead-end park (`inputQuestion.kind: "dead_end"`, nothing archived), or any
+stalled approach under `pause`, is archived and replanned on approach + 1. A plan finished but for unsettled petitions
+never takes it: its first no-progress pass routes to final review for a ruling
+on the same approach (v0.42 B.1). The edge is taken whether or not the approach
 progressed (a workspace commit somewhere in the approach, or a `superseded`
 task left behind by a forced split), and a `superseded` parent's own split
 child spending its `progressBudget` a second time takes the same edge instead
@@ -699,8 +716,10 @@ Because the verified-task record survives the crash (it's just a file in the run
 dir, read fresh on every check) and is checked against every currently-`completed`
 task -- not only ones that changed status inside this process -- a resumed engine
 always still catches and runs the pending verify iteration for such a task before
-the job can reach a terminal verdict. The record is purely a derived cache, never
-edited by the agent (unlike `tasks.json`) and rebuildable in principle by rescanning
+the job can reach a terminal verdict. The record is purely a derived cache that only the engine
+writes -- as with `tasks.json`, whose protected record and view `RunDir.write_tasks`
+owns and whose hand-edited view is reported (`plan.external_edit_refused`) and
+overwritten -- and rebuildable in principle by rescanning
 iteration `meta.json` files for `verifyOutcome: "pass"`.
 
 **The quiet gate is a warning (task 026, #29's carried-forward suggestion).** The
@@ -821,7 +840,9 @@ The vocabulary matters because of what a `failed` task used to do to a run:
 `worker.md`'s completion signal recognises only `completed` and `skipped`, so no
 whole-plan completion claim was ever legitimate again, the run never reached
 review, and the stagnation guard eventually replanned the wave against a
-finished repo -- escapable only by an operator hand-editing `tasks.json`. The
+finished repo -- with no supported way out for the operator (a hand edit of
+`tasks.json` is refused and restored (`plan.external_edit_refused`, §12a);
+`amend --reopen`, `--status` and `--waive` are the supported exits). The
 worker gets exactly one iteration to apply one of its two honest resolutions
 (carve the residual gap into a new task, or relabel `skipped` without claiming
 the criteria were met -- both change `tasks.json`, so both reset the stagnation
@@ -1774,7 +1795,7 @@ container and lets the CLI read state even when the container is dead.
 │                       #   workspace path(s), network, resolved image
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
-├── tasks.json          # task state (source of truth)
+├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
 ├── .tasks-last-good.json # fallback copy, written ONLY when a read of tasks.json fails
 ├── notes.md            # agent handoff notes, ≤50 lines enforced by prompt
 ├── standing-rules.md   # harness-pinned copy of notes.md's "## Standing rules" block (task 107)
@@ -1782,7 +1803,7 @@ container and lets the CLI read state even when the container is dead.
 ├── review-findings.json # the same findings, structured (severity/curable/clause/evidence, task 001, #110)
 ├── review-verdict-early.json # review's own early-verdict checkpoint (task 025, requirement H.1/H.4, #264): {approach, verdict, reason (capped), findingsPath, recordedAt}, written atomically the moment review calls the `record-verdict` tool, replaced (never appended) on refinement
 ├── verdict-gate-findings.md # the peer verdict gate's own free-markdown findings, when it rejects (task 019, requirement D.4, #125)
-├── verdict-gate-findings.json # the same findings, structured, the sidecar `verdict_gate_findings_json_file` points at
+├── verdict-gate-findings.json # the same findings, structured, the sidecar `verdict_gate_findings_json_file` points at; every curable blocking finding carries `cured_when` (v0.42 A.1)
 ├── petition-adjudications.json # run-scope CONFIRMED impossibility-petition adjudications, survives _archive_approach (task 011, #112)
 ├── petitions.md        # RUN-scope impossibility-petition filings/adjudications, never the workspace tree (task 065, requirement N.6, #150)
 ├── approach-metadata.json # engine-owned per-approach judge verdicts (review/verdictGate, explicit blocking+residual arrays), written when the judge runs, survives _archive_approach (task 035, requirement B.1)
@@ -1833,8 +1854,11 @@ container and lets the CLI read state even when the container is dead.
 `dependsOn` (list of task ids) and `priority` (number, higher = more
 important) are OPTIONAL per task, added by the planner only when the plan
 genuinely needs cross-task ordering or prioritisation (see
-`prompts/planning.md`). The worker's pick rule (`prompts/worker.md`): among
-`pending` tasks whose `dependsOn` are all `completed`, pick the highest
+`prompts/planning.md`). The pick rule, applied by the harness before each worker
+iteration (`engine.scheduler.select_next_task`; `prompts/worker.md` names the
+assigned task): `validation-failed` first, then `in-progress`, then among
+`pending` tasks whose `dependsOn` are all satisfied (`completed`, `validated`,
+`superseded`, or a settled `petitioned` task), pick the highest
 `priority` (missing = 0), ties broken by list order; a task blocked by a
 `failed`/`skipped` dependency (directly or transitively, through another
 merely-blocked task) is never silently ground against, but the worker does
@@ -1844,16 +1868,14 @@ dependent `blocked` on every surface (`ralphctl tasks`, the hub, and
 `GET /tasks`'/`GET /status`'s own `taskBlockedBy` map / `blocked` count)
 the moment the dependency reaches `failed`/`skipped`. With no
 `dependsOn`/`priority` fields anywhere in the plan this is identical to
-plain sequential list-order picking. This pick rule lives entirely in the
-phase prompts (the engine does not parse or enforce it in code) — it is the
-agent reading `tasks.json` and the prompt's instructions, same as task
-selection always has been; the `blocked` DERIVATION, unlike the pick rule
-itself, is engine code (`engine/state.py`), not prompt text.
+plain sequential list-order picking. Both the pick rule and the `blocked`
+derivation are engine code (`engine/scheduler.py`, `engine/state.py`), not
+prompt text: the worker never picks a task from `tasks.json` itself.
 
 A task may also carry `orderingOnly` (GH #209 defect 3), a planner-declared
 subset of its own `dependsOn` ids that are pure ORDERING edges -- sequencing
 alone, producing none of the evidence that task's `successCriteria` reports
-on. It changes no scheduling whatsoever, but unlike the pick rule above it
+on. It changes no scheduling whatsoever, but, like the pick rule above, it
 IS engine-read, at both ends: refused at ingestion when it is not an array
 or when an entry names an id the task does not depend on
 (`plan_ingestion.validate_proposal_shape`/`lint_proposal` — a bad entry
@@ -1866,9 +1888,18 @@ exactly as one written before it existed.
 
 ### Reading `tasks.json`: unknown is not zero (task 002, #15)
 
-`tasks.json` is written by the **agent** (`pi`, per `prompts/worker.md`), never
-by the engine, so no reader may assume an atomic write: a poll landing inside
-the agent's rewrite window reads a truncated file. Turning that
+When this reader was written the agent (`pi`) rewrote `tasks.json` in place,
+and a poll landing inside that rewrite read a truncated file. Today the engine
+is the plan's only writer: `RunDir.write_tasks` atomically replaces the
+protected authoritative record (SPEC.md §5.1.1; "The task record, root-owned
+under the same boundary" below) and then
+the run dir's `tasks.json` view, the engine's own reads (`GET /tasks`, the
+`/status` counts, every iteration's plan) read only the record, and a direct
+edit of the view is reported as `plan.external_edit_refused` and overwritten
+on the next plan write (`ralphctl steer` and `ralphctl amend --reopen` are the
+supported ways to change a plan). A file can still fail to parse -- a run dir
+from before the engine owned the plan, a hand edit of the view caught half
+saved by a host-side reader, a damaged disk -- and turning that
 `JSONDecodeError` into the reader's default — what every surface used to do —
 is how a whole plan briefly vanished from the hub table and the `tasks: n/m`
 counters went to zero for one poll cycle. Unknown is not zero; this is the same
@@ -1881,7 +1912,7 @@ server and `ralphctl tasks`:
 
 1. **Bounded re-read.** A parse failure is retried a few times ~10 ms apart
    (`TASKS_READ_ATTEMPTS`/`TASKS_READ_DELAY`, ~30 ms total) — long enough to
-   outlast the write window, short enough never to stall a request.
+   outlast a brief write window, short enough never to stall a request.
 2. **Last-good fallback.** If it still will not parse, the last payload that
    *did* parse is served with `stale=True`.
 3. **A three-way result**, so the three situations that collapsed into one
@@ -1901,13 +1932,15 @@ server and `ralphctl tasks`:
 **Why this is a fallback and not a mirror.** The last-good payload lives in
 process memory; the on-disk copy (`<run-dir>/.tasks-last-good.json`) is written
 **only at the moment a read actually fails**, never on the happy path. So the
-engine never maintains a second copy of the plan that could drift from
-`tasks.json` or be mistaken for it — the cache exists purely so the fallback
-survives an engine restart, and everything in it was read verbatim out of
-`tasks.json`. Read-only viewers of somebody else's run dir pass `persist=False`
-and write nothing at all. The two alternatives were considered and rejected: an
-engine-maintained atomic mirror is a second source of truth, and telling an LLM
-to write atomically is unenforceable (readers would still have to cope).
+cache never becomes another copy of the plan that could drift from the record or
+be mistaken for it — it exists purely so the fallback survives an engine restart,
+and everything in it was read verbatim off disk. The plan itself has one source
+of truth, the protected record; the run dir's `tasks.json` is its view, written
+by the same `RunDir.write_tasks` call and never read back as authority by the
+engine. Read-only viewers of somebody else's run dir pass `persist=False`
+and write nothing at all. Telling an LLM to write atomically was rejected as
+unenforceable (readers would still have to cope), and today no agent writes the
+plan at all.
 
 The **workspace** (`/workspace`) is separate from `/run/ralphd`: it is the repo checkout the
 agent edits. Two modes, chosen per job:
@@ -2903,16 +2936,18 @@ steering file nothing has settled yet (`Run.pending_steering()`), a
 steering-origin task that is not terminal (`state.steering_origin_
 outstanding`, task 013 of v0.14 -- `settled` is not `done`, a message can be
 `consumed` with most of the work it asked for still undone), and a
-non-terminal `review-cure`-origin task (`state.review_cure_origin_
+non-terminal cure task (`state.review_cure_origin_
 outstanding`, v0.23 requirement D.1 -- engine-inserted cure/remedy work,
 including the REFUTED petition remedy a run-ending review inserts under
 requirement D.2, gets the same "settled is not done" protection one level
-over). When it names
+over; since PRD v0.42 A.2 the test is `state.is_review_cure`, so a task of any
+origin whose `supersedes` chain reaches a review-cure task of the current cure
+pass is outstanding too). When it names
 anything, the verdict is discarded and the run defers exactly once back to
 `worker` through whichever of the two declared deferral edges names the
 blocker being acted on -- `steering_pending_at_verified` while anything on
 the steering side is outstanding, `review_cure_pending_at_verified` when a
-non-terminal `review-cure`-origin task is the whole of what is left
+non-terminal cure task is the whole of what is left
 (`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
 the event log never records one blocker under the other's name); the
 ordinary dispatch loop then routes an unsettled message to the `steer` hat
@@ -3042,9 +3077,13 @@ the engine's effective uid at root), then `chmod`s the file `0644`. The result:
 `tasks.json` is owned by root, mode `0644` -- readable by the agent uid (so
 `GET /tasks`/`ralphctl tasks` and every iteration's own read of the plan are
 unaffected) but not writable by it. **Hand-editing a live run's task record
-from inside a job container is no longer available**; `ralphctl steer` is the
-channel an operator uses instead, and every other file the engine writes stays
-owned by the agent uid exactly as the section above describes -- this is the
+from inside a job container is no longer available**; `ralphctl steer` and
+`ralphctl amend --reopen` are the channels an operator uses instead (task 004
+later moved the authoritative record itself out of the run dir, SPEC.md
+§5.1.1, leaving the run dir's `tasks.json` a view whose host edit is reported
+as `plan.external_edit_refused` and overwritten on the next plan write), and
+every other file the engine writes stays owned by the agent uid exactly as the
+section above describes -- this is the
 one deliberate exception, not a second ownership model.
 
 Without the boundary (`separated()` false -- the whole test suite, `docker run
@@ -3349,8 +3388,17 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   set a new `description` field from `clause` + `evidence`
   (the specification and its human-readable context, kept separate); a
   finding with no `cured_when` (a fixture predating this task, or a direct
-  `insert_cure_tasks` caller that supplies none) falls back to the
-  pre-existing clause+evidence derivation unchanged. Tests:
+  `insert_cure_tasks` caller that supplies none) no longer gets criteria
+  derived from its clause and evidence (PRD v0.42 A.1: that derivation was
+  cut at five clauses, could stop mid-sentence and spent the budget on
+  clone-identity evidence): it gets the fixed
+  `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, and the evidence
+  reaches the task through `description` alone. The peer verdict gate's
+  curable findings carry `cured_when` too (its prompt asks for it and its
+  contract ladder re-asks a finding without one), so a gate cure's
+  `successCriteria` is the gate finding's own text. A confirmation
+  review's cure section renders a recorded cure that has no `cured_when`
+  (a cure from before this wave) as `unknown`, never `None`. Tests:
   `tests/component/engine/test_cured_when.py` (task 031's own module: the schema/business-
   rule layer, the ladder re-ask and its recovery, and the criteria
   substitution itself).
@@ -3631,6 +3679,19 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   task eventually appear; formerly `test_vigilant_crash_resume.py`,
   folded by task 021, requirement C.10).
 
+  The confirmation review's `### Diff range` (and the phase review's) is
+  rendered per repository by `LoopSupervisor._render_diff_range` (PRD v0.42
+  A.3). A workspace whose root is a git checkout renders the one
+  `<pre>..<head>` line it always did. A workspace that mounts several
+  checkouts renders one `<path>: <pre>..<head>` line per checkout, keyed by the
+  checkout's path relative to the workspace, from the lineage entry's optional
+  `preCureRepoHeads` (a phase review: the phase's optional `startRepoHeads`)
+  and each checkout's live head; an endpoint that did not resolve (an empty
+  repository, a git failure, a run dir 0.41 wrote, which recorded only the
+  singular head) renders as `unknown`, never `None`. When no endpoint of any
+  checkout resolves, the prompt says the range is unknown and the engine emits
+  a `diff_range.unknown` warning event naming the workspace.
+
 ### Operator-escalation notifications: one bounded digest for every escalation pause (v0.26 requirement A, #269)
 
 Every operator-escalation pause holds the loop first (`self.pause()`) and only
@@ -3651,8 +3712,10 @@ findings and preview fields those pauses have no channel for. A findings park
 and its answer line names `ralphctl answer <run> ...` alone (v0.36 requirement
 C.2): `LoopSupervisor.answer` is the one writer behind the CLI, `POST /answer`
 and the hub panel, `engine/answer.py` (`plan_answer`) names the outcome, and the
-parked step `_step_paused` carries it out; a ruling never releases a park
-(no helper releases a park on a ruling any more) and a bare unpause of an
+parked step `_step_paused` carries it out; a `ralphctl rule` ruling never releases a park
+(no helper releases a park on one any more); the one ruling that releases a park by
+itself is an applied `amend --reopen` of a task a `petition_hold` or `dead_end` park names
+(`_release_park_for_reopened`, v0.42 B.3), never a findings or commit-secret park, and a bare unpause of an
 `awaiting_input` run is refused. `stagnation` still spells out an explicit
 two-step sequence (`rule ... then unpause ...`) beside the working
 unpause-alone alternative, never an `or` that would falsely claim `rule` alone
@@ -4915,6 +4978,57 @@ either-fails contract and the fast/docker/browser/leftover collection
 partition, all through a stub interpreter so no real install or pytest run
 is ever needed to check it.
 
+## 12a. v0.42: cure lineage, petition routing and operator exits
+
+The A-series keeps a cure's criteria and lineage whole (cure criteria are the gate finding's own
+`cured_when`, a replacement of a cure inherits the root cure's lineage, a confirmation review
+renders one diff range per checkout, and a worker that discloses a failing case cannot report
+`complete`); it is described above where each part lives. The B-series closes the ways a run got
+stuck with a path forward:
+
+- **B.1 a finished plan goes to review.** `LoopSupervisor._review_ready_blockers` is the completion
+  predicate less the unsettled `petitioned` tasks, so a `plan_complete` claim, a `complete` report and the
+  stagnation guard send a plan blocked only by leftover petitions to the final review. A plan with a task blocked
+  behind a dead one is an `unreachable` dead end instead. The final review cannot
+  conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. A waiver covers findings, never a
+  petition: a rejection whose blocking findings are all waived is not taken as verified while a petition is
+  unruled (the rejection ladder withholds the stored waivers, `rejection.waiver_withheld`), and an `answer` that
+  waives every blocking finding of a final review is refused with the park held. The engine skips a
+  `petitioned` task itself only when a `validated` task names it in `supersedes`
+  (`state.apply_petition_supersession`), recording `supersededBy` and re-pointing its dependents.
+- **B.2 a refuted remedy cure does not park the run.** A matched `substance` remedy inserts exactly
+  one remedy cure through the existing path; a remedy cure that is itself petitioned and REFUTED with
+  another `substance` remedy gets the next remedy cure, and only a hold the adjudication leaves
+  unchanged parks, naming `amend --waive`, `amend --status validated|skipped`, `amend --reopen` and a
+  bare `answer`.
+- **B.3 `amend --reopen --file`.** A `failed` or `petitioned` task goes back to `pending` with the
+  file as its criteria and its attempts reset; the park it caused is released by the reopen itself. Any
+  other status is refused naming it. A host edit of the `tasks.json` view is reported
+  (`plan.external_edit_refused`) and overwritten from the engine's own (authoritative) record.
+- **B.4 `abort` ends a parked or paused run.** One abort sets `aborted`, no boundary parks again and
+  nothing dispatches; the engine exits normally and `resume` stays eligible.
+- **B.5 `answer --note-file` is never dropped.** Every special park handler (`petition_hold`,
+  `dead_end`, `secret`, `verified_unchanged`) is handed the note and its name and records a ruling
+  under `rulings/` (`rulingFile` in the output) or refuses the answer with the park held.
+- **B.6 the resolver is given the amendments that cover a dead end.** For each task of the dead end the
+  latest replacement amendment recorded after the task's failure in the same approach is part of the
+  resolver's block; the engine checks that each successor, and each re-pointed dependent's replacement,
+  carries the ruling's text, and records the amendment identity on `dead_end.resolved`. The reply
+  schema is unchanged.
+
+The C-series fixes four independent defects. `cmd_resume` iterates named workspaces without
+shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` and the matching
+`RALPHD_SELF_CONTAINER_ID`. The retry-now test asserts the wake branch `_wait_out_backoff` returned on (woken, with the long backoff
+not slept, the neighbouring rate-limit wait included) instead of a five-second wall-clock bound (§10.4). The mutation runner scores a real
+`ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths
+(a failure an `xfail` marker matches included, though pytest then exits 0),
+and still scores a quoted `ENOSPC` as a test failure. A git read that times out in the commit scan
+or a workspace reader takes the same fail-open path as an `OSError`, with one `git.timeout`
+warning naming the command and the sha or range, under each read's own unchanged bound: 30 seconds
+for the commit scan's git reads and the changed-paths diff (`_workspace_diff_paths`), 10 seconds
+for the head readers (`rev-parse HEAD`), the workspace fingerprint's `ls-files` and the
+clean-tree `status --porcelain` check.
+
 ## 12. Lexical-only pins (v0.17, G.6, #130; first cut)
 
 Most of this project's test suite is behavioral: it drives real code paths
@@ -4959,6 +5073,16 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   those prompts describe (verdict derived from blocking findings only) is
   pinned separately by `tests/component/judges/test_structured_findings.py` and
   `tests/component/judges/test_review_verdict_findings.py`.
+  `verdict_gate.md` also asks for `cured_when` on every curable blocking
+  finding in `review.md`'s words, and a gate sidecar whose curable blocking
+  finding lacks a usable one (missing, blank, or not a string at all, which
+  `FINDING_SCHEMA` also refuses) is refused and re-asked on the gate's contract
+  ladder (`LoopSupervisor._verdict_gate_read_reply`,
+  `_ask_gate_findings_fix`): the re-ask returns the corrected findings, the
+  engine writes the sidecar and re-reads it, and a spent ladder inserts no
+  cure and charges no cure pass (v0.42 A.1; pinned in
+  `tests/component/engine/test_contract_ladder.py` and
+  `tests/component/judges/test_peer_verdict_gate.py`).
 - **No-paperwork prompt rules** — `planning.md` must plan no task whose
   deliverable is a tracked report or record, name a behaviour-failing test
   in every implementation task, prove a closure by issue comment and commit

@@ -1946,3 +1946,472 @@ def test_case_a_promises_the_metadata_only_for_a_refusal_the_rollback_outlasts(r
     for promise in (r"the directory gets back the owner, group and mode it had before",
                     r"the pre-start owner, group and mode are put back"):
         assert not re.search(promise, case_a), (rel, promise)
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 requirement B.1: SPEC 4.1/4.3 keep task TERMINALITY apart from
+# COMPLETION BLOCKING, and name the current plan_complete predicate. The
+# classifications are read off the live constants, never restated here.
+
+def _spec_block(start: str, end: str) -> str:
+    text = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
+    head = text.index(start)
+    return text[head:text.index(end, head)]
+
+
+def test_spec_4_1_classifies_each_status_by_terminality_and_by_completion_blocking():
+    from ralphd.engine import state
+
+    block = _spec_block("**Terminal is not the same as completion-blocking.**",
+                        "`planning` runs once per approach")
+    flat = " ".join(block.split())
+    # the two tuples are named, and the terminal list is the live one
+    assert "`TASK_TERMINAL_STATUSES`" in flat and "`TASK_COMPLETION_NONBLOCKING_STATUSES`" in flat
+    assert ", ".join(f"`{s}`" for s in state.TASK_TERMINAL_STATUSES) in flat
+    for status in state.TASK_COMPLETION_NONBLOCKING_STATUSES:
+        terminal = status in state.TASK_TERMINAL_STATUSES
+        words = f"`{status}` is {'terminal' if terminal else 'not terminal'} and does not block"
+        assert words in flat, words
+    # a terminal status that still blocks: failed, and an unsettled petitioned task
+    assert "`failed` is terminal and blocks" in flat
+    assert "`petitioned` is terminal and, while unsettled, blocks `_outstanding_for_completion` " \
+           "but not `_review_ready_blockers()`" in flat
+    # the phase table row repeats none of the old "not terminal" claim about a superseded parent
+    table = _spec_block("| `worker` | `worker.md`", "| `verify` | `task-verify.md`")
+    assert "`superseded` forced-split parent (terminal" in table
+    assert "`awaiting-validation` (not terminal, not done, never blocks)" in table
+
+
+def test_spec_4_3_names_review_ready_blockers_as_the_current_plan_complete_predicate():
+    block = _spec_block("**The worker's own whole-plan contract",
+                        "**Task 003 (#166)")
+    flat = " ".join(block.split())
+    assert "`LoopSupervisor._review_ready_blockers(tasks_doc)`" in flat
+    assert "the CURRENT predicate" in flat
+    assert "not the retired marker's check" in flat
+    assert "`honoured_complete` cross-check" in flat and "`_outstanding_for_completion(tasks_doc)` directly" in flat
+    # unsettled petitions alone go to review; settled ones block nothing at all
+    assert "outstanding tasks but no review-ready blocker and no `plan_complete` contract error" in flat
+    assert "a settled `petitioned` task" in flat and "blocks nothing" in flat
+    # the retired-marker item in the sentinel rules distinguishes the two checks as well
+    item = _spec_block("2. **A COMPLETE is cross-checked against `tasks.json`",
+                       "Both rules exist because")
+    assert "The retired marker's `honoured_complete` read `_outstanding_for_completion()`" in " ".join(item.split())
+    assert "The current `plan_complete` check reads `_review_ready_blockers()`" in " ".join(item.split())
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 D: park instructions, waiver diagrams and the mutation ENOSPC rule
+# read against the live behaviour (a stored waiver is withheld while a
+# petition is unruled; abort ends a park with no answer; a reopen releases
+# only a park that names the task; all four special parks take --note-file; typed ENOSPC
+# under a matching xfail is infrastructure whatever pytest's exit status).
+
+def _doc(rel: str) -> str:
+    return " ".join((REPO_ROOT / rel).read_text(encoding="utf-8").split())
+
+
+def test_solution_tech_spec_waiver_edges_name_the_unruled_petition_exception():
+    import re
+
+    text = (REPO_ROOT / "docs/solution-tech-spec.md").read_text(encoding="utf-8")
+    edges = re.findall(r"^\s*Waived -->\|\"?([^|]*?)\"?\|", text, flags=re.M)
+    # four edges: a yes and a no in each of the two diagrams
+    assert len(edges) == 4, edges
+    yes = [e for e in edges if e.startswith("yes")]
+    no = [e for e in edges if e.startswith("no")]
+    assert len(yes) == 2 and len(no) == 2, edges
+    for edge in yes:
+        assert "no petition left unruled" in edge, edge
+    for edge in no:
+        assert "petition is unruled" in edge and "waivers withheld" in edge, edge
+    assert not any(e.strip() == "yes" for e in edges)
+
+
+def test_park_docs_describe_abort_reopen_and_the_refused_tasks_json_edit():
+    cli = _doc("docs/cli.md")
+    # abort leaves an awaiting_input run with no answer and no timeout
+    assert "`ralphctl abort` also leaves it, ending the run `aborted` with no answer and no timeout" in cli
+    assert "the one way to leave that state" not in cli
+    # a direct tasks.json edit is never the repair
+    assert "an edit of the run dir's `tasks.json` is ignored and restored, never a repair" in cli
+    assert "or an edit of the tasks it names" not in cli
+    # a reopen of a held task releases the park itself; a ruling needs a separate answer
+    assert ("a reopen of a held task, one `inputQuestion.heldTasks` names, releases the park itself, "
+            "with no `answer`, while a reopen of any other task leaves the run parked") in cli
+    spec = _doc("SPEC.md")
+    assert ("a reopen of a held task (one `inputQuestion.heldTasks` names) releases the park itself, "
+            "a reopen of any other task leaves it parked") in spec
+    api = _doc("docs/api.md")
+    assert ("its `POST /reopen` releases the park itself and needs no `answer`; "
+            "a reopen of any other task leaves the park held") in api
+    spec = _doc("SPEC.md")
+    assert "`ralphctl abort <run>` ends the run `aborted` without any answer" in spec
+    assert "the first two only record a ruling" in spec
+    api = _doc("docs/api.md")
+    assert "`POST /abort` ends a parked run `aborted` with no answer and no input timeout" in api
+
+
+def test_cli_answer_lists_all_four_note_aware_special_parks_and_the_ruling_outcome():
+    cli = _doc("docs/cli.md")
+    assert "one of four non-findings parks" in cli and "all four take `--note-file`" in cli
+    assert "one of three non-findings parks" not in cli
+    for kind in ("`inputQuestion.kind: secret`", "`inputQuestion.kind: petition_hold`",
+                 "`inputQuestion.kind: dead_end`", "`inputQuestion.kind: verified_unchanged`"):
+        assert kind in cli, kind
+    # every one of the four ends its answer text with the recorded-ruling and held-refusal outcome
+    outcome = ("is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it "
+               "(`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park "
+               "still held, never dropped")
+    assert cli.count(outcome) >= 3
+    assert "a `--note-file` with it is recorded as a ruling (`rulingFile`) once the scan is clean" in cli
+    assert "a note that cannot be recorded refuses the answer with the park held" in cli
+
+
+def test_ci_docs_state_typed_enospc_under_a_matching_xfail_is_infrastructure_with_exit_zero():
+    ci = _doc("docs/ci.md")
+    assert "typed `ENOSPC` in a matching `xfail`, pytest exiting 0" in ci
+    assert "`infrastructure`, never a survivor or a killed mutant" in ci
+    assert "infrastructure (exit status 75)" in ci
+    assert "typed `ENOSPC` there makes the run `infrastructure` even though pytest exits 0, for the clean pass and for mutant scoring alike" in ci
+    assert "under a domain exception the marker names" not in ci
+
+
+# A reopen releases only the park that names the reopened task
+# (`LoopSupervisor._release_park_for_reopened`: `inputQuestion.tasks` on a
+# `dead_end` park, `inputQuestion.heldTasks` on a `petition_hold` park); any
+# other reopen is applied and the run stays parked. Every document that says a
+# reopen releases a park says which park, and none says "matching" unqualified.
+
+_REOPEN_DOCS = ("SPEC.md", "docs/cli.md", "docs/api.md", "docs/solution-tech-spec.md",
+                "skills/ralphd/SKILL.md", "README.md")
+
+
+def test_every_reopen_release_passage_names_the_park_the_task_must_be_named_by():
+    for rel in _REOPEN_DOCS:
+        text = _doc(rel)
+        assert "matching reopen" not in text, rel
+        assert "a matching `amend --reopen`" not in text, rel
+        assert "A matching `--reopen`" not in text, rel
+        assert "the park it caused is released by the reopen itself" not in text, rel
+        assert "releases a dead-end or petition-hold park it caused" not in text, rel
+        assert "which releases the park itself)" not in text, rel
+    cli = _doc("docs/cli.md")
+    assert ("A reopen releases the park itself only when the reopened task is one `inputQuestion.tasks` "
+            "names; a reopen of any other task is applied but leaves the run parked.") in cli
+    spec = _doc("SPEC.md")
+    assert ("releases the park itself, with the same `input.answered` event and no answer, only when the "
+            "reopened task is one `inputQuestion.tasks` names; a reopen of any other task is applied but "
+            "leaves the run parked") in spec
+    api = _doc("docs/api.md")
+    assert ("A `POST /reopen` that applies a reopen of a task `inputQuestion.tasks` names releases the park "
+            "itself and needs no `answer`; a reopen of any other task leaves the run parked.") in api
+    skill = _doc("skills/ralphd/SKILL.md")
+    assert "reopening a task the park does not name leaves the run parked" in skill
+    assert ("a park that names it in `inputQuestion.heldTasks` is released by the reopen itself, while a "
+            "reopen of a task the park does not name leaves it held") in _doc("docs/solution-tech-spec.md")
+    assert ("releases a dead-end or petition-hold park that names it (a park that does not name it stays "
+            "parked)") in _doc("README.md")
+
+
+def test_dead_end_park_exits_name_abort_and_the_budget_edge_park_holds_until_any_exit():
+    spec = _doc("SPEC.md")
+    assert "a dead-end park reached there holds until it is answered" not in spec
+    assert ("a dead-end park reached there is taken and holds in `awaiting_input` like any other: it is left "
+            "by `ralphctl answer <run>`, by an applied `amend --reopen` of a task the park names, or by "
+            "`ralphctl abort <run>`, which ends the run `aborted` with no answer") in spec
+    assert "leaves the run parked, so an answer still follows it. `ralphctl abort <run>` ends the run `aborted` without an answer." in spec
+    assert "a reopen of any other task leaves the run parked. `POST /abort` ends the run `aborted` with no answer." in _doc("docs/api.md")
+    assert "a reopen of any other task is applied but leaves the run parked. `ralphctl abort <run>` ends the run `aborted` with no answer." in _doc("docs/cli.md")
+    assert "(or `ralphctl abort` it, which needs no answer)" in _doc("skills/ralphd/SKILL.md")
+
+
+# Whole-set pass over the 0.42 passages: the findings park is left by an answer or by
+# abort (never "an answer, nothing else"), a waive-everything answer is refused while a
+# petition is unruled, `dead_end` is the fourth non-findings park and a valid
+# `inputQuestion.kind`, `answer --note-file` is recorded at all four of them, and a typed
+# ENOSPC under a matching xfail fails a mutant run though pytest exits 0.
+
+def test_the_findings_park_is_left_by_an_answer_or_abort_and_a_waive_all_answer_keeps_the_petition_guard():
+    spec = _doc("SPEC.md")
+    assert "an **answer**, nothing else" not in spec
+    assert "an **answer** (or by `abort`, which ends the run, §4.6)" in spec
+    assert ("gate or finish -- except that a final review's waive-everything answer is refused, with the "
+            "park left held, while a petition put to it is unruled (§4.3)") in spec
+    assert ("cleared when the park is answered, released by an applied reopen of a task it names, "
+            "or the run is aborted") in _doc("docs/api.md")
+    assert "escapable only by an operator hand-editing `tasks.json`" not in _doc("docs/architecture.md")
+
+
+def test_dead_end_is_the_fourth_non_findings_park_and_its_note_is_recorded_like_the_others():
+    spec = _doc("SPEC.md")
+    api = _doc("docs/api.md")
+    assert "Three `awaiting_input` parks carry no findings" not in spec
+    assert "There are three non-findings parks" not in spec
+    assert "Four `awaiting_input` parks carry no findings and never expire" in spec
+    assert "There are four non-findings parks" in spec
+    assert "`\"verified_unchanged\"` \\| `\"dead_end\"`; the four non-findings kinds" in spec
+    assert "`\"verified_unchanged\"` or `\"dead_end\"` (v0.41 A;" in api
+    assert "The four non-findings kinds never expire" in api
+    assert "releases it with no answer, and `ralphctl abort <run>` ends the run `aborted`" in spec
+    assert ("at every kind of park (the findings parks and the four that carry no findings: `secret`, "
+            "`petition_hold`, `dead_end`, `verified_unchanged`)") in spec
+
+
+def test_mutant_scoring_docs_name_the_xfail_exit_zero_case_where_they_describe_the_exit_status():
+    assert "any exit status but 0, or killed" not in _doc("docs/ci.md")
+    assert "fails it even when pytest exits 0" in _doc("docs/ci.md")
+    assert "fails the run though pytest exits 0" in _doc("docs/testing.md")
+    assert "a failure an `xfail` marker matches included, though pytest then exits 0" in _doc("docs/architecture.md")
+
+
+# B.3: the engine is the plan's only writer. It replaces the protected record and the run dir's
+# `tasks.json` view atomically and reads only the record, so no document may still say the agent
+# writes `tasks.json` or that a reader races an agent's rewrite; each instead points a plan change
+# at `steer` / `amend --reopen` and names the `plan.external_edit_refused` report.
+
+def test_task_record_docs_say_the_engine_writes_the_record_and_the_view_and_name_the_supported_edits():
+    stale = ("is written by the *agent*", "is written by the **agent**", "written by the agent, not the engine",
+             "the agent rewrites `tasks.json`", "while an agent rewrites `tasks.json`",
+             "an agent's rewrite of `tasks.json`", "the agent's rewrite", "pi's non-atomic rewrite",
+             "write tasks.json + notes.md")
+    for path in ("SPEC.md", "docs/api.md", "docs/architecture.md", "docs/cli.md", "README.md"):
+        text = _doc(path)
+        for phrase in stale:
+            assert phrase not in text, (path, phrase)
+    assert "The engine is the only writer of the plan: `RunDir.write_tasks` replaces the" in _doc("docs/api.md")
+    assert "Both endpoints read the protected record, never the view" in _doc("docs/api.md")
+    assert "Today the engine is the plan's only writer" in _doc("docs/architecture.md")
+    assert "The engine is the plan's only writer: it atomically replaces the protected" in _doc("docs/cli.md")
+    assert "**Reading it: unknown is not zero.** The engine is this file's only writer" in _doc("SPEC.md")
+    for path in ("SPEC.md", "docs/api.md", "docs/architecture.md", "docs/cli.md"):
+        text = _doc(path)
+        assert "`ralphctl amend --reopen`" in text and "plan.external_edit_refused" in text, path
+
+
+# The engine contact, confirmation-range and plan-ownership passages the second 026 verify found
+# stale: `amend --reopen` rings the engine with `POST /reopen` (`test_cli_rule.py`); a multi-checkout
+# confirmation range comes from the lineage's per-checkout `preCureRepoHeads`; and the engine, not
+# the agent, owns `tasks.json` and picks each worker's task (`scheduler.select_next_task`).
+
+def test_docs_name_the_reopen_engine_ring_the_per_checkout_cure_heads_and_the_engine_owned_plan():
+    stale = ("only a `--status` ruling asks it", "never edited by the agent (unlike `tasks.json`)",
+             "This pick rule lives entirely in the phase prompts", "The worker picks the first",
+             "the engine never maintains a second copy of the plan")
+    for path in ("SPEC.md", "docs/architecture.md", "docs/cli.md", "docs/solution-tech-spec.md"):
+        text = _doc(path)
+        for phrase in stale:
+            assert phrase not in text, (path, phrase)
+    assert "`--reopen`, which rings it once with `POST /reopen`" in _doc("docs/cli.md")
+    assert ("or one range per checkout from its `preCureRepoHeads` on a workspace whose root is not itself a"
+            " checkout") in _doc("SPEC.md")
+    assert "plus `preCureRepoHeads`, one head per checkout" in _doc("docs/solution-tech-spec.md")
+    arch = _doc("docs/architecture.md")
+    assert "The record is purely a derived cache that only the engine writes" in arch
+    assert "Both the pick rule and the `blocked` derivation are engine code" in arch
+    assert "The harness picks the task before each worker iteration (`engine.scheduler.select_next_task`)" in _doc(
+        "SPEC.md")
+
+
+# The design invariant, the state tree and the `pauseReason` rows the third 026 petition found stale:
+# the protected record is authoritative and `tasks.json` its generated view; abort leaves every park
+# without an answer; a matching `amend --reopen` releases a `petition_hold` or `dead_end` by itself
+# (`loop._release_park_for_reopened`); and the dead-end park shares `operator_input_needed`.
+
+def _pause_reason_row(rel: str) -> str:
+    prefix = "| `pauseReason` |"
+    return next(line for line in (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
+                if line.startswith(prefix))
+
+
+def test_architecture_invariant_and_state_tree_name_the_protected_plan_as_authoritative():
+    import re
+
+    text = (REPO_ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+    invariant = " ".join(text.split("Design invariants:\n", 1)[1].split("**The whole-plan claim", 1)[0].split())
+    assert "The engine-owned protected plan is the source of truth; `tasks.json` is its view." in invariant
+    assert "No agent writes the plan." in invariant
+    assert "`plan.external_edit_refused`" in invariant and "restored from the record" in invariant
+    assert "The *agent* writes it too" not in invariant
+    entry = next(line for line in text.splitlines() if line.startswith("├── tasks.json"))
+    assert "engine-generated view of the protected plan record" in entry
+    assert "source of truth" not in entry
+    assert re.search(r"reported and restored", entry)
+
+
+def test_pause_reason_rows_describe_abort_reopen_release_and_the_dead_end_park():
+    import re
+
+    for rel in ("SPEC.md", "docs/api.md"):
+        row = " ".join(_pause_reason_row(rel).split())
+        assert "(then a bare `answer`)" not in row, rel
+        assert "`amend <task> --reopen --file <ruling>` ruling, continuing at `worker`" in row, rel
+        assert "releases the park by itself, with no separate answer" in row, rel
+        assert "`ralphctl abort <run>`" in row, rel
+        assert "`ralphctl answer <run> --secret-handled` alone" not in row, rel
+        assert "`ralphctl answer <run>` alone" not in row, rel
+        assert re.search(r"operator_input_needed.{0,200}inputQuestion\.kind: \"dead_end\"", row), rel
+        assert "a reopen of" in row and "leaves it held" in row, rel
+    secret = " ".join(_pause_reason_row("SPEC.md").split())
+    assert "(or ended by `ralphctl abort <run>`, which needs no answer)" in secret
+    assert "`ralphctl abort <run>` (`POST /abort`), which needs no answer, ends the run from it" in " ".join(
+        _pause_reason_row("docs/api.md").split())
+
+
+# The fourth 026 petition (cure-01-01-4 retry): no doc may say a ruling releases no park at all, since an
+# applied matching `amend --reopen` releases a `petition_hold` or `dead_end` park by itself
+# (`loop._release_park_for_reopened`); `approach`/`phase` stay untouched only while the run is parked, since
+# an abort from any park is the terminal write with `phase: null`; and the `pauseReason` rows' closed value
+# lists name the plan phase's park (`loop.LoopSupervisor.PHASE_GATE_PARK_REASON`).
+
+def test_park_docs_scope_the_ruling_rule_the_abort_phase_and_name_the_phase_gate_park():
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert LoopSupervisor.PHASE_GATE_PARK_REASON == "phase_gate_operator_input_needed"
+    abort = ("`ralphctl abort <run>` (`POST /abort`) from any park is the ordinary terminal write instead: "
+             "`state: \"aborted\"`, `phase: null`, `pauseReason` and `inputQuestion` back to `null`, `approach` kept")
+    for rel in ("SPEC.md", "docs/api.md"):
+        row = " ".join(_pause_reason_row(rel).split())
+        assert "no ruling releases any park" not in row, rel
+        assert "In every case `approach` and `phase` are left untouched" not in row, rel
+        assert "Either way the approach is **not** archived" not in row, rel
+        assert abort in row, rel
+        assert "`\"phase_gate_operator_input_needed\"` (v0.37 D.3) -- a plan phase's park" in row, rel
+        assert "(`paused_resumed_phase_gate`) or `replan`, or ended by `ralphctl abort <run>`" in row, rel
+    spec = " ".join(_pause_reason_row("SPEC.md").split())
+    assert ("a `ralphctl rule` ruling releases no park, and the one ruling that releases a park by itself, an "
+            "applied `amend <task> --reopen --file <ruling>` of a task the park names, releases only a "
+            "`petition_hold` or dead-end park, never this one") in spec
+    arch = _doc("docs/architecture.md")
+    assert "a ruling never releases a park (no helper releases a park on a ruling any more)" not in arch
+    assert ("the one ruling that releases a park by itself is an applied `amend --reopen` of a task a "
+            "`petition_hold` or `dead_end` park names (`_release_park_for_reopened`, v0.42 B.3), never a findings "
+            "or commit-secret park") in arch
+    cli = _doc("docs/cli.md")
+    assert ("The one ruling that releases a park by itself is `ralphctl amend <run-id> <task-id> --reopen --file "
+            "<ruling>` of a `failed` or `petitioned` task that a `petition_hold` or `dead_end` park names "
+            "(v0.42 B.3)") in cli
+
+
+# Task 027 (the whole-set documentation pass, enumerated by term): the operator control table of SPEC 10.4
+# carries `amend --reopen`, the bare `answer` and the abort exits; docs/api.md names the identity record the
+# resolver's `dead_end.resolved` event carries beside a covering amendment (the record the engine builds in
+# `resolver.amendment_backing`) and the exits the petition-held notice names; the architecture note says a
+# waiver is never a ruling on a petition.
+
+def test_operator_control_table_names_reopen_bare_answer_and_the_abort_exits():
+    spec = _doc("SPEC.md")
+    assert ("| `amend <id> <task> --reopen --file <f>` | reopen a `failed` or `petitioned` task: the file is its "
+            "replacement criteria, attempts reset, back to `pending`; a `dead_end` or `petition_hold` park that "
+            "names the task is released by the reopen with no separate `answer` (v0.42 B.3) |") in spec
+    assert ("| `answer <id> [--note-file <f>]` | release a `petition_hold`, `dead_end` or `verified_unchanged` park "
+            "once the plan or the state was changed") in spec
+    assert ("| `abort <id>` | terminate the job, state `aborted`; one abort also ends an `awaiting_input` park or a "
+            "`paused` hold with no answer and no further dispatch, and `resume` stays available (v0.42 B.4) |"
+            ) in spec
+
+
+def test_api_resolved_event_row_names_the_amendment_identity_the_engine_records():
+    from ralphd.engine import resolver
+
+    backed, errors = resolver.amendment_backing(
+        {"operations": [{"op": "task-insert", "task": {
+            "id": "t2", "supersedes": ["t1"], "successCriteria": "ruled text"}}]},
+        {"t1": {"text": "ruled text", "file": "001-t1.md", "mode": "replace", "ts": "2026-01-01T00:00:00Z"}},
+        {"tasks": [{"id": "t1"}]})
+    assert errors == [] and len(backed) == 1
+    identity = "`{" + ", ".join(backed[0]) + "}`"
+    row = next(line for line in (REPO_ROOT / "docs/api.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("| `dead_end.resolved` |"))
+    assert "`amendments` (one " + identity in " ".join(row.split())
+    assert "`amendments`" in _doc("SPEC.md")
+
+
+def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_architecture_docs():
+    api = _doc("docs/api.md")
+    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
+            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in api
+    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
+            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in _doc("SPEC.md")
+    arch = _doc("docs/architecture.md")
+    assert ("A waiver covers findings, never a petition: a rejection whose blocking findings are all waived is not "
+            "taken as verified while a petition is unruled (the rejection ladder withholds the stored waivers, "
+            "`rejection.waiver_withheld`), and an `answer` that waives every blocking finding of a final review is "
+            "refused with the park held") in arch
+    assert "A host edit of the `tasks.json` view is reported (`plan.external_edit_refused`)" in arch
+
+
+# Task 027 (retry): a resolver `escalate` parks the run on the dead-end park whatever the kind
+# (`LoopSupervisor.RESOLVER_DISPATCH_KINDS` is every kind, and `_escalate_dead_end` parks on reason
+# `resolver`), so `inputQuestion.deadEndKind` is not limited to the two kinds `pause` parks; and the
+# outstanding-cure blocker is `state.is_review_cure` (a replacement of a current-pass cure counts, PRD
+# v0.42 A.2), not a review-cure origin alone.
+
+def test_dead_end_kind_docs_cover_every_kind_a_resolver_escalation_parks():
+    from ralphd.engine import dead_end
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert set(LoopSupervisor.RESOLVER_DISPATCH_KINDS) == set(dead_end.DEAD_END_KINDS)
+    api = _doc("docs/api.md")
+    assert "`inputQuestion.deadEndKind` is `unreachable` or `validation_exhausted`," not in api
+    assert ("and any of the four kinds (`stagnation` and `no_selectable` included) when the resolver's "
+            "`escalate` reply parks it") in api
+    assert ("on `resolve` for any of the four kinds (`stagnation` and `no_selectable` included) when the "
+            "resolver's `escalate` reply asks you") in _doc("docs/cli.md")
+    assert "a resolver `escalate` reply parks the run on the dead-end park below whatever the kind" in _doc("SPEC.md")
+    assert ("an `escalate` reply parks the run on the dead-end park whatever the kind "
+            "(`inputQuestion.deadEndKind` names it, `stagnation` and `no_selectable` included)") in _doc("docs/solution-tech-spec.md")
+
+
+def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():
+    from ralphd.engine import state
+
+    tasks = [{"id": "c1", "origin": "review-cure", "status": "skipped"},
+             {"id": "r1", "origin": "resolver", "status": "pending", "supersedes": ["c1"]}]
+    assert [t["id"] for t in state.review_cure_origin_outstanding(
+        tasks, current_pass_ids=frozenset({"c1"}))] == ["r1"]
+    spec = _doc("SPEC.md")
+    assert "steering-origin task, or a non-terminal review-cure-origin task. The last two" not in spec
+    assert ("a non-terminal cure task (`state.is_review_cure`: a review-cure-origin task, or, whatever its own "
+            "origin, a replacement whose `supersedes` chain reaches a review-cure task of the current cure pass, "
+            "PRD v0.42 A.2)") in spec
+    assert "so a task of any origin whose `supersedes` chain reaches a review-cure task of the current cure pass counts too" in spec
+    tech = _doc("docs/solution-tech-spec.md")
+    assert ("whatever its own origin, a replacement whose `supersedes` chain reaches a review-cure task of the "
+            "current cure pass (`state.is_review_cure`, PRD v0.42 A.2)") in tech
+    assert "or while a cure task is unfinished" in tech
+    assert ("so a task of any origin whose `supersedes` chain reaches a review-cure task of the current cure "
+            "pass is outstanding too") in _doc("docs/architecture.md")
+
+
+# Task 027 (retry 2): the no-progress guard is a dead end like the others. Under `dead_end: resolve` the
+# resolver sees it first and its `escalate` reply parks the run (`_handle_dead_end` returns "parked" for
+# any kind), `pause` does not park it (`dead_end.PAUSE_PARKED_KINDS`), and a plan finished but for
+# unsettled petitions goes to final review on its first no-progress pass (`_leftover_petitions`, PRD v0.42
+# B.1), so no routing passage may say the guard never parks or always archives and replans.
+
+def test_no_progress_routing_docs_name_the_resolver_park_and_the_leftover_petition_review():
+    from ralphd.engine import dead_end, transitions
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert dead_end.KIND_STAGNATION not in dead_end.PAUSE_PARKED_KINDS
+    assert callable(LoopSupervisor._leftover_petitions)
+    spec = _doc("SPEC.md")
+    assert "A stagnating approach or a broken task graph never parks the run" not in spec
+    assert ("The run parks only when the resolver's `escalate` reply asks the operator -- the dead-end park "
+            "(`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the kind, `no_selectable` and "
+            "`stagnation` included)") in spec
+    assert "| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1)" in spec
+    assert "A resolver `escalate` reply parks instead (above), with nothing archived" in spec
+    tech = _doc("docs/solution-tech-spec.md")
+    assert '"no progress on any approach: archive, approach + 1; none left: exhausted"' not in tech
+    assert ('DeadEnd -->|"the resolver escalates (any kind), nothing resolves an unreachable plan, or pause is '
+            'set (unreachable, validation_exhausted)"| DeadPark') in tech
+    assert ("the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass "
+            "(v0.42 B.1)\"| Review") in tech
+    cli = _doc("docs/cli.md")
+    assert "The no-progress guard never stops a run for an operator" not in cli
+    assert "The no-progress guard stops a run for you only when the resolver's `escalate` reply parks it" in cli
+    note = transitions.guard_condition_note("stagnation_exhausted")
+    assert "neither repaired the plan nor escalated it to the dead-end park" in note
+    assert " ".join(note.split()) in _doc("docs/architecture.md")

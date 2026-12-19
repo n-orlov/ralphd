@@ -618,11 +618,45 @@ def test_the_worker_prompt_still_warns_the_plan_complete_claim_is_refused_not_si
         "count **only as the final non-blank line**",
         'mentioning one anywhere else is logged as "mentioned but did not end '
         'with it".',
-        "any task not `completed`/`skipped` refuses it and the worker loop "
-        "keeps going (SPEC §4.3)",
+        "any task not `completed`/`validated`/`skipped` refuses it and the "
+        "worker loop keeps going (SPEC §4.3)",
+        "An `awaiting-validation` task or a `superseded` forced-split parent "
+        "(`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) does not count as done "
+        "but does not refuse the claim either",
+    ]),
+    ("SPEC.md", [
+        "any task not `completed`/`skipped`/`validated` refuses the claim, "
+        "naming the outstanding tasks, except a task in "
+        "`state.TASK_COMPLETION_NONBLOCKING_STATUSES` (`awaiting-validation`, "
+        "and a `superseded` forced-split parent)",
     ]),
 ])
 def test_the_docs_state_the_two_rules(path, needles):
     text = " ".join((REPO / path).read_text().split())
     for needle in needles:
         assert needle in text, f"{path}: {needle!r}"
+
+
+def test_the_spec_phase_table_worker_row_names_what_refuses_plan_complete():
+    """SPEC §4.1's worker row must state the engine's rule, not "terminal".
+
+    `awaiting-validation` is not terminal (SPEC §5's phase-due rule says so),
+    yet `task_blocks_completion()` lets it, and a `superseded` forced-split
+    parent, through the `plan_complete` cross-check. A row saying every task
+    must be "ALREADY terminal" tells a worker to hold back a claim the engine
+    accepts, and contradicts §4.3. The row must name each done status, each
+    nonblocking status the engine reads, and the leftover-petition route.
+    """
+    rows = [line for line in (REPO / "SPEC.md").read_text().splitlines()
+            if line.startswith("| `worker` | `worker.md` |")]
+    assert len(rows) == 1, rows
+    row = " ".join(rows[0].split())
+    assert "was ALREADY terminal before it started" not in row
+    for status in state_mod.TASK_COMPLETION_STATUSES:
+        assert f"`{status}`" in row, status
+    for status in state_mod.TASK_COMPLETION_NONBLOCKING_STATUSES:
+        assert f"`{status}`" in row, status
+        assert not task_blocks_completion({"id": "t1", "status": status})
+    assert "`state.TASK_COMPLETION_NONBLOCKING_STATUSES`" in row
+    assert "unsettled `petitioned` task" in row
+    assert "final review" in row

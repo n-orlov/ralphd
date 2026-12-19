@@ -179,6 +179,16 @@ immediately starts the next iteration.
   above) — a bounded SPLIT of the task you were assigned, and a bounded
   `dependsOn` re-point of a task the harness itself marks blocked — both
   ingested and applied by the harness, never written by you directly.
+- **Never report `complete` while you know of a case your task's criteria
+  reject.** If, anywhere in your work or in your own closing message, you know
+  of an input, path or scenario that the task's `successCriteria` say must be
+  handled and that still fails ("Known gap: ...", "this still would be taken
+  as ...", a probe you ran and left red), the criteria are not met and
+  `complete` is not available to you. Do one of three things instead: fix the
+  case; split the task (`proposed_tasks`) so the failing case is its own task;
+  or petition that the obligation cannot be met (see the petition section below).
+  Disclosing the gap and reporting `complete` anyway does not pass: the
+  verifier reads your closing message and rejects such a completion at once.
 - If operator steering is present in your prompt, it takes priority over
   everything else — including the PRD and the current task order. Handle it as
   described under `## Operator steering` below: copy it down, then act on it.
@@ -465,9 +475,9 @@ plan. `verdict: "plan_complete"` is a separate, narrower claim for the one
 situation `"complete"` cannot cover — an iteration with NOTHING assigned
 (`## Task assigned this iteration` said nothing was selectable) because every
 task in the plan has ALREADY reached a terminal status — `completed`,
-`validated`, or `skipped` with justification in the notes — before this
-iteration even started; there is no completion the harness has not already
-recorded. Do not try to use it to declare your OWN just-finished task done: at
+`validated`, or `skipped` with justification in the notes — or sits in one of
+the statuses below that do not block completion, before this iteration even
+started; there is no completion the harness has not already recorded. Do not try to use it to declare your OWN just-finished task done: at
 the moment you write this reply, `tasks.json` still shows that task
 `in-progress` (the harness applies your step-5 report only after this
 subprocess exits), so checking "every task is terminal" yourself would always
@@ -475,8 +485,9 @@ be one task short of true for exactly the iteration that finishes the last
 one — report `verdict: "complete"` for that task instead, on its own.
 
 When, and ONLY when, `## Task assigned this iteration` said nothing was
-selectable AND every task in `tasks.json` already holds a terminal status,
-end your reply's last non-blank line with exactly this JSON object:
+selectable AND every task in `tasks.json` already holds a terminal status
+or one of the nonblocking statuses below, end your reply's last non-blank line
+with exactly this JSON object:
 
 {"verdict": "plan_complete"}
 
@@ -484,8 +495,33 @@ The harness cross-checks the claim against `tasks.json` itself before
 honouring it, exactly as it cross-checks every other verdict here — a claim
 reported while a task WAS in fact assigned this iteration, or while any task
 is not `completed`/`validated`/`skipped`, is refused rather than silently
-accepted, and does not end the run. Report it only when the check genuinely
-holds; a false claim wastes the budget on a refusal instead of ending the run.
+accepted, and does not end the run. Three statuses are the exceptions: they
+are not completion, but they do not refuse the claim either. A task at
+`awaiting-validation` (its verification has not run yet) does not block it,
+and neither does a `superseded` task (the parent of an accepted forced split, whose
+work moved to the tasks it was split into). An unsettled `petitioned` task
+does not block it either (see below). On a plan with phases, the claim is
+also refused while the gate of a phase before the last has not passed. Report
+it only when the check genuinely holds; a false claim wastes the budget on a
+refusal instead of ending the run.
+
+**Leftover petitions go to final review.** A plan whose ONLY remaining
+blockers are petitioned tasks nobody has ruled on yet (status `petitioned`, no
+CONFIRMED adjudication) is not a plan you can finish and not one to fail: the
+`plan_complete` claim is accepted and the plan goes to final review for a
+ruling, because only review can adjudicate a petition (`CONFIRMED` or
+`REFUTED`), and review cannot say VERIFIED without ruling on every one. The
+stagnation guard does the same for you: a plan whose only blockers are
+leftover petitions is handed to final review when an iteration changes
+nothing, it is never failed as a stalled approach and replanned. Do not edit
+a petitioned task's status yourself to make the plan look finished.
+
+A petition that a `validated` task supersedes (the task names it in its
+`supersedes`) is skipped by the engine, which records that task as the
+successor and re-points the petitioned task's dependents at it: you do not
+edit anything for that. Without such a validated successor, only the operator
+exits apply (`amend --waive`, `amend --status validated|skipped`,
+`amend --reopen`): your own report cannot move a petitioned task.
 
 **A refused `plan_complete` is work, not formatting.** If the refusal names
 a task that is not `completed`/`validated`/`skipped`, resolving THAT task

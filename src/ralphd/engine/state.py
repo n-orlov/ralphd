@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -82,6 +83,31 @@ CURRENT_SCHEMA_VERSION = 1
 
 def utcnow() -> str:
     return utc_from_epoch(time.time())
+
+
+def epoch_now() -> float:
+    """The wall clock in epoch seconds at full precision -- the sub-second
+    companion of `utcnow()` (whose second-resolution stamp cannot order two
+    writes made in the same second). A fake clock patches it beside `utcnow`.
+    v0.42 B.6: it stamps `tsEpoch` on a `task` event and an amendment header,
+    so a ruling and a failure in one second still order (`precise_epoch`)."""
+    return time.time()
+
+
+def precise_epoch(ts: Any, epoch: Any) -> float | None:
+    """`epoch` (a `tsEpoch` value) when it is a finite number inside the very
+    second its own `ts` names, else None: a stamp from another clock (a fake
+    `utcnow` beside a real `epoch_now`), a hand-edited `ts`, or a record
+    written before `tsEpoch` existed carries no usable precision, and its
+    reader falls back to `ts` alone."""
+    try:
+        whole = parse_utc(str(ts))
+        value = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(value) or not whole <= value < whole + 1:
+        return None
+    return value
 
 
 def utc_from_epoch(epoch: float) -> str:
@@ -763,11 +789,13 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 "parks again")
         if question.get("kind") == PETITION_HOLD_KIND:
             return (
-                "this run is awaiting input on a held petitioned task: apply "
-                f"an operator ruling first (`ralphctl amend {run_id} <task> "
-                "--waive <reason>` or `ralphctl amend "
-                f"{run_id} <task> --status validated|skipped <reason>`), then "
-                f"run `ralphctl answer {run_id}` so the run re-reads the plan")
+                "this run is awaiting input on a held petitioned task: record "
+                f"an operator ruling first (`ralphctl amend {run_id} --waive "
+                f"<task> <reason>`, `ralphctl amend {run_id} <task> --status "
+                "validated|skipped <reason>` or `ralphctl amend "
+                f"{run_id} <task> --reopen --file <ruling>`, which releases "
+                "the park itself once applied), then run a bare "
+                f"`ralphctl answer {run_id}` so the run re-reads the plan")
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "
@@ -2674,6 +2702,13 @@ AMENDMENT_MODE_REPLACE = "replace"
 # unforgeability comes from WHERE it lives (`config_root`'s `:ro` mount),
 # never from which tool wrote it.
 AMENDMENT_MODE_STATUS = "status"
+# v0.42 B.3: a FOURTH ruling kind, `ralphctl amend <run> <task> --reopen
+# --file <ruling>`. The text is the task's replacement criteria (every
+# criteria reader treats it as a `replace` entry), and the engine
+# additionally applies it to the plan (`apply_amendment_reopen_rulings`):
+# a `failed` or `petitioned` task goes back to `pending` with its attempts
+# reset and its criteria replaced.
+AMENDMENT_MODE_REOPEN = "reopen"
 
 # Task 017 (D.7, #196): the reserved `taskId` spelling a WAVE-SCOPED ruling
 # is written under -- `ralphctl amend --wave` (never a bare positional, so a
@@ -2692,13 +2727,19 @@ AMENDMENT_MODE_STATUS = "status"
 AMENDMENT_WAVE_TARGET = "WAVE"
 
 
+# v0.42 B.6: event types `RunDir.emit` stamps with a sub-second `tsEpoch`
+# beside `ts` (additive): a task's move to `failed` must order against an
+# operator ruling recorded in the same second.
+PRECISE_TS_EVENT_TYPES = frozenset({"task"})
+
+
 def amendments_dir(config_root: Path) -> Path:
     return Path(config_root) / AMENDMENT_DIRNAME
 
 
 def write_amendment(config_root: Path, task_id: str, text: str, *,
                     waive: bool = False, status: str | None = None,
-                    approach: int | None = None) -> str:
+                    approach: int | None = None, reopen: bool = False) -> str:
     """Record one operator ruling as the next numbered file under
     `<config_root>/amendments/`. HOST-SIDE ONLY -- `config_root` here is
     `cli.main.config_root(run_id)`, the directory bind-mounted `:ro` into
@@ -2740,6 +2781,8 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     fname = f"{seq:03d}-{task_id}.md"
     if status:
         mode = AMENDMENT_MODE_STATUS
+    elif reopen:
+        mode = AMENDMENT_MODE_REOPEN
     else:
         mode = AMENDMENT_MODE_WAIVE if waive else AMENDMENT_MODE_REPLACE
     header = f"task: {task_id}\nmode: {mode}\n"
@@ -2747,7 +2790,7 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
         header += f"status: {status}\n"
     if approach is not None:
         header += f"approach: {approach}\n"
-    header += f"ts: {utcnow()}\n\n"
+    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n\n"
     atomic_write(adir / fname, header + text.rstrip() + "\n")
     return fname
 
@@ -2862,6 +2905,9 @@ def amendment_entries(config_root: Path) -> list[dict]:
             "status": fields.get("status") if mode == AMENDMENT_MODE_STATUS else None,
             "approach": approach,
             "ts": ts,
+            # v0.42 B.6: the sub-second stamp beside `ts`, None when the header
+            # has none or it disagrees with `ts` (`precise_epoch`).
+            "tsEpoch": precise_epoch(ts, fields.get("tsEpoch")),
             "text": body.strip(),
         })
     return out
@@ -2893,7 +2939,10 @@ AMENDMENT_REFUSED_EVENT = "amendment.refused"
 # The events that record an operator status ruling taking effect: the generic
 # audit event, and `task.un_reopened` for the one ruling that restores a
 # cure-reopened task's pre-reopen status (PRD A.3). Both carry `file`.
-RULING_APPLIED_EVENTS = ("amendment_status_applied", UN_REOPEN_EVENT)
+# v0.42 B.3: `task.reopened` is a `--reopen` ruling taking effect.
+TASK_REOPENED_EVENT = "task.reopened"
+RULING_APPLIED_EVENTS = ("amendment_status_applied", UN_REOPEN_EVENT,
+                         TASK_REOPENED_EVENT)
 
 
 def _operator_ruling_applied(ev: dict) -> bool:
@@ -3167,6 +3216,120 @@ def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
     return record
 
 
+PETITION_SUPERSEDED_EVENT = "task.petition_superseded"
+PETITION_SUPERSESSION_SOURCE = "engine-supersession"
+
+
+def validated_successor_of(tasks: list, task_id: str) -> str | None:
+    """v0.42 B.1: the id of the first task, in plan order, that is
+    `validated` and names `task_id` in its own `supersedes` list; `None`
+    when there is none (a successor still pending, in progress or failed
+    does not count, and neither does a task that merely depends on it)."""
+    for t in tasks or []:
+        if (isinstance(t, dict) and t.get("status") == "validated"
+                and t.get("id") not in (None, "", task_id)
+                and isinstance(t.get("supersedes"), list)
+                and task_id in [str(s) for s in t["supersedes"]]):
+            return str(t["id"])
+    return None
+
+
+def petition_supersession_refusal(tasks: list, task_id: str,
+                                  vigilant: bool) -> str | None:
+    """v0.42 B.1: why the engine may not move `task_id` from `petitioned` to
+    `skipped` on its own authority, `None` when it may: the task must exist
+    and be `petitioned`, and a `validated` task must name it in `supersedes`.
+    Without such a successor only the operator exits
+    (`transitions.OPERATOR_TASK_STATUS_EXITS`: `amend --waive`,
+    `--status validated|skipped`, `--reopen`) apply."""
+    task = next((t for t in tasks or [] if isinstance(t, dict)
+                 and t.get("id") == task_id), None)
+    if task is None:
+        return "no matching task"
+    current = task.get("status", "pending")
+    if not transitions.is_legal_task_status_transition(
+            current, "skipped", vigilant, engine_supersession=True) \
+            or current != TASK_STATUS_PETITIONED:
+        return (f"only a petitioned task is skipped by supersession; this "
+                f"task is {current!r}")
+    if validated_successor_of(tasks, task_id) is None:
+        return ("no validated task names it in `supersedes`; only the "
+                "operator exits (`amend --waive`, `--status`, `--reopen`) "
+                "apply")
+    return None
+
+
+def apply_petition_supersession(run: "RunDir", task_id: str,
+                                vigilant: bool) -> dict:
+    """v0.42 B.1: the engine moves the `petitioned` task `task_id` to
+    `skipped` when a `validated` task names it in `supersedes`. The skipped
+    task records that successor (`supersededBy`, and a `notes` line), and
+    every other task whose `dependsOn` names it is re-pointed at the
+    successor (the successor itself just drops the edge), so a dependent is
+    held by neither a dead nor a petitioned task. Emits
+    `task.petition_superseded` (`taskId`, `successor`, `redirected`: the
+    re-pointed task ids). Refused (nothing written, `applied: False`, the
+    reason from `petition_supersession_refusal`) without such a successor.
+    Returns `{"taskId", "applied", "reason", "successor", "redirected"}`."""
+    data = run.read_tasks()
+    tasks = data.get("tasks", [])
+    record = {"taskId": task_id, "applied": False, "reason": "",
+              "successor": None, "redirected": []}
+    refusal = petition_supersession_refusal(tasks, task_id, vigilant)
+    if refusal:
+        record["reason"] = refusal
+        return record
+    successor = validated_successor_of(tasks, task_id)
+    redirected: list[str] = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        deps = t.get("dependsOn")
+        if t.get("id") == task_id or not isinstance(deps, list):
+            continue
+        if task_id not in deps:
+            continue
+        if t.get("id") == successor:
+            new_deps = [d for d in deps if d != task_id]
+        else:
+            new_deps = []
+            for d in deps:
+                swapped = successor if d == task_id else d
+                if swapped not in new_deps:
+                    new_deps.append(swapped)
+        t["dependsOn"] = new_deps
+        redirected.append(str(t.get("id")))
+    task = next(t for t in tasks
+                if isinstance(t, dict) and t.get("id") == task_id)
+    task["status"] = "skipped"
+    task["supersededBy"] = successor
+    task["notes"] = (f"Skipped by the engine: validated task {successor} "
+                     f"supersedes this petitioned task.")
+    run.write_tasks(data)
+    run.emit(PETITION_SUPERSEDED_EVENT, taskId=task_id, successor=successor,
+             redirected=redirected, source=PETITION_SUPERSESSION_SOURCE)
+    record.update(applied=True, successor=successor, redirected=redirected)
+    return record
+
+
+def apply_petition_supersessions(run: "RunDir", vigilant: bool) -> list[dict]:
+    """v0.42 B.1: `apply_petition_supersession` for every `petitioned` task
+    that has a `validated` successor, in plan order. A petitioned task with
+    no successor is left alone and not reported (this runs at every step
+    boundary). Returns the applied records."""
+    tasks = run.read_tasks().get("tasks", [])
+    out = []
+    for t in tasks:
+        if (isinstance(t, dict) and t.get("status") == TASK_STATUS_PETITIONED
+                and t.get("id") not in (None, "")
+                and validated_successor_of(tasks, t["id"]) is not None):
+            record = apply_petition_supersession(run, t["id"], vigilant)
+            if record["applied"]:
+                out.append(record)
+            tasks = run.read_tasks().get("tasks", [])
+    return out
+
+
 def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
                                    vigilant: bool) -> list[dict]:
     """Task 029 (#26, requirement E): the single engine-side applier for an
@@ -3206,6 +3369,101 @@ def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
                                           reason=e.get("text") or "",
                                           file=e.get("file"))
         record["file"] = e.get("file")
+        results.append(record)
+    return results
+
+
+def reopen_handled_files(run_root: Path) -> set[str]:
+    """The `--reopen` ruling files the engine already took a decision on
+    (applied, or refused for good), read from `events.jsonl`. A restarted
+    engine rebuilds its set from here, so a reopen is applied exactly once
+    however often the engine restarts."""
+    return {str(ev["file"]) for ev in read_events(
+        run_root, types=(TASK_REOPENED_EVENT, AMENDMENT_REFUSED_EVENT))
+        if ev.get("file") and ev.get("mode", AMENDMENT_MODE_REOPEN)
+        == AMENDMENT_MODE_REOPEN}
+
+
+def reopen_applied_files(run_root: Path) -> set[str]:
+    """The `--reopen` ruling files the engine APPLIED (a `task.reopened`
+    event names each one). Only these bind a judge: a refused reopen changed
+    no criteria, and one not decided yet may still be refused."""
+    return {str(ev["file"]) for ev in read_events(
+        run_root, types=(TASK_REOPENED_EVENT,)) if ev.get("file")}
+
+
+def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
+                                   approach: int | None,
+                                   handled: set[str]) -> list[dict]:
+    """v0.42 B.3: the engine-side applier of `ralphctl amend --reopen`.
+
+    Every `mode: reopen` entry under `<config_root>/amendments/` whose file is
+    not in `handled` and whose recorded approach is this one (or unrecorded)
+    is applied once, oldest first, then added to `handled`:
+
+    - a `failed` or `petitioned` task goes to `pending` in one
+      `run.write_tasks`: `validationAttempts` back to 0 (the spent count kept
+      as `priorValidationAttempts`), `failureKind`/`tierLadderExhausted`
+      dropped, `successCriteria` replaced by the ruling text with
+      `criteriaFingerprint`/`criteriaOfRecord` moved with it (a fresh
+      fingerprint, atomically, so the criteria-edit guard accepts it), and a
+      `task.reopened` event naming the file and the previous status;
+    - a task in any other status is refused for good: an `amendment.refused`
+      event whose reason names that status, and nothing is written;
+    - an entry naming a task the plan does not hold is refused the same way.
+
+    `pending` is not an edge of `transitions.TASK_STATUS_TABLE` out of either
+    status; this function, called only for a recorded operator ruling, is the
+    one path back. Returns one record per entry decided on this call:
+    `{"file", "taskId", "applied", "previous", "reason"}`."""
+    entries = [e for e in amendment_entries(config_root)
+               if e.get("mode") == AMENDMENT_MODE_REOPEN
+               and e.get("scope") == "task"
+               and e.get("file") not in handled
+               and (e.get("approach") is None or approach is None
+                    or e.get("approach") == approach)]
+    results: list[dict] = []
+    for e in entries:
+        task_id = str(e.get("taskId"))
+        data = run.read_tasks()
+        task = next((t for t in data.get("tasks") or []
+                     if isinstance(t, dict) and str(t.get("id")) == task_id),
+                    None)
+        record = {"file": e.get("file"), "taskId": task_id, "applied": False,
+                  "previous": None, "reason": ""}
+        if task is None:
+            record["reason"] = "no matching task"
+        else:
+            current = task.get("status", "pending")
+            record["previous"] = current
+            record["reason"] = transitions.reopen_refusal(current) or ""
+        if record["reason"]:
+            run.emit(AMENDMENT_REFUSED_EVENT, file=e.get("file"),
+                     taskId=task_id, previous=record["previous"],
+                     status="pending", mode=AMENDMENT_MODE_REOPEN,
+                     reason=record["reason"])
+            handled.add(str(e.get("file")))
+            results.append(record)
+            continue
+        old = task.get("successCriteria")
+        new = (e.get("text") or "").strip()
+        reset_validation_attempts_for_reopen(task)
+        task["validationAttempts"] = 0
+        task["status"] = "pending"
+        task.pop("failureKind", None)
+        task.pop(TASK_TIER_LADDER_EXHAUSTED_FIELD, None)
+        task["successCriteria"] = new
+        task["criteriaFingerprint"] = hashlib.sha256(
+            new.encode("utf-8")).hexdigest()
+        task["criteriaOfRecord"] = new
+        run.write_tasks(data)
+        run.emit(TASK_REOPENED_EVENT, taskId=task_id,
+                 previous=record["previous"], status="pending",
+                 source="operator", file=e.get("file"),
+                 approach=e.get("approach"), oldCriteria=old,
+                 newCriteria=new)
+        handled.add(str(e.get("file")))
+        record["applied"] = True
         results.append(record)
     return results
 
@@ -3560,19 +3818,29 @@ def due_phase_id(data: dict) -> str | None:
 
 
 def record_phase_start_head(data: dict, phase_id: str | None,
-                            head: str | None) -> bool:
+                            head: str | None,
+                            repo_heads: dict | None = None) -> bool:
     """PRD v0.37 requirement B.3: record `head` (the workspace HEAD) as
     `phase_id`'s `startHead`, in `data` (the caller writes it back through
     `RunDir.write_tasks`). Written once: a phase that already has a
     `startHead`, an unknown phase and an unreadable HEAD (`None`) leave
-    `data` untouched. True when it wrote."""
-    if not head:
+    `data` untouched. True when it wrote.
+
+    PRD v0.42 A.3: `repo_heads` (`{<checkout path relative to the
+    workspace>: <sha or None>}`, given only for a workspace whose root is not
+    itself a checkout) is stored beside it as the optional `startRepoHeads`,
+    under the same write-once rule; an absent key is what every 0.41 plan
+    carries."""
+    if not head and not repo_heads:
         return False
     for p in data.get("phases") or []:
         if isinstance(p, dict) and p.get("id") == phase_id:
-            if p.get("startHead"):
+            if p.get("startHead") or p.get("startRepoHeads"):
                 return False
-            p["startHead"] = head
+            if head:
+                p["startHead"] = head
+            if repo_heads:
+                p["startRepoHeads"] = dict(repo_heads)
             return True
     return False
 
@@ -5684,36 +5952,163 @@ def is_review_cure_origin(task: dict) -> bool:
     return isinstance(task, dict) and task.get("origin") == TASK_ORIGIN_REVIEW_CURE
 
 
-# The same clause boundary `plan_ingestion._CLAUSE_SPLIT_RE` uses --
-# duplicated here (not imported) for the same reason `_WORKER_SPLIT_
-# PASSTHROUGH_FIELDS` above is duplicated rather than imported: this
-# module must not depend on `plan_ingestion` (the reverse dependency
-# already exists).
-_CURE_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+(?=\s|$)")
+def current_pass_cure_task_ids(run_root: Path,
+                               approach: int | None) -> frozenset[str]:
+    """PRD v0.42 A.2: the cure task ids of the CURRENT cure pass of
+    `approach`, read from `cure-lineage.json`: per plan-phase scope (the
+    final review's own scope and each phase's), the latest GRANTED pass plus
+    every petition-remedy pass recorded after it (a scope with only remedy
+    passes contributes all of them) -- the same scope `LoopSupervisor.
+    _confirmation_source` renders to a confirmation review. An earlier
+    pass's cure task is not in it. Empty when `approach` is `None` or the
+    approach has no pass."""
+    if approach is None:
+        return frozenset()
+    by_scope: dict = {}
+    for p in read_cure_lineage(run_root)["passes"]:
+        if isinstance(p, dict) and p.get("approach") == approach:
+            by_scope.setdefault(p.get("planPhase"), []).append(p)
+    ids: set[str] = set()
+    for passes in by_scope.values():
+        start = 0
+        for i, p in enumerate(passes):
+            if p.get("kind", "granted") == "granted":
+                start = i
+        for p in passes[start:]:
+            findings = p.get("findings")
+            if isinstance(findings, dict):
+                ids.update(k for k in findings if isinstance(k, str))
+    return frozenset(ids)
 
 
-def _cure_task_success_criteria(finding: dict) -> str:
-    """Task 009 (requirement C.1, #141): build a cure task's
-    `successCriteria` from a single blocking finding's own `clause` and
-    `evidence`, split at the same sentence/clause boundary a planner's
-    own criteria are held to and bounded to at most 5 clauses -- so an
-    engine-generated cure task's criteria stays inside the same shape a
-    planner-authored one must, never an unbounded dump of a verbose
-    finding's full prose.
-    """
-    clause = str(finding.get("clause") or "").strip()
-    evidence = str(finding.get("evidence") or "").strip()
-    parts: list[str] = []
-    for text in (clause, evidence):
-        if not text:
+def review_cure_supersedes_chain(tasks: list, task: dict,
+                                 current_pass_ids=None) -> list[dict] | None:
+    """PRD v0.42 A.2: the `supersedes` chain from `task` up to the nearest
+    review-cure-origin task it replaces, as the list of tasks passed on the
+    way (each hop's `supersedes` entries are searched breadth-first, in
+    order), the cure task LAST. `None` when the chain reaches no such task.
+
+    `current_pass_ids` (see `current_pass_cure_task_ids`) restricts which
+    cure tasks count: ancestry reaching only a cure task outside it is stale
+    -- an earlier pass's -- and gives `None`. `None` (the default) restricts
+    nothing. Cycle-safe."""
+    by_id = {t.get("id"): t for t in tasks
+             if isinstance(t, dict) and t.get("id") is not None}
+    if not isinstance(task, dict):
+        return None
+    seen = {task.get("id")}
+    queue: list[tuple[dict, list[dict]]] = [(task, [])]
+    while queue:
+        node, path = queue.pop(0)
+        supersedes = node.get("supersedes")
+        if not isinstance(supersedes, list):
             continue
-        for piece in _CURE_CLAUSE_SPLIT_RE.split(text):
-            piece = piece.strip()
-            if piece:
-                parts.append(piece)
-    if not parts:
-        parts = ["resolve the review finding"]
-    return "; ".join(parts[:5])
+        for sid in supersedes:
+            if not isinstance(sid, str) or sid in seen:
+                continue
+            seen.add(sid)
+            anc = by_id.get(sid)
+            if not isinstance(anc, dict):
+                continue
+            hop = path + [anc]
+            if is_review_cure_origin(anc) and (
+                    current_pass_ids is None or sid in current_pass_ids):
+                return hop
+            queue.append((anc, hop))
+    return None
+
+
+def is_review_cure(tasks: list, task: dict, current_pass_ids=None) -> bool:
+    """PRD v0.42 A.2, THE ONE predicate: a task is a cure when its own
+    `origin` is `review-cure`, or -- whatever its origin -- when its
+    `supersedes` chain reaches a review-cure task of the current pass
+    (`review_cure_supersedes_chain`, resolved against `current_pass_ids`;
+    `None` restricts nothing). The worker prompt, the verify prompt, the
+    outstanding-cure guard, the confirmation matching and the root walk
+    (`review_cure_lineage_ids`, so `root_cure_task_id` and every `reopens`
+    resolution) all call it, in place of the origin-only
+    `is_review_cure_origin`."""
+    if is_review_cure_origin(task):
+        return True
+    return review_cure_supersedes_chain(tasks, task, current_pass_ids) is not None
+
+
+def review_cure_lineage_ids(tasks: list, task_id: str,
+                            current_pass_ids=None) -> list[str]:
+    """PRD v0.42 A.2: the ids from `task_id` (first) to the root cure task
+    it descends from (last), every task passed on the way in between.
+
+    Two links are followed. `reopensCureTaskId` (a cure that reopens an
+    earlier pass's finding) as ever; and, on a task carrying none that is
+    not itself review-cure-origin but IS a cure (`is_review_cure`), its
+    `supersedes` chain to the cure it replaces. Only the FIRST link -- from
+    `task_id` itself -- is resolved against `current_pass_ids`, the current
+    pass; every later link is history (a reopen naming an earlier pass's
+    replacement, that replacement's own ancestry) and is followed
+    unrestricted, so the root is the original cure however many passes
+    and replacements lie between.
+
+    An id the walk cannot resolve is its own root; the walk is capped and
+    stops the moment an id repeats."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    path: list[str] = []
+    seen: set = set()
+    current = task_id
+    first = True
+    for _ in range(len(tasks) + 2):
+        if current in seen:
+            break
+        seen.add(current)
+        path.append(current)
+        task = by_id.get(current)
+        if not isinstance(task, dict):
+            break
+        parent = task.get("reopensCureTaskId")
+        if isinstance(parent, str) and parent.strip():
+            hop = [parent.strip()]
+        else:
+            if is_review_cure_origin(task):
+                break
+            ids = current_pass_ids if first else None
+            if not is_review_cure(tasks, task, ids):
+                break
+            chain = review_cure_supersedes_chain(tasks, task, ids)
+            if not chain:
+                break
+            hop = [str(t.get("id")) for t in chain]
+        first = False
+        for mid in hop[:-1]:
+            if mid not in seen:
+                path.append(mid)
+        current = hop[-1]
+    if path[-1] != current:
+        # the cyclic/capped case: the id the walk stopped on is the root,
+        # as `root_cure_task_id` has always answered.
+        path.append(current)
+    return path
+
+
+def review_cure_root_id(tasks: list, task: dict,
+                        current_pass_ids=None) -> str | None:
+    """PRD v0.42 A.2: the root cure task id `task` descends from when it IS
+    a cure (`is_review_cure`), else `None` -- the last id of
+    `review_cure_lineage_ids`."""
+    if not isinstance(task, dict) or not is_review_cure(
+            tasks, task, current_pass_ids):
+        return None
+    tid = str(task.get("id"))
+    if not any(isinstance(t, dict) and t.get("id") == tid for t in tasks):
+        tasks = [*tasks, task]
+    return root_cure_task_id(tasks, tid, current_pass_ids)
+
+
+# A cure task built from a finding that carries no `cured_when` (a
+# hand-built fixture, or a finding recorded before `cured_when` existed)
+# still needs a non-empty criterion. It is this fixed sentence, never text
+# derived from the finding's `clause` or `evidence`: those go to the task's
+# `description`, and a criterion cut from them could stop mid-sentence.
+CURE_CRITERIA_WITHOUT_CURED_WHEN = (
+    "resolve the review finding this task's title and description name")
 
 
 def _cure_task_description(finding: dict) -> str:
@@ -5721,13 +6116,13 @@ def _cure_task_description(finding: dict) -> str:
     `description` field -- distinct from `successCriteria`, which this
     same task now sources from the finding's own `cured_when` when it
     carries one (`cure_task_from_finding` below) -- built from the SAME
-    `clause` + `evidence` pair `_cure_task_success_criteria` used to fold
-    into `successCriteria` alone before `cured_when` existed. Plain
+    `clause` + `evidence` pair that, before `cured_when` existed, was folded
+    into `successCriteria` (it no longer is, for any finding). Plain
     concatenation, no clause-count bound: this field is not itself a
     criterion a worker is scored against, only the human-readable context
     a worker or reader sees beside the specification (`cured_when`, or on
-    a legacy finding missing it, the same fallback text `_cure_task_
-    success_criteria` still builds) that IS the criterion.
+    a finding missing it `CURE_CRITERIA_WITHOUT_CURED_WHEN`) that IS the
+    criterion.
     """
     clause = str(finding.get("clause") or "").strip()
     evidence = str(finding.get("evidence") or "").strip()
@@ -5738,9 +6133,8 @@ def _cure_task_description(finding: dict) -> str:
 def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     """Task 009 (PRD requirement C.1, #141): the one cure task built from
     a single BLOCKING, curable finding a `rejected` review just returned
-    -- `title` from the finding's own `clause`, `successCriteria` built
-    from that same `clause` plus its `evidence` (`_cure_task_success_
-    criteria` above), `origin: "review-cure"` always. `id` is
+    -- `title` from the finding's own `clause`, `successCriteria` the
+    finding's own `cured_when` (below), `origin: "review-cure"` always. `id` is
     deterministic from `(approach, index)` -- `f"cure-{approach:02d}-
     {index:02d}"` -- so every cure task this run ever creates has a
     unique, human-legible id without reading the rest of `tasks.json`
@@ -5761,9 +6155,11 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     ladder above sees only the residue -- an overrun no legal rewrite can
     fix. This function itself is unaffected and still copies `cured_when`
     VERBATIM. A finding with no `cured_when` -- a hand-built
-    fixture, or a finding from before this task existed -- falls back to
-    `_cure_task_success_criteria`'s own clause+evidence derivation,
-    unchanged. Either way, `description` (new) is always built from
+    fixture, or a finding from before this task existed -- gets the fixed
+    `CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence: the clause-and-evidence
+    derivation (cut at five clauses, which could stop mid-sentence) is gone
+    for every finding source, and the evidence reaches the task only through
+    `description`. Either way, `description` (new) is always built from
     `clause` + `evidence` alone (`_cure_task_description` above) -- the
     human-readable context beside whichever text is actually the
     criterion.
@@ -5790,7 +6186,7 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     if isinstance(cured_when, str) and cured_when.strip():
         success_criteria = cured_when.strip()
     else:
-        success_criteria = _cure_task_success_criteria(finding)
+        success_criteria = CURE_CRITERIA_WITHOUT_CURED_WHEN
     task = {
         "id": f"cure-{approach:02d}-{index:02d}",
         "title": clause,
@@ -6516,7 +6912,8 @@ def cure_pass_preview(tasks: list, blocking: list[dict]) -> dict:
 def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                       pre_cure_head: str | None = None,
                       pass_kind: str = "granted",
-                      phase: str | None = None) -> list:
+                      phase: str | None = None,
+                      pre_cure_repo_heads: dict | None = None) -> list:
     """Task 009 (PRD requirement C.1, #141; cured under task 006, C.1
     finding 4): append exactly one cure task per entry of `blocking` (in
     finding order) to `tasks.json` and return exactly one id per entry.
@@ -7137,7 +7534,8 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         record_cure_pass_lineage(run.root, approach=approach,
                                  pre_cure_head=pre_cure_head,
                                  findings_by_cure_task_id=pass_findings,
-                                 kind=pass_kind, plan_phase=lineage_phase)
+                                 kind=pass_kind, plan_phase=lineage_phase,
+                                 pre_cure_repo_heads=pre_cure_repo_heads)
     return inserted
 
 
@@ -7391,8 +7789,11 @@ def steering_origin_outstanding(tasks_doc, phase: str | None = None,
 
 
 def review_cure_origin_outstanding(tasks_doc, phase: str | None = None,
-                                   settled=()) -> list:
-    """Every `review-cure`-origin task (`is_review_cure_origin`) that is NOT
+                                   settled=(),
+                                   current_pass_ids=None) -> list:
+    """Every cure task (`is_review_cure`: `review-cure` origin, or a task
+    whose `supersedes` chain reaches a cure of the current pass --
+    `current_pass_ids`, PRD v0.42 A.2) that is NOT
     yet terminal (`task_is_terminal`), in plan order -- the sibling of
     `steering_origin_outstanding` just above, for `_terminal_success_
     blockers`'s THIRD blocker (task 018, PRD requirement D.1, #220).
@@ -7410,8 +7811,10 @@ def review_cure_origin_outstanding(tasks_doc, phase: str | None = None,
     """
     tasks = (tasks_doc.get("tasks") if isinstance(tasks_doc, dict)
              else tasks_doc)
-    return [t for t in (tasks or [])
-            if is_review_cure_origin(t) and not task_is_terminal(t)
+    tasks = tasks or []
+    return [t for t in tasks
+            if is_review_cure(tasks, t, current_pass_ids)
+            and not task_is_terminal(t)
             and not _settled_petitioned(t, settled)
             and (phase is None or t.get("phase") == phase)]
 
@@ -8578,7 +8981,8 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
                              pre_cure_head: str | None,
                              findings_by_cure_task_id: dict,
                              kind: str = "granted",
-                             plan_phase: str | None = None) -> dict:
+                             plan_phase: str | None = None,
+                             pre_cure_repo_heads: dict | None = None) -> dict:
     """Append one pass entry -- `{"approach", "preCureHead", "findings",
     "kind", "recordedAt"}` -- to the lineage document and persist it.
     `findings` is `findings_by_cure_task_id` verbatim: one `{"clause",
@@ -8628,12 +9032,22 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
         # plan's phase-gate pass or petition remedy carries the key, so a
         # no-phase plan's lineage stays byte-for-byte what it was.
         entry["planPhase"] = plan_phase
+    if pre_cure_repo_heads:
+        # PRD v0.42 A.3: an OPTIONAL addition beside the singular
+        # `preCureHead` -- `{<checkout path relative to the workspace>:
+        # <sha or null>}`, one per git checkout directly under a workspace
+        # whose root is not itself a checkout. Absent on a single-checkout
+        # workspace (the singular head already says it, so that record is
+        # byte-for-byte what it was) and on every run dir 0.41 wrote; a
+        # reader treats a missing key as "no per-repository heads".
+        entry["preCureRepoHeads"] = dict(pre_cure_repo_heads)
     passes.append(entry)
     atomic_write_json(cure_lineage_path(run_root), {**doc, "passes": passes})
     return entry
 
 
-def root_cure_task_id(tasks: list, task_id: str) -> str:
+def root_cure_task_id(tasks: list, task_id: str,
+                      current_pass_ids=None) -> str:
     """Task 007 (PRD v0.27 requirement B.4/B.5, #274): follow `task_id`
     back through `tasks[].reopensCureTaskId` to its ultimate ancestor --
     the root cure task the whole reopen chain descends from (`cure-01-
@@ -8652,22 +9066,15 @@ def root_cure_task_id(tasks: list, task_id: str) -> str:
     happen -- only `cure_task_from_finding` ever writes this field, and
     only backward to an EARLIER pass's own task) can never spin forever;
     it stops the moment an id repeats.
+
+    PRD v0.42 A.2: the walk is `review_cure_lineage_ids` -- a task that is
+    not itself review-cure-origin but is a cure (`is_review_cure`) has the
+    cure it replaces as its parent, the first link resolved against
+    `current_pass_ids` (`None` restricts nothing) and every later one
+    followed unrestricted -- so a `reopens` naming a replacement reaches
+    the root cure, not a task that no longer carries the finding.
     """
-    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
-    seen: set = set()
-    current = task_id
-    for _ in range(len(tasks) + 1):
-        if current in seen:
-            break
-        seen.add(current)
-        task = by_id.get(current)
-        if not isinstance(task, dict):
-            break
-        parent = task.get("reopensCureTaskId")
-        if not isinstance(parent, str) or not parent.strip():
-            break
-        current = parent.strip()
-    return current
+    return review_cure_lineage_ids(tasks, task_id, current_pass_ids)[-1]
 
 
 def review_early_verdict_path(run_root: Path) -> Path:
@@ -11422,6 +11829,36 @@ def with_effective_spend(status: Any, run_root: Path, *,
     return out
 
 
+def _external_edit_task_ids(previous: object, view: object) -> list[str]:
+    """The ids of the tasks a `tasks.json` view edit changed, for the
+    `plan.external_edit_refused` report (PRD v0.42 B.3.2). Total over ANY
+    view: a view is whatever a host wrote, so `"tasks": null`, a non-list,
+    non-dict entries or an unhashable `id` yield what can be named (often
+    nothing) and never raise -- naming the tasks is a courtesy, the event
+    itself must always go out."""
+    def by_id(doc: object) -> dict[str, object]:
+        tasks = doc.get("tasks") if isinstance(doc, dict) else None
+        out: dict[str, object] = {}
+        for t in tasks if isinstance(tasks, list) else []:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("id")
+            if not isinstance(tid, str):
+                try:
+                    tid = json.dumps(tid, sort_keys=True, default=repr)
+                except (TypeError, ValueError, RecursionError):
+                    tid = repr(tid)
+            out[tid] = t
+        return out
+
+    try:
+        old, new = by_id(previous), by_id(view)
+        return sorted(i for i in old.keys() | new.keys()
+                      if old.get(i) != new.get(i))[:20]
+    except Exception:  # never the report's reason not to go out
+        return []
+
+
 @dataclass
 class RunDir:
     """Layout of /run and helpers over it. Engine-owned."""
@@ -11450,6 +11887,12 @@ class RunDir:
     # loop registers itself (`set_tasks_write_hook`).
     _tasks_write_hook: object | None = field(default=None, repr=False,
                                              compare=False)
+    # PRD v0.42 B.3.2: called with the operator-facing message whenever
+    # `write_tasks` finds the `tasks.json` view edited out of band (see
+    # `_report_external_edit`). Best-effort; `None` until the loop registers
+    # its notifier (`set_external_edit_hook`).
+    _external_edit_hook: object | None = field(default=None, repr=False,
+                                               compare=False)
 
     def __post_init__(self) -> None:
         for sub in ("steering", "iterations", "approaches", "artifacts"):
@@ -11852,6 +12295,7 @@ class RunDir:
         reader that is not the engine (`privsep.write_protected_tasks_json`).
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
+        self._report_external_edit()
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
         clock = getattr(at_commit, "now", None)
@@ -11893,6 +12337,57 @@ class RunDir:
             phase = plan_phase_status(data)
             if self.read_status().get("planPhase", _MISSING) != phase:
                 self.update_status()
+
+    def _report_external_edit(self) -> None:
+        """PRD v0.42 B.3.2: immediately before `write_tasks` refreshes an
+        existing `tasks.json` VIEW, compare it with the previous protected
+        plan. A host (or agent) edit of the view never reaches the engine --
+        it reads only the protected record -- so the refresh that follows
+        silently restored the plan. A mismatch is now said out loud: one
+        `plan.external_edit_refused` event naming `steer` and `amend
+        --reopen` (the two supported ways to change the plan), plus a
+        best-effort operator notification; the refresh then restores the
+        authoritative view. No edit, no view yet, or no previous protected
+        plan (the first write; a pre-protected-record fixture whose view IS
+        the record) emits nothing. Never raises: reporting must not stop the
+        write it precedes."""
+        try:
+            if not self.tasks_file.is_file():
+                return
+            previous = self.read_tasks_result(persist=False)
+            if previous.source != "file" or previous.stale:
+                return
+            try:
+                view = json.loads(self.tasks_file.read_bytes().decode("utf-8"))
+            except (OSError, ValueError, RecursionError):
+                view = None
+            if view == previous.doc:
+                return
+            changed = _external_edit_task_ids(previous.doc, view)
+            message = (
+                "tasks.json was edited outside the engine; the edit is "
+                "ignored and the authoritative plan restored. To change the "
+                "plan use `steer` (a steering note) or `amend --reopen` (to "
+                "move a failed or petitioned task back to pending)."
+                + (f" Differing tasks: {', '.join(changed)}." if changed
+                   else ""))
+            self.emit("plan.external_edit_refused", message=message,
+                      taskIds=changed,
+                      viewReadable=isinstance(view, dict))
+            hook = self._external_edit_hook
+            if callable(hook):
+                try:
+                    hook(message)
+                except Exception as exc:  # best effort, never the write's
+                    log.warning("external-edit notification failed: %r", exc)
+        except Exception as exc:
+            log.warning("could not check tasks.json for an external edit: "
+                        "%r", exc)
+
+    def set_external_edit_hook(self, hook) -> None:
+        """Register the best-effort operator notification `write_tasks` calls
+        when it reports an external `tasks.json` edit."""
+        self._external_edit_hook = hook
 
     def read_tasks(self) -> dict:
         """The tasks.json payload, via the hardened read path (task 002/#15):
@@ -12280,6 +12775,8 @@ class RunDir:
         with self._events_lock:
             self._event_id += 1
             event = {"id": self._event_id, "ts": utcnow(), "type": type_, **data}
+            if type_ in PRECISE_TS_EVENT_TYPES and "tsEpoch" not in event:
+                event["tsEpoch"] = epoch_now()
             # Mechanical secret redaction (task 060): scrub the persisted
             # line -- never the in-memory dict returned to the caller, which
             # isn't written anywhere else.

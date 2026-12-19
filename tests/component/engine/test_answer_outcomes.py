@@ -234,6 +234,427 @@ def test_k_zero_with_approaches_left_archives_and_replans_on_the_next(
     assert sup._approach == 2
 
 
+# -- PRD v0.42 B.1: a waiver of a finding is no ruling on a petition ---------
+
+def _petitioned_plan(sup, *statuses: str) -> None:
+    """Rewrite the plan as one validated task plus a petitioned task per
+    `statuses` entry (or, for any other status, a task of that status): the
+    shape of a finished plan whose only blocker is a leftover petition."""
+    from ralphd.engine.state import atomic_write_json
+    tasks = [{"id": "001", "title": "done", "status": "validated",
+              "successCriteria": "it works"}]
+    for i, status in enumerate(statuses, start=2):
+        tasks.append({"id": f"{i:03d}", "title": f"gap {i}", "status": status,
+                      "successCriteria": "it works", "validationAttempts": 3,
+                      "validationNotes": "criterion cannot hold"})
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+
+
+@pytest.mark.parametrize("statuses", [("petitioned",),
+                                      ("petitioned", "petitioned")],
+                         ids=["one-petition", "two-petitions"])
+def test_waiving_every_finding_is_refused_while_a_petition_has_no_ruling(
+        tmp_path, statuses):
+    """B.1: every blocking finding waived concludes the final review
+    VERIFIED, but the waiver covers findings, never a petition. The answer
+    is refused before anything is written and the park stays held."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, *statuses)
+
+    with pytest.raises(answering.AnswerRefused) as refused:
+        sup.answer(waive=["F1", "F2"], note="accepted risks")
+
+    assert "petition" in refused.value.message
+    assert "Task 002: gap 2" in refused.value.message
+    assert "amend" in refused.value.message
+    assert _status(sup)["state"] == "awaiting_input", "a refusal changes nothing"
+    assert not sup.run.waiver_entries() and not sup.run.ruling_entries()
+    assert not _answered(sup)
+
+
+def test_waiving_every_finding_is_taken_once_the_petition_is_settled(tmp_path):
+    """The control: with the petitioned task settled (here the operator's
+    `--status skipped` ruling) the same answer is VERIFIED as before."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, "skipped")
+
+    record = sup.answer(waive=["F1", "F2"])
+
+    assert record["outcome"] == "verified"
+    assert _step_paused(sup) == ("done", "succeeded")
+
+
+def test_a_partial_waiver_is_not_held_to_the_petition_rule(tmp_path):
+    """Only the VERIFIED outcome is the all-findings-waived path: waiving one
+    of two findings replans on the other, whatever petition is left."""
+    sup = _park_incurable(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned")
+
+    record = sup.answer(waive=["F1"], cure_rounds=0)
+
+    assert record["outcome"] == "next_approach"
+
+
+def _review_rules_on(sup, adjudications: list[dict]) -> tuple:
+    """Run ONE real final-review step over the plan as it stands: the hat
+    answers `rejected` over one unrelated, incurable blocking finding (F1),
+    with `adjudications` as its `petition_adjudications`. The incurable
+    finding parks the run on the operator."""
+    from ralphd.engine import findings as _findings
+
+    def reply():
+        _findings.write_findings_json(sup.run.findings_json_file, [
+            _finding(False, "requirement Z (#9)", "Z is not there")])
+        from tests.component.judges.test_rejection_ladder import _result
+        return _result(json.dumps({
+            "verdict": "rejected", "reason": "Z is missing",
+            "petition_adjudications": adjudications}))
+
+    async def review_run(prompt, transcript, **kw):
+        return reply()
+    sup.runner.run = review_run  # type: ignore[method-assign]
+    return asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+
+
+_REFUTE_002 = [{"obligation": "Task 002: gap 2", "adjudication": "REFUTED",
+                "remedy": "rerun the check with the fixture reset",
+                "remedy_type": "form"}]
+_CONFIRM_002 = [{"obligation": "Task 002: gap 2", "adjudication": "CONFIRMED"}]
+
+
+@pytest.mark.parametrize("ruling, ruled_status", [
+    (_REFUTE_002, "failed"), (_CONFIRM_002, "petitioned")],
+    ids=["refuted-one-of-two", "confirmed-one-of-two"])
+def test_a_waiver_after_a_ruling_on_one_petition_is_refused_for_the_other(
+        tmp_path, ruling, ruled_status):
+    """B.1: the final review is put two petitions (002, 003), rules on 002
+    only, and parks on an unrelated finding. Waiving that finding would
+    conclude the review VERIFIED with 003 unruled, so the answer is refused.
+    A REFUTED ruling fails 002, and a plan with a `failed` task no longer
+    reads as "finished but for petitions", so the guard cannot rebuild the
+    set from the plan: the park question records it (`unruledPetitions`)."""
+    sup = _make(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned", "petitioned")
+
+    outcome = _review_rules_on(sup, ruling)
+
+    assert outcome[:2] == ("advance", "paused")
+    status = _status(sup)
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"]["unruledPetitions"] == ["Task 003: gap 3"]
+    by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
+    assert (by_id["002"], by_id["003"]) == (ruled_status, "petitioned")
+
+    with pytest.raises(answering.AnswerRefused) as refused:
+        sup.answer(waive=["F1"], note="accepted risk")
+
+    assert "Task 003: gap 3" in refused.value.message
+    assert "Task 002" not in refused.value.message, "002 has its ruling"
+    assert _status(sup)["state"] == "awaiting_input", "the park stays held"
+    assert not sup.run.waiver_entries() and not _answered(sup)
+    assert _status(sup).get("verdict") != "verified"
+
+
+def test_the_unruled_petitions_survive_an_engine_restart_while_parked(tmp_path):
+    """The recorded set lives on the parked question in status.json, so a
+    fresh engine over the same run dir (nothing in memory) refuses the same
+    answer."""
+    sup = _make(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned", "petitioned")
+    assert _review_rules_on(sup, _REFUTE_002)[:2] == ("advance", "paused")
+
+    from ralphd.engine.state import atomic_write_json
+    parked = _status(sup)
+    fresh = _supervisor(sup.run.root, peer_verdict_gate=False)
+    fresh._approach = 1
+    # the factory starts a run; put back the status the parked engine left
+    atomic_write_json(fresh.run.status_file, parked)
+    assert fresh._review_unruled_petitions == []
+    with pytest.raises(answering.AnswerRefused) as refused:
+        fresh.answer(waive=["F1"])
+
+    assert "Task 003: gap 3" in refused.value.message
+    assert _status(fresh)["state"] == "awaiting_input"
+
+
+@pytest.mark.parametrize("settle", ["skipped", "clause-waiver"])
+def test_once_the_unruled_petition_is_settled_the_waiver_is_verified(
+        tmp_path, settle):
+    """The control: the operator settles 003 after the park (`--status
+    skipped`, or a waiver of its obligation), and the same answer concludes
+    the review VERIFIED and finishes the run."""
+    sup = _make(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned", "petitioned")
+    assert _review_rules_on(sup, _REFUTE_002)[:2] == ("advance", "paused")
+    if settle == "skipped":
+        doc = sup.run.read_tasks()
+        for t in doc["tasks"]:
+            if t["id"] == "003":
+                t["status"] = "skipped"
+        sup.run.write_tasks(doc)
+    else:
+        sup.run.add_waiver(clause="Task 003: gap 3", finding="accepted gap",
+                           judge="review", note="operator accepts it")
+
+    record = sup.answer(waive=["F1"])
+
+    assert record["outcome"] == "verified"
+    assert _step_paused(sup) == ("done", "succeeded")
+
+
+def test_a_review_that_rules_on_every_petition_parks_with_none_recorded(
+        tmp_path):
+    """The control: a review that rules on both petitions records none on the
+    question, and waiving its unrelated finding is VERIFIED as before."""
+    sup = _make(tmp_path, "review")
+    _petitioned_plan(sup, "petitioned", "petitioned")
+    both = _REFUTE_002 + [{"obligation": "Task 003: gap 3",
+                           "adjudication": "CONFIRMED"}]
+    assert _review_rules_on(sup, both)[:2] == ("advance", "paused")
+    assert "unruledPetitions" not in _status(sup)["inputQuestion"]
+
+    record = sup.answer(waive=["F1"])
+
+    assert record["outcome"] == "verified"
+    assert _step_paused(sup) == ("done", "succeeded")
+
+
+def _faulted_pass_then(sup, retry_payload: dict, *, restart=None,
+                       first=None, statuses=("failed", "petitioned")):
+    """B.1 over a review fault: pass 1 is put petitions 002 and 003, gives a
+    valid REFUTED ruling on 002 only and writes a malformed findings sidecar
+    (a curable finding with no `cured_when`) on every attempt, so it takes
+    `review_judge_fault_retry` with 002 already failed. Pass 2 answers
+    `retry_payload` over one unrelated finding (F1, clause `requirement Z
+    (#9)`), which sits under a stored waiver (no finding when it says
+    `verified`). `restart`, when given, builds
+    the engine that runs pass 2 from the run dir (nothing in memory).
+    `first` replaces pass 1's `petition_adjudications` and `statuses` is the
+    (002, 003) status pair expected after it.
+    Returns `(engine, pass-2 outcome, pass-2 prompts)`."""
+    from tests.component.judges.test_rejection_ladder import _result
+    _petitioned_plan(sup, "petitioned", "petitioned")
+    sup.run.add_waiver(clause="requirement Z (#9)", finding="Z is not there",
+                       judge="review", note="an older, unrelated waiver")
+
+    async def no_wait(hat, description):
+        return "retry"
+
+    async def faulted(prompt, transcript, **kw):
+        sup.run.findings_json_file.write_text(json.dumps([
+            {"severity": "blocking", "curable": True,
+             "clause": "requirement Y (#8)", "evidence": "Y is not there"}]))
+        return _result(json.dumps({
+            "verdict": "rejected", "reason": "Y is missing",
+            "petition_adjudications": first or _REFUTE_002}))
+    sup._judge_fault_backoff = no_wait  # type: ignore[method-assign]
+    sup.runner.run = faulted  # type: ignore[method-assign]
+    outcome1 = asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+    assert outcome1 == ("advance", "review", "review_judge_fault_retry")
+    by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
+    assert (by_id["002"], by_id["003"]) == statuses
+    assert sup._advance("review", "review", outcome1[2]) == "review"
+
+    engine = sup if restart is None else restart(sup)
+    prompts: list[str] = []
+
+    async def retried(prompt, transcript, **kw):
+        from ralphd.engine import findings as _findings
+        prompts.append(prompt)
+        _findings.write_findings_json(engine.run.findings_json_file, [
+            _finding(False, "requirement Z (#9)", "Z is not there")]
+            if retry_payload.get("verdict") == "rejected" else [])
+        return _result(json.dumps(retry_payload))
+    engine.runner.run = retried  # type: ignore[method-assign]
+    outcome = asyncio.run(asyncio.wait_for(engine._step_review(), 30))
+    return engine, outcome, prompts
+
+
+def _types(sup) -> list[str]:
+    return [e.get("type") for e in read_events(sup.run.root)]
+
+
+_REJECT_Z = {"verdict": "rejected", "reason": "Z is missing"}
+
+
+def test_a_waiver_after_a_faulted_ruling_pass_is_refused_for_the_other(
+        tmp_path):
+    """The verifier's probe: the retried pass rebuilt the outstanding set
+    from a plan in which 002 had failed, found no petition, and took the
+    stored waiver of its only finding as VERIFIED with 003 unruled. The set
+    put to this approach's final review is recorded, so the retry is held to
+    003: the waiver is withheld and the run parks, never VERIFIED."""
+    sup = _make(tmp_path, "review")
+
+    sup, outcome, prompts = _faulted_pass_then(sup, _REJECT_Z)
+
+    assert outcome[:2] == ("advance", "paused")
+    status = _status(sup)
+    assert status.get("verdict") != "verified"
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"]["unruledPetitions"] == ["Task 003: gap 3"]
+    assert "rejection.waived" not in _types(sup)
+    assert "rejection.waiver_withheld" in _types(sup)
+    assert status["finalReviewPetitions"] == {
+        "approach": 1, "obligations": ["Task 002: gap 2", "Task 003: gap 3"]}
+    with pytest.raises(answering.AnswerRefused) as refused:
+        sup.answer(waive=["F1"])
+    assert "Task 003: gap 3" in refused.value.message
+
+
+def test_the_retried_review_is_told_the_petition_it_left_unruled(tmp_path):
+    """The same rule on the prompt built for the retry: the retried pass is
+    put 003 (still unruled), and not 002, which has its ruling."""
+    sup = _make(tmp_path, "review")
+
+    _, _, prompts = _faulted_pass_then(sup, _REJECT_Z)
+
+    assert prompts, "the retried pass was dispatched"
+    head = "## Outstanding petitions awaiting your ruling"
+    assert head in prompts[0]
+    section = prompts[0].split(head, 1)[1].split("\n## ", 1)[0]
+    assert "**Obligation**: Task 003: gap 3" in section
+    assert "Task 002" not in section
+
+
+def test_a_plain_verified_after_a_faulted_ruling_pass_is_not_taken(tmp_path):
+    """The same rule off the waiver path: a retried pass that says
+    `verified` with no ruling on 003 is refused on the contract ladder and
+    never concludes the run VERIFIED."""
+    sup = _make(tmp_path, "review")
+
+    sup, outcome, _ = _faulted_pass_then(sup, {"verdict": "verified"})
+
+    assert outcome != ("done", "succeeded")
+    assert _status(sup).get("verdict") != "verified"
+    assert _status(sup)["state"] == "awaiting_input"
+    by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
+    assert by_id["003"] == "petitioned"
+
+
+def test_the_put_petitions_survive_an_engine_restart_before_the_retry(
+        tmp_path):
+    """The record lives in status.json, so an engine started over the same
+    run dir between the fault and the retry still holds the retry to 003."""
+    from ralphd.engine.state import atomic_write_json
+
+    def restart(old):
+        status = old.run.read_status()
+        fresh = _supervisor(old.run.root, peer_verdict_gate=False,
+                            cure_pass_ceiling=2)
+        fresh._approach = 1
+        atomic_write_json(fresh.run.status_file, status)
+        return fresh
+    sup = _make(tmp_path, "review")
+
+    fresh, outcome, _ = _faulted_pass_then(sup, _REJECT_Z, restart=restart)
+
+    assert outcome[:2] == ("advance", "paused")
+    assert _status(fresh).get("verdict") != "verified"
+    assert "rejection.waived" not in _types(fresh)
+
+
+def test_a_retried_pass_that_rules_on_the_other_petition_is_verified(
+        tmp_path):
+    """The control: the retried pass rules CONFIRMED on 003, so the stored
+    waiver of its only finding concludes the review VERIFIED as before."""
+    sup = _make(tmp_path, "review")
+    payload = dict(_REJECT_Z, petition_adjudications=[
+        {"obligation": "Task 003: gap 3", "adjudication": "CONFIRMED"}])
+
+    sup, outcome, _ = _faulted_pass_then(sup, payload)
+
+    assert "rejection.waived" in _types(sup)
+    assert outcome == ("done", "succeeded")
+
+
+_BAD_REFUTE_002 = [
+    {"obligation": "Task 002: gap 2", "adjudication": "REFUTED",
+     "remedy": "Rerun the fixture. Cured when:", "remedy_type": "substance"},
+    {"obligation": "Task 003: gap 3", "adjudication": "CONFIRMED"}]
+
+
+def test_a_malformed_refuted_ruling_settles_nothing_and_the_retry_is_held(
+        tmp_path):
+    """B.1: pass 1 CONFIRMS 003 and REFUTES 002 with a substance remedy whose
+    `Cured when:` lists no criteria (a response-contract failure), then
+    faults. The REFUTED ruling settled nothing: 002 is still `petitioned`
+    (not `failed`) and still put to the retry, which omits it and carries a
+    stored waiver: the run is not VERIFIED, 002 has not failed."""
+    sup = _make(tmp_path, "review")
+
+    sup, outcome, prompts = _faulted_pass_then(
+        sup, _REJECT_Z, first=_BAD_REFUTE_002,
+        statuses=("petitioned", "petitioned"))
+
+    assert prompts, "the retried pass was dispatched"
+    head = "## Outstanding petitions awaiting your ruling"
+    section = prompts[0].split(head, 1)[1].split("\n## ", 1)[0]
+    assert "**Obligation**: Task 002: gap 2" in section
+    assert "Task 003" not in section
+    assert outcome[:2] == ("advance", "paused")
+    status = _status(sup)
+    assert status.get("verdict") != "verified"
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"]["unruledPetitions"] == ["Task 002: gap 2"]
+    assert "rejection.waived" not in _types(sup)
+    assert "rejection.waiver_withheld" in _types(sup)
+    by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
+    assert by_id["002"] == "petitioned"
+    from ralphd.engine import petitions
+    assert petitions._normalize_obligation("Task 002: gap 2") not in (
+        petitions.settled_obligations(sup.run)[0])
+    with pytest.raises(answering.AnswerRefused) as refused:
+        sup.answer(waive=["F1"])
+    assert "Task 002: gap 2" in refused.value.message
+
+
+def test_a_malformed_refuted_ruling_inserts_no_remedy_cure(tmp_path):
+    """The same pass builds no remedy cure task for the malformed ruling."""
+    sup = _make(tmp_path, "review")
+
+    sup, _, _ = _faulted_pass_then(
+        sup, _REJECT_Z, first=_BAD_REFUTE_002,
+        statuses=("petitioned", "petitioned"))
+
+    ids = [t["id"] for t in sup.run.read_tasks()["tasks"]]
+    assert not [i for i in ids if i.startswith("cure")], ids
+
+
+def test_a_corrected_ruling_on_the_retry_permits_the_waiver_verified(
+        tmp_path):
+    """The control: the retry rules on 002 with a valid REFUTED (form)
+    disposition, so the stored waiver of its only finding concludes the
+    review VERIFIED, and only then does 002 move to `failed`."""
+    sup = _make(tmp_path, "review")
+    payload = dict(_REJECT_Z, petition_adjudications=_REFUTE_002)
+
+    sup, outcome, _ = _faulted_pass_then(
+        sup, payload, first=_BAD_REFUTE_002,
+        statuses=("petitioned", "petitioned"))
+
+    assert "rejection.waived" in _types(sup)
+    assert outcome == ("done", "succeeded")
+    by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
+    assert by_id["002"] == "failed"
+
+
+def test_a_recorded_petition_of_an_earlier_approach_holds_nothing(tmp_path):
+    """The control: the record is per approach. A replanned approach whose
+    plan has no petition outstanding takes the stored waiver as VERIFIED."""
+    sup = _make(tmp_path, "review")
+    _petitioned_plan(sup, "skipped")
+    sup.run.update_status(finalReviewPetitions={
+        "approach": 0, "obligations": ["Task 002: gap 2"]})
+    sup.run.add_waiver(clause="requirement Z (#9)", finding="Z is not there",
+                       judge="review", note="an older, unrelated waiver")
+
+    outcome = _review_rules_on(sup, [])
+
+    assert "rejection.waived" in _types(sup)
+    assert outcome == ("done", "succeeded")
+
+
 # -- C.3 outcome 4: K = 0, none left ------------------------------------------
 
 @pytest.mark.parametrize("judge", JUDGES)

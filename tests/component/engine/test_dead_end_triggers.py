@@ -540,7 +540,7 @@ def _scrub(value, replacements: list[tuple[str, str]]):
 def _normalised(sup, workspace: Path) -> tuple[list, list]:
     """Events (type and payload, minus time and per-run identifiers) and the
     task table of a finished flow."""
-    drop = {"ts", "t", "time", "timestamp", "seq", "id", "runId", "iteration",
+    drop = {"ts", "tsEpoch", "t", "time", "timestamp", "seq", "id", "runId", "iteration",
             "iterationId", "durationS", "duration_s", "usage", "path"}
     replace = [(str(workspace), "<workspace>"), (str(sup.run.root), "<run>")]
     events = [_scrub({k: v for k, v in e.items() if k not in drop}, replace)
@@ -578,3 +578,295 @@ def test_the_exhaustion_flow_runs_the_same_with_and_without_a_repository(
     assert [e["type"] for e in without[0]] == [e["type"] for e in with_git[0]]
     assert without[0] == with_git[0], "the same events"
     assert without[1] == with_git[1], "the same tasks.json"
+
+
+# ---------------------------------------------------------------------------
+# v0.42 B.2: a petitioned remedy cure, refuted with another substance remedy,
+# gets the next remedy cure -- the run does not park.
+# ---------------------------------------------------------------------------
+
+REMEDY_TITLE = "make the impossible thing work"
+FIRST_OBLIGATION = f"Task 001: {REMEDY_TITLE}"
+PETITION_CONTRACT = """# PRD v0-test
+
+## Petition protocol
+
+A task whose criteria cannot be satisfied as written files a petition per
+`docs/petition-format.md`; an exhausted task routes to `petitioned`.
+"""
+
+
+def _seed_petition_run(sup) -> None:
+    (sup.run.root / "prd.md").write_text(PETITION_CONTRACT)
+    reports = sup.workspace / "artifacts" / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "test-petitions.md").write_text(
+        "# Test wave petitions\n\n"
+        f"## Petition: {FIRST_OBLIGATION}\n\n"
+        f"**Obligation**: {FIRST_OBLIGATION}\n"
+        "**Type**: self-referential\n"
+        "**Evidence**: criterion 2 names its own not-yet-existing sha\n")
+
+
+def _refute(obligation: str, remedy: str, **extra):
+    def step(sup, prompt=""):
+        return _ok("adjudicating\n" + json.dumps({
+            "verdict": "adjudicated",
+            "petition_adjudications": [{
+                "obligation": obligation, "adjudication": "REFUTED",
+                "remedy": remedy, **extra}]}))
+    return step
+
+
+def _verifier_rejecting(*rejected_ids):
+    """Rejects the named tasks every time and verifies any other."""
+    def step(sup, prompt=""):
+        claimed = [t["id"] for t in sup.run.read_tasks()["tasks"]
+                   if t.get("status") == "awaiting-validation"]
+        if claimed[0] in rejected_ids:
+            return _ok({"task_id": claimed[0], "verdict": "rejected",
+                        "reason": "criterion 2 still does not hold"})
+        return _ok({"task_id": claimed[0], "verdict": "verified"})
+    return step
+
+
+def _remedy_chain_supervisor(tmp_path: Path):
+    plan = [
+        _task("001", "petitioned", title=REMEDY_TITLE,
+              successCriteria="criterion 2 holds"),
+        _task("002", dependsOn=["001"], title="build on it"),
+        _task("003", dependsOn=["001"], title="also build on it"),
+    ]
+    sup = _supervisor(tmp_path, plan, vigilant=True, max_approaches=1)
+    _seed_petition_run(sup)
+    return sup
+
+
+def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cure(
+        tmp_path):
+    """Reproducer for the B.2 defect. The refuted petition's remedy cure fails
+    verify three times and is petitioned in its turn; ONE prompt adjudication
+    refutes that petition with another substance remedy. The engine inserts the
+    next remedy cure through the one existing path and the run does not park.
+    On d46003192 two paths parked it, stacked. First, the failed donor 001
+    (`validation-exhausted`, covered by the live cure) parked the run as a
+    `dead_end` before the cure was ever verified. With only that trigger
+    suppressed, the run parked `petition_hold` after the cure's three verify
+    rejections, because gate 6 of `refuted_remedy_cure_findings` read the
+    first cure's `remedyFor` (the original obligation, a substring of the
+    cure's own petition obligation) as the next cure already existing,
+    declined it, and left the petitioned-then-failed cure with nothing to do
+    but park."""
+    sup = _remedy_chain_supervisor(tmp_path)
+    first_cure_obligation = f"Task cure-01-01: {FIRST_OBLIGATION}"
+    refute_first = _refute(
+        FIRST_OBLIGATION, "Write the migration. Done when: the migration runs.")
+    refute_cure = _refute(
+        first_cure_obligation,
+        "Run it against fixtures. Done when: the fixture run is green.")
+
+    def judge(sup, prompt=""):
+        # one prompt adjudication of the cure's own petition, once it is open
+        return (refute_cure if first_cure_obligation in prompt
+                else refute_first)(sup, prompt)
+
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [judge],
+        "worker": [_completing_worker],
+        "verify": [_verifier_rejecting("cure-01-01")],
+        "resolver": [_escalate]}))
+    snapshot = _park_recorder(sup)
+    try:
+        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    except _Parked:
+        pass
+
+    tasks = _tasks(sup)
+    cures = {tid: t for tid, t in tasks.items() if t.get("remedyFor")}
+    assert sorted(cures) == ["cure-01-01", "cure-01-01-2"], (
+        sorted(tasks), snapshot.get("inputQuestion"))
+    assert cures["cure-01-01-2"]["remedyFor"] == first_cure_obligation
+    assert cures["cure-01-01-2"]["successCriteria"] == (
+        "the fixture run is green")
+    assert len(_events(sup, "petition.remedy_task_inserted")) == 2
+    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
+
+
+def _run_chain_to_the_end(sup, judge, verifier=None):
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [judge], "worker": [_completing_worker],
+        "verify": [verifier or _verifier_rejecting("cure-01-01")],
+        "resolver": [_escalate]}))
+    snapshot = _park_recorder(sup)
+    try:
+        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    except _Parked:
+        pass
+    return runner, snapshot
+
+
+def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
+        tmp_path):
+    """The REFUTED petition fails its task and inserts the one remedy cure;
+    the failed donor is `validation-exhausted`, but a live cure covers it, so
+    the resolver is not dispatched and nothing parks while the cure is worked."""
+    sup = _remedy_chain_supervisor(tmp_path)
+    runner, snapshot = _run_chain_to_the_end(
+        sup, _refute(FIRST_OBLIGATION,
+                     "Write the migration. Done when: the migration runs."),
+        verifier=_verifier_rejecting())
+
+    tasks = _tasks(sup)
+    assert tasks["001"]["status"] == "failed"
+    assert tasks["001"]["failureKind"] == "validation-exhausted"
+    assert [t for t in tasks if tasks[t].get("remedyFor")] == ["cure-01-01"]
+    assert tasks["002"]["dependsOn"] == ["cure-01-01"]
+    assert len(_events(sup, "petition.remedy_task_inserted")) == 1
+    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
+    assert "resolver" not in runner.phases_seen
+    assert not _events(sup, "dead_end.detected")
+
+
+@pytest.mark.parametrize("how, adjudication, parked_as", [
+    ("unmatched", {"obligation": "Task 099: some other thing",
+                   "remedy": "Do it. Done when: it is done."},
+     "petition_hold"),
+    ("form", {"obligation": FIRST_OBLIGATION, "remedy_type": "form",
+              "remedy": "Say it in the commit message."}, "dead_end"),
+    ("no-remedy", {"obligation": FIRST_OBLIGATION}, "dead_end"),
+])
+def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
+        tmp_path, how, adjudication, parked_as):
+    """B.2 keeps today's outcomes for the three shapes that earn no remedy
+    cure: an obligation matching no filed petition leaves the hold unchanged
+    (park `petition_hold`), and a form or absent remedy fails the task with no
+    cure, so the uncovered donor is the dead end that parks the run. A form
+    remedy also leaves its debt row on the donor. Today it fails the task
+    rather than validating it: SPEC.md says a REFUTED petition never
+    validates a task, whatever its `remedy_type` (v0.38 "no status lies"),
+    and only an operator `--status` ruling moves a petitioned task to
+    `validated`."""
+    sup = _remedy_chain_supervisor(tmp_path)
+
+    def judge(sup, prompt=""):
+        return _ok("adjudicating\n" + json.dumps({
+            "verdict": "adjudicated", "petition_adjudications": [
+                {"adjudication": "REFUTED", **adjudication}]}))
+
+    _, snapshot = _run_chain_to_the_end(sup, judge)
+
+    tasks = _tasks(sup)
+    assert not [t for t in tasks.values() if t.get("remedyFor")], how
+    assert snapshot["inputQuestion"]["kind"] == parked_as, snapshot
+    assert tasks["001"]["status"] == (
+        "petitioned" if how == "unmatched" else "failed")
+    assert not _events(sup, "petition.remedy_task_inserted")
+    from ralphd.engine.state import read_debt_entries
+    debt = [(e["taskId"], e["suggested"], e["status"])
+            for e in read_debt_entries(sup.run.root)]
+    assert debt == ([("001", "Say it in the commit message.", "open")]
+                    if how == "form" else []), debt
+
+
+# ---------------------------------------------------------------------------
+# v0.42 B.1: the engine skips a petitioned task a validated task supersedes
+# ---------------------------------------------------------------------------
+
+
+def _petition_plan(successor_status: str | None = "validated") -> list[dict]:
+    tasks = [
+        _task("001", "petitioned"),
+        _task("002", "pending", dependsOn=["001"]),
+        _task("004", "pending", dependsOn=["001", "003"]),
+    ]
+    if successor_status is not None:
+        tasks.append(_task("003", successor_status, supersedes=["001"]))
+    return tasks
+
+
+def test_the_engine_skips_a_petition_a_validated_task_supersedes(tmp_path):
+    """`petitioned -> skipped` is taken by the engine itself when a
+    `validated` task names the petitioned one in `supersedes`: the skip
+    records that task, its dependents are re-pointed at it (no duplicate
+    edge) and nothing is left blocked on the petition."""
+    from ralphd.engine import state
+    sup = _supervisor(tmp_path, _petition_plan("validated"))
+
+    applied = sup._apply_petition_supersessions()
+
+    assert [(r["taskId"], r["successor"], r["redirected"])
+            for r in applied] == [("001", "003", ["002", "004"])]
+    tasks = _tasks(sup)
+    assert tasks["001"]["status"] == "skipped"
+    assert tasks["001"]["supersededBy"] == "003"
+    assert tasks["002"]["dependsOn"] == ["003"]
+    assert tasks["004"]["dependsOn"] == ["003"]
+    assert "supersededBy" not in tasks["003"]
+    assert state.task_blocked_by(list(tasks.values())) == {}
+    event, = _events(sup, "task.petition_superseded")
+    assert (event["taskId"], event["successor"], event["redirected"]) == (
+        "001", "003", ["002", "004"])
+    # idempotent: a second boundary changes and emits nothing
+    assert sup._apply_petition_supersessions() == []
+    assert len(_events(sup, "task.petition_superseded")) == 1
+
+
+def test_the_step_boundary_applies_the_petition_supersession(tmp_path,
+                                                             monkeypatch):
+    """The skip rides the boundary every operator ruling rides
+    (`_apply_operator_status_rulings`), so a plan whose successor just
+    validated is unblocked before the scheduler picks."""
+    from ralphd.engine import loop as loop_mod
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", tmp_path / "config")
+    sup = _supervisor(tmp_path, _petition_plan("validated"))
+
+    sup._apply_operator_status_rulings()
+
+    assert _tasks(sup)["001"]["status"] == "skipped"
+    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
+
+
+@pytest.mark.parametrize("successor", [None, "pending", "in-progress",
+                                       "failed", "awaiting-validation"])
+def test_the_engine_skip_is_refused_without_a_validated_successor(
+        tmp_path, successor):
+    """No `validated` task naming the petitioned one: the engine skip is
+    refused with its reason, nothing is written and the dependents stay held
+    by the petition -- only the operator exits apply."""
+    from ralphd.engine import state
+    sup = _supervisor(tmp_path, _petition_plan(successor))
+    before = json.dumps(sup.run.read_tasks(), sort_keys=True)
+
+    record = state.apply_petition_supersession(sup.run, "001", False)
+
+    assert record["applied"] is False
+    assert "operator exits" in record["reason"]
+    assert sup._apply_petition_supersessions() == []
+    assert json.dumps(sup.run.read_tasks(), sort_keys=True) == before
+    assert _tasks(sup)["001"]["status"] == "petitioned"
+    assert not _events(sup, "task.petition_superseded")
+
+
+def test_only_a_petitioned_task_takes_the_engine_skip(tmp_path):
+    """A validated task naming a task that is not `petitioned` in
+    `supersedes` moves nothing (a `failed` donor is the resolver's business),
+    and a hat's own report of `petitioned -> skipped` stays illegal."""
+    from ralphd.engine import state, transitions
+    tasks = _petition_plan("validated")
+    tasks[0]["status"] = "failed"
+    sup = _supervisor(tmp_path, tasks)
+
+    record = state.apply_petition_supersession(sup.run, "001", False)
+
+    assert record["applied"] is False and "'failed'" in record["reason"]
+    assert sup._apply_petition_supersessions() == []
+    assert _tasks(sup)["001"]["status"] == "failed"
+    for vigilant in (False, True):
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "skipped", vigilant)
+        assert transitions.is_legal_task_status_transition(
+            "petitioned", "skipped", vigilant, engine_supersession=True)
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "validated", vigilant, engine_supersession=True)
+        assert not transitions.is_legal_task_status_transition(
+            "petitioned", "pending", vigilant, engine_supersession=True)

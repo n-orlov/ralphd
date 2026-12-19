@@ -36,7 +36,7 @@ import subprocess
 from pathlib import Path
 
 from ralphd.engine import findings
-from ralphd.engine.state import atomic_write_json
+from ralphd.engine.state import atomic_write_json, insert_cure_tasks
 
 from tests.conftest import supervisor_factory
 
@@ -191,3 +191,73 @@ def test_section_removed_would_fail_the_pinning_assertions(tmp_path):
     real_prompt = sup.build_prompt(
         "review", extra=sup._confirmation_review_context())
     assert SECTION_HEADING in real_prompt
+
+
+# -- A.1: the cure's criteria are its finding's cured_when, never `None` -------
+
+_GATE_CURED_WHEN = "every clone resolves its own head and renders a range"
+
+
+def _phased_plan(sup) -> None:
+    sup.run.write_tasks({
+        "version": 1,
+        "phases": [{"id": "one", "title": "P1", "reviewFocus": "f",
+                    "gate": "closed", "rounds": 0, "records": []}],
+        "tasks": [{"id": "001", "title": "t", "phase": "one",
+                   "status": "completed", "successCriteria": "c",
+                   "dependsOn": []}]})
+
+
+def _gate_cure_then_confirm(tmp_path, *, phase: bool, cured_when):
+    """Take a peer-verdict-gate cure pass (final gate, or phase `one`'s gate)
+    over one blocking finding, then build the confirmation review's prompt."""
+    root = tmp_path / "run"
+    sup = _supervisor(root, approach=1)
+    _init_git_repo(sup.workspace)
+    finding = {"severity": "blocking", "curable": True,
+               "clause": "requirement A.3 (#9)", "evidence": "clone identity"}
+    if cured_when is not None:
+        finding["cured_when"] = cured_when
+    if phase:
+        _phased_plan(sup)
+        sup._take_phase_cure_pass("one", "verdict_gate", 1, [finding])
+        sup._phase_review_scope = {"planPhase": "one"}
+    else:
+        atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+        if cured_when is None:
+            # `_gate_findings` now refuses a curable finding with no
+            # `cured_when`, so a pre-wave cure is written the way 0.41 did:
+            # straight through `insert_cure_tasks`.
+            insert_cure_tasks(sup.run, 1, [finding],
+                              pre_cure_head=sup._workspace_head_sha())
+        else:
+            findings.write_findings_json(
+                sup.run.verdict_gate_findings_json_file, [finding])
+            sup._take_gate_cure_pass(1)
+    _commit(sup.workspace, "fix.txt")
+    return sup.build_prompt("review", extra=sup._confirmation_review_context())
+
+
+def test_the_confirmation_review_after_a_gate_cure_carries_its_cured_when(
+        tmp_path):
+    """Both gates: the cure section quotes the gate finding's `cured_when`
+    and never the string `None`."""
+    for name, phase in (("final", False), ("phase", True)):
+        prompt = _gate_cure_then_confirm(
+            tmp_path / name, phase=phase, cured_when=_GATE_CURED_WHEN)
+        assert SECTION_HEADING in prompt
+        assert _GATE_CURED_WHEN in prompt, name
+        assert "`cured_when`: 'None'" not in prompt
+        assert "cured_when`: None" not in prompt
+        assert "None" not in prompt.split(SECTION_HEADING, 1)[1].split(
+            "### Diff range", 1)[0], name
+
+
+def test_a_pre_wave_cure_with_no_cured_when_renders_it_as_unknown(tmp_path):
+    for name, phase in (("final", False), ("phase", True)):
+        prompt = _gate_cure_then_confirm(
+            tmp_path / name, phase=phase, cured_when=None)
+        section = prompt.split(SECTION_HEADING, 1)[1].split(
+            "### Diff range", 1)[0]
+        assert "`cured_when`: unknown" in section, name
+        assert "None" not in section, name

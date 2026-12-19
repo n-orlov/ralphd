@@ -41,6 +41,15 @@ Anything outside `task-insert`, `task-update` and `skip` (`task-delete`, a
 status write, a notes or standing-rules change) is outside your powers and is
 refused the same way.
 
+## An operator ruling is authority, not a question
+
+A task's block may carry an **operator ruling covering this task**: the
+operator's replacement criteria for it, recorded after the task failed in this
+approach. It is authority. Do not escalate or petition what it already decides;
+insert a successor whose `successCriteria` carry the ruling's text in full, name
+the failed task in its `supersedes`, and re-point and skip as usual. A task
+whose block carries no ruling is judged on its own facts alone. The engine checks every successor against the ruling: an edit in which any successor for that task does not carry the ruling's text in full, or which re-points a dependent of that task onto no successor that does, is refused and you are asked again.
+
 ## The four kinds, and the action that fits each
 
 | kind | what happened | what usually fits |

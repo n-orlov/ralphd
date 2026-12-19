@@ -3564,3 +3564,379 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     assert status6.get("pauseReason") is None, status6
     assert status6.get("health") != "degraded", status6
     assert _worker_iteration_count(root6) >= 3
+
+
+# -- PRD v0.42 requirement B.1: a plan finished but for petitions goes to review
+
+
+_PETITION_TASK = "002"
+_PETITION_OBLIGATION = f"Task {_PETITION_TASK}: close the residual gap"
+
+
+def _leftover_petition_plan() -> list[dict]:
+    """001 validated, 002 `petitioned` with an unruled petition: the only
+    completion blocker left is the petition."""
+    return [
+        _fv_task(status="validated"),
+        _fv_task(id=_PETITION_TASK, title="close the residual gap",
+                 status="petitioned", validationAttempts=3,
+                 validationNotes="criterion 2 cannot hold as written"),
+    ]
+
+
+def _claim_plan_complete(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+    return _fv_ok("everything that can be done is done\n"
+                  + json.dumps({"verdict": "plan_complete"}))
+
+
+def _ruling_review(adjudications, seen: list):
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        seen.append(prompt)
+        payload = {"verdict": "verified"}
+        if adjudications is not None:
+            payload["petition_adjudications"] = adjudications
+        return _fv_ok("ruling given\n" + json.dumps(payload))
+    return review
+
+
+_CONFIRMED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "CONFIRMED"}]
+_REFUTED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "REFUTED",
+             "remedy": "rerun the check with the fixture reset",
+             "remedy_type": "form"}]
+
+
+@pytest.mark.parametrize("adjudications, outcome", [
+    (_CONFIRMED, "verified"),
+    (_REFUTED, "verified"),
+    (None, "unverified"),
+], ids=["confirmed", "refuted", "omitted"])
+def test_a_plan_with_only_a_leftover_petition_reaches_review_and_needs_a_ruling(
+        tmp_path, adjudications, outcome):
+    """B.1: `plan_complete` on a plan whose only blocker is an unruled petition
+    is no longer refused (three refusals used to fail the approach); the plan
+    goes to final review, the review prompt lists the petition, and a verdict
+    is VERIFIED only when it disposes of the petition (CONFIRMED or REFUTED) --
+    an omitted adjudication is not VERIFIED."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _ruling_review(adjudications, seen)},
+        _leftover_petition_plan())
+    status = sup.run.read_status()
+    assert seen, "review was dispatched"
+    first = seen[0]
+    assert "Outstanding petitions awaiting your ruling" in first
+    assert _PETITION_OBLIGATION in first
+    assert status["verdict"] == outcome, status
+    events = _fv_events(root)
+    assert not [ev for ev in events if ev.get("type") == "contract.violation"
+                and ev.get("hat") == "worker"], \
+        "the claim is accepted, not carried through the refusal ladder"
+    assert "failing approach" not in _fv_log_messages(root)
+    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
+    if adjudications is _REFUTED:
+        assert task["status"] == "failed"
+    elif adjudications is _CONFIRMED:
+        assert task["status"] == "petitioned"
+    else:
+        assert task["status"] == "petitioned"
+        refusals = [ev for ev in events if ev.get("type") == "contract.violation"
+                    and ev.get("hat") == "review"]
+        assert refusals, "the omission was refused on the review ladder"
+        assert all(_PETITION_OBLIGATION in "".join(ev["errors"])
+                   and "needs a CONFIRMED or REFUTED entry" in "".join(ev["errors"])
+                   for ev in refusals)
+
+
+def test_the_stagnation_guard_hands_a_plan_with_only_a_leftover_petition_to_review(
+        tmp_path):
+    """B.1: a worker that changes nothing on such a plan does not run the
+    no-progress streak out (which failed the approach and replanned finished
+    work): the first stagnant pass routes to review."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _give_up,
+               "review": _ruling_review(_CONFIRMED, seen)},
+        _leftover_petition_plan())
+    msgs = _fv_log_messages(root)
+    assert "routing to review for a ruling rather than stagnating" in msgs, msgs
+    assert "3 iterations with no task progress" not in msgs
+    assert "failing approach" not in msgs
+    assert seen and _PETITION_OBLIGATION in seen[0]
+    status = sup.run.read_status()
+    assert (state, status["verdict"]) == ("succeeded", "verified"), status
+    assert status["approach"] == 1
+
+
+def test_a_plan_claim_with_a_pending_task_beside_the_petition_is_still_refused(
+        tmp_path):
+    """The exception is for petitions ALONE: any other outstanding task keeps
+    the old refusal (the check names that task, never the petitioned one)."""
+    sup = _fv_supervisor(tmp_path / "run", {})
+    doc = {"version": 1, "tasks": _leftover_petition_plan() + [
+        _fv_task(id="003", status="pending")]}
+    errors = sup._apply_worker_plan_complete_report(None, None, doc)
+    assert errors and "not completed or skipped" in errors[0]
+    assert "003" in errors[0] and _PETITION_TASK not in errors[0]
+    only_petition = {"version": 1, "tasks": _leftover_petition_plan()}
+    assert sup._apply_worker_plan_complete_report(
+        None, None, only_petition) == []
+    assert [t["id"] for t in sup._leftover_petitions(only_petition)] == [
+        _PETITION_TASK]
+    assert sup._leftover_petitions(doc) == []
+
+
+def _rejecting_review_with_empty_findings(adjudications, seen: list):
+    """A review that says `rejected` but files a valid, EMPTY findings
+    sidecar: the engine recomputes such a verdict to `verified`."""
+    from ralphd.engine import findings as _findings
+
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        seen.append(prompt)
+        _findings.write_findings_json(sup.run.findings_json_file, [])
+        payload = {"verdict": "rejected", "reason": "not sure about 002",
+                   "findings_path": str(sup.run.findings_json_file)}
+        if adjudications is not None:
+            payload["petition_adjudications"] = adjudications
+        return _fv_ok("ruling given\n" + json.dumps(payload))
+    return review
+
+
+@pytest.mark.parametrize("adjudications, outcome", [
+    (None, "unverified"),
+    (_CONFIRMED, "verified"),
+], ids=["omitted", "confirmed"])
+def test_a_rejected_review_recomputed_to_verified_still_needs_every_petition_ruled(
+        tmp_path, adjudications, outcome):
+    """B.1: the disposition rule binds the verdict the engine RECORDS, not
+    only the word the reviewer wrote. A `rejected` review whose findings
+    sidecar holds nothing blocking is recomputed to VERIFIED
+    (`review.verdict_recomputed`); with a petition outstanding and no ruling
+    on it, that recomputation is refused (the review is re-asked and the run
+    is not VERIFIED, the petition still `petitioned`). With the ruling, the
+    recomputation stands."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _rejecting_review_with_empty_findings(
+                   adjudications, seen)},
+        _leftover_petition_plan())
+    status = sup.run.read_status()
+    assert seen and _PETITION_OBLIGATION in seen[0]
+    assert status["verdict"] == outcome, status
+    events = _fv_events(root)
+    recomputed = [ev for ev in events
+                  if ev.get("type") == "review.verdict_recomputed"]
+    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
+    assert task["status"] == "petitioned"
+    if adjudications is None:
+        assert state != "succeeded"
+        assert not recomputed, recomputed
+        refusals = [ev for ev in events if ev.get("type") == "contract.violation"
+                    and ev.get("hat") == "review"]
+        assert refusals, "the omission was refused on the review ladder"
+        assert all(_PETITION_OBLIGATION in "".join(ev["errors"])
+                   and "recomputed to verified" in "".join(ev["errors"])
+                   for ev in refusals)
+    else:
+        assert state == "succeeded"
+        assert [(ev["claimed_verdict"], ev["computed_verdict"])
+                for ev in recomputed] == [("rejected", "verified")]
+
+
+_WAIVED_CLAUSE = "PRD B.9: the report names every case"
+
+
+def _waived_rejection_review(adjudications, seen: list):
+    """A review that says `rejected` over one blocking finding whose clause
+    the operator already waived: the rejection ladder takes such a verdict as
+    VERIFIED (`rejection.waived`) -- the path an unrelated waiver would use to
+    get past an unruled petition."""
+    from ralphd.engine import findings as _findings
+
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        seen.append(prompt)
+        if not sup.run.waiver_entries():
+            sup.run.add_waiver(clause=_WAIVED_CLAUSE, finding="known gap",
+                               judge="review", note="accepted")
+        _findings.write_findings_json(sup.run.findings_json_file, [{
+            "severity": "blocking", "curable": True, "clause": _WAIVED_CLAUSE,
+            "evidence": "the report omits one case",
+            "cured_when": "the report names every case"}])
+        payload = {"verdict": "rejected", "reason": "the report omits a case",
+                   "findings_path": str(sup.run.findings_json_file)}
+        if adjudications is not None:
+            payload["petition_adjudications"] = adjudications
+        return _fv_ok("ruling given\n" + json.dumps(payload))
+    return review
+
+
+_OTHER_PETITION_TASK = "003"
+_OTHER_OBLIGATION = f"Task {_OTHER_PETITION_TASK}: second residual gap"
+_OTHER_CONFIRMED = [{"obligation": _OTHER_OBLIGATION,
+                     "adjudication": "CONFIRMED"}]
+
+
+def _two_petition_plan() -> list[dict]:
+    return _leftover_petition_plan() + [
+        _fv_task(id=_OTHER_PETITION_TASK, title="second residual gap",
+                 status="petitioned", validationAttempts=3,
+                 validationNotes="criterion 1 cannot hold as written")]
+
+
+@pytest.mark.parametrize("plan, adjudications, outcome", [
+    (_leftover_petition_plan, None, "unverified"),
+    (_leftover_petition_plan, [], "unverified"),
+    (_two_petition_plan, _CONFIRMED, "unverified"),
+    (_leftover_petition_plan, _CONFIRMED, "verified"),
+    (_leftover_petition_plan, _REFUTED, "verified"),
+    (_two_petition_plan, _CONFIRMED + _OTHER_CONFIRMED, "verified"),
+], ids=["omitted", "empty-list", "one-of-two-ruled", "confirmed", "refuted",
+        "both-ruled"])
+def test_an_all_findings_waived_rejection_still_needs_every_petition_ruled(
+        tmp_path, plan, adjudications, outcome):
+    """B.1: the waived path (a `rejected` verdict whose every blocking finding
+    sits under a stored waiver, taken as VERIFIED by the rejection ladder) is
+    held to the same rule as a plain `verified`. With a petition outstanding
+    and no CONFIRMED/REFUTED entry for it -- none at all, an empty list, or a
+    ruling on only one of two -- the waiver does not carry the run to
+    VERIFIED: the review is re-asked on its contract ladder, and the
+    petitioned task stays `petitioned`. With every petition ruled the waiver
+    works as before."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _waived_rejection_review(adjudications, seen)},
+        plan())
+    status = sup.run.read_status()
+    assert seen and _PETITION_OBLIGATION in seen[0]
+    events = _fv_events(root)
+    waived = [ev for ev in events if ev.get("type") == "rejection.waived"]
+    if outcome == "verified":
+        assert (state, status["verdict"]) == ("succeeded", "verified"), status
+        assert [ev["judge"] for ev in waived] == ["review"]
+        return
+    assert state != "succeeded" and status.get("verdict") != "verified", status
+    assert not waived, waived
+    refusals = [ev for ev in events if ev.get("type") == "contract.violation"
+                and ev.get("hat") == "review"]
+    assert refusals, "the omission was refused on the review ladder"
+    text = "".join("".join(ev["errors"]) for ev in refusals)
+    assert "needs a CONFIRMED or REFUTED entry" in text
+    assert "under a stored waiver" in text
+    assert [t["status"] for t in sup.run.read_tasks()["tasks"]
+            if t["id"] == _PETITION_TASK] == (
+        ["petitioned"] if adjudications is not _REFUTED else ["failed"])
+
+
+def test_an_all_findings_waived_rejection_with_no_petition_is_still_verified(
+        tmp_path):
+    """The control: without an outstanding petition the waiver path is
+    untouched -- the run is VERIFIED through `rejection.waived`, and no
+    petition error is raised on the review ladder."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _waived_rejection_review(None, seen)},
+        [_fv_task(status="validated")])
+    status = sup.run.read_status()
+    assert (state, status["verdict"]) == ("succeeded", "verified"), status
+    events = _fv_events(root)
+    assert [ev["judge"] for ev in events
+            if ev.get("type") == "rejection.waived"] == ["review"]
+    assert not [ev for ev in events if ev.get("type") == "contract.violation"
+                and ev.get("hat") == "review"]
+
+
+def test_a_waiver_the_ladder_cannot_use_is_withheld_when_the_reviewer_never_rules(
+        tmp_path):
+    """B.1: even when the reviewer answers the same unruled reply on every
+    re-ask, the exhausted ladder never lets the stored waiver conclude the run
+    VERIFIED: `rejection.waiver_withheld` names the undisposed petition."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    sup, state = _fv_run_resumed(
+        root, {"worker": _claim_plan_complete,
+               "review": _waived_rejection_review(None, seen)},
+        _leftover_petition_plan())
+    events = _fv_events(root)
+    assert state != "succeeded"
+    withheld = [ev for ev in events
+                if ev.get("type") == "rejection.waiver_withheld"]
+    assert withheld and all(
+        _PETITION_OBLIGATION in "".join(ev["petitions"]) for ev in withheld)
+    assert not [ev for ev in events if ev.get("signal") == "VERIFIED"]
+
+
+def _checkpointed_then_cut_off(timed_out: bool):
+    """A review attempt that records an early `verified` checkpoint through
+    `record-verdict` (written by the engine-side tool handler, which carries
+    no `petition_adjudications`) and is then cut off before its contract
+    reply: by the engine's SIGINT (`timed_out=False`) or by the full
+    `iteration_timeout_s` (`timed_out=True`)."""
+    from ralphd.engine import state as _state
+
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        _state.write_review_early_verdict(
+            sup.run.root, approach=1, verdict="verified",
+            reason="looks done", findings_path=None)
+        r = IterationResult(exit_code=None)
+        r.interrupted = True
+        r.timed_out = timed_out
+        r.duration_s = 5.0
+        r.final_text = "partial output before the engine cut this attempt short"
+        r.usage = {"input": 3, "output": 1, "totalTokens": 4}
+        return r
+    return review
+
+
+@pytest.mark.parametrize("case", ["budget_spent", "timed_out_budget_left"])
+def test_an_early_verified_checkpoint_without_petition_rulings_is_not_verified(
+        tmp_path, case):
+    """B.1: the early-verdict salvage cannot VERIFY a plan whose leftover
+    petition was never ruled on. The checkpoint holds a verdict word only;
+    with a petition outstanding it is set aside (`review.checkpoint_set_aside`).
+    `budget_spent`: review is interrupted on the last iteration -- the run
+    takes the unjudged hold, not VERIFIED, and 002 stays `petitioned`.
+    `timed_out_budget_left`: a timed-out attempt with budget left is asked
+    again instead of concluding on the checkpoint, and the next reply's
+    CONFIRMED ruling is what makes the run VERIFIED."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    if case == "budget_spent":
+        review = _checkpointed_then_cut_off(timed_out=False)
+        sup, state = _fv_run_resumed(
+            root, {"worker": _claim_plan_complete, "review": review},
+            _leftover_petition_plan(), iterations=3)
+    else:
+        review = _steps(_checkpointed_then_cut_off(timed_out=True),
+                        _ruling_review(_CONFIRMED, seen))
+        sup, state = _fv_run_resumed(
+            root, {"worker": _claim_plan_complete, "review": review},
+            _leftover_petition_plan())
+    status = sup.run.read_status()
+    events = _fv_events(root)
+    concluded = [ev for ev in events
+                 if ev.get("type") == "review_provisional_verdict_concluded"]
+    assert not concluded, concluded
+    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
+    assert task["status"] == "petitioned"
+    if case == "budget_spent":
+        assert state != "succeeded", status
+        assert status["verdict"] != "verified", status
+        assert status.get("provisionalVerdict") is None, status
+    else:
+        assert seen and _PETITION_OBLIGATION in seen[0], \
+            "review was asked again with the petition listed"
+        assert "A `record-verdict` checkpoint carries no rulings" in seen[0]
+        assert (state, status["verdict"]) == ("succeeded", "verified"), status
+        assert status.get("provisionalVerdict") is None, status
+    set_aside = [ev for ev in events
+                 if ev.get("type") == "review.checkpoint_set_aside"]
+    assert set_aside and all(ev["obligations"] == [_PETITION_OBLIGATION]
+                             for ev in set_aside), set_aside

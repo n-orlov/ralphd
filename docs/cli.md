@@ -83,7 +83,7 @@ ralphctl start --prd <file|-> [options]
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (task 020, PRD requirement L, #101): a second, independent peer model re-verifies completed work before terminal success. Written to the run's `job.yaml` as `peer_verdict_gate` and visible in `GET /config` (`flags.peerVerdictGate`); no `resume` equivalent, for the same reason `--peer-plan-review` has none |
 | `--mid-plan-review` | off | opt-in mid-plan review episode (task 022, PRD requirement K.2, #169): once per approach, once a declared fraction (`loop.MID_PLAN_REVIEW_FRACTION`) of the plan has already reached terminal-success, run one review iteration scoped to those requirements, opening a cure task per blocking finding through the existing cure machinery (`state.insert_cure_tasks`, the same path an ordinary review's own cure pass takes). Written to the run's `job.yaml` as `mid_plan_review` and visible in `GET /config` (`flags.midPlanReview`); no `resume` equivalent, for the same reason the two peer gates above have none |
 | `--input-timeout MINUTES` | template `input_timeout`, else the registry's `input_timeout_min`, else `60` | the input timeout: how long a run parked in `awaiting_input` waits for `ralphctl answer` before the engine takes the park's timeout outcome (see `ralphctl answer` below). `0` = never; a negative value exits `2`. Written to the run's `job.yaml` as `input_timeout_min` (always explicit); `ralphctl budget <run> --input-timeout N|+N` changes it live |
-| `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A: what the run does at a dead end. `resolve` (default) hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for you (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first and, when it has nothing to offer or its budget is spent, they follow the 0.40 replan). Written to job.yaml as `dead_end` with `dead_end_source` (`default`, `template`, `flag`, `resume`); an unknown value exits 2 naming the choices. `ralphctl resume <run> --dead-end resolve\|pause` changes it, and `ralphctl status` shows it (`dead end:  pause (source flag)`) once something set it (a run on the default prints no such line and has no `deadEndSetting` key under `--json`), with the dead end in progress, if any. `ralphctl status --json` carries how many times the resolver was dispatched as `deadEndResolutions` (`{run, tasks}`, v0.41 B.6; the budgets are `dead_end_resolutions`, default 6, and `dead_end_resolutions_per_task`, default 2, and a spent one escalates the next dead end to you without dispatching the resolver) |
+| `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A: what the run does at a dead end. `resolve` (default) hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for you (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first, its `escalate` reply parks the run on a `dead_end` question, and, when it has nothing to offer or its budget is spent, they follow the 0.40 replan). Written to job.yaml as `dead_end` with `dead_end_source` (`default`, `template`, `flag`, `resume`); an unknown value exits 2 naming the choices. `ralphctl resume <run> --dead-end resolve\|pause` changes it, and `ralphctl status` shows it (`dead end:  pause (source flag)`) once something set it (a run on the default prints no such line and has no `deadEndSetting` key under `--json`), with the dead end in progress, if any. `ralphctl status --json` carries how many times the resolver was dispatched as `deadEndResolutions` (`{run, tasks}`, v0.41 B.6; the budgets are `dead_end_resolutions`, default 6, and `dead_end_resolutions_per_task`, default 2, and a spent one escalates the next dead end to you without dispatching the resolver) |
 | `--no-operator-input-needed-pause` | on (this is the disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable blocking finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with review's park key on `pauseReason` (SPEC.md §5.2's identifier table spells it), so an operator can answer it (`ralphctl answer <run-id>`; a ruling recorded with `ralphctl rule` does not answer it and a bare `ralphctl unpause` is refused) before that spend happens. This flag resolves the park at once with the outcome an unanswered park takes (archive and replan while an approach is left, else the `exhausted` (`approaches`) hold). The SAME flag also gates the peer verdict gate's own mirror (v0.27 requirement C.1, task 008; widened by cure task 002, this wave, to every blocking-set shape): a `verdict_gate` rejection parks with the gate's park key on `pauseReason` when a blocking finding is incurable or the current approach's cure rounds (`cure_pass_ceiling` plus any `budget --cure-passes` top-up, shared with review) are already spent -- whether the rejection's blocking findings are all curable, mixed, or all non-curable -- disabled by this same flag. Written to the run's `job.yaml` as `operator_input_needed_pause` (always an explicit `true`/`false`, unlike the two peer gates) and visible in `GET /config` (`flags.operatorInputNeededPause`); a `--template`'s own `operator_input_needed_pause:` key (SPEC.md §6.7) supplies the default when the flag is absent; no `resume` equivalent, for the same reason `--peer-plan-review`/`--peer-verdict-gate` have none |
 | `--model <id>` | profile default | model used by any hat with no per-hat override; falls back to the `--template`'s value, then the registry's `model` (`ralphctl config`), then the `--llm` profile's own `model:`. `router` (task 018, requirement E; rung order corrected task 003, #278 B.6) resolves `router_model` first, then the dedicated per-hat table entry (`model_overrides["router"]`/`models.router`), then the worker hat's own `trivial` tier (`model_tiers["worker"]["trivial"]`) when configured, then `model`; see `routerModel`/`routerTimeoutS` under `GET /config` (`docs/api.md`). `--fast-model` and `--model-strategy` (and `ralphctl config set model_strategy`/`fast_model`) are retired (task 006): the parser still recognises the flag names (hidden from `--help`) only so `start` can refuse them with exit `2` naming this `models:`/`model_overrides:` replacement, never a silent no-op; a job.yaml still carrying either legacy key from before task 006 is translated into an equivalent per-hat table at engine load time, never ignored |
 | `--no-route-tasks` | on (this is the disable flag) | task 003's router-assisted task-selection opt-out (#278 B.5): by default, once `engine.scheduler.pending_candidates` finds 2+ runnable tasks, the router picks which one to work next (`LoopSupervisor._route_task_selection`); this flag (or a `job.yaml` `route_task_selection: false` key) restores the fully deterministic pick, `engine.scheduler.select_next_task`'s own order, unconditionally. Written to the run's `job.yaml` as `route_task_selection` (always an explicit `true`/`false`) and visible in `GET /config`; no `resume` equivalent -- `resume` never rewrites this key, so the value a run started with is replayed unchanged on every later resume |
@@ -477,8 +477,8 @@ fresh-start              starting   None       None                            0
 
 - `5/7` — completed/total, counted from that run's own `tasks.json` with the
   engine's `state.task_counts`, through the **hardened last-good reader**
-  (issue #15) with `persist=False`: a poll landing inside the agent's rewrite
-  of the plan shows the last plan that parsed rather than blinking to nothing,
+  (issue #15) with `persist=False`: a poll that finds the `tasks.json` view
+  unparseable shows the last plan that parsed rather than blinking to nothing,
   and the CLI never writes a cache into somebody else's run dir.
 - **blank**, never `0/0`, for a run whose agent has not written a plan yet —
   and equally for a `tasks.json` that will not parse with no last-good payload
@@ -1822,15 +1822,21 @@ reached `finishing` (task 006, B.1) -- absent before that, same
 Task table (or full `tasks.json` with `--json`).
 
 **Never prints an empty plan it is not sure about (task 004, #15).**
-`tasks.json` is written by the agent, not the engine, so a read can land
-inside a non-atomic rewrite. Two cases used to print nothing at all; both now
-print the plan plus a marker on **stderr** (stdout keeps the plain
-`[status] id title` format, `--json` stays a clean document):
+The engine is the plan's only writer: it atomically replaces the protected
+authoritative record and then the run dir's `tasks.json` view (SPEC.md
+§5.1.1). A live `GET /tasks` reads the record; the on-disk path reads the
+view, which can still fail to parse (a run dir from before the engine owned
+the plan, a hand edit of the view, a damaged disk). A hand edit of the view
+changes nothing the engine reads: its next plan write reports
+`plan.external_edit_refused` and restores the view, so change a plan with
+`ralphctl steer` or `ralphctl amend --reopen` instead. Two cases used to print
+nothing at all; both now print the plan plus a marker on **stderr** (stdout
+keeps the plain `[status] id title` format, `--json` stays a clean document):
 
 | Case | stdout | stderr marker |
 |------|--------|---------------|
 | API unreachable (container gone) | the plan from the run dir | `on-disk snapshot: the run's API is not reachable, showing the plan recorded in the run dir` |
-| `tasks.json` caught mid-rewrite / corrupt | the last plan that parsed | `!! stale task list: …` |
+| `tasks.json` does not parse (corrupt, or a hand edit caught half saved) | the last plan that parsed | `!! stale task list: …` |
 | `tasks.json` unparseable and never read before | nothing | `!! unreadable task list: …` |
 
 The read goes through the engine's hardened reader
@@ -1993,13 +1999,18 @@ finished.
 
 A ruling is recorded at any time and reaches both judges and planning, but it
 **never releases a park** (v0.36 requirement D.1): a run `awaiting_input` stays
-there until `ralphctl answer` (or the input timeout) leaves it.
+there until `ralphctl answer` (or the input timeout) leaves it, `ralphctl amend
+<run> <task> --reopen --file <ruling>` reopens a `failed` or `petitioned` task
+that a `dead_end` or `petition_hold` park names (v0.42 B.3; a reopen of a task the park
+does not name leaves it parked), or `ralphctl abort`
+ends the run `aborted` (v0.42 B.4).
 
 ### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
 
 v0.36 requirement C.2 (#304): answer the findings question an `awaiting_input`
-run is parked on -- the one way to leave that state, besides the input
-timeout. The question is `status.json`'s `inputQuestion` (also shown by the
+run is parked on -- the way to leave that state and carry on, besides the input
+timeout (`ralphctl abort` also leaves it, ending the run `aborted` with no answer
+and no timeout, v0.42 B.4). The question is `status.json`'s `inputQuestion` (also shown by the
 hub's parked panel and `ralphctl status`): each blocking finding has a stable id
 (`F1`, `F2`, ...), its `clause`, `severity`, `curable` flag and text, plus the
 cure rounds used and allowed on this approach and the approach number and
@@ -2025,16 +2036,20 @@ and steer still in force. Refused, with nothing written: `K = 0` with no
 approach left (the message names `--cure-rounds K>=1` and `--approaches +N`) and
 `K >= 1` while an accepted finding is `curable: false`, since cure rounds cannot
 fix it -- waive that finding, or take `K = 0` (or `--approaches +N` when none is
-left).
+left). Also refused, with the park left held: waiving every blocking finding of the
+final review while a petitioned task has no ruling, because a waiver of a
+finding is not a disposition of a petition -- settle that task first
+(`amend --waive`, `--status validated|skipped` or `--reopen`) or leave a
+finding unwaived.
 
 A **`secret` question** (`inputQuestion.kind: secret`, `trigger: commit_secret`)
-is what a secret found in a commit parks the run on -- one of three non-findings parks
-(the petition hold and the unchanged-review park below are the other two). It never expires (`expiresAt` is `null` whatever `input_timeout_min` is)
+is what a secret found in a commit parks the run on -- one of four non-findings parks
+(the petition hold, the dead end and the unchanged-review park below are the other three; all four take `--note-file`). It never expires (`expiresAt` is `null` whatever `input_timeout_min` is)
 and has one answer:
 
 | Option | Meaning |
 |--------|---------|
-| `--secret-handled` | the secret is out of the history. Refused (exit `5`, naming the commit, part and variable, never the value) while the commit scan of the offending range -- the question's `baseSha` up to the workspace's current HEAD -- still hits; once the range scans clean the park is released and the run continues at the worker. Combined with any other option it is refused |
+| `--secret-handled` | the secret is out of the history. Refused (exit `5`, naming the commit, part and variable, never the value) while the commit scan of the offending range -- the question's `baseSha` up to the workspace's current HEAD -- still hits; once the range scans clean the park is released and the run continues at the worker. Combined with any other option but `--note-file`/`--name` it is refused; a `--note-file` with it is recorded as a ruling (`rulingFile`) once the scan is clean, and a note that cannot be recorded refuses the answer with the park held |
 
 A **`petition_hold` question** (`inputQuestion.kind: petition_hold`, `trigger:
 petition_hold`; v0.38 A.5) is what a held petitioned task parks the run on when
@@ -2044,23 +2059,36 @@ through a chain of other dependents count as held, and a task that waits on two
 petitioned tasks on different branches is listed as a dependent of both; a
 pending task of a later plan phase, which waits on the open phase's closed gate
 while a task of that phase is held, is listed too). It never expires, and its `inputQuestion.text` names each petitioned
-task, its petition, its dependents and the two answers: `ralphctl amend <run>
+task, its petition, its dependents and the three rulings, in this order: `ralphctl amend <run>
 --waive <task> <reason>` or `ralphctl amend <run> <task> --status
-validated|skipped <reason>`. `amend` writes the ruling file on the host and never applies
-it (its only engine call is the read-only legality check a `--status` ruling
-makes while the record is unreadable, below), so record it first and then run `ralphctl answer <run>` with no options: the park is
-released and the worker re-reads the plan (a hold the ruling did not move parks
-again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park, so record rulings with `amend`. A bare `ralphctl unpause` is refused.
+validated|skipped <reason>`, or `ralphctl amend <run> <task> --reopen --file
+<ruling>` (the ruling is the task's replacement criteria; a reopen of a held task,
+one `inputQuestion.heldTasks` names, releases the park itself, with no `answer`,
+while a reopen of any other task leaves the run parked). `amend --waive`/`--status` write the
+ruling file on the host and never apply it (their only engine call is the
+read-only legality check a `--status` ruling makes while the record is
+unreadable, below), so record it first and then run `ralphctl answer <run>` with
+no options: the park is released and the worker re-reads the plan (a hold the
+ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park still held, never dropped. A bare `ralphctl unpause` is refused.
 
 A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on under
-`--dead-end pause` (`unreachable`, `validation_exhausted`), and on `resolve` when an
-`unreachable` plan is left unresolved. `inputQuestion.deadEndKind` and `.tasks` name the
-kind and the tasks, `.text` repeats them, and it never expires. An `unreachable` plan is
-never reviewed. Repair the plan (`ralphctl steer <run> ...`, or an edit of the tasks it
-names), then run `ralphctl answer <run>` with no options: the park is released and the
-worker re-reads the plan (a plan that is still stuck parks again). `--waive`, `--accept`,
-`--cure-rounds`, `--approaches` and `--secret-handled` are refused. `ralphctl status`
+`--dead-end pause` (`unreachable`, `validation_exhausted`), on `resolve` when an
+`unreachable` plan is left unresolved, and on `resolve` for any of the four kinds
+(`stagnation` and `no_selectable` included) when the resolver's `escalate` reply asks
+you. `inputQuestion.deadEndKind` and `.tasks` name the kind and the tasks, `.text`
+repeats them, and it never expires. An `unreachable` plan is never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
+`ralphctl amend <run> <task> --reopen --file <ruling>` for a `failed` or `petitioned`
+task); an edit of the run dir's `tasks.json` is ignored and restored, never a repair.
+A reopen releases the park itself only when the reopened task is one
+`inputQuestion.tasks` names; a reopen of any other task is applied but leaves the
+run parked. `ralphctl abort <run>` ends the run `aborted` with no answer. After a repair that does not release the park itself, run `ralphctl answer <run>` with no options: the park is released and the
+worker re-reads the plan (a plan that is still stuck parks again). On `answer`, `--waive`,
+`--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are
+refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling
+under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the
+same key in `--json`); a note that cannot be recorded is refused with the park still held,
+never dropped. `ralphctl status`
 shows the setting (`dead end:  pause (source flag)`) and the dead end in progress.
 
 A **`verified_unchanged` question** (`inputQuestion.kind: verified_unchanged`,
@@ -2095,7 +2123,7 @@ answer <run>` with no options: a changed key dispatches the review, an unchanged
 one parks again. A change that leaves a task waiting behind a failed or skipped
 one (an `amend <task> --status skipped` on a task others depend on, say) makes the
 plan unreachable: it is a dead end (`dead_end.detected`, then the resolver or a
-dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
+dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park still held, never dropped. A bare `ralphctl unpause` is refused.
 
 Posts through the run's live API (`POST /answer`, docs/api.md), the same route
 the hub panel's `POST /api/runs/<id>/answer` proxies to; all three reach the one
@@ -2260,6 +2288,55 @@ manufacture a second orphaning; `--wave` carries no such check, mirroring the
 ordinary wave-scoped write path. A `SEQ` with no recorded ruling at all is
 refused, exit `2`, naming the missing sequence number.
 
+#### `ralphctl amend <run-id> <task-id> --reopen --file <ruling>`
+
+A FOURTH ruling kind (v0.42 B.3): reopen a `failed` or `petitioned` task. It is
+the only path back to `pending` from those two statuses (`amend --status
+pending` is an illegal transition from both, and an edit of `tasks.json` is not
+a path at all, below). `--file` is the task's **replacement criteria**: the
+engine writes it into the task's `successCriteria` with a fresh
+`criteriaFingerprint`/`criteriaOfRecord`, moves the task to `pending`, resets
+its `validationAttempts` to `0` (the spent count stays on the record as
+`priorValidationAttempts`), and drops `failureKind` and `tierLadderExhausted`.
+A second exhaustion after the reopen is a new dead end and is detected again.
+
+A `--reopen` of a task the park names wakes the parked run itself: a `dead_end` or
+`petition_hold` park that names the reopened task is released, and no bare
+`answer` follows; a park that does not name it stays parked. `ralphctl` records the ruling on the host as `mode: reopen`
+(the same writer and `--list` listing as every other ruling) and then rings
+`POST /reopen` once, best effort; an engine that cannot be reached applies the
+ruling at its next step boundary or on its next start. A ruling applied on that
+start releases the park before the run resumes, so the run carries on at the
+worker with the reopened task, never at review. The engine decides a ruling
+once, across restarts too, and ignores one recorded against another approach.
+Review and the peer verdict gate are handed a reopen ruling as the task's
+criteria only once the engine applied it.
+
+`--reopen` takes a task id and `--file` and nothing else (exit `2`: no `--file`,
+no task id, inline text, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
+On any other status the command is refused, naming the status, and nothing is
+recorded: `ralphctl amend run-1 003 --reopen --file r.md` on a `validated` task
+exits `2` with `reopen refused: task 003 is 'validated' ...`. The decision is
+made on the authoritative task record, like `--status`'s (`--force` records the
+ruling for an id the record does not hold). A ruling the engine itself refuses
+when it applies it (the status changed in between) is an `amendment.refused`
+event with `mode: reopen`; a refused ruling changes nothing, so no judge is
+shown it and it does not withdraw an earlier ruling on the task.
+
+An edit of the run dir's `tasks.json` by hand is not a fifth way to change the
+plan. That file is a read-only view of the engine's own record, and the engine
+never reads it back. Immediately before it next refreshes the view (every plan
+write), it compares the view with the previous authoritative plan; on a
+mismatch it emits one `plan.external_edit_refused` event whose message names
+`steer` and `amend --reopen` (and lists the task ids that differed), tells the
+operator through the configured notifier best-effort, then restores the view
+from the authoritative plan. The edit is reported whatever the view holds: a
+view that does not parse, or parses to something that is not a plan (`"tasks":
+null`, a bare list, entries without a usable `id`), still produces the event,
+with `viewReadable` false when the view is not a JSON object and only the task
+ids that can be named. An ordinary refresh with no edit emits nothing.
+The event is on the run's `events.jsonl` (and `ralphctl logs`'s event stream).
+
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`
 
 A THIRD ruling kind (task 006/029, #26 requirement E), alongside the
@@ -2377,7 +2454,9 @@ is told to follow.
 
 On-disk shape: `config_root(run_id)/amendments/NNN-<task-id>.md`, `NNN`
 assigned monotonically by `ralphctl amend` itself (never supplied by the
-caller), each file a small `task:`/`mode:`/`ts:` header followed by a blank
+caller), each file a small `task:`/`mode:`/`ts:` header (since v0.42 also
+`tsEpoch:`, the same instant to the sub-second, which the dead-end resolver uses to
+order a ruling against a failure in the same second) followed by a blank
 line and the ruling text verbatim (`engine.state.write_amendment`/
 `amendment_entries`, the ONE reader/writer pair, mirroring the `steering/`
 convention). `engine.loop`'s `_operator_amendment_review_context()` reads this
@@ -2397,7 +2476,7 @@ all — a status ruling is not a claim the criteria were met and must not be
 able to read like one.
 
 `--list` has no live half at all: `ralphctl amend --list` never talks to the
-engine (only a `--status` ruling asks it, read-only, below), so there is nothing for a live container to answer differently than the file
+engine (unlike `--status`, which asks it read-only, below, and `--reopen`, which rings it once with `POST /reopen`, above), so there is nothing for a live container to answer differently than the file
 on disk — it always reads `config_root(run_id)/amendments/` directly, live or
 dead run, with a `(no operator rulings recorded)` notice when there are none.
 Unknown run id is exit `3`; combining `--list` with a task id, text, `--file`,
@@ -2447,7 +2526,9 @@ exhausted run's engine has exited, so the CLI reads `status.json`):
   <run-id> --iterations|--timeout|--approaches +N` for the budget that ran out.
 
 A ruling never releases a run: `ralphctl rule <run-id> --file <ruling.md>
---name <slug>` records it and leaves the hold in place. Every escalation text the
+--name <slug>` records it and leaves the hold in place. The one ruling that releases a park by itself is
+`ralphctl amend <run-id> <task-id> --reopen --file <ruling>` of a `failed` or `petitioned` task that a
+`petition_hold` or `dead_end` park names (v0.42 B.3); it never releases a findings or commit-secret park. Every escalation text the
 engine produces names the live-run levers, never `ralphctl resume` -- `resume`
 starts a fresh container over an existing run dir (crash recovery, budget
 top-up) and is not for a run that is still alive.
@@ -2743,6 +2824,12 @@ whichever of the other five were included).
 ### `ralphctl abort <run-id> [--reason <text>]`
 
 Terminate the job (state `aborted`, honors on-complete mode).
+
+One `abort` is enough for a run parked in `awaiting_input` (a dead-end,
+petition-hold or review park) or held `paused`: the engine releases the park,
+dispatches no further iteration, ends the run `aborted` and exits normally.
+The park's own question is not carried out (no answer, no timeout outcome), and
+`resume` stays available on the aborted run.
 
 ### `ralphctl stop <run-id>`
 
@@ -3507,10 +3594,13 @@ A run that ended `failed` with `ending: unschedulable_task_graph` (a second
 `dependsOn` cycle or unresolvable edge on the same approach, after the one
 uncharged replan the first took) resumes with a plain `ralphctl resume <run>`
 once `tasks.json` no longer holds the broken edges; the engine re-enters the
-approach where `_resume_point` computes it and clears `ending`. The no-progress guard never
-stops a run for an operator: the stalled approach is archived and replanned,
-and with no approach left the run holds `exhausted` (`approaches`), which the
-`--approaches +N` form above continues.
+approach where `_resume_point` computes it and clears `ending`. The no-progress guard
+stops a run for you only when the resolver's `escalate` reply parks it on a
+`dead_end` question (`ralphctl answer`, an applied `amend --reopen` of a task it
+names, or `ralphctl abort`); a plan finished but for unsettled petitions goes to
+final review for a ruling instead (v0.42 B.1). Otherwise the stalled approach is
+archived and replanned, and with no approach left the run holds `exhausted`
+(`approaches`), which the `--approaches +N` form above continues.
 
 `--approaches` writes `max_approaches`, `--timeout` writes `job_timeout_s`,
 `--iteration-timeout` writes `iteration_timeout_s` -- the base a `+N` tops
@@ -4550,8 +4640,9 @@ JSON endpoints served under `/api/`:
   `tasks` snapshot is read through the engine's hardened reader
   (`read_tasks_doc(..., persist=False)` — the hub is a read-only viewer of
   another process's run dir and never writes a last-good cache into it), so a
-  poll that lands inside an agent's rewrite of `tasks.json` serves the last
-  plan that parsed, carrying the same `tasksStale`/`tasksSource` fields
+  poll that finds the `tasks.json` view unparseable (a run dir from before
+  the engine owned the plan, a hand edit, a damaged disk -- the engine's own
+  refresh is an atomic replace) serves the last plan that parsed, carrying the same `tasksStale`/`tasksSource` fields
   documented in docs/api.md instead of an empty table. A live answer is passed
   through verbatim, flags included (a pre-0.6 engine sends none, and the hub
   does not invent `tasksStale: false` on its behalf). Task 005 (#15) adds the
@@ -5136,8 +5227,8 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   table is preceded by a `#tasks-stale` line — a `stale` pill plus the
   `tasksNotice` sentence, `data-tasks-source` carrying `last-good` or
   `unreadable` — so rows that are true-but-old are never shown as current.
-  The rows themselves stay put: a poll landing inside pi's non-atomic rewrite
-  of `tasks.json` no longer blinks the table to `(no tasks)`, and an
+  The rows themselves stay put: a poll that finds the `tasks.json` view
+  unparseable no longer blinks the table to `(no tasks)`, and an
   `unreadable` read (no last-good anywhere) shows the notice *instead of*
   `(no tasks)`, since that emptiness is ignorance rather than an empty plan.
   The **steering history** panel (task 017, issue #17) lists every message

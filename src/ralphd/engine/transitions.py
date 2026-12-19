@@ -1072,7 +1072,11 @@ def fallback_guard(state: str) -> str | None:
 GUARD_CONDITION_NOTES: dict[str, str] = {
     "stagnation_exhausted": (
         "fires on EVERY approach that stalls three iterations running, "
-        "progressed or silent, and on a `superseded` parent's split child "
+        "progressed or silent, once the dead-end resolver (v0.41 C, "
+        "`dead_end: resolve`, once per episode) neither repaired the plan "
+        "nor escalated it to the dead-end park, or at once under `pause`; "
+        "never on a plan finished but for unsettled petitions, whose first "
+        "no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child "
         "spending its own `progressBudget` a second time (v0.36 "
         "requirement F.1), and -- from any hat-bearing step, through "
         "`ENGINE_EDGES` where the step declares no edge of its own -- on a "
@@ -1083,7 +1087,9 @@ GUARD_CONDITION_NOTES: dict[str, str] = {
         "approaches`)."),
     "unschedulable_task_graph": (
         "a `dependsOn` cycle or an edge to an id that is not in the plan "
-        "(v0.36 requirement F.2): the first one on an approach replans "
+        "(v0.36 requirement F.2), once the dead-end resolver (v0.41 C, "
+        "`dead_end: resolve`) made no task selectable and did not escalate "
+        "it to the dead-end park: the first one on an approach replans "
         "the SAME approach, uncharged, with the offending edges named in "
         "the planning prompt; a second one on the same approach ends the "
         "run `failed` with `ending: unschedulable_task_graph`."),
@@ -1382,6 +1388,36 @@ OPERATOR_TASK_STATUS_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
+# v0.42 B.1: the one exit out of `petitioned` the ENGINE itself takes, with no
+# operator ruling: `petitioned -> skipped` when a `validated` task names the
+# petitioned one in its `supersedes` (`state.apply_petition_supersessions`, the
+# only caller, which also records the successor and redirects dependents).
+# Like the operator exits above it is not in `TASK_STATUS_TABLE`: a hat's own
+# report of the move stays refused, in both variants.
+ENGINE_SUPERSESSION_EXITS: dict[str, tuple[str, ...]] = {
+    "petitioned": ("skipped",),
+}
+
+
+# v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
+# path back to `pending` out of these two statuses. It is deliberately not an
+# edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
+# `failed -> pending` stays illegal): `state.apply_task_reopen` is the only
+# caller, and it takes the reopen only for an operator's recorded ruling.
+OPERATOR_REOPEN_FROM_STATUSES = ("failed", "petitioned")
+
+
+def reopen_refusal(current: str | None) -> str | None:
+    """Why `--reopen` is refused for a task at `current`, naming that status;
+    `None` when the task is `failed` or `petitioned`."""
+    status = current if current else "pending"
+    if status in OPERATOR_REOPEN_FROM_STATUSES:
+        return None
+    return (f"--reopen only reopens a task that is "
+            f"{' or '.join(repr(s) for s in OPERATOR_REOPEN_FROM_STATUSES)}; "
+            f"this task is {status!r}")
+
+
 def task_status_table_for(vigilant: bool) -> dict[str, tuple[str, ...]]:
     """Compose `TASK_STATUS_TABLE` with `TASK_STATUS_VIGILANT_DELTA` -- the
     ONLY function that produces a variant's task-status table, mirroring
@@ -1400,7 +1436,8 @@ def legal_next_task_statuses(status: str, vigilant: bool) -> tuple[str, ...]:
 
 
 def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
-                                    *, operator_ruling: bool = False) -> bool:
+                                    *, operator_ruling: bool = False,
+                                    engine_supersession: bool = False) -> bool:
     """True iff moving a task from `current` to `target` is legal in this
     variant. A no-op (`current == target`) is always legal -- it is not a
     move at all, and a hat re-stating the status it already holds is not a
@@ -1408,10 +1445,17 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
 
     `operator_ruling` (v0.38, #306): True only for an operator status ruling,
     which may also take the `OPERATOR_TASK_STATUS_EXITS` of the current
-    status. A hat report never sets it."""
+    status. A hat report never sets it.
+
+    `engine_supersession` (v0.42 B.1): True only for the engine's own
+    `petitioned -> skipped` move for a petition a `validated` task
+    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it."""
     if current == target:
         return True
     if operator_ruling and target in OPERATOR_TASK_STATUS_EXITS.get(current, ()):
+        return True
+    if (engine_supersession
+            and target in ENGINE_SUPERSESSION_EXITS.get(current, ())):
         return True
     return target in legal_next_task_statuses(current, vigilant)
 
@@ -2819,39 +2863,148 @@ def review_remedy_errors(payload: Any) -> list[str]:
         return []
     errors: list[str] = []
     for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "REFUTED":
-            continue
-        remedy = item.get("remedy")
-        if not isinstance(remedy, str) or not remedy.strip():
-            continue
-        if petitions._refuted_remedy_type(item) != "substance":
-            continue
-        obligation = item.get("obligation")
-        label = (obligation.strip()
-                  if isinstance(obligation, str) and obligation.strip()
-                  else "(unlabeled obligation)")
-        fold = petitions.remedy_marker_fold(remedy)
-        if fold is None:
-            errors.append(
-                f"petition {label!r}: a REFUTED substance remedy requires "
-                "a case-insensitive 'Done when:'/'Cured when:' marker -- "
-                "the criteria a remedy cure task's successCriteria is "
-                "folded from (PRD v0.28 requirement C.1, #276)")
-            continue
-        _preamble, clauses = fold
-        if not clauses:
-            errors.append(
-                f"petition {label!r}: REFUTED remedy's done-list marker "
-                "is followed by no checkable criteria at all (PRD v0.28 "
-                "requirement C.1, #276)")
-            continue
-        if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
-            errors.append(
-                f"petition {label!r}: REFUTED remedy's criteria after the "
-                f"done-list marker carry {len(clauses)} checkable clauses, "
-                f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
-                "(PRD v0.28 requirement C.2, #276)")
+        errors.extend(_remedy_item_errors(item))
     return errors
+
+
+def _remedy_item_errors(item: Any) -> list[str]:
+    """The `review_remedy_errors` rule for ONE `petition_adjudications`
+    entry: empty when it is well-formed (or not a REFUTED substance remedy
+    at all)."""
+    if not isinstance(item, dict) or item.get("adjudication") != "REFUTED":
+        return []
+    remedy = item.get("remedy")
+    if not isinstance(remedy, str) or not remedy.strip():
+        return []
+    if petitions._refuted_remedy_type(item) != "substance":
+        return []
+    obligation = item.get("obligation")
+    label = (obligation.strip()
+             if isinstance(obligation, str) and obligation.strip()
+             else "(unlabeled obligation)")
+    fold = petitions.remedy_marker_fold(remedy)
+    if fold is None:
+        return [
+            f"petition {label!r}: a REFUTED substance remedy requires "
+            "a case-insensitive 'Done when:'/'Cured when:' marker -- "
+            "the criteria a remedy cure task's successCriteria is "
+            "folded from (PRD v0.28 requirement C.1, #276)"]
+    _preamble, clauses = fold
+    if not clauses:
+        return [
+            f"petition {label!r}: REFUTED remedy's done-list marker "
+            "is followed by no checkable criteria at all (PRD v0.28 "
+            "requirement C.1, #276)"]
+    if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
+        return [
+            f"petition {label!r}: REFUTED remedy's criteria after the "
+            f"done-list marker carry {len(clauses)} checkable clauses, "
+            f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
+            "(PRD v0.28 requirement C.2, #276)"]
+    return []
+
+
+def settling_petition_adjudications(payload: Any) -> Any:
+    """PRD v0.42 requirement B.1: the `petition_adjudications` of `payload`
+    that may settle anything. A REFUTED entry that fails the response
+    contract (`_remedy_item_errors`: a substance remedy with no `Cured
+    when:` marker, none of the criteria after it, or too many) disposes of
+    NOTHING: its petition stays outstanding and its task keeps its status,
+    on this pass and on a retry after a judge fault. Every other entry is
+    kept as written. Anything that is not a list is returned unchanged."""
+    entries = (payload.get("petition_adjudications")
+               if isinstance(payload, dict) else None)
+    if not isinstance(entries, list):
+        return entries
+    return [item for item in entries if not _remedy_item_errors(item)]
+
+
+def review_petition_disposition_errors(
+        payload: Any, outstanding_obligations: Any,
+        findings_list: Any = None, waivers: Any = None) -> list[str]:
+    """PRD v0.42 requirement B.1: a `verified` review verdict is earned only
+    with a disposition of EVERY outstanding petition. `outstanding_obligations`
+    is the obligation text of each petitioned task still unsettled when the
+    review was asked (`petitions.task_petition_obligation`); an entry of
+    `payload['petition_adjudications']` that names it with `CONFIRMED` or
+    `REFUTED` disposes of it (the same fuzzy substring match the settling
+    code uses), anything else leaves it undisposed and the verdict is
+    refused on review's own contract ladder with one error per such
+    obligation.
+
+    The rule gates the verdict the ENGINE would record, not only the word
+    the reviewer wrote: a `rejected` verdict whose structured findings
+    (`findings_list`, the review's own validated sidecar) hold no blocking
+    finding is recomputed to `verified` (`findings.compute_verdict`,
+    `review.verdict_recomputed`), so it is held to the same rule -- pass
+    `findings_list` from every caller, or that recomputation would be a way
+    round it. A `rejected` verdict with a blocking finding (or with no
+    readable findings channel), a non-dict payload and an empty obligation
+    list are never in violation, and the ladder (not this function) decides
+    whether the reviewer is asked again.
+
+    The same holds for the all-findings-waived path: a `rejected` verdict
+    whose every blocking finding sits under a stored waiver (`waivers`, the
+    run's clause-bound waiver entries; `ladder.every_blocking_finding_waived`)
+    is taken as verified by the rejection ladder, so it needs the same ruling
+    -- an operator's waiver of a FINDING is not a disposition of a PETITION.
+    Pass `waivers` from every caller that reads a review's verdict, or that
+    path would be a second way round the rule."""
+    if not isinstance(payload, dict) or not outstanding_obligations:
+        return []
+    # Local: `findings` imports `state`, which imports this module.
+    from ralphd.engine import findings, ladder
+    verdict = payload.get("verdict")
+    recomputed = (verdict == "rejected" and isinstance(findings_list, list)
+                  and findings.compute_verdict(findings_list) == "verified")
+    waived = (verdict == "rejected" and isinstance(findings_list, list)
+              and not recomputed and isinstance(waivers, list)
+              and ladder.every_blocking_finding_waived(
+                  [f for f in findings_list if isinstance(f, dict)
+                   and f.get("severity") == "blocking"], waivers))
+    if verdict != "verified" and not recomputed and not waived:
+        return []
+    return [
+        f"petition {obligation!r}: a verified verdict needs a CONFIRMED or "
+        "REFUTED entry for every outstanding petition in "
+        "`petition_adjudications`; this one has none (PRD v0.42 requirement "
+        "B.1)"
+        + (" -- a rejected verdict whose findings hold nothing blocking is "
+           "recomputed to verified, so it needs the same ruling"
+           if recomputed else
+           " -- a rejected verdict whose every blocking finding is under a "
+           "stored waiver is taken as verified, so it needs the same ruling "
+           "(a waiver of a finding does not dispose of a petition)"
+           if waived else "")
+        for obligation in unruled_petition_obligations(
+            payload, outstanding_obligations)]
+
+
+def unruled_petition_obligations(
+        payload: Any, outstanding_obligations: Any) -> list[str]:
+    """PRD v0.42 requirement B.1: the obligations of `outstanding_obligations`
+    (the petitions put to a run-ending review) that `payload` gives no
+    `CONFIRMED` or `REFUTED` entry in `petition_adjudications`, in their own
+    order, whatever the verdict says. A non-dict payload rules on none of
+    them. The same fuzzy match `review_petition_disposition_errors` and the
+    settling code use decides whether an entry names an obligation. A REFUTED
+    entry that fails the response contract rules on nothing
+    (`settling_petition_adjudications`)."""
+    obligations = [o for o in (outstanding_obligations or [])
+                   if isinstance(o, str)]
+    if not obligations:
+        return []
+    adjudicated: set[str] = set()
+    entries = settling_petition_adjudications(payload)
+    for item in entries if isinstance(entries, list) else []:
+        if (isinstance(item, dict)
+                and item.get("adjudication") in ("CONFIRMED", "REFUTED")
+                and isinstance(item.get("obligation"), str)):
+            norm = petitions._normalize_obligation(item["obligation"])
+            if norm:
+                adjudicated.add(norm)
+    return [o for o in obligations
+            if not petitions._obligation_confirmed(o, adjudicated)]
 
 
 # ---------------------------------------------------------------------------

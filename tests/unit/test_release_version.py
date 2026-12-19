@@ -13,7 +13,7 @@ import pytest
 import ralphd
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.41.1"
+RELEASE = "0.42.0"
 
 
 def test_pyproject_and_the_package_name_the_same_release(capsys):

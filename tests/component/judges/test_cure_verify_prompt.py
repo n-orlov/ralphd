@@ -121,3 +121,138 @@ def test_section_removed_would_fail_the_pinning_assertions(tmp_path):
     real_prompt = sup.build_prompt(
         "verify", extra=sup._verify_task_extra(task), prompt_name="task-verify")
     assert SECTION_HEADING in real_prompt
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 A.4: a worker must not report `complete` over a case its criteria
+# reject, and the verifier reads the worker's own disclosure. Every assertion
+# below reads a PROMPT BUILT FOR THE CASE, never the template file.
+# ---------------------------------------------------------------------------
+
+import asyncio
+import json
+
+from ralphd.engine.runner import IterationResult
+from tests.conftest import make_supervisor
+
+KNOWN_GAP = ("Known gap: a numeric literal such as 0x007 would still be "
+             "taken as valid by the lexer.")
+COMPLETE_LINE = '{"verdict": "complete", "task_id": "001"}'
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_the_worker_prompt_for_a_plain_task_forbids_complete_over_a_known_failing_case(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _flat(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(_planner_task())))
+
+    assert "Never report `complete` while you know of a case your task's criteria reject" in prompt
+    # fix it, split the task, or petition -- the three ways out
+    assert "fix the case" in prompt
+    assert "split the task" in prompt
+    assert "or petition" in prompt
+    assert "Disclosing the gap and reporting `complete` anyway does not pass" in prompt
+
+
+def test_the_cure_section_of_the_worker_prompt_states_it_again(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    extra = _flat(sup._worker_assignment_extra(_cure_task()))
+    assert "A cure is not complete while you know of a case `cured_when` rejects" in extra
+    assert "do NOT report complete" in extra
+    assert "fix that case, split the task, or petition" in extra
+
+    # ...and it is part of the cure section, not the plain-task prompt's extra
+    plain_extra = _flat(sup._worker_assignment_extra(_planner_task()))
+    assert "A cure is not complete" not in plain_extra
+
+
+def test_the_verify_prompt_tells_the_verifier_to_reject_a_disclosed_case_at_once(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _flat(sup.build_prompt(
+        "verify", extra=sup._verify_task_extra(_planner_task()),
+        prompt_name="task-verify"))
+
+    assert "A completion that discloses a failing case is rejected at once" in prompt
+    assert "report `rejected` immediately" in prompt
+    assert "cite that disclosure verbatim in `reason`" in prompt
+    assert "spend no further exploration on the task" in prompt
+
+
+class _DisclosingWorkerRunner:
+    """A fake worker that closes with a `Known gap: ...` paragraph followed by
+    the `complete` verdict line, and a fake verifier that records its prompt."""
+
+    def __init__(self):
+        self.verify_prompts: list[str] = []
+        self.running = False
+
+    def interrupt(self) -> bool:
+        return self.running
+
+    async def run(self, prompt, transcript, **kw) -> IterationResult:
+        r = IterationResult(exit_code=0, duration_s=1.0)
+        r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+        if "## Task under verification" in prompt:
+            self.verify_prompts.append(prompt)
+            r.final_text = json.dumps({
+                "task_id": "001", "verdict": "rejected",
+                "reason": "worker disclosed: " + KNOWN_GAP})
+        else:
+            r.final_text = KNOWN_GAP + "\n\n" + COMPLETE_LINE
+        return r
+
+
+def _disclosure_run(tmp_path):
+    task = {"id": "001", "title": "the lexer rejects a bad literal",
+            "successCriteria": "every malformed numeric literal is rejected",
+            "status": "pending", "origin": "planner", "dependsOn": [],
+            "tier": "normal"}
+    sup = make_supervisor(
+        Path(tmp_path) / "run", run_id="a4-disclosure", iterations=6,
+        max_approaches=1, vigilant=True, on_complete="exit",
+        infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=0.0, tasks=[task],
+        runner_factory=lambda s: _DisclosingWorkerRunner())
+    asyncio.run(sup._step_worker())
+    return sup
+
+
+def test_the_verify_prompt_carries_the_workers_known_gap_paragraph(tmp_path):
+    sup = _disclosure_run(tmp_path)
+
+    prompts = sup.runner.verify_prompts
+    assert prompts, "the completed task was never verified"
+    prompt = prompts[0]
+    assert "## The worker's final message" in prompt
+    # the disclosure itself, in a bounded excerpt of the worker's final message
+    assert KNOWN_GAP in prompt
+    # ...together with the readable transcript reference
+    assert "output.jsonl" in prompt
+    section = prompt.split("## The worker's final message", 1)[1]
+    assert len(section.split("## ", 1)[0]) < 4000
+    # the rejection the fake verifier cited is applied as an ordinary verify rejection
+    record = sup.run.read_tasks()["tasks"][0]
+    assert record["validationAttempts"] >= 1
+    assert record["validationNotes"] == "worker disclosed: " + KNOWN_GAP
+
+
+def test_a_long_worker_message_is_carried_as_a_bounded_tail(tmp_path):
+    from ralphd.engine.loop import WORKER_FINAL_EXCERPT_MAX_CHARS
+
+    sup = make_supervisor(Path(tmp_path) / "run", run_id="a4-bound", tasks=[],
+                          runner_factory=lambda s: None)
+    sup.run.iteration_dir(1)
+    long_text = "x" * 20000 + "\n" + KNOWN_GAP + "\n" + COMPLETE_LINE
+    meta = sup.run.iteration_dir(1) / "meta.json"
+    meta.write_text(json.dumps({}))
+    sup._record_worker_iteration_verdict(1, "complete", "001", final_text=long_text)
+
+    section = sup._worker_final_message_context("001")
+    assert KNOWN_GAP in section
+    assert COMPLETE_LINE in section
+    assert section.count("x") <= WORKER_FINAL_EXCERPT_MAX_CHARS
+    # a task whose completion was never recorded carries no section
+    assert sup._worker_final_message_context("002") == ""

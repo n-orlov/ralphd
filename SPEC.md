@@ -584,14 +584,14 @@ out of scope (#319 item 2).
 | `src/ralphd/log_merge.py` | The one implementation of "a run's transcript": `iterations/NNNN/output.jsonl` in order, wrapped in synthesized `ralphd.iteration` boundary lines. Imported by the engine's `GET /logs` snapshot path *and* by host-side readers straight off the run dir, so both emit byte-identical lines. Scrubbing is an injected callback, never assumed. |
 | `src/ralphd/siblings.py` | v0.38 E (#319): sibling-container reaping shared by `ralphctl` and the engine. `run_filter_args` builds the label filter (the run label alone for `ralphctl stop`/`rm`; run label plus `ralphd.role=sibling` for the engine, which runs inside the job container), `list_containers`/`reap_siblings`/`live_container_count` take an injected docker `runner` (`docker_runner()` in production, a fake in tests), and `engine_has_docker_access` gates the engine's terminal reap. |
 | `src/ralphd/prompts/planning.md` | Planning phase: read the PRD, draft a file-borne `plan-proposal.json`, report a pointer plus the notes' `## Standing rules` block content through the `planning` contract (§4.2, §5.1), decide scope and optional `dependsOn`/`priority`. Its plan-building practices plan no paperwork: no task's deliverable is a tracked report, record, close-out, audit, evidence or re-take document; every implementation task names a test that fails if its behaviour is absent; closures are proven by an issue comment naming the commit and the test node; the tail is work → closures → sweeps, with nothing committed after the final sweep; run evidence goes to the run's artifacts directory, never into a commit; and the spec is updated in the same task as the behaviour it describes. |
-| `src/ralphd/prompts/worker.md` | Worker phase: the one-task-per-iteration rule with its reasons, the task pick rule, credential handling, and the sibling-cleanup prohibition. For a `review-cure`-origin task (`state.is_review_cure_origin`, task 002/A.2), `LoopSupervisor._worker_assignment_extra` folds a "## Fixing a review finding" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): fix the CAUSE the task's own `successCriteria` names (the finding's `cured_when` verbatim, when the finding carried one), write and pass at least two cases of the same rule the finding did not list beside the finding's own examples, and petition rather than ship a fix narrower than `cured_when`. Absent for a planner/steering-origin task and when no task is selected at all. |
-| `src/ralphd/prompts/review.md` | Review phase: independently re-check every PRD requirement, re-verify criteria flagged as edited after a validation failure, report `{"verdict": "verified"}` or `{"verdict": "rejected", ...}` and write findings on rejection. Checks the product spec (`SPEC.md`, the user docs) against live behaviour, where the PRD's changes are described there, and treats a contradiction as blocking; numbers and claims in any other prose (commit messages, notes, issue comments, run artifacts, tracked reports) are neither evidence nor grounds for rejection. Never fix anything. When at least one `cure-lineage.json` entry naming the approach under review has `kind: "granted"` (`state.insert_cure_tasks`'s own `pass_kind`, written by review's own granted cure pass or the peer verdict gate's -- never by `kind: "remedy"`, a REFUTED-petition remedy insertion, which appends to the SAME `passes` list but is never itself a cure pass and, landing after a granted pass, never replaces or narrows what this section reads: cure-01-01/VG-01) -- `LoopSupervisor._confirmation_review_context` (v0.27 requirement B.1/B.2/B.3, #274, task 005) folds a "## Confirmation review" section into the dispatched prompt, built entirely from `cure-lineage.json` (task 004): every blocking finding of that most recent GRANTED entry (`LoopSupervisor._latest_granted_cure_pass`), named by the id of the cure task `insert_cure_tasks` built for it (e.g. `cure-01-02`), with its `clause` and `cured_when`; the diff range to check, `<preCureHead>..<current HEAD>` (that pass's own `preCureHead` to the workspace's live HEAD); the three checks, in this order — each listed finding closed at the level of its rule, the diff range breaks no requirement it touches, the tier suite named by the PRD is green at HEAD (run once) — and the rule not to re-audit a requirement the diff range did not touch. The same section states review's own confirmation-review-only linking obligation: every blocking finding it files must carry `reopens` (one of the listed cure task ids, naming a still-open finding) or `regression: true` (a failure caused by a change inside the diff range); a blocking finding carrying neither field is downgraded to residual (`review.finding_downgraded`, v0.27 requirement B.3, #274, task 006: `LoopSupervisor._review_findings_channel` applies `findings.apply_confirmation_review_downgrade` to the list it returns, so `_review_contract_ladder` -- which runs before `_review_verdict` -- and every later reader judge the post-downgrade severities, and a `verified` claim beside an unlinked blocking finding is no contradiction to re-ask over); an exposed secret and a requirement whose behaviour is absent altogether stay blocking regardless (`findings.confirmation_review_exempt`, its two `always_blocking_exception` values, `"exposed_secret"`/`"absent_behavior"`). Absent entirely for a first review of an approach with no GRANTED `cure-lineage.json` entry yet, and rebuilt identically from disk by a resumed process (nothing here is held only in memory). |
-| `src/ralphd/prompts/task-verify.md` | Vigilant-mode per-task verification against `successCriteria`, reporting through the `verify` response contract (task 118) instead of a `<task-verified>id</task-verified>` sentinel. Rejects only on substance: an absent or wrong deliverable, a red named test, a spec that contradicts the live code, a named command never run, or an exposed secret; prose outside the spec is never a rejection ground. For a `review-cure`-origin task (`state.is_review_cure_origin`, task 003/A.3), `LoopSupervisor._verify_task_extra` folds a "## Checking the rule, not just the listed cases" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): the task's own `successCriteria` above is the finding's own `cured_when` verbatim, and before validating, the verifier must try at least one case of the same rule that is NOT taken from the finding's own evidence and NOT taken from any test the worker added, rejecting if that case still fails. Absent for a planner/steering-origin task. |
+| `src/ralphd/prompts/worker.md` | Worker phase: the one-task-per-iteration rule with its reasons, the task pick rule, credential handling, and the sibling-cleanup prohibition. For a cure task (`state.is_review_cure`, the one predicate: a `review-cure`-origin task, or -- whatever its own `origin` -- a task whose `supersedes` chain reaches a review-cure task of the current cure pass, PRD v0.42 A.2), `LoopSupervisor._worker_assignment_extra` folds a "## Fixing a review finding" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): fix the CAUSE the task's own `successCriteria` names (the finding's `cured_when` verbatim, when the finding carried one), write and pass at least two cases of the same rule the finding did not list beside the finding's own examples, and petition rather than ship a fix narrower than `cured_when`. A replacement keeps its own `successCriteria` (authoritative) and the section renders the root cure's id (`state.root_cure_task_id`), its `cured_when` (from `cure-lineage.json`) and its probe history -- the recorded `task.verify_rejected` reasons of every task on its lineage (`state.review_cure_lineage_ids`: the replacements, a later pass's cure that reopened the finding, the root), `validationNotes` as the fallback. Absent for a task that is no cure and when no task is selected at all. For every task (PRD v0.42 A.4) the prompt also forbids reporting `complete` while the worker knows of a case the criteria reject: it fixes the case, splits the task or petitions; the cure section says it again. |
+| `src/ralphd/prompts/review.md` | Review phase: independently re-check every PRD requirement, re-verify criteria flagged as edited after a validation failure, report `{"verdict": "verified"}` or `{"verdict": "rejected", ...}` and write findings on rejection. Checks the product spec (`SPEC.md`, the user docs) against live behaviour, where the PRD's changes are described there, and treats a contradiction as blocking; numbers and claims in any other prose (commit messages, notes, issue comments, run artifacts, tracked reports) are neither evidence nor grounds for rejection. Never fix anything. When at least one `cure-lineage.json` entry naming the approach under review has `kind: "granted"` (`state.insert_cure_tasks`'s own `pass_kind`, written by review's own granted cure pass or the peer verdict gate's -- never by `kind: "remedy"`, a REFUTED-petition remedy insertion, which appends to the SAME `passes` list but is never itself a cure pass and, landing after a granted pass, never replaces or narrows what this section reads: cure-01-01/VG-01) -- `LoopSupervisor._confirmation_review_context` (v0.27 requirement B.1/B.2/B.3, #274, task 005) folds a "## Confirmation review" section into the dispatched prompt, built entirely from `cure-lineage.json` (task 004): every blocking finding of that most recent GRANTED entry (`LoopSupervisor._latest_granted_cure_pass`), named by the id of the cure task `insert_cure_tasks` built for it (e.g. `cure-01-02`), with its `clause` and `cured_when` (`unknown` for a cure recorded without one, never `None`); the diff range to check (`LoopSupervisor._render_diff_range`, PRD v0.42 A.3): `<preCureHead>..<current HEAD>` (that pass's own `preCureHead` to the workspace's live HEAD) when the workspace root is a git checkout, otherwise one `<path>: <pre>..<head>` line per git checkout directly under the workspace (the pass's `preCureRepoHeads` against each checkout's live head), where an endpoint that did not resolve -- an empty repository, a git failure, a 0.41 record that kept only the singular head -- renders as `unknown`, never `None`, and a workspace with no resolvable head at all states that the range is unknown and emits a `diff_range.unknown` warning event naming the workspace; the three checks, in this order — each listed finding closed at the level of its rule, the diff range breaks no requirement it touches, the tier suite named by the PRD is green at HEAD (run once) — and the rule not to re-audit a requirement the diff range did not touch. The same section states review's own confirmation-review-only linking obligation: every blocking finding it files must carry `reopens` (one of the listed cure task ids, naming a still-open finding) or `regression: true` (a failure caused by a change inside the diff range); a blocking finding carrying neither field is downgraded to residual (`review.finding_downgraded`, v0.27 requirement B.3, #274, task 006: `LoopSupervisor._review_findings_channel` applies `findings.apply_confirmation_review_downgrade` to the list it returns, so `_review_contract_ladder` -- which runs before `_review_verdict` -- and every later reader judge the post-downgrade severities, and a `verified` claim beside an unlinked blocking finding is no contradiction to re-ask over); an exposed secret and a requirement whose behaviour is absent altogether stay blocking regardless (`findings.confirmation_review_exempt`, its two `always_blocking_exception` values, `"exposed_secret"`/`"absent_behavior"`). Absent entirely for a first review of an approach with no GRANTED `cure-lineage.json` entry yet, and rebuilt identically from disk by a resumed process (nothing here is held only in memory). |
+| `src/ralphd/prompts/task-verify.md` | Vigilant-mode per-task verification against `successCriteria`, reporting through the `verify` response contract (task 118) instead of a `<task-verified>id</task-verified>` sentinel. Rejects only on substance: an absent or wrong deliverable, a red named test, a spec that contradicts the live code, a named command never run, or an exposed secret; prose outside the spec is never a rejection ground. For a cure task (`state.is_review_cure`, as in the worker row above; task 003/A.3 and PRD v0.42 A.2), `LoopSupervisor._verify_task_extra` folds a "## Checking the rule, not just the listed cases" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): the task's own `successCriteria` above is the finding's own `cured_when` verbatim, and before validating, the verifier must try at least one case of the same rule that is NOT taken from the finding's own evidence and NOT taken from any test the worker added, rejecting if that case still fails. For a replacement the section also renders the root cure's id, `cured_when` and probe history beside the replacement's own criteria. Absent for a task that is no cure. For every task (PRD v0.42 A.4) the prompt tells the verifier to reject at once a completion whose own final message discloses a case the criteria reject, citing the disclosure and exploring no further; `LoopSupervisor._worker_final_message_context` carries that message into a "## The worker's final message" section: a bounded tail (`WORKER_FINAL_EXCERPT_MAX_CHARS`) recorded as `workerFinalExcerpt` in the meta.json of the worker iteration whose `complete` was applied, with the transcript path. The engine only carries the text and never scans it for a phrase. |
 | `src/ralphd/prompts/reflect.md` | Post-terminal self-reflection: analyse the run and write a report plus an optional prompt/skill diff to `artifacts/reflection/`, touching nothing else, reporting through the `reflect` response contract (task 121) instead of a bare `<promise>REFLECTED</promise>` sentinel. Builtin-only — not in `PROMPT_NAMES`, so not overridable via the prompts API. |
 | `src/ralphd/prompts/steer.md` | v0.14 requirement G (#98, task 009): the `steer` hat's prompt. Reshapes state (inserts/updates/deletes tasks, amends the standing rules) in response to unsettled operator steering; writes no code, holds absolute top priority over any pending/validation-failed task, and reports `{"settled": ..., "notes": ...}` -- never a claim about whether the tasks it touched will pass. Builtin-only, like `reflect.md`. |
 | `src/ralphd/prompts/prd_brief.md` | v0.40.2 (§4.8): the `brief` hat's summariser prompt. Compresses the run's PRD (the composite PRD after a replan, whose "Previous attempt history" earns a lessons section) into a 600-1200 word orientation brief with fixed sections; uses no tools and writes no file. Builtin-only (mount-overridable, not in `PROMPT_NAMES`), like `reflect.md`. |
 | `src/ralphd/prompts/plan_review.md` | v0.14 requirement K (#101, task 018): the opt-in (`peer_plan_review: false` by default) peer plan-review gate's prompt -- runs once after planning, before the worker touches a task, and either approves the fresh plan or objects with findings that route back into a bounded planning revision (`peer_plan_review_max_revisions`, default `2`). Its objection grounds include a paperwork task (a tracked report or record as the deliverable) and an implementation task with no behaviour-failing test. Builtin-only. |
-| `src/ralphd/prompts/verdict_gate.md` | v0.14 requirement L (#101, task 020): the opt-in (`peer_verdict_gate: false` by default), genuinely BLIND peer verdict gate's prompt -- runs once per approach after review's own `verified` verdict, handed only the finished work and the PRD, never the reviewer's reasoning or verdict, and either approves the run's exit or rejects it back into a new approach. Builtin-only. The blindness is an HONOR-SYSTEM limit, not a technical wall: nothing stops the agent subprocess from reading `iterations/`, `events.jsonl` or `output.jsonl` anyway, and nothing in the harness prevents that read before it happens -- so v0.17 requirement D.5 (#125 A) adds a post-hoc check instead (`state.detect_verdict_gate_peek`, called from `LoopSupervisor._record_verdict_gate_peek` at both call sites) that flags a tool call whose arguments mention any of those three paths as a `verdict_gate_peek` event plus a `verdictGatePeeks` entry on the run's status document: a peek is DETECTED after the fact, never PREVENTED, and the flag is a RECORDED OBSERVATION, never a verdict override; see `test_verdict_gate_peek_task020.py`. |
+| `src/ralphd/prompts/verdict_gate.md` | v0.14 requirement L (#101, task 020): the opt-in (`peer_verdict_gate: false` by default), genuinely BLIND peer verdict gate's prompt -- runs once per approach after review's own `verified` verdict, handed only the finished work and the PRD, never the reviewer's reasoning or verdict, and either approves the run's exit or rejects it back into a new approach. Builtin-only. The blindness is an HONOR-SYSTEM limit, not a technical wall: nothing stops the agent subprocess from reading `iterations/`, `events.jsonl` or `output.jsonl` anyway, and nothing in the harness prevents that read before it happens -- so v0.17 requirement D.5 (#125 A) adds a post-hoc check instead (`state.detect_verdict_gate_peek`, called from `LoopSupervisor._record_verdict_gate_peek` at both call sites) that flags a tool call whose arguments mention any of those three paths as a `verdict_gate_peek` event plus a `verdictGatePeeks` entry on the run's status document: a peek is DETECTED after the fact, never PREVENTED, and the flag is a RECORDED OBSERVATION, never a verdict override; see `test_verdict_gate_peek_task020.py`. The prompt asks for `cured_when` on every curable blocking finding in review's own words and examples (v0.42 A.1): a gate cure task's `successCriteria` is that text, never a rewrite of the finding's clause and evidence. |
 | `src/ralphd/prompts/judge_retry.md` | The bounded-budget wording appended to a judging hat's retry prompt (`LoopSupervisor._dispatch_verdict_gate`): the previous attempt ran out of output budget, so the hat must emit its verdict payload within a bounded investigation. Never part of a first attempt's prompt. |
 | `src/ralphd/engine/main.py` | Entrypoint and startup order: argparse-only `--help`/`--version`, run-dir `flock`, `schemaVersion` check, creds/skills placement, redaction-set build, PRD copy, then `LoopSupervisor.run_job()` + `uvicorn` in one event loop. Owns the `on_complete_cmd` hook and the process exit codes. |
 | `src/ralphd/engine/config.py` | `JobConfig` (every budget, flag, timeout and retry knob, with its default and `RALPHD_*` override) and its `effective()` view for `GET /config`; the container path constants; the overlay → `/config` → builtin resolution order (`overlay_or_config`, `overlay_write_path`); per-hat model resolution (`model_for`, `MODEL_HATS`) and the retired-knob migration (`_migrate_legacy_model_config`, task 006). |
@@ -708,10 +708,28 @@ An iteration runs exactly one phase. There are five.
 | phase | prompt | given | must produce |
 |---|---|---|---|
 | `planning` | `planning.md` | PRD, workspace | a file-borne `plan-proposal.json` plus `{"proposal_path": ..., "summary": ..., "standing_rules": ...}` (task 120/107) -- the harness ingests the proposal into `tasks.json`, initialising every task to `pending`, and pins `standing_rules` (when supplied) as this run's own `standing-rules.md`, re-injected into `notes.md`'s `## Standing rules` block after every later iteration (§5.1) |
-| `worker` | `worker.md` | `tasks.json`, `notes.md`, workspace | `{"verdict": "complete", "task_id": ...}` for the task the harness assigned this iteration (task 116) -- `{"verdict": "complete"}` alone is refused; a `no_verdict`/`unsatisfiable` verdict, or nothing parseable, leaves the task's status untouched -- the harness alone applies the resulting move (`awaiting-validation`/`completed`), never the agent's own `tasks.json` write; `notes.md` refreshed; the narrower whole-plan `{"verdict": "plan_complete"}` (v0.14 requirement O, #100, task 015 -- retiring the `<promise>COMPLETE</promise>` marker) only when no task was assigned this iteration and every task the plan holds was ALREADY terminal before it started (§4.3) |
+| `worker` | `worker.md` | `tasks.json`, `notes.md`, workspace | `{"verdict": "complete", "task_id": ...}` for the task the harness assigned this iteration (task 116) -- `{"verdict": "complete"}` alone is refused; a `no_verdict`/`unsatisfiable` verdict, or nothing parseable, leaves the task's status untouched -- the harness alone applies the resulting move (`awaiting-validation`/`completed`), never the agent's own `tasks.json` write; `notes.md` refreshed; the narrower whole-plan `{"verdict": "plan_complete"}` (v0.14 requirement O, #100, task 015 -- retiring the `<promise>COMPLETE</promise>` marker) only when no task was assigned this iteration and every task the plan holds was ALREADY `completed`/`validated`/`skipped` before it started, apart from the statuses that do not refuse the claim: `awaiting-validation` (not terminal, not done, never blocks) and a `superseded` forced-split parent (terminal, not done, never blocks) -- both in `state.TASK_COMPLETION_NONBLOCKING_STATUSES` -- and an unsettled `petitioned` task (terminal, not done, outstanding for completion but not a review-ready blocker), which sends the plan to final review for a ruling (PRD v0.42 requirement B.1); settled `petitioned` tasks do not block it either; the claim is also refused while the gate of a plan phase before the last has not passed (§4.3) |
 | `verify` | `task-verify.md` | one task's `id`/`title`/`successCriteria` | `{"task_id": {id}, "verdict": "verified"}`, or `{"task_id": {id}, "verdict": "rejected", "reason": ...}` -- the harness applies `validated`/`validation-failed`/`failed` and copies `reason` onto that task's `validationNotes` (task 118) |
 | `review` | `review.md` | PRD (composite when present), `tasks.json`, workspace | `{"verdict": "verified"}`, or `{"verdict": "rejected", "reason": ..., "findings_path": "review-findings.md"}` with `review-findings.md` listing every unmet requirement -- the harness applies `succeeded`/`verified` or archives the approach from this payload (task 119) |
 | `reflect` | `reflect.md` | the finished run's own records | `artifacts/reflection/report.md`, optionally `suggestions.diff`, plus `{"report_written": ..., "suggestions_written": ...}` (harness applies the `ok`/`error` verdict from this payload and the file check together, task 121) |
+
+**Terminal is not the same as completion-blocking.** Two tuples in
+`engine/state.py` answer two different questions and must not be read as one.
+`TASK_TERMINAL_STATUSES` (`validated`, `completed`, `failed`, `skipped`,
+`petitioned`, `superseded`) says nothing further moves the task on its own; it
+decides when a plan phase is due (§4.2) and when steering-origin work no longer
+holds the exit gate. Completion blocking (`state.task_blocks_completion`) says
+whether the task stops a `plan_complete` claim: a task blocks unless its status
+is in `TASK_COMPLETION_STATUSES` (`completed`, `validated`, `skipped`) or in
+`TASK_COMPLETION_NONBLOCKING_STATUSES`. The two overlap and differ both ways.
+`awaiting-validation` is not terminal and does not block (verify already tried
+it this pass). `superseded` is terminal and does not block (its work moved to
+the split's children, which block for themselves). `failed` is terminal and
+blocks. `petitioned` is terminal and, while unsettled, blocks
+`_outstanding_for_completion` but not `_review_ready_blockers()`, the predicate
+the `plan_complete` check uses (§4.3): a plan whose only open items are
+unsettled petitions goes to final review for a ruling, and a settled
+`petitioned` task blocks nothing.
 
 `planning` runs once per approach, then the `worker` loop (with `verify`
 iterations interleaved in vigilant mode, §4.4), then `review` once the worker
@@ -761,12 +779,15 @@ gone -- and it never writes `paused`. `inputQuestion.expiresAt` is the park time
 then: `cure_now` (a reviewer escalation with cure rounds left on the approach
 cures from the remaining allowance), `next_approach` (archive and replan) or
 `exhausted_approaches` (no approach left). The `awaiting_input` hold is left by
-an **answer**, nothing else: `ralphctl answer`, the hub panel and `POST /answer`
+an **answer** (or by `abort`, which ends the run, §4.6): `ralphctl answer`, the
+hub panel and `POST /answer`
 reach one writer, `LoopSupervisor.answer` (§10.4). The operator waives or
 accepts each finding (a finding not named is accepted; each waiver goes to the
 clause-bound store, §5.1) and chooses cure rounds K (default 1). Every blocking
 finding waived is `verified` on that judge's verdict and goes on to the peer
-gate or finish; `K >= 1` adds K rounds to the current approach's allowance and
+gate or finish -- except that a final review's waive-everything answer is
+refused, with the park left held, while a petition put to it is unruled (§4.3);
+`K >= 1` adds K rounds to the current approach's allowance and
 cures the accepted findings at once -- the answer is that round's
 authorisation, so the run does not park again on the same findings; `K = 0`
 archives the approach and replans on approach + 1 over the current workspace
@@ -777,7 +798,7 @@ fix it. A ruling (`ralphctl rule`) is recorded but never releases the park, and 
 bare `unpause` of an `awaiting_input` run is refused naming `ralphctl answer`.
 `answer()` persists the outcome as `inputAnswer` and emits `input.answered`; the
 parked step (`_step_paused`) carries it out from the judge's own position over
-the same unarchived approach. Three `awaiting_input` parks carry no findings and
+the same unarchived approach. Four `awaiting_input` parks carry no findings and
 never expire: the commit-secret park (`kind: secret`, §4.6), the petition hold
 (`kind: petition_hold`, §4.6), which `worker` raises when a held petitioned task
 the prompt adjudication did not settle is all that remains actionable, and the
@@ -785,7 +806,8 @@ unchanged-review park (`kind: verified_unchanged`, §4.6), which `review` raises
 instead of dispatching the final review a second time on the state a deferred
 VERIFIED already judged, and which `verdict_gate` raises (`judge: verdict_gate`)
 instead of dispatching the final peer gate a second time on the state its own
-earlier verdict judged.
+earlier verdict judged, and the dead-end park (`kind: dead_end`, §4.6), which a
+dead end parks on under `dead_end: pause`. Each one also ends on `ralphctl abort`.
 
 Prompt text resolves in one order: runtime overlay (written through the config
 API) over the mounted `/config/prompts/<name>.md` over the built-in
@@ -1058,7 +1080,7 @@ records `planPhase` and `scope: "phase"` in the iteration's `meta.json`. The
 prompt gains a `## Phase review` section (`_phase_review_context`, folded in by
 `_review_extra_context`) holding the phase's `id`, `title` and `reviewFocus`;
 each of its tasks with `status`, `successCriteria`, `verifyNotes` and
-`validationNotes`; the diff range `<startHead>..HEAD`; and four rules: judge
+`validationNotes`; the diff range `<startHead>..HEAD` (rendered per repository, exactly as the confirmation review's range is, from the phase's optional `startRepoHeads` on a workspace that mounts several checkouts, with an unresolved endpoint shown as `unknown`); and four rules: judge
 only the PRD requirements this phase's tasks claim, check them against the live
 workspace and anything the phase produced that still exists, do not judge later
 phases' work, and report through the normal `review` contract and findings
@@ -1106,7 +1128,7 @@ itself.
 verdict (and a passing peer verdict) is honoured only when `_phase_pass_blockers`
 is empty, the phase's analogue of `_terminal_success_blockers`: an unsettled
 steering file (or one on the deferred-redelivery queue), a non-terminal
-steering-origin task, or a non-terminal review-cure-origin task. The last two
+steering-origin task, or a non-terminal cure task (`state.is_review_cure`: a review-cure-origin task, or, whatever its own origin, a replacement whose `supersedes` chain reaches a review-cure task of the current cure pass, PRD v0.42 A.2). The last two
 count only the tasks of the phase being passed (`state.steering_origin_
 outstanding` / `state.review_cure_origin_outstanding` take a `phase`), so an
 open later-phase task of either origin never holds this gate. When a blocker
@@ -1143,7 +1165,7 @@ open phase); when they are terminal the phase is due again.
 The next review of a phase after a cure is a confirmation review, scoped to that
 phase: its prompt carries the `## Confirmation review` section built from the
 phase's own latest granted cure pass (the pass's cure task ids with `clause` and
-`cured_when`, the diff range from that pass's `preCureHead`, the three checks,
+`cured_when`, the diff range from that pass's `preCureHead`, or one range per checkout from its `preCureRepoHeads` on a workspace whose root is not itself a checkout, the three checks,
 and the `reopens` / `regression` linking and downgrade rules, unchanged). A
 phase review whose petition adjudications inserted a remedy task (the passing
 review above) is re-reviewed the same way once the remedy is terminal: the
@@ -1172,7 +1194,8 @@ the verdict's own facts and `ladder.decide` names the rung:
    `verified` (`rejection.waived`, carrying `planPhase`). The pass goes on
    through the same preconditions as any pass: a phase review's waived
    rejection is followed by the peer gate when it is on, and a pass still waits
-   for the phase's steering-origin and review-cure-origin tasks.
+   for the phase's steering-origin tasks and its cure tasks (`state.is_review_cure`,
+   replacements of a current-pass cure included).
 3. **Park** -> `awaiting_input`, when a blocking finding is `curable: false`
    (or the rejection carries no structured findings to cure), the reviewer set
    `raise_operator_gate` (an optional field of both the `review` and the
@@ -1411,6 +1434,28 @@ declared unusable-findings edge to `finishing`, ending the run
 through to the ordinary rejection ladder, so none archives the approach or
 writes a composite PRD off a findings channel the engine itself cannot
 read.
+**The peer verdict gate's findings sidecar is held to the same rule (v0.42
+A.1).** A `rejected` gate claim whose `verdict-gate-findings.json` carries a
+curable blocking finding with a missing, blank or unusable `cured_when`
+(`findings.curable_findings_missing_cured_when`,
+`transitions.review_cured_when_errors`, the checks review's ladder makes) is
+refused on the gate's contract ladder (`LoopSupervisor._verdict_gate_read_reply`)
+and re-asked. A `cured_when` that is not a string at all (`null`, a number, a
+list) also fails `FINDING_SCHEMA`, so where the schema read refuses the
+sidecar the engine applies the same rule to the file's raw entries
+(`_gate_findings_cured_when_errors`): the schema refusal never hides the
+finding from the re-ask. The sidecar is a file, and a re-ask forbids workspace work, so
+the re-ask (`_ask_gate_findings_fix`) asks for the corrected verdict payload
+with the complete corrected findings list under a `findings` key; the engine
+writes that list to the sidecar (only after every finding validates) and
+re-reads the file on the next attempt, never the reply. The same ladder runs
+for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
+`required` list is unchanged. When the ladder is spent with the field still
+missing, `_gate_findings` reads the sidecar as unusable: no cure task is
+inserted, no cure pass is charged, and the outcome is the gate ladder's
+existing exhaustion outcome for an unrepaired payload (the approach is
+archived and a composite PRD written on the final gate; the no-verdict park of
+`unparseable_reply` in phase scope), with the same `contract.agent_fault`.
 `contract.agent_fault` (already emitted by
 `contract_enforcement.enforce_contract`) is the witness; no new event is
 added. Three existing bounds stop a permanently-broken reviewer spinning:
@@ -1462,8 +1507,8 @@ the approach being burned; this is about the terminal record that follows.
 `LoopSupervisor._deadline_beat_verdict_patch()` adds a `deadlineBeatVerdict`
 status.json field -- `{"deadline": ..., "completeHonouredAt": ...}` -- to
 exactly that write, IFF every task in the record is done
-(`_outstanding_for_completion` empty, the same check `_step_worker`'s
-`honoured_complete` uses) AND a `signal: "COMPLETE"` event was actually
+(`_review_ready_blockers` empty -- the check `_step_worker`'s `plan_complete`
+claim uses; an unsettled petition alone does not hold it back) AND a `signal: "COMPLETE"` event was actually
 recorded in `events.jsonl`. `state`/`verdict` stay `failed`/`unverified` --
 the operator's ruling is that `verdict: verified` stays something only the
 review hat can grant -- the marker exists so a human or a script can tell
@@ -1509,7 +1554,10 @@ the current approach's cure rounds -- and the first match wins, in this order:
    raised at least one blocking finding and none outside the waived clauses,
    and then takes the same edge a `verified` verdict takes (the peer gate for
    review, success for the gate). An unwaived blocking finding goes on to the
-   next step.
+   next step. Waivers cover findings, never a petition: while a petition put
+   to the final review has no CONFIRMED/REFUTED ruling, the stored waivers are
+   withheld for that verdict (event `rejection.waiver_withheld`) and the
+   rejection climbs as an unwaived one (§4.3).
 4. **Park in `awaiting_input`** when a blocking finding is `curable: false`
    (a rejection carrying no structured findings has nothing to cure and counts
    here too), when the reviewer set `raise_operator_gate`, or when the current
@@ -1539,16 +1587,23 @@ outcomes table in §4.5, with `input.parked` and `input.timed_out` emitted). Wit
 left the run holds `exhausted` (`exhaustedBudget` `approaches`), resumable with
 `ralphctl resume --approaches +N`.
 
-**Stops that are not about findings heal themselves or fail (v0.36
-requirement F).** A stagnating approach or a broken task graph never parks
-the run; the run goes on by itself, or ends with a named cause.
+**Stops that are not about findings heal themselves, fail, or are asked
+(v0.36 requirement F; v0.41 A-C).** A stagnating approach or a broken task
+graph is a dead end (§4.6): with `dead_end: resolve` (the default) it goes to
+the resolver first, and a productive plan edit continues the same approach.
+The run parks only when the resolver's `escalate` reply asks the operator --
+the dead-end park (`inputQuestion.kind: "dead_end"`, `deadEndKind` naming the
+kind, `no_selectable` and `stagnation` included), held until `ralphctl answer`,
+an applied `amend --reopen` of a task it names, or `ralphctl abort`. Otherwise
+the run goes on by itself, or ends with a named cause, as the rows below say.
 
 | Trigger | What the engine does | Lands in |
 |---|---|---|
-| **No progress**: three consecutive worker iterations make no progress, on any approach, whether or not the approach gained commits (`approachProgressed` on the `log` event records it) | Archives the approach (`approaches/NN/`) and replans on approach + 1 over the same workspace tree: `worker -> replan` on the `stagnation_exhausted` edge, then `planning` | the next approach's `planning` |
+| **No progress**: three consecutive worker iterations make no progress, on any approach, whether or not the approach gained commits (`approachProgressed` on the `log` event records it) | Once the resolver (under `dead_end: resolve`, once per episode, §4.6) neither repaired the plan nor escalated it, or straight away under `pause`: archives the approach (`approaches/NN/`) and replans on approach + 1 over the same workspace tree: `worker -> replan` on the `stagnation_exhausted` edge, then `planning`. A resolver `escalate` reply parks instead (above), with nothing archived | the next approach's `planning`; `awaiting_input` on an escalation |
+| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1): nothing is outstanding except `petitioned` tasks review has not ruled on (`_leftover_petitions`) | No archive, no replan and no resolver: the first no-progress pass routes to final review for a ruling (the `log` warning says "routing to review for a ruling rather than stagnating"), on the same approach; review cannot say VERIFIED without a disposition of every outstanding petition | `review` on the same approach |
 | **No progress with no approach left** | The same archive, then `replan` finds `approach == max_approaches` | `exhausted`, `exhaustedBudget: approaches`, `verdict: null`; `ralphctl resume --approaches +N` continues at the replan |
 | **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap, its model's provider's cap or `total`'s has been reached | The hat is not dispatched. An overall cap, or a per-approach cap on the last approach, holds the run; a per-approach cap on any other approach archives it and replans on approach + 1, like a no-progress approach | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, `verdict: null`; or the next approach's `planning` |
-| **Exhausted forced split child**: a `superseded` parent's own split child spends its `progressBudget` | The doomed second split is not dispatched; the same archive-and-replan as a no-progress approach | as the two rows above |
+| **Exhausted forced split child**: a `superseded` parent's own split child spends its `progressBudget` | The doomed second split is not dispatched; the same archive-and-replan as a no-progress approach, at once, with no resolver dispatch | the next approach's `planning`, or `exhausted` with no approach left |
 | **Same structural wall twice**: this approach stalled on the blocker signature the previous approach recorded (`blockerSignatures`), and another approach would still follow | Ends `failed` instead of spending an approach on the same wall; with no approach left the run holds `exhausted` instead | `failed` (a successor approach was left) or `exhausted` |
 | **Dependency cycle** among actionable tasks, or an actionable task's `dependsOn` naming an id that is not in the plan (first graph fault on this approach) | An uncharged replan of the SAME approach, the way `empty_plan` is: `worker -> replan` on `unschedulable_task_graph`, `replan -> planning` on `graph_fault_excluded_from_charge`; the planning prompt names the offending edges and the tasks blocked behind them. `graphFaultApproaches` on status.json records the approach and a `graph_fault` event is emitted | `planning` on the same approach number, `health: degraded` |
 | **Second graph fault on the same approach** | The run ends: `worker -> finishing` on `unschedulable_task_graph` | `failed`, `ending: unschedulable_task_graph`, `verdict: null`, `reason` naming the edges; resumable with `ralphctl resume` once the graph is repaired, at the point `_resume_point` computes |
@@ -1556,7 +1611,7 @@ the run; the run goes on by itself, or ends with a named cause.
 | **Rate-limit ceiling** (a rate-limit wait that would take the run's rate-limit waiting past `rate_limit_max_wait_s`) | The wait does not start; `rate_limit_ceiling_reached` is emitted and the notifier names the window's reset | `failed`, with the rate-limit-ceiling `ending` (§5.2's identifier table); `ralphctl resume <run> --rate-limit-wait +N` raises the ceiling and resumes |
 | **Provider refusal** (a refused iteration, §8.2) | Not retried, the outage budget untouched; the provider-refusal event is emitted with the scrubbed provider message | `failed`, with the refusal `ending` (§5.2's identifier table); the `reason` names `PUT /config/llm` (fix the LLM profile or credentials) and `ralphctl resume` |
 | **A secret in a commit** (the task-boundary or hook commit scan hits) | The assigned task is faulted and the run parks (§4.6) | `awaiting_input`, `inputQuestion.kind: secret` -- a non-findings park (the petition hold and the unchanged-review park, below, are the other two); `ralphctl answer <run> --secret-handled` |
-| **A held petitioned task the prompt adjudication did not settle** (every actionable task waits only on unsettled `petitioned` tasks, directly or through a chain of dependents; the one episode returned no adjudication or left the hold unchanged, or there was no open petition to adjudicate) | The run parks; it does not route to the final review | `awaiting_input`, `inputQuestion.kind: petition_hold`, never expires; `ralphctl amend <run> --waive <task>` or `ralphctl amend <run> <task> --status validated\|skipped`, then `ralphctl answer <run>` |
+| **A held petitioned task the prompt adjudication did not settle** (every actionable task waits only on unsettled `petitioned` tasks, directly or through a chain of dependents; the one episode returned no adjudication or left the hold unchanged, or there was no open petition to adjudicate) | The run parks; it does not route to the final review | `awaiting_input`, `inputQuestion.kind: petition_hold`, never expires; `ralphctl amend <run> --waive <task>`, `ralphctl amend <run> <task> --status validated\|skipped` or `ralphctl amend <run> <task> --reopen --file <ruling>`; the first two only record a ruling, so a bare `ralphctl answer <run>` follows them, while a reopen of a task the park holds releases the park itself and needs no `answer` (a reopen of any other task leaves it parked); `ralphctl abort <run>` ends the run `aborted` without any answer |
 | **A final review that would judge a state a deferred VERIFIED already judged** (the review state key -- workspace HEAD plus the sorted `(task id, status, settled)` triples -- equals the one stored with the earlier VERIFIED that deferred to the worker), whatever blocks terminal success now: the key alone decides, and a blocker that went away outside the key (a steering message since consumed, a deferred redelivery drained, an origin marker cleared) is no exception | The review hat is not dispatched and the remembered VERIFIED is never taken in its place; the run parks | `awaiting_input`, `pauseReason: verified_unchanged`, `inputQuestion.kind: verified_unchanged`, never expires; change something (an `amend` ruling, a commit), then `ralphctl answer <run>`; an answer with nothing changed parks again |
 | **A final peer verdict gate that would judge a state its own earlier usable verdict already judged** (the review state key equals the `gateJudged` key stored with that verdict), whatever the budget now allows: the key alone decides, and it is compared before the budget, so a cure-round top-up, an iteration budget lowered to what is already used or a passed deadline is no exception | The gate hat is not dispatched and no `exhausted` hold is taken; the run parks (an operator abort still ends the run) | `awaiting_input`, `pauseReason: verified_unchanged`, `inputQuestion.judge: verdict_gate`, never expires; change something (an `amend` ruling, a commit), then `ralphctl answer <run>`, which resumes at `verdict_gate`; an answer with nothing changed parks again |
 
@@ -1605,10 +1660,24 @@ this iteration (`scheduler.select_next_task()` found no pickable task) --
 a worker handed real work this iteration has no business claiming the
 whole plan is done in the same breath; that claim belongs to `"complete"`
 alone. `_apply_worker_plan_complete_report()` then cross-checks it against
-`_outstanding_for_completion(tasks_doc)`, the IDENTICAL helper the retired
-marker's own `honoured_complete` cross-check used (below): any task not
-`completed`/`skipped`/`validated` refuses the claim, naming the outstanding
-tasks. The structural refusal (a task WAS assigned this iteration) still
+`LoopSupervisor._review_ready_blockers(tasks_doc)` (PRD v0.42 requirement B.1,
+below), the CURRENT predicate. It is not the retired marker's check: the
+marker's own `honoured_complete` cross-check (below) read
+`_outstanding_for_completion(tasks_doc)` directly, and that helper still
+lists an unsettled `petitioned` task as outstanding. `_review_ready_blockers()`
+is `_outstanding_for_completion` less those unsettled petitioned tasks, so a
+plan whose only open items are unsettled petitions has outstanding tasks but no
+review-ready blocker and no `plan_complete` contract error. Beyond that,
+any task not `completed`/`skipped`/`validated` refuses the claim,
+naming the outstanding tasks, except a task in
+`state.TASK_COMPLETION_NONBLOCKING_STATUSES` (`awaiting-validation`, and a
+`superseded` forced-split parent), the first not terminal and the second
+terminal, which `task_blocks_completion()` never counts, and an unsettled `petitioned`
+task, which sends the plan to final review instead; a settled `petitioned`
+task (a run-scope CONFIRMED ruling, a waiver, an operator ruling) is excluded
+by `_outstanding_for_completion` itself and blocks nothing. The claim is also refused while the gate of a plan phase
+before the last is open (below). The worker prompt's completion passage names
+the same three exceptions. The structural refusal (a task WAS assigned this iteration) still
 reaches `enforce_contract`'s re-ask ladder like every other malformed claim,
 so a badly-formed attempt is recoverable rather than reading as silent
 no-progress; the retired marker's equivalent miss only ever logged a warning
@@ -1633,6 +1702,88 @@ returns `[]` the instant anything is actionable, and such a task is always
 this iteration's `assigned_task_id` under `scheduler.select_next_task()`'s
 own priority order, making the claim structurally invalid instead) reaches
 the ordinary ladder exactly as before this task.
+
+**Leftover petitions go to final review (PRD v0.42 requirement B.1).** An
+unsettled `petitioned` task alone does not refuse a `plan_complete` claim: the
+check uses `LoopSupervisor._review_ready_blockers(tasks_doc)`, which is
+`_outstanding_for_completion` less the unsettled petitioned tasks, so the
+claim is honoured (`verdict_ready`) and the plan goes to final review, the one
+hat that can rule on a petition. The same predicate decides the `complete`
+path and the stagnation guard: `_leftover_petitions(tasks_doc)` (nothing
+actionable, no `failed` task, no earlier phase gate open, at least one
+unsettled petitioned task) makes the first no-progress pass route to `review`
+with `blocked_with_failures` instead of running the streak out and failing the
+approach, provided no task is blocked behind a dead one (such a plan is an
+`unreachable` dead end, §4.6, never reviewed). The review prompt lists each outstanding petition
+(`_leftover_petitions_review_context`) and a `verified` verdict is refused on
+review's own contract ladder unless `petition_adjudications` carries a
+`CONFIRMED` or `REFUTED` entry for every one
+(`transitions.review_petition_disposition_errors`, measured against the plan as
+it stood before the verdict's own adjudications applied). The rule binds the
+verdict the engine records, not only the reviewer's word: a `rejected` verdict
+whose validated findings sidecar holds nothing blocking, which the engine would
+otherwise recompute to `verified` (`review.verdict_recomputed`), is refused the
+same way until every petition is ruled on, and an exhausted ladder leaves it
+not VERIFIED. The early-verdict salvage is held to it too: a `record-verdict`
+checkpoint carries no `petition_adjudications`, so while a petition is
+outstanding a `verified` checkpoint is set aside
+(`_decisive_review_checkpoint`, event `review.checkpoint_set_aside` naming the
+obligations) and never concludes the run as a provisional VERIFIED -- a
+timed-out attempt with budget left is asked again, and an interrupted review
+with no budget left takes the unjudged hold. A `rejected` verdict with a
+blocking finding, the mid-run adjudication episode and a phase-scoped review
+are not gated.
+The all-findings-waived path is held to it too: a `rejected` verdict whose
+every blocking finding sits under a stored waiver, which the rejection ladder
+takes as VERIFIED (`rejection.waived`), is refused on review's contract ladder
+until every outstanding petition is ruled on
+(`transitions.review_petition_disposition_errors` takes the run's waivers). A
+ladder that runs out of re-asks with a petition still unruled does not let the
+waiver conclude the run: the ladder ignores the waivers for that verdict
+(event `rejection.waiver_withheld` naming the petitions) and climbs as for an
+unwaived rejection. An operator `answer` that waives every blocking finding of
+a final review (outcome `verified`) is refused, with the park left held, while
+a petition is outstanding: a waiver of a finding is not a ruling on a petition
+(`amend --waive|--status|--reopen` on the petitioned task settles it first).
+"Outstanding" there means every petition the parked review was put and gave no
+CONFIRMED/REFUTED entry, whatever its verdict said, as well as any outstanding
+now. The park records them on `inputQuestion.unruledPetitions` (additive; absent
+when the review ruled on all of them, and on a 0.41 park). Each one keeps holding
+the answer while its task is still an unsettled `petitioned` task. A REFUTED
+ruling on one petition fails that task, so the plan no longer reads as finished
+but for petitions. The petitions the review left unruled still hold the answer.
+The same holds for every later pass of that approach's final review, not only
+an answer to its park: the obligations put to it are recorded in `status.json`
+`finalReviewPetitions` (`{approach, obligations}`, additive; absent on a 0.41
+run dir), and each stays outstanding while its task is still an unsettled
+`petitioned` task. A pass that rules on one petition and then faults
+(`review_judge_fault_retry`), or an engine restart before the retry, still
+leaves the other outstanding: the retried pass is put it in its prompt, and
+neither a `verified` reply nor a stored waiver of its findings concludes the
+run VERIFIED without its ruling. A REFUTED ruling that fails the response
+contract (a substance remedy with no `Cured when:` marker, no criteria after
+it, or too many) settles nothing: its petition stays outstanding, its task
+keeps its status and builds no remedy cure on that pass, and a retry after a
+fault is still put it. A replanned approach starts with none
+recorded.
+Any other outstanding task (pending, in-progress, validation-failed, `failed`)
+keeps the old refusal.
+
+**A petition a validated task supersedes is skipped by the engine (PRD v0.42
+requirement B.1).** The engine itself takes the one exit out of `petitioned`
+that needs no operator ruling: `petitioned -> skipped`
+(`transitions.ENGINE_SUPERSESSION_EXITS`, legal only for the engine's own
+`state.apply_petition_supersession`; a hat's report of the move stays refused)
+when a `validated` task names the petitioned task in its `supersedes`. The
+skipped task records that successor (`supersededBy`, and a `notes` line), every
+other task whose `dependsOn` names it is re-pointed at the successor (the
+successor itself just drops the edge), and the event
+`task.petition_superseded` (`taskId`, `successor`, `redirected`) is emitted.
+`LoopSupervisor._apply_petition_supersessions` runs it at the step boundaries
+where operator rulings apply, so it is idempotent. Without a `validated`
+successor (a pending, in-progress or failed one does not count) the skip is
+refused (`state.petition_supersession_refusal`) and only the operator exits
+apply: `amend --waive`, `amend --status validated|skipped`, `amend --reopen`.
 
 **A closed gate before the last phase refuses `plan_complete` (PRD v0.37
 requirement B.6, #313).** On a plan with `phases`, `_apply_worker_plan_complete_report()`
@@ -1731,9 +1882,15 @@ just re-expressed as a contract cross-check instead of a warning-only miss.
    separate naming convention needed -- exactly the shape `"plan_complete"`
    now uses too, since it is JSON rather than a bare string.
 2. **A COMPLETE is cross-checked against `tasks.json` before it is honoured.**
-   `_outstanding_for_completion()` lists every task that is not `completed` or
-   `skipped` (`state.TASK_COMPLETION_STATUSES`, `task_blocks_completion()`) in
-   the plan the worker loop has just re-read; if any exist the claim is refused,
+   The retired marker's `honoured_complete` read `_outstanding_for_completion()`,
+   which lists every task that is not `completed`, `validated` or `skipped`
+   (`state.TASK_COMPLETION_STATUSES`, `task_blocks_completion()`), apart from an
+   `awaiting-validation` task and a `superseded` forced-split parent
+   (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) and a settled `petitioned`
+   task. The current `plan_complete` check reads `_review_ready_blockers()`
+   instead, which is that list less the unsettled `petitioned` tasks (a plan
+   holding only those goes to final review, which must rule on each); both run
+   against the plan the worker loop has just re-read; if any exist the claim is refused,
    a `log` warning names the outstanding count and the first ids, and (for the
    retired marker) the loop kept working, or (for `"plan_complete"` today) the
    contract's re-ask ladder engages. This is strictly stronger than any string
@@ -2485,14 +2642,16 @@ is pending.
   `_step_review` asks -- v0.24 task 015/E.1 retired the off-budget grace
   review's own second call site) names anything: an **unsettled**
   steering file, a **non-terminal steering-origin task** (task 013,
-  requirement I, #98 — `settled` is not `done`), or a **non-terminal
-  `review-cure`-origin task** (v0.23 requirement D.1, #220 — engine-inserted
-  cure/remedy work, including the REFUTED petition remedy a run-ending review
-  inserts under requirement D.2). The verdict is discarded and
+  requirement I, #98 — `settled` is not `done`), or a **non-terminal cure
+  task** (v0.23 requirement D.1, #220 — engine-inserted cure/remedy work,
+  including the REFUTED petition remedy a run-ending review inserts under
+  requirement D.2; since PRD v0.42 A.2 the one predicate `state.is_review_cure`,
+  so a task of any origin whose `supersedes` chain reaches a review-cure task of
+  the current cure pass counts too). The verdict is discarded and
   the run defers ONCE back to `worker` through the declared edge that names
   the blocker being acted on — `steering_pending_at_verified` while anything
   on the steering side is outstanding, `review_cure_pending_at_verified` when
-  the non-terminal `review-cure`-origin task is all that is left
+  the non-terminal cure task is all that is left
   (`LoopSupervisor._pending_at_verified_guard`, the one choice site);
   the dispatch loop then routes to the `steer` hat (unsettled message)
   or lets the worker's own scheduler finish the outstanding task, and review
@@ -2531,7 +2690,8 @@ fault, a usable verdict ends the episode) that ends `failed` with verdict
 `unreviewed` once spent; the rate-limit ceiling and a refusal each end `failed` with an `ending`
 of their own (§5.2's identifier table names both), each
 resumable through `ralphctl resume` at the point `_resume_point` computes (the
-ceiling with `--rate-limit-wait +N`). There are three non-findings parks. One is a
+ceiling with `--rate-limit-wait +N`). There are four non-findings parks (the fourth, the dead-end park, is described
+below with the dead end). One is a
 secret found in a commit: `LoopSupervisor._park_for_commit_secret` faults the
 assigned task and writes `state: awaiting_input`, `pauseReason: commit_secret`
 and `inputQuestion` with `kind: secret`, `trigger: commit_secret`, `judge:
@@ -2543,7 +2703,10 @@ Its one answer is `ralphctl answer <run> --secret-handled` (`POST /answer
 up to the workspace's CURRENT HEAD with the live redaction map and refuses
 (`409`, naming the commit, part and variable) while it still hits; once the
 range scans clean it clears `commitSecretScanHit`, emits `input.answered` and
-the run continues at the worker.
+the run continues at the worker. A `note` (`--note-file`, with `name`) on that
+answer is recorded as a ruling under `rulings/` once the scan is clean, and the
+response and `input.answered` carry its file name as `rulingFile` (v0.42 B.5); a
+note that is not a non-empty string refuses the answer with the park held.
 The second is the petition hold (v0.38 A.5):
 `LoopSupervisor._park_for_petition_hold` writes `pauseReason: petition_hold`
 and `inputQuestion` with `kind: petition_hold`, `trigger: petition_hold`,
@@ -2553,7 +2716,8 @@ the hold covers every actionable task that waits on an unsettled `petitioned`
 task directly or through a chain of dependents (`state.task_blocked_by_chain`),
 a pending task of a phase behind the open phase's closed gate included.
 `ralphctl answer <run>` releases it once an `amend` waiver or status ruling is
-recorded.
+recorded; an applied `amend --reopen` of a task `inputQuestion.heldTasks` names releases
+it with no answer, and `ralphctl abort <run>` ends the run `aborted`.
 
 The third is the unchanged-review park (v0.38 B.1/B.2). Every final-review
 dispatch, and every retry attempt inside one (an attempt the engine cut short, a
@@ -2604,7 +2768,7 @@ reviewed.
 `outcome: "verified_unchanged_released"`); the run re-enters `review`, which
 first checks for a blocked task (a plan that holds one is the `unreachable` dead
 end, never reviewed) and then compares the key again, so a release with nothing
-changed parks again without a review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); `note`, `name`, unknown keys, `secretHandled: false` and a `null` or `[]` value are ignored, so a note sent with the answer is not recorded as a ruling; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl unpause` is refused.
+changed parks again without a review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl unpause` is refused.
 
 **Dead ends (v0.41 A).** The engine, never a hat, detects exactly four kinds of
 dead end. A *dead task* is `failed` or `skipped` and never satisfies a
@@ -2631,8 +2795,10 @@ attempt, and again when the worker loop ends, before its budget check), before
 the scheduler picks the next task, whether or not anything depends on it, once
 per task and approach. `stagnation` and `validation_exhausted` are both
 detected before the worker loop's budget check, so one reached on the budget's
-last iteration is still recorded, and a dead-end park reached there holds until
-it is answered. Each detection emits
+last iteration is still recorded, and a dead-end park reached there is taken and
+holds in `awaiting_input` like any other: it is left by `ralphctl answer <run>`,
+by an applied `amend --reopen` of a task the park names, or by `ralphctl abort
+<run>`, which ends the run `aborted` with no answer. Each detection emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json`
 `deadEnd` (`kind`, `tasks`, `approach`, `state`: `resolving` while the resolver
 works, `escalated` once the dead end is with the operator or follows its
@@ -2644,7 +2810,9 @@ cure pass. `job.yaml` `dead_end` (`resolve`, the default, or `pause`; `ralphctl
 start --dead-end`, recorded with `dead_end_source`: `default`, `template`,
 `flag` or `resume`; changeable by `ralphctl resume --dead-end`; shown by
 `ralphctl status`) picks who handles it. With `resolve` the dead end goes to the
-resolver (`LoopSupervisor._dispatch_dead_end_resolver`, below); when nothing
+resolver (`LoopSupervisor._dispatch_dead_end_resolver`, below); a resolver
+`escalate` reply parks the run on the dead-end park below whatever the kind
+(`deadEndKind` names it, `stagnation` and `no_selectable` included); when nothing
 resolves it, `unreachable` parks, `validation_exhausted` carries on as on 0.40,
 and `no_selectable` and `stagnation` follow their 0.40 fallbacks (the uncharged
 graph-fault replan; archive and replan). With `pause`, `unreachable` and
@@ -2655,7 +2823,11 @@ dead_end`, `deadEndKind`, `tasks`, a `text` naming the kind and the tasks,
 behave exactly as on 0.40 under `pause`. `ralphctl answer <run>` with no option
 releases the park (`input.answered`, `outcome: "dead_end_released"`) after the
 operator repaired the plan; the worker loop re-reads it from the top, and a plan
-that is still stuck parks again.
+that is still stuck parks again. An applied `ralphctl amend <run> <task> --reopen
+--file <ruling>` releases the park itself, with the same `input.answered` event
+and no answer, only when the reopened task is one `inputQuestion.tasks` names; a
+reopen of any other task is applied but leaves the run parked, so an answer still
+follows it. `ralphctl abort <run>` ends the run `aborted` without an answer.
 
 **The resolver hat (v0.41 B).** `resolver` is the eleventh `MODEL_HATS` entry.
 It resolves through the lineup like any hat (`model_overrides`/`models`,
@@ -2685,8 +2857,17 @@ workspace with no repository): the kind and the approach; for each task involved
 `successCriteria`, `dependsOn`, dependents, `failureKind`, `validationAttempts`,
 `tierLadderExhausted`, status history (the `task` events) and every verify rejection
 `reason` in order (the `task.verify_rejected` events, below; a run dir recorded before
-that event existed shows the task's latest `validationNotes`); the open petitions; the
-plan's numbering (the highest numeric task id, and the id the first inserted task takes,
+that event existed shows the task's latest `validationNotes`); for a task the operator
+has ruled on, the latest replacement ruling covering it (v0.42 B.6: the newest
+`state.amendment_entries` entry for that `taskId`, mode `replace` or an applied
+`reopen`, stamped with this approach or with none, recorded after the task's latest
+move to `failed`; an entry from another approach or from before the failure is not
+carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and
+the `task` event carry, when each agrees with its own `ts`; without both, the ruling
+must fall in a later second than the failure, so one whose order inside a single
+second cannot be shown is not carried), with the prompt telling the resolver a recorded ruling is authority, not
+a question, so a task with no covering ruling reads exactly as before; the open
+petitions; the plan's numbering (the highest numeric task id, and the id the first inserted task takes,
 the highest plus one, zero-padded like the plan's ids); and the budgets left
 (`dead_end_resolutions` per run, default 6, and `dead_end_resolutions_per_task` per
 task, default 2, less what `status.json` `deadEndResolutions` records). The resolver's
@@ -2738,7 +2919,7 @@ included); uses an operation outside `task-insert`,
 plan's numbering (Decision 8: the highest numeric id plus one, then the ids after it,
 zero-padded like the plan's ids and compared as numbers, so `999` and `1000` follow `998`); or breaks a dependency it touches (an id the plan does
 not hold, a self-edge, a cycle). The same lint runs again against the plan as it stands
-when the edit is applied. *`petition`* is filed with `petitions.file_worker_petition`
+when the edit is applied. *The ruling check (v0.42 B.6)*: for each task of the dead end a covering replacement ruling applies to (above), an inserted task that names it in `supersedes` is its successor, and every such successor must carry the ruling's text in full in its own `successCriteria` (compared with whitespace collapsed; `resolver.amendment_backing`): one carrier does not excuse a sibling successor that drops it. A dependent the edit re-points off the covered task (its new `dependsOn` no longer names it) must name at least one carrying successor, so the replacement the dependent actually waits on holds the ruled criteria. An edit that breaks either rule is refused through the contract ladder naming the ruling file, at the lint and again when the edit is applied (a refusal then is a `contract` escalation); it is not amendment-backed. A covered task the edit neither inserts a successor for nor re-points a dependent off is neither refused nor backed. The resolver's reply schema is unchanged: the check is the engine's, and decides no task's status (the successor is validated like any task, and its dependents, re-pointed by the same edit, become selectable when it is `completed` or `validated`). *`petition`* is filed with `petitions.file_worker_petition`
 (the engine's own writer; an obligation already filed is refused by the ladder) and the
 mid-run adjudication episode is dispatched exactly as for a worker's petition (the review
 hat rules, `_review_verdict` applies the ruling: CONFIRMED is recorded at run scope and
@@ -2748,7 +2929,7 @@ exempts the obligation, REFUTED is recorded and exempts nothing); the dead end r
 kind: dead_end`, `text` leading with the resolver's question and followed by the dead-end
 question's own text); `ralphctl answer` (the dead-end release above) resumes the worker
 loop. *Events*: `dead_end.resolved` (`kind`, `action`, `taskIds`, `approach`; for
-`plan_edit` `inserted`, `updated`, `skipped` and the optional `reason`; for `petition`
+`plan_edit` `inserted`, `updated`, `skipped`, the optional `reason` and, only when a ruling backed a successor, `amendments` (one `{taskId, file, mode, ts, successor, successors}` per covered task: the ruling's identity, the first successor that carries it and every one); for `petition`
 `petition`, the obligation that identifies it, and `petitionType`) and
 `dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`: `resolver` when the
 resolver escalated, with its `question`; `budget` when a budget was spent; `contract` when
@@ -2863,8 +3044,9 @@ to the LIVE engine and clears `pauseReason` -- and, wherever the pause waits
 on an operator ruling (the petition-held notice and the `pause()`
 message), `ralphctl rule <run> --file <ruling.md> --name <slug>` to answer;
 the petition-held notice, sent once before the adjudication episode (v0.38
-A.4), also names `ralphctl amend <run> --waive <task>` then `ralphctl answer
-<run>`, the exit from the `petition_hold` park an unsettled episode raises.
+A.4), also names `ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or
+`amend <run> <task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`, the exit from the
+`petition_hold` park an unsettled episode raises.
 The two ladder parks (`awaiting_input`) name `ralphctl answer <run>` instead
 and no `unpause`: a ruling there is recorded but answers nothing. None of
 them names `ralphctl resume`, which starts a fresh container over an
@@ -2872,7 +3054,8 @@ existing run dir and is the wrong tool for a run that is still alive. A
 broken review channel no longer pauses (it is an outage-budget retry ending
 `failed`/`unreviewed`, §4.2), so it has no escalation text; the commit-secret
 park names only `ralphctl answer <run> --secret-handled`. (A no-progress approach and dependency-graph faults no longer
-pause; they heal themselves, §4.2.) `tests/component/engine/test_escalation_commands.py` covers every one.
+pause on their own; they heal themselves, §4.2, unless the resolver's `escalate`
+reply takes the dead-end park, §4.6, whose question names `ralphctl answer <run>`.) `tests/component/engine/test_escalation_commands.py` covers every one.
 The full `operator_escalation.escalation` text follows the same rule (cure
 task cure-01-01-9): for the two findings parks
 (review's and the peer gate's, §5.2's identifier table names their keys) it gives the
@@ -3061,7 +3244,7 @@ and `pausedBy: "operator"` and writes no `pauseReason`; an engine park persists 
 state and `pauseReason` on status.json immediately, always as `state:
 "awaiting_input"` with `inputQuestion`: `_park_for_input` for the ladder's findings
 edges, and `_park_for_commit_secret`, `_park_for_petition_hold` and
-`_park_for_verified_unchanged` for the three non-findings parks. `resume()` clears that pair back to
+`_park_for_verified_unchanged` (and `_park_for_dead_end`) for the four non-findings parks. `resume()` clears that pair back to
 `running`/`null` (and `inputQuestion` to `null`) while leaving `approach`
 and `phase` alone — nobody typed that pause, so the host has to be able to read
 it (§5.2). Interrupt is `SIGINT` to the agent's process group —
@@ -3347,7 +3530,7 @@ strictly append-only.
 ├── debt.json                # the debt ledger: verifier notes on a form-met-substance-missed clause, appended by `RunDir.record_debt` (task 006, requirement A.3, #155)
 ├── debt.md                  # the same ledger, rendered for a human, open then resolved (task 006, requirement A.3, #155)
 ├── verdict-gate-findings.md # verdict_gate's own free-markdown findings, when it rejects (task 019, requirement D.4, #125)
-├── verdict-gate-findings.json # the same findings, structured with per-finding authorship (task 019, requirement D.4, #125)
+├── verdict-gate-findings.json # the same findings, structured with per-finding authorship, plus cured_when on every curable blocking finding (task 019, requirement D.4, #125; v0.42 A.1)
 ├── petition-adjudications.json # run-scope CONFIRMED impossibility-petition adjudications, survives approach archiving (task 011, requirement C.3, #112)
 ├── petitions.md             # RUN-scope impossibility-petition filings/adjudications, never a workspace file (task 065, requirement N.6, #150)
 ├── approach-metadata.json   # engine-owned per-approach judge verdicts: review/verdictGate, each with explicit blocking+residual arrays, written as the judge runs, survives approach archiving (task 035, requirement B.1)
@@ -3513,11 +3696,11 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `planningDeathDetail` | string or null | the RAW ingestion-error text (task 007, requirement B.3, #135 wording preserved) paired with `planningDeathSignature` — quoted verbatim into the terminal reason when the two-strike guard fires on it. Absent for a run that has never had a plan proposal refused at ingestion |
 | `steerRedeliveries` | object | `{"<name>": <count>}` — per-message redelivery counter (task 006, requirement B.1, #122) `_reverse_stale_steer_settlement` maintains, disk-backed and surviving a resume, the same shape `planReviewRevisions` already uses: a clean steer iteration that honestly reports `settled: false` gets the message unconsumed and redelivered while its count stays below `steer_redelivery_max`, and is instead marked settled-by-exhaustion once it reaches the cap. Absent for a run that has never had a `settled: false` steer payload |
 | `verdictGatePeeks` | array | v0.17 requirement D.5 (#125 A): one `{approach, iteration, calls}` entry per `verdict_gate` iteration (either call site) whose own transcript held a tool call reading past the gate's honor-system blindness — `iterations/`, `events.jsonl`, or the per-iteration transcript file (`state.detect_verdict_gate_peek`). A recorded observation only: never consulted by `_verdict_gate_verdict`, so it never changes `verdict`. Absent for a run with `peer_verdict_gate: false` or one whose gate iterations never peeked |
-| `pauseReason` | string \| null | v0.18 requirement D.1/D.2 (#142, task 036); v0.36 requirements C and F -- which engine park the run is in, written together with `state: "awaiting_input"` and `inputQuestion` (below) at the park site the moment the decision is made, and cleared back to `null` (with `state` back to `running`) when the park is answered. The engine itself never writes `state: "paused"` (that state is the operator's own `ralphctl pause`, which records `pausedBy` and no `pauseReason`), and it keeps the park's edge name here only so the step that parked re-enters the right place. Values: review's park key (v0.36 requirement B; the identifier table in the compatibility text below spells it) -- the rejection ladder's park for `review` (§4.2): a rejection whose unwaived blocking findings include one that is `curable: false`, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent, holds in `awaiting_input` before the approach is archived, ON by default (`JobConfig.operator_input_needed_pause`, disabled with `ralphctl start --no-operator-input-needed-pause`, which resolves the park at once with its unanswered outcome), so an operator can answer it (`ralphctl answer <run>`, §10.4; a ruling recorded with `ralphctl rule <run>` reaches the judges and planning but does not answer it, and a bare `ralphctl unpause <run>` is refused) before that spend happens, and the answer re-enters `review` over the SAME approach; the gate's park key (v0.27 requirement C.1, task 008; widened by cure task 002 to cover EVERY blocking-set shape; spelled in the same table) -- the peer verdict gate's own mirror of review's park, parked by the SAME ladder (§4.2): a `verdict_gate` rejection holds in `awaiting_input` when a blocking finding is `curable: false` or the current approach's cure-round allowance (`cure_pass_ceiling` plus that approach's `cureRoundTopUps` entry, one count shared with review) is already spent (`LoopSupervisor._cure_pass_ceiling_spent`), whether its blocking findings are all-curable (`gateRejectionEnding: "rejected_cure_unavailable"`), mixed, or all-incurable (`gateRejectionEnding: "rejected_on_the_merits"` -- a label only: the rejection is parked, never failed on the spot) -- ON by default through the SAME `JobConfig.operator_input_needed_pause` flag; the answer re-enters `verdict_gate` (never `review`, which has already spoken `verified` for this approach) over the SAME approach, and like review's park it is left by `ralphctl answer <run>` alone; and `"commit_secret"` (task 030, requirement I.3, #210; v0.36 C.5, §4.6) -- the task-boundary commit-secret-scan park, recorded from `worker` with a `secret` `inputQuestion` and no review verdict behind it; it emits no `operator_escalation` event (its record is the `commit_secret_scan` event), never expires, and is left by `ralphctl answer <run> --secret-handled` alone, once the commit scan of the offending range is clean, continuing at `worker`; a ruling never releases it (v0.36 D.1: no ruling releases any park); and `"petition_hold"` (v0.38 A.5) -- recorded from `worker` with a `petition_hold` `inputQuestion` when every actionable task waits only on unsettled `petitioned` tasks and the prompt adjudication episode did not settle them; it emits no `operator_escalation` event, never expires, and is left by `ralphctl answer <run>` after an `amend --waive <task>` or `amend <task> --status validated|skipped` ruling, continuing at `worker`, which re-reads the plan; and `"verified_unchanged"` (v0.38 B.2, B.3) -- recorded from `review` (`inputQuestion.judge: review`) with a `verified_unchanged` `inputQuestion` when the final review would be dispatched on the review state key a deferred VERIFIED already judged, or from `verdict_gate` (`inputQuestion.judge: verdict_gate`) when the final peer verdict gate would be dispatched on the key its own earlier usable verdict judged; it emits no `operator_escalation` event, never expires, and is left by `ralphctl answer <run>` after a change (an `amend` ruling, a commit), continuing at the judge's own step -- `review` for a `review` park, `verdict_gate` for a `verdict_gate` park -- which first checks for a blocked task (a plan the change left holding one is the `unreachable` dead end, never judged; §4.6) and then compares the key again, parking again without a dispatch when nothing changed. In every case `approach` and `phase` are left untouched and the approach is not archived. No other value exists: every other stop the engine used to take as a pause is an infra fault under the outage budget, ends `failed` with an `ending`, or heals itself to the next approach (§4.2, §8.4), and a 0.35 run directory that recorded a `pauseReason` loads as `awaiting_input` (the compatibility text below). Absent/`null` for a running run and for an operator `POST /pause` |
+| `pauseReason` | string \| null | v0.18 requirement D.1/D.2 (#142, task 036); v0.36 requirements C and F -- which engine park the run is in, written together with `state: "awaiting_input"` and `inputQuestion` (below) at the park site the moment the decision is made, and cleared back to `null` (with `state` back to `running`) when the park is answered. The engine itself never writes `state: "paused"` (that state is the operator's own `ralphctl pause`, which records `pausedBy` and no `pauseReason`), and it keeps the park's edge name here only so the step that parked re-enters the right place. Values: review's park key (v0.36 requirement B; the identifier table in the compatibility text below spells it) -- the rejection ladder's park for `review` (§4.2): a rejection whose unwaived blocking findings include one that is `curable: false`, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent, holds in `awaiting_input` before the approach is archived, ON by default (`JobConfig.operator_input_needed_pause`, disabled with `ralphctl start --no-operator-input-needed-pause`, which resolves the park at once with its unanswered outcome), so an operator can answer it (`ralphctl answer <run>`, §10.4; a ruling recorded with `ralphctl rule <run>` reaches the judges and planning but does not answer it, and a bare `ralphctl unpause <run>` is refused) before that spend happens, and the answer re-enters `review` over the SAME approach; the gate's park key (v0.27 requirement C.1, task 008; widened by cure task 002 to cover EVERY blocking-set shape; spelled in the same table) -- the peer verdict gate's own mirror of review's park, parked by the SAME ladder (§4.2): a `verdict_gate` rejection holds in `awaiting_input` when a blocking finding is `curable: false` or the current approach's cure-round allowance (`cure_pass_ceiling` plus that approach's `cureRoundTopUps` entry, one count shared with review) is already spent (`LoopSupervisor._cure_pass_ceiling_spent`), whether its blocking findings are all-curable (`gateRejectionEnding: "rejected_cure_unavailable"`), mixed, or all-incurable (`gateRejectionEnding: "rejected_on_the_merits"` -- a label only: the rejection is parked, never failed on the spot) -- ON by default through the SAME `JobConfig.operator_input_needed_pause` flag; the answer re-enters `verdict_gate` (never `review`, which has already spoken `verified` for this approach) over the SAME approach, and like review's park it is left by `ralphctl answer <run>` or ended by `ralphctl abort <run>` (the abort sets `aborted` with no answer and no further dispatch); and `"commit_secret"` (task 030, requirement I.3, #210; v0.36 C.5, §4.6) -- the task-boundary commit-secret-scan park, recorded from `worker` with a `secret` `inputQuestion` and no review verdict behind it; it emits no `operator_escalation` event (its record is the `commit_secret_scan` event), never expires, and is left by `ralphctl answer <run> --secret-handled` once the commit scan of the offending range is clean (or ended by `ralphctl abort <run>`, which needs no answer), continuing at `worker`; a ruling never releases it (v0.36 D.1: a `ralphctl rule` ruling releases no park, and the one ruling that releases a park by itself, an applied `amend <task> --reopen --file <ruling>` of a task the park names, releases only a `petition_hold` or dead-end park, never this one); and `"petition_hold"` (v0.38 A.5) -- recorded from `worker` with a `petition_hold` `inputQuestion` when every actionable task waits only on unsettled `petitioned` tasks and the prompt adjudication episode did not settle them; it emits no `operator_escalation` event, never expires, and is left by `ralphctl answer <run>` after an `amend --waive <task>`, `amend <task> --status validated|skipped` or `amend <task> --reopen --file <ruling>` ruling, continuing at `worker`, which re-reads the plan; the `--waive` and `--status` rulings leave the park held until that bare `answer`, but a `--reopen` whose task the park's `heldTasks` names releases the park by itself, with no separate answer (a reopen of a task the park does not name leaves it held), and `ralphctl abort <run>` ends the run from it; and `"verified_unchanged"` (v0.38 B.2, B.3) -- recorded from `review` (`inputQuestion.judge: review`) with a `verified_unchanged` `inputQuestion` when the final review would be dispatched on the review state key a deferred VERIFIED already judged, or from `verdict_gate` (`inputQuestion.judge: verdict_gate`) when the final peer verdict gate would be dispatched on the key its own earlier usable verdict judged; it emits no `operator_escalation` event, never expires, and is left by `ralphctl answer <run>` after a change (an `amend` ruling, a commit), continuing at the judge's own step -- `review` for a `review` park, `verdict_gate` for a `verdict_gate` park -- which first checks for a blocked task (a plan the change left holding one is the `unreachable` dead end, never judged; §4.6) and then compares the key again, parking again without a dispatch when nothing changed. and the dead-end park (v0.41 A, §4.6; `pauseReason: "operator_input_needed"`, the findings park's key, shared with it, so the two are told apart by `inputQuestion.kind: "dead_end"`, which names the dead-end kind and the stuck `tasks`) -- recorded from `worker` when a dead end is detected under `dead_end: pause` or the resolver escalates; it never expires, and it is left by `ralphctl answer <run>` with no options after the operator repaired the plan, by an applied `amend <task> --reopen --file <ruling>` of a task its `tasks` names (the park is released with no separate answer, and a reopen of a task it does not name leaves it held), or ended by `ralphctl abort <run>`; and `"phase_gate_operator_input_needed"` (v0.37 D.3) -- a plan phase's park, recorded from `worker` when the phase review or the phase peer gate rejects a plan phase by the same ladder (an incurable blocking finding, a raised operator gate, or the approach's cure rounds spent), with `planPhase` on `inputQuestion` and on its `operator_escalation` event; it is left by `ralphctl answer <run>`, continuing at `worker` (`paused_resumed_phase_gate`) or `replan`, or ended by `ralphctl abort <run>`. While a run is parked in any of these, `approach` and `phase` are left untouched and the approach is not archived; `ralphctl abort <run>` (`POST /abort`) from any park is the ordinary terminal write instead: `state: "aborted"`, `phase: null`, `pauseReason` and `inputQuestion` back to `null`, `approach` kept, no answer and no further dispatch. No other value exists: every other stop the engine used to take as a pause is an infra fault under the outage budget, ends `failed` with an `ending`, or heals itself to the next approach (§4.2, §8.4), and a 0.35 run directory that recorded a `pauseReason` loads as `awaiting_input` (the compatibility text below). Absent/`null` for a running run and for an operator `POST /pause` |
 | `pausedBy` | string \| null | v0.36 requirement A.3 -- who holds a `paused` run: always `"operator"`, written with `state: "paused"` by `LoopSupervisor.pause` the moment the pause is taken (before the loop waits on it) and cleared to `null` by `unpause`. `null` on every other state. Not a hat-contract field |
 | `pauseNote` | string \| null | v0.36 requirement A.3 -- the operator's note given to `ralphctl pause --note` / `POST /pause {"note"}`, written beside `pausedBy`; `null` when none was given or the run is not `paused` |
 | `pauseDetail` | object \| null | always `null` on a v0.36 engine: the provider refusal, the judge no-verdict and the rate-limit ceiling it used to describe no longer stop the run on a pause (v0.36 requirement F; a refusal and the ceiling end `failed` with an `ending`, a judge no-verdict retries under the outage budget, §8.4). A 0.35 run directory can still carry an object here, which `ralphctl status` still renders as its `paused:` line |
-| `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"`; the three non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"` and `"verified_unchanged"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"`), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
+| `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"` \| `"dead_end"`; the four non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"`, `"verified_unchanged"` and `"dead_end"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"`), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
 | `deadEnd` | object | v0.41 A -- present only while a detected dead end is being handled or is parked: `{kind, tasks, approach, state}` with `kind` one of `unreachable`, `no_selectable`, `stagnation`, `validation_exhausted` and `state` `resolving` \| `escalated`; absent when there is none (§4.6) |
 | `planPhase` | object \| null | PRD v0.37 requirement F.2/F.3 (#313): the active plan phase, `{id, title, index, count, gate}` -- `id`/`title` of the earliest `phases[]` entry whose gate is not `passed` (the last phase once every earlier gate has passed), `index` its 1-based position of `count` phases, `gate` its gate state (`closed`, `reviewing` or `passed`, §4.2) -- and `null` while the plan has no `phases`. Every `status.json` the engine publishes carries the key: `RunDir.update_status`, the one writer of the file, derives it from the persisted plan on each write, so it is present as an explicit `null` from the first write of initial planning (no `tasks.json` yet) and on a resumed run dir with no phases, never merely missing, and `RunDir.write_tasks` republishes it on every plan write (the new plan, every gate move), so it never disagrees with `tasks.json`; `GET /status` and `ralphctl status --json` carry the same object, and `ralphctl status` prints it as `plan:      phase <index>/<count> <title> · gate <state>` on a phased plan only. The `phase_gate.due`, `phase_gate.passed` and `phase_gate.rejected` events (§5.4) each carry `planPhase`, `approach` and `round`, and `phase_gate.rejected` also the blocking-finding count |
 | `inputAnswer` | object \| null | the answer `LoopSupervisor.answer` accepted (v0.36 requirement C.3) -- `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted` -- written before the park is released and cleared by `_step_paused` as it carries the outcome out; `null` otherwise |
@@ -3525,9 +3708,10 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `rejectionSignatures` | object | `{"<approach>": "<signature>"}` -- per-approach findings-channel REJECTION signature: the sorted, normalised blocking-clause set (`LoopSupervisor._review_rejection_signature`) of a review rejection, written the moment the rejection ladder (§4.2) parks it or resolves it as an unanswered park. An operator ruling filed against the park resolves its own `signature` from this entry (`RunDir.add_ruling`). It is bookkeeping for that reader only: the ladder never compares it with an earlier approach's, so a repeated signature parks or cures like any other rejection. Disk-backed and survives a resume. Absent for a run that has never recorded a review rejection |
 | `curePasses` | object | `{"<approach>": <count>}` — v0.18 requirement C.1/C.2 (#141) per-approach cure-pass counter: a `rejected` review whose blocking findings are all `curable: true` and which is an ACTUAL first review of that approach (no `kind: "granted"` `cure-lineage.json` entry names it, so `LoopSupervisor._is_confirmation_review` is false; a REFUTED-remedy insertion's own `kind: "remedy"` entry alone never makes it a confirmation review) takes the `review -> worker` cure-pass edge (cure tasks appended, `origin: "review-cure"`) instead of replanning, as long as the approach's own cure rounds are not spent. This counter's entry reading `0` is NOT on its own a first review: a pass the peer verdict gate grants increments `gateCurePasses`, never this counter, so a confirmation review that follows a gate-only pass still reads `0` here and is nonetheless a confirmation review (`_review_rejection_curable_ignoring_ceiling` checks `_is_confirmation_review` BEFORE it consults this counter); one that reopens every root that gate pass targeted is a no-progress rejection, which spends one more round and cures while the approach has rounds left. Cure rounds are counted per approach (v0.36 requirement C.2): this counter plus `gateCurePasses`' entry for the same approach (`LoopSupervisor._cure_rounds_used`) must be below that approach's allowance (`_cure_rounds_allowed`: `JobConfig.cure_pass_ceiling`, job.yaml key `cure_pass_ceiling`, default 3, plus the approach's `cureRoundTopUps` entry), so a freshly replanned approach starts at zero. A same-set or superset (no-progress) rejection with rounds left spends one round and cures; it never archives directly. The run-wide total of this counter and `gateCurePasses` (`_cure_passes_for_run`) stays readable for display and gates nothing. Disk-backed and survives a resume. Absent for a run that has never taken a cure pass |
 | `cureBlocking` | object | `{"<approach>": [<clause>, ...]}` — v0.20 requirement E.1 (#167, task 030) companion to `curePasses`: the blocking clause set (`findings.blocking_finding_clauses`, sorted) the MOST RECENT granted cure pass for that approach recorded, written by `LoopSupervisor._take_cure_pass` in the same status update that increments `curePasses[approach]`. `_cure_pass_blocking_clauses` reads it back for an ORDINARY (non-confirmation) review's `blockingBefore` bookkeeping; a confirmation review's targeted roots come from `cure-lineage.json` instead (v0.27 requirement B.4, #274, task 007, `_cure_pass_targeted_roots`), never this field. Neither comparison refuses a cure (v0.36 requirement C.2): a later rejection in the same approach that repeats or is a superset of this set spends one round and cures like any other while the approach has rounds left. Still written unconditionally by every granted pass, confirmation review or not, so a later approach that never takes another confirmation review still has it available. Disk-backed and survives a resume; absent for a run that has never taken a cure pass |
-| `cure-lineage.json` (own file, not a `status.json` key) | object | v0.27 requirement B.5 foundation (#274): `{"passes": [{"approach", "kind", "preCureHead", "findings", "recordedAt"}, ...]}` -- one entry per CALL that `state.insert_cure_tasks` makes which inserts at least one cure task, appended (never overwritten or replaced) by `state.insert_cure_tasks` itself, covering all THREE of its callers through this one write path: `LoopSupervisor._take_cure_pass` (review's own granted-cure-pass edge), `_take_gate_cure_pass` (the peer verdict gate's granted-cure-pass edge), and `_insert_refuted_remedy_tasks` (a REFUTED-petition remedy insertion, which spends neither `curePasses` nor `gateCurePasses`) -- so a REFUTED-remedy insertion appends a lineage entry through the same write path a granted cure pass does. `kind` (cure-01-01/VG-01) tells the two apart: `"granted"` from the first two callers (`insert_cure_tasks`'s own `pass_kind` default), `"remedy"` from the third; an entry with no `kind` reads as `"granted"`. `LoopSupervisor._is_confirmation_review` reads true only once a `kind: "granted"` entry names the approach -- a lineage holding only remedy entries for it is never a confirmation review (PRD B.1's "at least one cure pass"). `findings` is `{"<cureTaskId>": {"clause", "curedWhen"}}`, one entry per blocking finding THIS call inserted a cure task for, keyed by that cure task's own (collision-resolved) id -- the finding's RAW `clause`/`cured_when`, read before `_repair_cure_task_criteria` may fold an overrun `cured_when` into something shorter. `preCureHead` is the same `pre_cure_head` value the caller handed to `insert_cure_tasks` (`_workspace_head_sha()`, `null` for a non-git workspace or a caller with none to give). `state.read_cure_lineage`/`cure_lineage_path` are the one reader/path -- re-read from disk on every call, never cached, so a fresh `LoopSupervisor` over the same run dir (a resume, or a second process/test) sees byte-for-byte the same record a live one wrote. At the run root, like `approach-metadata.json` beside it -- one file answers for every approach and every pass the run ever takes, never archived per-approach by `_archive_approach`. The review prompt's own "## Confirmation review" section (B.1, task 005, `LoopSupervisor._confirmation_review_context`) reads this record to list the MOST RECENT GRANTED entry's (`kind: "granted"`, selected by `LoopSupervisor._latest_granted_cure_pass`) own findings and diff range (starting at that entry's own `preCureHead`) for the approach under review -- a `kind: "remedy"` entry appended after it never replaces or narrows the listed ids or moves the range's start; the identity-based targeted-root set (B.4, task 007, `LoopSupervisor._cure_pass_targeted_roots`; recorded, never a refusal since v0.36 requirement C.2) reads the same MOST RECENT GRANTED entry's own `findings` keys and follows each one's `tasks[].reopensCureTaskId` back through it to a finding's root cure task, to build the previous pass's own targeted-root set a confirmation review's rejection is compared against. Absent for a run whose `insert_cure_tasks` has never inserted a cure task at all, on any of its three callers. |
+| `cure-lineage.json` (own file, not a `status.json` key) | object | v0.27 requirement B.5 foundation (#274): `{"passes": [{"approach", "kind", "preCureHead", "findings", "recordedAt"}, ...]}` -- one entry per CALL that `state.insert_cure_tasks` makes which inserts at least one cure task, appended (never overwritten or replaced) by `state.insert_cure_tasks` itself, covering all THREE of its callers through this one write path: `LoopSupervisor._take_cure_pass` (review's own granted-cure-pass edge), `_take_gate_cure_pass` (the peer verdict gate's granted-cure-pass edge), and `_insert_refuted_remedy_tasks` (a REFUTED-petition remedy insertion, which spends neither `curePasses` nor `gateCurePasses`) -- so a REFUTED-remedy insertion appends a lineage entry through the same write path a granted cure pass does. `kind` (cure-01-01/VG-01) tells the two apart: `"granted"` from the first two callers (`insert_cure_tasks`'s own `pass_kind` default), `"remedy"` from the third; an entry with no `kind` reads as `"granted"`. `LoopSupervisor._is_confirmation_review` reads true only once a `kind: "granted"` entry names the approach -- a lineage holding only remedy entries for it is never a confirmation review (PRD B.1's "at least one cure pass"). `findings` is `{"<cureTaskId>": {"clause", "curedWhen"}}`, one entry per blocking finding THIS call inserted a cure task for, keyed by that cure task's own (collision-resolved) id -- the finding's RAW `clause`/`cured_when`, read before `_repair_cure_task_criteria` may fold an overrun `cured_when` into something shorter. `preCureHead` is the same `pre_cure_head` value the caller handed to `insert_cure_tasks` (`_workspace_head_sha()`, `null` for a non-git workspace or a caller with none to give). `preCureRepoHeads` (PRD v0.42 A.3, optional, additive) is `{"<checkout path relative to the workspace>": <sha or null>}` -- one entry per git checkout directly under a workspace whose root is not itself a checkout (`LoopSupervisor._workspace_repo_heads`, `null` for a checkout whose head does not resolve); absent for a single-checkout workspace (its `preCureHead` already says it) and in every run dir 0.41 wrote, which still reads unchanged. Status's `preCureHeads` reconciliation is unaffected. `state.read_cure_lineage`/`cure_lineage_path` are the one reader/path -- re-read from disk on every call, never cached, so a fresh `LoopSupervisor` over the same run dir (a resume, or a second process/test) sees byte-for-byte the same record a live one wrote. At the run root, like `approach-metadata.json` beside it -- one file answers for every approach and every pass the run ever takes, never archived per-approach by `_archive_approach`. The review prompt's own "## Confirmation review" section (B.1, task 005, `LoopSupervisor._confirmation_review_context`) reads this record to list the MOST RECENT GRANTED entry's (`kind: "granted"`, selected by `LoopSupervisor._latest_granted_cure_pass`) own findings and diff range (starting at that entry's own `preCureHead`) for the approach under review -- a `kind: "remedy"` entry appended after it never replaces or narrows the listed ids or moves the range's start; the identity-based targeted-root set (B.4, task 007, `LoopSupervisor._cure_pass_targeted_roots`; recorded, never a refusal since v0.36 requirement C.2) reads the same MOST RECENT GRANTED entry's own `findings` keys and follows each one's `tasks[].reopensCureTaskId` back through it to a finding's root cure task, to build the previous pass's own targeted-root set a confirmation review's rejection is compared against. Absent for a run whose `insert_cure_tasks` has never inserted a cure task at all, on any of its three callers. |
 | `gateCurePasses` | object | `{"<approach>": <count>}` — v0.21 requirement A.1 (#192, task 001) per-approach cure-pass counter for the PEER VERDICT GATE's own rejection, kept under a separate key from `curePasses` so a cure pass the gate takes is never conflated with one review already took on the same approach: a `rejected` `verdict_gate` verdict whose blocking findings (`RunDir.verdict_gate_findings_json_file`) are all `curable: true`, carry no criteria-tamper finding, and which arrives while the approach's cure-round count (this counter's entry plus `curePasses`' own for the same approach — `LoopSupervisor._cure_rounds_used`; v0.36 requirement C.2) is below that approach's allowance (`JobConfig.cure_pass_ceiling`, job.yaml key `cure_pass_ceiling`, default 3, plus the approach's `cureRoundTopUps` entry), so both cure channels spend from one per-approach count takes the `verdict_gate -> cure` edge (cure tasks appended via the same `state.insert_cure_tasks` review's own cure pass uses, `origin: "review-cure"`) instead of archiving the approach and replanning (or ending the run on the last approach). Disk-backed and survives a resume. Absent for a run that has never taken a gate cure pass |
 | `cureRoundTopUps` | object | `{"<approach>": <N>}` — v0.36 requirement C.2: the cure rounds an operator added to ONE approach's allowance through `PATCH /config/budget`'s `curePassCeiling` knob (`ralphctl budget <run-id> --cure-passes +N\|N`), written by `LoopSupervisor.set_cure_pass_ceiling` for the approach that is current when the knob is applied. Never carried to a later approach, which starts at `cure_pass_ceiling`. Disk-backed, so it survives a resume with no startup seeding. Absent for a run that has never been topped up |
+| `finalReviewPetitions` | object | `{"approach": <n>, "obligations": [...]}` -- PRD v0.42 B.1 (additive): the obligation of every petition approach `n`'s final review was put, recorded by `LoopSupervisor._review_outstanding_petition_obligations` the first time the plan reads as finished but for those petitioned tasks. Each stays outstanding for every later pass of that approach's final review (a retry after a fault, a pass after a restart, an answer to its park) while its task is an unsettled `petitioned` task. Entries for another approach are ignored. Absent for a run never in that shape, and on a 0.41 run dir |
 | `gateRejectionEnding` | string | v0.21 requirement A.4 (#192, task 004) — which of FOUR endings the peer verdict gate's MOST RECENT outcome was. The fourth, `"no_verdict_output_truncated"`, is not a rejection: the gate (or, with the same value, the review hat) produced no verdict after every `judge_retry_max` retry, so the hat is asked again after an infra backoff under the outage budget (v0.36 F.3) or, with that budget spent or no budget left, the run ends `unreviewed`; each re-dispatch after a backoff clears the field, and `ralphctl status` words it `gate: no verdict (output truncated)`. The other three are rejections:  `"rejected_on_the_merits"` (no curable path existed — the gate's own mirror of A.3's mixed/incurable case), `"rejected_cure_taken"` (this rejection took the `gateCurePasses` cure-pass edge above), or `"rejected_cure_unavailable"` (every blocking finding WAS curable but the approach's cure-round allowance was already spent — A.2's budget-exhausted case). v0.36 requirement B: both `"rejected_cure_unavailable"` and `"rejected_on_the_merits"` take the peer gate's `awaiting_input` park (the rejection ladder, §4.2) whenever `JobConfig.operator_input_needed_pause` is on (the default), unarchived and unreplanned exactly like `"rejected_cure_taken"` above; `"rejected_on_the_merits"` is only the label of a rejection with an incurable blocking finding -- the run is never ended `failed` on it. With the park disabled the rejection resolves at once as an unanswered park: archive and replan while an approach is left, else the `exhausted` (`approaches`) hold. The no-verdict value is written by `LoopSupervisor._park_judge_no_verdict` (one writer for both hats) before the outage-budget retry or the `unreviewed` tail. The three rejection values are written by `LoopSupervisor._step_verdict_gate` (`_gate_rejection_ending`) on every gate rejection, before the cure/replan/tail edge that rejection takes, so it survives into whichever terminal record eventually results; `ralphctl status` renders each value with its own distinct wording (`cli.main._format_gate_rejection_ending_lines`) instead of leaving the three rejections to read as the same `state: failed` / `verdict: unverified`, and the no-verdict value as anything but a gate that never spoke. Disk-backed and survives a resume, overwritten by each later gate outcome that writes it. Absent for a run whose peer verdict gate has never rejected and never ended without a verdict; a run with no rejection at all still carries `"no_verdict_output_truncated"` the moment its gate exhausts its retries with no verdict, and loses it again when an unpause re-dispatches the gate |
 | `taskAbsorptionStreak` | object | RETIRED at task 004 (v0.20.1 PRD requirement B.1, gate finding VG-002) -- nothing writes this key any more. Formerly (v0.19 requirement B.2, #153, task 011) the vigilant hand-off counter, `{"taskId": <id>, "count": <n>}`: consecutive worker iterations spent on the SAME task, each landing a real commit (git-HEAD witness) but no completion signal, since the last one that did not. At `count == task_absorption_max_iterations` (default `3`) the engine used to write `awaiting-validation` on the worker's own behalf, appending a `notes` entry on the task naming the hand-off, and route to `verify` exactly like an ordinary completion, REGARDLESS of whether any progress claim on the task was ever corroborated -- `LoopSupervisor._record_task_absorption_streak` and its call site are deleted outright, not merely widened, because the pre-existing progress-budget/forced-split path (task 016, `progressBudget` below) already governs exhaustion independently. Always absent now |
 
@@ -3768,16 +3952,16 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `discovered` | object | facts the planner learned about the workspace |
 | `phases[]` | array \| absent | PRD v0.37 requirement A (#313): optional, planner-declared, in order -- the plan's **plan phases**. Absent on a plan with no phases, and a plan without it writes no `phases` key at all and behaves exactly as before the field existed. Each entry is `{id, title, reviewFocus, gate, rounds, startHead, records}`: `id` (`[a-z0-9-]+`), `title` and `reviewFocus` come from the proposal; the gate fields are the engine's own. Every phase except the last ends in a phase gate (a review scoped to that phase, which must pass before any task of a later phase is scheduled); the last phase has no gate -- the final review and the peer verdict gate still judge the whole PRD. A phased plan lists at least two phases: one phase is the no-phase plan, so such a proposal omits `phases` |
 | `phases[].gate` | string | engine-owned gate state, `"closed"` at ingestion (`"reviewing"` and `"passed"` are the engine's later moves). Ingestion gives every phase `gate: "closed"`, `rounds: 0`, `startHead: null` and `records: []` and ignores any gate, rounds, head or records a proposal carries. Only the engine writes these fields, and it rebuilds them from the record on resume: a worker's raw write of `phases[].gate` lands only in the agent-readable view copy and is discarded exactly as its write of a task's `status` is, because the engine reads only the protected copy |
-| `phases[].rounds` / `phases[].startHead` / `phases[].records` | int / string \| null / array | engine-owned gate bookkeeping: review rounds spent on the phase, the workspace HEAD recorded when the phase became the open phase (`null` until then), and the phase-review and peer verdict records |
+| `phases[].rounds` / `phases[].startHead` / `phases[].records` | int / string \| null / array | engine-owned gate bookkeeping: review rounds spent on the phase, the workspace HEAD recorded when the phase became the open phase (`null` until then), and the phase-review and peer verdict records. A phase may also carry an optional, additive `startRepoHeads` (`{"<checkout path relative to the workspace>": <sha or null>}`, written beside `startHead` under the same write-once rule, only on a workspace whose root is not itself a checkout); a plan 0.41 wrote has none and renders unchanged |
 | `tasks[]` | array | the plan, in intended execution order |
 | `tasks[].phase` | string \| absent | optional, planner-declared: the id of the plan phase the task belongs to. In a phased plan every task carries one; in a plan with no `phases` none does. `plan_ingestion.validate_phases` (called by `validate_proposal_shape`) refuses, each with its own message, (a) a `phases` that is not a list, an entry lacking `id`/`title`, or an `id` outside `[a-z0-9-]+`; (b) a duplicate phase id; (c) a task whose `phase` names no phase; (d) a phased plan with an untagged task; (e) a phase with no task; (f) a `dependsOn` edge from a task to a task of a later phase; (g) a single-entry `phases` list; (h) a `sweep: true` task outside the last phase. Planning is re-asked on a refused proposal like any other shape error |
 | `cure-lineage.json` `planPhase` (phased plans) | string \| absent | PRD v0.37 requirement D.4 (#313): the plan phase a lineage entry belongs to. A phase-gate cure pass (`insert_cure_tasks(..., phase=<id>)`, §4.2) records its phase; a petition remedy records the petitioned task's phase; the final review's and the final peer gate's passes, which pass no phase, carry no key, and neither does any entry of an unphased plan. `_latest_granted_cure_pass` filters on it, so a phase's confirmation review reads only its own phase's passes and the final review only the passes with no `planPhase`. A phase cure round draws on the same per-approach `curePasses` / `gateCurePasses` allowance as the final review (§4.2) |
 | `tasks[].phase` (engine-inserted tasks) | string \| absent | PRD v0.37 requirement A.4: a task the engine inserts into a phased plan inherits a phase, and an unphased plan never gets the key written by any insertion path. A **cure task** lands in the phase of the gate whose findings it cures (`insert_cure_tasks(..., phase=<id>)`); the final review's and the peer verdict gate's cure tasks, which pass no phase, land in the **last** phase, and so does a fresh re-take task (it takes its cure task's phase). A **remedy task** for a refuted petition lands in the phase of the petitioned task. The children of a worker `proposed_tasks` split (`insert_worker_split_tasks`) land in the parent's phase. A steer `task-insert` with no `phase` lands in the earliest phase whose gate is not `passed` (the last phase when every earlier gate has passed); a steer may name an open phase explicitly. A steer naming a phase whose gate has `passed` is refused, with a message naming the earliest open phase, and one naming a phase the plan does not hold, or any phase on an unphased plan, is refused too. A steer-inserted task's `dependsOn` edge onto a task of a later phase is dropped with a `task.dependency_edge_rejected` event. A cure task is not spliced before, and does not become a dependency of, the plan's last-code-touching task when that task sits in an earlier phase than the cure |
 | `tasks[].id` | string | zero-padded ordinal, e.g. `"001"` |
 | `tasks[].title` | string | imperative, one deliverable |
-| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); `superseded` (v0.20 requirement B.1, #156, tasks 016/019) is the one status the ENGINE forces on its own — `in-progress -> superseded`, declared in both variants and written by `state.supersede_task()` at a forced split, terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one) |
+| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly two transitions: (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; only this one edge out of `petitioned` is the engine's own |
 | `tasks[].successCriteria` | string | independently checkable, in natural language |
-| `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself (that role now belongs to the finding's own `cured_when` when present) |
+| `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself. The criterion is the finding's own `cured_when`, kept whole (after the lossless clause fold, never cut mid-clause); a finding with none (a pre-0.42 cure, or a direct caller) gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, never text derived from `clause`/`evidence` (v0.42 A.1) |
 | `tasks[].priority` | int | optional scheduler hint, missing means `0` |
 | `tasks[].dependsOn` | array | optional task ids that must be `completed` first |
 | `tasks[].orderingOnly` | array | optional, planner-declared (GH #209 defect 3): the subset of this task's own `dependsOn` ids that are pure ORDERING edges -- sequencing alone, producing none of the evidence this task's `successCriteria` reports on. Read only by `state._lane_evidence_record_chain` through `plan_ingestion.ordering_only_dependencies()`, which is what stops a cure pass dragging such a dependency from `validated` back to `pending` merely for sitting in a re-staled evidence record's `dependsOn` (measured in `selfdev-v022`: task `012`, landed and nightly-green, re-worked because record `013`'s criteria named an invalidated module). ABSENT MEANS "every edge produces evidence" -- the conservative reading, and the reason a plan written without the field behaves identically to one written before it existed. An entry naming an id this task does not depend on is refused at ingestion (`lint_proposal`); a task that names its WHOLE `dependsOn` set this way (v0.23 requirement F.2, #222, task 023) is still ACCEPTED but earns a `lint_proposal` WARNING naming the task, surfaced through the same `PlanIngestionResult.warnings` channel requirement F.1 (task 022) made a runtime consumer of -- never a refusal, since the semantic claim itself is uncheckable by any lint, which is why the field is DECLARED by the planner rather than guessed from criteria text, and why the bound on a wrong declaration is that requirement E.3's own re-open of the RECORD is untouched -- every pass, from any terminal status, with the cure edge landing on the record itself when no verification step was re-opened to carry it. The one consequence a planner takes on by declaring an edge: a declared ordering edge already at `failed`/`skipped` is not resurrected to `pending` by that re-open either, so the re-opened record is blocked on it until a re-point clears it (a worker's `proposed_task_updates`, an operator `steer task-update`) -- and once that record is the plan's whole actionable remainder, the doomed-plan net (`LoopSupervisor._doomed_plan_fault`, task 007/#99) handles the plan as an `unreachable` dead end (§4.6) rather than letting it starve into `stagnation`: a failed or skipped ordering dependency that leaves the plan unreachable after the record is re-opened leads to dead-end handling, and never to whole-result review -- an unreachable plan is not reviewed under either `dead_end` setting |
@@ -3793,12 +3977,14 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].tier` | string | optional, planner-annotated (task 013): one of `trivial`\|`normal`\|`hard` (§4.7); a missing or unrecognised value is normalised to `normal` at ingestion time, once, with a warning -- never left for a reader to default |
 | `tasks[].effectiveTier` | string | engine-written (§4.7): this task's CURRENT tier, claimed equal to `tier` on first claim, escalated one rung per `validation-failed` re-claim, never de-escalated; absent on a task never yet claimed |
 | `tasks[].tierLadderExhausted` | bool | engine-written, sticky (§4.7): set the moment a validation verdict comes back negative while `effectiveTier` is already `hard` -- there is nowhere left to escalate to |
-| `tasks[].origin` | string | absent (planner-authored, the ordinary case) \| `"steer"` \| `"worker"` \| `"review-cure"` -- engine-written the instant a task is inserted OUTSIDE ordinary planning, never by the agent itself: `"steer"` (`TASK_ORIGIN_STEER`) the moment the `steer` hat's own edit inserts one (v0.14 requirement I, #98, task 013), `"worker"` (`TASK_ORIGIN_WORKER`) the moment an accepted `proposed_tasks` split proposal inserts one (v0.14 requirement N, #102, task 021). `state.is_steering_origin()`/`is_worker_origin()` are the one-place readers every surface that marks such a task (`format_task_status`, the CLI table, the hub row/dialog) calls, so an injected task is never indistinguishable from one the planner reasoned about. A worker-origin task also carries `tasks[].splitFrom`, the id of the task it was split out of. `"review-cure"` (`TASK_ORIGIN_REVIEW_CURE`, `is_review_cure_origin`) is the third such marker -- every task `state.insert_cure_tasks` writes, whether a cure task for a blocking finding, a re-take task for an `invalidates` path, or (#209 defect 4) a remedy task built from a REFUTED petition's `substance` remedy; the last of those also carries `tasks[].remedyFor`, the obligation text it was built from, stamped by `state.cure_task_from_finding` and by nothing else exactly as `splitFrom` is, and read back off disk as that insertion's own idempotence key. |
+| `tasks[].origin` | string | absent (planner-authored, the ordinary case) \| `"steer"` \| `"worker"` \| `"review-cure"` -- engine-written the instant a task is inserted OUTSIDE ordinary planning, never by the agent itself: `"steer"` (`TASK_ORIGIN_STEER`) the moment the `steer` hat's own edit inserts one (v0.14 requirement I, #98, task 013), `"worker"` (`TASK_ORIGIN_WORKER`) the moment an accepted `proposed_tasks` split proposal inserts one (v0.14 requirement N, #102, task 021). `state.is_steering_origin()`/`is_worker_origin()` are the one-place readers every surface that marks such a task (`format_task_status`, the CLI table, the hub row/dialog) calls, so an injected task is never indistinguishable from one the planner reasoned about. A worker-origin task also carries `tasks[].splitFrom`, the id of the task it was split out of. `"review-cure"` (`TASK_ORIGIN_REVIEW_CURE`, `is_review_cure_origin`) is the third such marker -- every task `state.insert_cure_tasks` writes, whether a cure task for a blocking finding, a re-take task for an `invalidates` path, or (#209 defect 4) a remedy task built from a REFUTED petition's `substance` remedy; the last of those also carries `tasks[].remedyFor`, the obligation text it was built from, stamped by `state.cure_task_from_finding` and by nothing else exactly as `splitFrom` is, and read back off disk as that insertion's own idempotence key. A task that REPLACES a cure -- its `tasks[].supersedes` chain reaches a review-cure task of the current cure pass (`state.current_pass_cure_task_ids`; ancestry from an earlier pass is stale) -- is a cure whatever its own `origin` (`state.is_review_cure`): the worker and verify prompts, the outstanding-cure guard and the confirmation review's `reopens` matching all call that one predicate, and a `reopens` naming a replacement resolves to the root cure. Only the first link -- from the replacement to the cure it replaces -- is resolved against the current pass; every later link (`reopensCureTaskId` to an earlier pass's task, that task's own `supersedes`) is history and is followed unrestricted to the original root (`state.review_cure_lineage_ids`, `root_cure_task_id`). |
 | `tasks[].reopensCureTaskId` | string | v0.27 requirement B.5 foundation (#274): present only on a cure task built from a finding that itself carried `reopens` -- a confirmation review's own claim (B.1) that a listed prior finding is still open. Stamped by `state.cure_task_from_finding`, read back by `_review_cure_pass_available`'s identity-based comparison on a confirmation review (B.4, task 007, `state.root_cure_task_id`), which follows this field back to the cure task's own root finding rather than ever comparing a finding id's spelling or its `clause` text. Absent on every ordinary rejection-derived cure task, on every re-take/reopened-record task `insert_cure_tasks` also writes, and on a remedy task (#209 defect 4) -- exactly the same absence discipline `tasks[].remedyFor` above already holds to for the fields it does not apply to. |
 
-The worker picks the first `validation-failed` task, else the first
+The harness picks the task before each worker iteration
+(`engine.scheduler.select_next_task`): the first `validation-failed` task, else the first
 `in-progress` one, else the first `pending` task whose `dependsOn` are all
-`completed`, breaking ties by highest `priority` then list order. A plain
+satisfied (`state.task_dependency_satisfied`: `completed`, `validated`, `superseded`, or a
+`petitioned` task settled by a waiver or a CONFIRMED adjudication), breaking ties by highest `priority` then list order. A plain
 linear plan omits both optional fields entirely. Those three statuses —
 `TASK_ACTIONABLE_STATUSES` — are what "a worker iteration could still act on
 this" means, in one place; `completed`, `skipped` and `failed` are resolved as
@@ -3983,7 +4169,7 @@ The rule lives in one place beside `TASK_DEPENDENCY_SATISFIED_STATUSES`:
 sources. `scheduler.select_next_task`/`pending_candidates` (through `settled`),
 `state.task_blocked_by` (a settled task is no cause and no member of the
 `include_petitioned` hold), the petition-held hold in
-`_step_worker`, `LoopSupervisor._outstanding_for_completion` (the `plan_complete`
+`_step_worker`, `LoopSupervisor._outstanding_for_completion` (through `_review_ready_blockers`, the `plan_complete`
 check) and `_terminal_success_blockers` all read it through
 `LoopSupervisor._settled_petitioned_ids`. An unsettled petitioned dependency
 still blocks its dependents, and `skipped` keeps its meaning ("dead"): it still
@@ -4015,16 +4201,27 @@ petitioned task (`taskId`, `title`, `petition` -- `obligation`, `type`,
 `evidence`, or `null` -- and `dependents`, every actionable task that waits on it
 directly or through a chain, a task that also waits on another petitioned task on
 a different branch included), and `inputQuestion.text` names each
-task, its petition, its dependents and the two operator answers:
-`ralphctl amend <run> --waive <task> <reason>` and `ralphctl amend <run> <task>
---status validated|skipped <reason>`. `amend` writes the ruling file on the host and never applies it
-(its only engine call is the read-only legality check `GET
+task, its petition, its dependents and the three operator rulings, in this
+order (v0.42 B.2), followed by a bare `answer`: `ralphctl amend <run> --waive
+<task> <reason>`, `ralphctl amend <run> <task> --status validated|skipped
+<reason>` and `ralphctl amend <run> <task> --reopen --file <ruling>`. The first two
+only record a ruling, so a bare `ralphctl answer <run>` follows them; a reopen of a
+held task (one `inputQuestion.heldTasks` names) releases the park itself, a reopen of
+any other task leaves it parked, and `ralphctl abort <run>` ends the run without an
+answer. The park's log line, the held-plan notification and the
+refusal of a bare `unpause` name the same forms in the same order. `amend
+--waive`/`--status` write the ruling file on the host and never apply it (their
+only engine call is the read-only legality check `GET
 /tasks/{task_id}/status-ruling` a `--status` ruling makes while the record is
-unreadable), so the answer is two steps: record the ruling, then `ralphctl answer
-<run>` with no options, which releases the park (`input.answered`, `outcome:
-"petition_hold_released"`) so the loop re-reads the plan and applies the ruling at
-its next boundary. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); `note`, `name`, unknown keys, `secretHandled: false` and a `null` or `[]` value are ignored, so a note sent with the answer is not recorded as a ruling; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl
-unpause` is refused with the same two answers named, and a hold the ruling did
+unreadable), so that answer is two steps: record the ruling, then `ralphctl
+answer <run>` with no options, which releases the park (`input.answered`,
+`outcome: "petition_hold_released"`) so the loop re-reads the plan and applies
+the ruling at its next boundary. A `--reopen` ruling is the one exception: the
+engine applies it itself (`POST /reopen`, which `amend --reopen` rings, or the
+next step boundary or engine start), and an applied reopen of a held task
+releases the park on its own, with the same `input.answered` event and no
+`answer` needed (v0.42 B.3, below). Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl
+unpause` is refused with the same three rulings named, and a hold the ruling did
 not move parks again without a second adjudication. A restarted engine over the
 park resumes at `worker` (`paused -> worker`, guard `paused_resumed_petition_hold`).
 A hold with no open petition to adjudicate at all (a `petitioned` task whose
@@ -4074,9 +4271,17 @@ and the adjudication record as well as `tasks.json`, so a waiver recorded
 after the last plan write shows on the next poll.
 
 **A `petitioned` task reaches `validated` or `skipped` only through an operator
-ruling (v0.38, #306, #320).** The task-status table lists no successor of
+ruling, or through the engine's own supersession skip (v0.38, #306, #320; PRD
+v0.42 requirement B.1).** The task-status table lists no successor of
 `petitioned`, so a worker's or verify's report of `petitioned -> validated` or
-`petitioned -> skipped` is refused in both variants. A REFUTED adjudication, by contrast,
+`petitioned -> skipped` is refused in both variants. There is one exception
+that needs no operator ruling, and only the engine takes it: when a
+`validated` task names the petitioned task in its `supersedes`,
+`state.apply_petition_supersession` moves it `petitioned -> skipped`
+(`transitions.ENGINE_SUPERSESSION_EXITS`), records the successor as
+`supersededBy` and re-points the task's dependents at it (see "A petition a
+validated task supersedes is skipped by the engine" above). Without such a
+successor the operator exits below are the only way out. A REFUTED adjudication, by contrast,
 moves the task to `failed` with the remedy on `validationNotes` for either
 `remedy_type`: a `form` remedy also records the remedy as a debt item and builds
 no cure task, but form debt is never validation, so a REFUTED petition never
@@ -4119,6 +4324,37 @@ order (the ruling file's sequence number), taking effect as
 `amendment_status_applied` or `task.un_reopened` (both name the ruling
 `file`); the engine does not re-report a superseded ruling it refuses again
 (`state.ruling_superseded`).
+
+**An operator reopens a `failed` or `petitioned` task (v0.42 B.3).**
+`ralphctl amend <run> <task> --reopen --file <ruling>` is the only path back to
+`pending` out of those two statuses (`failed -> pending` and `petitioned ->
+pending` are not edges of `transitions.TASK_STATUS_TABLE`). It records a `mode:
+reopen` amendment -- the file is the task's replacement criteria -- and the
+engine applies it
+(`state.apply_amendment_reopen_rulings`, called at the same step boundaries and
+engine start as the status rulings, and by `POST /reopen`, which the command
+rings once, best effort, after recording): one write that sets the task
+`pending`, `validationAttempts` to `0` (the spent count kept as
+`priorValidationAttempts`), drops `failureKind` and `tierLadderExhausted`, and
+sets `successCriteria` to the ruling with `criteriaFingerprint` and
+`criteriaOfRecord` moved with it, then emits `task.reopened`. A `dead_end` or
+`petition_hold` park that names the task is released by the reopen itself, as a
+bare `answer` releases it; when that happens at engine start (the rulings are
+applied before `_resume_point`), the episode starts at the worker, never at
+`paused` or review. The judges' amendment context
+(`_operator_amendment_review_context`, review and the peer verdict gate) renders
+a reopen ruling as a `REPLACE` ruling only once the engine applied it
+(`state.reopen_applied_files`, the `task.reopened` events): a refused or
+undecided one is not shown and does not withdraw an earlier ruling on the task.
+A second exhaustion after the reopen is detected as a
+new dead end (`task.reopened` makes `_dead_end_seen_exhausted` forget the task,
+here and after an engine restart). The engine decides each ruling file once --
+applied (`task.reopened`) or refused (`amendment.refused`, `mode: "reopen"`,
+the reason naming the status) -- across restarts, and does not apply a ruling
+recorded against another approach. The command refuses, exit `2` and nothing
+recorded, a task that is in any other status (the refusal names it), takes only
+a task id and `--file`, and decides on the authoritative record as `--status`
+does.
 
 **`superseded` unblocks its own dependents and never strands plan completion
 (v0.20 requirement B.1, #156, task 016).** A forced split -- triggered when a
@@ -4244,12 +4480,17 @@ per-task half of the same answer is `state.task_failure_kinds()`, published as
 `ralphctl tasks --json`, the hub's run-detail payload) so no renderer
 re-implements the migration rule — `app.js` included.
 
-**Reading it: unknown is not zero.** This file is written by the *agent*, with
-whatever atomicity its tooling happens to have, and a plan is rewritten many
-times per iteration. A reader that catches `JSONDecodeError` and falls back to a
-default therefore reports `0/0 tasks` for a run with a full plan, for as long as
-the write window lasts — a lie the engine cannot fix in the writer, only in the
-read path. So there is exactly one read path, `state.read_tasks_doc()`, returning
+**Reading it: unknown is not zero.** The engine is this file's only writer
+(`RunDir.write_tasks`): it atomically replaces the authoritative record
+(§5.1.1) and then this view, and its own reads use only the record. A view
+edited by hand changes nothing the engine reads — the next plan write emits
+`plan.external_edit_refused` and restores the view (§5.4); `ralphctl steer` and
+`ralphctl amend --reopen` are the supported ways to change a plan. A view can
+still fail to parse (a run dir from before the engine owned the plan, when the
+agent rewrote it in place; a hand edit caught half saved; a damaged disk), and
+a reader that catches `JSONDecodeError` and falls back to a default then
+reports `0/0 tasks` for a run with a full plan — a lie no writer can rule out
+for every reader, so it is fixed in the read path. So there is exactly one read path, `state.read_tasks_doc()`, returning
 a `TasksRead` whose `source` distinguishes the four cases that used to collapse
 into one:
 
@@ -4262,7 +4503,7 @@ into one:
 
 A parse failure is re-read a bounded number of times first
 (`TASKS_READ_ATTEMPTS` attempts `TASKS_READ_DELAY` apart, ~30ms worst case),
-which is longer than an agent's rewrite and shorter than any request budget.
+which outlasts a brief write window and is shorter than any request budget.
 The last-good payload is held in memory and mirrored to
 `<run-dir>/.tasks-last-good.json` **only at the moment a read actually fails**,
 never on the happy path: the file exists so the fallback survives an engine
@@ -4301,7 +4542,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `iteration.start` | `number`, `phase`, `model` | an iteration's agent process is about to start |
 | `iteration.attempt_archived` | `number`, `attempt`, `path`, `files` | a reused slot's earlier (crashed) attempt was moved to `iterations/NNNN/attempts/NN/` before the new one wrote (§5.5) |
 | `iteration.end` | `number`, `phase`, `exitCode`, `interrupted`, `sawComplete`, `sawVerified`, `error`, `faultClass` | that iteration finished |
-| `task` | `taskId`, `oldStatus`, `newStatus` | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
+| `task` | `taskId`, `oldStatus`, `newStatus`, `tsEpoch` (v0.42, additive: the same instant as `ts` in sub-second epoch seconds, absent in older run dirs) | a task's status changed in `tasks.json` (polled while the agent runs, so it lands mid-iteration) |
 | `signal` | `signal` (`COMPLETE` \| `VERIFIED` \| `taskVerified`), `taskId` | a sentinel was accepted |
 | `progress_claim` | `taskId`, `corroborated`, `deltaSize` | a worker's `progress` block (§4.5) was accepted alongside `no_verdict` -- `corroborated` iff `commit`/`file` evidence lined up with a nonzero workspace-fingerprint delta, or `external` evidence was the first of a consecutive run of tree-delta-free claims on that task; `deltaSize` is `_progress_claim_delta_size()`'s own count of changed paths (task 012, PRD requirement A.2, #156) |
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |
@@ -4338,7 +4579,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `log` | `level`, `message` | anything the loop wants an operator to see: a no-progress approach, batching violations, instant-failure streaks, abort diagnostics |
 | `operator_escalation` | `approach`, `reason` (the escalating park's own key -- review's, the gate's or a plan phase gate's `phase_gate_operator_input_needed`, which also carries `planPhase`, §5.2's identifier table; all carry `replanAvailable`), `escalation`, and -- v0.23 requirement A.7 (#224, task 017; cure task cure-01-04, F04, widens the scope below) -- six more fields on EVERY review ladder park (an `awaiting_input` park, whichever trigger held it; a pause handed no `cure_preview` builds these off `LoopSupervisor._effective_cure_preview`'s own fresh `state.cure_pass_preview` walk over the current tasks and its blocking findings) -- never on any other park in this list: `taskIdsValidatedToPending` (`state.cure_pass_preview`'s own `reopenedTaskIds`, `[]` when nothing would be reopened), `insertCount` (that same preview's `insertCount`, still counted even when nothing would be reopened), `costSpentThisApproach`/`tokensSpentThisApproach` (`usage.byApproach[str(approach)]`'s own `state.format_cost` text and `totalTokens`, both possibly `null` for an approach with no usage yet), `approachOfMax` (`"approach <n> of <N>"`), and `hubLink` -- `JobConfig.hub_base_url` (optional, `RALPHD_HUB_BASE_URL` or a job.yaml `hub_base_url:` key, unconfigured by default, same shape as `notifier_url`) joined with `"/#/run/<runId>"` when configured, else the hub's own default loopback host with no port (`"http://127.0.0.1/#/run/<runId>"` -- the engine has no channel to learn the port `ralphctl ui --port` chose), never the bare relative fragment F04 named as not actionable from a phone notification. Task 007 (v0.26, #269) adds a SEVENTH field to that same widened set, `nextStepIfUnanswered` -- `"cure_pass"` \| `"archive_and_replan"` \| `"finishing"` (cure task cure-01-05, PRD v0.27 requirement C.4, DoD 3, adds the third value), `LoopSupervisor._review_cure_pass_available(approach)`'s own fresh, read-only verdict at the moment of pausing (never inferred from `taskIdsValidatedToPending`/`insertCount` above -- a reviewer-requested gate can be curable while reopening nothing), refined by `replan_available`/`approach < cfg.max_approaches` when no cure pass is available -- `"archive_and_replan"` when a fresh approach is still budgeted, `"finishing"` when this pause fires on the run's own LAST approach, since the archive/replan-or-finish tail (`_step_review`/`_step_verdict_gate`) then ends the run instead of starting a new one -- so the hub's own `parkedQuestion.consequence` (below) can name which of the three an unanswered pause is about to take without re-deriving it. Task 011 (v0.27 requirement C.4, #275), extended by cure task cure-01-05 and widened once more by task 003 (this wave): the six-item preview itself now names the edge `nextStepIfUnanswered` names, not the raw findings' own reopen prediction, whenever those two disagree -- exactly when `LoopSupervisor._review_cure_pass_available` says no, whatever the reason: the approach's own cure-round allowance already spent (`LoopSupervisor._cure_pass_ceiling_spent`; a same-set or superset rejection is not a reason on its own, since with rounds left it spends a round and cures, v0.36 requirement C.2), OR the findings were never curable at all (a mixed set, an all-incurable set, a criteria-tamper finding) -- reads `taskIdsValidatedToPending: []`/`insertCount: 0` here, never the real reopen/insert numbers a cure pass over the identical findings would have produced (task 003: before this task, a mixed/all-incurable set's own preview still read its "honest partial" `state.cure_pass_preview` reopen/insert count computed off the findings themselves -- one slot per finding whether or not that finding was itself curable -- even though no cure pass ever ran over it either; `_review_cure_pass_available` alone, not a narrower "was this structurally curable" gate first, is what this task's zeroing now keys off). The `escalation` text names the live lever that would change the outcome (`ralphctl budget <run> --cure-passes +N|N`, v0.27 requirement C.3, task 010) ONLY when the spent allowance is that actual cause -- never for a mixed/all-incurable set, which raising the allowance cannot fix. The delivered notification digest (`LoopSupervisor._operator_escalation_digest_text`) carries that note on exactly the same condition as the `escalation` text, and the note contrasts the cure edge with the edge an unanswered pause takes -- archive-and-replan while an approach is left, finishing the run on the last one. A park whose trigger is `cure_rounds_spent` names it too, on both surfaces, when the approach's cure-round allowance is what refuses its all-curable rejection a cure pass. The gate's park now carries this SAME six-item payload too (before task 011 it carried none): the gate's own C.1 park fires ONLY when the current approach's shared cure-round allowance is spent (task 002, this wave: for every blocking-set shape, not only the all-curable one), so its preview is always the zeroed `taskIdsValidatedToPending: []`/`insertCount: 0`; its text and its delivered notification digest both name `--cure-passes` only for an all-curable rejection (raising the ceiling cannot cure a mixed/all-incurable one, so that note is never appended to either surface for it) -- but (cure-01-05) `nextStepIfUnanswered` still reads `"finishing"`, never `"archive_and_replan"`, on this pause's own last approach, and (task 002) for ANY mixed/all-incurable rejection whatever approaches remain. The rendered `escalation` text for every one of these pauses also names each blocking finding's own `cured_when` verbatim, beside its `clause`/`evidence` (cure task cure-01-04, F04) | the engine paused or parked itself (§4.6): a rejection ladder park (§4.2), or one of the non-findings holds below; `reason` tells them apart. A no-progress approach, dependency-graph faults and a broken review channel raise no escalation (v0.36 requirements F, §4.2). v0.36 requirement B: review's park key names review's rejection-ladder park (§4.2, state `awaiting_input`) -- a rejection whose unwaived blocking findings include a `curable: false` one, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent holds, ON by default (`JobConfig.operator_input_needed_pause`), with `replanAvailable` recording whether an unanswered park would replan or end the approach budget. v0.27 requirement C.1 (task 008) adds the gate's park key: the peer verdict gate's park by the same ladder, for every blocking-set shape -- all-curable, mixed and all-incurable alike -- when a blocking finding is `curable: false` or the approach's `cure_pass_ceiling` allowance is spent. The 0.35 discretionary gate, repeated-signature park and per-ruling re-park are gone: nothing else raises this event for a rejection. Task 001 (PRD requirement A, #269): for review's park, this event's own `escalation` field always keeps the FULL text above, unedited; the notification actually POSTED for either park reason is a separate, bounded DIGEST (§4.6) that never carries a finding's evidence. Task 002 (#269 follow-on): each finding's own `resolve with:` `ralphctl amend` invocation -- present on the FULL text of every pause reason in this list, never only the two the digest above covers -- now names the finding by id (`F<n>`, matching the `Finding <n> (...)` header immediately above it) plus its own `clause`, instead of repeating that finding's `evidence` a second time inside the `--waive` argument; the evidence still appears exactly once, on the finding's own `evidence:` line, never inside the resolve command too |
 | `input.parked` | `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout`, and `planPhase` on a phase gate's park (the `inputQuestion` fields, §5.2 -- `parkedAt` is the event's own `ts`) | v0.36 requirement C.1/H.2: the run entered `awaiting_input` on a findings question (§4.1), or (v0.38 A.5, B.2/B.3) on a `petition_hold` or `verified_unchanged` question. Emitted once per park, at the park site, after `status.json` already reads `state: "awaiting_input"`. A findings park emits it after the `operator_escalation` event that carries the full escalation text. A `petition_hold` or `verified_unchanged` park emits NO `operator_escalation` event: its order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then one notification attempt (§12.3a); its payload is the whole `inputQuestion` except `parkedAt` -- the findings fields with `findings: []`, `judge` `null` or `review`/`verdict_gate`, `expiresAt: null`, `onTimeout: never`, plus `heldTasks`, `text` and (`verified_unchanged`) `reviewStateKey`, and never `planPhase` or `timeoutAtPark` |
-| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, and `planPhase` when the question was a phase gate's | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind` and `approach` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `baseSha`). Those answers write no waiver, no ruling and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted`, `waiverFiles` or `rulingFile`: the event is emitted, then `resume()` clears the park (`run.unpaused`) |
+| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, and `planPhase` when the question was a phase gate's | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind` and `approach` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `baseSha`). Those answers write no waiver and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted` or `waiverFiles`; they carry `rulingFile` only when the answer's note was recorded as a ruling (v0.42 B.5): the event is emitted, then `resume()` clears the park (`run.unpaused`) |
 | `task.verify_rejected` | `taskId`, `attempt`, `reason` | v0.41 B: a verify rejection of a task was recorded (one per rejection; the task record keeps only the latest `validationNotes`); the resolver's prompt lists every one |
 | `dead_end.detected` | `kind`, `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` (`unreachable`) or `faultKind` (`no_selectable`) | v0.41 A: the engine detected one of the four dead-end kinds (§4.6); status.json `deadEnd` is set in the same step |
 | `verdict_gate.no_verdict` | `hat`, `approach`, `reason` (`"output_truncated"` \| `"empty_reply"`, `"unparseable_reply"`, `"judge_crashed"` or `"judge_timed_out"` for a phase-scoped peer gate, §4.2), `parked` (always `false` since v0.36 F.3), and `outcome` (`"retry"` \| `"spent"` \| `"abort"`) unless no budget remained | the peer verdict gate had no verdict after every retry (§8.4); the fault is an infra fault under the outage budget: `outcome` says whether the gate is asked again after a backoff or the spent budget ends the run `unreviewed`; with no budget left the run ends `unreviewed` at once and `outcome` is absent |
@@ -4350,6 +4591,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `repair` | `action`, plus the names/ids involved | appended host-side by `ralphctl repair`, which records only names, never values |
 | `workspace_version_mismatch` | `workspaceVersion`, `engineVersion` | v0.20.1 requirement E.3 (#190/#191, task 017): emitted once per process start, from `LoopSupervisor.__init__`, when the workspace's own recorded `__version__` (`src/ralphd/__init__.py` under the workspace, read as text, never imported) differs from the running engine's -- alerted through the same `self.notifier` path an `operator_escalation` pause already uses (D.1/E.5), never a second channel. Silent (no event, no alert) when the workspace's version literal is unreadable/absent or matches exactly |
 | `notification.escalation_undelivered` | `reason` (the escalating pause's own `reason` string, same vocabulary as `operator_escalation` above) | v0.26 requirement A.4 (task 004, #269): an operator-escalation notification (never a `petition_hold` or `verified_unchanged` park's single best-effort one) never reached the notifier after `LoopSupervisor._ESCALATION_DELIVERY_MAX_ATTEMPTS` (3) delivery attempts with bounded backoff between them (§4.6). Each attempt still emits its own honest `notification.sent`/`notification.failed` event (task 009, requirement B.1, #197, unchanged); this is the ADDITIONAL, distinct signal that the escalation itself was never delivered at all, so a reader watching only `notification.failed` cannot mistake a transient blip for a pause nobody was ever told about |
+| `diff_range.unknown` | `workspace`, `message` | PRD v0.42 A.3 (warning level): a confirmation review or phase review was built over a workspace in which no git checkout resolved a head, so its `### Diff range` says the range is unknown rather than printing `None..None`. `workspace` names the workspace |
+| `git.timeout` | `level`, `subcommand`, `command`, `timeoutS`, `ref` | PRD v0.42 C.4 (warning level): A git read the engine takes (the task-boundary commit scan, the head, diff and fingerprint readers of the progress witness, the clean-tree check) outlived its bound (`timeoutS`: 30 s for the commit scan and the changed-paths diff, 10 s for `rev-parse HEAD`, `ls-files` and `status --porcelain`) and failed open exactly as an unavailable `git` does: `level: "warning"`, `subcommand` (the git subcommand), `command` (`["git", <subcommand>, <its arguments>]` -- the engine's own `-C <workspace>` and `-c safe.directory=` prefixes are not included -- with every URL's userinfo replaced by `***` and every known secret value masked, so a credential-bearing `workspace_push_remote` is never recorded), `timeoutS`, and `ref` (the sha or `base..head` range when the read was about one, else `null`). One event per timed-out read; the run carries on |
 | `phase_gate.due` | `planPhase`, `approach`, `round`, `startHead`, `edge` (only when a `worker -> review` edge sent the exit here, §4.2) | PRD v0.37 requirement B.5/C.1 (#313): a phase before the last became due and its phase review is dispatched; the phase's gate reads `reviewing` from this event until the verdict is applied. Never emitted for the last phase or on a plan without phases |
 | `phase_gate.rejected` | `planPhase`, `approach`, `round`, `judge` (`review` or `verdict_gate`), `blockingFindings` (the blocking-finding count), `taskIds` (the cure tasks inserted), `edge` (only when a `worker -> review` edge sent the exit here) | PRD v0.37 requirement D.4 (#313): a phase review or phase peer rejection took the cure rung -- cure tasks were inserted in that phase, `phases[].rounds` went up by one, one round was counted against the approach, and the gate stays `closed`. A rejection that parks, exhausts the budget or reaches no verdict is not this event |
 | `phase_gate.passed` | `planPhase`, `approach`, `round`, `records`, `nextPhase` | PRD v0.37 requirement C.4 (#313): a `verified` phase review (and, with `peer_verdict_gate` on, a peer approval) set the gate `passed`; `records` are the `artifacts/phase-reviews/` paths just written (the review's two, plus the peer's two) and `nextPhase` is the phase that is now the open one. Never emitted for the last phase |
@@ -4366,6 +4609,9 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.verify_skipped_exhausted` | `taskId`, `validationAttempts`, `limit` | a task reached the verify dispatch in `awaiting-validation` with its verify budget already spent (`validationAttempts >= VALIDATION_ATTEMPT_LIMIT`); no verifier ran, and the task moved to `failed` with `failureKind: validation-exhausted` in the same step |
 | `task.un_reopened` | `taskId`, `previous` (always `"pending"`), `status` (the restored terminal status -- whichever of `"completed"`/`"validated"`/`"failed"`/`"skipped"`/`"superseded"`/`"petitioned"` (task 001, F04) the record genuinely held, read from `preCureStatuses`, never guessed from `cfg.vigilant`; since cure-01-05 (PRD requirement B.3/B.4, F05, #221) every one of the six is declared out of `pending` in BOTH variants, so the restore no longer depends on the verification mode in force), `source` (`"cure-reconciliation"` or, since v0.38, `"operator"`), `reason`, `file` (v0.38 C.2: the ruling file, present only for `"operator"`) | v0.23 requirement B.3 (task 007, #221): `state.apply_task_status_change` took the declared un-reopen edge (`transitions.is_un_reopen_transition`, `TASK_STATUS_TABLE["pending"]`) -- `pending` back to a record's own pre-reopen terminal status -- instead of the generic `amendment_status_applied` audit event every other transition through that function still emits; the engine's own restore carries `source: "cure-reconciliation"` (v0.23 requirement B.4, task 008, #221), naming `LoopSupervisor._reconcile_pre_cure_heads` -- the completion-path hook that diffs a re-opened record's persisted `preCureHeads` sha against HEAD, on the cure task's OWN completion, and takes this edge only for a record none of whose cited paths that diff touched, and only once every cure task that re-opened that record at the same baseline has landed -- because this restore is the engine's OWN reconciliation of a status it itself persisted, never a caller's claim: an amendment ruling's `"operator"` source and the steer hat's `"steer"` `task-update` source reach the SAME `apply_task_status_change`, but `transitions.task_status_report_errors` refuses the un-reopen edge for every caller other than this reconciliation branch (`allow_un_reopen_restore=True` only when `source == "cure-reconciliation"`, cure-01-05-2, #221, generalized to every non-engine caller at `88fe9d69`) and, since v0.38 (#306, #320), an operator status ruling (`ralphctl amend <run> <task> --status <s>`, `source: "operator"`, `cure_reopened=True` when the task is in `preCureStatuses`) -- so `task.un_reopened`'s `source` reads `"cure-reconciliation"` for the engine's own restore and `"operator"` for an operator ruling, never `"steer"` and never a hat's; for `"cure-reconciliation"`, `reason` names those cure task ids, the diffed sha range and that no cited path was touched, and for `"operator"` it is the ruling's own reason. Never emitted for the ordinary `pending -> in-progress` claim edge, which keeps `amendment_status_applied`/no event exactly as before |
 | `amendment.refused` | `file`, `taskId`, `previous`, `status`, `reason` | v0.38 C.2 (#306): the engine refused an operator status ruling (`ralphctl amend <run> <task> --status <s>`) when it applied it -- the task's status moved after the ruling was recorded, so `state.task_status_change_refusal` (the check `ralphctl amend` runs at record time, C.1) now refuses it; `reason` is that check's own text. Emitted once per distinct `(file, previous, status, reason)` (alongside the existing `log` line), and not at all once a ruling for the same task recorded after it has taken effect. `ralphctl amend <run> --list` shows the ruling as `refused: <reason>`, and `ralphctl status` prints one line naming it (`refusedRulings` in `--json`) until a later ruling (by ruling file order) for that task is applied (`amendment_status_applied` or `task.un_reopened` with `source: "operator"`) |
+| `task.reopened` | `taskId`, `previous` (`"failed"` or `"petitioned"`), `status` (`"pending"`), `source` (`"operator"`), `file` (the `--reopen` ruling), `approach`, `oldCriteria`, `newCriteria` | v0.42 B.3: an operator `ralphctl amend <run> <task> --reopen --file <ruling>` took effect; emitted once per ruling file. A reopen of a task in another status is an `amendment.refused` event with `mode: "reopen"` instead |
+| `plan.external_edit_refused` | `message` (names `steer` and `amend --reopen`), `taskIds` (up to 20 ids whose entry differed), `viewReadable` | v0.42 B.3.2: immediately before a plan write refreshed the `tasks.json` view, the view differed from the previous authoritative plan (a host edit); the refresh restored it. Any differing view is reported, whatever its shape (unparseable, `"tasks": null`, unusable ids: `viewReadable` false unless the view is a JSON object; `taskIds` names only what it can). Nothing is emitted for an ordinary refresh. The operator is also notified, best-effort |
+| `task.petition_superseded` | `taskId`, `successor`, `redirected` (ids of the tasks re-pointed from `taskId` to `successor`), `source` (`"engine-supersession"`) | v0.42 B.1: the engine moved the `petitioned` task `taskId` to `skipped` because the `validated` task `successor` names it in `supersedes` (`state.apply_petition_supersession`); the skipped task records `supersededBy`. Emitted once per task; never emitted without a validated successor |
 
 **A run's terminal `state` event is appended before the status.json write
 that makes `state` itself read as terminal (task 006, #169).**
@@ -4702,7 +4948,7 @@ Every field:
 | `harnesses` | map hat→harness | `{}` | the agent harness each hat runs on, one of `pi\|claude-code\|codex` (§4.7); `hat` is drawn from `MODEL_HATS`. An absent hat runs on `pi`, and an unrecognised hat name follows `planning`. A hat's tiers all share its harness. `start` writes the resolved map with every hat in `MODEL_HATS`, merging per hat, weakest to strongest: the LLM profile's `harness:` (§7.1) < the registry `config.yaml`'s `harnesses:` < the `--template`'s `harnesses:` < the repeatable `--harness-for HAT=NAME` flag (§10.2); an unknown hat or harness name in any layer exits `2`. `resume` replays the written map unchanged, and a job.yaml with no `harnesses:` key resolves every hat to `pi` |
 | `spend_caps` | map level→hat→entry | `{}` | optional spend caps in USD (#321): two maps, `overall` (the run so far) and `per_approach` (one approach), each from a hat name to `{usd, source}`. A hat name is one of `MODEL_HATS` (`planning`, `worker`, `verify`, `review`, `plan_review`, `reflect`, `router`, `steer`, `verdict_gate`, `brief`, `resolver`) or the pseudo-hat `total` (every hat together), or a provider name matching `^[a-z0-9][a-z0-9._-]*$` (the provider half of a pi `provider/model` ref, e.g. `aigw-openai`), a key spelled as a hat name being that hat; any other key, level or a zero, negative or non-numeric amount is refused with the valid hat names, `total` and the provider shape. `source` is the layer that set the entry: `registry`, `template`, `flag` or `budget` (`ralphctl budget <run> --spend HAT=+USD|USD|none` and `--spend-approach` top up, set or remove an entry and write `budget`, so the change survives a `resume`; removing the last entry removes the key; the unpriceable refusal below applies to them too). `start` resolves per hat and per level, weakest to strongest: the registry `config.yaml`'s `spend_caps:` < the `--template`'s `spend_caps:` < the repeatable `--spend-cap HAT=USD` (overall) and `--spend-cap-approach HAT=USD` (per approach) flags (§10.2), so a flag for one hat replaces only that one entry; the registry and template layers write a bare number (`review: 20`). `start` writes the resolved map, and the engine reads caps from this key and nowhere else. A run with no caps writes no `spend_caps:` key and behaves as before. A provider cap from the registry or a template may name a provider that no model of the resolved lineup (each hat's plain model and every tier leaf) runs on: `start` accepts it and records it with its source, and it is inert (no iteration is charged to that provider, so it never exhausts and no `spend.exhausted` names it). `start` exits `2` when `--spend-cap` or `--spend-cap-approach` names such a provider, listing the providers in use, every hat name and `total`. `start` also exits `2` when a cap names a hat whose resolved model (its plain model and every tier leaf) has no rate in the operator `pricing:` map or the `price_strategy` table, a model declared in `free:` counting as priced: the message names the hat, its model and `no price in the pricing chain`. A `total` cap is refused when any hat of the lineup is unpriceable, naming each; a provider cap is refused when any lineup model on that provider is unpriceable, naming each hat and model. Both refusals come before any run directory exists, and `ralphctl budget --spend` and `PATCH /config/budget` refuse a provider no lineup model is on the same way as the flags (exit `2`, `422`), whether the spec sets, tops up or removes its cap, so an inert registry or template cap on an unused provider cannot be removed through `budget`, and refuse one set or topped up while a lineup model on that provider is unpriceable, naming each hat and model (exit `2`, `422`) |
 | `dead_end_resolutions` / `dead_end_resolutions_per_task` | non-negative integers | `6` / `2` | v0.41 B (§4.6): how many times the resolver is dispatched per run and per task; a spent budget escalates the next dead end without dispatching it. Shown in `GET /config` as `deadEndResolutions` / `deadEndResolutionsPerTask` |
-| `dead_end` | `resolve` \| `pause` | `resolve` | v0.41 A (§4.6): who handles a dead end. `resolve` hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for the operator (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first, a productive plan edit continues the same approach, and only an unresolved one takes the 0.40 graph-fault replan or archive and replan). `dead_end_source` (`default` \| `template` \| `flag` \| `resume`) records which layer set it; an unknown value is refused (`start --dead-end` exits 2 naming the choices) |
+| `dead_end` | `resolve` \| `pause` | `resolve` | v0.41 A (§4.6): who handles a dead end. `resolve` hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for the operator (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first, a productive plan edit continues the same approach, a resolver `escalate` reply parks it on the dead-end question, and only an unresolved one it did not escalate takes the 0.40 graph-fault replan or archive and replan). `dead_end_source` (`default` \| `template` \| `flag` \| `resume`) records which layer set it; an unknown value is refused (`start --dead-end` exits 2 naming the choices) |
 | `api_token` | string \| null | `null` | bearer token the API requires; `RALPHD_API_TOKEN` (how `start --api-token` delivers it) overrides |
 | `infra_startup_timeout_s` | float | `150.0` | how long a phase may run with **zero** parseable pi events before the engine kills it as an infra fault instead of waiting out `iteration_timeout_s` |
 | `infra_retry_backoff_s` | list[float] | `[2, 5, 15, 30, 60, 120, 300]` | sleep before each retry of the same phase after an infra-classified failure; the last value repeats. Fast at the start on purpose — a 30-second gateway blip should cost seconds, not minutes |
@@ -6585,6 +6831,7 @@ exists asks this route rather than probing.
 | `GET` | `/steering` | every steering file with a `consumed` flag |
 | `POST` | `/rule` | record an operator RULING keyed to a rejection signature (task 013, requirement A.2, #224); `202` with the written filename; it releases no park -- see §4.6 |
 | `POST` | `/answer` | answer the findings question an `awaiting_input` run is parked on (v0.36 requirement C): body `{waive, accept, cureRounds, approaches, note, name}`, all optional; `200` with the outcome record, `409` when the run is not `awaiting_input` or the answer cannot apply (`K = 0` with no approach left, `K >= 1` with an accepted `curable: false` finding), `422` for a malformed answer -- see §4.1 and §10.4 |
+| `POST` | `/reopen` | apply every recorded `ralphctl amend --reopen` ruling the engine has not yet decided on (v0.42 B.3): no body; `200` with `{"decided": [{file, taskId, applied, previous, reason}]}` (empty when there was nothing to apply), `409` when the job has finished. A `failed` or `petitioned` task goes `pending` with the ruling as its criteria and a `dead_end`/`petition_hold` park that names it is released; any other status is refused with `amendment.refused` (see docs/api.md) |
 | `POST` | `/interrupt` | signal the running iteration, optionally queueing a message first |
 | `POST` | `/tasks/{task_id}/undefer` | release a deferred task now: `200` once the release is queued and the loop's wake bell is rung; the loop thread applies it (§4.5) |
 | `POST` | `/pause` | stop at the next iteration boundary |
@@ -6641,8 +6888,14 @@ It emits a log event and schedules `SIGTERM` to its own process shortly after
 responding, so the client gets an answer rather than a dropped connection.
 
 `POST /abort` calls `resume()` immediately after recording the abort, so a
-*paused* run is unblocked and can actually wind down rather than sitting in a
-pause the operator can no longer see the point of.
+*paused* or parked (`awaiting_input`) run is unblocked and can actually wind
+down rather than sitting in a pause the operator can no longer see the point of.
+The release is complete with that one request (v0.42 B.4): once an abort is
+recorded, no boundary parks again (`_gate` returns at once, a dead-end park is
+not raised), the worker loop and `_step_paused` take the tail instead of
+dispatching or carrying out an answer or timeout outcome, and the run ends
+`aborted` with `termination.class: operator`. The engine process exits normally
+and `resume` stays eligible.
 
 ### 9.3 Status payload
 
@@ -7172,17 +7425,19 @@ piped follow never touches stdin.
 | `steer <id> --list` | show what has been queued and what the loop has applied | before steering again |
 | `amend <id> <task> <text>` | record an operator ruling review must honour (waiver/replacement of a task's criteria) | a PRD requirement is impossible, or a scope call only you can make |
 | `amend <id> --list` | show what rulings have been recorded | before ruling again |
+| `amend <id> <task> --reopen --file <f>` | reopen a `failed` or `petitioned` task: the file is its replacement criteria, attempts reset, back to `pending`; a `dead_end` or `petition_hold` park that names the task is released by the reopen with no separate `answer` (v0.42 B.3) | a repaired plan or a scope call lets a dead task run again |
 | `rule <id> --file <f>` | record an operator ruling; it reaches both judges and planning and releases nothing | you want a call on record, parked or not |
 | `answer <id> --secret-handled` | answer the `secret` question a commit-scan hit parked; refused while the commit scan of the offending range still hits, and once clean the run continues at the worker | you removed the secret from the history |
 | `resume <id> --rate-limit-wait +N` | resume a run that ended `failed` at the rate-limit ceiling with a raised ceiling (seconds, job.yaml `rate_limit_max_wait_s`) | the window has not reset and you accept more waiting |
 | `answer <id> [--waive F1...] [--accept F2...] [--cure-rounds K] [--approaches +N] [--note-file <f>]` | answer the findings question an `awaiting_input` run is parked on | the run asks, and you decide |
+| `answer <id> [--note-file <f>]` | release a `petition_hold`, `dead_end` or `verified_unchanged` park once the plan or the state was changed (`amend --waive`, `--status` or `--reopen`, a repair, a commit); any findings option is refused with the park held | the change is made and the run should re-read the plan |
 | `interrupt <id>` | SIGINT the current iteration, no guidance | the agent is stuck in one long call |
 | `pause <id> [--note <text>]` | hold the loop at the next iteration boundary; `status.json` records `state: paused`, `pausedBy: operator` and the note | you need to look before it continues |
 | `unpause <id>` | release an operator pause; refused on an `awaiting_input` run (it is answered: `answer <id>`) and on an `exhausted` run (`resume <id> --<budget> +N`) | after looking |
 | `retry <id>` | wake a pending infra backoff wait now | you know the endpoint is back |
 | `undefer <id> <task>` | release a deferred task now | the gate it was waiting on has opened |
 | `budget <id> +N\|N` | change the iteration budget in flight | it is nearly there and nearly out |
-| `abort <id>` | terminate the job, state `aborted` | the job is wrong, not just stuck |
+| `abort <id>` | terminate the job, state `aborted`; one abort also ends an `awaiting_input` park or a `paused` hold with no answer and no further dispatch, and `resume` stays available (v0.42 B.4) | the job is wrong, not just stuck |
 | `stop <id>` | shut down and remove an idle finished container | reclaiming resources |
 
 **Three things that look similar are not.** `pause` stops the loop between
@@ -7206,12 +7461,17 @@ timestamp and the note) -- bound to the PRD clause, so it survives every replan
 and reaches the review, verdict-gate and planning prompts as an authoritative
 "Operator waivers" section; a finding named in neither `--waive` nor `--accept`
 is accepted. `--cure-rounds K` (default 1; `0` when only `--approaches` is
-given) is the choice: every blocking finding waived passes the verdict; `K >= 1`
+given) is the choice: every blocking finding waived passes the verdict, except
+that a final review's answer waiving every finding is refused (`409`, the park
+left held) while a petition the review was put still has no ruling (§4.3); `K >= 1`
 adds K cure rounds to the current approach and cures the accepted findings now;
 `0` archives the approach and replans the next one over the current tree.
 `--approaches +N` with `--cure-rounds 0` grants N approaches first, for a run
 with none left. `--note-file <f>` is recorded as a ruling (`write_ruling`) that
-reaches both judges and planning. Exit `0` once the engine accepts the answer;
+reaches both judges and planning, at every kind of park (the findings parks and the
+four that carry no findings: `secret`, `petition_hold`, `dead_end`,
+`verified_unchanged`); the output names the file (`rulingFile`) and a note that cannot
+be recorded is refused with the park held, never dropped (v0.42 B.5). Exit `0` once the engine accepts the answer;
 `5` with the engine's message on a `409` -- the run is not `awaiting_input`,
 `K = 0` with no approach left (the message names `--cure-rounds K>=1` and
 `--approaches +N`), or `K >= 1` with an accepted `curable: false` finding
@@ -7247,8 +7507,8 @@ it never touches stdin, and combining it with a message, `--file`, `--name` or
 `--now` is a usage error rather than a send.
 
 **`amend` is a different kind of write than everything else in this table.**
-Every other control verb calls the engine's HTTP API; `amend` never does — it
-writes, from the host process, directly into `config_root(run_id)` (the
+Every other control verb writes through the engine's HTTP API; `amend` writes
+its record from the host process, directly into `config_root(run_id)` (the
 directory `start`/`resume` bind-mount `:ro` as `/config`), the exact same path
 `job.yaml`/`prd.md` already occupy. That is deliberate: review re-derives its
 verdict from the PRD every pass and is outside `STEERING_ACTIONABLE_PHASES`
@@ -7258,7 +7518,13 @@ the one channel that can still change the verdict, and it has to be one the
 run itself cannot forge (§13.4). Storage is `config_root(run_id)/amendments/
 NNN-<task-id>.md`, `NNN` assigned by `ralphctl amend` itself; `--list` has no
 live half at all (there is nothing an engine could say that disagrees with
-the file on disk) and always reads that directory directly.
+the file on disk) and always reads that directory directly. The engine API is
+consulted only around that write, never in place of it: `--status` and
+`--reopen` ask `GET /tasks/<task>/status-ruling` for the task's authoritative
+status when the host cannot read the task record (a live run holds it), and
+`--reopen` then posts `POST /reopen` so a parked run applies the ruling at
+once -- a reopen releases a `dead_end` or `petition_hold` park that names its task without a separate `answer` (a park that does not name it stays parked). An engine that cannot be reached
+leaves the ruling recorded; it is applied at the next step boundary or start.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated
 `infraWait`, sitting out an LLM-endpoint outage on an escalating backoff. It
@@ -7468,9 +7734,11 @@ healthy run's output short:
 `ralphctl tasks <id>` prints one line per task, `[<status>] <id> <title>`,
 asking the live `GET /tasks` first and reading the run dir's `tasks.json` when
 the container is gone. Neither path ever answers "no tasks" for a plan it merely
-failed to parse: the agent rewrites `tasks.json` by truncate-and-write, so a read
-that lands mid-write is re-read briefly and then served from the last version
-that *did* parse, marked stale on stderr (§5.3). With `--json` it is the raw
+failed to parse: the engine replaces the record and the run dir's view
+atomically (§5.1.1), but a view can still fail to parse (a run dir from before
+the engine owned the plan, a hand edit, a damaged disk), so such a read is
+re-read briefly and then served from the last version that *did* parse, marked
+stale on stderr (§5.3). With `--json` it is the raw
 payload, carrying each task's `successCriteria`, `dependsOn`, `priority` and
 `validationNotes`, plus the `tasksStale`/`tasksSource` flags that say which read
 answered.
@@ -7975,7 +8243,7 @@ panel's own name/text fields are cleared on a successful answer.
   `validationNotes`. The records are already in the run-detail payload, so
   opening one costs no request. A read served from the last-good payload (§5.3)
   is labelled `stale` with the reader's own sentence, and the table keeps showing
-  the plan instead of blinking empty while an agent rewrites `tasks.json`.
+  the plan instead of blinking empty when the `tasks.json` view will not parse.
   A phased plan (§5.3, `phases[]`) groups its rows by plan phase: the payload's
   own `phases` order gives the groups, tasks keep their list order inside a
   group, and each group opens with a header row (`phase-group-header`, the
@@ -9185,7 +9453,11 @@ restored in a `finally` so a write that raises never leaves the effective uid
 at root) and then `chmod`s the file `0644`. Under the boundary `tasks.json`
 ends up owned by root, readable by the agent uid but not writable by it —
 **hand-editing a live run's task record from inside a job container is no
-longer available**; `ralphctl steer` is the channel an operator uses instead.
+longer available**; `ralphctl steer` and `ralphctl amend --reopen` are the
+channels an operator uses instead. (Task 004 later moved the authoritative
+record itself out of the run dir, §5.1.1; the run dir's `tasks.json` is now
+the read-only view, and a host edit of it is reported as
+`plan.external_edit_refused` and overwritten on the next plan write.)
 Every other file the engine writes stays owned by the agent uid exactly as
 above; this is the one deliberate exception. Without the boundary
 (`separated()` false) the write degrades to an ordinary agent-owned write with
