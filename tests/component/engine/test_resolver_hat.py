@@ -992,10 +992,11 @@ def _replan_same_approach(sup, clock) -> None:
     assert moves[-1] == ("failed", "pending", 1), moves
 
 
-def _ruling(clock, at: float, task_id: str, text: str) -> str:
+def _ruling(clock, at: float, task_id: str, text: str, approach: int = 1) -> str:
     from ralphd.engine import loop as loop_mod
     clock.at(at)
-    return state.write_amendment(loop_mod.CONFIG_DIR, task_id, text, approach=1)
+    return state.write_amendment(loop_mod.CONFIG_DIR, task_id, text,
+                                 approach=approach)
 
 
 _SUCCESSOR_EDIT = {"operations": [{"op": "task-insert", "task": {
@@ -1097,3 +1098,143 @@ def test_an_unstamped_log_still_ends_an_instance_at_the_planning_pass():
     events.append({"type": "task", "taskId": "003", "oldStatus": "pending",
                    "newStatus": "failed", "ts": "2026-01-01T10:08:00Z"})
     assert resolver.failure_ts(events, "003", 1) == "2026-01-01T10:08:00Z"
+
+
+# -- B.6: a resumed process re-logs nothing -------------------------------------
+#
+# A process that starts over an existing run dir diffs the plan against what
+# the log last recorded (`state.logged_task_statuses`). It used to start from
+# an empty diff, so its first finalisation logged every task, unchanged, as a
+# creation -- the old plan's failed task included, after the planning pass,
+# when it resumed into the next approach's planning. These nodes drive the real
+# `_step_planning` of a resumed supervisor on a fake clock.
+
+def _resume(sup, approach: int, runner=None):
+    again = make_supervisor(sup.run.root, run_id="resolver-hat",
+                            workspace="workspace", approach=approach,
+                            iterations_used=1, iterations=40, vigilant=False)
+    if runner is not None:
+        attach_runner(again, runner)
+    return again
+
+
+def _id_moves(sup, task_id: str) -> list[tuple]:
+    return [(e.get("oldStatus"), e.get("newStatus"), e.get("approach"))
+            for e in state.read_events(sup.run.root, types=("task",))
+            if e.get("taskId") == task_id]
+
+
+def test_a_resumed_planning_pass_gives_the_prior_approachs_failure_no_authority(
+        tmp_path, config_dir, sub_second_clock):
+    """The verify probe: approach 1 failed 003 and was archived; a resumed
+    process plans approach 2, which reuses id 003 for a task that never
+    fails. The planning iteration's own diff runs before the new plan is
+    written, and logs nothing for the old 003 -- so a ruling recorded in
+    approach 2 is no authority over the new 003: not in the prompt, not in
+    the engine's check, and a successor that leaves it out is accepted."""
+    clock = sub_second_clock
+    first = _replanned_supervisor(tmp_path, clock)
+    sup = _resume(first, 2, ScriptedRunner({"planning": [_replanning_hat]}))
+    clock.at(600)
+    asyncio.run(sup._step_planning(skip_planning=False))
+    clock.at(660)
+    sup._emit_task_changes()
+    assert _id_moves(sup, "003") == [(None, "pending", 1), ("pending", "failed", 1),
+                                     ("failed", "pending", 2)]
+    _ruling(clock, 700, "003", "ruled in approach 2, nothing failed since",
+            approach=2)
+    clock.at(760)
+    _set_statuses(sup, **{"001": "failed"})
+    blocked, dead = sup._unreachable_task_ids(sup.run.read_tasks())
+    assert (blocked, dead) == (["003"], ["001"])
+    events = state.read_events(sup.run.root, types=resolver.CONTEXT_EVENT_TYPES)
+    assert resolver.failure_ts(events, "003", 2) is None
+    text = _section(sup._resolver_prompt("unreachable", blocked + dead),
+                    "### Task 003")
+    assert "operator ruling covering" not in text and "ruled in approach 2" not in text
+    covering = sup._covering_amendments(blocked + dead)
+    assert covering == {}
+    assert resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, sup.run.read_tasks())[1] == []
+
+
+def test_a_resume_after_the_ruling_keeps_the_current_failures_latest_ruling(
+        tmp_path, config_dir, sub_second_clock):
+    """Positive control across a resume, in the current approach: 003 fails,
+    two rulings follow, the process restarts and runs a finalisation. The
+    restart logs no creation, the failure stays where it was, and the latest
+    ruling is still shown, enforced on a successor and accepted once carried."""
+    clock = sub_second_clock
+    sup = _replanned_supervisor(tmp_path, clock)            # 003 failed at 60
+    _ruling(clock, 120, "003", "older ruling after the failure")
+    latest = _ruling(clock, 180, "003", "latest ruling after the failure")
+    clock.at(240)
+    again = _resume(sup, 1)
+    again._emit_task_changes()                              # the resumed diff
+    assert [m for m in _id_moves(again, "003") if m[0] is None] == [
+        (None, "pending", 1)]
+    events = state.read_events(again.run.root,
+                               types=resolver.CONTEXT_EVENT_TYPES)
+    assert resolver.failure_ts(events, "003", 1) == "2026-01-01T10:01:00Z"
+    text = _section(again._resolver_prompt("validation_exhausted", ["003"]),
+                    "### Task 003")
+    assert "latest ruling after the failure" in text and latest in text
+    assert "older ruling" not in text
+    covering = again._covering_amendments(["003"])
+    assert sorted(covering) == ["003"] and covering["003"]["file"] == latest
+    errors = resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, again.run.read_tasks())[1]
+    assert errors and "003" in errors[0]
+    carried = {"operations": [{"op": "task-insert", "task": {
+        **_SUCCESSOR_EDIT["operations"][0]["task"],
+        "successCriteria": "latest ruling after the failure"}}]}
+    assert resolver.amendment_backing(
+        carried, covering, again.run.read_tasks())[1] == []
+
+
+def test_a_resumed_process_logs_real_moves_with_their_old_status(tmp_path):
+    """The resumed diff's baseline is the log: an unchanged task logs nothing,
+    a task the plan moved while no process ran logs the move from the status
+    the log last recorded, and a new run's empty log is an empty baseline."""
+    sup = make_supervisor(tmp_path / "run", run_id="resolver-hat", approach=1,
+                          tasks=[{"id": "001", "status": "pending", "title": "a",
+                                  "successCriteria": "x"},
+                                 {"id": "002", "status": "pending", "title": "b",
+                                  "successCriteria": "y"}])
+    assert sup._last_task_snapshot == {}
+    sup._emit_task_changes()
+    _set_statuses(sup, **{"002": "failed"})
+    doc = sup.run.read_tasks()
+    doc["tasks"][0]["status"] = "in-progress"
+    sup.run.write_tasks(doc)                    # moved while no process ran
+    again = make_supervisor(sup.run.root, run_id="resolver-hat", approach=1)
+    assert again._last_task_snapshot == {"001": "pending", "002": "failed"}
+    before = len(state.read_events(sup.run.root, types=("task",)))
+    again._emit_task_changes()
+    new = state.read_events(sup.run.root, types=("task",))[before:]
+    assert [(e["taskId"], e["oldStatus"], e["newStatus"]) for e in new] == [
+        ("001", "pending", "in-progress")]
+
+
+def test_an_older_engines_resume_re_log_is_not_a_new_instance():
+    """Logs an engine wrote before the diff was seeded: a resume re-logged
+    every task as a creation of its unchanged status. Mid-plan, the re-log of
+    a failed task does not move its failure past the rulings on it; after a
+    planning pass, the re-log of the old plan's failed task does not bring
+    that failure back for the reused id; a real creation still starts anew."""
+    fail = {"type": "task", "taskId": "003", "oldStatus": "pending",
+            "newStatus": "failed", "approach": 1, "ts": "2026-01-01T10:00:00Z"}
+    relog = {"type": "task", "taskId": "003", "newStatus": "failed",
+             "approach": 1, "ts": "2026-01-01T10:30:00Z"}
+    assert resolver.failure_ts([fail, relog], "003", 1) == "2026-01-01T10:00:00Z"
+    after_plan = [
+        fail,
+        {"type": "phase", "phase": "planning", "approach": 2,
+         "ts": "2026-01-01T11:00:00Z"},
+        {**relog, "approach": 2, "ts": "2026-01-01T11:00:01Z"},
+        {"type": "task", "taskId": "003", "oldStatus": "failed",
+         "newStatus": "pending", "approach": 2, "ts": "2026-01-01T11:01:00Z"}]
+    assert resolver.failure_ts(after_plan, "003", 2) is None
+    created = [fail, {"type": "task", "taskId": "003", "newStatus": "pending",
+                      "approach": 1, "ts": "2026-01-01T10:40:00Z"}]
+    assert resolver.failure_ts(created, "003", 1) is None

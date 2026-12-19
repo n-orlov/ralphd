@@ -10271,6 +10271,21 @@ def read_events(run_root: Path, types=None, limit: int | None = None) -> list[di
     return out[-limit:] if limit is not None and limit >= 0 else out
 
 
+def logged_task_statuses(run_root: Path) -> dict[str, Any]:
+    """Each task id's status as the event log last recorded it (the
+    `newStatus` of its latest `task` event), the baseline a resumed process
+    diffs the plan against. Without it a fresh process's first diff logs
+    every task, unchanged, as a creation (`oldStatus` absent), which reads as
+    a new task instance -- a stale failure re-logged under the current
+    approach, or a failure re-logged after the rulings on it (v0.42 B.6). An
+    empty or missing log is an empty baseline, as a new run's is."""
+    out: dict[str, Any] = {}
+    for ev in read_events(run_root, types=("task",)):
+        if ev.get("taskId") is not None:
+            out[ev["taskId"]] = ev.get("newStatus")
+    return out
+
+
 def _last_fault_iteration(run_root: Path) -> dict | None:
     """The most recent iteration whose meta.json records a fault verdict, as
     `iteration_detail`'s dict (so the explanation reuses that shaping, exit

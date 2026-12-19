@@ -868,7 +868,10 @@ class LoopSupervisor:
         # or None). The next worker pass re-dispatches each as a fresh first
         # attempt, whatever the state of the phase's tasks.
         self._phase_review_resume: dict[str, str | None] = {}
-        self._last_task_snapshot: dict = {}
+        # v0.42 B.6: a resumed process starts from what the log last
+        # recorded, so its first diff logs real moves only, never every task
+        # again as a creation (`state.logged_task_statuses`).
+        self._last_task_snapshot: dict = state.logged_task_statuses(run.root)
         self.deadline = time.monotonic() + cfg.job_timeout_s
         # Task 011 (#5): wall-clock twin of self.deadline (published as
         # status.json's deadlineAt) plus the running total of time this run

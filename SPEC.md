@@ -2877,7 +2877,10 @@ move to `failed` in this approach (a `failed` move stamped with another approach
 that predates the latest planning pass (`phase: planning`, the same approach's uncharged
 graph-fault replan included, whose plan logs a reused id as `failed -> pending`), or one
 that predates the latest event that created the id anew, is another task instance's
-failure and confers no authority); an entry from another approach or from before the failure is not
+failure and confers no authority; a creation event naming the status the log last
+recorded for the id is a resumed process's re-log, not a new instance, and a resumed
+process diffs the plan against the log's last recorded statuses, so it logs no such
+re-log); an entry from another approach or from before the failure is not
 carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and
 the `task` event carry, when each agrees with its own `ts`; without both, the ruling
 must fall in a later second than the failure, so one whose order inside a single

@@ -201,10 +201,19 @@ def _failure_event(events: Iterable[dict], task_id: str,
     - comes after the latest event that created the id (`oldStatus` absent: a
       new task, such as a mid-plan insert), since an id created again starts
       a new instance whose history begins there; the creation event itself
-      may be the failure.
+      may be the failure. A creation event naming the very status the log
+      last recorded for the id is not a creation but a re-log: a resumed
+      process whose task diff started empty (as every one did before the
+      engine seeded it from the log, `state.logged_task_statuses`) logged
+      each task again, unchanged, as if new -- the old plan's failed task
+      too, when it resumed into a planning pass and its first diff ran
+      before the new plan was written. A re-log is neither a new instance
+      nor a new failure: it does not move the instance's failure later, and
+      after a planning pass it does not bring the old plan's failure back.
 
     Events are read in log order, which is the order they happened in."""
     found = None
+    last = None              # the id's last logged status, across plans too
     for ev in events:
         if (ev.get("type") == PHASE_EVENT
                 and ev.get("phase") == PLANNING_PHASE):
@@ -213,7 +222,10 @@ def _failure_event(events: Iterable[dict], task_id: str,
         if ev.get("type") != TASK_EVENT or ev.get("taskId") != task_id:
             continue
         if not ev.get("oldStatus"):
+            if last is not None and ev.get("newStatus") == last:
+                continue                       # a resume's re-log, unchanged
             found = None                       # a new instance of this id
+        last = ev.get("newStatus")
         if (ev.get("newStatus") == "failed" and ev.get("ts")
                 and (approach is None or ev.get("approach") is None
                      or ev["approach"] == approach)):
