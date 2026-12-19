@@ -1946,3 +1946,55 @@ def test_case_a_promises_the_metadata_only_for_a_refusal_the_rollback_outlasts(r
     for promise in (r"the directory gets back the owner, group and mode it had before",
                     r"the pre-start owner, group and mode are put back"):
         assert not re.search(promise, case_a), (rel, promise)
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 requirement B.1: SPEC 4.1/4.3 keep task TERMINALITY apart from
+# COMPLETION BLOCKING, and name the current plan_complete predicate. The
+# classifications are read off the live constants, never restated here.
+
+def _spec_block(start: str, end: str) -> str:
+    text = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
+    head = text.index(start)
+    return text[head:text.index(end, head)]
+
+
+def test_spec_4_1_classifies_each_status_by_terminality_and_by_completion_blocking():
+    from ralphd.engine import state
+
+    block = _spec_block("**Terminal is not the same as completion-blocking.**",
+                        "`planning` runs once per approach")
+    flat = " ".join(block.split())
+    # the two tuples are named, and the terminal list is the live one
+    assert "`TASK_TERMINAL_STATUSES`" in flat and "`TASK_COMPLETION_NONBLOCKING_STATUSES`" in flat
+    assert ", ".join(f"`{s}`" for s in state.TASK_TERMINAL_STATUSES) in flat
+    for status in state.TASK_COMPLETION_NONBLOCKING_STATUSES:
+        terminal = status in state.TASK_TERMINAL_STATUSES
+        words = f"`{status}` is {'terminal' if terminal else 'not terminal'} and does not block"
+        assert words in flat, words
+    # a terminal status that still blocks: failed, and an unsettled petitioned task
+    assert "`failed` is terminal and blocks" in flat
+    assert "`petitioned` is terminal and, while unsettled, blocks `_outstanding_for_completion` " \
+           "but not `_review_ready_blockers()`" in flat
+    # the phase table row repeats none of the old "not terminal" claim about a superseded parent
+    table = _spec_block("| `worker` | `worker.md`", "| `verify` | `task-verify.md`")
+    assert "`superseded` forced-split parent (terminal" in table
+    assert "`awaiting-validation` (not terminal, not done, never blocks)" in table
+
+
+def test_spec_4_3_names_review_ready_blockers_as_the_current_plan_complete_predicate():
+    block = _spec_block("**The worker's own whole-plan contract",
+                        "**Task 003 (#166)")
+    flat = " ".join(block.split())
+    assert "`LoopSupervisor._review_ready_blockers(tasks_doc)`" in flat
+    assert "the CURRENT predicate" in flat
+    assert "not the retired marker's check" in flat
+    assert "`honoured_complete` cross-check" in flat and "`_outstanding_for_completion(tasks_doc)` directly" in flat
+    # unsettled petitions alone go to review; settled ones block nothing at all
+    assert "outstanding tasks but no review-ready blocker and no `plan_complete` contract error" in flat
+    assert "a settled `petitioned` task" in flat and "blocks nothing" in flat
+    # the retired-marker item in the sentinel rules distinguishes the two checks as well
+    item = _spec_block("2. **A COMPLETE is cross-checked against `tasks.json`",
+                       "Both rules exist because")
+    assert "The retired marker's `honoured_complete` read `_outstanding_for_completion()`" in " ".join(item.split())
+    assert "The current `plan_complete` check reads `_review_ready_blockers()`" in " ".join(item.split())

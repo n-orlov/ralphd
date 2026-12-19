@@ -708,10 +708,28 @@ An iteration runs exactly one phase. There are five.
 | phase | prompt | given | must produce |
 |---|---|---|---|
 | `planning` | `planning.md` | PRD, workspace | a file-borne `plan-proposal.json` plus `{"proposal_path": ..., "summary": ..., "standing_rules": ...}` (task 120/107) -- the harness ingests the proposal into `tasks.json`, initialising every task to `pending`, and pins `standing_rules` (when supplied) as this run's own `standing-rules.md`, re-injected into `notes.md`'s `## Standing rules` block after every later iteration (§5.1) |
-| `worker` | `worker.md` | `tasks.json`, `notes.md`, workspace | `{"verdict": "complete", "task_id": ...}` for the task the harness assigned this iteration (task 116) -- `{"verdict": "complete"}` alone is refused; a `no_verdict`/`unsatisfiable` verdict, or nothing parseable, leaves the task's status untouched -- the harness alone applies the resulting move (`awaiting-validation`/`completed`), never the agent's own `tasks.json` write; `notes.md` refreshed; the narrower whole-plan `{"verdict": "plan_complete"}` (v0.14 requirement O, #100, task 015 -- retiring the `<promise>COMPLETE</promise>` marker) only when no task was assigned this iteration and every task the plan holds was ALREADY `completed`/`validated`/`skipped` before it started, apart from the statuses that do not refuse the claim: `awaiting-validation` and a `superseded` forced-split parent (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`, which are not terminal and not done but never block it), and an unsettled `petitioned` task, which sends the plan to final review for a ruling (PRD v0.42 requirement B.1); the claim is also refused while the gate of a plan phase before the last has not passed (§4.3) |
+| `worker` | `worker.md` | `tasks.json`, `notes.md`, workspace | `{"verdict": "complete", "task_id": ...}` for the task the harness assigned this iteration (task 116) -- `{"verdict": "complete"}` alone is refused; a `no_verdict`/`unsatisfiable` verdict, or nothing parseable, leaves the task's status untouched -- the harness alone applies the resulting move (`awaiting-validation`/`completed`), never the agent's own `tasks.json` write; `notes.md` refreshed; the narrower whole-plan `{"verdict": "plan_complete"}` (v0.14 requirement O, #100, task 015 -- retiring the `<promise>COMPLETE</promise>` marker) only when no task was assigned this iteration and every task the plan holds was ALREADY `completed`/`validated`/`skipped` before it started, apart from the statuses that do not refuse the claim: `awaiting-validation` (not terminal, not done, never blocks) and a `superseded` forced-split parent (terminal, not done, never blocks) -- both in `state.TASK_COMPLETION_NONBLOCKING_STATUSES` -- and an unsettled `petitioned` task (terminal, not done, outstanding for completion but not a review-ready blocker), which sends the plan to final review for a ruling (PRD v0.42 requirement B.1); settled `petitioned` tasks do not block it either; the claim is also refused while the gate of a plan phase before the last has not passed (§4.3) |
 | `verify` | `task-verify.md` | one task's `id`/`title`/`successCriteria` | `{"task_id": {id}, "verdict": "verified"}`, or `{"task_id": {id}, "verdict": "rejected", "reason": ...}` -- the harness applies `validated`/`validation-failed`/`failed` and copies `reason` onto that task's `validationNotes` (task 118) |
 | `review` | `review.md` | PRD (composite when present), `tasks.json`, workspace | `{"verdict": "verified"}`, or `{"verdict": "rejected", "reason": ..., "findings_path": "review-findings.md"}` with `review-findings.md` listing every unmet requirement -- the harness applies `succeeded`/`verified` or archives the approach from this payload (task 119) |
 | `reflect` | `reflect.md` | the finished run's own records | `artifacts/reflection/report.md`, optionally `suggestions.diff`, plus `{"report_written": ..., "suggestions_written": ...}` (harness applies the `ok`/`error` verdict from this payload and the file check together, task 121) |
+
+**Terminal is not the same as completion-blocking.** Two tuples in
+`engine/state.py` answer two different questions and must not be read as one.
+`TASK_TERMINAL_STATUSES` (`validated`, `completed`, `failed`, `skipped`,
+`petitioned`, `superseded`) says nothing further moves the task on its own; it
+decides when a plan phase is due (§4.2) and when steering-origin work no longer
+holds the exit gate. Completion blocking (`state.task_blocks_completion`) says
+whether the task stops a `plan_complete` claim: a task blocks unless its status
+is in `TASK_COMPLETION_STATUSES` (`completed`, `validated`, `skipped`) or in
+`TASK_COMPLETION_NONBLOCKING_STATUSES`. The two overlap and differ both ways.
+`awaiting-validation` is not terminal and does not block (verify already tried
+it this pass). `superseded` is terminal and does not block (its work moved to
+the split's children, which block for themselves). `failed` is terminal and
+blocks. `petitioned` is terminal and, while unsettled, blocks
+`_outstanding_for_completion` but not `_review_ready_blockers()`, the predicate
+the `plan_complete` check uses (§4.3): a plan whose only open items are
+unsettled petitions goes to final review for a ruling, and a settled
+`petitioned` task blocks nothing.
 
 `planning` runs once per approach, then the `worker` loop (with `verify`
 iterations interleaved in vigilant mode, §4.4), then `review` once the worker
@@ -1484,8 +1502,8 @@ the approach being burned; this is about the terminal record that follows.
 `LoopSupervisor._deadline_beat_verdict_patch()` adds a `deadlineBeatVerdict`
 status.json field -- `{"deadline": ..., "completeHonouredAt": ...}` -- to
 exactly that write, IFF every task in the record is done
-(`_outstanding_for_completion` empty, the same check `_step_worker`'s
-`honoured_complete` uses) AND a `signal: "COMPLETE"` event was actually
+(`_review_ready_blockers` empty -- the check `_step_worker`'s `plan_complete`
+claim uses; an unsettled petition alone does not hold it back) AND a `signal: "COMPLETE"` event was actually
 recorded in `events.jsonl`. `state`/`verdict` stay `failed`/`unverified` --
 the operator's ruling is that `verdict: verified` stays something only the
 review hat can grant -- the marker exists so a human or a script can tell
@@ -1627,15 +1645,22 @@ this iteration (`scheduler.select_next_task()` found no pickable task) --
 a worker handed real work this iteration has no business claiming the
 whole plan is done in the same breath; that claim belongs to `"complete"`
 alone. `_apply_worker_plan_complete_report()` then cross-checks it against
-`_outstanding_for_completion(tasks_doc)`, the IDENTICAL helper the retired
-marker's own `honoured_complete` cross-check used (below), less the unsettled
-`petitioned` tasks (`_review_ready_blockers`, PRD v0.42 requirement B.1,
-below): any task not `completed`/`skipped`/`validated` refuses the claim,
+`LoopSupervisor._review_ready_blockers(tasks_doc)` (PRD v0.42 requirement B.1,
+below), the CURRENT predicate. It is not the retired marker's check: the
+marker's own `honoured_complete` cross-check (below) read
+`_outstanding_for_completion(tasks_doc)` directly, and that helper still
+lists an unsettled `petitioned` task as outstanding. `_review_ready_blockers()`
+is `_outstanding_for_completion` less those unsettled petitioned tasks, so a
+plan whose only open items are unsettled petitions has outstanding tasks but no
+review-ready blocker and no `plan_complete` contract error. Beyond that,
+any task not `completed`/`skipped`/`validated` refuses the claim,
 naming the outstanding tasks, except a task in
 `state.TASK_COMPLETION_NONBLOCKING_STATUSES` (`awaiting-validation`, and a
-`superseded` forced-split parent), which `task_blocks_completion()` never
-counts, and an unsettled `petitioned` task, which sends the plan to final
-review instead. The claim is also refused while the gate of a plan phase
+`superseded` forced-split parent), the first not terminal and the second
+terminal, which `task_blocks_completion()` never counts, and an unsettled `petitioned`
+task, which sends the plan to final review instead; a settled `petitioned`
+task (a run-scope CONFIRMED ruling, a waiver, an operator ruling) is excluded
+by `_outstanding_for_completion` itself and blocks nothing. The claim is also refused while the gate of a plan phase
 before the last is open (below). The worker prompt's completion passage names
 the same three exceptions. The structural refusal (a task WAS assigned this iteration) still
 reaches `enforce_contract`'s re-ask ladder like every other malformed claim,
@@ -1842,11 +1867,15 @@ just re-expressed as a contract cross-check instead of a warning-only miss.
    separate naming convention needed -- exactly the shape `"plan_complete"`
    now uses too, since it is JSON rather than a bare string.
 2. **A COMPLETE is cross-checked against `tasks.json` before it is honoured.**
-   `_outstanding_for_completion()` lists every task that is not `completed`,
-   `validated` or `skipped` (`state.TASK_COMPLETION_STATUSES`, `task_blocks_completion()`),
-   apart from an `awaiting-validation` task and a `superseded` forced-split
-   parent (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`), in
-   the plan the worker loop has just re-read; if any exist the claim is refused,
+   The retired marker's `honoured_complete` read `_outstanding_for_completion()`,
+   which lists every task that is not `completed`, `validated` or `skipped`
+   (`state.TASK_COMPLETION_STATUSES`, `task_blocks_completion()`), apart from an
+   `awaiting-validation` task and a `superseded` forced-split parent
+   (`state.TASK_COMPLETION_NONBLOCKING_STATUSES`) and a settled `petitioned`
+   task. The current `plan_complete` check reads `_review_ready_blockers()`
+   instead, which is that list less the unsettled `petitioned` tasks (a plan
+   holding only those goes to final review, which must rule on each); both run
+   against the plan the worker loop has just re-read; if any exist the claim is refused,
    a `log` warning names the outstanding count and the first ids, and (for the
    retired marker) the loop kept working, or (for `"plan_complete"` today) the
    contract's re-ask ladder engages. This is strictly stronger than any string
@@ -4109,7 +4138,7 @@ The rule lives in one place beside `TASK_DEPENDENCY_SATISFIED_STATUSES`:
 sources. `scheduler.select_next_task`/`pending_candidates` (through `settled`),
 `state.task_blocked_by` (a settled task is no cause and no member of the
 `include_petitioned` hold), the petition-held hold in
-`_step_worker`, `LoopSupervisor._outstanding_for_completion` (the `plan_complete`
+`_step_worker`, `LoopSupervisor._outstanding_for_completion` (through `_review_ready_blockers`, the `plan_complete`
 check) and `_terminal_success_blockers` all read it through
 `LoopSupervisor._settled_petitioned_ids`. An unsettled petitioned dependency
 still blocks its dependents, and `skipped` keeps its meaning ("dead"): it still
