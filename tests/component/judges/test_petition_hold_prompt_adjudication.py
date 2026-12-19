@@ -319,7 +319,10 @@ def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
         tmp_path):
     """v0.42 B.2: `amend --waive`, `amend --status validated|skipped`,
     `amend --reopen`, then a bare `answer` -- in the question text (which is
-    also the notification body) and in the park's log line."""
+    also the notification body), in the park's log line and in the refusal
+    a bare `unpause` of the park answers with."""
+    from ralphd.engine import state
+
     sup = _supervisor(tmp_path)
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker]}))
@@ -337,7 +340,8 @@ def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
 
     for where, text in (("question", snapshot["inputQuestion"]["text"]),
                         ("notification", next(m for m in sent if "parked in awaiting_input" in m)),
-                        ("log", log)):
+                        ("log", log),
+                        ("unpause refusal", state.unpause_refusal(run_id, snapshot))):
         positions = [text.find(needle) for needle in (
             f"ralphctl amend {run_id} --waive",
             "--status validated|skipped",

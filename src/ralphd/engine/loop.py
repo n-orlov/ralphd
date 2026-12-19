@@ -10675,7 +10675,8 @@ class LoopSupervisor:
 
     def _petition_hold_question_text(self, entries: list[dict]) -> str:
         """The operator-facing text of a petition-hold park: each petitioned
-        task, its petition, its dependents and the two answers."""
+        task, its petition, its dependents and the three ruling forms
+        (waive, status, reopen) followed by a bare `answer`."""
         run_id = self.cfg.run_id
         lines = [
             "The entire actionable remainder of this plan is held on "

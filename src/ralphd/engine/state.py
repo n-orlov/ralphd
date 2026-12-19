@@ -763,11 +763,13 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 "parks again")
         if question.get("kind") == PETITION_HOLD_KIND:
             return (
-                "this run is awaiting input on a held petitioned task: apply "
-                f"an operator ruling first (`ralphctl amend {run_id} <task> "
-                "--waive <reason>` or `ralphctl amend "
-                f"{run_id} <task> --status validated|skipped <reason>`), then "
-                f"run `ralphctl answer {run_id}` so the run re-reads the plan")
+                "this run is awaiting input on a held petitioned task: record "
+                f"an operator ruling first (`ralphctl amend {run_id} --waive "
+                f"<task> <reason>`, `ralphctl amend {run_id} <task> --status "
+                "validated|skipped <reason>` or `ralphctl amend "
+                f"{run_id} <task> --reopen --file <ruling>`, which releases "
+                "the park itself once applied), then run a bare "
+                f"`ralphctl answer {run_id}` so the run re-reads the plan")
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "

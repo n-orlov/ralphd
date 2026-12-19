@@ -2044,7 +2044,7 @@ through a chain of other dependents count as held, and a task that waits on two
 petitioned tasks on different branches is listed as a dependent of both; a
 pending task of a later plan phase, which waits on the open phase's closed gate
 while a task of that phase is held, is listed too). It never expires, and its `inputQuestion.text` names each petitioned
-task, its petition, its dependents and the two answers: `ralphctl amend <run>
+task, its petition, its dependents and the three rulings, in this order: `ralphctl amend <run>
 --waive <task> <reason>` or `ralphctl amend <run> <task> --status
 validated|skipped <reason>`, or `ralphctl amend <run> <task> --reopen --file
 <ruling>` (the ruling is the task's replacement criteria; a matching reopen

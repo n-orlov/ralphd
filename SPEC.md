@@ -4070,16 +4070,24 @@ petitioned task (`taskId`, `title`, `petition` -- `obligation`, `type`,
 `evidence`, or `null` -- and `dependents`, every actionable task that waits on it
 directly or through a chain, a task that also waits on another petitioned task on
 a different branch included), and `inputQuestion.text` names each
-task, its petition, its dependents and the two operator answers:
-`ralphctl amend <run> --waive <task> <reason>` and `ralphctl amend <run> <task>
---status validated|skipped <reason>`. `amend` writes the ruling file on the host and never applies it
-(its only engine call is the read-only legality check `GET
+task, its petition, its dependents and the three operator rulings, in this
+order (v0.42 B.2), followed by a bare `answer`: `ralphctl amend <run> --waive
+<task> <reason>`, `ralphctl amend <run> <task> --status validated|skipped
+<reason>` and `ralphctl amend <run> <task> --reopen --file <ruling>`, then a bare
+`ralphctl answer <run>`. The park's log line, the held-plan notification and the
+refusal of a bare `unpause` name the same forms in the same order. `amend
+--waive`/`--status` write the ruling file on the host and never apply it (their
+only engine call is the read-only legality check `GET
 /tasks/{task_id}/status-ruling` a `--status` ruling makes while the record is
-unreadable), so the answer is two steps: record the ruling, then `ralphctl answer
-<run>` with no options, which releases the park (`input.answered`, `outcome:
-"petition_hold_released"`) so the loop re-reads the plan and applies the ruling at
-its next boundary. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); `note`, `name`, unknown keys, `secretHandled: false` and a `null` or `[]` value are ignored, so a note sent with the answer is not recorded as a ruling; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl
-unpause` is refused with the same two answers named, and a hold the ruling did
+unreadable), so that answer is two steps: record the ruling, then `ralphctl
+answer <run>` with no options, which releases the park (`input.answered`,
+`outcome: "petition_hold_released"`) so the loop re-reads the plan and applies
+the ruling at its next boundary. A `--reopen` ruling is the one exception: the
+engine applies it itself (`POST /reopen`, which `amend --reopen` rings, or the
+next step boundary or engine start), and an applied reopen of a held task
+releases the park on its own, with the same `input.answered` event and no
+`answer` needed (v0.42 B.3, below). Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); `note`, `name`, unknown keys, `secretHandled: false` and a `null` or `[]` value are ignored, so a note sent with the answer is not recorded as a ruling; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver, ruling or `inputAnswer`. A bare `ralphctl
+unpause` is refused with the same three rulings named, and a hold the ruling did
 not move parks again without a second adjudication. A restarted engine over the
 park resumes at `worker` (`paused -> worker`, guard `paused_resumed_petition_hold`).
 A hold with no open petition to adjudicate at all (a `petitioned` task whose
