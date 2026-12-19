@@ -21639,17 +21639,61 @@ class LoopSupervisor:
             self, mid_run: bool = False) -> list[str]:
         """The obligation of every unsettled `petitioned` task a run-ending
         review must dispose of before it may say VERIFIED (PRD v0.42
-        requirement B.1): those of a plan whose only blockers are petitions
-        (`_leftover_petitions`) -- a petition-held plan with work still
-        pending behind it is the hold's business, not this gate's. Empty for
-        the mid-run adjudication episode (its verdict has no terminal
-        effect) and for a phase-scoped review (the plan is not finished). Read
-        from the plan as it stands NOW, so a caller must take it before
-        applying the verdict's own adjudications."""
+        requirement B.1), in plan order: those of a plan whose only blockers
+        are petitions (`_leftover_petitions`) -- a petition-held plan with
+        work still pending behind it is the hold's business, not this
+        gate's -- plus every one this approach's final review was already
+        put (`status.json` `finalReviewPetitions`) whose task is still an
+        unsettled `petitioned` one. The record is what keeps a petition
+        outstanding once the plan stops reading as finished but for
+        petitions: a REFUTED ruling on one petition fails that task, and a
+        review pass that faults and is asked again (`review_judge_fault_
+        retry`), an engine restart, or a later pass of the same approach
+        must still be held to the petitions it left unruled. A ruled
+        petition drops out by its task's own status (REFUTED fails or cures
+        it, CONFIRMED or an operator ruling settles it). Empty for the
+        mid-run adjudication episode (its verdict has no terminal effect)
+        and for a phase-scoped review (the plan is not finished). A caller
+        must take it before applying the verdict's own adjudications."""
         if mid_run or self._phase_review_scope is not None:
             return []
-        return [petitions.task_petition_obligation(t)
-                for t in self._leftover_petitions(self.run.read_tasks())]
+        tasks_doc = self.run.read_tasks()
+        fresh = [petitions.task_petition_obligation(t)
+                 for t in self._leftover_petitions(tasks_doc)]
+        recorded = self._recorded_final_review_petitions()
+        if any(o not in recorded for o in fresh):
+            self.run.update_status(finalReviewPetitions={
+                "approach": self._approach,
+                "obligations": recorded + [o for o in fresh
+                                           if o not in recorded]})
+        wanted = set(fresh) | set(recorded)
+        return [o for o in self._unsettled_petition_obligations(tasks_doc)
+                if o in wanted]
+
+    def _recorded_final_review_petitions(self) -> list[str]:
+        """The obligations `status.json` `finalReviewPetitions` records as
+        put to THIS approach's final review (PRD v0.42 B.1, additive key).
+        `[]` when the key is absent (a 0.41 run dir, a run never in the
+        leftover-petition shape), malformed, or recorded for another
+        approach: a replanned approach starts with none."""
+        record = self.run.read_status().get("finalReviewPetitions")
+        if not (isinstance(record, dict)
+                and record.get("approach") == self._approach
+                and isinstance(record.get("obligations"), list)):
+            return []
+        return [o for o in record["obligations"] if isinstance(o, str)]
+
+    def _unsettled_petition_obligations(self, tasks_doc: dict) -> list[str]:
+        """The obligation of every unsettled `petitioned` task of
+        `tasks_doc`, in plan order."""
+        settled = self._settled_petitioned_ids(tasks_doc)
+        return [
+            petitions.task_petition_obligation(t)
+            for t in tasks_doc.get("tasks") or []
+            if isinstance(t, dict)
+            and t.get("status") == state.TASK_STATUS_PETITIONED
+            and not state.task_dependency_satisfied(
+                t.get("id"), state.TASK_STATUS_PETITIONED, settled)]
 
     def _answer_outstanding_petitions(self, question: object) -> list[str]:
         """PRD v0.42 requirement B.1: the petitions an answer to a final
@@ -21666,15 +21710,8 @@ class LoopSupervisor:
                     if isinstance(question, dict) else None)
         if not isinstance(recorded, list) or not recorded:
             return outstanding
-        tasks_doc = self.run.read_tasks()
-        settled = self._settled_petitioned_ids(tasks_doc)
-        still = {
-            petitions.task_petition_obligation(t)
-            for t in tasks_doc.get("tasks") or []
-            if isinstance(t, dict)
-            and t.get("status") == state.TASK_STATUS_PETITIONED
-            and not state.task_dependency_satisfied(
-                t.get("id"), state.TASK_STATUS_PETITIONED, settled)}
+        still = set(self._unsettled_petition_obligations(
+            self.run.read_tasks()))
         for obligation in recorded:
             if (isinstance(obligation, str) and obligation in still
                     and obligation not in outstanding):
@@ -21696,8 +21733,9 @@ class LoopSupervisor:
         lines = [
             "\n## Outstanding petitions awaiting your ruling (PRD v0.42 "
             "requirement B.1)\n",
-            ("Every other task of this plan is settled; the petitioned "
-             "task(s) below are the only thing left. Rule on EACH one in "
+            ("The petitioned task(s) below are outstanding for this "
+             "review: the plan was finished but for them, and none has a "
+             "ruling yet. Rule on EACH one in "
              "your verdict's `petition_adjudications` field -- one entry per "
              "task naming its obligation exactly as written here, with "
              "`CONFIRMED` or `REFUTED`. " + petitions.REMEDY_SHAPE_RULE
