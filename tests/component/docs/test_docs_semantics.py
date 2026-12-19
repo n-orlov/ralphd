@@ -2256,3 +2256,38 @@ def test_pause_reason_rows_describe_abort_reopen_release_and_the_dead_end_park()
     assert "(or ended by `ralphctl abort <run>`, which needs no answer)" in secret
     assert "`ralphctl abort <run>` (`POST /abort`), which needs no answer, ends the run from it" in " ".join(
         _pause_reason_row("docs/api.md").split())
+
+
+# The fourth 026 petition (cure-01-01-4 retry): no doc may say a ruling releases no park at all, since an
+# applied matching `amend --reopen` releases a `petition_hold` or `dead_end` park by itself
+# (`loop._release_park_for_reopened`); `approach`/`phase` stay untouched only while the run is parked, since
+# an abort from any park is the terminal write with `phase: null`; and the `pauseReason` rows' closed value
+# lists name the plan phase's park (`loop.LoopSupervisor.PHASE_GATE_PARK_REASON`).
+
+def test_park_docs_scope_the_ruling_rule_the_abort_phase_and_name_the_phase_gate_park():
+    from ralphd.engine.loop import LoopSupervisor
+
+    assert LoopSupervisor.PHASE_GATE_PARK_REASON == "phase_gate_operator_input_needed"
+    abort = ("`ralphctl abort <run>` (`POST /abort`) from any park is the ordinary terminal write instead: "
+             "`state: \"aborted\"`, `phase: null`, `pauseReason` and `inputQuestion` back to `null`, `approach` kept")
+    for rel in ("SPEC.md", "docs/api.md"):
+        row = " ".join(_pause_reason_row(rel).split())
+        assert "no ruling releases any park" not in row, rel
+        assert "In every case `approach` and `phase` are left untouched" not in row, rel
+        assert "Either way the approach is **not** archived" not in row, rel
+        assert abort in row, rel
+        assert "`\"phase_gate_operator_input_needed\"` (v0.37 D.3) -- a plan phase's park" in row, rel
+        assert "(`paused_resumed_phase_gate`) or `replan`, or ended by `ralphctl abort <run>`" in row, rel
+    spec = " ".join(_pause_reason_row("SPEC.md").split())
+    assert ("a `ralphctl rule` ruling releases no park, and the one ruling that releases a park by itself, an "
+            "applied `amend <task> --reopen --file <ruling>` of a task the park names, releases only a "
+            "`petition_hold` or dead-end park, never this one") in spec
+    arch = _doc("docs/architecture.md")
+    assert "a ruling never releases a park (no helper releases a park on a ruling any more)" not in arch
+    assert ("the one ruling that releases a park by itself is an applied `amend --reopen` of a task a "
+            "`petition_hold` or `dead_end` park names (`_release_park_for_reopened`, v0.42 B.3), never a findings "
+            "or commit-secret park") in arch
+    cli = _doc("docs/cli.md")
+    assert ("The one ruling that releases a park by itself is `ralphctl amend <run-id> <task-id> --reopen --file "
+            "<ruling>` of a `failed` or `petitioned` task that a `petition_hold` or `dead_end` park names "
+            "(v0.42 B.3)") in cli

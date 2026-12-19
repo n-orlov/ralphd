@@ -3705,8 +3705,10 @@ findings and preview fields those pauses have no channel for. A findings park
 and its answer line names `ralphctl answer <run> ...` alone (v0.36 requirement
 C.2): `LoopSupervisor.answer` is the one writer behind the CLI, `POST /answer`
 and the hub panel, `engine/answer.py` (`plan_answer`) names the outcome, and the
-parked step `_step_paused` carries it out; a ruling never releases a park
-(no helper releases a park on a ruling any more) and a bare unpause of an
+parked step `_step_paused` carries it out; a `ralphctl rule` ruling never releases a park
+(no helper releases a park on one any more); the one ruling that releases a park by
+itself is an applied `amend --reopen` of a task a `petition_hold` or `dead_end` park names
+(`_release_park_for_reopened`, v0.42 B.3), never a findings or commit-secret park, and a bare unpause of an
 `awaiting_input` run is refused. `stagnation` still spells out an explicit
 two-step sequence (`rule ... then unpause ...`) beside the working
 unpause-alone alternative, never an `or` that would falsely claim `rule` alone

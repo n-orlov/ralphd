@@ -2525,7 +2525,9 @@ exhausted run's engine has exited, so the CLI reads `status.json`):
   <run-id> --iterations|--timeout|--approaches +N` for the budget that ran out.
 
 A ruling never releases a run: `ralphctl rule <run-id> --file <ruling.md>
---name <slug>` records it and leaves the hold in place. Every escalation text the
+--name <slug>` records it and leaves the hold in place. The one ruling that releases a park by itself is
+`ralphctl amend <run-id> <task-id> --reopen --file <ruling>` of a `failed` or `petitioned` task that a
+`petition_hold` or `dead_end` park names (v0.42 B.3); it never releases a findings or commit-secret park. Every escalation text the
 engine produces names the live-run levers, never `ralphctl resume` -- `resume`
 starts a fresh container over an existing run dir (crash recovery, budget
 top-up) and is not for a run that is still alive.
