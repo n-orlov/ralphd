@@ -36,7 +36,7 @@ The loop has three phase types drawing on one shared **iteration budget**
 ```
 job start
   └─ approach 1..max_approaches (shared budget):
-       ├─ PLANNING   (1 iteration)  read PRD → write tasks.json + notes.md
+       ├─ PLANNING   (1 iteration)  read PRD → propose the plan (engine writes tasks.json) + notes.md
        ├─ WORKER     (n iterations) execute tasks one at a time until a
        │                            "plan_complete" verdict is honoured
        │    └─ [vigilant mode] VERIFY after each newly completed task;
@@ -1874,9 +1874,18 @@ exactly as one written before it existed.
 
 ### Reading `tasks.json`: unknown is not zero (task 002, #15)
 
-`tasks.json` is written by the **agent** (`pi`, per `prompts/worker.md`), never
-by the engine, so no reader may assume an atomic write: a poll landing inside
-the agent's rewrite window reads a truncated file. Turning that
+When this reader was written the agent (`pi`) rewrote `tasks.json` in place,
+and a poll landing inside that rewrite read a truncated file. Today the engine
+is the plan's only writer: `RunDir.write_tasks` atomically replaces the
+protected authoritative record (SPEC.md §5.1.1; "The task record, root-owned
+under the same boundary" below) and then
+the run dir's `tasks.json` view, the engine's own reads (`GET /tasks`, the
+`/status` counts, every iteration's plan) read only the record, and a direct
+edit of the view is reported as `plan.external_edit_refused` and overwritten
+on the next plan write (`ralphctl steer` and `ralphctl amend --reopen` are the
+supported ways to change a plan). A file can still fail to parse -- a run dir
+from before the engine owned the plan, a hand edit of the view caught half
+saved by a host-side reader, a damaged disk -- and turning that
 `JSONDecodeError` into the reader's default — what every surface used to do —
 is how a whole plan briefly vanished from the hub table and the `tasks: n/m`
 counters went to zero for one poll cycle. Unknown is not zero; this is the same
@@ -1889,7 +1898,7 @@ server and `ralphctl tasks`:
 
 1. **Bounded re-read.** A parse failure is retried a few times ~10 ms apart
    (`TASKS_READ_ATTEMPTS`/`TASKS_READ_DELAY`, ~30 ms total) — long enough to
-   outlast the write window, short enough never to stall a request.
+   outlast a brief write window, short enough never to stall a request.
 2. **Last-good fallback.** If it still will not parse, the last payload that
    *did* parse is served with `stale=True`.
 3. **A three-way result**, so the three situations that collapsed into one
@@ -3050,9 +3059,13 @@ the engine's effective uid at root), then `chmod`s the file `0644`. The result:
 `tasks.json` is owned by root, mode `0644` -- readable by the agent uid (so
 `GET /tasks`/`ralphctl tasks` and every iteration's own read of the plan are
 unaffected) but not writable by it. **Hand-editing a live run's task record
-from inside a job container is no longer available**; `ralphctl steer` is the
-channel an operator uses instead, and every other file the engine writes stays
-owned by the agent uid exactly as the section above describes -- this is the
+from inside a job container is no longer available**; `ralphctl steer` and
+`ralphctl amend --reopen` are the channels an operator uses instead (task 004
+later moved the authoritative record itself out of the run dir, SPEC.md
+§5.1.1, leaving the run dir's `tasks.json` a view whose host edit is reported
+as `plan.external_edit_refused` and overwritten on the next plan write), and
+every other file the engine writes stays owned by the agent uid exactly as the
+section above describes -- this is the
 one deliberate exception, not a second ownership model.
 
 Without the boundary (`separated()` false -- the whole test suite, `docker run

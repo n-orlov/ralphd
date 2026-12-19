@@ -2163,3 +2163,27 @@ def test_mutant_scoring_docs_name_the_xfail_exit_zero_case_where_they_describe_t
     assert "fails it even when pytest exits 0" in _doc("docs/ci.md")
     assert "fails the run though pytest exits 0" in _doc("docs/testing.md")
     assert "a failure an `xfail` marker matches included, though pytest then exits 0" in _doc("docs/architecture.md")
+
+
+# B.3: the engine is the plan's only writer. It replaces the protected record and the run dir's
+# `tasks.json` view atomically and reads only the record, so no document may still say the agent
+# writes `tasks.json` or that a reader races an agent's rewrite; each instead points a plan change
+# at `steer` / `amend --reopen` and names the `plan.external_edit_refused` report.
+
+def test_task_record_docs_say_the_engine_writes_the_record_and_the_view_and_name_the_supported_edits():
+    stale = ("is written by the *agent*", "is written by the **agent**", "written by the agent, not the engine",
+             "the agent rewrites `tasks.json`", "while an agent rewrites `tasks.json`",
+             "an agent's rewrite of `tasks.json`", "the agent's rewrite", "pi's non-atomic rewrite",
+             "write tasks.json + notes.md")
+    for path in ("SPEC.md", "docs/api.md", "docs/architecture.md", "docs/cli.md", "README.md"):
+        text = _doc(path)
+        for phrase in stale:
+            assert phrase not in text, (path, phrase)
+    assert "The engine is the only writer of the plan: `RunDir.write_tasks` replaces the" in _doc("docs/api.md")
+    assert "Both endpoints read the protected record, never the view" in _doc("docs/api.md")
+    assert "Today the engine is the plan's only writer" in _doc("docs/architecture.md")
+    assert "The engine is the plan's only writer: it atomically replaces the protected" in _doc("docs/cli.md")
+    assert "**Reading it: unknown is not zero.** The engine is this file's only writer" in _doc("SPEC.md")
+    for path in ("SPEC.md", "docs/api.md", "docs/architecture.md", "docs/cli.md"):
+        text = _doc(path)
+        assert "`ralphctl amend --reopen`" in text and "plan.external_edit_refused" in text, path

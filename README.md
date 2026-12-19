@@ -100,7 +100,7 @@ full walkthrough and [docs/cli.md](docs/cli.md) is the flag reference.
 
 ```
 approach 1..max_approaches (shared iteration budget)
-  PLANNING  1 iteration   read the PRD, write tasks.json + notes.md
+  PLANNING  1 iteration   read the PRD, propose the plan (the engine writes tasks.json) + notes.md
   WORKER    n iterations  one task at a time (vigilant mode adds a verify pass per task)
   REVIEW    1 iteration   re-check every PRD requirement independently
      verified  -> job succeeds

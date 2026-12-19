@@ -477,8 +477,8 @@ fresh-start              starting   None       None                            0
 
 - `5/7` — completed/total, counted from that run's own `tasks.json` with the
   engine's `state.task_counts`, through the **hardened last-good reader**
-  (issue #15) with `persist=False`: a poll landing inside the agent's rewrite
-  of the plan shows the last plan that parsed rather than blinking to nothing,
+  (issue #15) with `persist=False`: a poll that finds the `tasks.json` view
+  unparseable shows the last plan that parsed rather than blinking to nothing,
   and the CLI never writes a cache into somebody else's run dir.
 - **blank**, never `0/0`, for a run whose agent has not written a plan yet —
   and equally for a `tasks.json` that will not parse with no last-good payload
@@ -1822,15 +1822,21 @@ reached `finishing` (task 006, B.1) -- absent before that, same
 Task table (or full `tasks.json` with `--json`).
 
 **Never prints an empty plan it is not sure about (task 004, #15).**
-`tasks.json` is written by the agent, not the engine, so a read can land
-inside a non-atomic rewrite. Two cases used to print nothing at all; both now
-print the plan plus a marker on **stderr** (stdout keeps the plain
-`[status] id title` format, `--json` stays a clean document):
+The engine is the plan's only writer: it atomically replaces the protected
+authoritative record and then the run dir's `tasks.json` view (SPEC.md
+§5.1.1). A live `GET /tasks` reads the record; the on-disk path reads the
+view, which can still fail to parse (a run dir from before the engine owned
+the plan, a hand edit of the view, a damaged disk). A hand edit of the view
+changes nothing the engine reads: its next plan write reports
+`plan.external_edit_refused` and restores the view, so change a plan with
+`ralphctl steer` or `ralphctl amend --reopen` instead. Two cases used to print
+nothing at all; both now print the plan plus a marker on **stderr** (stdout
+keeps the plain `[status] id title` format, `--json` stays a clean document):
 
 | Case | stdout | stderr marker |
 |------|--------|---------------|
 | API unreachable (container gone) | the plan from the run dir | `on-disk snapshot: the run's API is not reachable, showing the plan recorded in the run dir` |
-| `tasks.json` caught mid-rewrite / corrupt | the last plan that parsed | `!! stale task list: …` |
+| `tasks.json` does not parse (corrupt, or a hand edit caught half saved) | the last plan that parsed | `!! stale task list: …` |
 | `tasks.json` unparseable and never read before | nothing | `!! unreadable task list: …` |
 
 The read goes through the engine's hardened reader
@@ -4628,8 +4634,9 @@ JSON endpoints served under `/api/`:
   `tasks` snapshot is read through the engine's hardened reader
   (`read_tasks_doc(..., persist=False)` — the hub is a read-only viewer of
   another process's run dir and never writes a last-good cache into it), so a
-  poll that lands inside an agent's rewrite of `tasks.json` serves the last
-  plan that parsed, carrying the same `tasksStale`/`tasksSource` fields
+  poll that finds the `tasks.json` view unparseable (a run dir from before
+  the engine owned the plan, a hand edit, a damaged disk -- the engine's own
+  refresh is an atomic replace) serves the last plan that parsed, carrying the same `tasksStale`/`tasksSource` fields
   documented in docs/api.md instead of an empty table. A live answer is passed
   through verbatim, flags included (a pre-0.6 engine sends none, and the hub
   does not invent `tasksStale: false` on its behalf). Task 005 (#15) adds the
@@ -5214,8 +5221,8 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   table is preceded by a `#tasks-stale` line — a `stale` pill plus the
   `tasksNotice` sentence, `data-tasks-source` carrying `last-good` or
   `unreadable` — so rows that are true-but-old are never shown as current.
-  The rows themselves stay put: a poll landing inside pi's non-atomic rewrite
-  of `tasks.json` no longer blinks the table to `(no tasks)`, and an
+  The rows themselves stay put: a poll that finds the `tasks.json` view
+  unparseable no longer blinks the table to `(no tasks)`, and an
   `unreadable` read (no last-good anywhere) shows the notice *instead of*
   `(no tasks)`, since that emptiness is ignorance rather than an empty plan.
   The **steering history** panel (task 017, issue #17) lists every message

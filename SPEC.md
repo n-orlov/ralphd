@@ -4464,12 +4464,17 @@ per-task half of the same answer is `state.task_failure_kinds()`, published as
 `ralphctl tasks --json`, the hub's run-detail payload) so no renderer
 re-implements the migration rule — `app.js` included.
 
-**Reading it: unknown is not zero.** This file is written by the *agent*, with
-whatever atomicity its tooling happens to have, and a plan is rewritten many
-times per iteration. A reader that catches `JSONDecodeError` and falls back to a
-default therefore reports `0/0 tasks` for a run with a full plan, for as long as
-the write window lasts — a lie the engine cannot fix in the writer, only in the
-read path. So there is exactly one read path, `state.read_tasks_doc()`, returning
+**Reading it: unknown is not zero.** The engine is this file's only writer
+(`RunDir.write_tasks`): it atomically replaces the authoritative record
+(§5.1.1) and then this view, and its own reads use only the record. A view
+edited by hand changes nothing the engine reads — the next plan write emits
+`plan.external_edit_refused` and restores the view (§5.4); `ralphctl steer` and
+`ralphctl amend --reopen` are the supported ways to change a plan. A view can
+still fail to parse (a run dir from before the engine owned the plan, when the
+agent rewrote it in place; a hand edit caught half saved; a damaged disk), and
+a reader that catches `JSONDecodeError` and falls back to a default then
+reports `0/0 tasks` for a run with a full plan — a lie no writer can rule out
+for every reader, so it is fixed in the read path. So there is exactly one read path, `state.read_tasks_doc()`, returning
 a `TasksRead` whose `source` distinguishes the four cases that used to collapse
 into one:
 
@@ -4482,7 +4487,7 @@ into one:
 
 A parse failure is re-read a bounded number of times first
 (`TASKS_READ_ATTEMPTS` attempts `TASKS_READ_DELAY` apart, ~30ms worst case),
-which is longer than an agent's rewrite and shorter than any request budget.
+which outlasts a brief write window and is shorter than any request budget.
 The last-good payload is held in memory and mirrored to
 `<run-dir>/.tasks-last-good.json` **only at the moment a read actually fails**,
 never on the happy path: the file exists so the fallback survives an engine
@@ -7711,9 +7716,11 @@ healthy run's output short:
 `ralphctl tasks <id>` prints one line per task, `[<status>] <id> <title>`,
 asking the live `GET /tasks` first and reading the run dir's `tasks.json` when
 the container is gone. Neither path ever answers "no tasks" for a plan it merely
-failed to parse: the agent rewrites `tasks.json` by truncate-and-write, so a read
-that lands mid-write is re-read briefly and then served from the last version
-that *did* parse, marked stale on stderr (§5.3). With `--json` it is the raw
+failed to parse: the engine replaces the record and the run dir's view
+atomically (§5.1.1), but a view can still fail to parse (a run dir from before
+the engine owned the plan, a hand edit, a damaged disk), so such a read is
+re-read briefly and then served from the last version that *did* parse, marked
+stale on stderr (§5.3). With `--json` it is the raw
 payload, carrying each task's `successCriteria`, `dependsOn`, `priority` and
 `validationNotes`, plus the `tasksStale`/`tasksSource` flags that say which read
 answered.
@@ -8218,7 +8225,7 @@ panel's own name/text fields are cleared on a successful answer.
   `validationNotes`. The records are already in the run-detail payload, so
   opening one costs no request. A read served from the last-good payload (§5.3)
   is labelled `stale` with the reader's own sentence, and the table keeps showing
-  the plan instead of blinking empty while an agent rewrites `tasks.json`.
+  the plan instead of blinking empty when the `tasks.json` view will not parse.
   A phased plan (§5.3, `phases[]`) groups its rows by plan phase: the payload's
   own `phases` order gives the groups, tasks keep their list order inside a
   group, and each group opens with a header row (`phase-group-header`, the
@@ -9428,7 +9435,11 @@ restored in a `finally` so a write that raises never leaves the effective uid
 at root) and then `chmod`s the file `0644`. Under the boundary `tasks.json`
 ends up owned by root, readable by the agent uid but not writable by it —
 **hand-editing a live run's task record from inside a job container is no
-longer available**; `ralphctl steer` is the channel an operator uses instead.
+longer available**; `ralphctl steer` and `ralphctl amend --reopen` are the
+channels an operator uses instead. (Task 004 later moved the authoritative
+record itself out of the run dir, §5.1.1; the run dir's `tasks.json` is now
+the read-only view, and a host edit of it is reported as
+`plan.external_edit_refused` and overwritten on the next plan write.)
 Every other file the engine writes stays owned by the agent uid exactly as
 above; this is the one deliberate exception. Without the boundary
 (`separated()` false) the write degrades to an ordinary agent-owned write with

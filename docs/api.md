@@ -692,12 +692,19 @@ meaning.
 
 #### Stale task reads (`tasksStale`/`tasksSource`)
 
-`tasks.json` is written by the *agent*, not the engine, so a request can land
-inside a rewrite. Both endpoints read it through the one hardened reader
-(`ralphd.engine.state.read_tasks_doc`, see docs/architecture.md §3): a
-mid-write file yields the **last payload that did parse**, so the `/tasks`
-list and the `/status` `tasks` counts never collapse to empty/`total: 0` for a
-file that exists and previously parsed. These two fields say which happened:
+The engine is the only writer of the plan: `RunDir.write_tasks` replaces the
+protected authoritative record (SPEC.md §5.1.1) and then the run dir's
+`tasks.json` view, each atomically (a temp file renamed into place). Both
+endpoints read the protected record, never the view, through the one hardened
+reader (`ralphd.engine.state.read_tasks_doc`, see docs/architecture.md §3). A
+file that will not parse -- a run dir from before the engine owned the plan, a
+damaged disk, a hand-edited view on the host-side readers -- yields the **last
+payload that did parse**, so the `/tasks` list and the `/status` `tasks`
+counts never collapse to empty/`total: 0` for a file that exists and
+previously parsed. An edit of the view changes nothing the engine reads: the
+next plan write reports it as `plan.external_edit_refused` and restores the
+view, and the supported ways to change the plan are `ralphctl steer` and
+`ralphctl amend --reopen`. These two fields say which read happened:
 
 | `tasksSource` | `tasksStale` | meaning |
 |---|---|---|
