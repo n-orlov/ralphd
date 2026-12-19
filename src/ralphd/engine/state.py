@@ -3993,6 +3993,16 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
         new_task["dependsOn"] = accepted
     tasks.append(new_task)
     run.write_tasks(data)
+    # A task id is not an identity: a steer pass may delete a task and insert
+    # another under the same id. The engine's end-of-iteration diff only sees
+    # the id's status move (`failed -> pending`), never that it is a new task,
+    # so the insert itself records the start of the new instance, durably and
+    # before any later write (`resolver._failure_event`). Not a new event type:
+    # the `task` event with no `oldStatus` is the creation event, and
+    # `newInstance` says this one is a real creation even when the status it
+    # names is the one the log last recorded.
+    run.emit("task", taskId=task_id, oldStatus=None, newStatus="pending",
+             newInstance=True)
     return {"inserted": True, "taskId": task_id}
 
 

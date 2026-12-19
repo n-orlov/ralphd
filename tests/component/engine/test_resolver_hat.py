@@ -1238,3 +1238,176 @@ def test_an_older_engines_resume_re_log_is_not_a_new_instance():
     created = [fail, {"type": "task", "taskId": "003", "newStatus": "pending",
                       "approach": 1, "ts": "2026-01-01T10:40:00Z"}]
     assert resolver.failure_ts(created, "003", 1) is None
+
+
+# -- a steer pass that deletes a task and inserts another under its id -------------
+
+def _steer_supervisor(tmp_path):
+    """001 and 003, both pending; 003 is about to fail (the OLD instance)."""
+    return make_supervisor(
+        tmp_path / "run", run_id="resolver-hat", workspace="workspace",
+        approach=1, iterations_used=1, iterations=40, vigilant=False,
+        status={"state": "running"},
+        tasks=[{"id": "001", "title": "prerequisite", "status": "pending",
+                "successCriteria": "the prerequisite holds"},
+               {"id": "003", "title": "the first 003", "status": "pending",
+                "successCriteria": "the old task works"}])
+
+
+def _steer_replace_003(sup) -> None:
+    """One steer pass, through the steer hat's own tools: delete 003, then
+    insert a different task under the same id waiting on 001. The engine's
+    own end-of-iteration diff runs after it, as in a live iteration."""
+    tools = state.STEER_HAT_TOOLS
+    assert tools["task-delete"](sup.run, "003") == {
+        "deleted": True, "taskId": "003"}
+    assert tools["task-insert"](sup.run, {
+        "id": "003", "title": "a different task under the reused id",
+        "successCriteria": "the new dependent works",
+        "dependsOn": ["001"]})["inserted"] is True
+    sup._emit_task_changes()
+
+
+def _old_003_failed_and_ruled(sup, clock) -> None:
+    clock.at(0)
+    sup._emit_task_changes()
+    clock.at(60)
+    _set_statuses(sup, **{"003": "failed"})
+    _ruling(clock, 120, "003", "ruled on the old 003, after its failure")
+
+
+def test_a_steer_delete_and_reinsert_under_one_id_is_a_new_instance_in_one_pass(
+        tmp_path, config_dir, sub_second_clock):
+    """The verify probe: the delete and the insert land in ONE steer pass, so
+    the plan diff logs only `failed -> pending`. The insert itself records the
+    new instance, so the new 003 -- which never failed -- gets neither the
+    ruling on the old one in the prompt nor in the engine's check, and a
+    successor of it is accepted without an amendment identity."""
+    clock = sub_second_clock
+    sup = _steer_supervisor(tmp_path)
+    _old_003_failed_and_ruled(sup, clock)
+    clock.at(300)
+    _steer_replace_003(sup)
+    clock.at(400)
+    _set_statuses(sup, **{"001": "failed"})
+    moves = [(e.get("oldStatus"), e.get("newStatus"), bool(e.get("newInstance")))
+             for e in state.read_events(sup.run.root, types=("task",))
+             if e.get("taskId") == "003"]
+    assert (None, "pending", True) in moves, moves   # the durable boundary
+    blocked, dead = sup._unreachable_task_ids(sup.run.read_tasks())
+    assert (blocked, dead) == (["003"], ["001"])
+    events = state.read_events(sup.run.root, types=resolver.CONTEXT_EVENT_TYPES)
+    assert resolver.failure_ts(events, "003", 1) is None
+    text = _section(sup._resolver_prompt("unreachable", blocked + dead),
+                    "### Task 003")
+    assert "operator ruling covering" not in text
+    assert "ruled on the old 003" not in text
+    covering = sup._covering_amendments(blocked + dead)
+    assert covering == {}
+    backed, errors = resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, sup.run.read_tasks())
+    assert (backed, errors) == ([], [])
+
+
+def test_a_reinserted_ids_later_failure_enables_its_latest_ruling_only(
+        tmp_path, config_dir, sub_second_clock):
+    """Positive control: the new 003 fails after the reinsert; of the rulings
+    on 003 only those after THAT failure are eligible, the latest is shown,
+    enforced on a successor and the one recorded."""
+    clock = sub_second_clock
+    sup = _steer_supervisor(tmp_path)
+    _old_003_failed_and_ruled(sup, clock)
+    clock.at(300)
+    _steer_replace_003(sup)
+    _ruling(clock, 340, "003", "ruled after the reinsert, before any failure")
+    clock.at(400)
+    _set_statuses(sup, **{"001": "failed", "003": "failed"})
+    _ruling(clock, 460, "003", "older ruling after the new failure")
+    latest = _ruling(clock, 500, "003", "latest ruling after the new failure")
+    text = _section(sup._resolver_prompt("validation_exhausted", ["001", "003"]),
+                    "### Task 003")
+    assert "latest ruling after the new failure" in text and latest in text
+    for stale in ("ruled on the old 003", "before any failure", "older ruling"):
+        assert stale not in text
+    covering = sup._covering_amendments(["001", "003"])
+    assert sorted(covering) == ["003"] and covering["003"]["file"] == latest
+    errors = resolver.amendment_backing(
+        _SUCCESSOR_EDIT, covering, sup.run.read_tasks())[1]
+    assert errors and "003" in errors[0]
+    carried = {"operations": [{"op": "task-insert", "task": {
+        **_SUCCESSOR_EDIT["operations"][0]["task"],
+        "successCriteria": "latest ruling after the new failure"}}]}
+    backed, errors = resolver.amendment_backing(
+        carried, covering, sup.run.read_tasks())
+    assert errors == [] and [(b["taskId"], b["file"]) for b in backed] == [
+        ("003", latest)]
+
+
+def test_a_reinsert_after_the_old_instance_was_set_pending_is_still_a_new_instance(
+        tmp_path, config_dir, sub_second_clock):
+    """The creation event names `pending`, the status the log last recorded
+    for 003 after an edit put the failed task back to pending: the insert is
+    a creation all the same, not a resume's re-log of an unchanged status."""
+    clock = sub_second_clock
+    sup = _steer_supervisor(tmp_path)
+    _old_003_failed_and_ruled(sup, clock)
+    clock.at(200)
+    _set_statuses(sup, **{"003": "pending"})
+    clock.at(300)
+    _steer_replace_003(sup)
+    clock.at(400)
+    _set_statuses(sup, **{"001": "failed"})
+    events = state.read_events(sup.run.root, types=resolver.CONTEXT_EVENT_TYPES)
+    assert resolver.failure_ts(events, "003", 1) is None
+    assert sup._covering_amendments(["001", "003"]) == {}
+
+
+def test_a_resumed_process_reads_a_steer_reinsert_boundary_from_the_log(
+        tmp_path, config_dir, sub_second_clock):
+    """The boundary is in the log, not in process memory: a fresh supervisor
+    over the same run dir gives the old instance's ruling no authority, and a
+    task that was reinserted does not shield an UNRELATED task's failure."""
+    clock = sub_second_clock
+    sup = _steer_supervisor(tmp_path)
+    _old_003_failed_and_ruled(sup, clock)
+    clock.at(300)
+    _steer_replace_003(sup)
+    clock.at(400)
+    _set_statuses(sup, **{"001": "failed"})
+    _ruling(clock, 450, "001", "ruled on 001 after its failure")
+    again = make_supervisor(sup.run.root, run_id="resolver-hat",
+                            workspace="workspace", approach=1)
+    covering = again._covering_amendments(["001", "003"])
+    assert sorted(covering) == ["001"]
+
+
+def test_a_creation_marked_as_a_new_instance_is_never_a_re_log():
+    """Log-level: the same creation event WITHOUT the marker is the old
+    engine's re-log and keeps the failure; WITH it, the instance starts there.
+    A plain id-reuse insert of a never-failed id changes nothing."""
+    fail = {"type": "task", "taskId": "003", "oldStatus": "pending",
+            "newStatus": "failed", "approach": 1, "ts": "2026-01-01T10:00:00Z"}
+    again = {"type": "task", "taskId": "003", "newStatus": "failed",
+             "approach": 1, "ts": "2026-01-01T10:30:00Z"}
+    assert resolver.failure_ts([fail, again], "003", 1) == "2026-01-01T10:00:00Z"
+    assert resolver.failure_ts([fail, {**again, "newStatus": "pending"}],
+                               "003", 1) is None       # pending is a creation
+    relog_pending = [{**fail, "newStatus": "pending", "oldStatus": "failed"},
+                     {**again, "newStatus": "pending"}]
+    assert resolver.failure_ts(relog_pending, "003", 1) is None
+    prior = [fail, {"type": "task", "taskId": "003", "oldStatus": "failed",
+                    "newStatus": "pending", "approach": 1,
+                    "ts": "2026-01-01T10:10:00Z"}]
+    unmarked = {**again, "newStatus": "pending"}
+    assert resolver.failure_ts(prior + [unmarked], "003", 1) == (
+        "2026-01-01T10:00:00Z")                  # a re-log of the same status
+    marked = {**unmarked, "newInstance": True}
+    assert resolver.failure_ts(prior + [marked], "003", 1) is None
+    later = {"type": "task", "taskId": "003", "oldStatus": "pending",
+             "newStatus": "failed", "approach": 1, "ts": "2026-01-01T11:00:00Z"}
+    assert resolver.failure_ts(prior + [marked, later], "003", 1) == (
+        "2026-01-01T11:00:00Z")
+    other = {"type": "task", "taskId": "004", "oldStatus": None,
+             "newStatus": "pending", "newInstance": True,
+             "ts": "2026-01-01T10:20:00Z"}
+    assert resolver.failure_ts([fail, other], "003", 1) == "2026-01-01T10:00:00Z"

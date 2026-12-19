@@ -210,6 +210,10 @@ def _failure_event(events: Iterable[dict], task_id: str,
       before the new plan was written. A re-log is neither a new instance
       nor a new failure: it does not move the instance's failure later, and
       after a planning pass it does not bring the old plan's failure back.
+      A creation the steer insert tool recorded (`newInstance`) is never a
+      re-log: a steer pass may delete a task and insert another under the
+      same id, which the plan-diff alone logs as an ordinary
+      `failed -> pending`, and the insert is where the new instance begins.
 
     Events are read in log order, which is the order they happened in."""
     found = None
@@ -222,7 +226,8 @@ def _failure_event(events: Iterable[dict], task_id: str,
         if ev.get("type") != TASK_EVENT or ev.get("taskId") != task_id:
             continue
         if not ev.get("oldStatus"):
-            if last is not None and ev.get("newStatus") == last:
+            if (last is not None and ev.get("newStatus") == last
+                    and not ev.get("newInstance")):
                 continue                       # a resume's re-log, unchanged
             found = None                       # a new instance of this id
         last = ev.get("newStatus")

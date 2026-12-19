@@ -2877,8 +2877,12 @@ move to `failed` in this approach (a `failed` move stamped with another approach
 that predates the latest planning pass (`phase: planning`, the same approach's uncharged
 graph-fault replan included, whose plan logs a reused id as `failed -> pending`), or one
 that predates the latest event that created the id anew, is another task instance's
-failure and confers no authority; a creation event naming the status the log last
-recorded for the id is a resumed process's re-log, not a new instance, and a resumed
+failure and confers no authority; a steer pass that deletes a task and inserts another
+under its id is such a creation however short the pass, because the insert records it
+as a `task` event with no `oldStatus` marked `newInstance` (the plan diff alone would
+log only an ordinary `failed -> pending`), and a marked creation is a new instance even
+when it names the status the log last recorded for the id; an unmarked creation naming
+that status is a resumed process's re-log, not a new instance, and a resumed
 process diffs the plan against the log's last recorded statuses, so it logs no such
 re-log); an entry from another approach or from before the failure is not
 carried. "After" is decided by the sub-second `tsEpoch` both the amendment header and
