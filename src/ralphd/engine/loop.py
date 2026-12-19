@@ -13150,21 +13150,42 @@ class LoopSupervisor:
         # wrote, and the file on disk reads back as exactly that list --
         # whatever verdict a later reply claims, and whatever else happens to
         # the file meanwhile (a valid file put in its place repairs nothing).
-        channel = {"open": False, "received": []}
+        # `judged` is the open channel's state as the LATEST validation read
+        # it: the repaired list (a copy of that read), `None` for unrepaired,
+        # or `_GATE_READBACK_UNSET` while no validation has read the sidecar
+        # since the latest repair re-ask. The re-ask choice and the
+        # exhaustion outcome both take it from there, never from a later
+        # read: a file put back after a validation rejected it repairs
+        # nothing.
+        channel = {"open": False, "received": [],
+                   "judged": _GATE_READBACK_UNSET}
         # The list the validation that accepted the reply read back: the one
         # read every check of that validation judged, never a later re-read.
         validated: dict = {"items": _GATE_READBACK_UNSET}
 
+        def judge(readback: object) -> None:
+            channel["judged"] = (
+                None if self._gate_channel_errors(channel, readback=readback)
+                else copy.deepcopy(readback))
+
         def validate(payload: dict) -> list[str]:
             validated["items"] = _GATE_READBACK_UNSET
+            readback: object = _GATE_READBACK_UNSET
+            if channel["open"]:
+                # an open channel is judged on every validation, whatever
+                # the verdict line holds
+                readback = self._gate_findings_readable()
+                judge(readback)
             errors = transitions.verdict_gate_report_errors(payload)
             if errors:
                 return errors
-            readback = self._gate_findings_readable()
+            if readback is _GATE_READBACK_UNSET:
+                readback = self._gate_findings_readable()
             errors = self._gate_sidecar_errors(
                 payload, channel=channel, readback=readback)
             if errors:
                 channel["open"] = True
+                channel["judged"] = None
             else:
                 validated["items"] = copy.deepcopy(readback)
             return errors
@@ -13183,10 +13204,15 @@ class LoopSupervisor:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            if (self._gate_channel_errors(channel)
-                    or self._gate_findings_cured_when_errors()):
+            if channel["open"] and channel["judged"] is not _GATE_READBACK_UNSET:
+                ask_findings = channel["judged"] is None
+            else:
+                ask_findings = bool(self._gate_channel_errors(channel)
+                                    or self._gate_findings_cured_when_errors())
+            if ask_findings:
                 channel["open"] = True
                 channel["received"] = []
+                channel["judged"] = _GATE_READBACK_UNSET
                 coro = self._ask_gate_findings_fix(
                     prior_errors or [], result.final_text,
                     received=channel["received"])
@@ -13208,13 +13234,20 @@ class LoopSupervisor:
         )
         if not enforcement.ok:
             if channel["open"]:
-                readback = self._gate_findings_readable()
-                self._gate_channel_unrepaired = bool(
-                    self._gate_channel_errors(channel, readback=readback))
-                if not self._gate_channel_unrepaired:
+                if channel["judged"] is _GATE_READBACK_UNSET:
+                    # the latest repair re-ask's reply never reached a
+                    # validation (it failed the schema), so no read-back
+                    # ever validated its list: not a repaired channel
+                    channel["judged"] = None
+                # PRD A.1.2: the latest validation's own judgement, never a
+                # re-read -- a list restored after that read-back differed
+                # from the reply leaves the channel unrepaired
+                judged = channel["judged"]
+                self._gate_channel_unrepaired = judged is None
+                if judged is not None:
                     # repaired, though no verdict line was: the list judged
                     # repaired is the one any later reading gets
-                    self._gate_validated_findings = copy.deepcopy(readback)
+                    self._gate_validated_findings = copy.deepcopy(judged)
             all_empty = all(not r.strip() for r in replies)
             return False, None, "empty_reply" if all_empty else None
         payload = enforcement.payload

@@ -1457,7 +1457,11 @@ list, schema-valid with a usable `cured_when` on every curable blocking finding
 unrepaired, and so is a valid file put in place after that validation and
 before any repair; every check of one validation judges a single read of the
 file, and the cure is built from the list that read returned, kept on the
-supervisor, never from a later re-read): a verdict-only retry (even a `verified` one) cannot
+supervisor, never from a later re-read; the re-ask choice and the
+exhaustion outcome both take the channel as the latest validation judged it,
+so a list put back after that read-back differed from the reply still gets a
+findings re-ask and leaves a spent ladder unrepaired, as does a repair whose
+reply never reached a validation): a verdict-only retry (even a `verified` one) cannot
 approve over the unrepaired channel, and neither can an absent, truncated or
 otherwise replaced sidecar that no reply carried. No sidecar content or
 reply content stops the ladder before that outcome: a sidecar that is not
