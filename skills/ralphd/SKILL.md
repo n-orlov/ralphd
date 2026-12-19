@@ -185,6 +185,10 @@ A run parked in `awaiting_input` is answered with `ralphctl answer <run>`; a
 `--note-file <path>` (with `--name <slug>`) on it is recorded as a ruling under
 `rulings/` at every kind of park, the output names it (`rulingFile`), and a note
 that cannot be recorded is refused with the park still held, never dropped.
+An answer that waives every blocking finding of a final review is refused while
+a petition that review was put has no ruling: settle the petitioned task first.
+`ralphctl abort <run>` ends a parked or paused run `aborted`; `resume` still
+applies to it.
 
 A steer that lands well is written like a report, not a wish:
 

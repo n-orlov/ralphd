@@ -4985,7 +4985,10 @@ not slept, the neighbouring rate-limit wait included) instead of a five-second w
 `ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths,
 and still scores a quoted `ENOSPC` as a test failure. A git read that times out in the commit scan
 or a workspace reader takes the same fail-open path as an `OSError`, with one `git.timeout`
-warning naming the command and the sha or range, under the unchanged 30-second bound.
+warning naming the command and the sha or range, under each read's own unchanged bound: 30 seconds
+for the commit scan's git reads and the changed-paths diff (`_workspace_diff_paths`), 10 seconds
+for the head readers (`rev-parse HEAD`), the workspace fingerprint's `ls-files` and the
+clean-tree `status --porcelain` check.
 
 ## 12. Lexical-only pins (v0.17, G.6, #130; first cut)
 

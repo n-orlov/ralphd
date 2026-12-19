@@ -1549,7 +1549,10 @@ the current approach's cure rounds -- and the first match wins, in this order:
    raised at least one blocking finding and none outside the waived clauses,
    and then takes the same edge a `verified` verdict takes (the peer gate for
    review, success for the gate). An unwaived blocking finding goes on to the
-   next step.
+   next step. Waivers cover findings, never a petition: while a petition put
+   to the final review has no CONFIRMED/REFUTED ruling, the stored waivers are
+   withheld for that verdict (event `rejection.waiver_withheld`) and the
+   rejection climbs as an unwaived one (§4.3).
 4. **Park in `awaiting_input`** when a blocking finding is `curable: false`
    (a rejection carrying no structured findings has nothing to cure and counts
    here too), when the reviewer set `raise_operator_gate`, or when the current
@@ -4553,7 +4556,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `workspace_version_mismatch` | `workspaceVersion`, `engineVersion` | v0.20.1 requirement E.3 (#190/#191, task 017): emitted once per process start, from `LoopSupervisor.__init__`, when the workspace's own recorded `__version__` (`src/ralphd/__init__.py` under the workspace, read as text, never imported) differs from the running engine's -- alerted through the same `self.notifier` path an `operator_escalation` pause already uses (D.1/E.5), never a second channel. Silent (no event, no alert) when the workspace's version literal is unreadable/absent or matches exactly |
 | `notification.escalation_undelivered` | `reason` (the escalating pause's own `reason` string, same vocabulary as `operator_escalation` above) | v0.26 requirement A.4 (task 004, #269): an operator-escalation notification (never a `petition_hold` or `verified_unchanged` park's single best-effort one) never reached the notifier after `LoopSupervisor._ESCALATION_DELIVERY_MAX_ATTEMPTS` (3) delivery attempts with bounded backoff between them (§4.6). Each attempt still emits its own honest `notification.sent`/`notification.failed` event (task 009, requirement B.1, #197, unchanged); this is the ADDITIONAL, distinct signal that the escalation itself was never delivered at all, so a reader watching only `notification.failed` cannot mistake a transient blip for a pause nobody was ever told about |
 | `diff_range.unknown` | `workspace`, `message` | PRD v0.42 A.3 (warning level): a confirmation review or phase review was built over a workspace in which no git checkout resolved a head, so its `### Diff range` says the range is unknown rather than printing `None..None`. `workspace` names the workspace |
-| `git.timeout` | `level`, `subcommand`, `command`, `timeoutS`, `ref` | PRD v0.42 C.4 (warning level): A git read the engine takes (the task-boundary commit scan, the head and diff readers of the progress witness) outlived its bound (`timeoutS`, 30 s for the commit scan) and failed open exactly as an unavailable `git` does: `level: "warning"`, `subcommand` (the git subcommand), `command` (`["git", <subcommand>, <its arguments>]` -- the engine's own `-C <workspace>` and `-c safe.directory=` prefixes are not included -- with every URL's userinfo replaced by `***` and every known secret value masked, so a credential-bearing `workspace_push_remote` is never recorded), `timeoutS`, and `ref` (the sha or `base..head` range when the read was about one, else `null`). One event per timed-out read; the run carries on |
+| `git.timeout` | `level`, `subcommand`, `command`, `timeoutS`, `ref` | PRD v0.42 C.4 (warning level): A git read the engine takes (the task-boundary commit scan, the head, diff and fingerprint readers of the progress witness, the clean-tree check) outlived its bound (`timeoutS`: 30 s for the commit scan and the changed-paths diff, 10 s for `rev-parse HEAD`, `ls-files` and `status --porcelain`) and failed open exactly as an unavailable `git` does: `level: "warning"`, `subcommand` (the git subcommand), `command` (`["git", <subcommand>, <its arguments>]` -- the engine's own `-C <workspace>` and `-c safe.directory=` prefixes are not included -- with every URL's userinfo replaced by `***` and every known secret value masked, so a credential-bearing `workspace_push_remote` is never recorded), `timeoutS`, and `ref` (the sha or `base..head` range when the read was about one, else `null`). One event per timed-out read; the run carries on |
 | `phase_gate.due` | `planPhase`, `approach`, `round`, `startHead`, `edge` (only when a `worker -> review` edge sent the exit here, §4.2) | PRD v0.37 requirement B.5/C.1 (#313): a phase before the last became due and its phase review is dispatched; the phase's gate reads `reviewing` from this event until the verdict is applied. Never emitted for the last phase or on a plan without phases |
 | `phase_gate.rejected` | `planPhase`, `approach`, `round`, `judge` (`review` or `verdict_gate`), `blockingFindings` (the blocking-finding count), `taskIds` (the cure tasks inserted), `edge` (only when a `worker -> review` edge sent the exit here) | PRD v0.37 requirement D.4 (#313): a phase review or phase peer rejection took the cure rung -- cure tasks were inserted in that phase, `phases[].rounds` went up by one, one round was counted against the approach, and the gate stays `closed`. A rejection that parks, exhausts the budget or reaches no verdict is not this event |
 | `phase_gate.passed` | `planPhase`, `approach`, `round`, `records`, `nextPhase` | PRD v0.37 requirement C.4 (#313): a `verified` phase review (and, with `peer_verdict_gate` on, a peer approval) set the gate `passed`; `records` are the `artifacts/phase-reviews/` paths just written (the review's two, plus the peer's two) and `nextPhase` is the phase that is now the open one. Never emitted for the last phase |
@@ -7420,7 +7423,9 @@ timestamp and the note) -- bound to the PRD clause, so it survives every replan
 and reaches the review, verdict-gate and planning prompts as an authoritative
 "Operator waivers" section; a finding named in neither `--waive` nor `--accept`
 is accepted. `--cure-rounds K` (default 1; `0` when only `--approaches` is
-given) is the choice: every blocking finding waived passes the verdict; `K >= 1`
+given) is the choice: every blocking finding waived passes the verdict, except
+that a final review's answer waiving every finding is refused (`409`, the park
+left held) while a petition the review was put still has no ruling (§4.3); `K >= 1`
 adds K cure rounds to the current approach and cures the accepted findings now;
 `0` archives the approach and replans the next one over the current tree.
 `--approaches +N` with `--cure-rounds 0` grants N approaches first, for a run
@@ -7461,8 +7466,8 @@ it never touches stdin, and combining it with a message, `--file`, `--name` or
 `--now` is a usage error rather than a send.
 
 **`amend` is a different kind of write than everything else in this table.**
-Every other control verb calls the engine's HTTP API; `amend` never does — it
-writes, from the host process, directly into `config_root(run_id)` (the
+Every other control verb writes through the engine's HTTP API; `amend` writes
+its record from the host process, directly into `config_root(run_id)` (the
 directory `start`/`resume` bind-mount `:ro` as `/config`), the exact same path
 `job.yaml`/`prd.md` already occupy. That is deliberate: review re-derives its
 verdict from the PRD every pass and is outside `STEERING_ACTIONABLE_PHASES`
@@ -7472,7 +7477,14 @@ the one channel that can still change the verdict, and it has to be one the
 run itself cannot forge (§13.4). Storage is `config_root(run_id)/amendments/
 NNN-<task-id>.md`, `NNN` assigned by `ralphctl amend` itself; `--list` has no
 live half at all (there is nothing an engine could say that disagrees with
-the file on disk) and always reads that directory directly.
+the file on disk) and always reads that directory directly. The engine API is
+consulted only around that write, never in place of it: `--status` and
+`--reopen` ask `GET /tasks/<task>/status-ruling` for the task's authoritative
+status when the host cannot read the task record (a live run holds it), and
+`--reopen` then posts `POST /reopen` so a parked run applies the ruling at
+once -- a matching reopen releases the `dead_end` or `petition_hold` park its
+task caused without a separate `answer`. An engine that cannot be reached
+leaves the ruling recorded; it is applied at the next step boundary or start.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated
 `infraWait`, sitting out an LLM-endpoint outage on an escalating backoff. It

@@ -1061,6 +1061,11 @@ The first matching rule wins.
 2. **Every blocking finding waived**: each blocking finding's `clause` falls under
    a stored waiver (`<run_root>/waivers/`). The rejection is treated as verified
    and takes the verified edge (the peer gate for review, success for the gate).
+   Waivers cover findings, never a petition: while a petition put to the final
+   review has no CONFIRMED/REFUTED ruling, review's contract ladder refuses the
+   verdict, and once its re-asks are spent the stored waivers are withheld for
+   that verdict (`rejection.waiver_withheld`) and the rejection climbs as an
+   unwaived one (v0.42 B.1).
 3. **Park** in `awaiting_input` when a blocking finding is `curable: false` (a
    rejection with no structured findings counts too), the reviewer set
    `raise_operator_gate: true`, or the current approach's cure rounds are spent.
@@ -1083,7 +1088,10 @@ against its PRD clause in `<run-root>/waivers/`, listed as an authoritative
 accepted, and the operator chooses K cure rounds (default 1, added to the current
 approach, curing now) or `--cure-rounds 0` (archive and replan the next approach
 over the current tree; `--approaches +N` grants approaches when none is left).
-Every blocking finding waived passes the verdict. `K >= 1` is refused for an
+Every blocking finding waived passes the verdict, except that a final review's
+answer waiving every finding is refused, with the park left held, while a
+petition the review was put has no ruling (`inputQuestion.unruledPetitions`;
+`amend --waive|--status|--reopen` on the petitioned task settles it first). `K >= 1` is refused for an
 accepted `curable: false` finding. `ralphctl rule <run> --file <ruling.md>`
 records a ruling at any time: rulings are keyed to the rejection signature, so
 they survive a replan, and they reach review, verify and planning, but a ruling
@@ -1829,8 +1837,8 @@ task is unfinished (`_terminal_success_blockers`). The run then defers once to
 | Mechanism | Authority and behavior |
 |---|---|
 | Steering | Requests work or plan/context changes. Applied steering informs review, but does not itself waive an obligation. |
-| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (only an answer does); it buys no re-park and bounds nothing on the rejection ladder. |
-| Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Three kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
+| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (an answer, the input timeout, a matching `amend --reopen` or an `abort` does); it buys no re-park and bounds nothing on the rejection ladder. |
+| Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Four kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary; `--reopen --file` (v0.42 B.3) returns a `failed` or `petitioned` task to `pending` with the ruling as its replacement criteria, its attempts and fingerprint reset, refuses any other status by name, and is applied at once through `POST /reopen`, which releases the `dead_end` or `petition_hold` park the task caused. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
 | Impossibility petition | Worker declares an obligation impossible with a type and evidence. The engine files it in the run-scope `petitions.md`, never in the workspace (pre-committed workspace `artifacts/reports/*-petitions.md` files are still read), and refuses a duplicate or an out-of-vocabulary type. Independent adjudication must decide it. The types are `environmental`, `temporal`, `contradictory-clauses`, `external`, and `self-referential`. When the PRD declares a petition protocol, validation exhaustion files one too and moves the task to `petitioned` instead of `failed`. |
 | Confirmed petition | Removes the adjudicated obligation from the blocking set and settles the matching `petitioned` task in place: the task keeps the status `petitioned` and its dependents keep their edge to it. A confirmed petition is one of the three sources that settle a `petitioned` task for its dependents and for plan completion (see the task graph section). It is persisted across approaches and episodes with MAC-backed integrity records. |
 | Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts one `review-cure` task. That task's criteria come from the remedy's `Done when:`/`Cured when:` marker, and a remedy without one is refused on the review contract ladder. A `form` remedy also moves the task to `failed`, records the remedy as debt and inserts no task; REFUTED never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
