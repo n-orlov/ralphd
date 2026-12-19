@@ -313,3 +313,35 @@ def test_a_reopen_of_the_held_petitioned_task_releases_the_park_without_an_answe
     assert [e["outcome"] for e in answered] == ["petition_hold_released"]
     # a second ring decides nothing: the reopen is applied once
     assert sup.apply_operator_reopen_rulings() == []
+
+
+def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
+        tmp_path):
+    """v0.42 B.2: `amend --waive`, `amend --status validated|skipped`,
+    `amend --reopen`, then a bare `answer` -- in the question text (which is
+    also the notification body) and in the park's log line."""
+    sup = _supervisor(tmp_path)
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_judge([])], "worker": [_no_task_worker]}))
+    sent: list[str] = []
+    sup.notifier = sent.append
+    snapshot = _run_to_park(sup, runner)
+    run_id = sup.cfg.run_id
+    assert "--reopen --file" in sent[0], sent[0]    # the held-plan notice too
+    events = [json.loads(x) for x in
+              (sup.run.root / "events.jsonl").read_text().splitlines()
+              if x.strip()]
+    log = next(e["message"] for e in events
+               if e.get("type") == "log"
+               and "petition hold on" in e.get("message", ""))
+
+    for where, text in (("question", snapshot["inputQuestion"]["text"]),
+                        ("notification", next(m for m in sent if "parked in awaiting_input" in m)),
+                        ("log", log)):
+        positions = [text.find(needle) for needle in (
+            f"ralphctl amend {run_id} --waive",
+            "--status validated|skipped",
+            "--reopen --file",
+            f"bare `ralphctl answer {run_id}`")]
+        assert -1 not in positions, (where, positions, text)
+        assert positions == sorted(positions), (where, positions)

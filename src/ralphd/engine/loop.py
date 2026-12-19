@@ -2077,8 +2077,10 @@ class LoopSupervisor:
                 "this run is parked on a held petitioned task; answer it "
                 f"with `ralphctl amend {self.cfg.run_id} <task> --waive "
                 f"<reason>` or `ralphctl amend {self.cfg.run_id} <task> "
-                "--status validated|skipped <reason>`, then "
-                f"`ralphctl answer {self.cfg.run_id}` with no options")
+                "--status validated|skipped <reason>` or "
+                f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
+                f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}` "
+                "with no options")
         record = {"outcome": "petition_hold_released",
                   "kind": state.PETITION_HOLD_KIND,
                   "approach": question.get("approach"),
@@ -10700,9 +10702,11 @@ class LoopSupervisor:
             f"  (waive the petitioned task; its dependents are unblocked)",
             f"  ralphctl amend {run_id} {first} --status validated|skipped "
             "<reason>  (rule the task's status)",
-            f"then run `ralphctl answer {run_id}` so the run re-reads the "
-            "plan. A ruling recorded with `ralphctl rule` does not answer "
-            "this park.",
+            f"  ralphctl amend {run_id} {first} --reopen --file <ruling>"
+            "  (replace its criteria and move it back to pending)",
+            f"then run a bare `ralphctl answer {run_id}` (no options) so "
+            "the run re-reads the plan. A ruling recorded with `ralphctl "
+            "rule` does not answer this park.",
         ]
         return "\n".join(lines)
 
@@ -10747,8 +10751,11 @@ class LoopSupervisor:
         self.run.emit("log", message=(
             f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
             f"(petition hold on {', '.join(held_task_ids)}); apply "
-            f"`ralphctl amend {self.cfg.run_id} ...` then `ralphctl answer "
-            f"{self.cfg.run_id}`"))
+            f"`ralphctl amend {self.cfg.run_id} --waive <task> <reason>`, "
+            f"`ralphctl amend {self.cfg.run_id} <task> --status "
+            "validated|skipped <reason>` or "
+            f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
+            f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}`"))
         if self.notifier is not None:
             self._notify_input_event(
                 f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
@@ -20127,8 +20134,11 @@ class LoopSupervisor:
             "The engine runs one adjudication episode on it now (v0.38 "
             "A.4); if that does not settle the hold, the run parks "
             "awaiting_input with a petition_hold question, left by "
-            f"`ralphctl amend {self.cfg.run_id} --waive <task> <reason>` "
-            f"(or `--status validated|skipped`) then `ralphctl answer "
+            f"`ralphctl amend {self.cfg.run_id} --waive <task> <reason>`, "
+            f"`ralphctl amend {self.cfg.run_id} <task> --status "
+            "validated|skipped <reason>` or "
+            f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
+            f"<ruling>`, then a bare `ralphctl answer "
             f"{self.cfg.run_id}`. To answer the petition yourself first, "
             "record a "
             f"ruling (`ralphctl rule {self.cfg.run_id} --file <ruling.md> "
@@ -20809,12 +20819,19 @@ class LoopSupervisor:
         a pass that parks on them does not park again after the answer."""
         seen = self._dead_end_seen_exhausted()
         fresh = []
-        for t in tasks_doc.get("tasks") or []:
+        all_tasks = tasks_doc.get("tasks") or []
+        for t in all_tasks:
             if (isinstance(t, dict) and t.get("id") not in (None, "")
                     and t.get("status") == "failed"
                     and t.get("failureKind")
                     == TASK_FAILURE_VALIDATION_EXHAUSTED
-                    and (self._approach, str(t["id"])) not in seen):
+                    and (self._approach, str(t["id"])) not in seen
+                    # v0.42 B.2: a failed donor whose REFUTED petition
+                    # already has a live remedy cure is being worked, not
+                    # a dead end; it is not marked seen, so it is detected
+                    # when the cure chain itself dies.
+                    and not petitions.failed_task_covered_by_remedy(
+                        t, all_tasks)):
                 fresh.append(str(t["id"]))
         for tid in fresh:
             seen.add((self._approach, tid))

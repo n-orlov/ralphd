@@ -134,7 +134,13 @@ Review adjudicates every open petition as part of its verdict:
   overlong `cured_when` already gets — and re-asked rather than silently
   truncated. Every dependent of the `petitioned` task the refutation
   just failed is re-pointed onto that task, so the refutation leaves no
-  doomed remainder. A `form` remedy — one that changes no deliverable, only
+  doomed remainder, and the failed task is not itself a dead end while a
+  live remedy cure covers it. A remedy cure that is petitioned in its turn
+  is adjudicated like any petition: REFUTED with another `substance`
+  remedy, it gets the next remedy cure through the same path (an
+  obligation that opens on a different task id is a different obligation,
+  however much text it shares), and only an adjudication that leaves the
+  hold unchanged parks the run. A `form` remedy — one that changes no deliverable, only
   how one is produced — is advice and needs no marker: it fails the
   `petitioned` task like a `substance` remedy does, becomes a debt row, and
   builds no cure task. A REFUTED petition never validates a task; only an

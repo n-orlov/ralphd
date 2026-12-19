@@ -578,3 +578,176 @@ def test_the_exhaustion_flow_runs_the_same_with_and_without_a_repository(
     assert [e["type"] for e in without[0]] == [e["type"] for e in with_git[0]]
     assert without[0] == with_git[0], "the same events"
     assert without[1] == with_git[1], "the same tasks.json"
+
+
+# ---------------------------------------------------------------------------
+# v0.42 B.2: a petitioned remedy cure, refuted with another substance remedy,
+# gets the next remedy cure -- the run does not park.
+# ---------------------------------------------------------------------------
+
+REMEDY_TITLE = "make the impossible thing work"
+FIRST_OBLIGATION = f"Task 001: {REMEDY_TITLE}"
+PETITION_CONTRACT = """# PRD v0-test
+
+## Petition protocol
+
+A task whose criteria cannot be satisfied as written files a petition per
+`docs/petition-format.md`; an exhausted task routes to `petitioned`.
+"""
+
+
+def _seed_petition_run(sup) -> None:
+    (sup.run.root / "prd.md").write_text(PETITION_CONTRACT)
+    reports = sup.workspace / "artifacts" / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "test-petitions.md").write_text(
+        "# Test wave petitions\n\n"
+        f"## Petition: {FIRST_OBLIGATION}\n\n"
+        f"**Obligation**: {FIRST_OBLIGATION}\n"
+        "**Type**: self-referential\n"
+        "**Evidence**: criterion 2 names its own not-yet-existing sha\n")
+
+
+def _refute(obligation: str, remedy: str, **extra):
+    def step(sup, prompt=""):
+        return _ok("adjudicating\n" + json.dumps({
+            "verdict": "adjudicated",
+            "petition_adjudications": [{
+                "obligation": obligation, "adjudication": "REFUTED",
+                "remedy": remedy, **extra}]}))
+    return step
+
+
+def _verifier_rejecting(*rejected_ids):
+    """Rejects the named tasks every time and verifies any other."""
+    def step(sup, prompt=""):
+        claimed = [t["id"] for t in sup.run.read_tasks()["tasks"]
+                   if t.get("status") == "awaiting-validation"]
+        if claimed[0] in rejected_ids:
+            return _ok({"task_id": claimed[0], "verdict": "rejected",
+                        "reason": "criterion 2 still does not hold"})
+        return _ok({"task_id": claimed[0], "verdict": "verified"})
+    return step
+
+
+def _remedy_chain_supervisor(tmp_path: Path):
+    plan = [
+        _task("001", "petitioned", title=REMEDY_TITLE,
+              successCriteria="criterion 2 holds"),
+        _task("002", dependsOn=["001"], title="build on it"),
+        _task("003", dependsOn=["001"], title="also build on it"),
+    ]
+    sup = _supervisor(tmp_path, plan, vigilant=True, max_approaches=1)
+    _seed_petition_run(sup)
+    return sup
+
+
+def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cure(
+        tmp_path):
+    """Reproducer for the B.2 defect. The refuted petition's remedy cure fails
+    verify three times and is petitioned in its turn; ONE prompt adjudication
+    refutes that petition with another substance remedy. The engine inserts the
+    next remedy cure through the one existing path and the run does not park:
+    before the fix gate 6 of `refuted_remedy_cure_findings` read the first
+    cure's `remedyFor` (the original obligation, a substring of the cure's own
+    petition obligation) as the next cure already existing, declined it, and
+    left the petitioned-then-failed cure with nothing to do but park."""
+    sup = _remedy_chain_supervisor(tmp_path)
+    first_cure_obligation = f"Task cure-01-01: {FIRST_OBLIGATION}"
+    refute_first = _refute(
+        FIRST_OBLIGATION, "Write the migration. Done when: the migration runs.")
+    refute_cure = _refute(
+        first_cure_obligation,
+        "Run it against fixtures. Done when: the fixture run is green.")
+
+    def judge(sup, prompt=""):
+        # one prompt adjudication of the cure's own petition, once it is open
+        return (refute_cure if first_cure_obligation in prompt
+                else refute_first)(sup, prompt)
+
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [judge],
+        "worker": [_completing_worker],
+        "verify": [_verifier_rejecting("cure-01-01")],
+        "resolver": [_escalate]}))
+    snapshot = _park_recorder(sup)
+    try:
+        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    except _Parked:
+        pass
+
+    tasks = _tasks(sup)
+    cures = {tid: t for tid, t in tasks.items() if t.get("remedyFor")}
+    assert sorted(cures) == ["cure-01-01", "cure-01-01-2"], (
+        sorted(tasks), snapshot.get("inputQuestion"))
+    assert cures["cure-01-01-2"]["remedyFor"] == first_cure_obligation
+    assert cures["cure-01-01-2"]["successCriteria"] == (
+        "the fixture run is green")
+    assert len(_events(sup, "petition.remedy_task_inserted")) == 2
+    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
+
+
+def _run_chain_to_the_end(sup, judge, verifier=None):
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [judge], "worker": [_completing_worker],
+        "verify": [verifier or _verifier_rejecting("cure-01-01")],
+        "resolver": [_escalate]}))
+    snapshot = _park_recorder(sup)
+    try:
+        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    except _Parked:
+        pass
+    return runner, snapshot
+
+
+def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
+        tmp_path):
+    """The REFUTED petition fails its task and inserts the one remedy cure;
+    the failed donor is `validation-exhausted`, but a live cure covers it, so
+    the resolver is not dispatched and nothing parks while the cure is worked."""
+    sup = _remedy_chain_supervisor(tmp_path)
+    runner, snapshot = _run_chain_to_the_end(
+        sup, _refute(FIRST_OBLIGATION,
+                     "Write the migration. Done when: the migration runs."),
+        verifier=_verifier_rejecting())
+
+    tasks = _tasks(sup)
+    assert tasks["001"]["status"] == "failed"
+    assert tasks["001"]["failureKind"] == "validation-exhausted"
+    assert [t for t in tasks if tasks[t].get("remedyFor")] == ["cure-01-01"]
+    assert tasks["002"]["dependsOn"] == ["cure-01-01"]
+    assert len(_events(sup, "petition.remedy_task_inserted")) == 1
+    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
+    assert "resolver" not in runner.phases_seen
+    assert not _events(sup, "dead_end.detected")
+
+
+@pytest.mark.parametrize("how, adjudication, parked_as", [
+    ("unmatched", {"obligation": "Task 099: some other thing",
+                   "remedy": "Do it. Done when: it is done."},
+     "petition_hold"),
+    ("form", {"obligation": FIRST_OBLIGATION, "remedy_type": "form",
+              "remedy": "Say it in the commit message."}, "dead_end"),
+    ("no-remedy", {"obligation": FIRST_OBLIGATION}, "dead_end"),
+])
+def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
+        tmp_path, how, adjudication, parked_as):
+    """B.2 keeps today's outcomes for the three shapes that earn no remedy
+    cure: an obligation matching no filed petition leaves the hold unchanged
+    (park `petition_hold`), and a form or absent remedy fails the task with no
+    cure, so the uncovered donor is the dead end that parks the run."""
+    sup = _remedy_chain_supervisor(tmp_path)
+
+    def judge(sup, prompt=""):
+        return _ok("adjudicating\n" + json.dumps({
+            "verdict": "adjudicated", "petition_adjudications": [
+                {"adjudication": "REFUTED", **adjudication}]}))
+
+    _, snapshot = _run_chain_to_the_end(sup, judge)
+
+    tasks = _tasks(sup)
+    assert not [t for t in tasks.values() if t.get("remedyFor")], how
+    assert snapshot["inputQuestion"]["kind"] == parked_as, snapshot
+    assert tasks["001"]["status"] == (
+        "petitioned" if how == "unmatched" else "failed")
+    assert not _events(sup, "petition.remedy_task_inserted")
