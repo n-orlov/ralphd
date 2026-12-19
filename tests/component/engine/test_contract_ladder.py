@@ -54,7 +54,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import findings, petitions, state, transitions
+from ralphd.engine import contract_enforcement, findings, petitions, state, transitions
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
@@ -2201,6 +2201,196 @@ def test_a_final_gate_reask_after_a_replaced_sidecar_is_repaired_by_the_next_unc
     asyncio.run(sup._step_verdict_gate())
 
     assert len(writes) == 2
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+# -- A.1.2 (cure-01-01-8 retry): every check of an accepting validation judges
+# ONE read of the sidecar, and that read's list is the one cure selection gets --
+# A file put in place after that read -- after the ladder returned, after every
+# read the ladder makes, or between a failed validation and the re-ask -- never
+# reaches a cure: only the list a repair reply carried and read-back validated.
+
+_REPAIRED = "CSV rows preserve source order"
+_SUBSTITUTED = "CSV rows sort by name"
+
+
+def _repair_reply(cured_when=_REPAIRED) -> str:
+    return json.dumps({"verdict": "rejected", "reason": "A is not met",
+                       "findings": [_gate_finding(cured_when=cured_when)]})
+
+
+_SCHEMA_VALID_SUBSTITUTES = pytest.mark.parametrize("substitute", [
+    [_gate_finding(cured_when=_SUBSTITUTED)],
+    [_gate_finding(clause="requirement B", evidence="B is not met",
+                   cured_when=_SUBSTITUTED)],
+    [_gate_finding(cured_when=_REPAIRED),
+     _gate_finding(clause="requirement C", cured_when=_SUBSTITUTED)],
+], ids=["other-criterion", "other-finding", "appended-finding"])
+
+
+def _replace_gate_sidecar_after_the_ladder_returns(monkeypatch, sup, substitute):
+    # the verifier's probe: the file changes once the ladder has accepted a
+    # reply, before the engine takes the list it accepted
+    path = sup.run.verdict_gate_findings_json_file
+    enforce = contract_enforcement.enforce_contract
+    swaps: list[int] = []
+
+    def enforce_then_replace(*args, **kwargs):
+        outcome = enforce(*args, **kwargs)
+        atomic_write_json(path, substitute)
+        swaps.append(1)
+        return outcome
+
+    monkeypatch.setattr(contract_enforcement, "enforce_contract",
+                        enforce_then_replace)
+    return swaps
+
+
+def _replace_gate_sidecar_after_reads(monkeypatch, sup, substitute, *, first_only):
+    # the file changes right after the engine reads it (every read, or only the
+    # first one): a check that reads it a second time sees the substitute
+    path = sup.run.verdict_gate_findings_json_file
+    read = findings.read_findings_json
+    swaps: list[int] = []
+
+    def read_then_replace(target):
+        items = read(target)
+        if Path(target) == path and not (first_only and swaps):
+            atomic_write_json(path, substitute)
+            swaps.append(1)
+        return items
+
+    monkeypatch.setattr(findings, "read_findings_json", read_then_replace)
+    return swaps
+
+
+def _gate_reasks(sup, scope, asked) -> list[str]:
+    return list(asked) if scope == "phase" else sup.runner.prompts[1:]
+
+
+def _scope_sup(tmp_path, scope, sidecar, reasks):
+    if scope == "phase":
+        sup, asked = _phase_gate_sup(tmp_path, sidecar, reasks)
+        return sup, asked, (lambda: sup._run_phase_review("one"))
+    sup = _final_gate_sup(tmp_path, sidecar, reasks)
+    sup.cfg.cure_pass_ceiling = 3
+    return sup, [], sup._step_verdict_gate
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_SCHEMA_VALID_SUBSTITUTES
+def test_a_gate_cure_ignores_a_sidecar_replaced_after_the_ladder_accepted_the_repair(
+        tmp_path, monkeypatch, scope, substitute):
+    sup, _asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_repair_reply()])
+    swaps = _replace_gate_sidecar_after_the_ladder_returns(
+        monkeypatch, sup, substitute)
+
+    asyncio.run(execute())
+
+    assert swaps
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_SCHEMA_VALID_SUBSTITUTES
+def test_a_gate_cure_ignores_a_sidecar_replaced_after_every_read_the_ladder_makes(
+        tmp_path, monkeypatch, scope, substitute):
+    # after read-back: the read that validated the repair is followed at once
+    # by a valid substitute, as is every other read
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_repair_reply()])
+    swaps = _replace_gate_sidecar_after_reads(
+        monkeypatch, sup, substitute, first_only=False)
+
+    asyncio.run(execute())
+
+    assert swaps
+    reasks = _gate_reasks(sup, scope, asked)
+    assert len(reasks) == 1 and "`findings` key" in reasks[0]
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_SCHEMA_VALID_SUBSTITUTES
+def test_a_valid_sidecar_put_in_after_a_failed_validation_does_not_repair_the_channel(
+        tmp_path, monkeypatch, scope, substitute):
+    # before any repair: the invalid sidecar is read once, then replaced by a
+    # valid list no reply carried; the ladder still asks for the findings
+    # and only the reply's list supplies the cure
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_repair_reply()])
+    swaps = _replace_gate_sidecar_after_reads(
+        monkeypatch, sup, substitute, first_only=True)
+
+    asyncio.run(execute())
+
+    assert swaps == [1]
+    reasks = _gate_reasks(sup, scope, asked)
+    assert len(reasks) == 1 and "`findings` key" in reasks[0]
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_SCHEMA_VALID_SUBSTITUTES
+def test_a_valid_sidecar_put_in_after_a_failed_validation_exhausts_without_a_repair(
+        tmp_path, monkeypatch, scope, substitute):
+    # no reply ever carries findings: the substitute on disk repairs nothing,
+    # the re-asks are spent, and the existing exhaustion outcome follows with
+    # no cure and no pass
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_REJECTED])
+    swaps = _replace_gate_sidecar_after_reads(
+        monkeypatch, sup, substitute, first_only=True)
+
+    asyncio.run(execute())
+
+    assert swaps == [1]
+    assert len(_gate_reasks(sup, scope, asked)) >= 2
+    assert len(_faults(sup.run.root)) == 1
+    assert _gate_cures(sup) == []
+    assert not sup.run.read_status().get("gateCurePasses")
+    assert not _events_of(sup, "approach.gate_cure_pass")
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+def test_a_gate_cure_from_an_unreplaced_repair_still_uses_the_reply_list(
+        tmp_path, scope):
+    # control: nothing touches the file, the read-back is unchanged, and the
+    # same reply's criterion is the cure
+    sup, asked, execute = _scope_sup(
+        tmp_path, scope, [_without_cured_when()], [_repair_reply()])
+
+    asyncio.run(execute())
+
+    assert len(_gate_reasks(sup, scope, asked)) == 1
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == [_REPAIRED]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+def test_a_gate_cure_from_a_first_reply_judged_on_one_read_ignores_every_later_one(
+        tmp_path, monkeypatch, scope):
+    # control with no re-ask: the first validation's own read is the list the
+    # cure comes from, whatever is written after it
+    sup, asked, execute = _scope_sup(tmp_path, scope, [_gate_finding()], [])
+    swaps = _replace_gate_sidecar_after_reads(
+        monkeypatch, sup, [_gate_finding(cured_when=_SUBSTITUTED)],
+        first_only=False)
+
+    asyncio.run(execute())
+
+    assert swaps
+    assert _gate_reasks(sup, scope, asked) == []
     assert _faults(sup.run.root) == []
     assert _gate_cures(sup) == ["requirement A is met"]
     assert sup.run.read_status()["gateCurePasses"] == {"1": 1}

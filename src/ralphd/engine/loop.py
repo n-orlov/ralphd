@@ -12354,9 +12354,11 @@ class LoopSupervisor:
         except ValueError:
             return None
 
-    def _gate_findings_cured_when_errors(self) -> list[str]:
+    def _gate_findings_cured_when_errors(
+            self, readback: object = _GATE_READBACK_UNSET) -> list[str]:
         """The gate sidecar's `cured_when` contract errors, read fresh from
-        disk: the same business rule (`transitions.review_cured_when_errors`)
+        disk unless `readback` (a `_gate_findings_readable` result the caller
+        already took) is given: the same business rule (`transitions.review_cured_when_errors`)
         review's ladder holds its own curable findings to.
 
         A `cured_when` that is not a string at all (`null`, a number) also
@@ -12365,7 +12367,8 @@ class LoopSupervisor:
         fails, the rule is applied to the sidecar's raw entries instead: a
         curable blocking finding whose `cured_when` is unusable in any form
         is refused and re-asked, never silently dropped with its file."""
-        items = self._gate_findings_readable()
+        items = (self._gate_findings_readable()
+                 if readback is _GATE_READBACK_UNSET else readback)
         if items is None:
             items = self._gate_findings_raw_entries()
         return transitions.review_cured_when_errors(items)
@@ -13141,29 +13144,47 @@ class LoopSupervisor:
             # the interpreter's digit limit, nesting past its recursion
             # limit): an invalid reply, which the ladder below re-asks
             parsed = None
+        # PRD A.1.2: once a validation has found the findings sidecar
+        # invalid, the channel stays open until a re-ask reply carries a
+        # complete corrected findings list that the engine validated and
+        # wrote, and the file on disk reads back as exactly that list --
+        # whatever verdict a later reply claims, and whatever else happens to
+        # the file meanwhile (a valid file put in its place repairs nothing).
+        channel = {"open": False, "received": []}
+        # The list the validation that accepted the reply read back: the one
+        # read every check of that validation judged, never a later re-read.
+        validated: dict = {"items": _GATE_READBACK_UNSET}
+
+        def validate(payload: dict) -> list[str]:
+            validated["items"] = _GATE_READBACK_UNSET
+            errors = transitions.verdict_gate_report_errors(payload)
+            if errors:
+                return errors
+            readback = self._gate_findings_readable()
+            errors = self._gate_sidecar_errors(
+                payload, channel=channel, readback=readback)
+            if errors:
+                channel["open"] = True
+            else:
+                validated["items"] = copy.deepcopy(readback)
+            return errors
+
         if isinstance(parsed, dict) and not contracts.validate_payload("verdict_gate", parsed):
-            if not (transitions.verdict_gate_report_errors(parsed)
-                    or self._gate_sidecar_errors(parsed)):
+            if not validate(parsed):
                 approved = parsed.get("verdict") == "verified"
-                self._gate_validated_findings = self._gate_findings_readable()
+                self._gate_validated_findings = validated["items"]
                 return approved, parsed, None
 
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
         replies: list[str] = []
-        # PRD A.1.2: once the findings sidecar has been re-asked over, the
-        # channel stays open until a re-ask reply carries a complete
-        # corrected findings list that the engine validated and wrote, and
-        # the file on disk still reads back valid -- whatever verdict a later
-        # reply claims, and whatever else happens to the file meanwhile.
-        channel = {"open": False, "received": []}
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            if (self._gate_findings_cured_when_errors()
-                    or self._gate_channel_errors(channel)):
+            if (self._gate_channel_errors(channel)
+                    or self._gate_findings_cured_when_errors()):
                 channel["open"] = True
                 channel["received"] = []
                 coro = self._ask_gate_findings_fix(
@@ -13183,22 +13204,32 @@ class LoopSupervisor:
             "verdict_gate", respond,
             max_retries=self.cfg.contract_retry_max,
             state=self.run,
-            extra_validate=lambda payload: (
-                transitions.verdict_gate_report_errors(payload)
-                or self._gate_sidecar_errors(payload, channel=channel)),
+            extra_validate=validate,
         )
         if not enforcement.ok:
-            self._gate_channel_unrepaired = bool(
-                self._gate_channel_errors(channel))
+            if channel["open"]:
+                readback = self._gate_findings_readable()
+                self._gate_channel_unrepaired = bool(
+                    self._gate_channel_errors(channel, readback=readback))
+                if not self._gate_channel_unrepaired:
+                    # repaired, though no verdict line was: the list judged
+                    # repaired is the one any later reading gets
+                    self._gate_validated_findings = copy.deepcopy(readback)
             all_empty = all(not r.strip() for r in replies)
             return False, None, "empty_reply" if all_empty else None
         payload = enforcement.payload
         approved = payload.get("verdict") == "verified"
-        self._gate_validated_findings = self._gate_findings_readable()
+        # PRD A.1.2: never a re-read here -- the file may have been replaced
+        # since the validation that accepted this reply read it.
+        items = validated["items"]
+        self._gate_validated_findings = (
+            None if items is _GATE_READBACK_UNSET else items)
         return approved, payload, None
 
     def _gate_sidecar_errors(self, payload: dict, *,
-                             channel: dict | None = None) -> list[str]:
+                             channel: dict | None = None,
+                             readback: object = _GATE_READBACK_UNSET,
+                             ) -> list[str]:
         """A `rejected` gate claim whose findings sidecar carries a curable
         blocking finding with a missing or unusable `cured_when` is a
         contract violation: the sidecar is read fresh on every attempt. A
@@ -13206,24 +13237,32 @@ class LoopSupervisor:
         unless the ladder has already re-asked over the sidecar (`channel`
         open, `_gate_channel_errors`): then no verdict, `verified` included,
         satisfies the contract until the corrected channel was received and
-        validated."""
-        channel_errors = self._gate_channel_errors(channel)
+        validated. `readback`, when given, is the one sidecar read every
+        check here judges (`_gate_channel_errors`)."""
+        if readback is _GATE_READBACK_UNSET:
+            readback = self._gate_findings_readable()
+        channel_errors = self._gate_channel_errors(channel, readback=readback)
         if channel_errors:
             return channel_errors
         if payload.get("verdict") != "rejected":
             return []
-        return self._gate_findings_cured_when_errors()
+        return self._gate_findings_cured_when_errors(readback)
 
-    def _gate_channel_errors(self, channel: dict | None) -> list[str]:
+    def _gate_channel_errors(self, channel: dict | None, *,
+                             readback: object = _GATE_READBACK_UNSET,
+                             ) -> list[str]:
         """PRD A.1.2: why a gate findings channel the ladder re-asked over
         is not yet repaired; `[]` when it was never re-asked over, or when
         the latest sidecar re-ask's reply carried a complete findings list
         the engine validated and wrote (`_ask_gate_findings_fix`'s
         `received`) AND the sidecar reads back schema-valid with every
         curable blocking finding carrying a usable `cured_when`. An absent
-        or unreadable file is never a repaired channel."""
+        or unreadable file is never a repaired channel. `readback`, when
+        given, is the sidecar read to judge instead of reading it again."""
         if not channel or not channel.get("open"):
             return []
+        if readback is _GATE_READBACK_UNSET:
+            readback = self._gate_findings_readable()
         errors: list[str] = []
         if not channel.get("received"):
             errors.append(
@@ -13231,7 +13270,6 @@ class LoopSupervisor:
                 "carried no complete corrected findings list: reply with "
                 "the corrected verdict payload plus a `findings` key "
                 "holding every finding")
-        readback = self._gate_findings_readable()
         if readback is None:
             errors.append(
                 "the findings sidecar (verdict-gate-findings.json) is "
@@ -13245,7 +13283,7 @@ class LoopSupervisor:
                 "hold the corrected findings list the reply carried: reply "
                 "with the corrected verdict payload plus a `findings` key "
                 "holding every finding")
-        return errors + self._gate_findings_cured_when_errors()
+        return errors + self._gate_findings_cured_when_errors(readback)
 
     def _record_gate_approach_verdict(self, approach: int, approved: bool,
                                       payload: dict | None) -> None:
