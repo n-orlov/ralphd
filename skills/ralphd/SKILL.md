@@ -181,6 +181,11 @@ write emits a `plan.external_edit_refused` event (in the run's `events.jsonl`)
 naming `steer` and `amend --reopen`, then restores the file -- whatever the
 edit left in it, including text that does not parse or is not shaped like a plan.
 
+A run parked in `awaiting_input` is answered with `ralphctl answer <run>`; a
+`--note-file <path>` (with `--name <slug>`) on it is recorded as a ruling under
+`rulings/` at every kind of park, the output names it (`rulingFile`), and a note
+that cannot be recorded is refused with the park still held, never dropped.
+
 A steer that lands well is written like a report, not a wish:
 
 - **Cite evidence.** Exact times, shas, event names, file paths. The run can
@@ -238,6 +243,9 @@ ralphctl abort <run>            # terminate the job
 ralphctl stop <run> --force     # stop refuses while the job is running
 ralphctl rm <run> --force       # rm refuses while the container still exists
 ```
+
+One `abort` is enough for a run parked in `awaiting_input` or paused: the run
+ends `aborted` without another dispatch, and the park or pause is not re-entered.
 
 An aborted or stopped run can still be continued with `resume`. **`rm` cannot be
 undone:** it deletes the run's registry and config dirs (history, tasks, notes,

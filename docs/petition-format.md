@@ -100,7 +100,12 @@ requirement demanded the petition in the first place, not as a free pass.
 
 ## Adjudication
 
-Review adjudicates every open petition as part of its verdict:
+Review adjudicates every open petition as part of its verdict. A plan whose only remaining
+blockers are petitioned tasks nobody has ruled on goes to the final review all the same, and
+review's `verified` is refused on its contract ladder, whatever else it waives, until
+`petition_adjudications` carries a CONFIRMED or REFUTED entry for every petition it was put. A
+ruling that fails the response contract (a `substance` remedy with no `Done when:`/`Cured when:`
+marker, for one) settles nothing: the petition stays outstanding:
 
 - **CONFIRMED** converts that obligation into a disclosed residual for the
   remainder of the run — every later approach inherits the adjudication and

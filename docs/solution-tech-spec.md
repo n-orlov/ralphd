@@ -692,6 +692,14 @@ restructures and never relaxes: it may not change a `successCriteria`, set a tas
 `validated`, `completed`, `done` or `in-progress` (or any status but through `skip`), `skip` a task that no insert in the same edit
 `supersedes`, or leave a skipped task's dependent un-re-pointed.
 
+The resolver is also shown, per task of the dead end, the latest operator replacement
+amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach,
+and its prompt says a ruling is authority, not a question (v0.42 B.6). The engine checks that every
+successor that names such a task in `supersedes`, and every dependent re-pointed off it, carries
+the ruling's text in full in its `successCriteria`, and records the ruling's identity under
+`amendments` on `dead_end.resolved`. The reply schema is unchanged and the check decides no
+task's status.
+
 The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
 on a copy of the task table (the four refusals, the closed operation set, ids that
 continue the plan's numbering as numbers, intact dependencies) and, when clean, applied by
@@ -711,17 +719,21 @@ or `contract`), and the notifier receives every escalation.
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
-worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy;
+worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy
+(a `substance` remedy inserts the remedy cure; a remedy cure that is petitioned in its turn and
+REFUTED with another `substance` remedy gets the next remedy cure instead of parking the run);
 if the plan moved, the loop re-selects in the same pass, so a CONFIRMED outcome
 starts the first dependent immediately. The hold means the unsettled `petitioned`
 tasks the remainder waits on: a REFUTED task now `failed` is a dead dependency,
 not a hold, so it never parks the run. If the judge returns no adjudication, or
 the hold is unchanged, the run parks in `awaiting_input` (`inputQuestion.kind:
 petition_hold`, never expires) and does not route to the final review. The
-question names each petitioned task, its petition, its dependents and the two
-operator answers, `ralphctl amend <run> --waive <task>` and `ralphctl amend <run>
-<task> --status validated|skipped`; once the ruling is recorded, `ralphctl answer
-<run>` releases the park and the worker re-reads the plan. The hold reaches
+question names each petitioned task, its petition, its dependents and the three
+operator rulings, in this order: `ralphctl amend <run> --waive <task>`, `ralphctl amend <run>
+<task> --status validated|skipped` and `ralphctl amend <run> <task> --reopen --file <ruling>`
+(replacement criteria; a failed or petitioned task goes back to `pending` and the park it
+caused is released by the reopen itself), followed by a bare `ralphctl answer <run>` for the
+first two, which releases the park so the worker re-reads the plan. The hold reaches
 through dependency chains: a task that waits on a task that waits on a
 `petitioned` one is held too (the engine reads the hold through
 `state.task_blocked_by_chain`, which names every petitioned or dead root a task
@@ -1142,6 +1154,14 @@ task lands, `_reconcile_pre_cure_heads` diffs the recorded `preCureHead` against
 HEAD. A reopened record that the real diff did not touch returns to its prior
 status. A sweep is never restored this way.
 
+A peer-gate cure carries the gate finding's own `cured_when` (v0.42 A.1): the verdict gate is asked
+for it on every curable finding, a finding that lacks a usable one goes through the review contract
+ladder, and the cure task's `successCriteria` is that whole text, never a fallback built from the
+finding's clause or evidence. A task whose `supersedes` ancestry reaches a review cure is itself a
+cure, whatever its own origin (v0.42 A.2): it keeps the root cure's id, `cured_when` and probe
+history while its own replacement criteria stay its criteria, and a confirmation review's matching
+and a `reopens` link resolve through the replacement.
+
 The ceiling is `cure_pass_ceiling`, which defaults to **3**. It bounds each
 approach's own count of cure rounds: review passes (`curePasses[approach]`) plus
 peer-gate passes (`gateCurePasses[approach]`), one count both channels draw on. A
@@ -1160,7 +1180,9 @@ and the round count alone bounds it.
 
 **Confirmation review.** Once an approach has a granted pass, the next review gets
 a `## Confirmation review` section. It lists the previous pass's findings and the
-diff range `preCureHead..HEAD`, and it asks for three checks in order: each listed
+diff range `preCureHead..HEAD` (on a workspace whose root is not itself a checkout, one range per
+git checkout, keyed by its workspace-relative path, from the heads the lineage records per checkout
+(v0.42 A.3); a head that does not resolve is rendered `unknown` with a warning, never `None`), and it asks for three checks in order: each listed
 finding is closed at the level of its rule, the diff breaks nothing it touches, and
 the tier suite is green at HEAD. The reviewer is told not to re-audit untouched
 requirements. Every blocking finding must link to that pass in one of two ways:

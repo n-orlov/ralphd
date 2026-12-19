@@ -4943,6 +4943,50 @@ either-fails contract and the fast/docker/browser/leftover collection
 partition, all through a stub interpreter so no real install or pytest run
 is ever needed to check it.
 
+## 12a. v0.42: cure lineage, petition routing and operator exits
+
+The A-series keeps a cure's criteria and lineage whole (cure criteria are the gate finding's own
+`cured_when`, a replacement of a cure inherits the root cure's lineage, a confirmation review
+renders one diff range per checkout, and a worker that discloses a failing case cannot report
+`complete`); it is described above where each part lives. The B-series closes the ways a run got
+stuck with a path forward:
+
+- **B.1 a finished plan goes to review.** `LoopSupervisor._review_ready_blockers` is the completion
+  predicate less the unsettled `petitioned` tasks, so a `plan_complete` claim, a `complete` report and the
+  stagnation guard send a plan blocked only by leftover petitions to the final review. A plan with a task blocked
+  behind a dead one is an `unreachable` dead end instead. The final review cannot
+  conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. The engine skips a
+  `petitioned` task itself only when a `validated` task names it in `supersedes`
+  (`state.apply_petition_supersession`), recording `supersededBy` and re-pointing its dependents.
+- **B.2 a refuted remedy cure does not park the run.** A matched `substance` remedy inserts exactly
+  one remedy cure through the existing path; a remedy cure that is itself petitioned and REFUTED with
+  another `substance` remedy gets the next remedy cure, and only a hold the adjudication leaves
+  unchanged parks, naming `amend --waive`, `amend --status validated|skipped`, `amend --reopen` and a
+  bare `answer`.
+- **B.3 `amend --reopen --file`.** A `failed` or `petitioned` task goes back to `pending` with the
+  file as its criteria and its attempts reset; the park it caused is released by the reopen itself. Any
+  other status is refused naming it. A host edit of `tasks.json` is reported
+  (`plan.external_edit_refused`) and the engine's own record restored.
+- **B.4 `abort` ends a parked or paused run.** One abort sets `aborted`, no boundary parks again and
+  nothing dispatches; the engine exits normally and `resume` stays eligible.
+- **B.5 `answer --note-file` is never dropped.** Every special park handler (`petition_hold`,
+  `dead_end`, `secret`, `verified_unchanged`) is handed the note and its name and records a ruling
+  under `rulings/` (`rulingFile` in the output) or refuses the answer with the park held.
+- **B.6 the resolver is given the amendments that cover a dead end.** For each task of the dead end the
+  latest replacement amendment recorded after the task's failure in the same approach is part of the
+  resolver's block; the engine checks that each successor, and each re-pointed dependent's replacement,
+  carries the ruling's text, and records the amendment identity on `dead_end.resolved`. The reply
+  schema is unchanged.
+
+The C-series fixes four independent defects. `cmd_resume` iterates named workspaces without
+shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` and the matching
+`RALPHD_SELF_CONTAINER_ID`. The retry-now test asserts the wake branch `_wait_out_backoff` returned on (woken, with the long backoff
+not slept, the neighbouring rate-limit wait included) instead of a five-second wall-clock bound (§10.4). The mutation runner scores a real
+`ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths,
+and still scores a quoted `ENOSPC` as a test failure. A git read that times out in the commit scan
+or a workspace reader takes the same fail-open path as an `OSError`, with one `git.timeout`
+warning naming the command and the sha or range, under the unchanged 30-second bound.
+
 ## 12. Lexical-only pins (v0.17, G.6, #130; first cut)
 
 Most of this project's test suite is behavioral: it drives real code paths
