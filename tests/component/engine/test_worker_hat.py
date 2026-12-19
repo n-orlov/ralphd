@@ -3745,3 +3745,72 @@ def test_a_rejected_review_recomputed_to_verified_still_needs_every_petition_rul
         assert state == "succeeded"
         assert [(ev["claimed_verdict"], ev["computed_verdict"])
                 for ev in recomputed] == [("rejected", "verified")]
+
+
+def _checkpointed_then_cut_off(timed_out: bool):
+    """A review attempt that records an early `verified` checkpoint through
+    `record-verdict` (written by the engine-side tool handler, which carries
+    no `petition_adjudications`) and is then cut off before its contract
+    reply: by the engine's SIGINT (`timed_out=False`) or by the full
+    `iteration_timeout_s` (`timed_out=True`)."""
+    from ralphd.engine import state as _state
+
+    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
+        _state.write_review_early_verdict(
+            sup.run.root, approach=1, verdict="verified",
+            reason="looks done", findings_path=None)
+        r = IterationResult(exit_code=None)
+        r.interrupted = True
+        r.timed_out = timed_out
+        r.duration_s = 5.0
+        r.final_text = "partial output before the engine cut this attempt short"
+        r.usage = {"input": 3, "output": 1, "totalTokens": 4}
+        return r
+    return review
+
+
+@pytest.mark.parametrize("case", ["budget_spent", "timed_out_budget_left"])
+def test_an_early_verified_checkpoint_without_petition_rulings_is_not_verified(
+        tmp_path, case):
+    """B.1: the early-verdict salvage cannot VERIFY a plan whose leftover
+    petition was never ruled on. The checkpoint holds a verdict word only;
+    with a petition outstanding it is set aside (`review.checkpoint_set_aside`).
+    `budget_spent`: review is interrupted on the last iteration -- the run
+    takes the unjudged hold, not VERIFIED, and 002 stays `petitioned`.
+    `timed_out_budget_left`: a timed-out attempt with budget left is asked
+    again instead of concluding on the checkpoint, and the next reply's
+    CONFIRMED ruling is what makes the run VERIFIED."""
+    root = tmp_path / "run"
+    seen: list[str] = []
+    if case == "budget_spent":
+        review = _checkpointed_then_cut_off(timed_out=False)
+        sup, state = _fv_run_resumed(
+            root, {"worker": _claim_plan_complete, "review": review},
+            _leftover_petition_plan(), iterations=3)
+    else:
+        review = _steps(_checkpointed_then_cut_off(timed_out=True),
+                        _ruling_review(_CONFIRMED, seen))
+        sup, state = _fv_run_resumed(
+            root, {"worker": _claim_plan_complete, "review": review},
+            _leftover_petition_plan())
+    status = sup.run.read_status()
+    events = _fv_events(root)
+    concluded = [ev for ev in events
+                 if ev.get("type") == "review_provisional_verdict_concluded"]
+    assert not concluded, concluded
+    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
+    assert task["status"] == "petitioned"
+    if case == "budget_spent":
+        assert state != "succeeded", status
+        assert status["verdict"] != "verified", status
+        assert status.get("provisionalVerdict") is None, status
+    else:
+        assert seen and _PETITION_OBLIGATION in seen[0], \
+            "review was asked again with the petition listed"
+        assert "A `record-verdict` checkpoint carries no rulings" in seen[0]
+        assert (state, status["verdict"]) == ("succeeded", "verified"), status
+        assert status.get("provisionalVerdict") is None, status
+    set_aside = [ev for ev in events
+                 if ev.get("type") == "review.checkpoint_set_aside"]
+    assert set_aside and all(ev["obligations"] == [_PETITION_OBLIGATION]
+                             for ev in set_aside), set_aside

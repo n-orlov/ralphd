@@ -1677,8 +1677,15 @@ verdict the engine records, not only the reviewer's word: a `rejected` verdict
 whose validated findings sidecar holds nothing blocking, which the engine would
 otherwise recompute to `verified` (`review.verdict_recomputed`), is refused the
 same way until every petition is ruled on, and an exhausted ladder leaves it
-not VERIFIED. A `rejected` verdict with a blocking finding, the mid-run
-adjudication episode and a phase-scoped review are not gated.
+not VERIFIED. The early-verdict salvage is held to it too: a `record-verdict`
+checkpoint carries no `petition_adjudications`, so while a petition is
+outstanding a `verified` checkpoint is set aside
+(`_decisive_review_checkpoint`, event `review.checkpoint_set_aside` naming the
+obligations) and never concludes the run as a provisional VERIFIED -- a
+timed-out attempt with budget left is asked again, and an interrupted review
+with no budget left takes the unjudged hold. A `rejected` verdict with a
+blocking finding, the mid-run adjudication episode and a phase-scoped review
+are not gated.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
 

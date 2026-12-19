@@ -16645,10 +16645,42 @@ class LoopSupervisor:
             return False
         if not any_scope and self._phase_review_scope is None:
             return False
+        return self._decisive_review_checkpoint(approach) is not None
+
+    def _decisive_review_checkpoint(self, approach: int) -> dict | None:
+        """The early-verdict checkpoint (`record-verdict`) the run may
+        conclude on for THIS approach, or `None`.
+
+        PRD v0.42 requirement B.1: a checkpoint carries a verdict word only,
+        never `petition_adjudications`, so a `verified` one cannot dispose of
+        an outstanding petition (`_review_outstanding_petition_obligations`).
+        With any such petition left, it is not decisive: the salvage would
+        record VERIFIED with every petition unruled, which the ordinary
+        verdict path refuses (`transitions.review_petition_disposition_
+        errors`). Set aside, review is asked again while budget remains, and
+        with none left the run takes the unjudged hold instead. The
+        `review.checkpoint_set_aside` event names the obligations. A
+        `rejected` checkpoint is never held to the rule."""
         checkpoint = state.read_review_early_verdict(self.run.root)
-        return (isinstance(checkpoint, dict)
+        if not (isinstance(checkpoint, dict)
                 and checkpoint.get("approach") == approach
-                and checkpoint.get("verdict") in ("verified", "rejected"))
+                and checkpoint.get("verdict") in ("verified", "rejected")):
+            return None
+        undisposed = transitions.review_petition_disposition_errors(
+            checkpoint, self._review_outstanding_petition_obligations())
+        if undisposed:
+            obligations = self._review_outstanding_petition_obligations()
+            self.run.emit("review.checkpoint_set_aside", approach=approach,
+                          verdict=checkpoint.get("verdict"),
+                          obligations=obligations)
+            self.run.emit(
+                "log", level="warning",
+                message=("review's early verified checkpoint is set aside: "
+                         "it rules on no outstanding petition ("
+                         + "; ".join(obligations) + "), so it cannot "
+                         "conclude the run VERIFIED (PRD v0.42 B.1)"))
+            return None
+        return checkpoint
 
     def _phase_judge_cut_short(self, result) -> str | None:
         """PRD v0.37 requirement D.5: inside a phase review's scope, a judge
@@ -16823,10 +16855,9 @@ class LoopSupervisor:
         COMPLETE signal -- once `_archive_approach` has copied today's
         tasks.json into `approaches/NN/` without resetting it).
         """
-        checkpoint = state.read_review_early_verdict(self.run.root)
-        if (not self._abort_reason and isinstance(checkpoint, dict)
-                and checkpoint.get("approach") == approach
-                and checkpoint.get("verdict") in ("verified", "rejected")):
+        checkpoint = (None if self._abort_reason
+                      else self._decisive_review_checkpoint(approach))
+        if checkpoint is not None:
             return self._conclude_on_provisional_verdict(approach, checkpoint)
         self._advance("review", "finishing", "review_unjudged_at_budget_end")
         self._terminal_reason_note = (
@@ -21448,7 +21479,9 @@ class LoopSupervisor:
              "CONFIRMED or REFUTED entry is refused and you are asked "
              "again -- and so is a `rejected` one whose findings hold "
              "nothing blocking, since the engine records that as "
-             "verified.\n")]
+             "verified. A `record-verdict` checkpoint carries no rulings, "
+             "so it never concludes the run VERIFIED while any of them is "
+             "outstanding: give the rulings in your contract reply.\n")]
         for obligation in obligations:
             task = by_obligation.get(obligation) or {}
             notes = str(task.get("validationNotes") or "").strip()
