@@ -2037,3 +2037,170 @@ def test_a_phase_gate_verified_reask_that_carries_a_corrected_channel_passes(tmp
 def test_the_finding_schema_required_list_is_unchanged_by_the_cured_when_rule():
     assert findings.FINDING_SCHEMA["required"] == [
         "severity", "curable", "clause", "evidence"]
+
+
+# -- A.1.2 (cure-01-01-8): a cure is built from the received list, never from
+# whatever the file holds later --------------------------------------------------
+# The channel is repaired only by the complete list the repair reply carried AND
+# that the sidecar reads back as; cure selection then consumes the list the
+# ladder validated, not a re-read of a file that something else may have replaced
+# after the validation succeeded.
+
+def _gate_scope_sup(tmp_path, scope, sidecar, reasks):
+    if scope == "phase":
+        sup, _ = _phase_gate_sup(tmp_path, sidecar, reasks)
+        return sup, (lambda: sup._run_phase_review("one"))
+    sup = _final_gate_sup(tmp_path, sidecar, reasks)
+    sup.cfg.cure_pass_ceiling = 3
+    return sup, sup._step_verdict_gate
+
+
+def _replace_gate_sidecar_after_the_gate_is_read(sup, replacement):
+    path = sup.run.verdict_gate_findings_json_file
+    read_reply = sup._verdict_gate_read_reply
+    swaps: list[int] = []
+
+    async def read_then_replace(*args, **kwargs):
+        outcome = await read_reply(*args, **kwargs)
+        atomic_write_json(path, replacement)
+        swaps.append(1)
+        return outcome
+
+    sup._verdict_gate_read_reply = read_then_replace
+    return swaps
+
+
+def _replace_gate_sidecar_as_the_engine_writes_it(monkeypatch, sup, replacement):
+    path = sup.run.verdict_gate_findings_json_file
+    write = findings.write_findings_json
+    swaps: list[int] = []
+
+    def write_then_replace(target, items):
+        write(target, items)
+        if target == path:
+            write(target, replacement)
+            swaps.append(1)
+
+    monkeypatch.setattr(findings, "write_findings_json", write_then_replace)
+    return swaps
+
+
+def _gate_cures(sup) -> list[str]:
+    return [t["successCriteria"]
+            for t in (sup.run.read_tasks() or {}).get("tasks", [])
+            if t.get("origin") == "review-cure"]
+
+
+_GATE_SUBSTITUTES = pytest.mark.parametrize("substitute", [
+    [_gate_finding(cured_when="only the substituted criterion is true")],
+    [],
+    [_gate_finding(), _gate_finding(clause="requirement B",
+                                    cured_when="requirement B is met")],
+    [_gate_finding(severity="residual", curable=False)],
+], ids=["other-criterion", "no-findings", "extra-finding", "residual-only"])
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_GATE_SUBSTITUTES
+def test_a_gate_sidecar_replaced_as_the_repair_is_written_is_not_a_repaired_channel(
+        tmp_path, monkeypatch, scope, substitute):
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_gate_finding()]})
+    sup, execute = _gate_scope_sup(
+        tmp_path, scope, [_without_cured_when()], [reply])
+    swaps = _replace_gate_sidecar_as_the_engine_writes_it(
+        monkeypatch, sup, substitute)
+
+    asyncio.run(execute())
+
+    assert swaps
+    # the ladder spent every re-ask and ended on its existing exhaustion
+    # outcome: one agent fault, no cure, no pass
+    assert len(_faults(sup.run.root)) == 1
+    assert _gate_cures(sup) == []
+    assert not sup.run.read_status().get("gateCurePasses")
+    assert not _events_of(sup, "approach.gate_cure_pass")
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_GATE_SUBSTITUTES
+def test_a_gate_cure_is_built_from_the_validated_list_not_one_that_replaced_it_after(
+        tmp_path, scope, substitute):
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_gate_finding()]})
+    sup, execute = _gate_scope_sup(
+        tmp_path, scope, [_without_cured_when()], [reply])
+    swaps = _replace_gate_sidecar_after_the_gate_is_read(sup, substitute)
+
+    asyncio.run(execute())
+
+    assert swaps
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+@_GATE_SUBSTITUTES
+def test_a_gate_cure_from_a_first_reply_that_was_valid_ignores_a_later_replacement(
+        tmp_path, scope, substitute):
+    # control with no re-ask at all: the list validated on the first reading
+    # is the one the cure is built from
+    sup, execute = _gate_scope_sup(tmp_path, scope, [_gate_finding()], [])
+    swaps = _replace_gate_sidecar_after_the_gate_is_read(sup, substitute)
+
+    asyncio.run(execute())
+
+    assert swaps
+    if scope == "final":
+        assert sup.runner.calls == 1
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+@pytest.mark.parametrize("scope", ["phase", "final"])
+def test_a_gate_sidecar_that_reads_back_as_the_received_list_still_repairs_the_channel(
+        tmp_path, scope):
+    # control: nothing replaced the file, so the received list is the one read
+    # back and the cure is built from it
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_gate_finding(
+                            cured_when="the corrected criterion holds")]})
+    sup, execute = _gate_scope_sup(
+        tmp_path, scope, [_without_cured_when()], [reply])
+
+    asyncio.run(execute())
+
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == ["the corrected criterion holds"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
+
+
+def test_a_final_gate_reask_after_a_replaced_sidecar_is_repaired_by_the_next_unchanged_one(
+        tmp_path, monkeypatch):
+    # recovery: the first repair is replaced as it is written, the second
+    # reads back as it was received, and only that one repairs the channel
+    reply = json.dumps({"verdict": "rejected", "reason": "A is not met",
+                        "findings": [_gate_finding()]})
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [reply])
+    sup.cfg.cure_pass_ceiling = 3
+    path = sup.run.verdict_gate_findings_json_file
+    write = findings.write_findings_json
+    writes: list[int] = []
+
+    def replace_the_first_write(target, items):
+        write(target, items)
+        if target == path:
+            writes.append(1)
+            if len(writes) == 1:
+                write(target, [_gate_finding(cured_when="substituted")])
+
+    monkeypatch.setattr(findings, "write_findings_json", replace_the_first_write)
+
+    asyncio.run(sup._step_verdict_gate())
+
+    assert len(writes) == 2
+    assert _faults(sup.run.root) == []
+    assert _gate_cures(sup) == ["requirement A is met"]
+    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}

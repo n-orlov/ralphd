@@ -1451,9 +1451,11 @@ writes that list to the sidecar (only after every finding validates) and
 re-reads the file on the next attempt, never the reply. Once that re-ask
 has been made the contract stays unsatisfied, whichever verdict a later reply
 claims, until a re-ask reply carries a complete corrected findings list that
-the engine validated and wrote, and the sidecar reads back schema-valid with a
-usable `cured_when` on every curable blocking finding
-(`_gate_channel_errors`): a verdict-only retry (even a `verified` one) cannot
+the engine validated and wrote, and the sidecar reads back as exactly that
+list, schema-valid with a usable `cured_when` on every curable blocking finding
+(`_gate_channel_errors`; a file that reads back as some other valid list is
+unrepaired, and the cure is built from the list the ladder validated, kept on
+the supervisor, never from a later re-read of the file): a verdict-only retry (even a `verified` one) cannot
 approve over the unrepaired channel, and neither can an absent, truncated or
 otherwise replaced sidecar that no reply carried. No sidecar content or
 reply content stops the ladder before that outcome: a sidecar that is not
