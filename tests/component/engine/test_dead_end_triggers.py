@@ -647,11 +647,16 @@ def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cu
     """Reproducer for the B.2 defect. The refuted petition's remedy cure fails
     verify three times and is petitioned in its turn; ONE prompt adjudication
     refutes that petition with another substance remedy. The engine inserts the
-    next remedy cure through the one existing path and the run does not park:
-    before the fix gate 6 of `refuted_remedy_cure_findings` read the first
-    cure's `remedyFor` (the original obligation, a substring of the cure's own
-    petition obligation) as the next cure already existing, declined it, and
-    left the petitioned-then-failed cure with nothing to do but park."""
+    next remedy cure through the one existing path and the run does not park.
+    On d46003192 two paths parked it, stacked. First, the failed donor 001
+    (`validation-exhausted`, covered by the live cure) parked the run as a
+    `dead_end` before the cure was ever verified. With only that trigger
+    suppressed, the run parked `petition_hold` after the cure's three verify
+    rejections, because gate 6 of `refuted_remedy_cure_findings` read the
+    first cure's `remedyFor` (the original obligation, a substring of the
+    cure's own petition obligation) as the next cure already existing,
+    declined it, and left the petitioned-then-failed cure with nothing to do
+    but park."""
     sup = _remedy_chain_supervisor(tmp_path)
     first_cure_obligation = f"Task cure-01-01: {FIRST_OBLIGATION}"
     refute_first = _refute(
@@ -735,7 +740,12 @@ def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
     """B.2 keeps today's outcomes for the three shapes that earn no remedy
     cure: an obligation matching no filed petition leaves the hold unchanged
     (park `petition_hold`), and a form or absent remedy fails the task with no
-    cure, so the uncovered donor is the dead end that parks the run."""
+    cure, so the uncovered donor is the dead end that parks the run. A form
+    remedy also leaves its debt row on the donor. Today it fails the task
+    rather than validating it: SPEC.md says a REFUTED petition never
+    validates a task, whatever its `remedy_type` (v0.38 "no status lies"),
+    and only an operator `--status` ruling moves a petitioned task to
+    `validated`."""
     sup = _remedy_chain_supervisor(tmp_path)
 
     def judge(sup, prompt=""):
@@ -751,3 +761,8 @@ def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
     assert tasks["001"]["status"] == (
         "petitioned" if how == "unmatched" else "failed")
     assert not _events(sup, "petition.remedy_task_inserted")
+    from ralphd.engine.state import read_debt_entries
+    debt = [(e["taskId"], e["suggested"], e["status"])
+            for e in read_debt_entries(sup.run.root)]
+    assert debt == ([("001", "Say it in the commit message.", "open")]
+                    if how == "form" else []), debt
