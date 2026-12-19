@@ -4179,8 +4179,8 @@ order (the ruling file's sequence number), taking effect as
 `ralphctl amend <run> <task> --reopen --file <ruling>` is the only path back to
 `pending` out of those two statuses (`failed -> pending` and `petitioned ->
 pending` are not edges of `transitions.TASK_STATUS_TABLE`). It records a `mode:
-reopen` amendment -- the file is the task's replacement criteria, read by every
-criteria reader as a `replace` ruling -- and the engine applies it
+reopen` amendment -- the file is the task's replacement criteria -- and the
+engine applies it
 (`state.apply_amendment_reopen_rulings`, called at the same step boundaries and
 engine start as the status rulings, and by `POST /reopen`, which the command
 rings once, best effort, after recording): one write that sets the task
@@ -4189,7 +4189,14 @@ rings once, best effort, after recording): one write that sets the task
 sets `successCriteria` to the ruling with `criteriaFingerprint` and
 `criteriaOfRecord` moved with it, then emits `task.reopened`. A `dead_end` or
 `petition_hold` park that names the task is released by the reopen itself, as a
-bare `answer` releases it. A second exhaustion after the reopen is detected as a
+bare `answer` releases it; when that happens at engine start (the rulings are
+applied before `_resume_point`), the episode starts at the worker, never at
+`paused` or review. The judges' amendment context
+(`_operator_amendment_review_context`, review and the peer verdict gate) renders
+a reopen ruling as a `REPLACE` ruling only once the engine applied it
+(`state.reopen_applied_files`, the `task.reopened` events): a refused or
+undecided one is not shown and does not withdraw an earlier ruling on the task.
+A second exhaustion after the reopen is detected as a
 new dead end (`task.reopened` makes `_dead_end_seen_exhausted` forget the task,
 here and after an engine restart). The engine decides each ruling file once --
 applied (`task.reopened`) or refused (`amendment.refused`, `mode: "reopen"`,

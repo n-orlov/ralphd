@@ -769,3 +769,104 @@ def test_post_reopen_applies_the_recorded_ruling_and_wakes_the_parked_run(
     assert sup.run.read_status()["state"] == "running"
     assert _task_row(sup, "001")["status"] == "pending"
     assert client.post("/reopen").json() == {"decided": []}
+
+
+def _park_on(tmp_path, kind: str):
+    """A run parked on `kind` (`dead_end` or `petition_hold`) that task 001
+    caused, through the engine's own park writer."""
+    if kind == "dead_end":
+        sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+        attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
+        _park_recorder(sup)
+        with pytest.raises(_Parked):
+            asyncio.run(sup._step_worker())
+    else:
+        sup = _supervisor(tmp_path, [
+            _task("001", "petitioned", validationAttempts=2),
+            _task("002", "pending", dependsOn=["001"])])
+        sup._park_for_petition_hold(sup.run.read_tasks(), {"002": ["001"]},
+                                    ["001"])
+    parked = sup.run.read_status()
+    assert parked["state"] == "awaiting_input"
+    assert parked["inputQuestion"]["kind"] == kind
+    return sup, parked
+
+
+@pytest.mark.parametrize("kind", ["dead_end", "petition_hold"])
+def test_a_fresh_engine_over_a_park_a_recorded_reopen_released_goes_to_the_worker(
+        tmp_path, kind):
+    """The reopen is applied at the new episode's opening, before
+    `_resume_point`: the park it releases is gone, so the episode starts at
+    the worker, which takes the reopened task -- never `paused`, whose
+    opening read would find no question and take the default review edge."""
+    sup, parked = _park_on(tmp_path, kind)
+    _record_reopen()
+
+    restarted = _supervisor(tmp_path, sup.run.read_tasks()["tasks"],
+                            dead_end="pause", status=parked,
+                            iterations_used=1)
+    attach_runner(restarted, ScriptedRunner(
+        {"worker": [_completing_worker, _completing_worker]}))
+    real_step = restarted._run_step
+    steps: list[str] = []
+
+    async def step_spy(step, skip_planning):
+        steps.append(step)
+        if step == "worker":
+            return await real_step(step, skip_planning)
+        return ("done", "stopped")        # stop at the first non-worker step
+
+    restarted._run_step = step_spy
+    assert asyncio.run(asyncio.wait_for(restarted._run_job_core(),
+                                        timeout=30.0)) == "stopped"
+
+    assert steps == ["worker", "review"], steps
+    row = _task_row(restarted, "001")
+    assert row["status"] == "completed"
+    assert row["successCriteria"] == REOPEN_CRITERIA
+    assert row["validationAttempts"] == 0
+    assert restarted.run.read_status().get("inputQuestion") is None
+    [ev] = _events(restarted, "task.reopened")
+    assert ev["previous"] == ("failed" if kind == "dead_end" else "petitioned")
+    assert [e["outcome"] for e in _events(restarted, "input.answered")] == [
+        f"{kind}_released"]
+
+
+def test_a_refused_reopen_never_reaches_the_judges_as_a_criteria_ruling(
+        tmp_path):
+    """A reopen refused on a validated task changed no criteria, so review
+    and the peer gate are not told its text REPLACES the criteria -- and it
+    does not withdraw the operator's earlier ruling on that task either."""
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import state
+
+    sup = _supervisor(tmp_path, [_task("001", "validated"),
+                                 _task("002", "pending")])
+    earlier = "001 works on the restated input"
+    state.write_amendment(loop_mod.CONFIG_DIR, "001", earlier, approach=1)
+    _record_reopen()
+    # not decided yet: it may still be refused, so it binds nobody
+    for audience in ("review", "verdict_gate"):
+        text = sup._operator_amendment_review_context(audience)
+        assert REOPEN_CRITERIA not in text
+        assert earlier in text and "NOT authoritative" not in text
+
+    [decided] = sup.apply_operator_reopen_rulings()
+    assert decided["applied"] is False
+
+    for audience in ("review", "verdict_gate"):
+        text = sup._operator_amendment_review_context(audience)
+        assert REOPEN_CRITERIA not in text
+        assert earlier in text and "NOT authoritative" not in text
+
+
+def test_an_applied_reopen_reaches_the_judges_as_the_task_criteria(tmp_path):
+    """The control: once applied, the reopen's text is the task's criteria
+    of record, and the judges are handed it as the binding ruling."""
+    sup = _supervisor(tmp_path, _exhausted_plan())
+    _record_reopen()
+    assert [d["applied"] for d in sup.apply_operator_reopen_rulings()] == [True]
+
+    text = sup._operator_amendment_review_context()
+    assert REOPEN_CRITERIA in text
+    assert "REPLACE" in text

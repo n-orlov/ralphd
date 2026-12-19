@@ -2280,9 +2280,12 @@ A matching `--reopen` wakes the parked run itself: a `dead_end` or
 `answer` follows. `ralphctl` records the ruling on the host as `mode: reopen`
 (the same writer and `--list` listing as every other ruling) and then rings
 `POST /reopen` once, best effort; an engine that cannot be reached applies the
-ruling at its next step boundary or on its next start. The engine decides a
-ruling once, across restarts too, and ignores one recorded against another
-approach.
+ruling at its next step boundary or on its next start. A ruling applied on that
+start releases the park before the run resumes, so the run carries on at the
+worker with the reopened task, never at review. The engine decides a ruling
+once, across restarts too, and ignores one recorded against another approach.
+Review and the peer verdict gate are handed a reopen ruling as the task's
+criteria only once the engine applied it.
 
 `--reopen` takes a task id and `--file` and nothing else (exit `2`: no `--file`,
 no task id, inline text, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
@@ -2292,7 +2295,8 @@ exits `2` with `reopen refused: task 003 is 'validated' ...`. The decision is
 made on the authoritative task record, like `--status`'s (`--force` records the
 ruling for an id the record does not hold). A ruling the engine itself refuses
 when it applies it (the status changed in between) is an `amendment.refused`
-event with `mode: reopen`.
+event with `mode: reopen`; a refused ruling changes nothing, so no judge is
+shown it and it does not withdraw an earlier ruling on the task.
 
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`
 

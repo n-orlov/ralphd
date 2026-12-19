@@ -778,6 +778,9 @@ class LoopSupervisor:
         # run parked on (`awaiting_input`), kept by this episode with the
         # SAME absolute `expiresAt` -- None when the run was not parked.
         self._opening_parked_question: dict | None = None
+        # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
+        # released before `_resume_point` ran (`_release_park_for_reopened`).
+        self._opening_park_released_by_reopen: str | None = None
         # GH #209 defect 2: True iff the LAST ordinary (non-`mid_run`) run
         # of `_review_contract_ladder` EXHAUSTED `contract_enforcement.
         # enforce_contract`'s ladder WITHOUT ever getting a readable verdict
@@ -5283,6 +5286,15 @@ class LoopSupervisor:
                     f"{approach} was the last one; continuing at the replan "
                     f"on approach {approach + 1}"))
             return approach, False, "replan"
+        if self._opening_park_released_by_reopen is not None:
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    f"was parked on a {self._opening_park_released_by_reopen}"
+                    " question that `amend --reopen` released at startup; "
+                    "re-reading the plan at the worker"))
+            return approach, True, "worker"
         if self._opening_parked_question is not None:
             self.run.emit(
                 "log",
@@ -22364,6 +22376,14 @@ class LoopSupervisor:
             released = self._answer_petition_hold(question, False)
         else:
             return None
+        if self._opening_parked_question is not None:
+            # Released at this episode's opening (`_run_job_core` applies
+            # rulings before `_resume_point`): the park this episode found is
+            # gone, so it must not start at `paused`, whose opening read would
+            # now see no question and take the default `review` edge.
+            # `_resume_point` starts it at the worker instead.
+            self._opening_parked_question = None
+            self._opening_park_released_by_reopen = str(question.get("kind"))
         self.run.emit("log", message=(
             f"park released by `amend --reopen` of task(s) "
             f"{', '.join(sorted(ids))}; no `answer` needed"))
@@ -22701,6 +22721,16 @@ class LoopSupervisor:
         # below costs a live status ruling nothing.
         entries = [e for e in state.amendment_entries(CONFIG_DIR)
                    if e.get("mode") != state.AMENDMENT_MODE_STATUS]
+        # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
+        # engine APPLIED it (its text is then the task's criteria of
+        # record). A refused one (the task was not failed/petitioned) changed
+        # nothing, and one not decided yet may still be refused: neither is
+        # rendered, and neither withdraws an earlier ruling on the task.
+        if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
+            applied = state.reopen_applied_files(self.run.root)
+            entries = [e for e in entries
+                       if e.get("mode") != state.AMENDMENT_MODE_REOPEN
+                       or str(e.get("file")) in applied]
         if not entries:
             return ""
         tasks_read = self.run.read_tasks_result()

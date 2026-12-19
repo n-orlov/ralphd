@@ -3233,6 +3233,14 @@ def reopen_handled_files(run_root: Path) -> set[str]:
         == AMENDMENT_MODE_REOPEN}
 
 
+def reopen_applied_files(run_root: Path) -> set[str]:
+    """The `--reopen` ruling files the engine APPLIED (a `task.reopened`
+    event names each one). Only these bind a judge: a refused reopen changed
+    no criteria, and one not decided yet may still be refused."""
+    return {str(ev["file"]) for ev in read_events(
+        run_root, types=(TASK_REOPENED_EVENT,)) if ev.get("file")}
+
+
 def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
                                    approach: int | None,
                                    handled: set[str]) -> list[dict]:
