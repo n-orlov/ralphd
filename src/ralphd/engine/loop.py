@@ -12355,16 +12355,38 @@ class LoopSupervisor:
 
     def _gate_findings_raw_entries(self) -> list[dict] | None:
         """The gate sidecar's object entries as JSON, without schema
-        validation, or `None` when the file is absent, unreadable or not a
-        JSON list. Only the `cured_when` rule reads this."""
+        validation, or `None` when the file is absent, unreadable (not
+        UTF-8, nested past the parser's limit) or not a JSON list. Only the
+        `cured_when` rule reads this."""
         path = self.run.verdict_gate_findings_json_file
         try:
             parsed = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(parsed, list):
             return None
         return [f for f in parsed if isinstance(f, dict)]
+
+    def _gate_sidecar_prompt_text(self) -> str:
+        """The gate sidecar as the re-ask prompt quotes it. PRD A.1.2: the
+        file is whatever the hat (or anything else) left on disk, so no
+        content may stop the ladder from asking again. Bytes that are not
+        UTF-8 are shown with the bad bytes replaced, and a file that cannot
+        be read at all is named as such, instead of raising out of the
+        ladder before its existing exhaustion outcome."""
+        path = self.run.verdict_gate_findings_json_file
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return "(absent or empty)"
+        except OSError as exc:
+            return f"(unreadable: {type(exc).__name__})"
+        try:
+            current = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return ("(not valid UTF-8; undecodable bytes replaced)\n"
+                    + data.decode("utf-8", errors="replace"))
+        return current if current.strip() else "(absent or empty)"
 
     async def _ask_gate_findings_fix(
         self, errors: list[str], final_text: str | None,
@@ -12384,12 +12406,7 @@ class LoopSupervisor:
         validated and is on disk: that is the only way the re-ask repairs
         the channel (`_gate_channel_errors`)."""
         path = self.run.verdict_gate_findings_json_file
-        try:
-            current = path.read_text()
-        except OSError:
-            current = ""
-        if not current.strip():
-            current = "(absent or empty)"
+        current = self._gate_sidecar_prompt_text()
         contract_dir = self.run.artifacts_dir / "contract"
         contract_dir.mkdir(parents=True, exist_ok=True)
         self._contract_calls += 1
@@ -12426,7 +12443,8 @@ class LoopSupervisor:
         line = last_nonblank_line(raw)
         try:
             corrected = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            # not a payload the engine can read; the ladder judges `raw`
             return raw, usage
         if not isinstance(corrected, dict) or "findings" not in corrected:
             return raw, usage

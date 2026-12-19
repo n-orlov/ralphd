@@ -66,7 +66,8 @@ def parse_response(
 
     - absent: `raw` is `None` or blank -- the hat produced no parseable
       final output at all.
-    - malformed: `raw` is not valid JSON.
+    - malformed: `raw` is not valid JSON, or is JSON nested past the
+      parser's recursion limit.
     - wrong-shape: `raw` is valid JSON but fails `contracts.validate_payload`
       against `hat`'s declared schema (wrong type, missing required field,
       bad enum value, unexpected field, ...).
@@ -105,6 +106,10 @@ def parse_response(
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         return None, [f"response: malformed JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"]
+    except RecursionError:
+        # well-formed JSON nested past the parser's recursion limit: the
+        # same ordinary malformed shape, re-asked, never a crash
+        return None, ["response: malformed JSON (nested too deeply to parse)"]
     errors = (validate_against(schema, payload) if schema is not None
               else validate_payload(hat, payload))
     if errors:

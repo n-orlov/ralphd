@@ -1704,10 +1704,22 @@ def _tamper(sup, how):
     elif how == "replaced":
         # a valid, curable file the re-ask reply never carried
         atomic_write_json(path, [_gate_finding()])
+    elif how == "undecodable":
+        # bytes that are not UTF-8 at all, so no text read of the file works
+        path.write_bytes(b'\xff\xfe[{"severity": "blocking", \x80\x81}]')
+    elif how == "directory":
+        # a directory where the file was: every read and write is an OSError
+        if not path.is_dir():
+            path.unlink(missing_ok=True)
+            path.mkdir()
+    elif how == "too_deep":
+        # well-formed JSON nested past the parser's recursion limit
+        path.write_text("[" * 200_000 + "]" * 200_000)
 
 
 TAMPERED = pytest.mark.parametrize(
-    "how", ["missing", "truncated", "replaced"])
+    "how", ["missing", "truncated", "replaced", "undecodable", "directory",
+            "too_deep"])
 
 
 class _TamperingGateRunner(_GateSidecarRunner):
@@ -1789,6 +1801,39 @@ def test_a_phase_gate_verified_reask_over_a_tampered_sidecar_cannot_pass(tmp_pat
     assert [t for t in sup.run.read_tasks()["tasks"]
             if t.get("origin") == "review-cure"] == []
     assert _phase_events(sup, "approach.gate_cure_pass") == []
+    assert sup.run.read_status().get("gateCurePasses") in (None, {})
+
+
+_TOO_DEEP = "[" * 200_000 + "]" * 200_000
+TOO_DEEP_REPLIES = pytest.mark.parametrize("reply", [
+    _TOO_DEEP,
+    '{"verdict": "verified", "findings": ' + _TOO_DEEP + "}",
+], ids=["bare", "under_findings"])
+
+
+@TOO_DEEP_REPLIES
+def test_a_final_gate_reask_reply_nested_too_deeply_reaches_the_gate_exhaustion_outcome(tmp_path, reply):
+    sup = _final_gate_sup(tmp_path, [_without_cured_when()], [reply])
+    got = _exhaustion_outcome(sup)
+    assert got["outcome"] == ("tail",)
+    assert len(got["faults"]) == 1 and got["archived"] is True
+    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
+    assert got["cures"] == [] and got["gateCurePasses"] in (None, {})
+
+
+@TOO_DEEP_REPLIES
+def test_a_phase_gate_reask_reply_nested_too_deeply_reaches_the_gate_exhaustion_outcome(tmp_path, reply):
+    from tests.component.judges.test_phase_review_dispatch import (
+        _events as _phase_events)
+    sup, asked = _phase_gate_sup(tmp_path, [_without_cured_when()], [reply])
+
+    assert asyncio.run(sup._run_phase_review("one")) == ("tail",)
+    assert len(asked) == sup.cfg.contract_retry_max
+    (fault,) = _phase_events(sup, "contract.agent_fault")
+    assert fault["hat"] == "verdict_gate"
+    assert _passed_phase_events(sup) == []
+    assert [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"] == []
     assert sup.run.read_status().get("gateCurePasses") in (None, {})
 
 

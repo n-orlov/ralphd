@@ -1455,7 +1455,11 @@ the engine validated and wrote, and the sidecar reads back schema-valid with a
 usable `cured_when` on every curable blocking finding
 (`_gate_channel_errors`): a verdict-only retry (even a `verified` one) cannot
 approve over the unrepaired channel, and neither can an absent, truncated or
-otherwise replaced sidecar that no reply carried. The same ladder runs
+otherwise replaced sidecar that no reply carried. No sidecar content or
+reply content stops the ladder before that outcome: a sidecar that is not
+UTF-8, a directory, or JSON nested past the parser's limit is quoted or named
+in the next re-ask and reads as unrepaired, and a reply nested past that limit
+is an ordinary malformed reply. The same ladder runs
 for the final peer gate and the phase-scoped one, and `FINDING_SCHEMA`'s
 `required` list is unchanged. When the ladder is spent with the field still
 missing or the channel unrepaired, `_gate_findings` reads the sidecar as unusable: no cure task is
