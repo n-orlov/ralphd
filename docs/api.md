@@ -916,7 +916,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `task.undeferred` | an operator's `POST /tasks/{task_id}/undefer` was applied on the loop: `taskId`, `until` and `reason` (the cleared deferral), `by: "operator"` |
 | `input.parked` | the run entered `awaiting_input` on a question (v0.36 requirement C.1/H.2). On a findings question: the `inputQuestion` fields `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout` (and `planPhase` on a park a plan phase's gate raised, PRD v0.37 D.3), emitted once per park after `status.json` already reads `state: "awaiting_input"` and after the `operator_escalation` event carrying the full text; with `operator_input_needed_pause: false` the run never leaves `running`: the event carries `timeoutAtPark: true` and an `expiresAt` equal to the park time. On a `petition_hold` park (v0.38 A.5) and a `verified_unchanged` park (B.2/B.3) the payload is the whole `inputQuestion` except `parkedAt` (the event's own `ts`): the findings fields with `findings: []`, `judge` `null` (`petition_hold`) or `"review"`/`"verdict_gate"` (`verified_unchanged`), `expiresAt: null`, `onTimeout: "never"`, plus `heldTasks` and `text` (and `reviewStateKey` on `verified_unchanged`); never `planPhase` or `timeoutAtPark`. These two parks emit NO `operator_escalation` event: the order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then the park's one notification attempt (a `notification.sent`/`notification.failed` event when a notifier URL is configured) |
 | `input.timed_out` | the input timeout fired on a park, or `operator_input_needed_pause: false` made it fire at the moment of the park (v0.36 requirement E.3): `outcome` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`), `judge`, `trigger`, `approach`, `maxApproaches`, `expiresAt`, `timeoutMin` (and `planPhase` on a phase gate's park). The engine then acts as if the operator had answered, accepting every finding and waiving none. A `secret` park never emits it |
-| `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile` (and `planPhase` when the question was a phase gate's), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else: they write no waiver, no ruling and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` |
+| `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile` (and `planPhase` when the question was a phase gate's), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else but `rulingFile` (v0.42 B.5, present only when the answer carried a note, which is then recorded as a ruling): they write no waiver and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` (and `rulingFile` the same way) |
 | `task.reopened` | an operator `amend --reopen` ruling took effect (v0.42 B.3): `taskId`, `previous` (`failed` or `petitioned`), `status: "pending"`, `source: "operator"`, `file` (the ruling), `approach`, `oldCriteria`, `newCriteria`. Emitted once per ruling. A reopen of a task in another status emits `amendment.refused` (`mode: "reopen"`) instead |
 | `plan.external_edit_refused` | the `tasks.json` view was edited out of band and a plan write restored it (v0.42 B.3.2): `message` (names `steer` and `amend --reopen`), `taskIds`, `viewReadable`. Nothing is emitted for an ordinary refresh |
 | `dead_end.detected` | v0.41 A: the engine detected a dead end: `kind` (`unreachable`, `no_selectable`, `stagnation` or `validation_exhausted`), `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` on `unreachable` or `faultKind` on `no_selectable`. `status.json` `deadEnd` is set in the same step |
@@ -1097,7 +1097,8 @@ the question's `baseSha`..current HEAD still hits (the message names the commit,
 part and variable, never the value) or when any other key is sent; once clean the
 park is released, `input.answered` is emitted with `kind: "secret"` and the
 worker continues. The response is `{"outcome": "secret_handled", "kind":
-"secret", "approach", "baseSha"}`.
+"secret", "approach", "baseSha"}` (plus `rulingFile` when a `note` was sent,
+below).
 
 A `dead_end` question (`inputQuestion.kind: "dead_end"`, v0.41 A: `pauseReason`
 is the findings park's key; `inputQuestion.deadEndKind` is `unreachable` or
@@ -1106,7 +1107,8 @@ is the findings park's key; `inputQuestion.deadEndKind` is `unreachable` or
 never`). `POST /answer` with no option releases it (`input.answered`, `outcome:
 "dead_end_released"`) after the plan was repaired; the worker loop re-reads the
 plan and parks again if it is still stuck. Any option is refused, as for a
-`petition_hold` question.
+`petition_hold` question, except `note`/`name`, which are recorded as a
+ruling (below).
 
 A `petition_hold` question (`inputQuestion.kind: "petition_hold"`, v0.38 A.5: the
 one prompt adjudication of a held petitioned task found no adjudication or left
@@ -1115,7 +1117,8 @@ the hold unchanged) and a `verified_unchanged` question
 the final peer verdict gate, would be dispatched on the review state key it
 already judged) share one answer contract. Their answer is the host-side
 `ralphctl amend` ruling (or, for `verified_unchanged`, any other change such as a
-commit) made beforehand; the `POST /answer` that follows only releases the park.
+commit) made beforehand; the `POST /answer` that follows only releases the park
+(a `note` it carries is recorded as a ruling, below).
 
 - **Values that refuse the release** (`409`, nothing written, the run stays
   parked): `waive`, `accept`, `cureRounds` or `approaches` with any value other
@@ -1123,12 +1126,20 @@ commit) made beforehand; the `POST /answer` that follows only releases the park.
   `{"approaches": 0}` are refused like `{"waive": ["F1"]}` -- and
   `secretHandled: true`. The message names what applies: the `amend` ruling
   (or the change) and then a bare `answer`.
-- **Fields ignored on these two parks** (the release still happens, `200`):
-  `note` and `name` -- a note is NOT recorded as a ruling here (no
-  `<run-root>/rulings/` file is written; use `ralphctl amend` beforehand or
-  `POST /rule`) --, any key the route does not know, `secretHandled: false` or
-  absent, and a `null` or `[]` value of any refusing key. So `{}` and a body of
-  only `{"note": "..."}` answer the park alike.
+- **Fields ignored on these parks** (the release still happens, `200`): any
+  key the route does not know, `name` sent without a `note`, `secretHandled:
+  false` or absent, and a `null` or `[]` value of any refusing key. So `{}` and
+  a body of only `{"name": "slug"}` answer the park alike.
+- **`note` and `name`** (v0.42 B.5, on every special park: `petition_hold`,
+  `verified_unchanged`, `dead_end` and `secret`): a non-empty `note` is never
+  dropped. Once every other check of the answer has passed (for a `secret`
+  park, `secretHandled: true` and a clean commit scan), the note is recorded
+  as a ruling under `<run-root>/rulings/` (`name` is its file slug, as on
+  `POST /rule`) and the answer's response and `input.answered` payload carry
+  its file name as `rulingFile`. A `note` that is not a non-empty string
+  (`""`, whitespace, a number) cannot be recorded, so the answer is refused
+  (`409`, the message names the note, nothing written, the park stays held).
+  A note on an answer that is refused anyway writes no ruling.
 - **The successful response** is `200` with exactly the `input.answered` payload.
   `petition_hold`: `{"outcome": "petition_hold_released", "kind":
   "petition_hold", "approach", "heldTaskIds"}` (`approach` is the question's;
@@ -1140,8 +1151,9 @@ commit) made beforehand; the `POST /answer` that follows only releases the park.
   `unreachable` dead end (`dead_end.detected`), never reviewed -- and then
   compares the key again, so a release with nothing changed parks again
   without a dispatch. Neither response has `judge`, `waived`, `accepted`, `cureRounds`,
-  `approachesGranted`, `waiverFiles` or `rulingFile`: no waiver, ruling or
-  cure-round change is made, and `status.json` gets no `inputAnswer`.
+  `approachesGranted` or `waiverFiles`, and `rulingFile` only when the body
+  carried a `note` (above): no waiver or cure-round change is made, and
+  `status.json` gets no `inputAnswer`.
 - `inputQuestion.heldTasks` lists `taskId`, `title`, `petition` and `dependents`
   per held task on a `petition_hold` question (`inputQuestion.text` names both
   `amend` forms), and `taskId`, `title`, `status` and `blockedBy` per

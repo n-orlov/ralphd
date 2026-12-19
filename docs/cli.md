@@ -2034,7 +2034,7 @@ and has one answer:
 
 | Option | Meaning |
 |--------|---------|
-| `--secret-handled` | the secret is out of the history. Refused (exit `5`, naming the commit, part and variable, never the value) while the commit scan of the offending range -- the question's `baseSha` up to the workspace's current HEAD -- still hits; once the range scans clean the park is released and the run continues at the worker. Combined with any other option it is refused |
+| `--secret-handled` | the secret is out of the history. Refused (exit `5`, naming the commit, part and variable, never the value) while the commit scan of the offending range -- the question's `baseSha` up to the workspace's current HEAD -- still hits; once the range scans clean the park is released and the run continues at the worker. Combined with any other option but `--note-file`/`--name` it is refused; a `--note-file` with it is recorded as a ruling (`rulingFile`) once the scan is clean, and a note that cannot be recorded refuses the answer with the park held |
 
 A **`petition_hold` question** (`inputQuestion.kind: petition_hold`, `trigger:
 petition_hold`; v0.38 A.5) is what a held petitioned task parks the run on when
@@ -2053,7 +2053,7 @@ ruling file on the host and never apply it (their only engine call is the
 read-only legality check a `--status` ruling makes while the record is
 unreadable, below), so record it first and then run `ralphctl answer <run>` with
 no options: the park is released and the worker re-reads the plan (a hold the
-ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park, so record rulings with `amend`. A bare `ralphctl unpause` is refused.
+ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park still held, never dropped. A bare `ralphctl unpause` is refused.
 
 A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on under
@@ -2098,7 +2098,7 @@ answer <run>` with no options: a changed key dispatches the review, an unchanged
 one parks again. A change that leaves a task waiting behind a failed or skipped
 one (an `amend <task> --status skipped` on a task others depend on, say) makes the
 plan unreachable: it is a dead end (`dead_end.detected`, then the resolver or a
-dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park. A bare `ralphctl unpause` is refused.
+dead-end park), and neither the review nor the peer verdict gate is dispatched. On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park still held, never dropped. A bare `ralphctl unpause` is refused.
 
 Posts through the run's live API (`POST /answer`, docs/api.md), the same route
 the hub panel's `POST /api/runs/<id>/answer` proxies to; all three reach the one

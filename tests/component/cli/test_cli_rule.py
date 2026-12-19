@@ -287,3 +287,154 @@ def test_a_plain_amend_without_reopen_is_unchanged(ctl: Ctl, engine, tmp_path):
     [written] = _amendments(ctl, "tst-amend-plain")
     assert "mode: replace" in written.read_text()
     assert eng.requests == []
+
+
+# -- `answer --note-file` at the special-kind parks (v0.42 B.5) ----------------
+#
+# The CLI posts `POST /answer` to a stub engine that hands the body to a REAL
+# supervisor's `answer` (the engine's own writer), so what is asserted is the
+# whole path: the note file the operator names ends as a ruling under
+# `rulings/` with `rulingFile` on the CLI's output, or the answer is refused
+# (exit 5) with the park still held -- never a silent release.
+
+class _SupervisorEngine(_StubEngine):
+    def __init__(self, sup):
+        from ralphd.engine import answer as answering
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                outer.requests.append({"path": self.path, "body": body})
+                try:
+                    status, reply = 200, sup.answer(
+                        waive=body.get("waive"), accept=body.get("accept"),
+                        cure_rounds=body.get("cureRounds"),
+                        approaches=body.get("approaches"),
+                        note=body.get("note"), note_name=body.get("name"),
+                        secret_handled=bool(body.get("secretHandled")))
+                except answering.AnswerRefused as exc:
+                    status, reply = exc.status, {"detail": exc.message}
+                payload = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+
+def _park_for_cli(tmp_path, which):
+    from tests.conftest import make_supervisor
+    sup = make_supervisor(
+        tmp_path / "engine-run", run_id="park-cli", cfg_defaults=False,
+        max_approaches=1, vigilant=False, on_complete="exit", iterations=30,
+        approach=1, peer_verdict_gate=False, tasks=[
+            {"id": "001", "title": "held", "status": "petitioned",
+             "successCriteria": "c1"},
+            {"id": "002", "title": "waits", "status": "pending",
+             "dependsOn": ["001"], "successCriteria": "c2"}])
+    sup.notifier = lambda text, **kw: None
+    sup._now_epoch = lambda: 1_800_000_000.0
+    if which == "petition_hold":
+        sup._park_for_petition_hold(
+            sup.run.read_tasks(), {"002": ["001"]}, ["001"])
+    elif which == "verified_unchanged":
+        sup._workspace_head_sha = lambda: "a" * 40
+        sup._park_for_verified_unchanged(
+            1, {"head": "a" * 40, "tasks": [["001", "petitioned", False]]},
+            "review")
+    elif which == "dead_end":
+        sup._park_for_dead_end("unreachable", ["001", "002"])
+    else:
+        sup._commit_range_scan_hit = lambda question: None
+        sup._park_for_commit_secret(None, None)
+    assert sup.run.read_status()["inputQuestion"]["kind"] == which
+    return sup
+
+
+def _rulings_of(sup):
+    rdir = sup.run.root / "rulings"
+    return sorted(rdir.glob("*")) if rdir.is_dir() else []
+
+
+PARK_KINDS = ["petition_hold", "verified_unchanged", "dead_end", "secret"]
+
+
+def _answer_argv(which, run_id, *extra):
+    return ["answer", run_id, *(["--secret-handled"] if which == "secret"
+                                else []), *extra]
+
+
+@pytest.mark.parametrize("which", PARK_KINDS)
+def test_answer_note_file_at_a_special_park_ends_as_a_ruling_file(
+        ctl: Ctl, tmp_path, which):
+    sup = _park_for_cli(tmp_path, which)
+    eng = _SupervisorEngine(sup)
+    try:
+        _seed(ctl, "tst-answer-note", eng)
+        note = tmp_path / "note.md"
+        note.write_text("Ruling: the operator's decision on this park.\n")
+        res = ctl.run("--json", *_answer_argv(
+            which, "tst-answer-note", "--note-file", str(note),
+            "--name", "decision"))
+    finally:
+        eng.close()
+
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    [ruled] = _rulings_of(sup)
+    assert "decision" in ruled.name
+    assert "the operator's decision" in ruled.read_text()
+    assert json.loads(res.stdout)["rulingFile"] == ruled.name
+    assert sup.run.read_status()["state"] == "running"
+
+
+@pytest.mark.parametrize("which", PARK_KINDS)
+def test_answer_note_file_human_output_names_the_ruling_file(
+        ctl: Ctl, tmp_path, which):
+    sup = _park_for_cli(tmp_path, which)
+    eng = _SupervisorEngine(sup)
+    try:
+        _seed(ctl, "tst-answer-note-h", eng)
+        note = tmp_path / "note.md"
+        note.write_text("a ruling")
+        res = ctl.run(*_answer_argv(which, "tst-answer-note-h",
+                                    "--note-file", str(note)))
+    finally:
+        eng.close()
+
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    [ruled] = _rulings_of(sup)
+    assert f"recorded as ruling {ruled.name}" in res.stdout
+
+
+@pytest.mark.parametrize("which", PARK_KINDS)
+def test_answer_note_file_with_a_refused_answer_holds_the_park(
+        ctl: Ctl, tmp_path, which):
+    """The answer itself is refused (an option the park refuses, or no
+    `--secret-handled`), so the note is not recorded and nothing releases."""
+    sup = _park_for_cli(tmp_path, which)
+    eng = _SupervisorEngine(sup)
+    try:
+        _seed(ctl, "tst-answer-note-r", eng)
+        note = tmp_path / "note.md"
+        note.write_text("a ruling that must not be dropped silently")
+        argv = (["answer", "tst-answer-note-r", "--note-file", str(note)]
+                + (["--waive", "F1"] if which != "secret" else []))
+        res = ctl.run(*argv)
+    finally:
+        eng.close()
+
+    assert res.returncode == 5, (res.stdout, res.stderr)
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert not _rulings_of(sup)

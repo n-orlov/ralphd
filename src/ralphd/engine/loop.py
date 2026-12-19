@@ -2005,22 +2005,26 @@ class LoopSupervisor:
         if isinstance(question, dict) and question.get("kind") == "secret":
             return self._answer_secret(question, secret_handled, waive=waive,
                                        accept=accept, cure_rounds=cure_rounds,
-                                       approaches=approaches)
+                                       approaches=approaches, note=note,
+                                       note_name=note_name)
         if isinstance(question, dict) and question.get("kind") == (
                 state.VERIFIED_UNCHANGED_KIND):
             return self._answer_verified_unchanged(
                 question, secret_handled, waive=waive, accept=accept,
-                cure_rounds=cure_rounds, approaches=approaches)
+                cure_rounds=cure_rounds, approaches=approaches, note=note,
+                note_name=note_name)
         if isinstance(question, dict) and question.get("kind") == (
                 state.PETITION_HOLD_KIND):
             return self._answer_petition_hold(
                 question, secret_handled, waive=waive, accept=accept,
-                cure_rounds=cure_rounds, approaches=approaches)
+                cure_rounds=cure_rounds, approaches=approaches, note=note,
+                note_name=note_name)
         if isinstance(question, dict) and question.get("kind") == (
                 state.DEAD_END_KIND):
             return self._answer_dead_end(
                 question, secret_handled, waive=waive, accept=accept,
-                cure_rounds=cure_rounds, approaches=approaches)
+                cure_rounds=cure_rounds, approaches=approaches, note=note,
+                note_name=note_name)
         if secret_handled:
             raise answering.AnswerRefused(
                 "--secret-handled answers a `secret` question, and this run's "
@@ -2064,8 +2068,33 @@ class LoopSupervisor:
         self.resume()
         return record
 
+    def _park_answer_note(self, note: object) -> str | None:
+        """v0.42 B.5: the `--note-file` text a special-kind park's answer
+        carries, validated BEFORE anything is written or released. `None`
+        when no note was sent; a note that is not a non-blank string cannot
+        be recorded as a ruling, so it is refused (the park stays held)
+        rather than silently dropped."""
+        if note is None:
+            return None
+        if not isinstance(note, str) or not note.strip():
+            raise answering.AnswerRefused(
+                "the answer's note is empty, so there is no ruling to "
+                "record; send a non-empty `--note-file` or answer without "
+                "one (the park stays held)")
+        return note.strip()
+
+    def _record_park_answer_note(self, record: dict, note_text: str | None,
+                                 note_name: str | None) -> None:
+        """Record the validated note as a ruling under `rulings/` and carry
+        its file name as `rulingFile` on the answer record (only when a note
+        was sent: an answer without one keeps its exact payload)."""
+        if note_text is None:
+            return
+        record["rulingFile"] = self.run.add_ruling(note_text, note_name)
+
     def _answer_petition_hold(self, question: dict, secret_handled: bool,
-                              **others) -> dict:
+                              note: str | None = None,
+                              note_name: str | None = None, **others) -> dict:
         """v0.38 A.5: the park's answer is the operator's `ralphctl amend`
         ruling (waiver or status), recorded host-side and applied by the
         worker loop; `ralphctl answer <run>` with no option only releases
@@ -2081,17 +2110,20 @@ class LoopSupervisor:
                 f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
                 f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}` "
                 "with no options")
+        note_text = self._park_answer_note(note)
         record = {"outcome": "petition_hold_released",
                   "kind": state.PETITION_HOLD_KIND,
                   "approach": question.get("approach"),
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
+        self._record_park_answer_note(record, note_text, note_name)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
     def _answer_dead_end(self, question: dict, secret_handled: bool,
-                         **others) -> dict:
+                         note: str | None = None,
+                         note_name: str | None = None, **others) -> dict:
         """v0.41 A: `ralphctl answer <run>` with no option releases a
         `dead_end` park after the operator repaired the plan. The worker
         loop re-reads it from the top: a plan that is still stuck parks
@@ -2102,18 +2134,23 @@ class LoopSupervisor:
                 "this run is parked on a dead end; repair the plan "
                 f"(`ralphctl steer {self.cfg.run_id} ...`), then run "
                 f"`ralphctl answer {self.cfg.run_id}` with no options")
+        note_text = self._park_answer_note(note)
         record = {"outcome": "dead_end_released",
                   "kind": state.DEAD_END_KIND,
                   "deadEndKind": question.get("deadEndKind"),
                   "approach": question.get("approach"),
                   "tasks": list(question.get("tasks") or [])}
+        self._record_park_answer_note(record, note_text, note_name)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
         return record
 
     def _answer_verified_unchanged(self, question: dict,
-                                   secret_handled: bool, **others) -> dict:
+                                   secret_handled: bool,
+                                   note: str | None = None,
+                                   note_name: str | None = None,
+                                   **others) -> dict:
         """v0.38 B.2: `ralphctl answer <run>` with no option releases the
         `verified_unchanged` park. The run re-enters `review`, which
         compares the review state key again: a changed state dispatches the
@@ -2128,15 +2165,18 @@ class LoopSupervisor:
                 + " on this exact state; change something "
                 f"(`ralphctl amend {self.cfg.run_id} ...` or a commit), "
                 f"then `ralphctl answer {self.cfg.run_id}` with no options")
+        note_text = self._park_answer_note(note)
         record = {"outcome": "verified_unchanged_released",
                   "kind": state.VERIFIED_UNCHANGED_KIND,
                   "approach": question.get("approach")}
+        self._record_park_answer_note(record, note_text, note_name)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
-    def _answer_secret(self, question: dict, secret_handled: bool, **others
-                       ) -> dict:
+    def _answer_secret(self, question: dict, secret_handled: bool,
+                       note: str | None = None,
+                       note_name: str | None = None, **others) -> dict:
         """C.5: the one answer to a `secret` question is `--secret-handled`.
         Refused while the commit scan of the offending range still hits (the
         refusal names the hit's sha, part and variable, never the value);
@@ -2159,9 +2199,11 @@ class LoopSupervisor:
                 f"{hit.get('variable')!r}. Remove the secret from the "
                 "history (amend, reset or rewrite the commit), then answer "
                 "--secret-handled again")
+        note_text = self._park_answer_note(note)
         record = {"outcome": "secret_handled", "kind": "secret",
                   "approach": question.get("approach"),
                   "baseSha": question.get("baseSha")}
+        self._record_park_answer_note(record, note_text, note_name)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()

@@ -118,8 +118,7 @@ def test_values_that_refuse_the_release_leave_the_park_untouched(
 # -- POST /answer: the fields the park ignores, and the response -------------
 
 IGNORED = [
-    {}, {"note": "an ignored note"}, {"note": "n", "name": "slug"},
-    {"name": "slug"}, {"unknown": 1},
+    {}, {"name": "slug"}, {"unknown": 1},
     {"secretHandled": False}, {"waive": [], "accept": []},
     {"waive": None, "cureRounds": None, "approaches": None},
 ]
@@ -146,7 +145,8 @@ def test_ignored_fields_still_release_with_exactly_the_answered_payload(
     assert {k: v for k, v in answered[0].items()
             if k not in ("id", "ts", "type")} == expected
     # none of the findings-only side effects, whatever the body carried
-    assert not _rulings(sup), "a note is not recorded as a ruling here"
+    assert not _rulings(sup), "no note was sent, so no ruling is written"
+    assert "rulingFile" not in response.json()
     status = sup.run.read_status()
     assert status.get("inputAnswer") is None
     assert status["state"] == "running" and status.get("inputQuestion") is None
@@ -154,6 +154,105 @@ def test_ignored_fields_still_release_with_exactly_the_answered_payload(
     # released: input.answered, then the park is cleared
     types = _types(sup)
     assert types.index("input.answered") < types.index("run.unpaused")
+
+
+# -- POST /answer: a note is recorded as a ruling, or refused (v0.42 B.5) ----
+
+def _park_dead_end(tmp_path):
+    sup, _ = _park(tmp_path, "petition_hold")
+    sup.run.update_status(state="running", inputQuestion=None)
+    sup._park_for_dead_end("unreachable", ["001", "002"])
+    assert sup.run.read_status()["inputQuestion"]["kind"] == "dead_end"
+    return sup
+
+
+def _park_secret(tmp_path, hit=None):
+    sup, _ = _park(tmp_path, "petition_hold")
+    sup.run.update_status(state="running", inputQuestion=None)
+    sup._commit_range_scan_hit = lambda question: hit
+    sup._park_for_commit_secret(None, None)
+    assert sup.run.read_status()["inputQuestion"]["kind"] == "secret"
+    return sup
+
+
+def _park_any(tmp_path, which):
+    if which == "dead_end":
+        return _park_dead_end(tmp_path)
+    if which == "secret":
+        return _park_secret(tmp_path)
+    return _park(tmp_path, which)[0]
+
+
+def _valid_answer(which):
+    """The otherwise valid answer of each park (the `secret` one is
+    `secretHandled`, the others are bare)."""
+    return {"secretHandled": True} if which == "secret" else {}
+
+
+NOTE_KINDS = KINDS + ("dead_end", "secret")
+
+
+@pytest.mark.parametrize("which", NOTE_KINDS)
+def test_a_note_with_the_answer_is_recorded_as_a_ruling(tmp_path, which):
+    sup = _park_any(tmp_path, which)
+    body = {**_valid_answer(which), "note": "  the operator's ruling \n",
+            "name": "park-ruling"}
+    with TestClient(create_app(sup.cfg, sup.run, sup)) as client:
+        response = client.post("/answer", json=body)
+
+    assert response.status_code == 200, response.text
+    [ruled] = _rulings(sup)
+    assert ruled.parent.name == "rulings" and "park-ruling" in ruled.name
+    assert "the operator's ruling" in ruled.read_text()
+    assert response.json()["rulingFile"] == ruled.name
+    [answered] = _answered(sup)
+    assert answered["rulingFile"] == ruled.name
+    assert [e["text"] for e in sup.run.ruling_entries()] == [
+        "the operator's ruling"]
+    assert sup.run.read_status()["state"] == "running"
+
+
+@pytest.mark.parametrize("which", NOTE_KINDS)
+@pytest.mark.parametrize("note", ["", "   \n", 7])
+def test_a_note_that_is_no_ruling_is_refused_and_the_park_is_held(
+        tmp_path, which, note):
+    sup = _park_any(tmp_path, which)
+    before = _types(sup)
+    with TestClient(create_app(sup.cfg, sup.run, sup)) as client:
+        response = client.post(
+            "/answer", json={**_valid_answer(which), "note": note})
+
+    assert response.status_code == 409, response.text
+    assert "note" in response.text
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert _types(sup) == before and not _answered(sup) and not _rulings(sup)
+
+
+@pytest.mark.parametrize("which", NOTE_KINDS)
+def test_a_note_never_rescues_an_answer_the_park_refuses(tmp_path, which):
+    sup = _park_any(tmp_path, which)
+    body = {"waive": ["F1"], "note": "recorded only on a valid answer"}
+    if which == "secret":
+        body = {"note": "no --secret-handled, so no release"}
+    with TestClient(create_app(sup.cfg, sup.run, sup)) as client:
+        response = client.post("/answer", json=body)
+
+    assert response.status_code == 409, response.text
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert not _answered(sup) and not _rulings(sup)
+
+
+def test_a_secret_answer_while_the_scan_still_hits_records_no_ruling(tmp_path):
+    sup = _park_secret(tmp_path, hit={"sha": "b" * 40, "part": "blob",
+                                      "variable": "SOME_VARIABLE"})
+    with TestClient(create_app(sup.cfg, sup.run, sup)) as client:
+        response = client.post("/answer", json={
+            "secretHandled": True, "note": "I removed it"})
+
+    assert response.status_code == 409, response.text
+    assert "still hits" in response.text
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert not _answered(sup) and not _rulings(sup)
 
 
 # -- the events and their order ----------------------------------------------
@@ -219,9 +318,9 @@ def test_api_reference_names_refusing_and_ignored_values_and_responses():
     section = _section((ROOT / "docs/api.md").read_text(),
                        "### `POST /answer`", "### `POST /retry`")
     for needle in (
-            "Values that refuse the release", "Fields ignored on these two parks",
+            "Values that refuse the release", "Fields ignored on these parks",
             '{"cureRounds": 0}', '{"approaches": 0}', "`secretHandled: true`",
-            "`note` and `name`", "NOT recorded as a ruling",
+            "`note` and `name`", "`rulingFile`", "the park stays held",
             '"outcome": "petition_hold_released"', "`heldTaskIds`",
             '"outcome": "verified_unchanged_released"',
             "`inputAnswer`", "ONE best-effort notification",

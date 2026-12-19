@@ -6684,6 +6684,14 @@ def cmd_rule(args):
     out(args, res, f"ruling recorded: {res}")
 
 
+def _ruling_note(message: str, res: dict) -> str:
+    """v0.42 B.5: name the ruling file a park answer's `--note-file` was
+    recorded as (`rulingFile` of the engine's answer record)."""
+    if res.get("rulingFile"):
+        return f"{message}; the note is recorded as ruling {res['rulingFile']}"
+    return message
+
+
 def cmd_answer(args):
     """v0.36 C.2: answer the findings question an `awaiting_input` run is
     parked on -- the only way to leave that state besides the input timeout.
@@ -6722,22 +6730,25 @@ def cmd_answer(args):
         body["secretHandled"] = True
     res = api(args.run_id, "POST", "/answer", body)
     if res.get("kind") == "secret":
-        out(args, res, "answered: secret handled (the commit scan of the "
-            "offending range is clean; the worker carries on)")
+        out(args, res, _ruling_note("answered: secret handled (the commit scan of the "
+            "offending range is clean; the worker carries on)", res))
         return
     if res.get("kind") == "verified_unchanged":
-        out(args, res, "answered: the verified_unchanged park is released "
+        out(args, res, _ruling_note(
+            "answered: the verified_unchanged park is released "
             "(the run compares the review state key again: a changed state "
-            "dispatches the final review, an unchanged one parks again)")
+            "dispatches the final review, an unchanged one parks again)", res))
         return
     if res.get("kind") == "dead_end":
-        out(args, res, "answered: the dead-end park is released (the run "
-            "re-reads the plan; a plan that is still stuck parks again)")
+        out(args, res, _ruling_note(
+            "answered: the dead-end park is released (the run "
+            "re-reads the plan; a plan that is still stuck parks again)", res))
         return
     if res.get("kind") == "petition_hold":
-        out(args, res, "answered: the petition-hold park is released (the "
+        out(args, res, _ruling_note(
+            "answered: the petition-hold park is released (the "
             "run re-reads the plan; a hold your `amend` ruling did not move "
-            "parks again)")
+            "parks again)", res))
         return
     out(args, res, f"answered: {res.get('outcome')} (waived "
         f"{res.get('waived') or 'none'}, accepted "
