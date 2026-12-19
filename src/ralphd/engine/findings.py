@@ -301,18 +301,25 @@ def copy_json_value(value: Any) -> Any:
     return holder[0]
 
 
-def write_findings_json(path: Path, findings: list[dict]) -> None:
+def write_findings_json(path: Path, findings: list[dict], *,
+                        any_depth: bool = False) -> None:
     """Write `findings` to `path` as the machine-readable sidecar, after
     validating every finding through the one schema engine. Raises
     `ValueError` — never writes a partially-invalid channel — when any
     finding is malformed; the caller (a future task's engine wiring) is
     expected to treat that the same way any other contract violation is
-    treated, not to catch and ignore it."""
+    treated, not to catch and ignore it.
+
+    `any_depth=True` (`state.atomic_write_json`) is for the engine's own
+    writes of a list it already holds -- a gate re-ask's repair, an
+    archived copy: they run from deep inside the engine's call stack, where
+    the plain indented encoder gives up at a shallower nesting than the
+    same write from anywhere else."""
     errors = validate_findings(findings)
     if errors:
         raise ValueError(
             "refusing to write an invalid findings channel: " + "; ".join(errors))
-    atomic_write_json(path, list(findings))
+    atomic_write_json(path, list(findings), any_depth=any_depth)
 
 
 def attribute_authorship(items: list[dict], author: str) -> list[dict]:

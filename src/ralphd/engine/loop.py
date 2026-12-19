@@ -12471,7 +12471,7 @@ class LoopSupervisor:
             return raw, usage
         items = corrected.pop("findings")
         try:
-            findings.write_findings_json(path, items)
+            findings.write_findings_json(path, items, any_depth=True)
         except (ValueError, OSError, TypeError) as exc:
             log.warning("verdict_gate re-ask findings not written: %s", exc)
         else:
@@ -17746,7 +17746,7 @@ class LoopSupervisor:
             "reason": (payload or {}).get("reason"),
             "iteration": iteration,
             "startHead": start_head, "headReviewed": head_reviewed}
-        atomic_write_json(d / f"{stem}.json", record)
+        atomic_write_json(d / f"{stem}.json", record, any_depth=True)
         (d / f"{stem}.md").write_text(md_text)
         rel = Path("artifacts") / "phase-reviews"
         paths = [str(rel / f"{stem}.json"), str(rel / f"{stem}.md")]
@@ -25096,7 +25096,8 @@ class LoopSupervisor:
                 pass
             return
         attributed = findings.attribute_authorship(items, author)
-        findings.write_findings_json(dest_dir / src.name, attributed)
+        findings.write_findings_json(dest_dir / src.name, attributed,
+                                     any_depth=True)
 
     def _write_composite_prd(self, approach: int) -> None:
         """Fold every archived approach's handoff artifacts into the next
@@ -25144,7 +25145,7 @@ class LoopSupervisor:
                 if items:
                     parts.append(
                         f"\n### Structured findings ({json_path.name})\n"
-                        + json.dumps(items, indent=2) + "\n")
+                        + state.dumps_json_any_depth(items) + "\n")
         parts.append("\nAddress ALL review findings above in this new attempt. "
                      "Do not blindly repeat the previous approach.\n")
         from .state import atomic_write

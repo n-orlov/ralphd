@@ -711,8 +711,117 @@ def atomic_write(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
-def atomic_write_json(path: Path, obj: Any) -> None:
-    atomic_write(path, json.dumps(obj, indent=2) + "\n")
+def atomic_write_json(path: Path, obj: Any, *, any_depth: bool = False) -> None:
+    """Write `obj` as indented JSON. `any_depth=True` is for an engine
+    record that holds a value an earlier write already accepted (a gate's
+    validated findings list, nested a few levels deeper inside the record,
+    written from a deeper call stack): `json.dumps(indent=2)` recurses in
+    Python frames, so its nesting limit falls with both, and such a record
+    is then encoded by `dumps_json_any_depth` instead -- the same text,
+    with no nesting limit of its own."""
+    if not any_depth:
+        atomic_write(path, json.dumps(obj, indent=2) + "\n")
+        return
+    atomic_write(path, dumps_json_any_depth(obj) + "\n")
+
+
+def _json_float(value: float) -> str:
+    if value != value:
+        return "NaN"
+    if value == math.inf:
+        return "Infinity"
+    if value == -math.inf:
+        return "-Infinity"
+    return float.__repr__(value)
+
+
+def _json_scalar(value: Any) -> str | None:
+    if isinstance(value, str):
+        return json.encoder.encode_basestring_ascii(value)
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return int.__repr__(value)
+    if isinstance(value, float):
+        return _json_float(value)
+    return None
+
+
+def _json_key(key: Any) -> str:
+    if isinstance(key, str):
+        return key
+    if isinstance(key, float):
+        return _json_float(key)
+    if key is True:
+        return "true"
+    if key is False:
+        return "false"
+    if key is None:
+        return "null"
+    if isinstance(key, int):
+        return int.__repr__(key)
+    raise TypeError(f"keys must be str, int, float, bool or None, "
+                    f"not {key.__class__.__name__}")
+
+
+def dumps_json_any_depth(obj: Any, indent: int = 2) -> str:
+    """`json.dumps(obj, indent=indent)`, byte for byte, at any nesting
+    depth: the standard encoder is tried first, and a value nested past
+    what it can recurse through is encoded again by an explicit-stack walk
+    with the same rules (key order, separators, `NaN`/`Infinity`, ASCII
+    escapes, circular-reference and unserializable-type errors)."""
+    try:
+        return json.dumps(obj, indent=indent)
+    except RecursionError:
+        pass
+    pad = " " * indent
+    out: list[str] = []
+    markers: set[int] = set()
+    # each frame: [iterator, is_dict, level, first, id]
+    stack: list[list[Any]] = []
+
+    def put(value: Any, level: int) -> None:
+        if isinstance(value, (list, tuple, dict)):
+            is_dict = isinstance(value, dict)
+            if not value:
+                out.append("{}" if is_dict else "[]")
+                return
+            if id(value) in markers:
+                raise ValueError("Circular reference detected")
+            markers.add(id(value))
+            out.append("{" if is_dict else "[")
+            stack.append([iter(value.items()) if is_dict else iter(value),
+                          is_dict, level + 1, True, id(value)])
+            return
+        text = _json_scalar(value)
+        if text is None:
+            raise TypeError(f"Object of type {value.__class__.__name__} "
+                            "is not JSON serializable")
+        out.append(text)
+
+    put(obj, 0)
+    while stack:
+        frame = stack[-1]
+        iterator, is_dict, level = frame[0], frame[1], frame[2]
+        try:
+            item = next(iterator)
+        except StopIteration:
+            stack.pop()
+            markers.discard(frame[4])
+            out.append("\n" + pad * (level - 1) + ("}" if is_dict else "]"))
+            continue
+        out.append(("\n" if frame[3] else ",\n") + pad * level)
+        frame[3] = False
+        if is_dict:
+            key, item = item
+            out.append(json.encoder.encode_basestring_ascii(_json_key(key))
+                       + ": ")
+        put(item, level)
+    return "".join(out)
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -8929,7 +9038,7 @@ def record_approach_verdict(run_root: Path, approach: int, channel: str, *,
     merged["approach"] = approach
     approaches[str(approach)] = merged
     atomic_write_json(approach_metadata_path(run_root),
-                      {**doc, "approaches": approaches})
+                      {**doc, "approaches": approaches}, any_depth=True)
     return entry
 
 
