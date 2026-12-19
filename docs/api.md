@@ -46,7 +46,7 @@ Two independent gates, and only the second is the boundary:
 
 **Mutating routes** (require `control_token` when one is configured, i.e.
 unconditionally for any run started or resumed by `ralphctl` after task
-004): `POST /steering`, `POST /rule`, `POST /answer`, `POST /interrupt`, `POST /tasks/{task_id}/undefer`, `POST /pause`, `POST /resume`,
+004): `POST /steering`, `POST /rule`, `POST /answer`, `POST /reopen`, `POST /interrupt`, `POST /tasks/{task_id}/undefer`, `POST /pause`, `POST /resume`,
 `POST /retry`, `POST /abort`, `POST /shutdown`, `PATCH /config/budget`,
 `PUT /config/prompts/{name}`, `PUT`/`DELETE /config/skills/{name}`,
 `PUT`/`DELETE /config/creds/{name}`, `PUT /config/llm`. This list is
@@ -917,6 +917,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `input.parked` | the run entered `awaiting_input` on a question (v0.36 requirement C.1/H.2). On a findings question: the `inputQuestion` fields `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout` (and `planPhase` on a park a plan phase's gate raised, PRD v0.37 D.3), emitted once per park after `status.json` already reads `state: "awaiting_input"` and after the `operator_escalation` event carrying the full text; with `operator_input_needed_pause: false` the run never leaves `running`: the event carries `timeoutAtPark: true` and an `expiresAt` equal to the park time. On a `petition_hold` park (v0.38 A.5) and a `verified_unchanged` park (B.2/B.3) the payload is the whole `inputQuestion` except `parkedAt` (the event's own `ts`): the findings fields with `findings: []`, `judge` `null` (`petition_hold`) or `"review"`/`"verdict_gate"` (`verified_unchanged`), `expiresAt: null`, `onTimeout: "never"`, plus `heldTasks` and `text` (and `reviewStateKey` on `verified_unchanged`); never `planPhase` or `timeoutAtPark`. These two parks emit NO `operator_escalation` event: the order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then the park's one notification attempt (a `notification.sent`/`notification.failed` event when a notifier URL is configured) |
 | `input.timed_out` | the input timeout fired on a park, or `operator_input_needed_pause: false` made it fire at the moment of the park (v0.36 requirement E.3): `outcome` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`), `judge`, `trigger`, `approach`, `maxApproaches`, `expiresAt`, `timeoutMin` (and `planPhase` on a phase gate's park). The engine then acts as if the operator had answered, accepting every finding and waiving none. A `secret` park never emits it |
 | `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile` (and `planPhase` when the question was a phase gate's), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else: they write no waiver, no ruling and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` |
+| `task.reopened` | an operator `amend --reopen` ruling took effect (v0.42 B.3): `taskId`, `previous` (`failed` or `petitioned`), `status: "pending"`, `source: "operator"`, `file` (the ruling), `approach`, `oldCriteria`, `newCriteria`. Emitted once per ruling. A reopen of a task in another status emits `amendment.refused` (`mode: "reopen"`) instead |
 | `dead_end.detected` | v0.41 A: the engine detected a dead end: `kind` (`unreachable`, `no_selectable`, `stagnation` or `validation_exhausted`), `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` on `unreachable` or `faultKind` on `no_selectable`. `status.json` `deadEnd` is set in the same step |
 | `dead_end.resolved` | v0.41 B.7: the resolver's action was carried out: `kind`, `action` (`plan_edit` or `petition`), `taskIds`, `approach`; for `plan_edit` also `inserted`, `updated`, `skipped` (task ids) and the resolver's optional `reason`; for `petition` also `petition` (the obligation, which identifies it) and `petitionType`. A `plan_edit` is applied through the steer hat's own tool broker (`source: resolver`, a skip served as `task-update` with `status: skipped`) against a staged plan, written in one `tasks.json` write, and logged as a steer with origin resolver: one `steer.tool_call` per operation (`source` and `origin` are `resolver`, `op` is the resolver's operation: `task-insert`, `task-update` or `skip`) and the status applier's own `amendment_status_applied` per skip (`previous` is the status the task held, `source` `steer`, `origin` `resolver`) |
 | `dead_end.escalated` | v0.41 B.7: a dead end went to the operator instead of being resolved: `kind`, `taskIds`, `approach`, `reason` -- `resolver` (the resolver escalated; also `question`, and the run parks in `awaiting_input`), `budget` (`dead_end_resolutions` or `dead_end_resolutions_per_task` was spent, so the resolver was not dispatched) or `contract` (the resolver's contract ladder was exhausted). The configured notifier receives it |
@@ -1057,6 +1058,29 @@ A ruling never releases anything (v0.36 requirement D.1): filing one records
 it and it reaches both judges and planning, whatever state the run is in. A
 run parked in `awaiting_input` stays parked until `POST /answer` (or the input
 timeout) leaves it, and an operator `paused` hold stays as it was.
+
+### `POST /reopen`
+v0.42 B.3: the engine half of `ralphctl amend <run> <task> --reopen --file
+<ruling>` (see [cli.md](cli.md)). The CLI records a `mode: reopen` ruling on the
+host (the read-only amendments mount) and then rings this route, with no body, so
+a parked run wakes at once. The route applies every recorded `--reopen` ruling
+the engine has not yet decided on (`LoopSupervisor.apply_operator_reopen_rulings`,
+which the worker and review step boundaries and the engine's start also call, so
+a ruling recorded while the engine was down is applied when it comes back).
+Response: `{"decided": [{"file", "taskId", "applied", "previous", "reason"}]}`,
+empty when there was nothing to apply. `409` when the job has finished.
+
+A `failed` or `petitioned` task goes to `pending` in one write:
+`validationAttempts` is `0` (the spent count is kept as
+`priorValidationAttempts`), `failureKind` and `tierLadderExhausted` are dropped,
+and `successCriteria` is the ruling text, with `criteriaFingerprint` and
+`criteriaOfRecord` moved with it. A `dead_end` or `petition_hold` park that names
+the task is released as a bare `answer` releases it (`input.answered`,
+`dead_end_released` / `petition_hold_released`). A task in any other status is
+refused for good: nothing is written and an `amendment.refused` event
+(`mode: "reopen"`, `reason` naming the status) is emitted. A ruling is decided
+once, across engine restarts too, and a ruling recorded against another approach
+is not applied.
 
 ### `POST /answer`
 v0.36 requirement C: the one route that answers an `awaiting_input` findings

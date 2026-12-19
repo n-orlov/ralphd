@@ -19,6 +19,11 @@ here is the CLI contract:
 - `--json` prints the engine's JSON body verbatim;
 - exit codes match the other control commands: 3 unknown run, 4
   unreachable API.
+
+`amend --reopen --file` (v0.42 B.3) is the other operator-ruling verb that
+rings the engine; its CLI contract (parser combinations, the refusal naming
+a task's status, the ruling file written, the engine rung once) is proven at
+the end of this module against the same stub engine.
 """
 
 from __future__ import annotations
@@ -180,3 +185,105 @@ def test_rule_unreachable_api_exits_4(ctl: Ctl, tmp_path):
     rfile.write_text("text")
     res = ctl.run("rule", "tst-rule-unreachable", "--file", str(rfile))
     assert res.returncode == 4
+
+
+# -- v0.42 B.3: `amend --reopen --file` --------------------------------------
+
+def _tasks_doc(rdir, status: str) -> None:
+    (rdir / "tasks.json").write_text(json.dumps({"tasks": [
+        {"id": "014", "title": "the stuck one", "status": status,
+         "successCriteria": "old criteria"}]}))
+
+
+def _ruling(tmp_path, text="The replacement criteria: the thing is done."):
+    f = tmp_path / "reopen-ruling.md"
+    f.write_text(text)
+    return f
+
+
+def _amendments(c: Ctl, run_id: str) -> list:
+    return sorted((c.registry / "configs" / run_id / "amendments").glob("*.md")) \
+        if (c.registry / "configs" / run_id / "amendments").is_dir() else []
+
+
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_reopen_records_the_ruling_and_rings_the_engine(
+        ctl: Ctl, engine, tmp_path, status):
+    eng = engine(body={"decided": []})
+    _seed(ctl, "tst-reopen", eng)
+    _tasks_doc(ctl.registry / "runs" / "tst-reopen", status)
+    res = ctl.run("amend", "tst-reopen", "014", "--reopen",
+                  "--file", str(_ruling(tmp_path)))
+    assert res.returncode == 0, res.stderr
+    [written] = _amendments(ctl, "tst-reopen")
+    raw = written.read_text()
+    assert "task: 014\nmode: reopen\n" in raw
+    assert "The replacement criteria: the thing is done." in raw
+    assert [(r["method"], r["path"]) for r in eng.requests] == [
+        ("POST", "/reopen")]
+
+
+def test_reopen_is_refused_naming_the_status_and_records_nothing(
+        ctl: Ctl, engine, tmp_path):
+    eng = engine()
+    _seed(ctl, "tst-reopen-validated", eng)
+    _tasks_doc(ctl.registry / "runs" / "tst-reopen-validated", "validated")
+    res = ctl.run("amend", "tst-reopen-validated", "014", "--reopen",
+                  "--file", str(_ruling(tmp_path)))
+    assert res.returncode == 2
+    assert "'validated'" in res.stderr and "reopen refused" in res.stderr
+    assert _amendments(ctl, "tst-reopen-validated") == []
+    assert eng.requests == []
+
+
+def test_reopen_without_an_engine_still_records_the_ruling(ctl: Ctl, tmp_path):
+    _seed(ctl, "tst-reopen-down")           # nothing listens on the port
+    _tasks_doc(ctl.registry / "runs" / "tst-reopen-down", "failed")
+    res = ctl.run("amend", "tst-reopen-down", "014", "--reopen",
+                  "--file", str(_ruling(tmp_path)))
+    assert res.returncode == 0, res.stderr
+    assert len(_amendments(ctl, "tst-reopen-down")) == 1
+    assert "could not be reached" in res.stdout
+
+
+@pytest.mark.parametrize("extra", [
+    ["--waive"], ["--status", "skipped"], ["--wave"], ["--list"],
+    ["--repoint", "1", "--to", "014"], ["inline text"],
+])
+def test_reopen_combines_with_nothing_but_a_task_id_and_file(
+        ctl: Ctl, engine, tmp_path, extra):
+    eng = engine()
+    _seed(ctl, "tst-reopen-combo", eng)
+    _tasks_doc(ctl.registry / "runs" / "tst-reopen-combo", "failed")
+    res = ctl.run("amend", "tst-reopen-combo", "014", "--reopen",
+                  "--file", str(_ruling(tmp_path)), *extra)
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert _amendments(ctl, "tst-reopen-combo") == []
+    assert eng.requests == []
+
+
+@pytest.mark.parametrize("argv", [
+    ["amend", "tst-reopen-nofile", "014", "--reopen"],
+    ["amend", "tst-reopen-nofile", "--reopen", "--file", "{f}"],
+])
+def test_reopen_needs_file_and_a_task_id(ctl: Ctl, engine, tmp_path, argv):
+    eng = engine()
+    _seed(ctl, "tst-reopen-nofile", eng)
+    _tasks_doc(ctl.registry / "runs" / "tst-reopen-nofile", "failed")
+    argv = [a.replace("{f}", str(_ruling(tmp_path))) for a in argv]
+    res = ctl.run(*argv)
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert _amendments(ctl, "tst-reopen-nofile") == []
+    assert eng.requests == []
+
+
+def test_a_plain_amend_without_reopen_is_unchanged(ctl: Ctl, engine, tmp_path):
+    eng = engine()
+    _seed(ctl, "tst-amend-plain", eng)
+    _tasks_doc(ctl.registry / "runs" / "tst-amend-plain", "failed")
+    res = ctl.run("amend", "tst-amend-plain", "014", "--file",
+                  str(_ruling(tmp_path)))
+    assert res.returncode == 0, res.stderr
+    [written] = _amendments(ctl, "tst-amend-plain")
+    assert "mode: replace" in written.read_text()
+    assert eng.requests == []

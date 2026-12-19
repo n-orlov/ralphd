@@ -52,6 +52,7 @@ EXPECTED_MUTATING = frozenset(
         ("POST", "/shutdown"),
         ("POST", "/rule"),
         ("POST", "/answer"),
+        ("POST", "/reopen"),
     }
 )
 

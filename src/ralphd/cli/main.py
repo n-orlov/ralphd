@@ -70,7 +70,11 @@ from ..engine.redact import is_secret_name, scrub_text
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
-from ..engine.transitions import OPERATOR_RULEABLE_TASK_STATUSES, TASK_STATUSES
+from ..engine.transitions import (
+    OPERATOR_RULEABLE_TASK_STATUSES,
+    TASK_STATUSES,
+    reopen_refusal,
+)
 from ..engine.state import (
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
@@ -85,6 +89,7 @@ from ..engine.state import (
     NO_ROUTER_CALLS,
     LOADABLE_NONTERMINAL_STATES,
     RUN_DOCUMENT_ABSENT,
+    AMENDMENT_MODE_REOPEN,
     AMENDMENT_MODE_STATUS,
     AMENDMENT_WAVE_TARGET,
     TASK_BLOCKED_FIELD,
@@ -6839,7 +6844,8 @@ def _amend_authoritative_task(run_id: str, task_id: str) -> tuple[str, dict | No
     return "ok", None
 
 
-def _amend_engine_decision(args, reason: str) -> tuple[bool, object, str]:
+def _amend_engine_decision(args, reason: str, status: str | None = None
+                           ) -> tuple[bool, object, str]:
     """The live engine's own answer to "is this status ruling refused?",
     via the read-only `GET /tasks/<id>/status-ruling` (the engine reads its
     own record and asks `state.task_status_change_refusal`). Returns
@@ -6852,7 +6858,8 @@ def _amend_engine_decision(args, reason: str) -> tuple[bool, object, str]:
     nothing recorded: a ruling is never accepted on a decision nobody
     authoritative made."""
     path = (f"/tasks/{urllib.parse.quote(str(args.task_id), safe='')}"
-            f"/status-ruling?status={urllib.parse.quote(args.status, safe='')}"
+            f"/status-ruling?status="
+            f"{urllib.parse.quote(status or args.status, safe='')}"
             f"&reason={urllib.parse.quote(reason or '', safe='')}")
     unavailable = (
         f"the authoritative task record "
@@ -6926,6 +6933,87 @@ def _amend_status_door_check(args, reason: str) -> None:
         die(2, f"status ruling refused: task {args.task_id} is {current!r} "
                f"({where}); {current!r} -> {args.status!r} is not allowed: "
                f"{refusal}; nothing was recorded")
+
+
+def _amend_reopen_door_check(args) -> None:
+    """v0.42 B.3: refuse `--reopen` for a task that is not `failed` or
+    `petitioned`, naming its status, before any ruling file is written. The
+    decision is made on the authoritative record, like the status door
+    (`_amend_status_door_check`); when a live container holds it unreadable
+    the engine is asked (`_amend_engine_decision`), and when it cannot
+    answer nothing is recorded. An id the record does not hold is refused
+    unless `--force`."""
+    state, task = _amend_authoritative_task(args.run_id, args.task_id)
+    if state == "absent":
+        return
+    if state == "unreadable":
+        found, current, _ = _amend_engine_decision(args, "", status="pending")
+        where = "the engine's record"
+    else:
+        found = task is not None
+        current = task.get("status", "pending") if found else None
+        where = "record/tasks.json"
+    if not found:
+        if args.force:
+            return
+        die(2, f"task {args.task_id!r} is not in the authoritative task "
+               f"record ({where}); pass --force to record the ruling anyway; "
+               "nothing was recorded")
+    refusal = reopen_refusal(current)
+    if refusal:
+        die(2, f"reopen refused: task {args.task_id} is {current!r} "
+               f"({where}); {refusal}; nothing was recorded")
+
+
+def _amend_reopen(args) -> None:
+    """v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>`.
+
+    The ruling file is the task's replacement criteria. It is recorded as a
+    `mode: reopen` amendment (the same host-side writer every ruling goes
+    through); the engine applies it -- a `failed` or `petitioned` task goes
+    back to `pending` with its attempts reset and a fresh criteria
+    fingerprint, and a dead-end or `petition_hold` park the task caused is
+    released, with no bare `answer`. The engine is rung once, best effort
+    (`POST /reopen`), so a parked run wakes at once; an engine that cannot
+    be reached applies the ruling at its next step boundary or start.
+
+    `--reopen` takes exactly a task id and `--file`: the replacement
+    criteria are never an inline argument or stdin, and it combines with
+    nothing but `--approach` and `--force`."""
+    if not args.file:
+        die(2, "--reopen needs --file <ruling>: the ruling file is the "
+               "task's replacement criteria")
+    if (args.text or args.waive or args.status or args.wave or args.list
+            or args.repoint is not None or args.to):
+        die(2, "--reopen takes a task id and --file only; drop the text/"
+               "--waive/--status/--wave/--list/--repoint/--to")
+    if not args.task_id:
+        die(2, "--reopen needs a task id")
+    _require_run(args.run_id)
+    try:
+        text = Path(args.file).read_text()
+    except OSError as e:
+        die(2, f"cannot read --file {args.file!r}: {e}")
+    if not text.strip():
+        die(2, "empty ruling text")
+    _amend_reopen_door_check(args)
+    cdir = config_root(args.run_id)
+    cdir.mkdir(parents=True, exist_ok=True)
+    approach = _amend_resolve_approach(args)
+    fname = write_amendment(cdir, args.task_id, text, reopen=True,
+                            approach=approach)
+    woke = None
+    try:
+        woke = api(args.run_id, "POST", "/reopen", timeout=10)
+    except SystemExit:
+        woke = None
+    note = ("the engine applied it now" if woke is not None else
+            "the engine could not be reached; it applies the ruling at its "
+            "next step boundary or start")
+    out(args, {"file": fname, "taskId": args.task_id, "reopen": True,
+               "engineNotified": woke is not None},
+        f"operator reopen ruling recorded: {fname} (task {args.task_id} "
+        f"-> pending with the ruling as its replacement criteria; {note})")
 
 
 def _amend_resolve_approach(args) -> int | None:
@@ -7027,7 +7115,8 @@ def cmd_amend_list(args) -> None:
             if reason:
                 preview += f" ({reason})"
         else:
-            mode = "waive" if e.get("waive") else "replace"
+            mode = ("reopen" if e.get("mode") == AMENDMENT_MODE_REOPEN
+                    else "waive" if e.get("waive") else "replace")
             preview = " ".join(str(e.get("text") or "").split())
         if len(preview) > 60:
             preview = preview[:59] + "\u2026"
@@ -7136,6 +7225,9 @@ def cmd_amend(args):
     re-point cannot itself create a second orphaning; `--wave` carries no
     such check, mirroring the ordinary write path.
     """
+    if getattr(args, "reopen", False):
+        _amend_reopen(args)
+        return
     if args.repoint is not None:
         if (args.task_id or args.text or args.file or args.waive
                 or args.status or args.force or args.list):
@@ -10214,6 +10306,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "carrying no task id at all, so a replan can never "
                         "orphan it (task 017, D.7, #196); combining it with "
                         "a task id, --force or --status is a usage error")
+    s.add_argument("--reopen", action="store_true",
+                   help="reopen a `failed` or `petitioned` task: --file is "
+                        "its replacement criteria; the task goes back to "
+                        "`pending` with its attempts reset and a fresh "
+                        "criteria fingerprint, and a dead-end or "
+                        "`petition_hold` park it caused is released with no "
+                        "bare `answer` (v0.42 B.3). Needs a task id and "
+                        "--file, and nothing else; refused, naming the "
+                        "status, for a task in any other status")
     s.add_argument("--repoint", type=int, metavar="SEQ",
                    help="re-point an already-recorded ruling (its SEQ "
                         "number, as shown by --list) to a new target "

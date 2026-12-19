@@ -2674,6 +2674,13 @@ AMENDMENT_MODE_REPLACE = "replace"
 # unforgeability comes from WHERE it lives (`config_root`'s `:ro` mount),
 # never from which tool wrote it.
 AMENDMENT_MODE_STATUS = "status"
+# v0.42 B.3: a FOURTH ruling kind, `ralphctl amend <run> <task> --reopen
+# --file <ruling>`. The text is the task's replacement criteria (every
+# criteria reader treats it as a `replace` entry), and the engine
+# additionally applies it to the plan (`apply_amendment_reopen_rulings`):
+# a `failed` or `petitioned` task goes back to `pending` with its attempts
+# reset and its criteria replaced.
+AMENDMENT_MODE_REOPEN = "reopen"
 
 # Task 017 (D.7, #196): the reserved `taskId` spelling a WAVE-SCOPED ruling
 # is written under -- `ralphctl amend --wave` (never a bare positional, so a
@@ -2698,7 +2705,7 @@ def amendments_dir(config_root: Path) -> Path:
 
 def write_amendment(config_root: Path, task_id: str, text: str, *,
                     waive: bool = False, status: str | None = None,
-                    approach: int | None = None) -> str:
+                    approach: int | None = None, reopen: bool = False) -> str:
     """Record one operator ruling as the next numbered file under
     `<config_root>/amendments/`. HOST-SIDE ONLY -- `config_root` here is
     `cli.main.config_root(run_id)`, the directory bind-mounted `:ro` into
@@ -2740,6 +2747,8 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     fname = f"{seq:03d}-{task_id}.md"
     if status:
         mode = AMENDMENT_MODE_STATUS
+    elif reopen:
+        mode = AMENDMENT_MODE_REOPEN
     else:
         mode = AMENDMENT_MODE_WAIVE if waive else AMENDMENT_MODE_REPLACE
     header = f"task: {task_id}\nmode: {mode}\n"
@@ -2893,7 +2902,10 @@ AMENDMENT_REFUSED_EVENT = "amendment.refused"
 # The events that record an operator status ruling taking effect: the generic
 # audit event, and `task.un_reopened` for the one ruling that restores a
 # cure-reopened task's pre-reopen status (PRD A.3). Both carry `file`.
-RULING_APPLIED_EVENTS = ("amendment_status_applied", UN_REOPEN_EVENT)
+# v0.42 B.3: `task.reopened` is a `--reopen` ruling taking effect.
+TASK_REOPENED_EVENT = "task.reopened"
+RULING_APPLIED_EVENTS = ("amendment_status_applied", UN_REOPEN_EVENT,
+                         TASK_REOPENED_EVENT)
 
 
 def _operator_ruling_applied(ev: dict) -> bool:
@@ -3206,6 +3218,93 @@ def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
                                           reason=e.get("text") or "",
                                           file=e.get("file"))
         record["file"] = e.get("file")
+        results.append(record)
+    return results
+
+
+def reopen_handled_files(run_root: Path) -> set[str]:
+    """The `--reopen` ruling files the engine already took a decision on
+    (applied, or refused for good), read from `events.jsonl`. A restarted
+    engine rebuilds its set from here, so a reopen is applied exactly once
+    however often the engine restarts."""
+    return {str(ev["file"]) for ev in read_events(
+        run_root, types=(TASK_REOPENED_EVENT, AMENDMENT_REFUSED_EVENT))
+        if ev.get("file") and ev.get("mode", AMENDMENT_MODE_REOPEN)
+        == AMENDMENT_MODE_REOPEN}
+
+
+def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
+                                   approach: int | None,
+                                   handled: set[str]) -> list[dict]:
+    """v0.42 B.3: the engine-side applier of `ralphctl amend --reopen`.
+
+    Every `mode: reopen` entry under `<config_root>/amendments/` whose file is
+    not in `handled` and whose recorded approach is this one (or unrecorded)
+    is applied once, oldest first, then added to `handled`:
+
+    - a `failed` or `petitioned` task goes to `pending` in one
+      `run.write_tasks`: `validationAttempts` back to 0 (the spent count kept
+      as `priorValidationAttempts`), `failureKind`/`tierLadderExhausted`
+      dropped, `successCriteria` replaced by the ruling text with
+      `criteriaFingerprint`/`criteriaOfRecord` moved with it (a fresh
+      fingerprint, atomically, so the criteria-edit guard accepts it), and a
+      `task.reopened` event naming the file and the previous status;
+    - a task in any other status is refused for good: an `amendment.refused`
+      event whose reason names that status, and nothing is written;
+    - an entry naming a task the plan does not hold is refused the same way.
+
+    `pending` is not an edge of `transitions.TASK_STATUS_TABLE` out of either
+    status; this function, called only for a recorded operator ruling, is the
+    one path back. Returns one record per entry decided on this call:
+    `{"file", "taskId", "applied", "previous", "reason"}`."""
+    entries = [e for e in amendment_entries(config_root)
+               if e.get("mode") == AMENDMENT_MODE_REOPEN
+               and e.get("scope") == "task"
+               and e.get("file") not in handled
+               and (e.get("approach") is None or approach is None
+                    or e.get("approach") == approach)]
+    results: list[dict] = []
+    for e in entries:
+        task_id = str(e.get("taskId"))
+        data = run.read_tasks()
+        task = next((t for t in data.get("tasks") or []
+                     if isinstance(t, dict) and str(t.get("id")) == task_id),
+                    None)
+        record = {"file": e.get("file"), "taskId": task_id, "applied": False,
+                  "previous": None, "reason": ""}
+        if task is None:
+            record["reason"] = "no matching task"
+        else:
+            current = task.get("status", "pending")
+            record["previous"] = current
+            record["reason"] = transitions.reopen_refusal(current) or ""
+        if record["reason"]:
+            run.emit(AMENDMENT_REFUSED_EVENT, file=e.get("file"),
+                     taskId=task_id, previous=record["previous"],
+                     status="pending", mode=AMENDMENT_MODE_REOPEN,
+                     reason=record["reason"])
+            handled.add(str(e.get("file")))
+            results.append(record)
+            continue
+        old = task.get("successCriteria")
+        new = (e.get("text") or "").strip()
+        reset_validation_attempts_for_reopen(task)
+        task["validationAttempts"] = 0
+        task["status"] = "pending"
+        task.pop("failureKind", None)
+        task.pop(TASK_TIER_LADDER_EXHAUSTED_FIELD, None)
+        task["successCriteria"] = new
+        task["criteriaFingerprint"] = hashlib.sha256(
+            new.encode("utf-8")).hexdigest()
+        task["criteriaOfRecord"] = new
+        run.write_tasks(data)
+        run.emit(TASK_REOPENED_EVENT, taskId=task_id,
+                 previous=record["previous"], status="pending",
+                 source="operator", file=e.get("file"),
+                 approach=e.get("approach"), oldCriteria=old,
+                 newCriteria=new)
+        handled.add(str(e.get("file")))
+        record["applied"] = True
         results.append(record)
     return results
 

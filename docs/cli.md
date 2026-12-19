@@ -2046,11 +2046,14 @@ pending task of a later plan phase, which waits on the open phase's closed gate
 while a task of that phase is held, is listed too). It never expires, and its `inputQuestion.text` names each petitioned
 task, its petition, its dependents and the two answers: `ralphctl amend <run>
 --waive <task> <reason>` or `ralphctl amend <run> <task> --status
-validated|skipped <reason>`. `amend` writes the ruling file on the host and never applies
-it (its only engine call is the read-only legality check a `--status` ruling
-makes while the record is unreadable, below), so record it first and then run `ralphctl answer <run>` with no options: the park is
-released and the worker re-reads the plan (a hold the ruling did not move parks
-again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park, so record rulings with `amend`. A bare `ralphctl unpause` is refused.
+validated|skipped <reason>`, or `ralphctl amend <run> <task> --reopen --file
+<ruling>` (the ruling is the task's replacement criteria; a matching reopen
+releases the park itself, with no `answer`). `amend --waive`/`--status` write the
+ruling file on the host and never apply it (their only engine call is the
+read-only legality check a `--status` ruling makes while the record is
+unreadable, below), so record it first and then run `ralphctl answer <run>` with
+no options: the park is released and the worker re-reads the plan (a hold the
+ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` and `--name` are accepted and ignored -- the note is NOT recorded as a ruling on this park, so record rulings with `amend`. A bare `ralphctl unpause` is refused.
 
 A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on under
@@ -2259,6 +2262,37 @@ host-side way `_amend_echo_target_or_die` does) — a re-point must not itself
 manufacture a second orphaning; `--wave` carries no such check, mirroring the
 ordinary wave-scoped write path. A `SEQ` with no recorded ruling at all is
 refused, exit `2`, naming the missing sequence number.
+
+#### `ralphctl amend <run-id> <task-id> --reopen --file <ruling>`
+
+A FOURTH ruling kind (v0.42 B.3): reopen a `failed` or `petitioned` task. It is
+the only path back to `pending` from those two statuses (`amend --status
+pending` is an illegal transition from both, and an edit of `tasks.json` is not
+a path at all, below). `--file` is the task's **replacement criteria**: the
+engine writes it into the task's `successCriteria` with a fresh
+`criteriaFingerprint`/`criteriaOfRecord`, moves the task to `pending`, resets
+its `validationAttempts` to `0` (the spent count stays on the record as
+`priorValidationAttempts`), and drops `failureKind` and `tierLadderExhausted`.
+A second exhaustion after the reopen is a new dead end and is detected again.
+
+A matching `--reopen` wakes the parked run itself: a `dead_end` or
+`petition_hold` park that names the reopened task is released, and no bare
+`answer` follows. `ralphctl` records the ruling on the host as `mode: reopen`
+(the same writer and `--list` listing as every other ruling) and then rings
+`POST /reopen` once, best effort; an engine that cannot be reached applies the
+ruling at its next step boundary or on its next start. The engine decides a
+ruling once, across restarts too, and ignores one recorded against another
+approach.
+
+`--reopen` takes a task id and `--file` and nothing else (exit `2`: no `--file`,
+no task id, inline text, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
+On any other status the command is refused, naming the status, and nothing is
+recorded: `ralphctl amend run-1 003 --reopen --file r.md` on a `validated` task
+exits `2` with `reopen refused: task 003 is 'validated' ...`. The decision is
+made on the authoritative task record, like `--status`'s (`--force` records the
+ruling for an id the record does not hold). A ruling the engine itself refuses
+when it applies it (the status changed in between) is an `amendment.refused`
+event with `mode: reopen`.
 
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`
 

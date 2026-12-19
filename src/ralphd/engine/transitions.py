@@ -1382,6 +1382,25 @@ OPERATOR_TASK_STATUS_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
+# v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
+# path back to `pending` out of these two statuses. It is deliberately not an
+# edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
+# `failed -> pending` stays illegal): `state.apply_task_reopen` is the only
+# caller, and it takes the reopen only for an operator's recorded ruling.
+OPERATOR_REOPEN_FROM_STATUSES = ("failed", "petitioned")
+
+
+def reopen_refusal(current: str | None) -> str | None:
+    """Why `--reopen` is refused for a task at `current`, naming that status;
+    `None` when the task is `failed` or `petitioned`."""
+    status = current if current else "pending"
+    if status in OPERATOR_REOPEN_FROM_STATUSES:
+        return None
+    return (f"--reopen only reopens a task that is "
+            f"{' or '.join(repr(s) for s in OPERATOR_REOPEN_FROM_STATUSES)}; "
+            f"this task is {status!r}")
+
+
 def task_status_table_for(vigilant: bool) -> dict[str, tuple[str, ...]]:
     """Compose `TASK_STATUS_TABLE` with `TASK_STATUS_VIGILANT_DELTA` -- the
     ONLY function that produces a variant's task-status table, mirroring

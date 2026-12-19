@@ -20767,13 +20767,21 @@ class LoopSupervisor:
     def _dead_end_seen_exhausted(self) -> set:
         """`(approach, task id)` pairs a `validation_exhausted` dead end was
         already detected for, read back once per process from the event log
-        so a restarted engine does not detect the same task twice."""
+        so a restarted engine does not detect the same task twice. A
+        `task.reopened` event (v0.42 B.3) forgets the task's pairs, here and
+        in `apply_operator_reopen_rulings`, so a second exhaustion after the
+        reopen is detected again."""
         seen = getattr(self, "_validation_exhausted_seen", None)
         if seen is None:
             seen = set()
             for ev in state.read_events(
-                    self.run.root, types=(dead_end_mod.DETECTED_EVENT,)):
-                if ev.get("kind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+                    self.run.root, types=(dead_end_mod.DETECTED_EVENT,
+                                          state.TASK_REOPENED_EVENT)):
+                if ev.get("type") == state.TASK_REOPENED_EVENT:
+                    # v0.42 B.3: a reopened task starts over, so its next
+                    # exhaustion is a new dead end, not the one already seen.
+                    seen -= {p for p in seen if p[1] == str(ev.get("taskId"))}
+                elif ev.get("kind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
                     for tid in ev.get("taskIds") or []:
                         seen.add((ev.get("approach"), str(tid)))
             self._validation_exhausted_seen = seen
@@ -22293,6 +22301,74 @@ class LoopSupervisor:
                 f"successCriteria: {t.get('successCriteria', '')}\n")
         return "".join(lines)
 
+    def _reopen_handled_files(self) -> set:
+        """`--reopen` ruling files already decided on (applied or refused),
+        read back once per process from the event log."""
+        handled = getattr(self, "_reopen_handled", None)
+        if handled is None:
+            handled = state.reopen_handled_files(self.run.root)
+            self._reopen_handled = handled
+        return handled
+
+    def apply_operator_reopen_rulings(self) -> list[dict]:
+        """v0.42 B.3: apply every recorded `ralphctl amend --reopen` ruling
+        not yet decided on (`state.apply_amendment_reopen_rulings`), then
+        release a dead-end or `petition_hold` park a reopened task caused
+        (`_release_park_for_reopened`), with no bare `answer`. Called at the
+        same boundaries as `_apply_operator_status_rulings` and by the API's
+        `POST /reopen`, which `ralphctl amend --reopen` rings after it
+        records the ruling, so a parked run wakes at once. Idempotent: an
+        applied or refused ruling is never decided twice, across a restart
+        too (`state.reopen_handled_files`). Returns the decided records."""
+        approach = self._approach or self.run.read_status().get("approach")
+        try:
+            results = state.apply_amendment_reopen_rulings(
+                self.run, CONFIG_DIR, approach=approach,
+                handled=self._reopen_handled_files())
+        except (OSError, json.JSONDecodeError) as exc:
+            self.run.emit("log", message=(
+                "operator reopen rulings could not be applied: "
+                f"{type(exc).__name__}: {exc}"))
+            return []
+        reopened = [str(r["taskId"]) for r in results if r.get("applied")]
+        for r in results:
+            if not r.get("applied"):
+                self.run.emit("log", message=(
+                    f"operator reopen ruling {r.get('file')} REFUSED for "
+                    f"task {r.get('taskId')}: {r.get('reason')}"))
+        if reopened:
+            seen = self._dead_end_seen_exhausted()
+            seen -= {p for p in seen if p[1] in reopened}
+            self._emit_task_changes()
+            self._release_park_for_reopened(reopened)
+        return results
+
+    def _release_park_for_reopened(self, task_ids: list[str]) -> dict | None:
+        """Release the `dead_end` or `petition_hold` park that names a
+        reopened task, the way a bare `ralphctl answer` does
+        (`_answer_dead_end` / `_answer_petition_hold`): the worker loop
+        re-reads the plan and finds the task `pending`. A park that names
+        none of them is left parked."""
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        if (status.get("state") != AWAITING_INPUT_STATE
+                or not isinstance(question, dict)):
+            return None
+        ids = {str(t) for t in task_ids}
+        if question.get("kind") == state.DEAD_END_KIND and ids & {
+                str(t) for t in question.get("tasks") or []}:
+            released = self._answer_dead_end(question, False)
+        elif question.get("kind") == state.PETITION_HOLD_KIND and ids & {
+                str(e.get("taskId")) for e in question.get("heldTasks") or []
+                if isinstance(e, dict)}:
+            released = self._answer_petition_hold(question, False)
+        else:
+            return None
+        self.run.emit("log", message=(
+            f"park released by `amend --reopen` of task(s) "
+            f"{', '.join(sorted(ids))}; no `answer` needed"))
+        return released
+
     def _apply_operator_status_rulings(self) -> None:
         """Task 005 (requirement E, #99): the call site of the single
         engine-side task-status applier,
@@ -22400,7 +22476,12 @@ class LoopSupervisor:
 
         A broken amendments mount costs nothing more than itself (same rule
         as `_verify_skills_placement`): the run continues unruled.
+
+        v0.42 B.3: `apply_operator_reopen_rulings` runs first, at the same
+        boundaries (a `--reopen` ruling moves a failed or petitioned task to
+        `pending` and releases the park it caused).
         """
+        self.apply_operator_reopen_rulings()
         try:
             results = state.apply_amendment_status_rulings(
                 self.run, CONFIG_DIR, self.cfg.vigilant)

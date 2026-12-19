@@ -1039,6 +1039,19 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         except AnswerRefused as exc:
             raise problem(exc.status, "answer refused", exc.message)
 
+    @app.post("/reopen")
+    async def reopen():
+        # v0.42 B.3: `ralphctl amend --reopen` records the ruling on the
+        # host, then rings this route so a parked run wakes at once. It
+        # applies every recorded `--reopen` ruling not yet decided on
+        # (`LoopSupervisor.apply_operator_reopen_rulings`: a failed or
+        # petitioned task goes to `pending`, the dead-end or petition-hold
+        # park it caused is released). Idempotent; nothing to apply is a 200
+        # with an empty list.
+        if finished():
+            raise problem(409, "job finished", "there is nothing to reopen")
+        return {"decided": loop.apply_operator_reopen_rulings()}
+
     @app.post("/resume")
     async def resume():
         # v0.36 D.2: an `awaiting_input` run is left by an answer, never by a

@@ -4175,6 +4175,30 @@ order (the ruling file's sequence number), taking effect as
 `file`); the engine does not re-report a superseded ruling it refuses again
 (`state.ruling_superseded`).
 
+**An operator reopens a `failed` or `petitioned` task (v0.42 B.3).**
+`ralphctl amend <run> <task> --reopen --file <ruling>` is the only path back to
+`pending` out of those two statuses (`failed -> pending` and `petitioned ->
+pending` are not edges of `transitions.TASK_STATUS_TABLE`). It records a `mode:
+reopen` amendment -- the file is the task's replacement criteria, read by every
+criteria reader as a `replace` ruling -- and the engine applies it
+(`state.apply_amendment_reopen_rulings`, called at the same step boundaries and
+engine start as the status rulings, and by `POST /reopen`, which the command
+rings once, best effort, after recording): one write that sets the task
+`pending`, `validationAttempts` to `0` (the spent count kept as
+`priorValidationAttempts`), drops `failureKind` and `tierLadderExhausted`, and
+sets `successCriteria` to the ruling with `criteriaFingerprint` and
+`criteriaOfRecord` moved with it, then emits `task.reopened`. A `dead_end` or
+`petition_hold` park that names the task is released by the reopen itself, as a
+bare `answer` releases it. A second exhaustion after the reopen is detected as a
+new dead end (`task.reopened` makes `_dead_end_seen_exhausted` forget the task,
+here and after an engine restart). The engine decides each ruling file once --
+applied (`task.reopened`) or refused (`amendment.refused`, `mode: "reopen"`,
+the reason naming the status) -- across restarts, and does not apply a ruling
+recorded against another approach. The command refuses, exit `2` and nothing
+recorded, a task that is in any other status (the refusal names it), takes only
+a task id and `--file`, and decides on the authoritative record as `--status`
+does.
+
 **`superseded` unblocks its own dependents and never strands plan completion
 (v0.20 requirement B.1, #156, task 016).** A forced split -- triggered when a
 task's own progress budget (§5.2's `progressBudget` field, above) is spent
@@ -4422,6 +4446,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.verify_skipped_exhausted` | `taskId`, `validationAttempts`, `limit` | a task reached the verify dispatch in `awaiting-validation` with its verify budget already spent (`validationAttempts >= VALIDATION_ATTEMPT_LIMIT`); no verifier ran, and the task moved to `failed` with `failureKind: validation-exhausted` in the same step |
 | `task.un_reopened` | `taskId`, `previous` (always `"pending"`), `status` (the restored terminal status -- whichever of `"completed"`/`"validated"`/`"failed"`/`"skipped"`/`"superseded"`/`"petitioned"` (task 001, F04) the record genuinely held, read from `preCureStatuses`, never guessed from `cfg.vigilant`; since cure-01-05 (PRD requirement B.3/B.4, F05, #221) every one of the six is declared out of `pending` in BOTH variants, so the restore no longer depends on the verification mode in force), `source` (`"cure-reconciliation"` or, since v0.38, `"operator"`), `reason`, `file` (v0.38 C.2: the ruling file, present only for `"operator"`) | v0.23 requirement B.3 (task 007, #221): `state.apply_task_status_change` took the declared un-reopen edge (`transitions.is_un_reopen_transition`, `TASK_STATUS_TABLE["pending"]`) -- `pending` back to a record's own pre-reopen terminal status -- instead of the generic `amendment_status_applied` audit event every other transition through that function still emits; the engine's own restore carries `source: "cure-reconciliation"` (v0.23 requirement B.4, task 008, #221), naming `LoopSupervisor._reconcile_pre_cure_heads` -- the completion-path hook that diffs a re-opened record's persisted `preCureHeads` sha against HEAD, on the cure task's OWN completion, and takes this edge only for a record none of whose cited paths that diff touched, and only once every cure task that re-opened that record at the same baseline has landed -- because this restore is the engine's OWN reconciliation of a status it itself persisted, never a caller's claim: an amendment ruling's `"operator"` source and the steer hat's `"steer"` `task-update` source reach the SAME `apply_task_status_change`, but `transitions.task_status_report_errors` refuses the un-reopen edge for every caller other than this reconciliation branch (`allow_un_reopen_restore=True` only when `source == "cure-reconciliation"`, cure-01-05-2, #221, generalized to every non-engine caller at `88fe9d69`) and, since v0.38 (#306, #320), an operator status ruling (`ralphctl amend <run> <task> --status <s>`, `source: "operator"`, `cure_reopened=True` when the task is in `preCureStatuses`) -- so `task.un_reopened`'s `source` reads `"cure-reconciliation"` for the engine's own restore and `"operator"` for an operator ruling, never `"steer"` and never a hat's; for `"cure-reconciliation"`, `reason` names those cure task ids, the diffed sha range and that no cited path was touched, and for `"operator"` it is the ruling's own reason. Never emitted for the ordinary `pending -> in-progress` claim edge, which keeps `amendment_status_applied`/no event exactly as before |
 | `amendment.refused` | `file`, `taskId`, `previous`, `status`, `reason` | v0.38 C.2 (#306): the engine refused an operator status ruling (`ralphctl amend <run> <task> --status <s>`) when it applied it -- the task's status moved after the ruling was recorded, so `state.task_status_change_refusal` (the check `ralphctl amend` runs at record time, C.1) now refuses it; `reason` is that check's own text. Emitted once per distinct `(file, previous, status, reason)` (alongside the existing `log` line), and not at all once a ruling for the same task recorded after it has taken effect. `ralphctl amend <run> --list` shows the ruling as `refused: <reason>`, and `ralphctl status` prints one line naming it (`refusedRulings` in `--json`) until a later ruling (by ruling file order) for that task is applied (`amendment_status_applied` or `task.un_reopened` with `source: "operator"`) |
+| `task.reopened` | `taskId`, `previous` (`"failed"` or `"petitioned"`), `status` (`"pending"`), `source` (`"operator"`), `file` (the `--reopen` ruling), `approach`, `oldCriteria`, `newCriteria` | v0.42 B.3: an operator `ralphctl amend <run> <task> --reopen --file <ruling>` took effect; emitted once per ruling file. A reopen of a task in another status is an `amendment.refused` event with `mode: "reopen"` instead |
 
 **A run's terminal `state` event is appended before the status.json write
 that makes `state` itself read as terminal (task 006, #169).**
@@ -6641,6 +6666,7 @@ exists asks this route rather than probing.
 | `GET` | `/steering` | every steering file with a `consumed` flag |
 | `POST` | `/rule` | record an operator RULING keyed to a rejection signature (task 013, requirement A.2, #224); `202` with the written filename; it releases no park -- see §4.6 |
 | `POST` | `/answer` | answer the findings question an `awaiting_input` run is parked on (v0.36 requirement C): body `{waive, accept, cureRounds, approaches, note, name}`, all optional; `200` with the outcome record, `409` when the run is not `awaiting_input` or the answer cannot apply (`K = 0` with no approach left, `K >= 1` with an accepted `curable: false` finding), `422` for a malformed answer -- see §4.1 and §10.4 |
+| `POST` | `/reopen` | apply every recorded `ralphctl amend --reopen` ruling the engine has not yet decided on (v0.42 B.3): no body; `200` with `{"decided": [{file, taskId, applied, previous, reason}]}` (empty when there was nothing to apply), `409` when the job has finished. A `failed` or `petitioned` task goes `pending` with the ruling as its criteria and a `dead_end`/`petition_hold` park that names it is released; any other status is refused with `amendment.refused` (see docs/api.md) |
 | `POST` | `/interrupt` | signal the running iteration, optionally queueing a message first |
 | `POST` | `/tasks/{task_id}/undefer` | release a deferred task now: `200` once the release is queued and the loop's wake bell is rung; the loop thread applies it (§4.5) |
 | `POST` | `/pause` | stop at the next iteration boundary |

@@ -168,6 +168,16 @@ Steering is consumed at the next iteration boundary (`steering.received` →
 `steering.consumed`); `--now` also interrupts the current iteration, which
 throws away that iteration's work — justify it before using it.
 
+A `failed` or `petitioned` task, or a run parked on one (a `dead_end` or
+`petition_hold` park), is reopened with
+`ralphctl amend <run> <task> --reopen --file <ruling>`: the file is the task's
+replacement criteria, the task goes back to `pending` with its attempts reset,
+and the park it caused is released by the reopen itself, so no bare `answer`
+follows. `--reopen` takes only a task id and `--file`, and is refused, naming the
+status, for any other status. Edit the plan through `steer` or `amend --reopen`,
+never by hand in `tasks.json`: the engine's own record is authoritative and
+overwrites a host edit.
+
 A steer that lands well is written like a report, not a wish:
 
 - **Cite evidence.** Exact times, shas, event names, file paths. The run can

@@ -586,3 +586,186 @@ def test_a_restarted_engine_over_a_dead_end_park_resumes_at_the_worker(tmp_path)
     assert outcome == ("advance", "worker", "paused_resumed_dead_end")
     assert "paused_resumed_dead_end" in transitions.guard_names(
         "paused", vigilant=False)
+
+
+# -- v0.42 B.3: `amend --reopen` ----------------------------------------------
+
+REOPEN_CRITERIA = "001 works, and the failing case is rejected"
+
+
+def _exhausted_plan() -> list[dict]:
+    return [_task("001", "failed", failureKind="validation-exhausted",
+                  validationAttempts=3, tierLadderExhausted=True),
+            _task("002", "pending")]
+
+
+def _record_reopen(task_id: str = "001", text: str = REOPEN_CRITERIA,
+                   approach: int | None = 1) -> str:
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import state
+    return state.write_amendment(loop_mod.CONFIG_DIR, task_id, text,
+                                 reopen=True, approach=approach)
+
+
+def _task_row(sup, tid: str) -> dict:
+    return next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == tid)
+
+
+def test_a_reopened_failed_task_is_pending_and_the_dead_end_park_is_released(
+        tmp_path):
+    import hashlib
+
+    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    attach_runner(sup, ScriptedRunner({"worker": [_completing_worker]}))
+    parks = []
+
+    async def parked():
+        parks.append(sup.run.read_status())
+        fname = _record_reopen()
+        decided = sup.apply_operator_reopen_rulings()   # what POST /reopen runs
+        assert [(d["file"], d["applied"]) for d in decided] == [(fname, True)]
+        # no bare `answer`: the park is already gone
+        assert sup.run.read_status()["state"] == "running"
+        assert sup.run.read_status().get("inputQuestion") is None
+        row = _task_row(sup, "001")
+        assert row["status"] == "pending"
+        assert row["validationAttempts"] == 0
+        assert row["priorValidationAttempts"] == 3
+        assert "failureKind" not in row and "tierLadderExhausted" not in row
+        assert row["successCriteria"] == REOPEN_CRITERIA
+        assert row["criteriaOfRecord"] == REOPEN_CRITERIA
+        assert row["criteriaFingerprint"] == hashlib.sha256(
+            REOPEN_CRITERIA.encode()).hexdigest()
+        return 0.0
+
+    sup._park_until_resumed = parked
+    asyncio.run(sup._step_worker())
+
+    assert len(parks) == 1
+    assert parks[0]["inputQuestion"]["kind"] == "dead_end"
+    # the worker then took the reopened task (the first pending one)
+    assert _task_row(sup, "001")["status"] == "completed"
+    [ev] = _events(sup, "task.reopened")
+    assert (ev["taskId"], ev["previous"], ev["source"]) == (
+        "001", "failed", "operator")
+    assert [e["outcome"] for e in _events(sup, "input.answered")] == [
+        "dead_end_released"]
+
+
+def test_a_reopen_is_refused_on_a_validated_task_and_names_the_status(tmp_path):
+    sup = _supervisor(tmp_path, [_task("001", "validated"),
+                                 _task("002", "pending")])
+    fname = _record_reopen()
+
+    [decided] = sup.apply_operator_reopen_rulings()
+
+    assert decided["applied"] is False
+    assert "'validated'" in decided["reason"]
+    assert _task_row(sup, "001")["status"] == "validated"
+    assert _task_row(sup, "001")["successCriteria"] == "task 001 works"
+    [refused] = _events(sup, "amendment.refused")
+    assert (refused["file"], refused["mode"]) == (fname, "reopen")
+    assert "'validated'" in refused["reason"]
+    assert _events(sup, "task.reopened") == []
+    # a refusal is decided once: it is not retried at every boundary
+    assert sup.apply_operator_reopen_rulings() == []
+    assert len(_events(sup, "amendment.refused")) == 1
+
+
+def test_a_reopen_for_another_approach_is_not_applied(tmp_path):
+    sup = _supervisor(tmp_path, _exhausted_plan())
+    _record_reopen(approach=2)           # the run is on approach 1
+
+    assert sup.apply_operator_reopen_rulings() == []
+    assert _task_row(sup, "001")["status"] == "failed"
+
+
+def test_a_reopen_is_idempotent_across_an_engine_restart(tmp_path):
+    sup = _supervisor(tmp_path, _exhausted_plan())
+    _record_reopen()
+    assert [d["applied"] for d in sup.apply_operator_reopen_rulings()] == [True]
+    # the task fails again after the reopen, then the engine restarts: the
+    # process caches are gone, the event log is what a new process reads
+    doc = sup.run.read_tasks()
+    doc["tasks"][0].update(status="failed", failureKind="validation-exhausted",
+                           validationAttempts=3)
+    sup.run.write_tasks(doc)
+    del sup._reopen_handled
+    del sup._validation_exhausted_seen
+
+    assert sup.apply_operator_reopen_rulings() == []
+    assert _task_row(sup, "001")["status"] == "failed"
+    assert len(_events(sup, "task.reopened")) == 1
+
+
+def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
+    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    attach_runner(sup, ScriptedRunner({"worker": [_completing_worker]}))
+    seen_after: list = []
+
+    async def parked():
+        _record_reopen()
+        sup.apply_operator_reopen_rulings()
+        # the reopened task exhausts its attempts again
+        doc = sup.run.read_tasks()
+        doc["tasks"][0].update(status="failed", validationAttempts=3,
+                               failureKind="validation-exhausted")
+        sup.run.write_tasks(doc)
+        seen_after.append(sup._new_validation_exhausted_ids(
+            sup.run.read_tasks()))
+        # and again for a restarted engine, which rebuilds its memory from
+        # the event log: the first detection must not suppress the second
+        sup._validation_exhausted_seen = None
+        seen_after.append(sup._new_validation_exhausted_ids(
+            sup.run.read_tasks()))
+        return 0.0
+
+    sup._park_until_resumed = parked
+    asyncio.run(sup._step_worker())
+
+    assert seen_after == [["001"], ["001"]]
+
+
+def test_a_reopen_leaves_a_park_that_does_not_name_the_task_parked(tmp_path):
+    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
+    _park_recorder(sup)
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+    doc = sup.run.read_tasks()
+    doc["tasks"].append(_task("009", "failed"))
+    sup.run.write_tasks(doc)
+    _record_reopen("009")
+
+    [decided] = sup.apply_operator_reopen_rulings()
+
+    assert decided["applied"] is True
+    assert _task_row(sup, "009")["status"] == "pending"
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert sup.run.read_status()["inputQuestion"]["kind"] == "dead_end"
+
+
+def test_post_reopen_applies_the_recorded_ruling_and_wakes_the_parked_run(
+        tmp_path):
+    """`ralphctl amend --reopen` records the ruling, then rings this route."""
+    from fastapi.testclient import TestClient
+
+    from ralphd.engine.api import create_app
+
+    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
+    _park_recorder(sup)
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    fname = _record_reopen()
+
+    client = TestClient(create_app(sup.cfg, sup.run, sup))
+    resp = client.post("/reopen")
+
+    assert resp.status_code == 200, resp.text
+    assert [(d["file"], d["applied"]) for d in resp.json()["decided"]] == [
+        (fname, True)]
+    assert sup.run.read_status()["state"] == "running"
+    assert _task_row(sup, "001")["status"] == "pending"
+    assert client.post("/reopen").json() == {"decided": []}
