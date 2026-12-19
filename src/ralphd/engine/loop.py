@@ -16112,18 +16112,16 @@ class LoopSupervisor:
             transitions.unruled_petition_obligations(
                 parsed, outstanding_petitions))
         if isinstance(parsed, dict):
-            petitions.record_confirmed_adjudications(
-                self.run, parsed.get("petition_adjudications"))
-            self._apply_refuted_petition_adjudications(
-                parsed.get("petition_adjudications"))
-            self._insert_refuted_remedy_tasks(
-                parsed.get("petition_adjudications"))
-            self._apply_confirmed_petition_adjudications(
-                parsed.get("petition_adjudications"))
-            self._apply_criteria_amendments(
-                parsed.get("petition_adjudications"))
-            self._write_back_petition_adjudications(
-                parsed.get("petition_adjudications"))
+            # PRD v0.42 requirement B.1: a REFUTED entry that fails the
+            # response contract settles nothing (its task keeps its status,
+            # its petition stays outstanding), so only the rest is applied.
+            settling = transitions.settling_petition_adjudications(parsed)
+            petitions.record_confirmed_adjudications(self.run, settling)
+            self._apply_refuted_petition_adjudications(settling)
+            self._insert_refuted_remedy_tasks(settling)
+            self._apply_confirmed_petition_adjudications(settling)
+            self._apply_criteria_amendments(settling)
+            self._write_back_petition_adjudications(settling)
         # Task 006 (PRD requirement B.3, v0.27, #274): `mid_run` threads
         # through so a settled confirmation review reads the post-downgrade
         # list (`_review_findings_channel`), and a mid-run episode never.

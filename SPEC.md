@@ -1713,7 +1713,11 @@ run dir), and each stays outstanding while its task is still an unsettled
 (`review_judge_fault_retry`), or an engine restart before the retry, still
 leaves the other outstanding: the retried pass is put it in its prompt, and
 neither a `verified` reply nor a stored waiver of its findings concludes the
-run VERIFIED without its ruling. A replanned approach starts with none
+run VERIFIED without its ruling. A REFUTED ruling that fails the response
+contract (a substance remedy with no `Cured when:` marker, no criteria after
+it, or too many) settles nothing: its petition stays outstanding, its task
+keeps its status and builds no remedy cure on that pass, and a retry after a
+fault is still put it. A replanned approach starts with none
 recorded.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.

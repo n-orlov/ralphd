@@ -787,7 +787,8 @@ def test_a_refuted_resolver_petition_is_applied_as_a_worker_petition_s_is(
                      "adjudication": "REFUTED",
                      "remedy": "Deliver the replacement criteria through a "
                                "mock of the service; run the mock-backed "
-                               "test and read its exit status"}]}
+                               "test and read its exit status",
+                     "remedy_type": "form"}]}
 
     attach_runner(sup, ScriptedRunner({
         "resolver": [_reply(PETITION)],

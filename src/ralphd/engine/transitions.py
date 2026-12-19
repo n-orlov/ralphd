@@ -2857,39 +2857,60 @@ def review_remedy_errors(payload: Any) -> list[str]:
         return []
     errors: list[str] = []
     for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "REFUTED":
-            continue
-        remedy = item.get("remedy")
-        if not isinstance(remedy, str) or not remedy.strip():
-            continue
-        if petitions._refuted_remedy_type(item) != "substance":
-            continue
-        obligation = item.get("obligation")
-        label = (obligation.strip()
-                  if isinstance(obligation, str) and obligation.strip()
-                  else "(unlabeled obligation)")
-        fold = petitions.remedy_marker_fold(remedy)
-        if fold is None:
-            errors.append(
-                f"petition {label!r}: a REFUTED substance remedy requires "
-                "a case-insensitive 'Done when:'/'Cured when:' marker -- "
-                "the criteria a remedy cure task's successCriteria is "
-                "folded from (PRD v0.28 requirement C.1, #276)")
-            continue
-        _preamble, clauses = fold
-        if not clauses:
-            errors.append(
-                f"petition {label!r}: REFUTED remedy's done-list marker "
-                "is followed by no checkable criteria at all (PRD v0.28 "
-                "requirement C.1, #276)")
-            continue
-        if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
-            errors.append(
-                f"petition {label!r}: REFUTED remedy's criteria after the "
-                f"done-list marker carry {len(clauses)} checkable clauses, "
-                f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
-                "(PRD v0.28 requirement C.2, #276)")
+        errors.extend(_remedy_item_errors(item))
     return errors
+
+
+def _remedy_item_errors(item: Any) -> list[str]:
+    """The `review_remedy_errors` rule for ONE `petition_adjudications`
+    entry: empty when it is well-formed (or not a REFUTED substance remedy
+    at all)."""
+    if not isinstance(item, dict) or item.get("adjudication") != "REFUTED":
+        return []
+    remedy = item.get("remedy")
+    if not isinstance(remedy, str) or not remedy.strip():
+        return []
+    if petitions._refuted_remedy_type(item) != "substance":
+        return []
+    obligation = item.get("obligation")
+    label = (obligation.strip()
+             if isinstance(obligation, str) and obligation.strip()
+             else "(unlabeled obligation)")
+    fold = petitions.remedy_marker_fold(remedy)
+    if fold is None:
+        return [
+            f"petition {label!r}: a REFUTED substance remedy requires "
+            "a case-insensitive 'Done when:'/'Cured when:' marker -- "
+            "the criteria a remedy cure task's successCriteria is "
+            "folded from (PRD v0.28 requirement C.1, #276)"]
+    _preamble, clauses = fold
+    if not clauses:
+        return [
+            f"petition {label!r}: REFUTED remedy's done-list marker "
+            "is followed by no checkable criteria at all (PRD v0.28 "
+            "requirement C.1, #276)"]
+    if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
+        return [
+            f"petition {label!r}: REFUTED remedy's criteria after the "
+            f"done-list marker carry {len(clauses)} checkable clauses, "
+            f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
+            "(PRD v0.28 requirement C.2, #276)"]
+    return []
+
+
+def settling_petition_adjudications(payload: Any) -> Any:
+    """PRD v0.42 requirement B.1: the `petition_adjudications` of `payload`
+    that may settle anything. A REFUTED entry that fails the response
+    contract (`_remedy_item_errors`: a substance remedy with no `Cured
+    when:` marker, none of the criteria after it, or too many) disposes of
+    NOTHING: its petition stays outstanding and its task keeps its status,
+    on this pass and on a retry after a judge fault. Every other entry is
+    kept as written. Anything that is not a list is returned unchanged."""
+    entries = (payload.get("petition_adjudications")
+               if isinstance(payload, dict) else None)
+    if not isinstance(entries, list):
+        return entries
+    return [item for item in entries if not _remedy_item_errors(item)]
 
 
 def review_petition_disposition_errors(
@@ -2960,14 +2981,15 @@ def unruled_petition_obligations(
     `CONFIRMED` or `REFUTED` entry in `petition_adjudications`, in their own
     order, whatever the verdict says. A non-dict payload rules on none of
     them. The same fuzzy match `review_petition_disposition_errors` and the
-    settling code use decides whether an entry names an obligation."""
+    settling code use decides whether an entry names an obligation. A REFUTED
+    entry that fails the response contract rules on nothing
+    (`settling_petition_adjudications`)."""
     obligations = [o for o in (outstanding_obligations or [])
                    if isinstance(o, str)]
     if not obligations:
         return []
     adjudicated: set[str] = set()
-    entries = (payload.get("petition_adjudications")
-               if isinstance(payload, dict) else None)
+    entries = settling_petition_adjudications(payload)
     for item in entries if isinstance(entries, list) else []:
         if (isinstance(item, dict)
                 and item.get("adjudication") in ("CONFIRMED", "REFUTED")
