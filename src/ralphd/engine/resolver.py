@@ -775,23 +775,40 @@ def _squash(text: Any) -> str:
     return " ".join(str(text or "").split())
 
 
-def amendment_backing(plan_edit: dict, covering: dict[str, dict]
-                      ) -> tuple[list[dict], list[str]]:
+def amendment_backing(plan_edit: dict, covering: dict[str, dict],
+                      tasks_doc: dict) -> tuple[list[dict], list[str]]:
     """v0.42 B.6: the engine's check of what a plan edit says about the
     operator rulings that cover the dead-end tasks (`covering`, task id ->
-    `covering_amendment` entry). For each covered task the edit inserts a
-    successor for (a `task-insert` naming it in `supersedes`), at least one such
-    successor must carry the ruling's text in full (whitespace-insensitive), in
-    its own `successCriteria`: a successor that drops it is not
-    amendment-backed, and the edit is refused (the second element, one message
-    per such task). Returns `(backed, errors)`; `backed` lists one identity
-    record per covered task whose successor carries the ruling: `taskId`,
-    `file`, `mode`, `ts`, `successor` (the carrying successor's id). A covered
-    task the edit inserts no successor for is neither backed nor refused. Never
-    mutates its arguments and decides no task status."""
-    inserts = [op["task"] for op in plan_edit.get("operations") or []
-               if isinstance(op, dict) and op.get("op") == "task-insert"
+    `covering_amendment` entry), against the plan as it stands (`tasks_doc`).
+    For each covered task:
+
+    - every successor the edit inserts for it (a `task-insert` naming it in
+      `supersedes`) must carry the ruling's text in full (whitespace-
+      insensitive) in its own `successCriteria`: a successor that drops it is
+      not amendment-backed, whichever other successor carries it, because a
+      dependent may be re-pointed onto that one alone;
+    - every dependent the edit re-points off it (a `task-update` whose new
+      `dependsOn` no longer names it, where the plan's did) must name at least
+      one successor that carries the ruling: the replacement the dependent
+      actually waits on is the one that must hold the ruled criteria.
+
+    Returns `(backed, errors)`; `errors` holds one message per breach, and an
+    edit with any is refused. `backed` lists one identity record per covered
+    task whose successors all carry the ruling: `taskId`, `file`, `mode`,
+    `ts`, `successor` (the first carrying successor's id) and `successors`
+    (every one). A covered task the edit neither inserts a successor for nor
+    re-points a dependent off is neither backed nor refused. Never mutates its
+    arguments and decides no task status."""
+    ops = [op for op in plan_edit.get("operations") or []
+           if isinstance(op, dict)]
+    inserts = [op["task"] for op in ops if op.get("op") == "task-insert"
                and isinstance(op.get("task"), dict)]
+    updates = [op for op in ops if op.get("op") == "task-update"
+               and isinstance(op.get("changes"), dict)
+               and isinstance(op["changes"].get("dependsOn"), list)]
+    before = {str(t.get("id")): [str(d) for d in t.get("dependsOn") or []]
+              for t in (tasks_doc or {}).get("tasks") or []
+              if isinstance(t, dict)}
     backed: list[dict] = []
     errors: list[str] = []
     for tid in sorted(covering):
@@ -799,22 +816,36 @@ def amendment_backing(plan_edit: dict, covering: dict[str, dict]
         wanted = _squash(entry.get("text"))
         successors = [t for t in inserts
                       if tid in [str(s) for s in t.get("supersedes") or []]]
-        if not successors:
-            continue
-        carrier = next((t for t in successors
-                        if wanted in _squash(t.get("successCriteria"))), None)
-        if carrier is None or not wanted:
+        carriers = [str(t.get("id")) for t in successors
+                    if wanted and wanted in _squash(t.get("successCriteria"))]
+        dropping = [str(t.get("id")) for t in successors
+                    if str(t.get("id")) not in carriers]
+        breached = False
+        if dropping:
+            breached = True
             errors.append(
                 f"task {tid} is covered by the operator ruling "
-                f"{entry.get('file')}, which is authority: a successor that "
-                "supersedes it must carry that ruling's text in full in its "
-                "successCriteria; "
-                f"{', '.join(str(t.get('id')) for t in successors)} "
-                "does not")
+                f"{entry.get('file')}, which is authority: every successor "
+                "that supersedes it must carry that ruling's text in full in "
+                f"its successCriteria; {', '.join(dropping)} does not")
+        for op in updates:
+            dep = str(op.get("taskId"))
+            new = [str(d) for d in op["changes"]["dependsOn"]]
+            if tid not in before.get(dep, []) or tid in new:
+                continue
+            if not set(carriers) & set(new):
+                breached = True
+                errors.append(
+                    f"task {dep} is re-pointed off task {tid}, which the "
+                    f"operator ruling {entry.get('file')} covers: its "
+                    "dependsOn must name a successor that carries that "
+                    "ruling's text in full; "
+                    f"{', '.join(new) or 'its new dependsOn'} does not")
+        if breached or not carriers:
             continue
         backed.append({"taskId": tid, "file": entry.get("file"),
                        "mode": entry.get("mode"), "ts": entry.get("ts"),
-                       "successor": str(carrier.get("id"))})
+                       "successor": carriers[0], "successors": carriers})
     return backed, errors
 
 

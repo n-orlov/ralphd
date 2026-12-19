@@ -821,12 +821,12 @@ def config_dir(tmp_path, monkeypatch):
     return cfg
 
 
-def _ruled_supervisor(tmp_path: Path, text: str = RULING):
+def _ruled_supervisor(tmp_path: Path, text: str = RULING, **cfg):
     """The failed task 001 with a replacement ruling recorded after its failure
     (stamped by hand: no wall clock decides which side of the failure it is)."""
     import re
     from ralphd.engine import loop as loop_mod, state
-    sup = _supervisor(tmp_path)
+    sup = _supervisor(tmp_path, **cfg)
     sup._emit_task_changes()        # the plan's baseline events, before the failure
     with open(sup.run.root / "events.jsonl", "a") as f:
         f.write(json.dumps({"id": 9000, "ts": "2026-01-01T10:00:00Z",
@@ -933,3 +933,94 @@ def test_once_the_backed_successor_is_validated_the_dependents_are_selectable(
     done = [e["taskId"] for e in _events(sup, "task")
             if e.get("newStatus") == "completed"]
     assert done.index("003") < done.index("002")
+
+
+def test_a_second_successor_that_drops_the_ruling_cannot_carry_the_dependent(
+        tmp_path, config_dir):
+    # 003 carries the ruling, 004 drops it and is the one the dependent is
+    # re-pointed onto: the ruling would bind a task nothing waits on
+    sup, name = _ruled_supervisor(tmp_path)
+    before = sup.run.tasks_file.read_bytes()
+    split = _edit(_insert(criteria=f"Done when: {RULING}"),
+                  _insert(tid="004", criteria="Done when: 001 works, roughly"),
+                  _repoint(deps=("004",)), _skip())
+    sup.cfg.contract_retry_max = 1
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(split)]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) is None
+
+    assert sup.run.tasks_file.read_bytes() == before, "the split was written"
+    assert _events(sup, "dead_end.resolved") == []
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert name in errors and "004 does not" in errors
+    assert "task 002 is re-pointed off task 001" in errors
+
+
+def test_a_dependent_re_pointed_off_a_ruled_task_must_wait_on_a_carrier(
+        tmp_path, config_dir):
+    # the carrier exists, but the dependent is moved onto a task that does not
+    # supersede the ruled one, and 001 is left in place rather than skipped
+    sup, name = _ruled_supervisor(tmp_path)
+    before = sup.run.tasks_file.read_bytes()
+    bypass = _edit(_insert(criteria=f"Done when: {RULING}"),
+                   _insert(tid="004", supersedes=(), criteria="004 is easy"),
+                   _repoint(deps=("004",)))
+    sup.cfg.contract_retry_max = 1
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(bypass)]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert "task 002 is re-pointed off task 001" in errors and name in errors
+
+
+def test_every_carrying_successor_is_recorded_on_the_identity(
+        tmp_path, config_dir):
+    sup, name = _ruled_supervisor(tmp_path)
+    both = _edit(_insert(criteria=f"Step one. {RULING}"),
+                 _insert(tid="004", criteria=f"Step two. {RULING}"),
+                 _repoint(deps=("003", "004")), _skip())
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(both)]}))
+
+    assert _dispatch(sup, "validation_exhausted", ("001",)) == "edited"
+
+    [identity] = _events(sup, "dead_end.resolved")[0]["amendments"]
+    assert identity["file"] == name
+    assert (identity["successor"], identity["successors"]) == (
+        "003", ["003", "004"])
+
+
+def test_vigilant_once_the_backed_successor_is_validated_the_dependent_runs(
+        tmp_path, config_dir):
+    sup, name = _ruled_supervisor(tmp_path, vigilant=True)
+    seen: list[tuple[str, dict]] = []
+
+    def worker(s, prompt):
+        doc = {t["id"]: t for t in s.run.read_tasks()["tasks"]}
+        [tid] = [t for t, v in doc.items() if v.get("status") == "in-progress"]
+        seen.append((tid, {t: v.get("status") for t, v in doc.items()}))
+        return _ok({"verdict": "complete", "task_id": tid})
+
+    def verify(s, prompt):
+        [t] = [t for t in s.run.read_tasks()["tasks"]
+               if t.get("status") == "awaiting-validation"]
+        return _ok({"task_id": t["id"], "verdict": "verified"})
+
+    attach_runner(sup, ScriptedRunner({
+        "resolver": [_reply(_carrying_edit(f"Done when: {RULING}"))],
+        "worker": [worker], "verify": [verify]}))
+
+    outcome = asyncio.run(sup._step_worker())
+
+    assert outcome[1] == "review"
+    [ev] = _events(sup, "dead_end.resolved")
+    assert ev["amendments"][0]["file"] == name
+    assert [tid for tid, _ in seen] == ["003", "002"]
+    assert seen[1][1]["003"] == "validated", "002 ran before 003 was validated"
+    by_id = _tasks(sup)
+    assert by_id["001"]["status"] == "skipped"
+    assert (by_id["003"]["status"], by_id["002"]["status"]) == (
+        "validated", "validated")

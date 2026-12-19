@@ -21133,7 +21133,8 @@ class LoopSupervisor:
             if errors:
                 return errors
             return resolver_mod.amendment_backing(
-                edit, self._covering_amendments(task_ids))[1]
+                edit, self._covering_amendments(task_ids),
+                self.run.read_tasks())[1]
         filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
         if isinstance(filed, dict):
             already = petitions.filed_petition_for_obligation(
@@ -21257,7 +21258,7 @@ class LoopSupervisor:
             await self._escalate_dead_end(kind, ids, "contract")
             return None
         backed, backing_errors = resolver_mod.amendment_backing(
-            plan_edit, self._covering_amendments(ids))
+            plan_edit, self._covering_amendments(ids), self.run.read_tasks())
         if backing_errors:
             self.run.emit("contract.violation", hat=resolver_mod.HAT,
                           errors=backing_errors)
