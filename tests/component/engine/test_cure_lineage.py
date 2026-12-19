@@ -41,6 +41,7 @@ test), and `cure_task_from_finding` stamps no `reopensCureTaskId`.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from ralphd.engine import findings
@@ -371,3 +372,174 @@ def test_a_041_shaped_run_dir_loads_and_resumes_without_error(tmp_path):
     assert resumed._take_cure_pass(1)
     passes = read_cure_lineage(resumed.run.root)["passes"]
     assert len(passes) == 2 and "preCureRepoHeads" not in passes[0]
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.42 A.3 part 2: one range per repository, on both renderers.
+# ---------------------------------------------------------------------------
+
+_PHASE_PLAN = {"version": 1, "tasks": [], "phases": [
+    {"id": "p1", "title": "First", "reviewFocus": "focus", "gate": "reviewing",
+     "rounds": 0, "startHead": None, "records": []}]}
+
+
+def _commit_more(path: Path, name: str) -> str:
+    (path / name).write_text(name)
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", name)
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _range_sections(tmp_path: Path, workspace: Path, *, pre_head=None,
+                    pre_repo_heads=None):
+    """`(supervisor, confirmation range section, phase range section)` for
+    a record carrying the given pre-cure / phase-start heads, each cut out
+    of the prompt text between `### Diff range` and the next heading."""
+    sup = _supervisor(tmp_path / "run", workspace=workspace)
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, _PHASE_PLAN)
+    entry = {"approach": 1, "preCureHead": pre_head, "kind": "granted",
+             "findings": {"cure-01-01": {"clause": "requirement A.3",
+                                         "curedWhen": "a range per repo"}},
+             "recordedAt": "2026-01-01T00:00:00Z"}
+    if pre_repo_heads is not None:
+        entry["preCureRepoHeads"] = pre_repo_heads
+    atomic_write_json(sup.run.root / "cure-lineage.json", {"passes": [entry]})
+    confirmation = sup._confirmation_review_context()
+    sup._phase_review_scope = {"planPhase": "p1", "round": 1,
+                               "startHead": pre_head}
+    if pre_repo_heads is not None:
+        sup._phase_review_scope["startRepoHeads"] = pre_repo_heads
+    phase = sup._phase_review_context()
+    sup._phase_review_scope = None
+    return sup, confirmation, phase
+
+
+def _range_of(text: str) -> str:
+    return text.split("### Diff range\n\n", 1)[1].split("###", 1)[0].strip()
+
+
+def _unknown_events(sup):
+    from ralphd.engine.state import read_events
+    return [e for e in read_events(sup.run.root)
+            if e.get("type") == "diff_range.unknown"]
+
+
+def test_two_checkouts_render_a_real_range_for_each_on_both_renderers(
+        tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    pre = {"api": _checkout(workspace / "api"),
+           "web": _checkout(workspace / "web")}
+    cur = {"api": _commit_more(workspace / "api", "a.txt"),
+           "web": _commit_more(workspace / "web", "b.txt")}
+
+    sup, confirmation, phase = _range_sections(
+        tmp_path, workspace, pre_repo_heads=pre)
+
+    for text in (confirmation, phase):
+        assert _range_of(text).splitlines() == [
+            f"`api: {pre['api']}..{cur['api']}`",
+            f"`web: {pre['web']}..{cur['web']}`"]
+        assert "None" not in _range_of(text)
+    assert _unknown_events(sup) == []
+
+
+def test_a_partial_record_keeps_the_valid_range_and_renders_unknown(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    api_pre = _checkout(workspace / "api")
+    web_pre = _checkout(workspace / "web")
+    api_cur = _commit_more(workspace / "api", "a.txt")
+    web_cur = _commit_more(workspace / "web", "b.txt")
+
+    # (a) one checkout is missing its pre-cure head
+    sup, confirmation, phase = _range_sections(
+        tmp_path / "a", workspace,
+        pre_repo_heads={"api": api_pre, "web": None})
+    for text in (confirmation, phase):
+        lines = _range_of(text).splitlines()
+        assert lines[0] == f"`api: {api_pre}..{api_cur}`"
+        assert lines[1] == f"`web: unknown..{web_cur}`"
+        assert "None" not in text.split("### Diff range", 1)[1]
+    assert _unknown_events(sup) == []
+
+    # (b) one checkout is missing its current head (no commit to resolve)
+    shutil.rmtree(workspace / "web")
+    (workspace / "web").mkdir()
+    _git(workspace / "web", "init", "-q")
+    sup, confirmation, phase = _range_sections(
+        tmp_path / "b", workspace,
+        pre_repo_heads={"api": api_pre, "web": web_pre})
+    for text in (confirmation, phase):
+        lines = _range_of(text).splitlines()
+        assert lines[0] == f"`api: {api_pre}..{api_cur}`"
+        assert lines[1] == f"`web: {web_pre}..unknown`"
+        assert "None" not in text.split("### Diff range", 1)[1]
+
+
+def test_a_single_checkout_renders_byte_for_byte_as_it_did(tmp_path):
+    workspace = tmp_path / "ws"
+    pre = _checkout(workspace)
+    cur = _commit_more(workspace, "more.txt")
+
+    _sup, confirmation, phase = _range_sections(
+        tmp_path, workspace, pre_head=pre)
+
+    # the literals the two renderers wrote before per-repository ranges
+    assert f"\n### Diff range\n\n`{pre}..{cur}`\n\n" in confirmation
+    assert (f"### Diff range\n\n`{pre}..{cur}`\n\n### Rules\n\n"
+            in phase)
+
+
+def test_no_checkout_warns_and_says_the_range_is_unknown(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    sup, confirmation, phase = _range_sections(tmp_path, workspace)
+
+    for text in (confirmation, phase):
+        assert "range is unknown" in _range_of(text)
+        assert "None" not in text.split("### Diff range", 1)[1].split(
+            "### Rules", 1)[0]
+        assert "None..None" not in text
+    events = _unknown_events(sup)
+    assert events and all(e["workspace"] == str(workspace) for e in events)
+    assert events[0]["level"] == "warning"
+
+
+def test_a_041_record_over_a_two_checkout_workspace_renders_no_none(tmp_path):
+    """0.41 wrote only the singular `preCureHead` (null here: the root is not
+    a checkout): each repository still shows its current head, the pre-cure
+    endpoint as unknown."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _checkout(workspace / "api")
+    _checkout(workspace / "web")
+
+    sup, confirmation, phase = _range_sections(
+        tmp_path, workspace, pre_head=None)
+
+    heads = sup._workspace_repo_heads()
+    for text in (confirmation, phase):
+        assert _range_of(text).splitlines()[:2] == [
+            f"`api: unknown..{heads['api']}`",
+            f"`web: unknown..{heads['web']}`"]
+        assert "None" not in text.split("### Diff range", 1)[1].split(
+            "### Rules", 1)[0]
+    assert _unknown_events(sup) == []
+
+
+def test_a_phase_start_records_per_repository_heads_once(tmp_path):
+    from ralphd.engine.state import record_phase_start_head
+    data = {"phases": [{"id": "p1", "startHead": None},
+                       {"id": "p2", "startHead": "abc"}]}
+
+    assert record_phase_start_head(data, "p1", None, {"api": "1", "web": None})
+    assert data["phases"][0]["startHead"] is None
+    assert data["phases"][0]["startRepoHeads"] == {"api": "1", "web": None}
+    assert not record_phase_start_head(data, "p1", "2", {"api": "2"})
+    assert data["phases"][0]["startRepoHeads"] == {"api": "1", "web": None}
+    # a single-checkout phase start records exactly as before
+    assert not record_phase_start_head(data, "p2", "def")
+    assert "startRepoHeads" not in data["phases"][1]

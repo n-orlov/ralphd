@@ -3640,6 +3640,19 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   task eventually appear; formerly `test_vigilant_crash_resume.py`,
   folded by task 021, requirement C.10).
 
+  The confirmation review's `### Diff range` (and the phase review's) is
+  rendered per repository by `LoopSupervisor._render_diff_range` (PRD v0.42
+  A.3). A workspace whose root is a git checkout renders the one
+  `<pre>..<head>` line it always did. A workspace that mounts several
+  checkouts renders one `<path>: <pre>..<head>` line per checkout, keyed by the
+  checkout's path relative to the workspace, from the lineage entry's optional
+  `preCureRepoHeads` (a phase review: the phase's optional `startRepoHeads`)
+  and each checkout's live head; an endpoint that did not resolve (an empty
+  repository, a git failure, a run dir 0.41 wrote, which recorded only the
+  singular head) renders as `unknown`, never `None`. When no endpoint of any
+  checkout resolves, the prompt says the range is unknown and the engine emits
+  a `diff_range.unknown` warning event naming the workspace.
+
 ### Operator-escalation notifications: one bounded digest for every escalation pause (v0.26 requirement A, #269)
 
 Every operator-escalation pause holds the loop first (`self.pause()`) and only

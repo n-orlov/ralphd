@@ -3560,19 +3560,29 @@ def due_phase_id(data: dict) -> str | None:
 
 
 def record_phase_start_head(data: dict, phase_id: str | None,
-                            head: str | None) -> bool:
+                            head: str | None,
+                            repo_heads: dict | None = None) -> bool:
     """PRD v0.37 requirement B.3: record `head` (the workspace HEAD) as
     `phase_id`'s `startHead`, in `data` (the caller writes it back through
     `RunDir.write_tasks`). Written once: a phase that already has a
     `startHead`, an unknown phase and an unreadable HEAD (`None`) leave
-    `data` untouched. True when it wrote."""
-    if not head:
+    `data` untouched. True when it wrote.
+
+    PRD v0.42 A.3: `repo_heads` (`{<checkout path relative to the
+    workspace>: <sha or None>}`, given only for a workspace whose root is not
+    itself a checkout) is stored beside it as the optional `startRepoHeads`,
+    under the same write-once rule; an absent key is what every 0.41 plan
+    carries."""
+    if not head and not repo_heads:
         return False
     for p in data.get("phases") or []:
         if isinstance(p, dict) and p.get("id") == phase_id:
-            if p.get("startHead"):
+            if p.get("startHead") or p.get("startRepoHeads"):
                 return False
-            p["startHead"] = head
+            if head:
+                p["startHead"] = head
+            if repo_heads:
+                p["startRepoHeads"] = dict(repo_heads)
             return True
     return False
 

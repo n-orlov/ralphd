@@ -10298,6 +10298,49 @@ class LoopSupervisor:
             return None
         return heads
 
+    DIFF_RANGE_UNKNOWN_EVENT = "diff_range.unknown"
+
+    def _render_diff_range(self, pre_head: str | None,
+                           pre_repo_heads: dict | None) -> str:
+        """PRD v0.42 A.3: the body of a `### Diff range` section -- shared by
+        the confirmation review and the phase review.
+
+        A workspace whose root is a git checkout (and a record carrying no
+        per-repository heads) renders exactly the one `` `<pre>..<head>` ``
+        line it always did. A workspace that holds several checkouts (or a
+        record that carries `preCureRepoHeads` / `startRepoHeads`) renders
+        one `` `<path>: <pre>..<head>` `` line per repository, keyed by the
+        checkout's path relative to the workspace, from the per-repository
+        record and each checkout's current head. An endpoint that did not
+        resolve (a 0.41 record, an empty repository, a git failure) renders
+        as `unknown`, never `None`. When no endpoint of any repository
+        resolves the range is stated as unknown as a whole and a
+        `diff_range.unknown` warning event names the workspace."""
+        current = self._workspace_repo_heads()
+        recorded = pre_repo_heads if isinstance(pre_repo_heads, dict) else {}
+        if recorded or any(key != "." for key in current):
+            keys = sorted(set(recorded) | set(current))
+            pairs = [(key, recorded.get(key), current.get(key))
+                     for key in keys]
+        else:
+            pairs = [(None, pre_head, self._workspace_head_sha())]
+        if not any(pre or cur for _key, pre, cur in pairs):
+            self.run.emit(
+                self.DIFF_RANGE_UNKNOWN_EVENT, level="warning",
+                workspace=str(self.workspace),
+                message=("no git checkout under the workspace resolved a "
+                         "head, so the diff range is unknown"))
+            return (f"The diff range is unknown: no git checkout under the "
+                    f"workspace `{self.workspace}` resolved a head.")
+        lines = []
+        for key, pre, cur in pairs:
+            label = "" if key is None else f"{key}: "
+            lines.append(f"`{label}{pre or 'unknown'}..{cur or 'unknown'}`")
+        if any(not (pre and cur) for _key, pre, cur in pairs):
+            lines.append("(`unknown` marks an endpoint that did not "
+                         "resolve.)")
+        return "\n".join(lines)
+
     def _workspace_head_sha(self) -> str | None:
         """The workspace's current commit sha, or `None` when `git` is
         unavailable or the tree is not (yet) a git repository. Two call
@@ -11657,7 +11700,8 @@ class LoopSupervisor:
             state.record_phase_start_head(
                 ingestion.tasks_doc,
                 state.earliest_open_phase_id(ingestion.tasks_doc),
-                self._workspace_head_sha())
+                self._workspace_head_sha(),
+                self._pre_cure_repo_heads())
             self._start_phase_records_afresh()
             self.run.write_tasks(ingestion.tasks_doc)
             # Task 022 (requirement F.1, #222): `PlanIngestionResult.
@@ -17145,8 +17189,9 @@ class LoopSupervisor:
                 f"- validationNotes: {fmt(t.get('validationNotes'))}\n\n")
         lines.append(
             "### Diff range\n\n"
-            f"`{scope.get('startHead')}..{self._workspace_head_sha()}`\n\n"
-            "### Rules\n\n" + self.PHASE_REVIEW_RULES)
+            + self._render_diff_range(scope.get("startHead"),
+                                      scope.get("startRepoHeads"))
+            + "\n\n### Rules\n\n" + self.PHASE_REVIEW_RULES)
         return "".join(lines)
 
     EARLIER_PHASE_REVIEWS_RULES = (
@@ -17336,6 +17381,7 @@ class LoopSupervisor:
         data = self.run.read_tasks()
         phase = state.phase_entry(data, pid) or {}
         start_head = phase.get("startHead")
+        start_repo_heads = phase.get("startRepoHeads")
         done_rounds = sum(1 for r in phase.get("records") or []
                           if str(r).endswith("-review.json"))
         round_ = 1 + done_rounds if after is None else max(1, done_rounds)
@@ -17346,7 +17392,9 @@ class LoopSupervisor:
             self.run.emit("phase_gate.due", planPhase=pid, approach=approach,
                           round=round_, startHead=start_head, **due_extra)
         self._phase_review_scope = {"planPhase": pid, "round": round_,
-                                    "startHead": start_head, **due_extra}
+                                    "startHead": start_head,
+                                    "startRepoHeads": start_repo_heads,
+                                    **due_extra}
         passed = after is not None
         held: list[str] = []
         paths: list[str] = []
@@ -17460,7 +17508,8 @@ class LoopSupervisor:
         if passed:
             state.set_phase_gate(data, pid, state.PHASE_GATE_PASSED)
             nxt = state.next_phase_id(data, pid)
-            state.record_phase_start_head(data, nxt, head)
+            state.record_phase_start_head(
+                data, nxt, head, self._pre_cure_repo_heads())
             self.run.write_tasks(data)
             self.run.emit("phase_gate.passed", planPhase=pid,
                           approach=approach, round=round_, records=paths,
@@ -23228,7 +23277,8 @@ class LoopSupervisor:
                 return None
             return {"findings": dict(granted.get("findings") or {}),
                     "remedyFindings": {},
-                    "preCureHead": granted.get("preCureHead")}
+                    "preCureHead": granted.get("preCureHead"),
+                    "preCureRepoHeads": granted.get("preCureRepoHeads")}
         passes = [p for p in state.read_cure_lineage(self.run.root)["passes"]
                   if p.get("approach") == approach
                   and p.get("planPhase") == phase]
@@ -23243,10 +23293,13 @@ class LoopSupervisor:
         for p in remedies:
             remedy_findings.update(p.get("findings") or {})
         head = (granted or {}).get("preCureHead")
+        repo_heads = (granted or {}).get("preCureRepoHeads")
         if granted is None:
             head = remedies[0].get("preCureHead")
+            repo_heads = remedies[0].get("preCureRepoHeads")
         return {"findings": dict((granted or {}).get("findings") or {}),
-                "remedyFindings": remedy_findings, "preCureHead": head}
+                "remedyFindings": remedy_findings, "preCureHead": head,
+                "preCureRepoHeads": repo_heads}
 
     def _is_confirmation_review(self) -> bool:
         """Task 006 (PRD requirement B.3, v0.27, #274): true exactly when
@@ -23347,8 +23400,8 @@ class LoopSupervisor:
             return ""
         findings_by_id = latest.get("findings") or {}
         remedy_by_id = latest.get("remedyFindings") or {}
-        pre_cure_head = latest.get("preCureHead")
-        current_head = self._workspace_head_sha()
+        diff_range = self._render_diff_range(
+            latest.get("preCureHead"), latest.get("preCureRepoHeads"))
         lines = [
             "\n## Confirmation review\n\n",
             "This approach has taken at least one granted cure pass. This "
@@ -23381,8 +23434,7 @@ class LoopSupervisor:
                     f"- `{cure_task_id}` -- clause: "
                     f"{payload.get('clause', '')!r}, `cured_when`: "
                     f"{_confirmation_cured_when(payload)}\n")
-        lines.append(
-            f"\n### Diff range\n\n`{pre_cure_head}..{current_head}`\n\n")
+        lines.append(f"\n### Diff range\n\n{diff_range}\n\n")
         lines.append(
             "### Check these three things, in this order\n\n"
             "1. each finding listed above is closed at the level of its "
