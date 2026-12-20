@@ -53,6 +53,7 @@ from ralphd.engine.state import (
     record_steering_settlement,
 )
 from tests.conftest import call_ralphctl_in_process
+from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -129,7 +130,7 @@ def _cli_entries(res: subprocess.CompletedProcess) -> tuple[bool, list[dict]]:
 
 
 def _wait_for(fn, timeout=30, what="condition"):
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last = None
     while time.time() < deadline:
         last = fn()
@@ -411,7 +412,8 @@ def test_real_engine_live_then_container_gone(live, hub_in_process, tmp_path, ca
     def listed():
         live_flag, entries = _cli_entries(
             run.ralphctl("--json", "steer", "steercli", "--list"))
-        return (live_flag, entries) if entries else None
+        # only a LIVE listing counts: a snapshot read off the run dir also has the entry
+        return (live_flag, entries) if live_flag and entries else None
 
     live_flag, entries = _wait_for(listed, what="the queued entry appearing")
     assert live_flag is True
