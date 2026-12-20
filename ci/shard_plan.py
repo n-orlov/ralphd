@@ -30,6 +30,9 @@ over several shards of the module's resource class and no shard's recorded time 
 target unless the shard is one node. An explicit count keeps whole modules (`cut`). Items are
 placed longest first, then rebalanced over the same number of shards when that stays inside the
 same bound. `--check` names a single node recorded above the target, which nothing can split.
+A target or count the environment sets is held to the same checks: `--check` guards the plan the
+environment resolves to, and `--emit` and `--shard` refuse (exit 1) a resolved plan that fails the
+checks that need no collection (`resolved_problems`).
 
 Stdlib only. The shard guard (`plan_problems`) compares a plan with the node set of
 `pytest --collect-only`; tests/component/docs/test_shard_plan.py runs it on the real tree.
@@ -564,6 +567,44 @@ def budget_and_lane_problems(plan: Mapping, lanes: Mapping[str, str] | None = LA
     return problems
 
 
+def _plan_target(plan: Mapping) -> float | None:
+    """The target a plan was cut at, None when an explicit count cut it (no target to exceed)."""
+    made = plan.get("generated_with") or {}
+    return None if made.get("count_override") is not None else made.get("target_seconds")
+
+
+def resolved_problems(plan: Mapping) -> list[str]:
+    """The guard's checks that need no collection, for the plan a build resolves to
+    (`resolve_plan`): `--emit` and `--shard` run them, so a target the environment sets is held
+    to what the default is held to. A module or node placed in two shards, or a node beside its
+    own whole module; a class `class_problems` refuses; and in target mode a node recorded above
+    the target and a shard above it that is not that one node (`_split_problems`)."""
+    problems = budget_and_lane_problems(plan)
+    target = _plan_target(plan)
+    for name, selection in plan.get("selections", {}).items():
+        if name not in SELECTIONS:
+            problems.append(f"{name}: the plan has a selection the gate does not run")
+            continue
+        problems.extend(class_problems(name, selection, SELECTIONS[name]["class"],
+                                       selection.get("module_peaks", {})))
+        homes: dict[str, list[str]] = {}
+        split: dict[str, list[str]] = {}
+        for shard in selection["shards"]:
+            for module in shard["modules"]:
+                homes.setdefault(module, []).append(shard["id"])
+            for node in shard_nodes(shard):
+                homes.setdefault(node, []).append(shard["id"])
+                split.setdefault(module_of(node), []).append(shard["id"])
+        for item, ids in sorted(homes.items()):
+            if len(ids) > 1:
+                problems.append(f"{name}: {item} is in {len(ids)} shards ({', '.join(ids)})")
+        for module in sorted(set(split) & {m for m in homes if "::" not in m}):
+            problems.append(f"{name}: module {module} is in shard {', '.join(homes[module])} "
+                            f"whole and in shard {', '.join(sorted(set(split[module])))} by node")
+        problems.extend(_split_problems(name, selection, split, target))
+    return problems
+
+
 def plan_problems(plan: Mapping, nodes_by_selection: Mapping[str, Iterable[str]]) -> list[str]:
     """What is wrong with `plan` against the collected node set of each selection: a
     collected node whose module is in no shard, a module in two shards (its nodes are in two
@@ -576,9 +617,7 @@ def plan_problems(plan: Mapping, nodes_by_selection: Mapping[str, Iterable[str]]
     give (`class_problems`), and a light budget or lane class the plan records wrongly."""
     problems: list[str] = []
     selections = plan.get("selections", {})
-    target = (plan.get("generated_with") or {}).get("target_seconds")
-    if plan.get("generated_with", {}).get("count_override") is not None:
-        target = None
+    target = _plan_target(plan)
     problems.extend(budget_and_lane_problems(plan))
     for name in SELECTIONS:
         if name not in selections:
@@ -659,7 +698,9 @@ def _split_problems(name: str, selection: Mapping, split_modules: Mapping[str, l
         held = ", ".join([*shard["modules"], *shard_nodes(shard)][:3])
         problems.append(f"{name}: shard {shard['id']} records {shard['recorded_seconds']:.1f} s, "
                         f"above the {target:g} s target ({held}): a module above the target is "
-                        "cut by node, regenerate the plan")
+                        "cut by node, from node seconds the plan holds only for a module above "
+                        f"{RECUT_FLOOR_SHARE:g} of the target it was built at: regenerate the "
+                        f"plan (--target-seconds {target:g})")
     return problems
 
 
@@ -778,13 +819,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.emit or args.shard:
             plan = resolve_plan(json.loads(args.out.read_text(encoding="utf-8")), os.environ)
+            problems = resolved_problems(plan)
+            if problems:
+                for p in problems[:50]:
+                    print(p, file=sys.stderr)
+                print(f"{len(problems)} problem(s) in the plan this environment resolves to "
+                      f"(target {plan['generated_with'].get('target_seconds')}, count "
+                      f"{plan['generated_with'].get('count_override')})", file=sys.stderr)
+                return 1
             for line in (emit_lines(plan) if args.emit else shard_spec(plan, args.shard)):
                 print(line)
             return 0
         membership = collect_markers()
         nodes = select_nodes(membership)
         if args.check:
-            plan = json.loads(args.out.read_text(encoding="utf-8"))
+            # the plan this environment resolves to: a target or count it sets is checked as the
+            # plan's own is
+            plan = resolve_plan(json.loads(args.out.read_text(encoding="utf-8")), os.environ)
             problems = plan_problems(plan, nodes)
             for p in problems[:50]:
                 print(p, file=sys.stderr)

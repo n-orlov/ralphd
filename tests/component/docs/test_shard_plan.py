@@ -424,6 +424,9 @@ def class_fixture_plan(module_peaks=None):
 
 
 def run_check_cli(planner, monkeypatch, membership, plan_path, flag):
+    # `--check` guards the plan the environment resolves to: a build's own target is not this test's
+    monkeypatch.delenv("SHARD_COUNT", raising=False)
+    monkeypatch.delenv("SHARD_TARGET_SECONDS", raising=False)
     monkeypatch.setattr(sp, "collect_markers", lambda: membership)
     if planner is ep:
         monkeypatch.setattr(ep.sp, "collect_markers", lambda: membership)
@@ -806,6 +809,98 @@ def test_a_smaller_environment_target_splits_a_module_the_plan_held_whole():
             sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": bad})
 
 
+def override_fixture(tmp_path, monkeypatch):
+    """A plan at the default target over a 300 s module whose slowest node takes 70 s, written to
+    disk, and the collection `--check` sees for it."""
+    spec = {BIG: [("test_slow", 70.0), *[(f"test_n{i}", 23.0) for i in range(10)]],
+            SMALL: [("test_s", 30.0)]}
+    nodes, durations = synthetic(spec)
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    path = tmp_path / "plan.json"
+    path.write_text(sp.dump_plan(plan))
+    membership = {n: [name.split("-")[0], *(["gate"] if name == "e2e-gate" else [])]
+                  for name, ns in nodes.items() for n in ns}
+    monkeypatch.setattr(sp, "collect_markers", lambda: membership)
+    monkeypatch.delenv("SHARD_COUNT", raising=False)
+    monkeypatch.delenv("SHARD_TARGET_SECONDS", raising=False)
+    return plan, nodes, path
+
+
+def test_an_environment_target_is_validated_like_the_default_by_emit_shard_and_check(
+        tmp_path, monkeypatch, capsys):
+    plan, nodes, path = override_fixture(tmp_path, monkeypatch)
+    slow = f"{BIG}::test_slow"
+    assert sp.resolved_problems(plan) == [] and sp.plan_problems(plan, nodes) == []
+    # an override the plan's node seconds can meet: the recut is emitted and passes the guard
+    monkeypatch.setenv("SHARD_TARGET_SECONDS", "100")
+    assert sp.main(["--emit", "--out", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines and all(float(line.split("\t")[4]) <= 100 for line in lines)
+    assert sp.main(["--check", "--out", str(path)]) == 0
+    capsys.readouterr()
+    # an override below the slowest node: refused by every surface, naming the node, as the
+    # default target refuses a plan holding such a node
+    monkeypatch.setenv("SHARD_TARGET_SECONDS", "50")
+    want = (f"component: node {slow} is recorded at 70.0 s, above the 50 s target, "
+            "and a node cannot be split")
+    for argv in (["--emit"], ["--shard", "component-01"], ["--check"]):
+        assert sp.main([*argv, "--out", str(path)]) == 1, argv
+        captured = capsys.readouterr()
+        assert want in captured.err.splitlines(), (argv, captured.err)
+        assert captured.out == "", argv
+    assert want in sp.resolved_problems(sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "50"}))
+    assert sp.plan_problems(plan, nodes) == []
+
+
+def test_an_environment_target_the_plans_node_seconds_cannot_meet_names_the_whole_module(
+        tmp_path, monkeypatch, capsys):
+    """A module under the share of the target the plan keeps node seconds for stays whole in a
+    recut, and a recut that leaves it above the new target is refused, not emitted."""
+    spec = {BIG: [(f"test_n{i}", 10.0) for i in range(10)], SMALL: [("test_s", 5.0)]}
+    nodes, durations = synthetic(spec)
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    assert "node_seconds" not in plan["selections"]["component"]
+    path = tmp_path / "plan.json"
+    path.write_text(sp.dump_plan(plan))
+    monkeypatch.delenv("SHARD_COUNT", raising=False)
+    monkeypatch.setenv("SHARD_TARGET_SECONDS", "60")
+    assert sp.main(["--emit", "--out", str(path)]) == 1
+    err = capsys.readouterr().err
+    assert "records 100.0 s, above the 60 s target" in err and BIG in err
+    assert "--target-seconds 60" in err
+
+
+def test_the_checked_in_plan_resolved_at_a_target_below_its_slowest_node_is_refused_naming_it(
+        monkeypatch, capsys):
+    plan = checked_in_plan()
+    assert sp.resolved_problems(plan) == []
+    seconds = plan["selections"]["component"]["node_seconds"]
+    slowest = max(seconds, key=lambda n: (seconds[n], n))
+    target = round(seconds[slowest] - 1.0, 1)
+    monkeypatch.delenv("SHARD_COUNT", raising=False)
+    monkeypatch.setenv("SHARD_TARGET_SECONDS", str(target))
+    assert sp.main(["--emit"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (f"component: node {slowest} is recorded at {seconds[slowest]:.1f} s, above the "
+            f"{target:g} s target, and a node cannot be split") in captured.err.splitlines()
+
+
+def test_a_resolved_plan_placing_a_node_twice_or_beside_its_whole_module_is_refused():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    shards = plan["selections"]["component"]["shards"]
+    first, other = [s for s in shards if s.get("nodes")][:2]
+    twice = first["nodes"][0]
+    other["nodes"] = [*other["nodes"], twice]
+    assert f"component: {twice} is in 2 shards ({first['id']}, {other['id']})" in \
+        sp.resolved_problems(plan)
+    other["nodes"].remove(twice)
+    other["modules"] = [*other["modules"], BIG]
+    assert any(p.startswith(f"component: module {BIG} is in shard {other['id']} whole and in")
+               for p in sp.resolved_problems(plan))
+
+
 def test_a_module_the_plan_holds_without_node_seconds_stays_whole_and_the_guard_names_it():
     nodes, durations = synthetic(big_spec())
     old = sp.build_plan(nodes, durations, target=None, count=1)
@@ -845,6 +940,34 @@ def test_an_unsplit_module_has_the_class_the_checked_in_plan_gives_it():
             for module in sp.shard_modules(shard):
                 own = sp.class_of(base, sp.shard_peaks(selection["module_peaks"], [module]))
                 assert shard["class"] == own, (shard["id"], module)
+
+
+CLASSES_0_42 = REPO / "tests" / "data" / "shard-plan" / "classes-0.42.json"
+
+
+def test_resource_classes_are_those_of_the_0_42_plan_for_whole_and_split_modules():
+    """The class each module's shard had in ci/shard-plan.json at v0.42.0 (frozen in
+    tests/data/shard-plan/classes-0.42.json): a module the plan still holds whole keeps it, and a
+    split module's nodes land only in shards of that class."""
+    before = json.loads(CLASSES_0_42.read_text(encoding="utf-8"))["selections"]
+    plan = checked_in_plan()
+    assert set(before) == set(plan["selections"])
+    whole_checked = split_checked = 0
+    for name, selection in plan["selections"].items():
+        for shard in selection["shards"]:
+            for module in shard["modules"]:
+                if module in before[name]:
+                    assert shard["class"] == before[name][module], (name, shard["id"], module)
+                    whole_checked += 1
+            for node in sp.shard_nodes(shard):
+                module = sp.module_of(node)
+                if module in before[name]:
+                    assert shard["class"] == before[name][module], (name, shard["id"], node)
+                    split_checked += 1
+    # the baseline covers the plan, not a corner of it: most modules, and the split module's nodes
+    assert whole_checked >= 0.9 * sum(len(v) for v in before.values())
+    codex = "tests/component/engine/test_codex_runner.py"
+    assert codex in before["component"] and split_checked > 0
 
 
 def test_the_checked_in_plan_splits_the_oversized_module_and_no_shard_is_above_the_target():

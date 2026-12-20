@@ -1474,7 +1474,11 @@ A flag beats the environment, and a count beats a target. When a build sets eith
 plan was not written with, `ci/shard_plan.py --emit` and `--shard <id>` cut the same modules again over the
 recorded seconds the plan holds (and its node seconds, for a target), so a smaller target gives more,
 shorter shard stages with no change to the tree. A module above the new target whose node seconds the plan
-does not hold stays whole, and the guard then fails the resolved plan: regenerate it. Recorded time is the sum of a node's
+does not hold stays whole. The plan a build resolves to is checked as the plan's own cut is: `--emit` and
+`--shard` run the checks that need no collection on it (a node or module placed twice, a class, and in
+target mode a node recorded above the target, named, and any other shard above it) and exit 1 listing the
+problems instead of printing a stage list, and `--check` runs the whole guard on it. A target the plan cannot
+meet is therefore refused, not run: regenerate the plan at that target. Recorded time is the sum of a node's
 junit `time`, as the build measured it (under `-n 4`, so it runs ahead of wall time). A node
 the durations never saw counts 0.1 s.
 
