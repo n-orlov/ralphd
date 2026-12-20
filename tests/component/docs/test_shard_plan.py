@@ -1,5 +1,6 @@
-"""The whole-module shard plan (PRD E.3): ci/shard_plan.py derives the shard count from a target
-duration of recorded test time, an explicit count overrides it, a module is never split, and the
+"""The shard plan (PRD E.3, C.2): ci/shard_plan.py derives the shard count from a target
+duration of recorded test time, an explicit count overrides it, a module is cut whole except that
+a target packs a module above it by node, and the
 shard guard compares the checked-in plan with `pytest --collect-only`. The durations are the
 checked-in junit fixture tests/data/shard-plan/junit-fixture.xml (a build's archived junit in
 miniature); nothing here starts a pytest of its own except the shared collection session of
@@ -262,7 +263,9 @@ def test_the_plan_records_the_target_and_no_fixed_count():
 def test_a_plan_built_from_the_fixture_passes_its_own_guard(recorded):
     nodes = {n: [] for n in sp.SELECTIONS}
     nodes["component"] = sorted(recorded)
-    plan = sp.build_plan(nodes, recorded, target=200, count=None)
+    # 300, not 200: since C.2 a single node above the target fails the guard, and the fixture's
+    # biggest node records 260 s (test_a_single_node_above_the_target_fails_the_guard_naming_it).
+    plan = sp.build_plan(nodes, recorded, target=300, count=None)
     assert sp.plan_problems(plan, nodes) == []
     assert plan["selections"]["unit"]["shards"] == []
 
@@ -328,7 +331,8 @@ def test_the_guard_runs_from_the_command_line_against_a_collection(tmp_path, mon
 
 def test_the_plan_holds_the_recorded_seconds_of_every_module_it_cuts():
     for name, sel in checked_in_plan()["selections"].items():
-        planned = sorted(m for shard in sel["shards"] for m in shard["modules"])
+        # a module cut by node (C.2) is planned through its nodes, `shard_modules` names both
+        planned = sorted({m for shard in sel["shards"] for m in sp.shard_modules(shard)})
         assert planned == sorted(sel["module_seconds"]), name
         total = sum(sel["module_seconds"].values())
         assert abs(total - sum(s["recorded_seconds"] for s in sel["shards"])) < 0.1 * len(sel["shards"]) + 0.5
@@ -348,7 +352,7 @@ def test_a_smaller_target_in_the_environment_re_cuts_the_plan_into_more_shards()
     assert len(cut["selections"]["component"]["shards"]) > before
     assert cut["generated_with"]["target_seconds"] == 60.0
     for name, sel in cut["selections"].items():
-        planned = sorted(m for shard in sel["shards"] for m in shard["modules"])
+        planned = sorted({m for shard in sel["shards"] for m in sp.shard_modules(shard)})
         assert planned == sorted(plan["selections"][name]["module_seconds"]), name
 
 
@@ -620,3 +624,245 @@ def test_docs_ci_names_the_shard_classes_and_the_light_budget():
         assert f"`{name}`" in text, name
     assert "light budget" in text
     assert "--peaks" in text
+
+
+# --- a module above the target is packed by node (PRD C.2) -----------------------------------
+
+BIG = "tests/component/fixture/test_big.py"
+SMALL = "tests/component/fixture/test_small.py"
+
+
+def synthetic(spec):
+    """nodes_by_selection and durations of {module: [(test name, seconds)]} in `component`."""
+    nodes = {"unit": ["tests/unit/test_u.py::t"], "component": [],
+             "e2e-gate": ["tests/e2e/test_g.py::t"]}
+    durations = {"tests/unit/test_u.py::t": 1.0, "tests/e2e/test_g.py::t": 1.0}
+    for module, tests in spec.items():
+        for name, seconds in tests:
+            nodes["component"].append(f"{module}::{name}")
+            durations[f"{module}::{name}"] = seconds
+    return nodes, durations
+
+
+def big_spec(extra=None):
+    """A 600 s module of ten 60 s nodes beside a 100 s one of five 20 s nodes."""
+    return {BIG: [(f"test_n{i}", 60.0) for i in range(10)],
+            SMALL: [(f"test_s{i}", 20.0) for i in range(5)], **(extra or {})}
+
+
+def split_nodes(plan, module=BIG, selection="component"):
+    return [(shard["id"], n) for shard in plan["selections"][selection]["shards"]
+            for n in shard.get("nodes", []) if sp.module_of(n) == module]
+
+
+def test_an_oversized_module_is_split_by_node_and_every_node_is_placed_once(recorded):
+    nodes = {n: [] for n in sp.SELECTIONS}
+    nodes["component"] = sorted(recorded)
+    plan = sp.build_plan(nodes, recorded, target=300, count=None)
+    big = f"{PREFIX}test_big_scenarios.py"
+    placed = split_nodes(plan, big)
+    assert sorted(n for _, n in placed) == sorted(n for n in nodes["component"]
+                                                  if sp.module_of(n) == big)
+    assert len({n for _, n in placed}) == len(placed) == 2
+    assert len({shard for shard, _ in placed}) == 2
+    shards = plan["selections"]["component"]["shards"]
+    assert all(big not in shard["modules"] for shard in shards)
+    assert plan["selections"]["component"]["module_seconds"][big] == 500.0
+    assert sp.plan_problems(plan, nodes) == []
+    # a module within the target stays whole
+    assert any(f"{PREFIX}test_slow_flow.py" in shard["modules"] for shard in shards)
+
+
+def test_every_shard_of_a_plan_with_a_split_module_is_within_the_target():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    shards = plan["selections"]["component"]["shards"]
+    assert len(split_nodes(plan)) == 10 and len({s for s, _ in split_nodes(plan)}) >= 3
+    assert all(shard["recorded_seconds"] <= 240 for shard in shards), shards
+    assert sum(shard["recorded_seconds"] for shard in shards) == 700.0
+    assert sp.plan_problems(plan, nodes) == []
+
+
+def test_recutting_a_split_plan_is_stable():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    assert sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "240"}) == plan
+    assert sp.resolve_plan(plan, {}) == plan
+    finer = sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "130"})
+    assert finer["generated_with"]["target_seconds"] == 130.0
+    assert all(s["recorded_seconds"] <= 130 for s in finer["selections"]["component"]["shards"])
+    assert sp.plan_problems(finer, nodes) == []
+    assert sp.resolve_plan(finer, {"SHARD_TARGET_SECONDS": "130.0"}) == finer
+    back = sp.resolve_plan(finer, {"SHARD_TARGET_SECONDS": "240"})
+    assert back["selections"] == plan["selections"]
+    assert sp.build_plan(nodes, durations, target=240, count=None) == plan
+
+
+def test_a_changed_node_set_in_a_split_module_is_detected():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    added = f"{BIG}::test_new"
+    grown = {**nodes, "component": [*nodes["component"], added]}
+    assert sp.plan_problems(plan, grown) == [f"component: collected node {added} is in no shard"]
+    gone = f"{BIG}::test_n3"
+    shrunk = {**nodes, "component": [n for n in nodes["component"] if n != gone]}
+    (problem,) = sp.plan_problems(plan, shrunk)
+    assert problem.startswith(f"component: planned node {gone} (shard ")
+    assert "regenerate the plan" in problem
+
+
+def test_a_node_planned_twice_or_beside_its_whole_module_fails_the_guard():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    shards = plan["selections"]["component"]["shards"]
+    first = next(s for s in shards if "nodes" in s)
+    other = next(s for s in shards if "nodes" in s and s is not first)
+    twice = first["nodes"][0]
+    other["nodes"] = sorted([*other["nodes"], twice])
+    assert any(f"collected node {twice} is in 2 shards" in p for p in sp.plan_problems(plan, nodes))
+    other["nodes"].remove(twice)
+    other["modules"] = sorted([*other["modules"], BIG])
+    problems = sp.plan_problems(plan, nodes)
+    assert len(problems) >= 10 and all("is in 2 shards" in p or "above" in p for p in problems)
+
+
+def test_a_single_node_above_the_target_fails_the_guard_naming_it(recorded):
+    nodes = {n: [] for n in sp.SELECTIONS}
+    nodes["component"] = sorted(recorded)
+    plan = sp.build_plan(nodes, recorded, target=200, count=None)
+    huge = f"{PREFIX}test_big_scenarios.py::test_a"
+    assert sp.plan_problems(plan, nodes) == [
+        f"component: node {huge} is recorded at 260.0 s, above the 200 s target, "
+        "and a node cannot be split",
+        f"component: node {huge[:-1]}b is recorded at 240.0 s, above the 200 s target, "
+        "and a node cannot be split"]
+    # an explicit count has no target to exceed
+    counted = sp.build_plan(nodes, recorded, target=None, count=3)
+    assert sp.plan_problems(counted, nodes) == []
+
+
+def test_a_module_above_the_target_that_a_plan_holds_whole_fails_the_guard():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=None, count=2)
+    plan["generated_with"] = {**plan["generated_with"], "target_seconds": 240.0,
+                              "count_override": None}
+    problems = sp.plan_problems(plan, nodes)
+    assert problems and all("above the 240 s target" in p and "cut by node" in p for p in problems)
+
+
+def test_a_split_modules_parameterised_node_ids_reach_the_shard_spec_unchanged():
+    ids = ["test_case[0-x/y]", "test_case[1-two words]", "test_case[2-a::b]", "test_case[3-'q']",
+           "test_case[4-é]", "test_case[5-1]"]
+    nodes, durations = synthetic({BIG: [(i, 100.0) for i in ids], SMALL: [("test_s", 5.0)]})
+    plan = sp.build_plan(nodes, durations, target=250, count=None)
+    seen: list[str] = []
+    for shard in plan["selections"]["component"]["shards"]:
+        lines = sp.shard_spec(plan, shard["id"])
+        assert lines[:2] == ["marker=component", "docker=false"]
+        seen += [line for line in lines[2:] if line.startswith(f"{BIG}::")]
+        assert lines[2:] == [*shard["modules"], *shard.get("nodes", [])]
+    assert sorted(seen) == sorted(f"{BIG}::{i}" for i in ids)
+
+
+def test_an_explicit_count_cuts_whole_modules_exactly_as_before():
+    nodes, durations = synthetic(big_spec())
+    plan = sp.build_plan(nodes, durations, target=None, count=3)
+    shards = plan["selections"]["component"]["shards"]
+    assert all("nodes" not in shard for shard in shards)
+    assert sorted(m for shard in shards for m in shard["modules"]) == [BIG, SMALL]
+    seconds = plan["selections"]["component"]["module_seconds"]
+    whole = sp.cut(seconds, target=None, count=3)
+    assert [shard["modules"] for shard in shards] == [[m for m, _ in s] for s in whole]
+    counted = sp.resolve_plan(sp.build_plan(nodes, durations, target=240, count=None),
+                              {"SHARD_COUNT": "2"})
+    assert all("nodes" not in shard for shard in counted["selections"]["component"]["shards"])
+    assert sorted(m for shard in counted["selections"]["component"]["shards"]
+                  for m in shard["modules"]) == [BIG, SMALL]
+
+
+def test_the_extended_plan_keeps_a_module_above_its_target_whole():
+    nodes = {"e2e-ext": ["tests/e2e/test_x_docker.py::t1", "tests/e2e/test_x_docker.py::t2"],
+             "browser-ext": []}
+    plan = ep.build_plan(nodes, {"tests/e2e/test_x_docker.py": 9000.0}, source="fixture", root=REPO)
+    shards = plan["selections"]["e2e-ext"]["shards"]
+    assert [s["modules"] for s in shards] == [["tests/e2e/test_x_docker.py"]]
+    assert all("nodes" not in s for sel in plan["selections"].values() for s in sel["shards"])
+
+
+def test_a_smaller_environment_target_splits_a_module_the_plan_held_whole():
+    spec = {BIG: [(f"test_n{i}", 50.0) for i in range(4)], SMALL: [("test_s", 30.0)]}
+    nodes, durations = synthetic(spec)
+    plan = sp.build_plan(nodes, durations, target=240, count=None)
+    assert split_nodes(plan) == []
+    assert BIG in plan["selections"]["component"]["shards"][0]["modules"]
+    recut = sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": "100"})
+    assert recut["generated_with"]["target_seconds"] == 100.0
+    assert len({s for s, _ in split_nodes(recut)}) == 2 and len(split_nodes(recut)) == 4
+    assert all(s["recorded_seconds"] <= 100 for s in recut["selections"]["component"]["shards"])
+    assert sp.plan_problems(recut, nodes) == []
+    # the override is validated like the default
+    for bad in ("0", "-5", "soon", "inf"):
+        with pytest.raises(sp.PlanError):
+            sp.resolve_plan(plan, {"SHARD_TARGET_SECONDS": bad})
+
+
+def test_a_module_the_plan_holds_without_node_seconds_stays_whole_and_the_guard_names_it():
+    nodes, durations = synthetic(big_spec())
+    old = sp.build_plan(nodes, durations, target=None, count=1)
+    assert "node_seconds" in old["selections"]["component"]
+    del old["selections"]["component"]["node_seconds"]
+    recut = sp.resolve_plan(old, {"SHARD_TARGET_SECONDS": "240"})
+    assert [s["modules"] for s in recut["selections"]["component"]["shards"]] == [[BIG], [SMALL]]
+    assert any("cut by node" in p for p in sp.plan_problems(recut, nodes))
+
+
+def test_resource_classes_are_kept_a_split_modules_nodes_share_shards_only_with_its_class():
+    heavy_peak = {"memory_mb": sp.LIGHT_BUDGET["memory_mb"] + 1}
+    other = "tests/component/fixture/test_other_heavy.py"
+    spec = big_spec({other: [("test_h", 30.0)]})
+    nodes, durations = synthetic(spec)
+    peaks = {BIG: heavy_peak, other: heavy_peak}
+    plan = sp.build_plan(nodes, durations, target=240, count=None, module_peaks=peaks)
+    shards = plan["selections"]["component"]["shards"]
+    assert all(shard["class"] == "heavy" for shard in shards if shard.get("nodes"))
+    assert {s for s, _ in split_nodes(plan)} == {s["id"] for s in shards if s.get("nodes")}
+    # the unsplit module keeps its own (light) class: no heavy shard of split nodes takes it in
+    (home,) = [s for s in shards if SMALL in s["modules"]]
+    assert home["class"] == "light" and not home.get("nodes") and home["modules"] == [SMALL]
+    assert sp.plan_problems(plan, nodes) == []
+    # a light module planted into a shard of the split module's nodes is a problem
+    carrier = next(s for s in shards if s.get("nodes"))
+    carrier["modules"] = sorted([*carrier["modules"], SMALL])
+    home["modules"] = []
+    assert any("mixes resource classes" in p for p in sp.plan_problems(plan, nodes))
+
+
+def test_an_unsplit_module_has_the_class_the_checked_in_plan_gives_it():
+    plan = checked_in_plan()
+    for name, selection in plan["selections"].items():
+        base = sp.SELECTIONS[name]["class"]
+        for shard in selection["shards"]:
+            for module in sp.shard_modules(shard):
+                own = sp.class_of(base, sp.shard_peaks(selection["module_peaks"], [module]))
+                assert shard["class"] == own, (shard["id"], module)
+
+
+def test_the_checked_in_plan_splits_the_oversized_module_and_no_shard_is_above_the_target():
+    assert sp.DEFAULT_TARGET_SECONDS == 240.0
+    plan = checked_in_plan()
+    assert plan["generated_with"]["target_seconds"] == 240.0
+    codex = "tests/component/engine/test_codex_runner.py"
+    component = plan["selections"]["component"]
+    assert component["module_seconds"][codex] > 240
+    homes = {s["id"] for s in component["shards"] if any(sp.module_of(n) == codex
+                                                          for n in s.get("nodes", []))}
+    assert len(homes) >= 2
+    assert all(codex not in sp.shard_nodes(s) and codex not in s["modules"]
+               for s in component["shards"])
+    for name, selection in plan["selections"].items():
+        for shard in selection["shards"]:
+            assert shard["recorded_seconds"] <= sp.DEFAULT_TARGET_SECONDS, (name, shard["id"])
+        for module, seconds in selection["module_seconds"].items():
+            if seconds > sp.DEFAULT_TARGET_SECONDS:
+                assert any(module in {sp.module_of(n) for n in s.get("nodes", [])}
+                           for s in selection["shards"]), module

@@ -446,9 +446,12 @@ def test_a_gate_module_split_across_two_gate_shards_is_still_a_gate_module(plan,
     split = copy.deepcopy(gate_plan)
     gate_shards = next(s for s in split["selections"].values()
                        if s["marker"] == "e2e and gate")["shards"]
-    module = gate_shards[0]["modules"].pop(0)
-    nodes = sorted(n for n, marks in membership.items() if n.split("::", 1)[0] == module)
-    assert len(nodes) >= 2, module
+    def nodes_of(candidate):
+        return sorted(n for n in membership if n.split("::", 1)[0] == candidate)
+
+    module = next(m for m in gate_shards[0]["modules"] if len(nodes_of(m)) >= 2)
+    gate_shards[0]["modules"].remove(module)
+    nodes = nodes_of(module)
     gate_shards[0]["nodes"] = nodes[::2]
     gate_shards[1].setdefault("nodes", []).extend(nodes[1::2])
     assert ep.plan_problems(plan, membership, split) == []

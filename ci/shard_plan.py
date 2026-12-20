@@ -24,10 +24,12 @@ Every shard and lane has a `class` (`light`, `docker` or `heavy`): the selection
 `heavy` when a recorded peak (`--peaks`, kept in the plan's `module_peaks`) is above LIGHT_BUDGET.
 `--check` fails on a shard whose class is missing or not what its peaks give.
 
-A module is never split: a shard holds whole modules, so a module longer than the target is a
-shard on its own. With a target, no shard's recorded time exceeds it unless the shard is one
-module. Modules are placed longest first, then rebalanced over the same number of shards when
-that stays inside the same bound.
+A module is cut whole, except in target mode: a module whose recorded time is above the target is
+packed by test node, from the per-test times the junit records (`cut_split`), so its nodes spread
+over several shards of the module's resource class and no shard's recorded time is above the
+target unless the shard is one node. An explicit count keeps whole modules (`cut`). Items are
+placed longest first, then rebalanced over the same number of shards when that stays inside the
+same bound. `--check` names a single node recorded above the target, which nothing can split.
 
 Stdlib only. The shard guard (`plan_problems`) compares a plan with the node set of
 `pytest --collect-only`; tests/component/docs/test_shard_plan.py runs it on the real tree.
@@ -260,6 +262,90 @@ def shard_modules(shard: Mapping) -> list[str]:
     return list(seen)
 
 
+# Node times are kept in a plan for a module above this share of the target (and for every module a
+# plan splits), so a re-cut at a smaller target (`resolve_plan`) can split a module the plan holds
+# whole. A module under it is never worth the bytes: it would fit any target worth setting.
+RECUT_FLOOR_SHARE = 0.5
+
+
+def module_node_seconds(node_seconds: Mapping[str, float]) -> dict[str, dict[str, float]]:
+    """module -> {node id: seconds} of a selection's `node_seconds`."""
+    out: dict[str, dict[str, float]] = {}
+    for node, seconds in node_seconds.items():
+        out.setdefault(module_of(node), {})[node] = seconds
+    return out
+
+
+def _node_chunks(seconds: Mapping[str, float], target: float) -> list[list[tuple[str, float]]]:
+    """The nodes of a split module as the fewest chunks that each fit `target` (a node above it is
+    a chunk of its own): longest node first into the lightest chunk, so a module spreads over as
+    few shards as its time needs and not over every gap a cut leaves."""
+    ordered = sorted(seconds.items(), key=lambda it: (-it[1], it[0]))
+    count = max(1, math.ceil(sum(seconds.values()) / target))
+    while True:
+        chunks: list[list[tuple[str, float]]] = [[] for _ in range(count)]
+        loads = [0.0] * count
+        for item in ordered:
+            i = min(range(count), key=lambda k: (loads[k], len(chunks[k]), k))
+            chunks[i].append(item)
+            loads[i] += item[1]
+        if count >= len(ordered) or all(len(c) == 1 or load <= target
+                                        for c, load in zip(chunks, loads)):
+            return [c for c in chunks if c]
+        count += 1
+
+
+def cut_split(module_seconds: Mapping[str, float], node_seconds: Mapping[str, float], *,
+              target: float, module_class: Callable[[str], str] | None = None,
+              together: list[dict] | None = None) -> list[dict]:
+    """Shards of `module_seconds` under `target`, in which a module recorded above the target is
+    packed by node (`node_seconds`, at least two nodes, never one of a `together` group). A shard is
+    {"modules": [(module, seconds)], "nodes": [(node, seconds)]}. When no module is split the cut
+    is `cut`'s. When one is, items are packed per resource class (`module_class`), so a split
+    module's nodes share shards only with modules of its class and an unsplit module keeps its
+    own."""
+    by_module = module_node_seconds(node_seconds)
+    grouped = {m for g in together or [] for m in g["modules"]}
+    split = {m for m, t in module_seconds.items()
+             if t > target and m not in grouped and len(by_module.get(m, {})) >= 2}
+    if not split:
+        return [{"modules": shard, "nodes": []}
+                for shard in cut(module_seconds, target=target, count=None, together=together)]
+    # Whole units (a module, or a `together` group) and the nodes of the split modules, each
+    # {key: (names, are_nodes, seconds)}, bucketed by resource class.
+    buckets: dict[str, dict[str, tuple[list[str], bool, float]]] = {}
+
+    def add(cls: str, key: str, names: list[str], are_nodes: bool, seconds: float) -> None:
+        buckets.setdefault(cls, {})[key] = (names, are_nodes, seconds)
+
+    group_of = {m: gi for gi, g in enumerate(together or []) for m in g["modules"]
+                if m in module_seconds}
+    members: dict[str, list[str]] = {}
+    for module in module_seconds:
+        if module not in split:
+            members.setdefault(f"\0group{group_of[module]}" if module in group_of else module,
+                               []).append(module)
+    for key, names in members.items():
+        add(module_class(names[0]) if module_class else "", key, names, False,
+            sum(module_seconds[m] for m in names))
+    for module in sorted(split):
+        for i, chunk in enumerate(_node_chunks(by_module[module], target)):
+            add(module_class(module) if module_class else "", f"{module}\0chunk{i}",
+                [n for n, _ in chunk], True, sum(t for _, t in chunk))
+    shards: list[dict] = []
+    for cls in sorted(buckets):
+        bucket = buckets[cls]
+        for packed in _pack([(key, v[2]) for key, v in bucket.items()], target):
+            picked = [bucket[key] for key, _ in packed]
+            modules = sorted(m for names, are_nodes, _ in picked if not are_nodes for m in names)
+            nodes = sorted(n for names, are_nodes, _ in picked if are_nodes for n in names)
+            shards.append({"modules": [(m, module_seconds[m]) for m in modules],
+                           "nodes": [(n, node_seconds[n]) for n in nodes]})
+    shards.sort(key=lambda sh: (-sum(t for _, t in [*sh["modules"], *sh["nodes"]]),
+                                (sh["modules"] or sh["nodes"])[0][0]))
+    return shards
+
+
 # --- classes ---------------------------------------------------------------------------------
 
 PEAK_KEYS = {"memory_mb": "peak_memory_mb", "cpus": "peak_cpus"}
@@ -321,19 +407,35 @@ def class_problems(name: str, selection: Mapping, base: str, module_peaks: Mappi
 
 def _selection_shards(name: str, module_seconds: Mapping[str, float], *,
                       target: float | None, count: int | None,
-                      module_peaks: Mapping[str, Mapping[str, float]] | None = None) -> list[dict]:
-    shards = cut(module_seconds, target=target, count=count, together=INSEPARABLE[name])
+                      module_peaks: Mapping[str, Mapping[str, float]] | None = None,
+                      node_seconds: Mapping[str, float] | None = None) -> list[dict]:
+    """The shards of one selection. With a target and the nodes' seconds a module above the target
+    is cut by node (`cut_split`); an explicit count cuts whole modules."""
+    base = SELECTIONS[name]["class"]
+    peaks_of = module_peaks or {}
+    if count is None and target is not None and node_seconds:
+        shards = cut_split(
+            module_seconds, node_seconds, target=target, together=INSEPARABLE[name],
+            module_class=lambda m: class_of(base, shard_peaks(peaks_of, [m])))
+    else:
+        shards = [{"modules": shard, "nodes": []}
+                  for shard in cut(module_seconds, target=target, count=count,
+                                   together=INSEPARABLE[name])]
     width = max(2, len(str(len(shards))))
     out = []
     for i, shard in enumerate(shards, 1):
-        peaks = shard_peaks(module_peaks or {}, (m for m, _ in shard))
-        out.append({
+        modules = [m for m, _ in shard["modules"]]
+        peaks = shard_peaks(peaks_of, [*modules, *dict.fromkeys(module_of(n) for n, _ in shard["nodes"])])
+        entry = {
             "id": f"{name}-{i:0{width}d}",
-            "class": class_of(SELECTIONS[name]["class"], peaks),
-            "recorded_seconds": round(sum(t for _, t in shard), 1),
+            "class": class_of(base, peaks),
+            "recorded_seconds": round(sum(t for _, t in [*shard["modules"], *shard["nodes"]]), 1),
             **peaks,
-            "modules": [m for m, _ in shard],
-        })
+            "modules": modules,
+        }
+        if shard["nodes"]:
+            entry["nodes"] = [n for n, _ in shard["nodes"]]
+        out.append(entry)
     return out
 
 
@@ -341,27 +443,41 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
                target: float | None, count: int | None,
                module_peaks: Mapping[str, Mapping[str, float]] | None = None) -> dict:
     selections: dict[str, dict] = {}
+    floor = RECUT_FLOOR_SHARE * (target if target is not None else DEFAULT_TARGET_SECONDS)
     for name, spec in SELECTIONS.items():
         nodes = nodes_by_selection[name]
         module_seconds: dict[str, float] = {}
+        seconds_of: dict[str, float] = {}
         for node in nodes:
+            seconds_of[node] = round(durations.get(node, DEFAULT_NODE_SECONDS), 2)
             module_seconds[module_of(node)] = (module_seconds.get(module_of(node), 0.0)
                                                + durations.get(node, DEFAULT_NODE_SECONDS))
+        # The cut starts from the figures the plan records, so a re-cut (`resolve_plan`) lands on
+        # the same shards.
+        recorded = {m: round(t, 2) for m, t in sorted(module_seconds.items())}
+        node_seconds = {n: seconds_of[n] for n in sorted(seconds_of)
+                        if recorded[module_of(n)] > floor}
         peaks = {m: dict(module_peaks[m]) for m in sorted(module_seconds)
                  if module_peaks and m in module_peaks}
-        selections[name] = {
+        selection = {
             "marker": spec["marker"],
             "class": spec["class"],
             "label_parameter": spec["label_parameter"],
             "needs_docker_label": spec["needs_docker_label"],
             "inseparable": INSEPARABLE[name],
             # What a re-cut at another target or count starts from (`resolve_plan`).
-            "module_seconds": {m: round(t, 2) for m, t in sorted(module_seconds.items())},
+            "module_seconds": recorded,
             # The recorded peak memory (MB) and CPUs of a module, when one was recorded.
             "module_peaks": peaks,
-            "shards": _selection_shards(name, module_seconds, target=target, count=count,
-                                        module_peaks=peaks),
         }
+        if node_seconds:
+            # The seconds of each node of a module a target cuts by node, and of a module big
+            # enough that a smaller target might (`RECUT_FLOOR_SHARE`).
+            selection["node_seconds"] = node_seconds
+        selection["shards"] = _selection_shards(
+            name, recorded, target=target, count=count, module_peaks=peaks,
+            node_seconds=node_seconds)
+        selections[name] = selection
     return {
         "schema": SCHEMA,
         "regenerate": "ci/shard_plan.py --build-url <build url>",
@@ -380,8 +496,10 @@ def build_plan(nodes_by_selection: Mapping[str, list[str]], durations: Mapping[s
 def resolve_plan(plan: Mapping, env: Mapping[str, str]) -> dict:
     """The plan a build runs: `plan` itself when $SHARD_COUNT and $SHARD_TARGET_SECONDS ask for
     nothing or for the cut the plan was written with, else the same modules cut again over the
-    recorded seconds per module the plan holds. Every caller (the stage list, each shard's own
-    command) resolves with the same environment, so they agree on what shard `unit-02` is."""
+    recorded seconds per module (and, for a target, per node) the plan holds. Every caller (the
+    stage list, each shard's own command) resolves with the same environment, so they agree on
+    what shard `unit-02` is. A target cuts a module above it by node when the plan holds that
+    module's node seconds, and keeps it whole when it does not."""
     if not (str(env.get(COUNT_ENV, "")).strip() or str(env.get(TARGET_ENV, "")).strip()):
         return dict(plan)
     target, count = resolve_limits(None, None, env)
@@ -397,7 +515,8 @@ def resolve_plan(plan: Mapping, env: Mapping[str, str]) -> dict:
             raise PlanError(f"{name}: the plan holds no module_seconds to re-cut: regenerate it")
         out["selections"][name] = {
             **sel, "shards": _selection_shards(name, seconds, target=target, count=count,
-                                               module_peaks=sel.get("module_peaks", {}))}
+                                               module_peaks=sel.get("module_peaks", {}),
+                                               node_seconds=sel.get("node_seconds"))}
     return out
 
 
@@ -415,14 +534,15 @@ def emit_lines(plan: Mapping) -> list[str]:
 
 
 def shard_spec(plan: Mapping, shard_id: str) -> list[str]:
-    """What one shard runs, as lines: `marker=<-m expression>`, `docker=<true|false>`, then its
-    module paths."""
+    """What one shard runs, as lines: `marker=<-m expression>`, `docker=<true|false>`, then the
+    paths of its whole modules and the node ids of the split modules it holds (a parameterised
+    id as pytest takes it)."""
     for sel in plan["selections"].values():
         for shard in sel["shards"]:
             if shard["id"] == shard_id:
                 return [f"marker={sel['marker']}",
                         f"docker={'true' if sel['needs_docker_label'] else 'false'}",
-                        *shard["modules"]]
+                        *shard["modules"], *shard_nodes(shard)]
     raise PlanError(f"no shard {shard_id!r} in the plan")
 
 
@@ -448,10 +568,17 @@ def plan_problems(plan: Mapping, nodes_by_selection: Mapping[str, Iterable[str]]
     """What is wrong with `plan` against the collected node set of each selection: a
     collected node whose module is in no shard, a module in two shards (its nodes are in two
     shards), a planned module that collects nothing in the selection, and a group that names
-    modules apart; a class that is missing, unknown or not what the shard's recorded peaks
+    modules apart; for a module split across shards by node, a collected node in no shard or in
+    two, a planned node that is no longer collected (the node set changed: regenerate the plan),
+    and a shard that mixes a split module's nodes with a module of another resource class; in
+    target mode, a node recorded above the target (nothing can split it) and a shard above it that
+    is not that one node; a class that is missing, unknown or not what the shard's recorded peaks
     give (`class_problems`), and a light budget or lane class the plan records wrongly."""
     problems: list[str] = []
     selections = plan.get("selections", {})
+    target = (plan.get("generated_with") or {}).get("target_seconds")
+    if plan.get("generated_with", {}).get("count_override") is not None:
+        target = None
     problems.extend(budget_and_lane_problems(plan))
     for name in SELECTIONS:
         if name not in selections:
@@ -460,28 +587,79 @@ def plan_problems(plan: Mapping, nodes_by_selection: Mapping[str, Iterable[str]]
         problems.extend(class_problems(name, selections[name], SELECTIONS[name]["class"],
                                        selections[name].get("module_peaks", {})))
         homes: dict[str, list[str]] = {}
+        node_homes: dict[str, list[str]] = {}
         for shard in selections[name]["shards"]:
             for module in shard["modules"]:
                 homes.setdefault(module, []).append(shard["id"])
-        nodes = sorted(set(nodes_by_selection[name]))
+            for node in shard_nodes(shard):
+                node_homes.setdefault(node, []).append(shard["id"])
+        collected = sorted(set(nodes_by_selection[name]))
+        collected_set = set(collected)
         seen_modules: set[str] = set()
-        for node in nodes:
+        for node in collected:
             module = module_of(node)
             seen_modules.add(module)
-            shards = homes.get(module, [])
+            shards = [*homes.get(module, []), *node_homes.get(node, [])]
             if not shards:
                 problems.append(f"{name}: collected node {node} is in no shard")
             elif len(shards) > 1:
                 problems.append(f"{name}: collected node {node} is in {len(shards)} shards "
                                 f"({', '.join(shards)})")
-        for module in sorted(set(homes) - seen_modules):
-            problems.append(f"{name}: module {module} (shard {', '.join(homes[module])}) "
+        split_homes: dict[str, list[str]] = {}
+        for node, ids in node_homes.items():
+            split_homes.setdefault(module_of(node), []).extend(ids)
+            if node not in collected_set:
+                problems.append(f"{name}: planned node {node} (shard {', '.join(ids)}) is no "
+                                "longer collected in the selection: the node set of a split "
+                                "module changed, regenerate the plan")
+        for module in sorted({*homes, *split_homes} - seen_modules):
+            problems.append(f"{name}: module {module} (shard "
+                            f"{', '.join([*homes.get(module, []), *split_homes.get(module, [])])}) "
                             "collects no node of the selection: regenerate the plan")
         for group in selections[name].get("inseparable", []):
             apart = {tuple(homes.get(m, [])) for m in group["modules"]}
             if len(apart) > 1:
                 problems.append(f"{name}: modules {group['modules']} must share a shard "
                                 f"({group['reason']}) and do not")
+        problems.extend(_split_problems(name, selections[name], split_homes, target))
+    return problems
+
+
+def _split_problems(name: str, selection: Mapping, split_modules: Mapping[str, list[str]],
+                    target: float | None) -> list[str]:
+    """The checks of a plan that cuts by node: the resource class a split module's shards share,
+    and (in target mode) a node or shard recorded above the target."""
+    problems: list[str] = []
+    base = SELECTIONS[name]["class"]
+    peaks = selection.get("module_peaks", {})
+
+    def module_class(module: str) -> str:
+        return class_of(base, shard_peaks(peaks, [module]))
+
+    for shard in selection["shards"]:
+        if not shard_nodes(shard):
+            continue
+        classes = {m: module_class(m) for m in shard_modules(shard)}
+        if len(set(classes.values())) > 1:
+            problems.append(f"{name}: shard {shard['id']} mixes resource classes "
+                            f"{dict(sorted(classes.items()))}: a split module's nodes belong in "
+                            "shards of its own class")
+    if target is None:
+        return problems
+    seconds = selection.get("node_seconds", {})
+    over = {n for n, t in seconds.items() if t > target}
+    for node in sorted(over):
+        problems.append(f"{name}: node {node} is recorded at {seconds[node]:.1f} s, above the "
+                        f"{target:g} s target, and a node cannot be split")
+    for shard in selection["shards"]:
+        if shard["recorded_seconds"] <= target + 0.05:
+            continue
+        if not shard["modules"] and len(shard_nodes(shard)) == 1 and shard_nodes(shard)[0] in over:
+            continue
+        held = ", ".join([*shard["modules"], *shard_nodes(shard)][:3])
+        problems.append(f"{name}: shard {shard['id']} records {shard['recorded_seconds']:.1f} s, "
+                        f"above the {target:g} s target ({held}): a module above the target is "
+                        "cut by node, regenerate the plan")
     return problems
 
 

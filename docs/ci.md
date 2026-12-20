@@ -1440,8 +1440,8 @@ console carries the fallback line and the build is green on the public indexes.
 
 ## The shard plan
 
-The shard plan cuts the `unit`, `component` and `e2e and gate` selections into whole-module
-shards from recorded durations. The Gate stage runs one shard stage per plan shard (above), reading
+The shard plan cuts the `unit`, `component` and `e2e and gate` selections into shards of whole
+modules, or of test nodes for a module longer than the target, from recorded durations. The Gate stage runs one shard stage per plan shard (above), reading
 the plan through `ci/jenkins-plan.sh`, which takes its target and count values from the `SHARD_TARGET_SECONDS`
 and `SHARD_COUNT` parameters. The cut is the checked-in
 [`ci/shard-plan.json`](../ci/shard-plan.json), written by
@@ -1449,14 +1449,20 @@ and `SHARD_COUNT` parameters. The cut is the checked-in
 `pytest -m` expression, the label parameter its shards' `node()` takes
 (`AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`, whose shards carry
 `needs_docker_label: true`), the recorded seconds of each module (what a re-cut at another target or
-count starts from), and the shards: an id, the recorded seconds and the module paths.
-A module is never split. The e2e gate's `inseparable` list names any gate module the L2 harness
+count starts from), and the shards: an id, the recorded seconds and the module paths. A module
+recorded above the target is cut by node, in target mode only: each of its shards lists the node ids
+it runs in `nodes` (a parameterised id as pytest takes it), and the selection's `node_seconds` holds the
+recorded seconds of every node of such a module and of every module above half the target, so a re-cut at
+a smaller target can split a module the plan holds whole. A split module's nodes share shards only with
+modules of the same resource class, and a module that is not split keeps its class. The module's
+aggregate stays in `module_seconds`. An explicit count cuts whole modules, as the extended plan does. The e2e gate's `inseparable` list names any gate module the L2 harness
 cannot run apart from another, with the reason; it is empty because each gate module runs in
 its own pytest session on its own stack (`e2e_gate_inseparable` in the plan says why).
 
 **How many shards.** The count is derived, never fixed: modules are placed longest first into
-shards of at most a target duration of recorded test time (default 240 s), and a module longer
-than the target is a shard of its own. Two values change that, as a flag of the script or as
+shards of at most a target duration of recorded test time (default 240 s); a module longer than the
+target is packed by node, its nodes in as few shards as their time needs, and only a single node
+longer than the target is a shard of its own (and fails the guard). Two values change that, as a flag of the script or as
 an environment value (the Jenkins parameter of the same name reaches the script as one):
 
 | value | flag | effect |
@@ -1466,8 +1472,9 @@ an environment value (the Jenkins parameter of the same name reaches the script 
 
 A flag beats the environment, and a count beats a target. When a build sets either value to a cut the
 plan was not written with, `ci/shard_plan.py --emit` and `--shard <id>` cut the same modules again over the
-recorded seconds the plan holds, so a smaller target gives more, shorter shard stages with no change to the
-tree. Recorded time is the sum of a node's
+recorded seconds the plan holds (and its node seconds, for a target), so a smaller target gives more,
+shorter shard stages with no change to the tree. A module above the new target whose node seconds the plan
+does not hold stays whole, and the guard then fails the resolved plan: regenerate it. Recorded time is the sum of a node's
 junit `time`, as the build measured it (under `-n 4`, so it runs ahead of wall time). A node
 the durations never saw counts 0.1 s.
 
@@ -1512,10 +1519,13 @@ the planner's own.
 
 **The guard.** `tests/component/docs/test_shard_plan.py` compares the plan with the node set of
 that collection for the three selections. It fails on a collected node whose module is in no
-shard, on a module in two shards, and on a planned module that collects nothing any more. The
-same module proves the cut over a checked-in fixture of junit durations: a smaller target gives
-more shards, an explicit count overrides the target, no module is split, and no shard exceeds
-the target unless it is one module longer than the target.
+shard, on a module in two shards, and on a planned module that collects nothing any more. For a
+module cut by node it fails on a collected node in no shard or in two, on a planned node that is no
+longer collected (the node set changed: regenerate), on a shard that mixes a split module's nodes with a
+module of another resource class, and, in target mode, on a node recorded above the target (named) and on
+any other shard above it. The same module proves the cut over a checked-in fixture of junit durations: a
+smaller target gives more shards, an explicit count overrides the target, a module longer than the target
+is split by node with each node in one shard, and no shard exceeds the target.
 
 ## Reports
 
