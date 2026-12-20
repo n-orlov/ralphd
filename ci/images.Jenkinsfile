@@ -169,16 +169,42 @@ def withRegistryPush(Closure body) {
 // while it holds another, so two-executor nodes never deadlock the job (or the build that started it).
 def onNode(String label, Closure body) {
   node(label) {
-    checkout([$class: 'GitSCM', branches: [[name: (params.REF ?: 'main').trim()]],
-              userRemoteConfigs: scm.userRemoteConfigs])
-    withDockerAuth {
-      sh 'ci/jenkins-reap.sh'
-      sh 'git clean -ffdxq'
-      env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
-      decideDepsCache()
-      sh 'ci/jenkins-wheelhouse.sh build'
-      body()
+    try {
+      checkout([$class: 'GitSCM', branches: [[name: (params.REF ?: 'main').trim()]],
+                userRemoteConfigs: scm.userRemoteConfigs])
+      withDockerAuth {
+        sh 'ci/jenkins-reap.sh'
+        sh 'git clean -ffdxq'
+        env.WHEELHOUSE_LOCK = sh(returnStdout: true, script: 'ci/jenkins-wheelhouse.sh lock').trim()
+        decideDepsCache()
+        sh 'ci/jenkins-wheelhouse.sh build'
+        body()
+      }
+    } finally {
+      cleanJobWorkspace()
     }
+  }
+}
+
+// Removes this node's job workspace and its @tmp sibling when the node block ends, passed or failed: an agent
+// keeps no build's checkout. Only this job's own workspace goes; the per-agent caches beside it (the wheelhouse)
+// and any other job's workspace stay. Containers write into the workspace as another uid, so the reap hands it
+// back first. Never fails the build: a cleanup that cannot finish says so, and the next build's reap and
+// `git clean` still start it clean. An abort or a timeout is not a cleanup failure and goes on.
+def cleanJobWorkspace() {
+  try {
+    withEnv(['BUILD_TAG=', 'RALPHD_RUN_ID=']) {
+      sh '[ ! -x ci/jenkins-reap.sh ] || ci/jenkins-reap.sh || true'
+    }
+    deleteDir()
+    dir(pwd(tmp: true)) {
+      deleteDir()
+    }
+  } catch (err) {
+    if (err.getClass().getSimpleName() == 'FlowInterruptedException') {
+      throw err
+    }
+    echo 'workspace cleanup on ' + env.NODE_NAME + ' did not finish (' + err + '); the build goes on'
   }
 }
 
@@ -208,7 +234,7 @@ pipeline {
   options {
     ansiColor('xterm')
     timestamps()
-    buildDiscarder(logRotator(numToKeepStr: '30'))
+    buildDiscarder(logRotator(daysToKeepStr: '14'))
     disableConcurrentBuilds()
     timeout(time: 120, unit: 'MINUTES')
   }

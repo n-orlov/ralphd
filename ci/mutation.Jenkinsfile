@@ -1384,7 +1384,7 @@ pipeline {
   options {
     ansiColor('xterm')
     timestamps()
-    buildDiscarder(logRotator(numToKeepStr: '50'))
+    buildDiscarder(logRotator(daysToKeepStr: '14'))
     timeout(time: 72, unit: 'HOURS')
     // A build with BEFORE copies an earlier build's mutation/*.json from this job (fetchBefore). Copy Artifact finds
     // no project, not even this one, unless the source job names the copier's absolute name here.

@@ -1389,7 +1389,8 @@ pipeline {
   options {
     ansiColor('xterm')
     timestamps()
-    buildDiscarder(logRotator(numToKeepStr: '30'))
+    // Builds are kept by age (14 days); a branch other than main also keeps at most 10 builds.
+    buildDiscarder(logRotator(daysToKeepStr: '14', numToKeepStr: env.BRANCH_NAME == 'main' ? '' : '10'))
     timeout(time: 420, unit: 'MINUTES')   // ceiling; shards and lanes carry their own
     // One build of a branch at a time: a newer one queues behind it (the agents and the L2 locks
     // are shared, and a stage view reads one build's stages after another's).
@@ -1773,9 +1774,9 @@ pipeline {
           junit testResults: 'junit/*.xml', allowEmptyResults: true,
                 skipMarkingBuildUnstable: true, skipPublishingChecks: true
           publishHTML([reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',
-                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+                       keepAll: false, alwaysLinkToLastBuild: true, allowMissing: true])
           publishHTML([reportName: 'CI summary', reportDir: 'ci-summary', reportFiles: 'index.html',
-                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+                       keepAll: false, alwaysLinkToLastBuild: true, allowMissing: true])
           script {
             // README badges (public via https://int21h.mooo.com/jenkins-static/
             // ralphd/ci/<branch>/<id>.svg; "build" is the plugin's own). Declared

@@ -1615,6 +1615,14 @@ wheelhouse mounted read-only.
   report in the last completed build; those links open on the tailnet only.
 - **Artifacts**: the CI summary, the JUnit files, `allure-history/` and the
   timeout evidence.
+- **Build history**: the root, images and mutation jobs keep their builds by age
+  (`buildDiscarder(logRotator(daysToKeepStr: '14'))`); a branch other than `main` of the root job also keeps at
+  most 10 builds (`main` has no count limit). The root job's two `publishHTML` reports use `keepAll: false`, so
+  only the last build's copy of each stays on the controller; the archived artifacts are unchanged.
+- **Images job workspace**: `onNode` in `ci/images.Jenkinsfile` runs its checkout and body in a `try` whose
+  `finally` runs `cleanJobWorkspace`: it hands the workspace back (`ci/jenkins-reap.sh`) and deletes that
+  workspace and its `@tmp` sibling, never another job's workspace or the per-agent wheelhouse. An abort passes
+  through; any other cleanup failure is logged and the build goes on.
 
 ## Bounds, timeouts and aborts
 
@@ -1700,7 +1708,7 @@ file listed passes, a file the gate mostly covers passes, and the half boundary.
 against a mutated fixture: the stages and the parallel Gate, each lane's
 map entry, command and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,
-`EXTENDED`, the reports, the badges, `notifyTelegram` last in
+`EXTENDED`, the reports, the badges, the images job's workspace cleanup, the 14-day and 10-build discarders and `keepAll: false`, `notifyTelegram` last in
 cleanup, the README badge block, and that the images are built in Prepare through `ImageSet`
 by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the gate's shape, each
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a
