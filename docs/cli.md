@@ -568,7 +568,8 @@ the container is gone — indicated by `"live": false` in `--json` mode).
 A run dir whose engine never wrote a `status.json` is a run that died at
 startup, and `status` says so instead of "not found" (v0.43 E.2). It asks docker
 about the job container through the strict reading `rm` uses (**absent** only on
-docker's explicit missing-container response; **exited**, **running**, and
+docker's explicit missing-container response for that name, as the whole of its
+error output — a refusal that merely quotes the phrase is **unknown**; **exited**, **running**, and
 **unknown** for a daemon that cannot say). An **exited** container reports
 `state: startup_failed` with its exit code and the last 50 lines of its log,
 scrubbed with the run's own secret map; they are recorded in the run dir as
@@ -579,7 +580,7 @@ one reports `starting` and an **unknown** one `unknown`, neither claiming a
 failure. `--json` carries `startupContainer` (the four-state reading) and
 `startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
 `null` exit code when none exists). A `status.json` that exists but cannot be
-read or parsed is a different error (exit `3`: "unreadable or malformed") from a
+read, decoded as UTF-8 or parsed is a different error (exit `3`: "unreadable or malformed") from a
 run dir that does not exist ("not found").
 
 The `state:` line names up to two markers, space-separated after the raw
@@ -2892,7 +2893,7 @@ malformed answer). A run dir with **no `status.json`** is a run whose engine
 died before writing one: with an exited container, `rm --force` removes the
 container through `stop`'s teardown and then the run; with an absent container,
 `rm --force` removes the run. A running or unknown container is refused (`5`),
-as is a `status.json` that exists but cannot be read or parsed — a missing file
+as is a `status.json` that exists but cannot be read, decoded or parsed — a missing file
 and a corrupt one are different things — and as is a container docker will not
 remove (the run is then kept, with its state). A recorded state other than the
 ones above, on a container that exists, is refused exactly as before.

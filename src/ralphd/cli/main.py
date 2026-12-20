@@ -3422,9 +3422,22 @@ CONTAINER_LIVENESS_UNKNOWN = "unknown"
 
 # E.2: what `docker inspect` prints on stderr, with a non-zero exit, when the
 # daemon answered and has no container by that name ("Error response from
-# daemon: No such object: x", or "No such container: x" from older clients).
-_MISSING_CONTAINER_RE = re.compile(r"no such (?:object|container)\b",
-                                   re.IGNORECASE)
+# daemon: No such object: x", "Error: no such object: x" from current
+# clients, or "No such container: x" from older ones). Matched, without
+# regard to case, against the WHOLE stderr and only for the name that was
+# asked about: a refusal that merely quotes the phrase (an authorization
+# plugin echoing the request, a proxy error page) is not Docker saying the
+# container is missing.
+_MISSING_CONTAINER_TEMPLATE = (
+    r"(?:Error(?: response from daemon)?: )?No such (?:object|container): {name}")
+
+
+def _is_missing_container_answer(stderr: str, name: str) -> bool:
+    """True only when `stderr` is, in full, Docker's missing-container
+    answer for `name` (E.2)."""
+    pattern = _MISSING_CONTAINER_TEMPLATE.format(name=re.escape(name))
+    return re.fullmatch(pattern, (stderr or "").strip(),
+                        re.IGNORECASE) is not None
 
 
 def _container_liveness(name: str, *, strict: bool = False) -> str:
@@ -3465,9 +3478,9 @@ def _container_liveness(name: str, *, strict: bool = False) -> str:
 
     E.2: `strict=True` is the reading `ralphctl rm` and the startup-failure
     report of `status` take before deleting or declaring anything: ABSENT
-    needs Docker's explicit missing-container response (`_MISSING_CONTAINER_RE`
-    on stderr), and any other failed or malformed inspect is UNKNOWN. The
-    default keeps the older readings above for the viewers that only warn."""
+    needs Docker's explicit missing-container response for this name as the
+    whole of stderr (`_is_missing_container_answer`), and any other failed
+    or malformed inspect is UNKNOWN. The default keeps the older readings above for the viewers that only warn."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
     if res.returncode != 0:
         if not shutil.which(DOCKER):
@@ -3478,7 +3491,7 @@ def _container_liveness(name: str, *, strict: bool = False) -> str:
         # absence; an unreachable daemon, a permission refusal or any other
         # failed inspect says nothing about the container.
         return (CONTAINER_ABSENT
-                if _MISSING_CONTAINER_RE.search(res.stderr or "")
+                if _is_missing_container_answer(res.stderr, name)
                 else CONTAINER_LIVENESS_UNKNOWN)
     answer = res.stdout.strip()
     if strict and answer not in ("true", "false"):
@@ -7703,7 +7716,8 @@ def _teardown_container(run_id: str, reason: str, *,
     time.sleep(1)
     removal = sh([DOCKER, "rm", "-f", job_container_name(run_id)])
     removed = (removal.returncode == 0
-               or bool(_MISSING_CONTAINER_RE.search(removal.stderr or "")))
+               or _is_missing_container_answer(removal.stderr,
+                                               job_container_name(run_id)))
     if not removed and stop_on_failed_removal:
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
@@ -7808,13 +7822,14 @@ def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
     a missing file is what a run that died before the engine wrote anything
     leaves, a corrupt one is a record nobody may guess about."""
     try:
-        text = (rdir / "status.json").read_text()
+        raw = (rdir / "status.json").read_bytes()
     except FileNotFoundError:
         return "missing", None
     except OSError:
         return "corrupt", None
     try:
-        doc = json.loads(text)
+        # UnicodeDecodeError is a ValueError: non-UTF-8 bytes are corrupt too.
+        doc = json.loads(raw.decode("utf-8"))
     except ValueError:
         return "corrupt", None
     return ("ok", doc) if isinstance(doc, dict) else ("corrupt", None)

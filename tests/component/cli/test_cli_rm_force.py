@@ -383,6 +383,70 @@ def test_a_malformed_inspect_answer_is_unknown_not_a_container_state(ctl):
     assert ctl.run_dir("tst-garbled").exists()
 
 
+# A refusal that merely QUOTES Docker's missing-container phrase (an
+# authorization plugin echoing the request, a proxy page) or names some other
+# container is not Docker saying this container is missing.
+QUOTED_REFUSALS = [
+    "Error response from daemon: authorization denied by plugin authz-example: "
+    "request quoted 'No such object: ralphd-tst-quoted'",
+    "Error response from daemon: No such object: ralphd-tst-quoted\n"
+    "Error response from daemon: permission denied",
+    "Error response from daemon: No such object: ralphd-someone-else",
+    "proxy says: No such container: ralphd-tst-quoted",
+]
+
+
+@pytest.mark.parametrize("stderr", QUOTED_REFUSALS)
+@pytest.mark.parametrize("state", [None, "succeeded"])
+def test_a_refusal_quoting_the_missing_container_phrase_is_unknown_not_absent(
+        ctl, stderr, state):
+    ctl.seed("tst-quoted", state=state)
+    ctl.fake.inspect_error = stderr
+    res = ctl.run("rm", "tst-quoted", "--yes", "--force")
+    assert res.returncode == 5, res.stdout
+    assert "cannot tell whether the job container exists" in res.stderr
+    assert ctl.run_dir("tst-quoted").exists()
+    assert ctl.config_dir("tst-quoted").exists()
+    assert rm_targets(ctl.recorded()) == []
+
+
+@pytest.mark.parametrize("stderr", [
+    "Error response from daemon: No such object: ralphd-tst-gone",
+    "Error: No such object: ralphd-tst-gone",
+    "Error: no such object: ralphd-tst-gone",  # what a current docker CLI prints
+    "Error response from daemon: No such container: ralphd-tst-gone\n",
+    "No such container: ralphd-tst-gone",
+])
+def test_dockers_own_missing_container_answer_for_this_name_is_absent(ctl, stderr):
+    """The forms Docker clients print for a name they have no container by
+    are absence: `rm --force` on a run with no status.json removes it."""
+    ctl.seed("tst-gone", state=None)
+    ctl.fake.inspect_error = stderr
+    res = ctl.run("--json", "rm", "tst-gone", "--yes", "--force")
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == {"removed": "tst-gone", "stoppedContainer": False}
+    assert not ctl.run_dir("tst-gone").exists()
+    assert rm_targets(ctl.recorded()) == []
+
+
+@pytest.mark.parametrize("container", ["absent", "exited", "unknown"])
+def test_rm_force_refuses_a_status_json_that_is_not_utf8(ctl, container):
+    """Bytes that do not decode are a corrupt status.json, refused with the
+    documented exit 5 -- never a traceback, never a deletion."""
+    ctl.seed("tst-bytes", state=None)
+    (ctl.run_dir("tst-bytes") / "status.json").write_bytes(
+        b'\xff\xfe{"state": "succeeded"}')
+    ctl.container("tst-bytes", container)
+    for argv in (("rm", "tst-bytes", "--yes", "--force"), ("rm", "tst-bytes", "--yes")):
+        res = ctl.run(*argv)
+        assert res.returncode == 5, res.stderr
+        assert "unreadable or malformed" in res.stderr
+        assert "Traceback" not in res.stderr
+        assert ctl.run_dir("tst-bytes").exists()
+        assert ctl.config_dir("tst-bytes").exists()
+    assert rm_targets(ctl.recorded()) == []
+
+
 @pytest.mark.parametrize("state", [None, "succeeded"])
 def test_a_failed_container_removal_keeps_the_run(ctl, state):
     """If docker will not remove the container, the run is not removed -- with

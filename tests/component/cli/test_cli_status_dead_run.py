@@ -400,3 +400,27 @@ def test_status_tells_a_corrupt_status_json_from_a_missing_one_and_from_no_run(f
     res = fake_ctl.run("status", "tst-no-such-run")
     assert res.returncode == 3
     assert "not found" in res.stderr
+
+
+def test_status_with_a_refusal_quoting_the_missing_phrase_is_unknown_not_startup_failed(fake_ctl):
+    """A daemon refusal that quotes "No such object: <name>" inside its own
+    message is not Docker's missing-container answer: nothing is declared."""
+    _seed_no_status(fake_ctl, "tst-quote")
+    fake_ctl.fake.inspect_error = (
+        "Error response from daemon: authorization denied by plugin authz-example: "
+        "request quoted 'No such object: ralphd-tst-quote'")
+    _, doc = _status_json(fake_ctl, "tst-quote")
+    assert doc["state"] == "unknown"
+    assert doc["startupContainer"] == "unknown"
+    assert "startupFailure" not in doc
+    assert not (fake_ctl.run_dir("tst-quote") / "startup-failure.json").exists()
+
+
+def test_status_of_a_status_json_that_is_not_utf8_is_corrupt(fake_ctl):
+    fake_ctl.seed("tst-bytes", state=None)
+    (fake_ctl.run_dir("tst-bytes") / "status.json").write_bytes(b'\xff\xfe{"state": "running"}')
+    for argv in (("status", "tst-bytes"), ("--json", "status", "tst-bytes")):
+        res = fake_ctl.run(*argv)
+        assert res.returncode == 3, res.stderr
+        assert "unreadable or malformed" in res.stderr
+        assert "Traceback" not in res.stderr
