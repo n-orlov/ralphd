@@ -26,7 +26,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
 from tests.conftest import supervisor_factory
-from tests.event_wait import wait_bound
+from tests.event_wait import scaled
 
 # Task 047 (B.4 cure): this module tests the backoff/retry schedule itself,
 # so it opts out of tests/conftest.py's autouse class-level
@@ -117,7 +117,7 @@ async def _retry_when_waiting(client, sup: LoopSupervisor,
     parked in it, then POSTs /retry. Returns the response status codes."""
     codes: list[int] = []
     for n in range(1, times + 1):
-        deadline = time.monotonic() + wait_bound()
+        deadline = time.monotonic() + scaled(15.0)
         while not (len(started) >= n and sup._infra_waiting):
             assert time.monotonic() < deadline, f"backoff wait #{n} never started"
             await asyncio.sleep(0.01)
@@ -135,7 +135,7 @@ async def test_post_retry_cuts_a_long_backoff_short(tmp_path):
     async with _client(sup) as client:
         task = asyncio.ensure_future(sup.run_iteration("worker"))
         codes = await _retry_when_waiting(client, sup, started, times=2)
-        result = await asyncio.wait_for(task, timeout=wait_bound())
+        result = await asyncio.wait_for(task, timeout=scaled(10))
 
     assert codes == [200, 200]
     assert not result.error_message, "the third attempt succeeded"
@@ -174,7 +174,7 @@ async def test_post_retry_resets_the_outage_budget_episode_clock(tmp_path, monke
                 await asyncio.sleep(0.01)
             clock.skew += measured_s  # the fake clock moves while the wait is parked
             assert (await client.post("/retry")).status_code == 200
-        await asyncio.wait_for(task, timeout=wait_bound())
+        await asyncio.wait_for(task, timeout=scaled(10))
 
     # Both waits returned on the retry wake branch: neither long backoff was slept.
     assert [woken for _, woken in wakes] == [True, True], wakes
@@ -231,7 +231,7 @@ async def test_post_retry_does_not_unpause_or_touch_steering(tmp_path):
     async with _client(sup) as client:
         task = asyncio.ensure_future(sup.run_iteration("worker"))
         assert await _retry_when_waiting(client, sup, started, times=1) == [200]
-        await asyncio.wait_for(task, timeout=wait_bound())
+        await asyncio.wait_for(task, timeout=scaled(10))
 
     # /retry is only about the backoff wait: the run is still paused (that is
     # /resume's job) and no steering was consumed or created.
@@ -267,14 +267,14 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path, monkeypatch):
 
     async with _client(sup) as client:
         task = asyncio.ensure_future(sup.run_iteration("worker"))
-        deadline = time.monotonic() + wait_bound()
+        deadline = time.monotonic() + scaled(15.0)
         while not (started and sup._rate_limit_waiting):
             assert time.monotonic() < deadline, "the rate-limit wait never started"
             await asyncio.sleep(0.01)
         assert started[0] > LONG_BACKOFF - 5.0
         clock.skew += 6.0  # a correctly woken wait of more than five seconds
         resp = await client.post("/retry")
-        result = await asyncio.wait_for(task, timeout=wait_bound())
+        result = await asyncio.wait_for(task, timeout=scaled(10))
 
     assert resp.status_code == 200
     assert not result.error_message, "the re-run attempt succeeded"
