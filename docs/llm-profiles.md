@@ -496,8 +496,9 @@ ralphctl llm test claude-sub --hats --template mixed \
   --harness-for review=pi --model-for review=aigw-openai/some-model
 ```
 
-With `--hats`, the merged job is also checked as `start` checks it, with or
-without `--no-ping`: a `claude-code` hat whose model is not `anthropic/*` is
+Plain or with `--hats`, what it pings is first checked as `start` checks a
+run, with or without `--no-ping`: a `claude-code` hat whose model is not
+`anthropic/*`, or a `codex` hat whose model is not an OpenAI-family route, is
 refused with `start`'s message and exit `1` before any container runs.
 
 A gateway that resolves only on the host (a tailnet or VPN name) cannot be
@@ -632,9 +633,13 @@ pi:
   codex nor the claude-code hat's child environment holds a token a provider
   declares for another provider: a codex hat keeps only its own provider's, a
   claude-code hat none.
-- `ralphctl llm test` resolves the same declarations: `--hats` refuses a ref the run's
-  route check would refuse, and the ping container gets them staged beside the pi
-  config, so the ping uses the variables a run uses.
+- A codex hat whose provider declares `base_url_env` or `token_env` is refused at
+  start (and on every resume) when that variable is not set in the engine's
+  environment, naming it, so the run never dispatches a hat its wrapper would refuse.
+- `ralphctl llm test` resolves the same declarations: plain or with `--hats`, it
+  refuses a ref the run's route check would refuse and a declared variable the
+  profile env does not set, and the ping container gets the declarations staged
+  beside the pi config, so the ping uses the route and variables a run uses.
 
 Profile headers (a profile's `headers:`, a provider's own, and `--llm-header`
 ones) reach `codex` the same way the token does. A header value can be a

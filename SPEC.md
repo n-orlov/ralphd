@@ -272,7 +272,7 @@ the job and let the process wind down through the normal terminal path rather th
 dying mid-write. Task 009 (PRD v0.11 requirement D) adds one more: `5`
 `EXIT_UNROUTABLE_HAT_MODEL` — a configured hat's model ref names a provider
 the profile's own `~/.pi/agent/models.json` does not declare, checked before
-iteration 1 (`engine/llm.py:check_hat_routes`), never via a live gateway call. The check is per harness: a `pi` rung's provider key must be in `models.json`'s `providers` or in the profile's `builtin_providers` (read from `llm-wiring.json`'s `builtinProviders`; with neither, the `pi` rungs are not checked), and a `claude-code` rung's ref must have the provider key `anthropic` whatever `models.json` holds (a hat with no ref lets the Claude Code CLI pick its default), and a `codex` rung's ref must be an OpenAI-family route whatever `models.json` holds (`config._model_family`: the ref's provider declares `wire: openai-responses` in the profile's provider block, persisted in `llm-wiring.json` as `providers` and loaded into `JobConfig.provider_decls`, else the ref contains `openai`); a `codex` hat on any other ref is refused with the message "the codex harness only serves OpenAI-family models". The error names the hat, the tier where there is one, the ref and, for `claude-code` and `codex`, the harness.
+iteration 1 (`engine/llm.py:check_hat_routes`), never via a live gateway call. The check is per harness: a `pi` rung's provider key must be in `models.json`'s `providers` or in the profile's `builtin_providers` (read from `llm-wiring.json`'s `builtinProviders`; with neither, the `pi` rungs are not checked), and a `claude-code` rung's ref must have the provider key `anthropic` whatever `models.json` holds (a hat with no ref lets the Claude Code CLI pick its default), and a `codex` rung's ref must be an OpenAI-family route whatever `models.json` holds (`config._model_family`: the ref's provider declares `wire: openai-responses` in the profile's provider block, persisted in `llm-wiring.json` as `providers` and loaded into `JobConfig.provider_decls`, else the ref contains `openai`); a `codex` hat on any other ref is refused with the message "the codex harness only serves OpenAI-family models". A `codex` rung whose provider declares `base_url_env` or `token_env` is also refused when that variable is not set in the engine's environment (`check_declared_settings`, E.3), so a hat the codex wrapper would refuse (`codex_gateway_not_configured`) is never dispatched. The error names the hat, the tier where there is one, the ref and, for `claude-code` and `codex`, the harness.
 
 The API is FastAPI on `:7777` in the same process as the loop. It reads state files
 and writes only to the steering inbox, the config overlay, and the supervisor's
@@ -5608,13 +5608,17 @@ distinct (harness, model) pair the run would use:
   and `--harness-for` on the same command line. Those three per-hat flags need
   `--hats` (exit `2` otherwise).
 
-With `--hats` the merged job also goes through `engine/llm.py:check_hat_routes`,
-the route check `start` runs before iteration 1 (§4.7), before any ping and with
-or without `--no-ping`: a `claude-code` hat whose model or tier reference is not
-`anthropic/*` exits `1` with `start`'s message, and no container runs. Only the
-`claude-code` rule applies. The `pi` provider-key rule reads the staged
-`~/.pi/agent/models.json`, which `llm test` stages only when it pings, so it is
-skipped. Without `--hats` there is no route check.
+Before any ping and with or without `--no-ping`, the pairs go through the route
+check `start` runs before iteration 1 (§4.7): with `--hats` the merged job goes
+through `engine/llm.py:check_hat_routes`, and without it the one pair goes
+through the same per-ref rules (`check_ref_route`, `check_declared_settings`),
+with the profile's provider declarations and its env. A `claude-code` hat whose
+model or tier reference is not `anthropic/*`, a `codex` hat whose reference is
+not an OpenAI-family route (the provider's declared `wire`, else `openai` in the
+ref), and a `codex` hat whose provider declares a `base_url_env`/`token_env` the
+profile env does not set exit `1` with `start`'s message, and no container runs.
+The `pi` provider-key rule reads the staged `~/.pi/agent/models.json`, which
+`llm test` stages only when it pings, so it is skipped.
 
 Each pair goes through the same runner code path as an iteration, in a throwaway
 container from the run image, as the agent uid:

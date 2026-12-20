@@ -3445,8 +3445,8 @@ unreadable `${file:}`, failing `${cmd:}`) exits `1` with the same diagnostic
 since nothing is printed) -- no docker needed for this part. It resolves the
 env, mounts, `pi:` fragment and headers, `harness:` and `builtin_providers:`
 and the provider declarations (`wire`, `base_url_env`, `token_env`: staged as
-`llm-wiring.json` beside the pi config, so the ping routes as a run does; `--hats`
-runs the route check with them);
+`llm-wiring.json` beside the pi config, so the ping routes as a run does; the
+route check, plain or with `--hats`, applies them);
 for `host` it stages the host's `~/.pi/agent` files with `!command` apiKeys
 resolved, as `start --llm host` does. If resolution succeeds and a docker
 daemon answers `docker version`, it pings every distinct (harness, model)
@@ -3503,17 +3503,21 @@ error is `model_not_found` is `refused`, as `not_found_error` is; a pi gateway
 | `--harness-for HAT=NAME` | none | as on `start`; repeatable; needs `--hats` |
 | `--no-ping` | off | resolve only; skip the container ping even when docker answers |
 
-With `--hats`, the merged job also goes through the route check `start` runs
-before iteration 1, before the ping and with or without `--no-ping`: a
-`claude-code` hat whose model or tier reference is not `anthropic/*` is
-refused with `start`'s message and exit `1`, and no container runs
-(`hat 'planning' runs on the claude-code harness but is configured with model
-'X', whose provider 'Y' is not 'anthropic'; ...`). A `codex` hat whose reference is not an OpenAI-family route is refused the
-same way (`... the codex harness only serves OpenAI-family models`). Only
-those rules apply:
-the pi provider-key rule reads the staged `~/.pi/agent/models.json`, which
-`llm test` stages only when it pings. Without `--hats` there is no route
-check.
+Before the ping and with or without `--no-ping`, every pair goes through the
+route check `start` runs before iteration 1: with `--hats` the merged job,
+without it the one pair (the profile's model on its harness, or on
+`--harness`). A `claude-code` hat whose model or tier reference is not
+`anthropic/*` is refused with `start`'s message and exit `1`, and no container
+runs (`hat 'planning' runs on the claude-code harness but is configured with
+model 'X', whose provider 'Y' is not 'anthropic'; ...`; without `--hats` the
+message begins `the model runs on ...`). A `codex` hat whose reference is not
+an OpenAI-family route (the provider's declared `wire`, else `openai` in the
+ref) is refused the same way (`... the codex harness only serves OpenAI-family
+models`). A `codex` hat whose provider declares `base_url_env` or `token_env`
+is refused when the profile env does not set that variable, as a run's start
+refuses it (`... declares the variable X, and X is not set; ...`). Only those
+rules apply: the pi provider-key rule reads the staged
+`~/.pi/agent/models.json`, which `llm test` stages only when it pings.
 
 When docker isn't reachable (or `--no-ping` is given), the ping is skipped
 and resolution success alone is reported (exit `0`).

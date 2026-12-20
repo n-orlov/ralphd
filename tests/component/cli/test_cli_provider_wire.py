@@ -193,6 +193,84 @@ def test_llm_test_hats_checks_a_tier_ref_against_the_declared_providers(ctl):
     assert "tier 'hard' runs on the codex harness" in refused.stderr
 
 
+def _ping_runs(ctl: Ctl) -> list[list[str]]:
+    return [a for a in ctl.recorded() if a[:1] == ["run"] and "-d" not in a]
+
+
+def _run_refusal(ref: str, decls: dict | None, env: dict | None = None) -> str:
+    """What the engine's start-time route check says for a codex hat on `ref`."""
+    from ralphd.engine import config as engine_config
+    from ralphd.engine.llm import UnroutableHatModel
+
+    cfg = engine_config.JobConfig(
+        model=ref, harnesses={h: "codex" for h in engine_config.MODEL_HATS},
+        provider_decls=decls or {})
+    with pytest.raises(UnroutableHatModel) as exc:
+        check_hat_routes(cfg, home=Path("/nonexistent"), env=env)
+    # "hat 'planning' runs on ..." for a run; the ping's one pair is "the model"
+    return str(exc.value).split(" runs on ", 1)[1]
+
+
+def test_plain_llm_test_routes_a_declared_ref_on_codex_like_a_run(ctl):
+    ctl.write_profile("example", _profile())
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 0, res.stderr
+    assert "resolves OK" in res.stdout
+
+
+def test_plain_llm_test_pings_the_codex_route_a_run_uses(ctl):
+    ctl.write_profile("example", _profile())
+    ctl.run("llm", "test", "example", "--image", "ralphd:pinned")
+    (argv,) = _ping_runs(ctl)
+    assert argv[-5:] == ["--llm-ping", "--harness", "codex", "--model", "example/qwen-x"]
+
+
+def test_plain_llm_test_refuses_an_undeclared_non_openai_ref_on_codex_as_a_run(ctl):
+    doc = _profile()
+    doc["pi"]["providers"]["example"] = {"baseUrl": "https://example.invalid/v1"}
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--image", "ralphd:pinned")
+    assert res.returncode == 1
+    assert "resolves OK" not in res.stdout
+    assert "the model runs on " + _run_refusal("example/qwen-x", None) in res.stderr
+    assert _ping_runs(ctl) == []
+
+
+@pytest.mark.parametrize("missing", ["EXAMPLE_ENDPOINT", "EXAMPLE_CRED"])
+@pytest.mark.parametrize("hats", [False, True], ids=["plain", "hats"])
+def test_llm_test_refuses_a_missing_declared_setting_as_a_run(ctl, missing, hats):
+    doc = _profile()
+    del doc["env"][missing]
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--image", "ralphd:pinned",
+                  *(["--hats"] if hats else []))
+    assert res.returncode == 1
+    run_env = {k: v for k, v in doc["env"].items()}
+    expected = _run_refusal("example/qwen-x", {"example": WIRED}, run_env)
+    assert missing in expected
+    assert expected in res.stderr
+    assert _ping_runs(ctl) == []
+
+
+def test_a_missing_declared_setting_is_refused_with_no_ping_too(ctl):
+    doc = _profile()
+    doc["env"]["EXAMPLE_CRED"] = ""
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 1
+    assert "EXAMPLE_CRED is not set" in res.stderr
+
+
+def test_an_undeclared_codex_ref_needs_no_profile_env_as_before(ctl):
+    doc = _profile()
+    doc["pi"]["providers"]["example"] = {"baseUrl": "https://example.invalid/v1"}
+    doc["model"] = "example-openai/gpt-x"
+    doc["env"] = {}
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 0, res.stderr
+
+
 def test_llm_test_stages_the_declaration_for_the_ping_container(ctl, monkeypatch):
     ctl.write_profile("example", _profile())
     seen: dict = {}
@@ -221,6 +299,9 @@ def test_llm_test_stages_the_declaration_for_the_ping_container(ctl, monkeypatch
 def test_llm_test_without_a_declaration_stages_no_wiring(ctl, monkeypatch):
     doc = _profile()
     doc["pi"]["providers"]["example"] = {"baseUrl": "https://example.invalid/v1"}
+    # an undeclared ref the substring rule routes on codex (an undeclared
+    # `example/qwen-x` is refused before any staging, as a run refuses it)
+    doc["model"] = "example-openai/gpt-x"
     ctl.write_profile("example", doc)
     seen: dict = {}
     real = cli_main._llm_test_stage_pi

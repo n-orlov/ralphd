@@ -347,3 +347,24 @@ def test_each_harness_keeps_its_token_out_of_the_other_in_one_job(tmp_path, monk
         "p", tmp_path / "cc.jsonl", model="anthropic/claude-sonnet-5", timeout_s=60))
     assert EXAMPLE_TOKEN_ENV in codex_obs["env"] and OTHER_TOKEN_ENV not in codex_obs["env"]
     assert EXAMPLE_TOKEN_ENV not in seen["env"] and OTHER_TOKEN_ENV not in seen["env"]
+
+
+# -- the declared-setting preflight a run and `llm test` share ----------------
+
+def test_the_preflight_refuses_a_codex_ref_whose_declared_variable_is_unset():
+    from ralphd.engine.llm import UnroutableHatModel, check_declared_settings
+
+    with pytest.raises(UnroutableHatModel, match="EXAMPLE_CRED is not set"):
+        check_declared_settings("codex", EXAMPLE_REF, DECLS,
+                                {"EXAMPLE_ENDPOINT": "https://example.invalid/v1"})
+    check_declared_settings("codex", EXAMPLE_REF, DECLS,
+                            {"EXAMPLE_ENDPOINT": "https://example.invalid/v1",
+                             "EXAMPLE_CRED": "example-bearer-FOR-TESTS-ONLY-0003"})
+
+
+def test_the_preflight_leaves_undeclared_names_and_other_harnesses_alone():
+    from ralphd.engine.llm import check_declared_settings
+
+    check_declared_settings("codex", "aigw-openai/openai.gpt-6.1-sol", None, {})
+    check_declared_settings("claude-code", EXAMPLE_REF, DECLS, {})
+    check_declared_settings("pi", EXAMPLE_REF, DECLS, {})

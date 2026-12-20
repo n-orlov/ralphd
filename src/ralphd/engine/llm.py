@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from .config import OVERLAY_DIR
@@ -142,8 +142,31 @@ def check_ref_route(harness: str, ref: str | None, decls: dict | None = None,
                 f"models")
 
 
+def check_declared_settings(harness: str, ref: str | None, decls: dict | None,
+                            env: Mapping[str, str] | None, *,
+                            where: str = "the model") -> None:
+    """E.3's preflight, for one ref: a codex ref whose provider declares
+    `base_url_env`/`token_env` (`decls`) needs both variables set (non-empty)
+    in `env`, the environment the hat's child would inherit. Raises
+    `UnroutableHatModel` naming the first unset one -- the codex wrapper would
+    refuse that dispatch (`codex_gateway_not_configured`), so a run refuses it
+    at start and `ralphctl llm test` before it pings. Undeclared names (the
+    harness's defaults), any other harness and an empty ref pass, as in 0.42."""
+    from .providers import declared_env_names, provider_of
+    if harness != "codex" or not ref:
+        return
+    for name in declared_env_names(decls, ref):
+        if name and not (env or {}).get(name):
+            raise UnroutableHatModel(
+                f"{where} runs on the codex harness with model {ref!r}, "
+                f"whose provider {provider_of(ref)!r} declares the variable "
+                f"{name}, and {name} is not set; the codex harness does not "
+                f"start without it (codex_gateway_not_configured)")
+
+
 def check_hat_routes(cfg, *, home: Path,
-                     builtin_providers: Iterable[str] = ()) -> None:
+                     builtin_providers: Iterable[str] = (),
+                     env: Mapping[str, str] | None = None) -> None:
     """Task 009 (PRD requirement D, #60 pillar 4), widened by task 005
     (#68) to every configured tier rung, not just each hat's plain
     `model_for` answer: before iteration 1, resolve every
@@ -183,6 +206,9 @@ def check_hat_routes(cfg, *, home: Path,
     E.3: a codex hat's ref is OpenAI-family when its provider declares
     `wire: openai-responses` (`cfg.provider_decls`, read from the run's
     persisted `llm-wiring.json`), and by the `"openai"` substring otherwise.
+    With `env` (the environment a hat's child inherits), a codex rung whose
+    provider declares `base_url_env`/`token_env` also needs both set there
+    (`check_declared_settings`); `None` skips that preflight.
 
     `home` is required and keyword-only -- no ambient `$HOME` fallback --
     same refusal as `provider_keys()` itself (a caller that omits it gets
@@ -205,6 +231,8 @@ def check_hat_routes(cfg, *, home: Path,
         harness = cfg.harness_for(hat)
         if harness in ("claude-code", "codex"):
             check_ref_route(harness, ref, decls, where=where)
+            if env is not None:
+                check_declared_settings(harness, ref, decls, env, where=where)
             return
         if pi_checked and key not in routable:
             raise UnroutableHatModel(

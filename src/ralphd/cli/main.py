@@ -66,7 +66,8 @@ from ..engine import dead_end as dead_end_mod
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
 from ..engine import providers as providers_mod
-from ..engine.llm import UnroutableHatModel, _tier_leaf_ref, check_hat_routes
+from ..engine.llm import (UnroutableHatModel, _tier_leaf_ref, check_declared_settings,
+                          check_hat_routes, check_ref_route)
 from ..engine.redact import is_secret_name, job_yaml_secrets, scrub_text
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
@@ -6440,17 +6441,37 @@ def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
         die(2, f"llm test --hats: the merged model tables do not load: {e}")
 
 
-def _llm_test_check_routes(job: JobConfig) -> None:
+def _llm_test_check_routes(job: JobConfig, env: dict) -> None:
     """The route check `start` runs before iteration 1 (the engine's own
     `check_hat_routes`), applied to the merged `--hats` job: a claude-code hat
-    whose plain or tier ref is not `anthropic/*` is refused with the engine's
-    message and exit 1, with or without `--no-ping`. Only the claude-code rule
-    applies here -- the pi provider-key rule reads the staged
-    `~/.pi/agent/models.json`, which `llm test` does not stage until it pings
-    -- so the check runs over an empty home with no built-in providers."""
+    whose plain or tier ref is not `anthropic/*`, or a codex hat whose ref is
+    not an OpenAI-family route (E.3: its provider's declared `wire`, else the
+    `openai` substring), is refused with the engine's message and exit 1, with
+    or without `--no-ping`. E.3's preflight runs over `env` (the profile env
+    the ping container gets): a codex ref whose provider declares
+    `base_url_env`/`token_env` needs both set. The pi provider-key rule reads
+    the staged `~/.pi/agent/models.json`, which `llm test` does not stage until
+    it pings -- so the check runs over an empty home with no built-in
+    providers."""
     with tempfile.TemporaryDirectory(prefix="ralphd-llm-test-routes-") as home:
         try:
-            check_hat_routes(job, home=Path(home))
+            check_hat_routes(job, home=Path(home), env=env)
+        except UnroutableHatModel as e:
+            die(1, str(e))
+
+
+def _llm_test_check_pair_routes(pairs: list[tuple], resolved: dict) -> None:
+    """E.3: plain `llm test` (no `--hats`) checks its one (harness, model) pair
+    by the same rules a run's route check applies to a hat on that pair --
+    `check_ref_route` with the profile's provider declarations, then the
+    declared-setting preflight over the profile env -- with or without
+    `--no-ping`. A refusal exits 1 and no container runs."""
+    decls = resolved.get("provider_decls") or {}
+    for harness, model in pairs:
+        try:
+            check_ref_route(harness, model, decls, where="the model")
+            check_declared_settings(harness, model, decls, resolved["env"],
+                                    where="the model")
         except UnroutableHatModel as e:
             die(1, str(e))
 
@@ -6604,8 +6625,10 @@ def _cmd_llm_test(args):
     _tdir, cfg, reg_cfg = _load_template_and_registry(args.template)
     job = _llm_test_job(args, resolved, cfg, reg_cfg) if args.hats else None
     if job is not None:
-        _llm_test_check_routes(job)
+        _llm_test_check_routes(job, resolved["env"])
     pairs = _llm_test_pairs(args, resolved, job)
+    if job is None:
+        _llm_test_check_pair_routes(pairs, resolved)
     network = _llm_test_network(args, cfg, reg_cfg)
     header_overrides: dict[str, str] = {}
     template_headers = cfg.get("llm_header") or []
