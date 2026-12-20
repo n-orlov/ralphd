@@ -31,6 +31,7 @@ from ..engine.config import (
     normalize_price_strategy,
 )
 from ..engine.redact import MASK
+from ..engine import providers as providers_mod
 
 _REF_RE = re.compile(r"^\$\{(env|file|cmd):(.*)\}$", re.DOTALL)
 
@@ -324,12 +325,21 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
     }
 
     pi_fragment = doc.get("pi")
+    provider_decls: dict = {}
     if pi_fragment is not None:
         if not isinstance(pi_fragment, dict):
             raise ProfileError(f"llm profile '{name}': `pi:` must be a mapping")
         ref_paths: set[str] = set()
         pi_fragment = _resolve_value(pi_fragment, combined, name=name, where="pi",
                                      ref_paths=ref_paths)
+        # E.3: `wire` / `base_url_env` / `token_env` on a provider block are
+        # ralphd's, not pi's: validated here, carried in `provider_decls`,
+        # and removed from the fragment pi reads.
+        try:
+            pi_fragment, provider_decls = providers_mod.resolve_declarations(
+                name, pi_fragment)
+        except providers_mod.ProviderDeclarationError as e:
+            raise ProfileError(str(e)) from None
         if top_level_headers:
             providers = pi_fragment.get("providers")
             if isinstance(providers, dict):
@@ -372,6 +382,7 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         "harness": harness,
         "billing": billing,
         "builtin_providers": list(builtin_providers),
+        "provider_decls": provider_decls,
         "env": resolved_env,
         "mounts": mounts,
         "pi": pi_fragment,

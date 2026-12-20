@@ -14,6 +14,7 @@ import yaml
 from . import privsep
 from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
+from .providers import WIRE_OPENAI_RESPONSES, declared_wire, read_declarations
 
 log = logging.getLogger("ralphd.config")
 
@@ -434,7 +435,7 @@ DEFAULT_HAT_MODEL_REF: str | None = None
 UNRECOGNISED_HAT_FALLBACK = "planning"
 
 
-def _model_family(ref: str | None) -> str:
+def _model_family(ref: str | None, decls: dict | None = None) -> str:
     """Coarse model-family classifier for requirement C's provider-shaped
     thinking bundle (task 007). Looks at the ref text itself (a pi
     `provider/model` string, e.g. `amazon-bedrock/eu.anthropic.claude-opus-5`
@@ -447,9 +448,16 @@ def _model_family(ref: str | None) -> str:
     `"native"` for every other family, including Anthropic/Bedrock -- the
     vocabulary `pi --thinking` already speaks natively, so there is nothing
     to translate for them.
+
+    E.3: a provider that declares `wire: openai-responses` (`decls`, the
+    persisted provider declarations, see `providers.py`) is `"openai"` whatever
+    its ref is spelled like; the `"openai"` substring is only the fallback for
+    a provider that declares no wire.
     """
     if not ref:
         return "native"
+    if declared_wire(decls, ref) == WIRE_OPENAI_RESPONSES:
+        return "openai"
     return "openai" if "openai" in ref.lower() else "native"
 
 
@@ -951,6 +959,12 @@ class JobConfig:
     # read from job.yaml alone; empty (the default, and what a run with no caps
     # writes) means no cap, no check and no new event.
     spend_caps: dict = field(default_factory=dict)
+    # E.3: the provider declarations (`wire`, endpoint/token variable names) a
+    # profile carries, `{provider: {wire?, baseUrlEnv?, tokenEnv?}}`
+    # (`engine/providers.py`). Never written to job.yaml: `load()` fills it
+    # from the run's persisted `llm-wiring.json`, so a resume routes like the
+    # start did; empty (the default) leaves every route as it was.
+    provider_decls: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
     def _validate_judge_retry_max(self) -> None:
@@ -1018,7 +1032,9 @@ class JobConfig:
         raw = _migrate_legacy_model_config(raw)
         known = {f for f in cls.__dataclass_fields__ if f != "extra"}
         kwargs = {k: v for k, v in raw.items() if k in known}
+        kwargs.pop("provider_decls", None)  # never from job.yaml (see the field)
         cfg = cls(**kwargs, extra={k: v for k, v in raw.items() if k not in known})
+        cfg.provider_decls = read_declarations(path.parent)
         if tok := os.environ.get("RALPHD_API_TOKEN"):
             cfg.api_token = tok
         if tok := os.environ.get("RALPHD_CONTROL_TOKEN"):
@@ -1330,7 +1346,7 @@ class JobConfig:
         if isinstance(override, dict):
             return HatBundle(model=model, thinking=override.get("thinking"),
                               effort=override.get("effort"), harness=harness)
-        if _model_family(model) == "openai":
+        if _model_family(model, self.provider_decls) == "openai":
             return HatBundle(model=model, effort=override, harness=harness)
         return HatBundle(model=model, thinking=override, harness=harness)
 

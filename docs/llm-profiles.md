@@ -588,6 +588,54 @@ classifier reports it as a configuration fault (the `codex-gateway` refusal
 family): use an OpenAI-gateway LLM profile for the hat. A model on any other
 route is refused earlier, at the route check.
 
+**A declared wire and declared variable names.** A provider block under
+`pi.providers.<name>` may declare, beside what pi reads:
+
+```yaml
+env:
+  EXAMPLE_ENDPOINT: ${env:EXAMPLE_ENDPOINT}
+  EXAMPLE_CRED: ${env:EXAMPLE_CRED}
+pi:
+  providers:
+    example:
+      baseUrl: https://example.invalid/v1
+      api: openai-responses
+      apiKey: ${env:EXAMPLE_CRED}
+      wire: openai-responses     # this provider speaks the OpenAI Responses wire
+      base_url_env: EXAMPLE_ENDPOINT
+      token_env: EXAMPLE_CRED
+      models:
+        - id: qwen-x
+```
+
+- `wire: openai-responses` makes a codex hat on `example/qwen-x` routable although
+  the ref has no `openai` in it, and gives the hat an OpenAI-shaped thinking bundle
+  (`effort`). The route check and `JobConfig.bundle_for` use the declared wire
+  when there is one and the `openai` substring of the ref only as the fallback, so a
+  ref on an undeclared provider is refused (or shaped) exactly as before.
+- `base_url_env` and `token_env` name the variables that hold the endpoint and the
+  bearer token. The codex wrapper uses them in place of `AIGW_OPENAI_BASE_URL` and
+  `AWS_BEARER_TOKEN_BEDROCK` (the token's name becomes the config's `env_key`), keeps
+  them through its environment scrub, and when either is missing it does not start
+  `codex` (`codex_gateway_not_configured`, naming the declared variable).
+- Each name must be a valid environment variable name (letters, digits and `_`, not
+  starting with a digit), the two must differ, and neither may be a name ralphd
+  reserves (`RALPHD_*`, `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and the like). A
+  declaration that breaks a rule is a `ProfileError` naming the provider.
+- The three keys are ralphd's: they are removed from the `models.json` pi reads. They
+  are persisted in the run's `llm-wiring.json` (`providers`: `wire`, `baseUrlEnv`,
+  `tokenEnv`, names only), so `resume`, `resume --llm-header` and a plain resume
+  after it, the engine's route check and `llm test` all route from the one record.
+  A profile with none of them writes no `providers` key.
+- The declared token's value is masked wherever the engine redacts, whatever its
+  variable is called (the redactor's name pattern need not match), and neither the
+  codex nor the claude-code hat's child environment holds a token a provider
+  declares for another provider: a codex hat keeps only its own provider's, a
+  claude-code hat none.
+- `ralphctl llm test` resolves the same declarations: `--hats` refuses a ref the run's
+  route check would refuse, and the ping container gets them staged beside the pi
+  config, so the ping uses the variables a run uses.
+
 Profile headers (a profile's `headers:`, a provider's own, and `--llm-header`
 ones) reach `codex` the same way the token does. A header value can be a
 credential resolved on the host from a reference that is the whole value, for

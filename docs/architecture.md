@@ -2198,8 +2198,9 @@ provider (the LLM profile's headers and `--llm-header` ones, for example
   verbatim (`aigw-openai/openai.gpt-6.1-sol` gives `openai.gpt-6.1-sol`),
   `model_provider = "aigw"`, `service_tier = "auto"`, `model_reasoning_effort`
   from `CODEX_EFFORT_TABLE`, `web_search = "disabled"`.
-- `[model_providers.aigw]`: `name`, `base_url` (from `AIGW_OPENAI_BASE_URL`),
-  `env_key = "AWS_BEARER_TOKEN_BEDROCK"`, `wire_api = "responses"`,
+- `[model_providers.aigw]`: `name`, `base_url` (from `AIGW_OPENAI_BASE_URL`, or the
+  provider's declared `base_url_env`),
+  `env_key = "AWS_BEARER_TOKEN_BEDROCK"` (or the declared `token_env`), `wire_api = "responses"`,
   `request_max_retries` and `stream_max_retries` both 2, so the engine's fault
   ladder owns retrying, and `[model_providers.aigw.env_http_headers]`, which maps each header
   name of the `headers` map to the environment variable
@@ -2230,10 +2231,14 @@ claude-code gateway routing (`ANTHROPIC_*` credentials and routing,
 `CLAUDE_CODE_*`, `CLAUDE_CONFIG_DIR`, `CLAUDECODE`, `CLAUDE_EFFORT`,
 `CLAUDE_PID`), and the control-plane variables
 `_ChildProcessRunner._child_env` strips for every harness are already gone. It
-keeps `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL`, and sets
-`CODEX_HOME` to the scratch directory.
+keeps `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL` (or the declared
+`base_url_env` / `token_env` the runner put in `wrapper.json`), and sets
+`CODEX_HOME` to the scratch directory. The runner removes any token another
+provider declares from the codex child's environment, and every declared token
+from a claude-code child's.
 
-When `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` is absent the wrapper
+When `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` (or a declared
+variable) is absent the wrapper
 does not start `codex` and ends in-band with a `message_end` of
 `stopReason: "error"` whose `errorMessage` begins `codex_gateway_not_configured`
 and names the missing variable, never a value. `engine/faults.py` classifies

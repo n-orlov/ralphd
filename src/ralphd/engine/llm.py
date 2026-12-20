@@ -112,6 +112,36 @@ def _tier_leaf_ref(leaf: object, fallback_ref: str | None) -> str | None:
     return fallback_ref
 
 
+def check_ref_route(harness: str, ref: str | None, decls: dict | None = None,
+                    *, where: str = "the model") -> None:
+    """The harness half of the route check, for one ref: a claude-code ref must
+    be `anthropic/*`; a codex ref must be OpenAI-family -- its provider
+    declares `wire: openai-responses` (`decls`), else the `"openai"` substring
+    decides. `check_hat_routes` applies it to every hat and tier rung, and
+    `ralphctl llm test` to the one pair it pings, so a run and a ping route
+    the same. Any other harness, and an empty ref, pass."""
+    from .config import _model_family
+    if not ref:
+        return
+    key = _provider_key(ref)
+    if harness == "claude-code":
+        if key != "anthropic":
+            raise UnroutableHatModel(
+                f"{where} runs on the claude-code harness but is "
+                f"configured with model {ref!r}, whose provider "
+                f"{key!r} is not 'anthropic'; the claude-code harness "
+                f"only serves anthropic models")
+    elif harness == "codex":
+        if _model_family(ref, decls) != "openai":
+            raise UnroutableHatModel(
+                f"{where} runs on the codex harness but is "
+                f"configured with model {ref!r}, whose provider "
+                f"{key!r} is not an OpenAI-family route (declare "
+                f"`wire: openai-responses` on the provider to route "
+                f"it); the codex harness only serves OpenAI-family "
+                f"models")
+
+
 def check_hat_routes(cfg, *, home: Path,
                      builtin_providers: Iterable[str] = ()) -> None:
     """Task 009 (PRD requirement D, #60 pillar 4), widened by task 005
@@ -150,11 +180,16 @@ def check_hat_routes(cfg, *, home: Path,
     module deliberately leaves to `loop.py` alone (see `_tier_leaf_ref`
     above).
 
+    E.3: a codex hat's ref is OpenAI-family when its provider declares
+    `wire: openai-responses` (`cfg.provider_decls`, read from the run's
+    persisted `llm-wiring.json`), and by the `"openai"` substring otherwise.
+
     `home` is required and keyword-only -- no ambient `$HOME` fallback --
     same refusal as `provider_keys()` itself (a caller that omits it gets
     a `TypeError` before `provider_keys()` ever reads a filesystem path).
     """
-    from .config import MODEL_HATS, _model_family
+    from .config import MODEL_HATS
+    decls = getattr(cfg, "provider_decls", None) or {}
     available = provider_keys(home=home)
     builtin = set(builtin_providers)
     # With nothing declared (no models.json providers, no builtins) the pi
@@ -167,21 +202,9 @@ def check_hat_routes(cfg, *, home: Path,
             return
         key = _provider_key(ref)
         where = f"hat {hat!r}" + (f" tier {tier!r}" if tier else "")
-        if cfg.harness_for(hat) == "claude-code":
-            if key != "anthropic":
-                raise UnroutableHatModel(
-                    f"{where} runs on the claude-code harness but is "
-                    f"configured with model {ref!r}, whose provider "
-                    f"{key!r} is not 'anthropic'; the claude-code harness "
-                    f"only serves anthropic models")
-            return
-        if cfg.harness_for(hat) == "codex":
-            if _model_family(ref) != "openai":
-                raise UnroutableHatModel(
-                    f"{where} runs on the codex harness but is "
-                    f"configured with model {ref!r}, whose provider "
-                    f"{key!r} is not an OpenAI-family route; the codex "
-                    f"harness only serves OpenAI-family models")
+        harness = cfg.harness_for(hat)
+        if harness in ("claude-code", "codex"):
+            check_ref_route(harness, ref, decls, where=where)
             return
         if pi_checked and key not in routable:
             raise UnroutableHatModel(

@@ -3443,7 +3443,10 @@ unreadable `${file:}`, failing `${cmd:}`) exits `1` with the same diagnostic
 `test <profile>` first resolves the profile on the host exactly like `start`
 (same exit codes: `3` unknown name, `1` unresolvable reference, unredacted
 since nothing is printed) -- no docker needed for this part. It resolves the
-env, mounts, `pi:` fragment and headers, `harness:` and `builtin_providers:`;
+env, mounts, `pi:` fragment and headers, `harness:` and `builtin_providers:`
+and the provider declarations (`wire`, `base_url_env`, `token_env`: staged as
+`llm-wiring.json` beside the pi config, so the ping routes as a run does; `--hats`
+runs the route check with them);
 for `host` it stages the host's `~/.pi/agent` files with `!command` apiKeys
 resolved, as `start --llm host` does. If resolution succeeds and a docker
 daemon answers `docker version`, it pings every distinct (harness, model)
@@ -3469,7 +3472,8 @@ ok  codex  aigw-openai/openai.gpt-5.6-sol
 ```
 
 A `codex` pair builds the same `CodexRunner` an iteration uses, so a ping
-without `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` fails as `refused:
+without `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` (or the provider's declared
+variable) fails as `refused:
 codex_gateway_not_configured: ...`, a Codex CLI below `CODEX_MIN_VERSION` as
 `codex_version_too_old`, and a missing one as `codex_cli_not_found`.
 

@@ -1,0 +1,169 @@
+"""Provider declarations an LLM profile may carry (E.3).
+
+A profile's `pi.providers.<name>` block may declare, besides what pi reads:
+
+- `wire: openai-responses` -- the provider speaks the OpenAI Responses wire,
+  whatever its ref is spelled like (the `"openai"` substring in a ref stays
+  the fallback for a provider that declares nothing);
+- `base_url_env` and `token_env` -- the NAMES of the environment variables
+  that hold the endpoint and the bearer token the codex harness uses for this
+  provider (`BASE_URL_ENV`/`TOKEN_ENV` of `harness/codex.py` otherwise).
+
+`resolve_declarations` validates and extracts them on the host when a profile
+resolves; `ralphctl` persists the result in the run's `llm-wiring.json` under
+`providers` (camelCase keys: `wire`, `baseUrlEnv`, `tokenEnv`), and the engine,
+the runners and `llm test` read it back through `read_declarations`, so a
+`resume` routes exactly like the `start` did. Values are names only -- never a
+secret. A run without declarations has no `providers` key and nothing changes.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+WIRE_OPENAI_RESPONSES = "openai-responses"
+WIRES = (WIRE_OPENAI_RESPONSES,)
+
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Names ralphd (or the child CLIs it runs) own: a declaration may not point the
+# endpoint or token at one of them.
+RESERVED_ENV_NAMES = frozenset({
+    "PATH", "HOME", "USER", "SHELL", "PWD", "LANG", "TERM", "TMPDIR",
+    "CODEX_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "GITHUB_TOKEN", "GH_TOKEN",
+})
+RESERVED_ENV_PREFIXES = ("RALPHD_",)
+
+WIRING_KEY = "providers"
+
+
+class ProviderDeclarationError(ValueError):
+    """A provider block's declaration is invalid; the message names it."""
+
+
+def _check_env_name(where: str, key: str, value: object) -> str:
+    if not isinstance(value, str) or not ENV_NAME_RE.match(value):
+        raise ProviderDeclarationError(
+            f"{where}: {key}: {value!r} is not a valid environment variable name")
+    if value in RESERVED_ENV_NAMES or value.startswith(RESERVED_ENV_PREFIXES):
+        raise ProviderDeclarationError(
+            f"{where}: {key}: {value!r} is a name ralphd reserves")
+    return value
+
+
+def parse_block(where: str, block: dict) -> dict[str, str]:
+    """The declaration in one provider block, `{}` when it declares none.
+    Keys of the result: `wire`, `baseUrlEnv`, `tokenEnv` (present ones only)."""
+    out: dict[str, str] = {}
+    if "wire" in block:
+        wire = block["wire"]
+        if wire not in WIRES:
+            raise ProviderDeclarationError(
+                f"{where}: wire: {wire!r} is not one of {'|'.join(WIRES)}")
+        out["wire"] = wire
+    for key, field in (("base_url_env", "baseUrlEnv"), ("token_env", "tokenEnv")):
+        if key in block:
+            out[field] = _check_env_name(where, key, block[key])
+    if "baseUrlEnv" in out and out.get("baseUrlEnv") == out.get("tokenEnv"):
+        raise ProviderDeclarationError(
+            f"{where}: base_url_env and token_env must name different variables")
+    return out
+
+
+DECLARATION_KEYS = ("wire", "base_url_env", "token_env")
+
+
+def resolve_declarations(name: str, pi_fragment: object) -> tuple[object, dict[str, dict]]:
+    """Split a profile's `pi:` fragment into (the fragment pi reads, the
+    declarations). The declaration keys are removed from the provider blocks
+    (pi never sees them). Raises `ProviderDeclarationError` for an invalid one."""
+    if not isinstance(pi_fragment, dict):
+        return pi_fragment, {}
+    providers = pi_fragment.get("providers")
+    if not isinstance(providers, dict):
+        return pi_fragment, {}
+    decls: dict[str, dict] = {}
+    cleaned: dict = {}
+    for pname, block in providers.items():
+        if not isinstance(block, dict) or not any(k in block for k in DECLARATION_KEYS):
+            cleaned[pname] = block
+            continue
+        decl = parse_block(f"llm profile '{name}': pi.providers.{pname}", block)
+        cleaned[pname] = {k: v for k, v in block.items() if k not in DECLARATION_KEYS}
+        if decl:
+            decls[str(pname)] = decl
+    return {**pi_fragment, "providers": cleaned}, decls
+
+
+def wiring_path(config_dir: Path) -> Path:
+    return Path(config_dir) / "llm-wiring.json"
+
+
+def clean_declarations(raw: object) -> dict[str, dict]:
+    """`raw` (a persisted `providers` object) as `{provider: {wire?,
+    baseUrlEnv?, tokenEnv?}}`, dropping anything malformed."""
+    out: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return out
+    for pname, decl in raw.items():
+        if not isinstance(pname, str) or not isinstance(decl, dict):
+            continue
+        keep: dict[str, str] = {}
+        if decl.get("wire") in WIRES:
+            keep["wire"] = decl["wire"]
+        for key in ("baseUrlEnv", "tokenEnv"):
+            value = decl.get(key)
+            if isinstance(value, str) and ENV_NAME_RE.match(value):
+                keep[key] = value
+        if keep:
+            out[pname] = keep
+    return out
+
+
+def read_declarations(config_dir: Path) -> dict[str, dict]:
+    """The declarations persisted in `<config_dir>/llm-wiring.json`, `{}` when
+    the file or key is absent or unreadable. Read inside the privsep borrow the
+    other 0600 host-owned config files use."""
+    from . import privsep
+    try:
+        with privsep.root_for_write():
+            doc = json.loads(wiring_path(config_dir).read_text())
+    except (OSError, ValueError):
+        return {}
+    return clean_declarations(doc.get(WIRING_KEY)) if isinstance(doc, dict) else {}
+
+
+def provider_of(ref: str | None) -> str | None:
+    return ref.split("/", 1)[0] if ref and "/" in ref else None
+
+
+def declared_wire(decls: dict[str, dict] | None, ref: str | None) -> str | None:
+    """The wire `ref`'s provider declares, else None."""
+    provider = provider_of(ref)
+    if not decls or provider is None:
+        return None
+    return (decls.get(provider) or {}).get("wire")
+
+
+def declared_env_names(decls: dict[str, dict] | None, ref: str | None
+                       ) -> tuple[str | None, str | None]:
+    """(base_url_env, token_env) `ref`'s provider declares, each None when absent."""
+    provider = provider_of(ref)
+    block = (decls or {}).get(provider) if provider else None
+    block = block or {}
+    return block.get("baseUrlEnv"), block.get("tokenEnv")
+
+
+def declared_token_names(decls: dict[str, dict] | None) -> set[str]:
+    """Every token variable name any provider declares."""
+    return {d["tokenEnv"] for d in (decls or {}).values() if d.get("tokenEnv")}
+
+
+def other_token_names(decls: dict[str, dict] | None, ref: str | None) -> set[str]:
+    """The declared token names `ref`'s hat must NOT see: every declared token
+    except the one its own provider declares."""
+    _, own = declared_env_names(decls, ref)
+    return declared_token_names(decls) - ({own} if own else set())

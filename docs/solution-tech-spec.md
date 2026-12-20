@@ -1349,7 +1349,10 @@ line it writes.
   `codex_cli_not_found`, both classified `refused`. A profile that exposes no
   OpenAI gateway ends it as `codex_gateway_not_configured`, also `refused`, and a
   `codex` hat routed to a model that is not an OpenAI-family route is refused
-  before iteration 1 (`llm.check_hat_routes`).
+  before iteration 1 (`llm.check_hat_routes`); a provider that declares
+  `wire: openai-responses` (and optionally `base_url_env` / `token_env`) in its
+  profile block is such a route whatever its ref says, from the declaration the
+  run's `llm-wiring.json` carries.
 - Both harnesses' `cli_version` tells three probe outcomes apart: a version read
   (compared to the minimum; below it is `*_version_too_old`), no version in the
   output (output present on stdout or stderr with no version in it:

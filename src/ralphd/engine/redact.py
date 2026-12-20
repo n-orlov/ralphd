@@ -41,7 +41,9 @@ import re
 import threading
 from pathlib import Path
 
+from .config import CONFIG_DIR
 from .llm import current_env
+from .providers import declared_token_names, read_declarations
 
 # Secret-shaped env var *names* (case-insensitive) that are candidates for
 # redaction regardless of source (process env or a `PUT /config/llm`
@@ -78,12 +80,14 @@ def _home() -> Path:
     return Path(os.environ.get("HOME") or os.path.expanduser("~"))
 
 
-def _candidate_names(env: dict) -> set[str]:
-    return {k for k in env if _NAME_PATTERN.search(k) or k in KNOWN_LLM_ENV_NAMES}
+def _candidate_names(env: dict, declared: frozenset | set = frozenset()) -> set[str]:
+    return {k for k in env
+            if _NAME_PATTERN.search(k) or k in KNOWN_LLM_ENV_NAMES or k in declared}
 
 
-def _from_env(env: dict, label_prefix: str, out: dict[str, str]) -> None:
-    for name in _candidate_names(env):
+def _from_env(env: dict, label_prefix: str, out: dict[str, str],
+              declared: frozenset | set = frozenset()) -> None:
+    for name in _candidate_names(env, declared):
         value = env.get(name)
         if value and len(value) >= MIN_SECRET_LEN:
             out.setdefault(value, f"{label_prefix}{name}")
@@ -137,7 +141,8 @@ def _from_netrc(path: Path, out: dict[str, str]) -> None:
             out.setdefault(m.group(1), "netrc")
 
 
-def build_redaction_map(home: Path | None = None) -> dict[str, str]:
+def build_redaction_map(home: Path | None = None,
+                        config_dir: Path | None = None) -> dict[str, str]:
     """Compute a fresh secret-value -> label map. Never touches disk itself
     (callers decide whether/when to make the result the live map via
     `refresh_redaction_map`). Sources:
@@ -148,11 +153,16 @@ def build_redaction_map(home: Path | None = None) -> dict[str, str]:
     - values parsed best-effort from placed creds files under
       `<home>/.creds/*.env` and the conventional extras
       (`~/.git-credentials`, `~/.netrc`).
+
+    E.3: a variable a provider declares as its `token_env` (the run's
+    persisted `llm-wiring.json` under `config_dir`, `CONFIG_DIR` by default) is
+    a candidate whatever its name looks like.
     """
     home = home or _home()
     out: dict[str, str] = {}
-    _from_env(dict(os.environ), "env:", out)
-    _from_env(current_env(), "env:", out)
+    declared = declared_token_names(read_declarations(config_dir or CONFIG_DIR))
+    _from_env(dict(os.environ), "env:", out, declared)
+    _from_env(current_env(), "env:", out, declared)
     creds_dir = home / ".creds"
     if creds_dir.is_dir():
         for p in sorted(creds_dir.glob("*.env")):
@@ -166,11 +176,12 @@ def build_redaction_map(home: Path | None = None) -> dict[str, str]:
     return out
 
 
-def refresh_redaction_map(home: Path | None = None) -> None:
+def refresh_redaction_map(home: Path | None = None,
+                          config_dir: Path | None = None) -> None:
     """(Re)build the in-memory redaction set and make it live. Call at
     engine startup (after creds/skills placement) and after any mutation
     that could change forwarded env or placed creds."""
-    new_map = build_redaction_map(home)
+    new_map = build_redaction_map(home, config_dir)
     with _lock:
         _map.clear()
         _map.update(new_map)

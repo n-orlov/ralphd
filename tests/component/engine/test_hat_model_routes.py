@@ -305,3 +305,32 @@ async def test_without_builtin_providers_anthropic_pi_hat_is_refused(
         providers={GOOD_PROVIDER: {"baseUrl": "https://example.invalid"}})
     assert rc == main_mod.EXIT_UNROUTABLE_HAT_MODEL
     assert "anthropic" in message and GOOD_PROVIDER in message
+
+
+# -- E.3: a declared wire routes a codex hat at start, and on every resume ---
+
+_CODEX_EXAMPLE_BLOCK = ("harnesses:\n  worker: codex\n"
+                        "models:\n  worker: example/qwen-x\n")
+_EXAMPLE_WIRING = {"mode": "p", "env": {}, "mounts": [],
+                   "providers": {"example": {"wire": "openai-responses"}}}
+
+
+@pytest.mark.asyncio
+async def test_declared_wire_makes_a_non_openai_codex_hat_routable_at_start(
+        tmp_path, monkeypatch):
+    rc, calls, _m, message = await _message(
+        tmp_path, monkeypatch, models_yaml_block=_CODEX_EXAMPLE_BLOCK,
+        providers={}, llm_wiring=_EXAMPLE_WIRING)
+    assert rc == 0, message
+    assert calls == ["hat-route-check"]
+
+
+@pytest.mark.asyncio
+async def test_undeclared_non_openai_codex_hat_is_still_refused_at_start(
+        tmp_path, monkeypatch):
+    rc, calls, main_mod, message = await _message(
+        tmp_path, monkeypatch, models_yaml_block=_CODEX_EXAMPLE_BLOCK,
+        providers={}, llm_wiring={"mode": "p", "env": {}, "mounts": []})
+    assert rc == main_mod.EXIT_UNROUTABLE_HAT_MODEL
+    assert calls == []
+    assert "example/qwen-x" in message and "codex" in message

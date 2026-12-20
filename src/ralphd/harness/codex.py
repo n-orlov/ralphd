@@ -85,6 +85,10 @@ CLI_PATH_ENV = "RALPHD_CODEX_CLI_PATH"
 BASE_URL_ENV = "AIGW_OPENAI_BASE_URL"
 TOKEN_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 PROVIDER_ID = "aigw"
+# E.3: the variable names this call uses. A provider that declares
+# `base_url_env` / `token_env` in its profile has them in `wrapper.json`
+# (`configure`); `BASE_URL_ENV` / `TOKEN_ENV` otherwise.
+_names = {"base": BASE_URL_ENV, "token": TOKEN_ENV}
 GATEWAY_NOT_CONFIGURED = "codex_gateway_not_configured"
 VERSION_TOO_OLD = "codex_version_too_old"
 CLI_NOT_FOUND = "codex_cli_not_found"
@@ -194,7 +198,7 @@ def build_config(cfg: dict, base_url: str) -> str:
     provider: dict[str, Any] = {
         "name": "AIGW",
         "base_url": base_url,
-        "env_key": TOKEN_ENV,
+        "env_key": cfg.get("token_env") or TOKEN_ENV,
         "wire_api": "responses",
         "request_max_retries": MAX_RETRIES,
         "stream_max_retries": MAX_RETRIES,
@@ -312,12 +316,22 @@ STRIPPED_ENV_PREFIXES = ("CODEX_", "OPENAI_", "CLAUDE_CODE_",
 KEPT_ENV = frozenset({TOKEN_ENV, BASE_URL_ENV})
 
 
+def configure(cfg: dict) -> None:
+    """Take the endpoint and token variable names this call declares (E.3)
+    from the wrapper config; the defaults stand for a provider that declares
+    none."""
+    _names["base"] = cfg.get("base_url_env") or BASE_URL_ENV
+    _names["token"] = cfg.get("token_env") or TOKEN_ENV
+
+
 def scrub_environ(env: Any) -> list[str]:
     """Remove from `env` (in place) what the `codex` child must not inherit.
-    Returns the removed names, sorted."""
+    Returns the removed names, sorted. The declared endpoint and token
+    variables are kept as well as the defaults."""
+    kept = KEPT_ENV | {_names["base"], _names["token"]}
     removed = []
     for name in list(env):
-        if name in KEPT_ENV:
+        if name in kept:
             continue
         if name in STRIPPED_ENV or name.startswith(STRIPPED_ENV_PREFIXES):
             del env[name]
@@ -361,7 +375,7 @@ def mask_all(text: str, token: str | None) -> str:
     depth, it cannot be recovered by decoding what the wrapper prints."""
     values = dict(_extra_masks)
     if token and len(token) >= MIN_SECRET_LEN:
-        values[token] = f"[REDACTED:env:{TOKEN_ENV}]"
+        values[token] = f"[REDACTED:env:{_names['token']}]"
     return mask_values(text, values)
 
 
@@ -371,13 +385,13 @@ def mask_token(text: str, token: str | None) -> str:
     uses for it. A no-op for an empty or short token (the engine's
     `MIN_SECRET_LEN`)."""
     if token and len(token) >= MIN_SECRET_LEN:
-        return mask_values(text, {token: f"[REDACTED:env:{TOKEN_ENV}]"})
+        return mask_values(text, {token: f"[REDACTED:env:{_names['token']}]"})
     return text
 
 
 def gateway_missing(env: Any) -> str | None:
     """The name of the first gateway variable `env` lacks, else None."""
-    for name in (BASE_URL_ENV, TOKEN_ENV):
+    for name in (_names["base"], _names["token"]):
         if not env.get(name):
             return name
     return None
@@ -396,7 +410,7 @@ class _Out:
 
     def emit(self, obj: dict) -> None:
         data = mask_all(json.dumps(obj, default=str, ensure_ascii=False),
-                        os.environ.get(TOKEN_ENV)) + "\n"
+                        os.environ.get(_names["token"])) + "\n"
         with self._lock:
             self._buf.write(data.encode("utf-8", errors="replace"))
             self._buf.flush()
@@ -488,7 +502,7 @@ def _run(cfg: dict, prompt: str, norm: CodexNormaliser, out: _Out) -> int:
         return 1
     _load_header_masks(cfg)
     home = Path(cfg["codex_home"])
-    (home / "config.toml").write_text(build_config(cfg, os.environ[BASE_URL_ENV]))
+    (home / "config.toml").write_text(build_config(cfg, os.environ[_names["base"]]))
     os.environ["CODEX_HOME"] = str(home)
     index = skills_index(list(cfg.get("skills") or []))
     if index:
@@ -506,7 +520,7 @@ def _run(cfg: dict, prompt: str, norm: CodexNormaliser, out: _Out) -> int:
 
     last_stderr: list[str] = []
     pump = threading.Thread(target=_pump_stderr,
-                            args=(proc.stderr, os.environ.get(TOKEN_ENV), last_stderr, out),
+                            args=(proc.stderr, os.environ.get(_names["token"]), last_stderr, out),
                             daemon=True)
     pump.start()
     state = {"interrupted": False}
@@ -603,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     out = _Out()
     _capture_stderr(out)
     cfg = json.loads(Path(args.config).read_text())
+    configure(cfg)
     prompt = sys.stdin.read()
     norm = CodexNormaliser(model_ref=cfg.get("model") or "")
     return _run(cfg, prompt, norm, out)

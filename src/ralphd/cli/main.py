@@ -65,6 +65,7 @@ from ..engine import petitions
 from ..engine import dead_end as dead_end_mod
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
+from ..engine import providers as providers_mod
 from ..engine.llm import UnroutableHatModel, _tier_leaf_ref, check_hat_routes
 from ..engine.redact import is_secret_name, job_yaml_secrets, scrub_text
 from ..engine.tiers import TIERS
@@ -704,7 +705,8 @@ def _llm_wiring_path(cdir: Path) -> Path:
 def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
                       mounts: list[str], headers: dict[str, str] | None = None,
                       header_ref_names: set[str] | None = None,
-                      builtin_providers: list[str] | None = None) -> None:
+                      builtin_providers: list[str] | None = None,
+                      provider_decls: dict | None = None) -> None:
     """Persist the *resolved* env vars + extra mounts contributed by
     `--llm` wiring at `start` time (task 058, operator steering 018), and
     the resolved `--llm-header` pairs (task 045, #177), so `ralphctl
@@ -736,9 +738,15 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
     `builtin_providers` is the profile's `builtin_providers:` list, stored
     as `builtinProviders`; the engine's route check reads it. A profile
     that declares only that list still writes the file.
+
+    `provider_decls` (E.3) is the profile's per-provider declarations
+    (`wire`, `baseUrlEnv`, `tokenEnv` -- names, never values), stored as
+    `providers`; the engine, the runners and `llm test` route by it, and
+    `resume` (with or without `--llm-header`) reads it back unchanged.
     """
     path = _llm_wiring_path(cdir)
-    if not env and not mounts and not headers and not builtin_providers:
+    if (not env and not mounts and not headers and not builtin_providers
+            and not provider_decls):
         # nothing --llm-wiring-specific to remember (e.g. `--llm none`, or
         # a profile/host env that set nothing) -- leave no file rather
         # than writing an empty one.
@@ -751,6 +759,8 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
         doc["headerRefNames"] = sorted(n for n in (header_ref_names or ()) if n in headers)
     if builtin_providers:
         doc["builtinProviders"] = list(builtin_providers)
+    if provider_decls:
+        doc["providers"] = json.loads(json.dumps(provider_decls))
     path.write_text(json.dumps(doc, indent=2))
     os.chmod(path, 0o600)
 
@@ -771,7 +781,8 @@ def _read_llm_wiring(cdir: Path) -> dict:
     return {"mode": doc.get("mode") or "host", "env": doc.get("env") or {},
             "mounts": doc.get("mounts") or [], "headers": headers,
             "headerRefNames": set(headers if recorded is None else recorded),
-            "builtinProviders": list(doc.get("builtinProviders") or [])}
+            "builtinProviders": list(doc.get("builtinProviders") or []),
+            "providers": providers_mod.clean_declarations(doc.get("providers"))}
 
 
 def _extra_env_wiring_path(cdir: Path) -> Path:
@@ -2910,7 +2921,8 @@ def cmd_start(args):
             os.chmod(dest / "models.json", 0o600)
         _write_llm_wiring(cdir, args.llm, llm_profile["env"], llm_profile["mounts"],
                           wiring_headers, wiring_header_ref_names,
-                          llm_profile["builtin_providers"])
+                          llm_profile["builtin_providers"],
+                          llm_profile.get("provider_decls"))
     else:
         _write_llm_wiring(cdir, "none", {}, [])
     # Resolved `name=value` pairs from --forward-env/--llm-env/--env, in
@@ -3876,7 +3888,7 @@ def cmd_resume(args):
         effective_ref_names = (wiring["headerRefNames"] - set(new_headers)) | new_ref_names
         _write_llm_wiring(cdir, wiring["mode"], wiring["env"], wiring["mounts"],
                           effective_headers, effective_ref_names,
-                          wiring["builtinProviders"])
+                          wiring["builtinProviders"], wiring["providers"])
 
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read
@@ -6386,7 +6398,7 @@ def _llm_test_resolve(name: str) -> dict:
     diagnostic."""
     resolved = {"model": None, "env": {}, "mounts": [], "pi": None,
                 "pi_dir": None, "harness": DEFAULT_HARNESS,
-                "builtin_providers": []}
+                "builtin_providers": [], "provider_decls": {}}
     if name == "none":
         return resolved
     if name == "host":
@@ -6407,7 +6419,8 @@ def _llm_test_resolve(name: str) -> dict:
     return {**resolved, "model": profile["model"], "env": profile["env"],
             "mounts": profile["mounts"], "pi": profile["pi"],
             "harness": profile.get("harness") or DEFAULT_HARNESS,
-            "builtin_providers": list(profile.get("builtin_providers") or [])}
+            "builtin_providers": list(profile.get("builtin_providers") or []),
+            "provider_decls": dict(profile.get("provider_decls") or {})}
 
 
 def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
@@ -6421,7 +6434,8 @@ def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
             model=model,
             model_overrides=_resolve_model_table(args, cfg, reg_cfg),
             model_tiers=_resolve_model_tiers_table(args, cfg, reg_cfg),
-            harnesses=_resolve_harness_table(args, cfg, reg_cfg, resolved["harness"]))
+            harnesses=_resolve_harness_table(args, cfg, reg_cfg, resolved["harness"]),
+            provider_decls=dict(resolved.get("provider_decls") or {}))
     except (TypeError, ValueError) as e:
         die(2, f"llm test --hats: the merged model tables do not load: {e}")
 
@@ -6526,6 +6540,15 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
     for f in staged:
         os.chmod(f, 0o600)
         _ensure_run_dir_agent_owned(f)
+    # E.3: the provider declarations a run persists in `llm-wiring.json`, so
+    # the ping's runner routes and names its variables as a run does.
+    decls = resolved.get("provider_decls")
+    if decls:
+        wiring = stage / "llm-wiring.json"
+        wiring.write_text(json.dumps({"mode": "llm-test", "providers": decls}))
+        os.chmod(wiring, 0o600)
+        _ensure_run_dir_agent_owned(wiring)
+        staged.append(wiring)
     return ["-v", f"{stage}:/config:ro"] if staged else []
 
 

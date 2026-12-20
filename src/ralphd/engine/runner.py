@@ -33,9 +33,10 @@ from ..harness.codex_normalise import CODEX_RAW_ENVELOPE_TYPE, CODEX_STDERR_ENVE
 from ..harness.codex_normalise import is_traffic as codex_is_traffic
 from ..harness.normalise import RAW_ENVELOPE_TYPE, RAW_TRAFFIC_KINDS
 from . import spend_caps, state
-from .config import CONTROL_PLANE_ENV_VARS
+from .config import CONFIG_DIR, CONTROL_PLANE_ENV_VARS
 from .pricing import OPERATOR_TABLE, PricingSource
 from .privsep import agent_child_kwargs
+from .providers import declared_env_names, declared_token_names, other_token_names, read_declarations
 from .redact import MIN_SECRET_LEN, scrub_text
 from .skills import ambient_home, link_skills, skill_description, verify_placement_and_report
 
@@ -298,6 +299,29 @@ class _ChildProcessRunner:
         # v0.39 (#321, C): the caps of the iteration in flight, None when the
         # hat carries none (every iteration of a run with no caps).
         self._spend_watch: spend_caps.SpendWatch | None = None
+        # E.3: values this runner's child may have seen that the engine's own
+        # map might not name (a declared token held in a variable whose name
+        # the redactor's pattern does not match); scrubbed with the live map.
+        self._extra_secrets: dict[str, str] = {}
+
+    def _declarations(self) -> dict[str, dict]:
+        """The provider declarations (E.3) of this run's persisted LLM wiring,
+        `{}` when there are none or the runner has no config dir (a ping)."""
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        return read_declarations(Path(cfg or CONFIG_DIR))
+
+    @staticmethod
+    def _declared_secret_map(names, env: dict) -> dict[str, str]:
+        """`value -> label` for each of the variables `names` that is set to a
+        value long enough to be a secret in `env` (the child's environment
+        before anything was removed from it)."""
+        out = {}
+        for name in sorted(names):
+            value = env.get(name)
+            if value and len(value) >= MIN_SECRET_LEN:
+                out[value] = f"env:{name}"
+        return out
 
     @property
     def running(self) -> bool:
@@ -648,7 +672,7 @@ class _ChildProcessRunner:
         # known secret value before it ever touches disk --
         # scanning above uses the raw bytes so sentinel/usage
         # extraction is unaffected either way.
-        scrubbed = scrub_text(raw.decode(errors="replace"))
+        scrubbed = scrub_text(raw.decode(errors="replace"), self._extra_secrets)
         # Writes, flushes, feeds and provenance-stamps the
         # line, checking first that nothing but this very
         # writer has touched the transcript since its own
@@ -923,6 +947,14 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             cmd = [self.python_bin, "-m", CLAUDE_CODE_WRAPPER_MODULE,
                    "--config", str(cfg_path)]
             env = self._child_env(extra_env)
+            # E.3: a claude-code hat never sees a token a provider declares
+            # for another harness; each one's value is still scrubbed from
+            # everything this runner writes.
+            decls = self._declarations()
+            declared = declared_token_names(decls)
+            self._extra_secrets = self._declared_secret_map(declared, env)
+            for name in declared:
+                env.pop(name, None)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
             self._raw_path = transcript.with_name(transcript.stem + ".claude.jsonl")
@@ -964,7 +996,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 self._absorb_raw(payload, result)
                 raw_path = self._raw_path or transcript.with_name(
                     transcript.stem + ".claude.jsonl")
-                line = scrub_text(json.dumps(payload, ensure_ascii=False))
+                line = scrub_text(json.dumps(payload, ensure_ascii=False),
+                                  self._extra_secrets)
                 with open(raw_path, "a") as fh:
                     fh.write(line + "\n")
                 return payload.get("kind") in RAW_TRAFFIC_KINDS
@@ -1261,6 +1294,10 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 header_values[var]: f"codex-header:{name}"
                 for name, var in header_names.items()
                 if len(header_values[var]) >= MIN_SECRET_LEN}
+            # E.3: the variable names the model's provider declares for its
+            # endpoint and token (None: the codex harness's defaults).
+            decls = self._declarations()
+            base_env, token_env = declared_env_names(decls, model)
             wrapper_cfg = {
                 "model": model,
                 "thinking": thinking,
@@ -1269,6 +1306,8 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 "no_tools": bool(no_tools),
                 "codex_home": str(codex_home),
                 "headers": header_names,
+                **({"base_url_env": base_env} if base_env else {}),
+                **({"token_env": token_env} if token_env else {}),
                 "hat_tools": tool_names,
                 "run_root": run_root,
                 "skills": skills,
@@ -1279,6 +1318,15 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
             cmd = [self.python_bin, "-m", CODEX_WRAPPER_MODULE,
                    "--config", str(cfg_path)]
             env = self._child_env(extra_env)
+            # E.3: a token another provider declares stays out of this hat's
+            # env; only the model's own declared token (and endpoint) reach it.
+            if token_env:
+                self._header_secrets.update(
+                    self._declared_secret_map({token_env}, env))
+            self._header_secrets.update(
+                self._declared_secret_map(other_token_names(decls, model), env))
+            for name in other_token_names(decls, model):
+                env.pop(name, None)
             env.update(header_values)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
