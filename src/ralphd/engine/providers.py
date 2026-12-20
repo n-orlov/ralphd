@@ -26,7 +26,8 @@ from pathlib import Path
 WIRE_OPENAI_RESPONSES = "openai-responses"
 WIRES = (WIRE_OPENAI_RESPONSES,)
 
-ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Matched with `fullmatch` only: a `$` anchor would accept a trailing newline.
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Names ralphd (or the child CLIs it runs) own: a declaration may not point the
 # endpoint or token at one of them.
 RESERVED_ENV_NAMES = frozenset({
@@ -45,7 +46,7 @@ class ProviderDeclarationError(ValueError):
 
 
 def _check_env_name(where: str, key: str, value: object) -> str:
-    if not isinstance(value, str) or not ENV_NAME_RE.match(value):
+    if not isinstance(value, str) or not ENV_NAME_RE.fullmatch(value):
         raise ProviderDeclarationError(
             f"{where}: {key}: {value!r} is not a valid environment variable name")
     if value in RESERVED_ENV_NAMES or value.startswith(RESERVED_ENV_PREFIXES):
@@ -116,7 +117,7 @@ def clean_declarations(raw: object) -> dict[str, dict]:
             keep["wire"] = decl["wire"]
         for key in ("baseUrlEnv", "tokenEnv"):
             value = decl.get(key)
-            if isinstance(value, str) and ENV_NAME_RE.match(value):
+            if isinstance(value, str) and ENV_NAME_RE.fullmatch(value):
                 keep[key] = value
         if keep:
             out[pname] = keep

@@ -31,9 +31,10 @@ from .. import (
 from ..harness.codex import header_env as codex_header_env
 from ..harness.codex_normalise import CODEX_RAW_ENVELOPE_TYPE, CODEX_STDERR_ENVELOPE_TYPE
 from ..harness.codex_normalise import is_traffic as codex_is_traffic
+from ..harness import codex as codex_harness
 from ..harness.normalise import RAW_ENVELOPE_TYPE, RAW_TRAFFIC_KINDS
 from . import spend_caps, state
-from .config import CONFIG_DIR, CONTROL_PLANE_ENV_VARS
+from .config import CONTROL_PLANE_ENV_VARS
 from .pricing import OPERATOR_TABLE, PricingSource
 from .privsep import agent_child_kwargs
 from .providers import declared_env_names, declared_token_names, other_token_names, read_declarations
@@ -309,7 +310,10 @@ class _ChildProcessRunner:
         `{}` when there are none or the runner has no config dir (a ping)."""
         cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
             else getattr(self, "_config_dir", None)
-        return read_declarations(Path(cfg or CONFIG_DIR))
+        # The module attribute, read at call time: a test (or an entry point)
+        # that repoints `config.CONFIG_DIR` repoints this read too.
+        from . import config as engine_config
+        return read_declarations(Path(cfg or engine_config.CONFIG_DIR))
 
     @staticmethod
     def _declared_secret_map(names, env: dict) -> dict[str, str]:
@@ -785,6 +789,12 @@ class PiRunner(_ChildProcessRunner):
         if no_tools:
             cmd += ["--no-tools"]
         env = self._child_env(extra_env)
+        # E.3: a pi hat sees only the token its own model's provider declares;
+        # every declared token's value is still scrubbed from what it writes.
+        decls = self._declarations()
+        self._extra_secrets = self._declared_secret_map(declared_token_names(decls), env)
+        for name in other_token_names(decls, model):
+            env.pop(name, None)
         return await self._run_child(cmd, env, prompt, transcript,
                                      IterationResult(), timeout_s,
                                      startup_timeout_s, model=model,
@@ -953,7 +963,9 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             decls = self._declarations()
             declared = declared_token_names(decls)
             self._extra_secrets = self._declared_secret_map(declared, env)
-            for name in declared:
+            # ... nor the codex gateway's default token, which the wrapper
+            # would strip before spawning the CLI anyway.
+            for name in declared | {codex_harness.TOKEN_ENV}:
                 env.pop(name, None)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
@@ -1327,6 +1339,12 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 self._declared_secret_map(other_token_names(decls, model), env))
             for name in other_token_names(decls, model):
                 env.pop(name, None)
+            # ... and what the wrapper strips before it spawns `codex` (the
+            # Claude OAuth token, other routing variables, the gateway
+            # defaults when the provider declares its own names) never reaches
+            # the wrapper process either.
+            codex_harness.strip_for_codex(env, base_env or codex_harness.BASE_URL_ENV,
+                                          token_env or codex_harness.TOKEN_ENV)
             env.update(header_values)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root

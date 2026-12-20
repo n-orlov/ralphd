@@ -2233,9 +2233,14 @@ claude-code gateway routing (`ANTHROPIC_*` credentials and routing,
 `_ChildProcessRunner._child_env` strips for every harness are already gone. It
 keeps `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL` (or the declared
 `base_url_env` / `token_env` the runner put in `wrapper.json`), and sets
-`CODEX_HOME` to the scratch directory. The runner removes any token another
-provider declares from the codex child's environment, and every declared token
-from a claude-code child's.
+`CODEX_HOME` to the scratch directory; when the provider declares its own names
+the gateway defaults are another route's and are removed too
+(`strip_for_codex`). The runner applies the same `strip_for_codex` to the
+wrapper's own environment before spawning it, so the wrapper process never holds
+`CLAUDE_CODE_OAUTH_TOKEN` or another stripped variable either, and removes any
+token another provider declares from the codex and pi children's environments,
+and every declared token (and `AWS_BEARER_TOKEN_BEDROCK`) from a claude-code
+child's.
 
 When `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` (or a declared
 variable) is absent the wrapper

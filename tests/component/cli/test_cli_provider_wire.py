@@ -91,6 +91,9 @@ def test_a_profile_without_a_declaration_resolves_as_before(tmp_path):
     ({"base_url_env": "RALPHD_ANYTHING"}, "is a name ralphd reserves"),
     ({"token_env": "CLAUDE_CODE_OAUTH_TOKEN"}, "is a name ralphd reserves"),
     ({"base_url_env": "PATH"}, "'PATH' is a name ralphd reserves"),
+    # a `$` anchor alone would let a trailing newline through
+    ({"token_env": "EXAMPLE_CRED\n"}, "token_env: 'EXAMPLE_CRED\\n' is not a valid"),
+    ({"base_url_env": "EXAMPLE_ENDPOINT\n"}, "base_url_env: 'EXAMPLE_ENDPOINT\\n' is not"),
 ])
 def test_an_invalid_declaration_is_refused_naming_the_provider(tmp_path, provider, message):
     with pytest.raises(llm_profiles.ProfileError) as exc:
@@ -259,6 +262,17 @@ def test_a_missing_declared_setting_is_refused_with_no_ping_too(ctl):
     res = ctl.run("llm", "test", "example", "--no-ping")
     assert res.returncode == 1
     assert "EXAMPLE_CRED is not set" in res.stderr
+
+
+def test_a_declared_name_with_a_trailing_newline_is_refused_by_llm_test(ctl):
+    # even with a profile env key spelled exactly like the invalid name
+    doc = _profile({**DECL, "token_env": "EXAMPLE_CRED\n"})
+    doc["env"]["EXAMPLE_CRED\n"] = "example-bearer-FOR-TESTS-ONLY-0001"
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 1
+    assert "token_env: 'EXAMPLE_CRED\\n' is not a valid environment variable name" in res.stderr
+    assert _ping_runs(ctl) == []
 
 
 def test_an_undeclared_codex_ref_needs_no_profile_env_as_before(ctl):

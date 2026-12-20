@@ -324,19 +324,31 @@ def configure(cfg: dict) -> None:
     _names["token"] = cfg.get("token_env") or TOKEN_ENV
 
 
-def scrub_environ(env: Any) -> list[str]:
-    """Remove from `env` (in place) what the `codex` child must not inherit.
-    Returns the removed names, sorted. The declared endpoint and token
-    variables are kept as well as the defaults."""
-    kept = KEPT_ENV | {_names["base"], _names["token"]}
+def strip_for_codex(env: Any, base_name: str = BASE_URL_ENV,
+                    token_name: str = TOKEN_ENV) -> list[str]:
+    """Remove from `env` (in place) what a `codex` call routed through the
+    endpoint variable `base_name` and the token variable `token_name` must
+    not inherit: the strip rules above, and the gateway defaults
+    (`BASE_URL_ENV`/`TOKEN_ENV`) when the call's provider declares other
+    names (E.3) -- they hold another route's endpoint and token. Returns the
+    removed names, sorted. Pure: the engine's `CodexRunner` applies it to the
+    wrapper's own environment before spawning it, the wrapper again (through
+    `scrub_environ`) before it spawns `codex`."""
+    kept = {base_name, token_name}
     removed = []
     for name in list(env):
         if name in kept:
             continue
-        if name in STRIPPED_ENV or name.startswith(STRIPPED_ENV_PREFIXES):
+        if name in STRIPPED_ENV or name in KEPT_ENV or name.startswith(STRIPPED_ENV_PREFIXES):
             del env[name]
             removed.append(name)
     return sorted(removed)
+
+
+def scrub_environ(env: Any) -> list[str]:
+    """Remove from `env` (in place) what the `codex` child must not inherit
+    (`strip_for_codex` under the names this call uses, `configure`)."""
+    return strip_for_codex(env, _names["base"], _names["token"])
 
 
 HEADER_ENV_PREFIX = "RALPHD_CODEX_HEADER_"

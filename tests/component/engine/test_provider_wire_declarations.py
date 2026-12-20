@@ -39,6 +39,7 @@ EXAMPLE_TOKEN_ENV = "EXAMPLE_CRED"
 OTHER_TOKEN_ENV = "OTHER_CRED"
 EXAMPLE_TOKEN = "example-bearer-FOR-TESTS-ONLY-0001"
 OTHER_TOKEN = "other-bearer-FOR-TESTS-ONLY-0002"
+OAUTH_TOKEN = "oauth-FOR-TESTS-ONLY-0004"
 DECLS = {
     "example": {"wire": "openai-responses", "baseUrlEnv": EXAMPLE_BASE_ENV,
                 "tokenEnv": EXAMPLE_TOKEN_ENV},
@@ -143,6 +144,7 @@ def test_malformed_persisted_declarations_are_dropped(tmp_path):
     _wiring(tmp_path, decls={"ok": {"wire": "openai-responses"},
                              "bad-wire": {"wire": "chat"},
                              "bad-name": {"tokenEnv": "not a name"},
+                             "newline-name": {"tokenEnv": "EXAMPLE_CRED\n"},
                              "not-a-dict": "x"})
     assert providers.read_declarations(tmp_path) == {"ok": {"wire": "openai-responses"}}
 
@@ -329,10 +331,65 @@ def test_a_claude_code_hat_sees_no_declared_token(tmp_path, monkeypatch):
     assert set(seen["secrets"]) == {EXAMPLE_TOKEN, OTHER_TOKEN}
 
 
+def _spy_codex_wrapper_env(monkeypatch) -> dict:
+    """Record the environment `CodexRunner` hands the wrapper process (the
+    subprocess boundary), then run the wrapper as usual."""
+    spawned: dict = {}
+    real = CodexRunner._run_child
+
+    async def spy(self, cmd, env, *a, **kw):
+        spawned["env"] = dict(env)
+        return await real(self, cmd, env, *a, **kw)
+
+    monkeypatch.setattr(CodexRunner, "_run_child", spy)
+    return spawned
+
+
+def test_the_codex_wrapper_process_starts_without_another_routes_credentials(
+        tmp_path, monkeypatch):
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OAUTH_TOKEN)
+    monkeypatch.setenv(OTHER_TOKEN_ENV, OTHER_TOKEN)
+    # the gateway defaults are another route's once the provider declares names
+    monkeypatch.setenv("AIGW_OPENAI_BASE_URL", BASE_URL)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "gateway-bearer-FOR-TESTS-ONLY-0005")
+    spawned = _spy_codex_wrapper_env(monkeypatch)
+    _, result, obs, _ = _run_codex(tmp_path, _wiring(tmp_path / "cfg"))
+    assert not result.error_message, result.error_message
+    for env in (spawned["env"], obs["env"]):
+        assert env[EXAMPLE_TOKEN_ENV] == EXAMPLE_TOKEN
+        assert env[EXAMPLE_BASE_ENV] == BASE_URL
+        for name in ("CLAUDE_CODE_OAUTH_TOKEN", OTHER_TOKEN_ENV, "AWS_BEARER_TOKEN_BEDROCK",
+                     "AIGW_OPENAI_BASE_URL"):
+            assert name not in env
+        dumped = json.dumps(env)
+        assert OAUTH_TOKEN not in dumped and OTHER_TOKEN not in dumped
+
+
+def test_an_undeclared_codex_route_keeps_the_gateway_defaults_at_the_boundary(
+        tmp_path, monkeypatch):
+    _setup(monkeypatch, tmp_path, base=None, token=None)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OAUTH_TOKEN)
+    monkeypatch.setenv("AIGW_OPENAI_BASE_URL", BASE_URL)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", EXAMPLE_TOKEN)
+    monkeypatch.setenv(OTHER_TOKEN_ENV, OTHER_TOKEN)
+    spawned = _spy_codex_wrapper_env(monkeypatch)
+    _, result, _, _ = _run_codex(tmp_path, _wiring(tmp_path / "cfg"),
+                                 model="aigw-openai/openai.gpt-6.1-sol")
+    assert not result.error_message, result.error_message
+    env = spawned["env"]
+    assert env["AWS_BEARER_TOKEN_BEDROCK"] == EXAMPLE_TOKEN
+    assert env["AIGW_OPENAI_BASE_URL"] == BASE_URL
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and OTHER_TOKEN_ENV not in env
+
+
 def test_each_harness_keeps_its_token_out_of_the_other_in_one_job(tmp_path, monkeypatch):
     _setup(monkeypatch, tmp_path)
     monkeypatch.setenv(OTHER_TOKEN_ENV, OTHER_TOKEN)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OAUTH_TOKEN)
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "gateway-bearer-FOR-TESTS-ONLY-0005")
     cfg_dir = _wiring(tmp_path / "cfg")
+    spawned = _spy_codex_wrapper_env(monkeypatch)
     _, _, codex_obs, _ = _run_codex(tmp_path, cfg_dir)
     seen: dict = {}
 
@@ -345,8 +402,57 @@ def test_each_harness_keeps_its_token_out_of_the_other_in_one_job(tmp_path, monk
     (tmp_path / "ws2").mkdir()
     asyncio.run(ClaudeCodeRunner(tmp_path / "ws2", config_dir=cfg_dir).run(
         "p", tmp_path / "cc.jsonl", model="anthropic/claude-sonnet-5", timeout_s=60))
-    assert EXAMPLE_TOKEN_ENV in codex_obs["env"] and OTHER_TOKEN_ENV not in codex_obs["env"]
+    # the codex side: its own declared token, no other provider's, no Claude OAuth
+    # token -- neither in the wrapper process nor in the codex CLI it spawns
+    for env in (spawned["env"], codex_obs["env"]):
+        assert env[EXAMPLE_TOKEN_ENV] == EXAMPLE_TOKEN
+        assert OTHER_TOKEN_ENV not in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        assert OAUTH_TOKEN not in json.dumps(env)
+    # the claude-code side: its OAuth token, no declared token, no codex gateway token
+    assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == OAUTH_TOKEN
     assert EXAMPLE_TOKEN_ENV not in seen["env"] and OTHER_TOKEN_ENV not in seen["env"]
+    assert "AWS_BEARER_TOKEN_BEDROCK" not in seen["env"]
+    assert EXAMPLE_TOKEN not in json.dumps(seen["env"])
+
+
+def _pi_env(tmp_path: Path, monkeypatch, model: str) -> dict:
+    """The environment `PiRunner` hands the `pi` process for `model`, the run's
+    wiring under the engine's config dir (`PiRunner` takes no config dir)."""
+    monkeypatch.setattr(engine_config, "CONFIG_DIR", _wiring(tmp_path / "cfg"))
+    seen: dict = {}
+
+    async def fake_run_child(self, cmd, env, *a, **kw):
+        seen["env"] = dict(env)
+        seen["secrets"] = dict(self._extra_secrets)
+        return IterationResult()
+
+    monkeypatch.setattr(runner_mod.PiRunner, "_run_child", fake_run_child)
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    asyncio.run(runner_mod.PiRunner(tmp_path / "ws").run(
+        "p", tmp_path / "pi.jsonl", model=model, timeout_s=60))
+    return seen
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "unlisted/model-z"])
+def test_a_pi_hat_serving_an_unrelated_provider_sees_no_declared_token(
+        tmp_path, monkeypatch, model):
+    monkeypatch.setenv(EXAMPLE_TOKEN_ENV, EXAMPLE_TOKEN)
+    monkeypatch.setenv(OTHER_TOKEN_ENV, OTHER_TOKEN)
+    seen = _pi_env(tmp_path, monkeypatch, model)
+    assert EXAMPLE_TOKEN_ENV not in seen["env"] and OTHER_TOKEN_ENV not in seen["env"]
+    assert EXAMPLE_TOKEN not in json.dumps(seen["env"])
+    assert OTHER_TOKEN not in json.dumps(seen["env"])
+    # ... and both values are still scrubbed from what the runner writes
+    assert set(seen["secrets"]) == {EXAMPLE_TOKEN, OTHER_TOKEN}
+
+
+def test_a_pi_hat_sees_only_its_own_providers_declared_token(tmp_path, monkeypatch):
+    monkeypatch.setenv(EXAMPLE_TOKEN_ENV, EXAMPLE_TOKEN)
+    monkeypatch.setenv(OTHER_TOKEN_ENV, OTHER_TOKEN)
+    seen = _pi_env(tmp_path, monkeypatch, EXAMPLE_REF)
+    assert seen["env"][EXAMPLE_TOKEN_ENV] == EXAMPLE_TOKEN
+    assert OTHER_TOKEN_ENV not in seen["env"]
+    assert OTHER_TOKEN not in json.dumps(seen["env"])
 
 
 # -- the declared-setting preflight a run and `llm test` share ----------------

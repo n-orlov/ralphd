@@ -620,7 +620,8 @@ pi:
   them through its environment scrub, and when either is missing it does not start
   `codex` (`codex_gateway_not_configured`, naming the declared variable).
 - Each name must be a valid environment variable name (letters, digits and `_`, not
-  starting with a digit), the two must differ, and neither may be a name ralphd
+  starting with a digit, the whole string: a trailing newline or space is refused),
+  the two must differ, and neither may be a name ralphd
   reserves (`RALPHD_*`, `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and the like). A
   declaration that breaks a rule is a `ProfileError` naming the provider.
 - The three keys are ralphd's: they are removed from the `models.json` pi reads. They
@@ -629,10 +630,14 @@ pi:
   after it, the engine's route check and `llm test` all route from the one record.
   A profile with none of them writes no `providers` key.
 - The declared token's value is masked wherever the engine redacts, whatever its
-  variable is called (the redactor's name pattern need not match), and neither the
-  codex nor the claude-code hat's child environment holds a token a provider
-  declares for another provider: a codex hat keeps only its own provider's, a
-  claude-code hat none.
+  variable is called (the redactor's name pattern need not match), and no hat's
+  child environment holds a token a provider declares for another provider: a codex
+  or pi hat keeps only its own provider's, a claude-code hat none. This holds from
+  the process the engine spawns, not only from the CLI it runs: the codex wrapper
+  starts without `CLAUDE_CODE_OAUTH_TOKEN` or the rest of what it strips, and, on a
+  provider that declares its own names, without `AIGW_OPENAI_BASE_URL` and
+  `AWS_BEARER_TOKEN_BEDROCK`; the claude-code wrapper starts without
+  `AWS_BEARER_TOKEN_BEDROCK`.
 - A codex hat whose provider declares `base_url_env` or `token_env` is refused at
   start (and on every resume) when that variable is not set in the engine's
   environment, naming it, so the run never dispatches a hat its wrapper would refuse.

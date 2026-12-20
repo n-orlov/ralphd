@@ -41,7 +41,6 @@ import re
 import threading
 from pathlib import Path
 
-from .config import CONFIG_DIR
 from .llm import current_env
 from .providers import declared_token_names, read_declarations
 
@@ -160,7 +159,8 @@ def build_redaction_map(home: Path | None = None,
     """
     home = home or _home()
     out: dict[str, str] = {}
-    declared = declared_token_names(read_declarations(config_dir or CONFIG_DIR))
+    from . import config as engine_config  # read at call time (repointable)
+    declared = declared_token_names(read_declarations(config_dir or engine_config.CONFIG_DIR))
     _from_env(dict(os.environ), "env:", out, declared)
     _from_env(current_env(), "env:", out, declared)
     creds_dir = home / ".creds"
