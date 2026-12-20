@@ -76,10 +76,10 @@ def recorder(monkeypatch):
     parks: list[str | None] = []
     real_write = state_mod.atomic_write_json
 
-    def recording_write(path, obj):
+    def recording_write(path, obj, **kw):
         if Path(path).name == "status.json" and isinstance(obj, dict):
             writes.append(obj.get("state"))
-        return real_write(path, obj)
+        return real_write(path, obj, **kw)
 
     monkeypatch.setattr(state_mod, "atomic_write_json", recording_write)
     if hasattr(loop_mod, "atomic_write_json"):

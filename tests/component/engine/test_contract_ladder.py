@@ -55,7 +55,6 @@ from pathlib import Path
 import pytest
 
 from ralphd.engine import contract_enforcement, findings, petitions, state, transitions
-from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
@@ -2075,10 +2074,10 @@ def _replace_gate_sidecar_as_the_engine_writes_it(monkeypatch, sup, replacement)
     write = findings.write_findings_json
     swaps: list[int] = []
 
-    def write_then_replace(target, items):
-        write(target, items)
+    def write_then_replace(target, items, **kw):
+        write(target, items, **kw)
         if target == path:
-            write(target, replacement)
+            write(target, replacement, **kw)
             swaps.append(1)
 
     monkeypatch.setattr(findings, "write_findings_json", write_then_replace)
@@ -2189,12 +2188,12 @@ def test_a_final_gate_reask_after_a_replaced_sidecar_is_repaired_by_the_next_unc
     write = findings.write_findings_json
     writes: list[int] = []
 
-    def replace_the_first_write(target, items):
-        write(target, items)
+    def replace_the_first_write(target, items, **kw):
+        write(target, items, **kw)
         if target == path:
             writes.append(1)
             if len(writes) == 1:
-                write(target, [_gate_finding(cured_when="substituted")])
+                write(target, [_gate_finding(cured_when="substituted")], **kw)
 
     monkeypatch.setattr(findings, "write_findings_json", replace_the_first_write)
 
@@ -2562,12 +2561,12 @@ def _replace_the_first_writes(monkeypatch, sup, substitute, count):
     write = findings.write_findings_json
     writes: list[int] = []
 
-    def write_then_replace(target, items):
-        write(target, items)
+    def write_then_replace(target, items, **kw):
+        write(target, items, **kw)
         if target == path:
             writes.append(1)
             if len(writes) <= count:
-                write(target, substitute)
+                write(target, substitute, **kw)
 
     monkeypatch.setattr(findings, "write_findings_json", write_then_replace)
     return writes

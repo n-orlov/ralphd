@@ -689,7 +689,8 @@ def write_run_record(run: "state.RunDir", *, run_id: str,
     record = build_run_record(run, run_id=run_id, max_approaches=max_approaches,
                               config_root=config_root)
     run.artifacts_dir.mkdir(parents=True, exist_ok=True)
-    state.atomic_write_json(run.artifacts_dir / RUN_RECORD_JSON_FILE, record)
+    state.atomic_write_json(run.artifacts_dir / RUN_RECORD_JSON_FILE, record,
+                            any_depth=True)
     state.atomic_write(run.artifacts_dir / RUN_RECORD_MD_FILE,
                        render_run_record_markdown(record))
     return record
