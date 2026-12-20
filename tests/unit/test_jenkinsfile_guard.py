@@ -1706,8 +1706,12 @@ def workspace_and_history_problems(jf: str, images_jf: str, mutation_jf: str) ->
     if not clean:
         problems.append("the images job has no cleanJobWorkspace")
     else:
-        if "deleteDir()" not in clean or "pwd(tmp: true)" not in clean:
-            problems.append("cleanJobWorkspace removes neither the workspace nor its @tmp")
+        tmp_open = re.search(r"\bdir\(pwd\(tmp: true\)\) \{", clean)
+        tmp_scope = clean[tmp_open.start():_close_of(clean, tmp_open.end() - 1) + 1] if tmp_open else ""
+        if "deleteDir()" not in tmp_scope:
+            problems.append("cleanJobWorkspace does not delete its workspace's @tmp (no deleteDir() in dir(pwd(tmp: true)))")
+        if "deleteDir()" not in clean.replace(tmp_scope, "", 1):
+            problems.append("cleanJobWorkspace does not delete its own workspace (no deleteDir() outside the @tmp block)")
         if re.search(r"\bdir\((?!pwd\(tmp: true\))", clean) or "rm -rf" in clean or "deleteDir(" in clean.replace("deleteDir()", ""):
             problems.append("cleanJobWorkspace removes something other than its own workspace and @tmp")
         if "FlowInterruptedException" not in clean:
@@ -1743,6 +1747,11 @@ def test_the_images_job_cleans_its_workspace_and_every_job_bounds_its_history():
     ("cleanup-not-in-finally", "images", "    } finally {\n      cleanJobWorkspace()\n    }\n  }\n}",
      "    }\n    cleanJobWorkspace()\n  }\n}"),
     ("tmp-kept", "images", "    dir(pwd(tmp: true)) {\n      deleteDir()\n    }\n", ""),
+    ("tmp-delete-dropped", "images", "    dir(pwd(tmp: true)) {\n      deleteDir()\n    }\n",
+     "    dir(pwd(tmp: true)) {\n    }\n"),
+    ("workspace-kept", "images", "    deleteDir()\n    dir(pwd(tmp: true)) {\n", "    dir(pwd(tmp: true)) {\n"),
+    ("workspace-delete-moved-into-tmp", "images", "    deleteDir()\n    dir(pwd(tmp: true)) {\n      deleteDir()\n",
+     "    dir(pwd(tmp: true)) {\n      deleteDir()\n      deleteDir()\n"),
     ("deletes-the-parent", "images", "    dir(pwd(tmp: true)) {\n", "    dir('..') {\n"),
     ("cleanup-abort-swallowed", "images",
      "== 'FlowInterruptedException') {\n      throw err\n    }\n    echo 'workspace cleanup",
