@@ -65,9 +65,10 @@ os.execv(real, [real, *argv])
 
 class FakeEndpoint:
     """A minimal OpenAI-compatible `/v1/chat/completions` that streams one reply, and
-    records the request bodies it received."""
+    records the request bodies it received. With `reject_developer`, it answers a request
+    carrying a `developer`-role message with the 400 a gateway that lacks the role returns."""
 
-    def __init__(self) -> None:
+    def __init__(self, reject_developer: bool = False) -> None:
         self.requests: list[dict] = []
         endpoint = self
 
@@ -77,7 +78,17 @@ class FakeEndpoint:
 
             def do_POST(self):  # noqa: N802
                 body = self.rfile.read(int(self.headers.get("content-length") or 0))
-                endpoint.requests.append({"path": self.path, "body": json.loads(body or b"{}")})
+                doc = json.loads(body or b"{}")
+                endpoint.requests.append({"path": self.path, "body": doc})
+                if reject_developer and any(
+                        m.get("role") == "developer" for m in doc.get("messages", [])):
+                    self.send_response(400)
+                    self.send_header("content-type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": {
+                        "message": "unsupported role: developer",
+                        "type": "invalid_request_error"}}).encode())
+                    return
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
@@ -197,3 +208,74 @@ def test_a_pi_profile_pings_in_the_real_image_with_a_writable_auth_json(
     assert agent_dir.uid == 1000 and agent_dir.mode & 0o200
     assert auth.uid == 1000 and auth.mode & 0o200
     assert models.uid == 1000 and models.mode & 0o200  # a copy, not a read-only mount
+
+
+def _roles(endpoint: FakeEndpoint) -> list[str]:
+    return [m["role"] for r in endpoint.requests for m in r["body"].get("messages", [])]
+
+
+def _ping_reasoning_model(work_root, gateway_ip, image, monkeypatch, capsys, *, compat):
+    """`ralphctl llm test` of a pi profile whose one model has reasoning enabled, against a
+    fake endpoint that rejects the `developer` role. Returns (result, verdict, endpoint)."""
+    tag = "compat" if compat else "plain"
+    registry = work_root / f"registry-{tag}"
+    tmp = work_root / f"llm-test-tmp-{tag}"
+    tmp.mkdir()
+    shim = work_root / f"keep-docker-{tag}"
+    shim.write_text(KEEP_SHIM)
+    shim.chmod(0o755)
+    keep_name = f"e2e-llmtest-{uuid.uuid4().hex[:8]}"
+    model = {"id": "fake-m", "name": "fake-m", "reasoning": True, "input": ["text"],
+             "contextWindow": 32000, "maxTokens": 2000,
+             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}
+    if compat:
+        model["compat"] = {"supportsDeveloperRole": False}
+    with FakeEndpoint(reject_developer=True) as endpoint:
+        profiles = registry / "llm-profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        # pi sends the `developer` role to reasoning models of the `openai` provider by default
+        (profiles / "e2e-dev.yaml").write_text(yaml.safe_dump({
+            "description": "fake endpoint without the developer role",
+            "model": "openai/fake-m",
+            "pi": {"providers": {"openai": {
+                "baseUrl": f"http://{gateway_ip}:{endpoint.port}/v1",
+                "api": "openai-completions", "apiKey": "fake-key-0123456789",
+                "models": [model]}}},
+        }))
+        env = {
+            **os.environ,
+            "RALPHD_REGISTRY": str(registry),
+            "RALPHD_DOCKER": str(WRAPPER),
+            "RALPHD_REAL_DOCKER": str(shim),
+            "RALPHD_HOSTPATH_MAP": json.dumps(
+                {str(REPO): os.environ.get("RALPHD_HOST_WORKSPACE", str(REPO))}),
+            "KEEP_REAL_DOCKER": REAL_DOCKER,
+            "KEEP_NAME": keep_name,
+            "KEEP_RUN_LABEL": RALPHD_RUN_ID,
+        }
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp))
+        try:
+            res = call_ralphctl_in_process(
+                ["--json", "llm", "test", "e2e-dev", "--image", image], env=env, capsys=capsys)
+        finally:
+            _docker("rm", "-f", keep_name)
+        (verdict,) = json.loads(res.stdout)
+        return res, verdict, endpoint
+
+
+def test_a_reasoning_model_pings_through_a_gateway_without_the_developer_role_only_with_compat(
+        work_root, gateway_ip, real_pi_image, monkeypatch, capsys):
+    # without `compat`, pi 1.10.0 sends the system prompt of a reasoning model as `developer`
+    # and the endpoint refuses it: the ping fails, and the rejected message was recorded
+    res, verdict, endpoint = _ping_reasoning_model(
+        work_root, gateway_ip, real_pi_image, monkeypatch, capsys, compat=False)
+    assert res.returncode != 0 and verdict["ok"] is False, verdict
+    assert "developer" in _roles(endpoint)
+    # with `compat: {supportsDeveloperRole: false}` on the model, the same prompt goes out as
+    # `system`: the ping passes and the endpoint never saw a `developer` message
+    res, verdict, endpoint = _ping_reasoning_model(
+        work_root, gateway_ip, real_pi_image, monkeypatch, capsys, compat=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert verdict["ok"] is True, verdict
+    roles = _roles(endpoint)
+    assert "system" in roles and "developer" not in roles

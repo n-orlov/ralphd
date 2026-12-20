@@ -265,6 +265,35 @@ fronts. Key rotation mid-run: re-resolve the profile on the host (`ralphctl
 llm show gateway` prints it redacted) and push the fresh key with
 `PUT /config/llm`.
 
+### OpenAI-compatible gateways without the `developer` role
+
+pi 1.10.0 (the version the image pins as `PI_VERSION`) sends the system prompt of a
+**reasoning** model over an `openai-completions` provider with the `developer` role instead
+of `system`. It does so by default for the `openai` provider and for a base URL on
+`api.openai.com`; many OpenAI-compatible gateways reject that role with a 400. Declare it
+per model with pi's own `compat` block, and pi sends `system` instead:
+
+```yaml
+description: OpenAI-compatible gateway that has no developer role
+model: acme-gw/reasoner
+pi:
+  providers:
+    acme-gw:
+      baseUrl: https://llm.example.invalid/v1
+      api: openai-completions
+      apiKey: ${env:ACME_GW_KEY}
+      models:
+        - id: reasoner
+          name: Reasoner
+          reasoning: true
+          compat:
+            supportsDeveloperRole: false   # send `system`, never `developer`
+```
+
+`compat` is passed through to pi unchanged (`pi.providers` is merged verbatim), and a
+model's value overrides the provider's own. `ralphctl llm test <profile>` pings the model
+through the same path a run uses, so it shows the rejection before a run does.
+
 ### Worked cross-family example: one gateway, two model families, one bearer token
 
 `pi.providers` is a map, so nothing above is limited to one provider per profile.
