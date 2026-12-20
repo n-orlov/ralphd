@@ -8862,7 +8862,21 @@ served by the artifact raw route (sniffed images only; a file that is not one
 falls back to its text). With no artifact base (a dialog that is not an
 artifact) a relative link or image shows as literal text. `HUB_CSP` is
 unchanged (`script-src 'self'`, no `'unsafe-inline'`) and the package gains no
-runtime dependency. `ralphctl artifacts <id> show`
+runtime dependency.
+
+**JSON previews (v0.43 requirement D.1).** A `.json` preview (`kind: json`)
+is parsed with `JSON.parse` and shown as a pretty-printed tree of `<span>`s
+(`renderJsonPreview` in `web/app.js`): `json-key`, `json-string`,
+`json-number`, `json-bool` and `json-null` tokens are text nodes inside spans,
+coloured by the `--json-*` variables in `web/style.css` (a light palette, and a
+dark one under `prefers-color-scheme: dark`; the tree paints its own
+background so either palette stays legible). A `.jsonl` preview does the same
+one record per line; a line that does not parse is kept raw behind a
+`(not valid JSON)` marker. The preview stays the raw `<pre>` text, with no
+error dialog, when the server truncated it (the `truncationNotice` stays), when
+the file is larger than 256 KiB, when the JSON is invalid (or a `.jsonl` has no
+record), and when the tree is too deep to build. No agent text reaches
+`innerHTML` here either. `ralphctl artifacts <id> show`
 prints the same capped view, naming the cap when it applied; `pull` copies
 whole files.
 

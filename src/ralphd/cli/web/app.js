@@ -1121,6 +1121,7 @@ const ARTIFACT_PAGE_LIMIT = 200;
 const ARTIFACT_KIND_DIR = "dir";
 const ARTIFACT_KIND_HTML = "html";
 const ARTIFACT_KIND_MARKDOWN = "markdown";
+const ARTIFACT_KIND_JSON = "json";
 
 function artifactDownloadPath(runId, path) {
   return hubURL(`/api/runs/${encodeURIComponent(runId)}/artifacts-download/` +
@@ -1160,7 +1161,11 @@ function artifactPreviewNodes(runId, entry, view, openPath) {
       nodes.push(...renderMarkdown(view.content, {
         runId, base: slash < 0 ? "" : path.slice(0, slash), open: openPath }));
     } else {
-      nodes.push(h("pre", { class: "artifact-preview-text" }, [view.content]));
+      const tree = entry.kind === ARTIFACT_KIND_JSON
+        ? renderJsonPreview(view.content, {
+            jsonl: /\.jsonl$/i.test(path), truncated: !!view.truncated, bytes: view.bytes })
+        : null;
+      nodes.push(tree || h("pre", { class: "artifact-preview-text" }, [view.content]));
     }
     return nodes;
   }
@@ -1612,13 +1617,100 @@ function renderMarkdown(text, ctx) {
   return nodes;
 }
 
+// ---- JSON / JSONL preview (D.1)
+//
+// A `.json` artifact is parsed with `JSON.parse` and shown as a pretty-printed
+// tree of `<span>`s whose class names the token (`json-key`, `json-string`,
+// `json-number`, `json-bool`, `json-null`); structure characters are plain text
+// nodes. Every string comes from the parsed value and is placed as a text
+// node, so agent text never reaches an HTML-injection API. `.jsonl` does the
+// same one record per line; a line that does not parse is kept raw behind a
+// `json-invalid-marker`. A preview the server truncated, one larger than
+// `JSON_VIEW_MAX_BYTES`, invalid JSON and a tree too deep to build all return
+// null: the caller then shows the raw `<pre>` and nothing else (no dialog).
+const JSON_VIEW_MAX_BYTES = 256 * 1024;
+const JSON_INVALID_MARKER = "(not valid JSON)";
+
+function jsonToken(cls, text) {
+  return h("span", { class: "json-" + cls }, [text]);
+}
+
+function jsonTreeParts(value, depth, out) {
+  if (value === null) { out.push(jsonToken("null", "null")); return; }
+  if (typeof value === "string") { out.push(jsonToken("string", JSON.stringify(value))); return; }
+  if (typeof value === "number") { out.push(jsonToken("number", JSON.stringify(value))); return; }
+  if (typeof value === "boolean") { out.push(jsonToken("bool", String(value))); return; }
+  const pad = "  ".repeat(depth + 1);
+  const close = "  ".repeat(depth);
+  if (Array.isArray(value)) {
+    if (!value.length) { out.push("[]"); return; }
+    out.push("[\n");
+    value.forEach((item, i) => {
+      out.push(pad);
+      jsonTreeParts(item, depth + 1, out);
+      out.push(i < value.length - 1 ? ",\n" : "\n");
+    });
+    out.push(close + "]");
+    return;
+  }
+  const keys = Object.keys(value);
+  if (!keys.length) { out.push("{}"); return; }
+  out.push("{\n");
+  keys.forEach((k, i) => {
+    out.push(pad);
+    out.push(jsonToken("key", JSON.stringify(k)));
+    out.push(": ");
+    jsonTreeParts(value[k], depth + 1, out);
+    out.push(i < keys.length - 1 ? ",\n" : "\n");
+  });
+  out.push(close + "}");
+}
+
+function jsonValueNode(value, cls) {
+  const parts = [];
+  jsonTreeParts(value, 0, parts);
+  return h("pre", { class: cls }, parts);
+}
+
+// `opts` = `{ jsonl, truncated, bytes }`. Returns one node, or null to stay raw.
+function renderJsonPreview(text, opts) {
+  const o = opts || {};
+  const body = String(text == null ? "" : text);
+  const size = Math.max(Number(o.bytes) || 0, new TextEncoder().encode(body).length);
+  if (o.truncated || size > JSON_VIEW_MAX_BYTES) return null;
+  try {
+    if (!o.jsonl) {
+      return jsonValueNode(JSON.parse(body), "artifact-preview-json json-tree");
+    }
+    const records = [];
+    for (const line of body.split("\n")) {
+      const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (!raw.trim()) continue;
+      let value;
+      try { value = JSON.parse(raw); } catch (e) {
+        records.push(h("div", { class: "json-record json-record-invalid" }, [
+          h("span", { class: "json-invalid-marker" }, [JSON_INVALID_MARKER]),
+          h("pre", { class: "json-raw-line" }, [raw])]));
+        continue;
+      }
+      records.push(h("div", { class: "json-record" }, [jsonValueNode(value, "json-line")]));
+    }
+    if (!records.length) return null;
+    return h("div", { class: "artifact-preview-json json-tree json-lines" }, records);
+  } catch (e) {
+    // invalid JSON, or nesting deep enough to overflow the builder: stay raw
+    return null;
+  }
+}
+
 // A relative link in a previewed artifact: the target's `kind` is the
 // listing's own extension rule (`state._ARTIFACT_EXT_KINDS`), restated here
 // only for the two kinds the preview treats differently.
 function artifactEntryFor(path) {
   const name = String(path).split("/").pop();
   const kind = /\.(md|markdown)$/i.test(name) ? ARTIFACT_KIND_MARKDOWN :
-    /\.html?$/i.test(name) ? ARTIFACT_KIND_HTML : "text";
+    /\.html?$/i.test(name) ? ARTIFACT_KIND_HTML :
+    /\.jsonl?$/i.test(name) ? ARTIFACT_KIND_JSON : "text";
   return { path, name, kind };
 }
 

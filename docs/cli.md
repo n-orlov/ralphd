@@ -4901,7 +4901,10 @@ JSON endpoints served under `/api/`:
   renders as an allowlisted DOM built by the page's own renderer, never as
   injected HTML: relative links open the target artifact, relative images load
   through the raw route, and raw HTML, other schemes and paths outside the
-  artifacts root show as text; see SPEC.md §12 "Markdown previews").
+  artifacts root show as text; see SPEC.md §12 "Markdown previews"; a
+  `.json` file renders as a coloured token tree and a `.jsonl` file one tree
+  per line, staying raw when truncated, over 256 KiB or invalid; see "JSON
+  previews").
 - `GET /api/runs/<id>/artifacts?offset=&limit=&q=&dir=&top=` and `GET
   /api/runs/<id>/artifacts/<path>` — what the job left behind in `artifacts/`,
   for the hub's **Artifacts** panel and its dialogs (issue #18.3, #294). The

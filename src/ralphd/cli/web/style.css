@@ -547,6 +547,30 @@ hr.md, .md hr { border: 0; border-top: 1px solid var(--border); }
 .md a { color: var(--accent); }
 img.md, .md img { max-width: 100%; }
 
+/* JSON / JSONL preview tree (D.1): token colours per theme. The tree paints its own background so the
+   dark palette stays legible whatever the page behind it is. */
+.json-tree {
+  --json-bg: #f6f8fa; --json-fg: #24292e; --json-key: #6f42c1; --json-string: #0a7d34;
+  --json-number: #005cc5; --json-bool: #b31d28; --json-null: #6a737d; --json-marker: #b08800;
+}
+@media (prefers-color-scheme: dark) {
+  .json-tree {
+    --json-bg: #0d1117; --json-fg: #c9d1d9; --json-key: #d2a8ff; --json-string: #7ee787;
+    --json-number: #79c0ff; --json-bool: #ff7b72; --json-null: #8b949e; --json-marker: #e3b341;
+  }
+}
+.artifact-browser .json-tree { max-height: 50vh; overflow: auto; background: var(--json-bg); color: var(--json-fg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 0.5rem; margin: 0; }
+pre.json-tree, .json-tree pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.json-tree pre { margin: 0; background: none; }
+.json-tree .json-record + .json-record { margin-top: 0.4rem; padding-top: 0.4rem; border-top: 1px dashed var(--border); }
+.json-key { color: var(--json-key); }
+.json-string { color: var(--json-string); }
+.json-number { color: var(--json-number); }
+.json-bool { color: var(--json-bool); }
+.json-null { color: var(--json-null); }
+.json-invalid-marker { color: var(--json-marker); font-weight: 600; margin-right: 0.5rem; }
+
 /* fault badge (task 026, #18.4) -- the way in to the fault explanation, on a
    failed/aborted run's state pill and on a degraded card's infra-wait block.
    A real <button> (keyboard/Enter/Space from the platform) stripped of its
