@@ -33,7 +33,8 @@ from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.cli.main import (CONTAINER_ABSENT, CONTAINER_EXITED,
-                             CONTAINER_LIVENESS_STATES, CONTAINER_RUNNING,
+                             CONTAINER_LIVENESS_STATES,
+                             CONTAINER_LIVENESS_UNKNOWN, CONTAINER_RUNNING,
                              _container_liveness, _container_running,
                              _dangling_run_entry)
 from tests.covers import covers
@@ -62,8 +63,13 @@ def _stub_docker(monkeypatch, answer: str | None):
     is stubbed alongside `sh` rather than left to the ambient PATH."""
     def fake_sh(cmd, **kw):
         assert "{{.State.Running}}" in cmd, cmd
-        if answer is None:
-            return subprocess.CompletedProcess(cmd, 1, "", "No such object")
+        if answer is None:  # the daemon's whole missing-container answer (E.2)
+            return subprocess.CompletedProcess(
+                cmd, 1, "", f"Error response from daemon: No such object: {cmd[-1]}\n")
+        if answer == "refused":  # a daemon that will not look
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "permission denied while trying to connect to the "
+                "Docker daemon socket at unix:///var/run/docker.sock\n")
         return subprocess.CompletedProcess(cmd, 0, answer + "\n", "")
     monkeypatch.setattr("ralphd.cli.main.sh", fake_sh)
     monkeypatch.setattr("ralphd.cli.main.shutil.which",
@@ -126,6 +132,21 @@ def test_dangling_entry_matches_every_non_running_liveness(
     else:
         assert entry == {"runId": "z", "container": "ralphd-z",
                          "liveness": liveness}
+
+
+@pytest.mark.parametrize("state", ["starting", "running"])
+def test_dangling_entry_on_a_refusing_daemon_is_unknown_not_absent(
+        tmp_path, monkeypatch, state):
+    """E.2: the dangling check reads the container strictly, so a daemon that
+    refuses to look leaves it unknown -- never the vanished-container shape
+    `status`'s `containerGone`, `repair` and `doctor` would report."""
+    reg = tmp_path / "registry"
+    (reg / "runs" / "z").mkdir(parents=True)
+    (reg / "runs" / "z" / "status.json").write_text(json.dumps({"state": state}))
+    monkeypatch.setenv("RALPHD_REGISTRY", str(reg))
+    _stub_docker(monkeypatch, "refused")
+    assert _dangling_run_entry("z") == {"runId": "z", "container": "ralphd-z",
+                                        "liveness": CONTAINER_LIVENESS_UNKNOWN}
 
 
 @pytest.mark.parametrize("answer", [None, "true", "false"])

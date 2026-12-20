@@ -757,7 +757,12 @@ run is live or not dangling). Task 026 added the `"unknown"` reading: with no
 it says so instead of reporting docker's own `"absent"` answer ("looked, found
 no such container") for a container nothing ever looked at — `status` still
 exits 0 and renders the run from disk, `containerGone` stays `false`, and the
-human warning reads "has unknown liveness (no docker client here to ask)". `containerGone` keeps its original narrower meaning — `true`
+human warning reads "has unknown liveness (no docker client here to ask)". The
+same `"unknown"` reading (E.2) covers a docker client that ran but got no answer
+for the container — an unreachable daemon, a permission refusal, a malformed
+reply: only docker's own missing-container response is `"absent"`, so
+`containerGone` stays `false` and the warning reads "has unknown liveness
+(docker did not answer the inspect)". `containerGone` keeps its original narrower meaning — `true`
 only for the vanished-container case — so a machine consumer written against
 v0.6 reads the same value it always did; `dangling` is the field to ask about
 the condition `doctor`/`repair`/auto-resume act on.
@@ -2892,7 +2897,9 @@ and **unknown** (no docker client, an unreachable or refusing daemon, a
 malformed answer). A run dir with **no `status.json`** is a run whose engine
 died before writing one: with an exited container, `rm --force` removes the
 container through `stop`'s teardown and then the run; with an absent container,
-`rm --force` removes the run. A running or unknown container is refused (`5`),
+`rm --force` removes the run. A running container is refused (`5`) unless the recorded state is terminal
+(`on_complete: idle` keeps a finished run's container up on purpose), an
+unknown one always is,
 as is a `status.json` that exists but cannot be read, decoded or parsed — a missing file
 and a corrupt one are different things — and as is a container docker will not
 remove (the run is then kept, with its state). A recorded state other than the
@@ -2908,7 +2915,9 @@ container-still-exists refusal, and regardless of whether a container record
 exists (a crashed-mid-unwind run dir with no container left still gets the
 accurate reason rather than silently becoming plain-`rm`-deletable).
 `--force`'s terminal-state guard is deliberately widened to accept
-`finishing`, matching the hub's `ui_server.deletion_refusal` reasoning for the
+`finishing` (and `exhausted`) once the container has stopped — while the
+container is still running, a non-terminal run is refused with "job container
+is still running (state: …)" and nothing is touched (E.2) — matching the hub's `ui_server.deletion_refusal` reasoning for the
 same state (task 013): the verdict is already settled, so this is exactly the
 case `--force` exists to let an operator past — it costs nothing extra beyond
 what `--force` already costs for a terminal run (the container is stopped via

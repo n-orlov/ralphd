@@ -3480,7 +3480,9 @@ def _container_liveness(name: str, *, strict: bool = False) -> str:
     report of `status` take before deleting or declaring anything: ABSENT
     needs Docker's explicit missing-container response for this name as the
     whole of stderr (`_is_missing_container_answer`), and any other failed
-    or malformed inspect is UNKNOWN. The default keeps the older readings above for the viewers that only warn."""
+    or malformed inspect is UNKNOWN. `_dangling_run_entry` takes it too, so
+    `status`, `repair` and `doctor` never call a container gone on a refusal.
+    The default keeps the older readings above for the other viewers."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
     if res.returncode != 0:
         if not shutil.which(DOCKER):
@@ -3612,10 +3614,29 @@ _DANGLING_PHRASE = {
 }
 
 
+# E.2: an unknown container with a docker client installed is a daemon that
+# did not answer (unreachable, refusing, malformed), not a missing client.
+_DANGLING_UNANSWERED_PHRASE = {
+    "status": "has unknown liveness (docker did not answer the inspect)",
+    "state": "could not be checked (docker did not answer)",
+    "why": "docker did not answer the container inspect, so whether the "
+           "container is still running was never determined",
+}
+
+
+def _unknown_liveness_unanswered() -> bool:
+    """True when an unknown liveness came from a docker client that ran
+    (E.2's daemon refusal), False when no client resolves at all."""
+    return bool(shutil.which(DOCKER))
+
+
 def _dangling_phrase(entry: dict, key: str) -> str:
     """One wording for a `_dangling_run_entry` shape (task 021). Unknown
     liveness degrades to the absent wording -- the pre-#31 text -- rather
     than raising in a diagnostic path."""
+    if (entry.get("liveness") == CONTAINER_LIVENESS_UNKNOWN
+            and _unknown_liveness_unanswered()):
+        return _DANGLING_UNANSWERED_PHRASE[key]
     return _DANGLING_PHRASE.get(entry.get("liveness"),
                                 _DANGLING_PHRASE[CONTAINER_ABSENT])[key]
 
@@ -4502,8 +4523,10 @@ def _format_container_gone_lines(run_id: str, status: dict, entry: dict,
                       f"           status.json records state {state!r}: this "
                       f"run may still be going"),
                 _ansi(tty, "1;33",
-                      f"           or may have died -- install a docker "
-                      f"client to tell which")]
+                      "           or may have died -- fix docker access to "
+                      "tell which" if _unknown_liveness_unanswered() else
+                      "           or may have died -- install a docker "
+                      "client to tell which")]
     return [_ansi(tty, "1;31",
                   f"container: {entry['container']} "
                   f"{_dangling_phrase(entry, 'status')} -- status.json still"),
@@ -7896,6 +7919,14 @@ def cmd_rm(args):
             and not startup_died):
         die(5, f"job still running (state: {state or 'unknown'}) — `abort` "
                "first, then `rm --force`")
+    # E.2: a RUNNING container is refused unless the recorded state is
+    # terminal (an `on_complete: idle` run keeps its container up on purpose,
+    # and its removal is unchanged). `finishing`, `exhausted` and `timed_out`
+    # are let through above only for a container that is no longer running.
+    if container == CONTAINER_RUNNING and state not in TERMINAL_STATES:
+        die(5, f"job container is still running (state: {state}) — wait for "
+               "it to reach a terminal state, or `stop` it first (`stop --force` "
+               "while it still works), then `rm --force`")
     if not args.yes and sys.stdin.isatty():
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":
@@ -9713,7 +9744,10 @@ def _dangling_run_entry(run_id: str) -> dict | None:
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
     name = job_container_name(run_id)
-    liveness = _container_liveness(name)
+    # E.2: the strict reading -- only Docker's own missing-container answer
+    # makes this ABSENT (and `status`'s `containerGone` true); a refusing or
+    # unreachable daemon is UNKNOWN, worded as undecided on every surface.
+    liveness = _container_liveness(name, strict=True)
     if liveness == CONTAINER_RUNNING:
         return None
     return {"runId": run_id, "container": name, "liveness": liveness}

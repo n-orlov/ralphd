@@ -500,14 +500,17 @@ def test_plain_rm_refuses_a_finishing_run_with_no_container_left(ctl):
     assert ctl.run_dir("tst-finish-nocont").exists()
 
 
-def test_rm_force_deletes_a_finishing_run_with_a_container(ctl):
+def test_rm_force_deletes_a_finishing_run_whose_container_has_exited(ctl):
     """`--force`'s terminal-state guard is deliberately widened to accept
     `finishing` (task 013's `ui_server.deletion_refusal` reasoning applied
     here): the verdict is settled even though the terminal state is not yet
-    on disk, so this is exactly the case `--force` exists to let through --
-    it must not be left refusing alongside a genuinely live job."""
+    on disk, so a finishing run whose container has stopped is exactly the
+    case `--force` exists to let through. (E.2 replaced
+    `test_rm_force_deletes_a_finishing_run_with_a_container`, which pinned the
+    deletion with the container still RUNNING; that case is now refused, see
+    the test below.)"""
     ctl.seed("tst-finish-force", state="finishing")
-    ctl.container("tst-finish-force", "running")
+    ctl.container("tst-finish-force", "exited")
     ctl.fake.listed = ["sibF"]
     res = ctl.run("rm", "tst-finish-force", "--yes", "--force")
 
@@ -517,6 +520,43 @@ def test_rm_force_deletes_a_finishing_run_with_a_container(ctl):
     assert ["rm", "-f", "sibF"] in rec
     assert not ctl.run_dir("tst-finish-force").exists()
     assert not ctl.config_dir("tst-finish-force").exists()
+
+
+@pytest.mark.parametrize("state", ["finishing", "exhausted", "timed_out"])
+def test_rm_force_refuses_a_held_or_finishing_run_whose_container_is_running(
+        ctl, state):
+    """E.2: deletion is refused on a running container. A run that is not
+    terminal but has no iteration in flight (`finishing`, `exhausted`, the
+    legacy `timed_out`) is let through `--force` only once its container has
+    stopped; while the engine still runs, nothing is removed or deleted."""
+    ctl.seed("tst-held-live", state=state)
+    ctl.container("tst-held-live", "running")
+    ctl.fake.listed = ["sibH"]
+    res = ctl.run("rm", "tst-held-live", "--yes", "--force")
+
+    assert res.returncode == 5
+    assert "still running" in res.stderr
+    assert f"state: {state}" in res.stderr
+    assert rm_targets(ctl.recorded()) == []
+    assert ctl.recorded() == inspects("tst-held-live")
+    assert ctl.run_dir("tst-held-live").exists()
+    assert (ctl.run_dir("tst-held-live") / "status.json").exists()
+    assert ctl.config_dir("tst-held-live").exists()
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "aborted"])
+def test_rm_force_still_removes_a_terminal_run_whose_container_is_running(
+        ctl, state):
+    """E.2 leaves removal of a valid terminal run unchanged: an
+    `on_complete: idle` run keeps its container up on purpose after the
+    verdict, and `--force` stops it and deletes the run."""
+    ctl.seed("tst-idle-done", state=state)
+    ctl.container("tst-idle-done", "running")
+    res = ctl.run("rm", "tst-idle-done", "--yes", "--force")
+
+    assert res.returncode == 0, res.stderr
+    assert ["rm", "-f", "ralphd-tst-idle-done"] in ctl.recorded()
+    assert not ctl.run_dir("tst-idle-done").exists()
 
 
 def test_rm_force_deletes_a_finishing_run_with_no_container(ctl):

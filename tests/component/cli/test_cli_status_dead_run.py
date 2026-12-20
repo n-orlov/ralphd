@@ -424,3 +424,46 @@ def test_status_of_a_status_json_that_is_not_utf8_is_corrupt(fake_ctl):
         assert res.returncode == 3, res.stderr
         assert "unreadable or malformed" in res.stderr
         assert "Traceback" not in res.stderr
+
+
+# E.2: the status.json-backed fallback reads the container through the same
+# strict inspect, so a refusal is not a vanished container.
+@pytest.mark.parametrize("refusal", [
+    "permission denied while trying to connect to the Docker daemon socket at "
+    "unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.47/"
+    "containers/ralphd-tst-refused/json\": dial unix /var/run/docker.sock: "
+    "connect: permission denied",
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+    "Is the docker daemon running?",
+])
+def test_status_of_a_recorded_running_run_with_a_refusing_daemon_is_unknown_not_gone(
+        fake_ctl, refusal):
+    fake_ctl.seed("tst-refused", state="running")
+    fake_ctl.fake.inspect_error = refusal
+    res, doc = _status_json(fake_ctl, "tst-refused")
+    assert res.returncode == 0, res.stderr
+    assert doc["state"] == "running"
+    assert doc["dangling"] is True
+    assert doc["containerLiveness"] == "unknown"
+    assert doc["containerGone"] is False
+    human = fake_ctl.run("status", "tst-refused").stdout
+    assert "appears gone" not in human
+    assert "may still be going" in human
+    assert "docker did not answer the inspect" in human
+    assert "fix docker access" in human
+    assert "no docker client" not in human
+
+
+@pytest.mark.parametrize("container,liveness,gone", [
+    ("absent", "absent", True),
+    ("exited", "exited", False),
+])
+def test_status_of_a_recorded_running_run_reads_docker_s_own_answer(
+        fake_ctl, container, liveness, gone):
+    """The control for the refusal above: Docker's missing-container answer is
+    still a vanished container, and an exited one is still exited."""
+    fake_ctl.seed("tst-answered", state="running")
+    fake_ctl.container("tst-answered", container)
+    _, doc = _status_json(fake_ctl, "tst-answered")
+    assert doc["containerLiveness"] == liveness
+    assert doc["containerGone"] is gone

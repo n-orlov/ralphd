@@ -6666,7 +6666,10 @@ name and surfaces it explicitly:
   wrong for half the runs it covers. A host with **no `docker` client at all**
   adds a fourth *reading* (not a fourth docker state): `containerLiveness`
   is `"unknown"`, `containerGone` is `false`, the warning says the liveness
-  could not be checked here, and `status` still exits 0 off the run dir;
+  could not be checked here, and `status` still exits 0 off the run dir. A
+  docker client that ran but got no answer for the container (an unreachable
+  daemon, a permission refusal, a malformed reply) reads `"unknown"` the same
+  way: only docker's own missing-container response is the vanished case;
 - task counts read from the run dir rather than from the engine, since there
   is no engine left to ask;
 - **staleness instead of a growing live elapsed time.** A dangling run's
@@ -7654,9 +7657,11 @@ the job container, reap the run's siblings, record the operator-termination
 marker) and then deletes both directories. It is a shortcut past a *stale*
 container, not a way to kill live work — it deletes only when the run's recorded
 state is terminal (or `finishing`/`exhausted`, neither of which has an iteration
-in flight), and anything else (`starting`/`running`, an unrecognized
-state) exits `5` having touched nothing at all: no container removed, no
-directory deleted. Killing a live job stays explicit (`abort`, or `stop
+in flight, and then only once their container is no longer running), and
+anything else (`starting`/`running`, an unrecognized state, a non-terminal run
+whose container still runs) exits `5` having touched nothing at all: no
+container removed, no directory deleted. A terminal run whose container is
+kept up on purpose (`on_complete: idle`) is still stopped and removed. Killing a live job stays explicit (`abort`, or `stop
 --force`). A run whose container docker reports absent takes the plain path, so a
 zombie run dir still recording `running` remains deletable as before.
 
