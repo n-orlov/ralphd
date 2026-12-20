@@ -435,6 +435,79 @@ def test_status_masks_the_lines_of_a_multiline_secret_the_log_tail_cut(fake_ctl)
     assert doc["startupFailure"]["logTail"][-1] == "engine: fatal: key rejected"
 
 
+# A multiline credential whose own first line is indented and whose lines are
+# each shorter than the per-line fallback's minimum: only the whole value,
+# leading whitespace included, identifies it.
+_SHORT_INDENTED_LINES = ("  q7Zt4", "  W9xk2", "  m3Rv8")
+SHORT_INDENTED_SECRET = "\n".join(_SHORT_INDENTED_LINES)
+
+
+def test_status_redacts_a_multiline_secret_at_the_start_of_the_stderr_stream(fake_ctl):
+    """A die-before-bind writes its fatal output to stderr, so a credential it
+    echoes can open that stream, after stdout's own lines. Each stream is
+    scrubbed whole before anything trims its edges: a value whose leading
+    whitespace is part of it is masked in the first and the cached `status`
+    (text and JSON) and in startup-failure.json, the neighbouring lines and the
+    exit code stay, and the cached call asks docker for no second log."""
+    fake_ctl.seed("tst-err", state=None)
+    (fake_ctl.config_dir("tst-err") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-err", "exited")
+    fake_ctl.fake.exit_code = "43"
+    fake_ctl.fake.logs_out = "engine: reading provider settings\n"
+    fake_ctl.fake.logs_err = (f"{SHORT_INDENTED_SECRET}\n"
+                              "engine: fatal: provider key rejected\n")
+
+    _, first = _status_json(fake_ctl, "tst-err")
+    first_text = fake_ctl.run("status", "tst-err").stdout
+    on_disk = (fake_ctl.run_dir("tst-err") / "startup-failure.json").read_text()
+    assert len(_log_calls(fake_ctl)) == 1
+
+    fake_ctl.fake.exited.clear()            # the container is removed meanwhile
+    _, cached = _status_json(fake_ctl, "tst-err")
+    cached_text = fake_ctl.run("status", "tst-err").stdout
+    assert len(_log_calls(fake_ctl)) == 1   # the saved tail, not a second docker logs
+
+    for out in (json.dumps(first), first_text, on_disk, json.dumps(cached), cached_text):
+        for line in _SHORT_INDENTED_LINES:
+            assert line.strip() not in out, f"secret line leaked: {line!r}"
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["state"] == "startup_failed"
+        assert doc["startupFailure"]["exitCode"] == "43"
+        assert tail[0] == "engine: reading provider settings"
+        assert tail[-1] == "engine: fatal: provider key rejected"
+        assert any("[REDACTED" in line for line in tail)
+    assert cached["startupFailure"] == first["startupFailure"]
+    assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
+    for text in (first_text, cached_text):
+        assert "exited with code 43" in text
+        assert "engine: reading provider settings" in text
+        assert "engine: fatal: provider key rejected" in text
+
+
+def test_status_redacts_a_short_lined_multiline_secret_written_with_crlf(fake_ctl):
+    """A container may write a registered LF value with CRLF line ends. Line
+    ends are normalised before the whole-text scrub, so a value whose lines are
+    too short for the per-line fallback is still masked whole."""
+    fake_ctl.seed("tst-crlf", state=None)
+    (fake_ctl.config_dir("tst-crlf") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-crlf", "exited")
+    fake_ctl.fake.logs_err = ("engine: starting\r\n"
+                              + "\r\n".join(_SHORT_INDENTED_LINES) + "\r\n"
+                              "engine: fatal: provider key rejected\r\n")
+
+    _, doc = _status_json(fake_ctl, "tst-crlf")
+    on_disk = (fake_ctl.run_dir("tst-crlf") / "startup-failure.json").read_text()
+    for out in (json.dumps(doc), on_disk, fake_ctl.run("status", "tst-crlf").stdout):
+        for line in _SHORT_INDENTED_LINES:
+            assert line.strip() not in out, f"secret line leaked: {line!r}"
+    tail = doc["startupFailure"]["logTail"]
+    assert tail[0] == "engine: starting"
+    assert tail[-1] == "engine: fatal: provider key rejected"
+
+
 def test_status_of_an_absent_container_without_status_json_is_startup_failed_with_no_log(fake_ctl):
     _seed_no_status(fake_ctl, "tst-absent")
     res, doc = _status_json(fake_ctl, "tst-absent")

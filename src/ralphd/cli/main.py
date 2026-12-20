@@ -3580,10 +3580,22 @@ def _dead_container_facts(container: str, n_lines: int,
     # Only when the call itself succeeded: a failed `docker logs` (no such
     # container) and `sh()`'s own 127 fallback both put THEIR error text on
     # stderr, which is not container output and must not be shown as such.
+    #
+    # With `scrub`, each stream is scrubbed whole, exactly as docker returned
+    # it, BEFORE anything trims its edges (E.2): a die-before-bind writes its
+    # fatal output to stderr, so an echoed credential can open that stream,
+    # and stripping first would drop leading whitespace that is part of the
+    # value and leave none of it matchable. Line ends are normalised to LF
+    # first -- lossless for the `splitlines()` below -- so a value written
+    # with CRLF still matches its LF spelling. The merged text is scrubbed
+    # once more before it is split.
     tail_lines: list[str] = []
     if logs.returncode == 0:
-        merged = "\n".join(text for text in ((stream or "").strip()
-                                             for stream in (logs.stdout, logs.stderr))
+        streams = [(stream or "") for stream in (logs.stdout, logs.stderr)]
+        if scrub is not None:
+            streams = [scrub(stream.replace("\r\n", "\n").replace("\r", "\n"))
+                       for stream in streams]
+        merged = "\n".join(text for text in (stream.strip() for stream in streams)
                            if text)
         if scrub is not None:
             merged = scrub(merged)
@@ -4647,14 +4659,19 @@ def _startup_log_scrubber(run_id: str):
     config dir) through the existing `scrub_text`, on the unsplit text so a
     multiline value is matched across its line breaks.
 
-    Then, as a backstop, each line of a multiline value (at least
-    `MIN_SECRET_LEN` long) is masked on its own: `docker logs --tail` may cut
+    The text it gets is LF-normalised, so each multiline value is also
+    registered in its LF spelling. Then, as a backstop, each line of a
+    multiline value (at least `MIN_SECRET_LEN` long) is masked on its own: `docker logs --tail` may cut
     the log inside such a value, or the container may have written it with
     other line endings, and neither leaves the whole value to match."""
     secrets_map = job_yaml_secrets(config_root(run_id))
     pieces: dict[str, str] = {}
-    for value, label in secrets_map.items():
+    for value, label in list(secrets_map.items()):
         if "\n" in value or "\r" in value:
+            # The log text is LF-normalised before it is scrubbed
+            # (`_dead_container_facts`), so a CRLF value is matched by its LF form.
+            secrets_map.setdefault(
+                value.replace("\r\n", "\n").replace("\r", "\n"), label)
             for piece in value.splitlines():
                 piece = piece.strip()
                 if len(piece) >= MIN_SECRET_LEN:
