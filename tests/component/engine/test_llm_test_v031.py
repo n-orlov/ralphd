@@ -146,7 +146,7 @@ def test_network_flag_reaches_the_ping_container(ctl):
     assert res.returncode == 0, res.stderr
     (argv,) = ctl.runs()
     assert _network_of(argv) == "host"
-    assert argv.index("--network") < argv.index("--entrypoint")
+    assert argv.index("--network") < argv.index(PINNED_IMAGE)
 
 
 @pytest.mark.parametrize("template_net, registry_net, flag, expected", [

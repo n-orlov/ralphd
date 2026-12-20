@@ -6355,8 +6355,12 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
     """Assemble the pi config `start` would place in `/config/pi` under
     `stage` -- the host's `HOST_PI_FILES` with `!command` apiKeys resolved,
     or the profile's `pi:` fragment, `--template` `llm_header`s merged in --
-    and return the `-v` args that mount each file read-only into the agent's
-    `~/.pi/agent`."""
+    and return the `-v` args that mount `stage` read-only at `/config`, the
+    way a run mounts its config dir. `container/entrypoint.sh` copies
+    `/config/pi/*` into an agent-owned, writable `~/.pi/agent` (E.1): pi
+    writes `auth.json` there, which a per-file read-only bind mount refused.
+    Every staged file is mode 0600, owned by the agent uid when this process
+    is root."""
     dest = stage / "pi"
     dest.mkdir()
     if resolved["pi_dir"] is not None:
@@ -6374,14 +6378,13 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
         doc = llm_profiles.merge_headers_into_pi_config(
             json.loads(json.dumps(resolved["pi"])), header_overrides)
         (dest / "models.json").write_text(json.dumps(doc, indent=1))
-    mounts: list[str] = []
     _ensure_run_dir_agent_owned(stage)
     _ensure_run_dir_agent_owned(dest)
-    for f in sorted(dest.iterdir()):
+    staged = sorted(dest.iterdir())
+    for f in staged:
         os.chmod(f, 0o600)
         _ensure_run_dir_agent_owned(f)
-        mounts += ["-v", f"{f}:/home/agent/.pi/agent/{f.name}:ro"]
-    return mounts
+    return ["-v", f"{stage}:/config:ro"] if staged else []
 
 
 def _llm_test_secrets(env: dict, pi_doc) -> dict[str, str]:
@@ -6478,7 +6481,7 @@ def _cmd_llm_test(args):
                    "--user", str(privsep.DEFAULT_AGENT_UID),
                    "--label", f"ralphd.llm-test={args.name}",
                    *(["--network", network] if network else []),
-                   *env_args, *mount_args, "--entrypoint", "ralphd-engine",
+                   *env_args, *mount_args,
                    image_ref, "--llm-ping", "--harness", harness]
             if model:
                 cmd += ["--model", model]

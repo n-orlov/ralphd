@@ -5618,9 +5618,12 @@ container from the run image, as the agent uid:
 
 ```
 docker run --rm -i --user 1000 --label ralphd.llm-test=<name> \
-  [--network <net>] <resolved env> <resolved mounts> <pi config mounts> \
-  --entrypoint ralphd-engine <image> --llm-ping --harness <h> [--model <m>]
+  [--network <net>] <resolved env> <resolved mounts> [-v <staging>:/config:ro] \
+  <image> --llm-ping --harness <h> [--model <m>]
 ```
+
+The command runs through the image's own entrypoint (`container/entrypoint.sh`), which
+forwards its arguments to `ralphd-engine`.
 
 `ralphd-engine --llm-ping` (`engine/llm_ping.py`) builds `PiRunner`,
 `ClaudeCodeRunner` or `CodexRunner` over a scratch workspace, sends a one-line prompt and judges
@@ -5651,8 +5654,10 @@ including each `--hats` ping.
 The image is the one `start` would run, ranked as `start` ranks it: `--image`,
 else the template's, else the registry's `image:`/`base_image:`/`dockerfile:`,
 else `RALPHD_IMAGE`, else the content-hashed image of this source tree (built on
-a cache miss, as `start` does). The staged pi config files are mounted read-only into the agent's
-`~/.pi/agent` and deleted afterwards.
+a cache miss, as `start` does). The staged pi config files go in a host-visible staging directory
+(`pi/<file>`, mode 0600, the layout of a run's config dir) mounted read-only at `/config`,
+and are deleted afterwards. The entrypoint copies them into an agent-owned, writable
+`~/.pi/agent`, as in a run, so pi can write `auth.json` beside them.
 
 The output is one line per pair, `ok  <harness>  <model>` or `FAIL <harness>
 <model>  <faultClass>: <message>`; `--json` prints a list of the per-pair

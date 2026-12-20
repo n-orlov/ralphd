@@ -3412,9 +3412,12 @@ pair the run would use, each through the runner an iteration uses, in a
 throwaway container from the run image, as the agent uid:
 
 ```
-docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> \
-  --entrypoint ralphd-engine <image> --llm-ping --harness <h> [--model <m>]
+docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
 ```
+
+The command goes through the image's entrypoint, which forwards its arguments to the engine.
+The pi config is staged in a host directory mounted at `/config`, as a run's is, and the
+entrypoint copies it into an agent-owned, writable `~/.pi/agent`, so pi can write `auth.json`.
 
 Each pair is judged by its `IterationResult`, not the container's exit
 status, so an in-band provider error fails it. The output is one line per

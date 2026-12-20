@@ -247,6 +247,7 @@
     "tests/component/cli/test_cli_exited_container_dangling.py": 12.17,
     "tests/component/cli/test_cli_features.py": 24.93,
     "tests/component/cli/test_cli_llm_profiles.py": 8.35,
+    "tests/component/cli/test_cli_llm_test_pi_staging.py": 0.5,
     "tests/component/cli/test_cli_logs.py": 24.93,
     "tests/component/cli/test_cli_logs_dead_run.py": 7.33,
     "tests/component/cli/test_cli_logs_follow_liveness.py": 30.64,
@@ -2839,8 +2840,9 @@
     {
      "id": "component-28",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 232.2,
      "modules": [
+      "tests/component/cli/test_cli_llm_test_pi_staging.py",
       "tests/component/cli/test_cli_repair.py",
       "tests/component/docs/test_allure_report_script.py",
       "tests/component/docs/test_coverage_floor.py",

@@ -360,7 +360,9 @@ def test_the_entrypoint_hands_the_pi_config_to_the_agent_when_it_runs_as_root():
     assert 'chown -R "$AGENT_USER" "$HOME/.pi"' in ENTRYPOINT
     # ... and attempts none of that unprivileged, so `--user 1000` still works
     assert ENTRYPOINT.count('[ "$(id -u)" = 0 ]') >= 2
-    assert ENTRYPOINT.rstrip().endswith("exec ralphd-engine")
+    # the engine is the last thing the script does, handed the script's own arguments (E.1: the
+    # `llm test` ping runs `--llm-ping ...` through it); replaces `endswith("exec ralphd-engine")`
+    assert ENTRYPOINT.rstrip().endswith('exec ralphd-engine "$@"')
 
 
 def test_the_docker_tier_overlay_does_not_re_add_the_agent_user():

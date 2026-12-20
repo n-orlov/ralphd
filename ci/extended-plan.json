@@ -37,6 +37,7 @@
   "tests/e2e/test_l2_concurrency_docker.py": 300.0,
   "tests/e2e/test_l2_install_variants_matrix_docker.py": 300.0,
   "tests/e2e/test_llm_header_visibility_browser.py": 13.0,
+  "tests/e2e/test_llm_test_pi_docker.py": 200.0,
   "tests/e2e/test_no_rerun_allure_report_docker.py": 300.0,
   "tests/e2e/test_review_provisional_verdict_browser.py": 13.0,
   "tests/e2e/test_root_owned_record_operability_docker.py": 300.0,
@@ -155,11 +156,12 @@
      "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 690.0,
+     "recorded_seconds": 890.0,
      "modules": [
       "tests/e2e/test_cli_logs_pty_termios.py",
       "tests/e2e/test_cli_logs_signal.py",
       "tests/e2e/test_docker_sibling_e2e.py",
+      "tests/e2e/test_llm_test_pi_docker.py",
       "tests/e2e/test_root_owned_record_operability_docker.py",
       "tests/e2e/test_sibling_cleanup_job_safe.py"
      ]

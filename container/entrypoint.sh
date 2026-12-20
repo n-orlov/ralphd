@@ -22,10 +22,17 @@ if [ "$(id -u)" = 0 ]; then
     export HOME="${agent_home:-/home/${AGENT_USER}}"
 fi
 
-# pi provider/model config injected by the CLI (llm profile resolution)
+# pi provider/model config injected by the CLI (llm profile resolution). A run
+# mounts its config dir at /config; `ralphctl llm test` stages the same
+# `pi/` layout in a host directory it mounts there. Either way the files are
+# COPIED into an agent-owned, writable `~/.pi/agent`, never bind-mounted per
+# file: pi writes `auth.json` (and takes a lock) beside the config, which a
+# read-only mount or a root-owned mount-point directory refuses (E.1).
 if [ -d /config/pi ]; then
     mkdir -p "$HOME/.pi/agent"
     cp /config/pi/* "$HOME/.pi/agent/" 2>/dev/null || true
+    # a read-only source file (mode 0400) must not stay read-only once copied
+    chmod u+rw "$HOME/.pi/agent/"* 2>/dev/null || true
     if [ "$(id -u)" = 0 ]; then
         chown -R "$AGENT_USER" "$HOME/.pi" 2>/dev/null || true
     fi
@@ -46,4 +53,7 @@ fi
 # tombstones for API deletes), instead of a second implementation in shell
 # that can only ever see the mounted set at container start.
 
-exec ralphd-engine
+# Arguments are forwarded to the engine: `docker run <image> --llm-ping ...`
+# (ralphctl llm test) reaches it through this script, as the agent user, with
+# the same staged pi config a run has. With none, the engine starts as before.
+exec ralphd-engine "$@"
