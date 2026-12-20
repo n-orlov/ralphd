@@ -323,7 +323,9 @@ def test_status_of_an_exited_container_without_status_json_is_startup_failed(fak
     assert len(failure["logTail"]) == 50
     assert failure["logTail"][-1] == "engine: fatal: could not load job.yaml"
     assert failure["logTail"][0] == "line 31"       # the last 50 of 81 lines
-    assert _log_calls(fake_ctl) == [["logs", "--tail", "50", "ralphd-tst-sf"]]
+    # The whole log, never docker's own `--tail` selection: the last 50 lines
+    # are chosen only after the log is redacted as a whole.
+    assert _log_calls(fake_ctl) == [["logs", "ralphd-tst-sf"]]
     recorded = json.loads((fake_ctl.run_dir("tst-sf") / "startup-failure.json").read_text())
     assert recorded["exitCode"] == "17" and recorded["logTail"] == failure["logTail"]
 
@@ -420,9 +422,10 @@ def test_status_redacts_a_multiline_secret_in_the_log_tail_as_a_whole(fake_ctl):
 
 
 def test_status_masks_the_lines_of_a_multiline_secret_the_log_tail_cut(fake_ctl):
-    """`docker logs --tail` can start inside a multiline value, and a container
-    can write it with CRLF line ends; neither leaves the whole value to match,
-    so each of its lines is still masked on its own."""
+    """The log docker kept can start inside a multiline value (its log
+    rotation drops the oldest part), and a container can write it with CRLF
+    line ends; neither leaves the whole value to match, so each of its lines is
+    still masked on its own."""
     _seed_multiline_secret(fake_ctl, "tst-cut")
     fake_ctl.container("tst-cut", "exited")
     fake_ctl.fake.logs_out = ("\r\n".join(_PEM_LINES[1:]) + "\r\n"
@@ -484,6 +487,73 @@ def test_status_redacts_a_multiline_secret_at_the_start_of_the_stderr_stream(fak
         assert "exited with code 43" in text
         assert "engine: reading provider settings" in text
         assert "engine: fatal: provider key rejected" in text
+
+
+def test_status_redacts_a_multiline_secret_the_last_50_lines_would_cut(fake_ctl):
+    """A 51-line stderr log that opens with a registered multiline credential
+    whose lines are each too short for the per-line fallback: selecting the
+    last 50 lines first (as `docker logs --tail 50` would) cuts through the
+    value and leaves its later lines unmatchable. The whole log is redacted
+    before any line is selected, so the first and the cached `status` (text
+    and JSON) and startup-failure.json expose none of its lines, keep the
+    neighbouring lines and the exit code, and reuse the saved tail without a
+    second docker logs call."""
+    fake_ctl.seed("tst-51", state=None)
+    (fake_ctl.config_dir("tst-51") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-51", "exited")
+    fake_ctl.fake.exit_code = "43"
+    filler = [f"engine: retry {i}" for i in range(46)]
+    stderr_lines = [*_SHORT_INDENTED_LINES, "engine: provider key echoed above",
+                    *filler, "engine: fatal: provider key rejected"]
+    assert len(stderr_lines) == 51
+    fake_ctl.fake.logs_err = "\n".join(stderr_lines) + "\n"
+
+    _, first = _status_json(fake_ctl, "tst-51")
+    first_text = fake_ctl.run("status", "tst-51").stdout
+    on_disk = (fake_ctl.run_dir("tst-51") / "startup-failure.json").read_text()
+    assert len(_log_calls(fake_ctl)) == 1
+
+    fake_ctl.fake.exited.clear()            # the container is removed meanwhile
+    _, cached = _status_json(fake_ctl, "tst-51")
+    cached_text = fake_ctl.run("status", "tst-51").stdout
+    assert len(_log_calls(fake_ctl)) == 1   # the saved tail, not a second docker logs
+
+    for out in (json.dumps(first), first_text, on_disk, json.dumps(cached), cached_text):
+        for line in _SHORT_INDENTED_LINES:
+            assert line.strip() not in out, f"secret line leaked: {line!r}"
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["state"] == "startup_failed"
+        assert doc["startupFailure"]["exitCode"] == "43"
+        assert "[REDACTED" in tail[0]
+        assert tail[1:] == stderr_lines[3:]
+    assert cached["startupFailure"] == first["startupFailure"]
+    assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
+    for text in (first_text, cached_text):
+        assert "exited with code 43" in text
+        assert "engine: provider key echoed above" in text
+        assert "engine: fatal: provider key rejected" in text
+
+
+@pytest.mark.parametrize("answer", [{"running_reply": b"\xff\xfefalse\n"},
+                                    {"inspect_error": b"Error: No such object: ralphd-tst-b8\xff"}])
+def test_status_with_an_inspect_answer_that_is_not_utf8_is_unknown(fake_ctl, answer):
+    """Non-UTF-8 bytes from `docker inspect` are a malformed answer: `status`
+    reports the container unknown (exit 0, no traceback), claims no startup
+    failure and asks docker for no log."""
+    _seed_no_status(fake_ctl, "tst-b8")
+    fake_ctl.container("tst-b8", "exited")
+    for key, value in answer.items():
+        setattr(fake_ctl.fake, key, value)
+    res, doc = _status_json(fake_ctl, "tst-b8")
+    assert res.returncode == 0, res.stderr
+    assert "Traceback" not in res.stderr
+    assert doc["state"] == "unknown" and doc["startupContainer"] == "unknown"
+    assert "startupFailure" not in doc
+    assert _log_calls(fake_ctl) == []
+    human = fake_ctl.run("status", "tst-b8")
+    assert human.returncode == 0 and "Traceback" not in human.stderr
 
 
 def test_status_redacts_a_short_lined_multiline_secret_written_with_crlf(fake_ctl):

@@ -633,13 +633,43 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     A caller that could not run the command at all is handed the same shape
     of failure it already knows how to read, and `_container_liveness`'s own
     `except FileNotFoundError` (task 080) is now unreachable dead code --
-    removed there, not left as a second copy of this same catch."""
+    removed there, not left as a second copy of this same catch.
+
+    E.2: output is captured as bytes and decoded by `_decode_output` (UTF-8,
+    invalid bytes replaced), so a client answering with bytes that are not
+    UTF-8 hands its caller a malformed answer to decline, not a traceback."""
+    if isinstance(kw.get("input"), str):
+        kw["input"] = kw["input"].encode("utf-8")
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+        res = subprocess.run(cmd, capture_output=True, **kw)
     except FileNotFoundError:
         return subprocess.CompletedProcess(
             cmd, 127, stdout="",
             stderr=f"{cmd[0]}: command not found")
+    return decoded_process(res)
+
+
+def _decode_output(data) -> str:
+    """A child's captured output as text (E.2): UTF-8, with every byte that
+    is not valid UTF-8 replaced by U+FFFD rather than raised on, and line ends
+    translated exactly as `text=True` translates them. A docker client (or a
+    daemon behind it) that answers with bytes that are not UTF-8 is a
+    malformed answer, which every reader of `sh()` already knows how to
+    decline -- `_container_liveness` reads it as unknown -- never a
+    `UnicodeDecodeError` traceback out of `status` or `rm`."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    return data.decode("utf-8", errors="replace").replace(
+        "\r\n", "\n").replace("\r", "\n")
+
+
+def decoded_process(res: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+    """`res` with its stdout and stderr decoded by `_decode_output`."""
+    return subprocess.CompletedProcess(res.args, res.returncode,
+                                       _decode_output(res.stdout),
+                                       _decode_output(res.stderr))
 
 
 def docker_sock() -> str:
@@ -3559,14 +3589,20 @@ def _dead_container_facts(container: str, n_lines: int,
     behind `start`'s die-before-bind report and `status`'s startup-failure
     record (E.2), so the two cannot disagree on what a dead container said.
 
-    `scrub`, when given, is applied to the WHOLE merged log text before it is
+    `scrub`, when given, is applied to the WHOLE log -- all of it, as docker
+    keeps it, not docker's own `--tail` selection -- before it is
     split into lines or trimmed to `n_lines` (E.2): a secret value that spans
     a line break -- a multiline credential -- is only recognisable in the
     unsplit text, and scrubbing line by line would leave every one of its
     lines readable."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.ExitCode}}", container])
     exit_code = res.stdout.strip() if res.returncode == 0 else "unknown"
-    logs = sh([DOCKER, "logs", "--tail", str(n_lines), container])
+    # With `scrub`, docker is asked for the WHOLE log, never `--tail`: docker
+    # would select the last lines before anything here could redact them, and
+    # a cut through a multiline secret leaves fragments no whole-value match
+    # can find (E.2). The last `n_lines` are selected below, after the scrub.
+    logs = sh([DOCKER, "logs", container] if scrub is not None
+              else [DOCKER, "logs", "--tail", str(n_lines), container])
     # `docker logs` replays the container's OWN two streams onto the matching
     # two streams of its own process: a fatal message the engine wrote to
     # STDERR -- which is where a dying process writes, and the commonest
@@ -4661,9 +4697,12 @@ def _startup_log_scrubber(run_id: str):
 
     The text it gets is LF-normalised, so each multiline value is also
     registered in its LF spelling. Then, as a backstop, each line of a
-    multiline value (at least `MIN_SECRET_LEN` long) is masked on its own: `docker logs --tail` may cut
-    the log inside such a value, or the container may have written it with
-    other line endings, and neither leaves the whole value to match."""
+    multiline value (at least `MIN_SECRET_LEN` long) is masked on its own: the
+    log docker kept may itself begin inside such a value (its log rotation
+    drops the oldest part), or the container may have written it with other
+    line endings, and neither leaves the whole value to match. The log is
+    never cut by `docker logs --tail` first: `_dead_container_facts` asks for
+    all of it when it scrubs."""
     secrets_map = job_yaml_secrets(config_root(run_id))
     pieces: dict[str, str] = {}
     for value, label in list(secrets_map.items()):

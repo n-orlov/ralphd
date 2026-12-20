@@ -383,6 +383,48 @@ def test_a_malformed_inspect_answer_is_unknown_not_a_container_state(ctl):
     assert ctl.run_dir("tst-garbled").exists()
 
 
+NON_UTF8_ANSWERS = [
+    {"running_reply": b"\xff\xfetrue\n"},
+    {"running_reply": b"tr\xc3ue\n"},
+    {"inspect_error": b"Error response from daemon: No such object: ralphd-tst-bytes\xff"},
+]
+
+
+@pytest.mark.parametrize("answer", NON_UTF8_ANSWERS)
+@pytest.mark.parametrize("state", [None, "succeeded"])
+def test_an_inspect_answer_that_is_not_utf8_is_unknown_not_a_traceback(ctl, answer, state):
+    """Bytes that are not UTF-8 from `docker inspect`, on stdout or on stderr,
+    are a malformed answer: the container is unknown, `rm --force` refuses
+    with exit 5 instead of a UnicodeDecodeError traceback, and the run stays."""
+    ctl.seed("tst-bytes", state=state)
+    ctl.container("tst-bytes", "exited")
+    for key, value in answer.items():
+        setattr(ctl.fake, key, value)
+    res = ctl.run("rm", "tst-bytes", "--yes", "--force")
+    assert res.returncode == 5, (res.stdout, res.stderr)
+    assert "Traceback" not in res.stderr and "UnicodeDecodeError" not in res.stderr
+    assert "cannot tell whether the job container exists" in res.stderr
+    assert ctl.run_dir("tst-bytes").exists()
+    assert ctl.config_dir("tst-bytes").exists()
+    assert rm_targets(ctl.recorded()) == []
+
+
+def test_sh_decodes_bytes_that_are_not_utf8_instead_of_raising(monkeypatch):
+    """`sh` itself reads a child's output as UTF-8 with replacement, the
+    line ends translated as text mode would, and still hands text input on."""
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, b"\xff\xfetrue\r\n", b"warn \xc3\r\n")
+
+    monkeypatch.setattr(cli_main.subprocess, "run", run)
+    res = cli_main.sh(["example-tool", "inspect"], input="")
+    assert res.stdout == "\ufffd\ufffdtrue\n"
+    assert res.stderr == "warn \ufffd\n"
+    assert seen["input"] == b"" and seen["capture_output"] is True
+
+
 # A refusal that merely QUOTES Docker's missing-container phrase (an
 # authorization plugin echoing the request, a proxy page) or names some other
 # container is not Docker saying this container is missing.

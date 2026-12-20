@@ -7675,13 +7675,15 @@ zombie run dir still recording `running` remains deletable as before.
 The CLI reads the job container in four states through one strict liveness
 reading: **absent** needs docker's explicit missing-container response for that
 container name as the whole of its error output (a refusal that merely quotes
-the phrase is not one), and an unreachable daemon, a malformed answer or any other inspect error is
+the phrase is not one), and an unreachable daemon, a malformed answer (output
+that is not valid UTF-8 included) or any other inspect error is
 **unknown**; the other two are **exited** and **running**. A run dir with no
 `status.json` is an engine that died at startup: with an exited container
 `ralphctl status` reports `startup_failed` with the exit code and the last 50
-log lines (each log stream scrubbed whole with the run's secret map, line ends
-normalised to LF, before its edges are trimmed or it is split, so a multiline
-secret is masked across its line breaks; recorded once in the run dir as
+log lines (docker is asked for the whole log, never `--tail`, and each log stream
+is scrubbed whole with the run's secret map, line ends normalised to LF, before
+its edges are trimmed, it is split or the last 50 lines are selected, so a
+multiline secret is masked across its line breaks; recorded once in the run dir as
 `startup-failure.json` and reused), and `rm --force` removes the container and
 then the run; with an absent container `status` reports `startup_failed` with no
 log and `rm --force` removes the run. `rm` and the hub's delete endpoint refuse a

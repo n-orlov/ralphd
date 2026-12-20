@@ -572,16 +572,20 @@ docker's explicit missing-container response for that name, as the whole of its
 error output — a refusal that merely quotes the phrase is **unknown**; **exited**, **running**, and
 **unknown** for a daemon that cannot say). An **exited** container reports
 `state: startup_failed` with its exit code and the last 50 lines of its log,
-scrubbed with the run's own secret map before it is split into lines: each of the
-log's two streams is scrubbed whole, as docker returned it with line ends normalised
-to LF, before its edges are trimmed (a secret that spans line breaks is masked whole,
-leading whitespace and all, even when it opens the stderr stream or was written with
-CRLF, and each of its lines on its own when the tail cuts it); they are recorded in the run dir as
+scrubbed with the run's own secret map before any line is selected or split: `status`
+asks docker for the whole log (never `docker logs --tail`, which would cut it before
+the scrub), each of its two streams is scrubbed whole, as docker returned it with
+line ends normalised to LF, before its edges are trimmed, and only then are the last
+50 lines taken (a secret that spans line breaks is masked whole, leading whitespace
+and all, even when it opens the stderr stream, was written with CRLF or sits just
+before the last 50 lines, and each of its lines on its own when the log docker kept
+itself begins inside it); they are recorded in the run dir as
 `startup-failure.json` the first time `status` sees them, and later calls reuse
 the record without asking docker for the log again. An **absent** container
 reports `startup_failed` with no log (or the one already recorded). A **running**
 one reports `starting` and an **unknown** one `unknown`, neither claiming a
-failure. `--json` carries `startupContainer` (the four-state reading) and
+failure; an inspect answer that is not valid UTF-8 is malformed and reads as
+**unknown** for `status` and `rm` alike. `--json` carries `startupContainer` (the four-state reading) and
 `startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
 `null` exit code when none exists). A `status.json` that exists but cannot be
 read, decoded as UTF-8 or parsed is a different error (exit `3`: "unreadable or malformed") from a
