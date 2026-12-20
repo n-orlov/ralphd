@@ -1120,6 +1120,7 @@ async function loadArtifacts(runId) {
 const ARTIFACT_PAGE_LIMIT = 200;
 const ARTIFACT_KIND_DIR = "dir";
 const ARTIFACT_KIND_HTML = "html";
+const ARTIFACT_KIND_MARKDOWN = "markdown";
 
 function artifactDownloadPath(runId, path) {
   return hubURL(`/api/runs/${encodeURIComponent(runId)}/artifacts-download/` +
@@ -1137,7 +1138,7 @@ function artifactListPath(runId, st) {
 // Which preview a one-file view gets: `view.kind` is the server's sniff (an
 // image, plain text, or opaque binary); the listing's extension kind only
 // decides whether a text file is shown as a rendered-in-sandbox document.
-function artifactPreviewNodes(runId, entry, view) {
+function artifactPreviewNodes(runId, entry, view, openPath) {
   const path = String(entry.path || "");
   if (view && view.kind === ARTIFACT_KIND_IMAGE) {
     return [h("img", { class: "artifact-preview-image", alt: path,
@@ -1153,6 +1154,11 @@ function artifactPreviewNodes(runId, entry, view) {
       // sandbox="" : every restriction on, nothing re-enabled.
       nodes.push(h("iframe", { class: "artifact-preview-html", sandbox: "",
                                srcdoc: view.content, title: path }));
+    } else if (entry.kind === ARTIFACT_KIND_MARKDOWN) {
+      // Base = the directory holding this artifact, relative to the artifacts root.
+      const slash = path.lastIndexOf("/");
+      nodes.push(...renderMarkdown(view.content, {
+        runId, base: slash < 0 ? "" : path.slice(0, slash), open: openPath }));
     } else {
       nodes.push(h("pre", { class: "artifact-preview-text" }, [view.content]));
     }
@@ -1162,6 +1168,458 @@ function artifactPreviewNodes(runId, entry, view) {
     ? view.text : "(failed to load " + path + ")";
   nodes.push(h("pre", { class: "artifact-preview-text" }, [text]));
   return nodes;
+}
+
+// ---- markdown preview (D.1)
+//
+// The renderer is IN-REPO (this section of app.js), not a vendored library:
+// the safety boundary is the DOM builder, and a vendored parser would put a
+// third party's output rules between agent text and the page. The parser
+// below only ever produces TOKENS (plain objects); `mdBlockNodes` /
+// `mdInlineNodes` then build the DOM with `h()`, and only these elements are
+// ever created: h1-h6, p, em, strong, code, pre, ul, ol, li, blockquote,
+// table, thead, tbody, tr, th, td, hr, a, img, br. Agent text reaches the page
+// as text nodes and attribute VALUES (`href`, `src`, `alt`), never through
+// `innerHTML`, `outerHTML`, `insertAdjacentHTML` or `document.write`; a raw
+// `<tag>` or `&entity;` in the markdown has no meaning to the tokenizer and is
+// shown as the literal characters. `HUB_CSP` is untouched: `script-src 'self'`.
+//
+// `ctx` = `{ runId, base, open }`. `base` is the containing artifact's
+// directory relative to the artifacts root ("" for the root itself), or null
+// in a dialog with no artifact base (PRD, documents, reflection reports),
+// where a relative link or image renders as literal text. `open(path)` opens
+// a resolved artifact path in the hub's artifact view.
+
+const MD_ALLOWED_SCHEMES = ["http:", "https:", "mailto:"];
+const MD_ESCAPABLE = "\\`*_{}[]()#+-.!|>~<&\"'";
+
+// A link/image destination -> `{ kind: "external", href }`, `{ kind:
+// "artifact", path }`, or null (render as text). Pure; no DOM.
+function mdResolveDest(dest, base) {
+  const raw = String(dest || "");
+  // Control characters and whitespace make a scheme unreadable to us but not
+  // to a browser ("java\tscript:"), so any of them refuses the destination.
+  if (!raw || /[\u0000-\u0020\u007f-\u009f\\]/.test(raw)) return null;
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(raw);
+  if (scheme) {
+    const s = scheme[1].toLowerCase() + ":";
+    return MD_ALLOWED_SCHEMES.includes(s) ? { kind: "external", href: raw } : null;
+  }
+  // A `:` before the first `/`, `?` or `#` is a scheme we did not parse.
+  const firstSep = raw.search(/[\/?#]/);
+  const head = firstSep < 0 ? raw : raw.slice(0, firstSep);
+  if (head.includes(":")) return null;
+  if (base == null) return null;
+  if (raw.startsWith("/")) return null;              // absolute and `//host`
+  let pathPart = raw.split("#")[0].split("?")[0];
+  let decoded;
+  try { decoded = decodeURIComponent(pathPart); } catch (e) { return null; }
+  if (/[\u0000-\u001f\u007f\\]/.test(decoded)) return null;
+  const stack = base ? String(base).split("/").filter(Boolean) : [];
+  for (const seg of decoded.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!stack.length) return null;                // outside the artifact root
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (!stack.length) return null;
+  return { kind: "artifact", path: stack.join("/") };
+}
+
+// Index of the `]` closing the `[` at `open` (bracket depth aware, escapes
+// and code spans skipped), or -1.
+function mdFindClose(s, open) {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "`") {
+      const m = /^`+/.exec(s.slice(i));
+      const end = s.indexOf(m[0], i + m[0].length);
+      if (end >= 0) { i = end + m[0].length - 1; continue; }
+      i += m[0].length - 1;
+      continue;
+    }
+    if (c === "[") depth++;
+    else if (c === "]") { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+// `(dest "title")` starting at `s[at] === "("` -> `{ dest, end }` (end is the
+// index just past `)`), or null.
+function mdParseDest(s, at) {
+  let i = at + 1;
+  while (s[i] === " ") i++;
+  let dest = "";
+  if (s[i] === "<") {
+    const close = s.indexOf(">", i);
+    if (close < 0) return null;
+    dest = s.slice(i + 1, close);
+    i = close + 1;
+  } else {
+    let depth = 0;
+    const start = i;
+    for (; i < s.length; i++) {
+      const c = s[i];
+      if (c === "\\") { i++; continue; }
+      if (c === "(") depth++;
+      else if (c === ")") { if (depth === 0) break; depth--; }
+      else if (c === " " || c === "\n") break;
+    }
+    dest = s.slice(start, i);
+  }
+  while (s[i] === " ") i++;
+  if (s[i] === '"' || s[i] === "'") {
+    const q = s[i];
+    const close = s.indexOf(q, i + 1);
+    if (close < 0) return null;
+    i = close + 1;
+    while (s[i] === " ") i++;
+  }
+  if (s[i] !== ")") return null;
+  return { dest, end: i + 1 };
+}
+
+// Index just past the closing run of the code span opening at `s[at]`, or -1.
+function mdCodeSpanEnd(s, at) {
+  const run = /^`+/.exec(s.slice(at))[0];
+  let j = at + run.length;
+  while (j < s.length) {
+    const k = s.indexOf(run, j);
+    if (k < 0) return -1;
+    let e = k + run.length;
+    if (s[e] === "`") { while (s[e] === "`") e++; j = e; continue; }
+    return e;
+  }
+  return -1;
+}
+
+// The inline token shapes -- `{t:"text",v}`, `{t:"code",v}`, `{t:"br"}`, `{t:"em"|"strong",c}`,
+// `{t:"link",c,dest,src}`, `{t:"image",alt,dest,src}`. `src` is the literal
+// markdown, shown when the destination is not allowed.
+function mdInlineTokens(s) {
+  const out = [];
+  let buf = "";
+  const flush = () => { if (buf) { out.push({ t: "text", v: buf }); buf = ""; } };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "\\") {
+      if (s[i + 1] === "\n") { flush(); out.push({ t: "br" }); i += 2; continue; }
+      if (i + 1 < s.length && MD_ESCAPABLE.includes(s[i + 1])) { buf += s[i + 1]; i += 2; continue; }
+      buf += c; i++; continue;
+    }
+    if (c === "\n") {
+      if (/ {2,}$/.test(buf)) { buf = buf.replace(/ +$/, ""); flush(); out.push({ t: "br" }); }
+      else { buf = buf.replace(/ +$/, "") + "\n"; }
+      i++;
+      while (s[i] === " ") i++;
+      continue;
+    }
+    if (c === "`") {
+      const run = /^`+/.exec(s.slice(i))[0];
+      const end = mdCodeSpanEnd(s, i);
+      if (end < 0) { buf += run; i += run.length; continue; }
+      let v = s.slice(i + run.length, end - run.length).replace(/\n/g, " ");
+      if (v.length > 2 && v.startsWith(" ") && v.endsWith(" ") && v.trim()) v = v.slice(1, -1);
+      flush(); out.push({ t: "code", v });
+      i = end;
+      continue;
+    }
+    if ((c === "!" && s[i + 1] === "[") || c === "[") {
+      const isImg = c === "!";
+      const open = isImg ? i + 1 : i;
+      const close = mdFindClose(s, open);
+      if (close > 0 && s[close + 1] === "(") {
+        const d = mdParseDest(s, close + 1);
+        if (d) {
+          const label = s.slice(open + 1, close);
+          flush();
+          const src = s.slice(i, d.end);
+          if (isImg) out.push({ t: "image", alt: label, dest: d.dest, src });
+          else out.push({ t: "link", c: mdInlineTokens(label), dest: d.dest, src });
+          i = d.end;
+          continue;
+        }
+      }
+      buf += c; i++; continue;
+    }
+    if (c === "*" || c === "_") {
+      const double = s[i + 1] === c;
+      const len = double ? 2 : 1;
+      const delim = c.repeat(len);
+      const prev = i > 0 ? s[i - 1] : " ";
+      const intraword = c === "_" && /[A-Za-z0-9]/.test(prev);
+      const after = s[i + len];
+      if (!intraword && after !== undefined && !/\s/.test(after)) {
+        let end = -1;
+        for (let k = i + len; k < s.length; k++) {
+          // a code span or an escaped character cannot close emphasis
+          if (s[k] === "\\") { k++; continue; }
+          if (s[k] === "`") {
+            const ce = mdCodeSpanEnd(s, k);
+            k = ce > 0 ? ce - 1 : k + /^`+/.exec(s.slice(k))[0].length - 1;
+            continue;
+          }
+          if (!s.startsWith(delim, k)) continue;
+          const before = s[k - 1];
+          const next = s[k + len];
+          const closes = !/\s/.test(before) && (k > i + len) &&
+            (len === 2 || (next !== c && before !== c)) &&
+            !(c === "_" && next !== undefined && /[A-Za-z0-9]/.test(next));
+          if (closes) { end = k; break; }
+        }
+        if (end > 0) {
+          flush();
+          out.push({ t: double ? "strong" : "em", c: mdInlineTokens(s.slice(i + len, end)) });
+          i = end + len;
+          continue;
+        }
+      }
+      buf += delim; i += len; continue;
+    }
+    buf += c; i++;
+  }
+  flush();
+  return out;
+}
+
+const MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const MD_ATX_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+const MD_HR_RE = /^ {0,3}([-*_])(?: *\1){2,} *$/;
+const MD_ITEM_RE = /^( {0,3})([-*+]|\d{1,9}[.)])( +|$)(.*)$/;
+const MD_TABLE_SEP_RE = /^ *\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *$/;
+
+function mdSplitRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && s[i + 1] === "|") { cur += "|"; i++; }
+    else if (s[i] === "|") { cells.push(cur.trim()); cur = ""; }
+    else cur += s[i];
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function mdStartsBlock(line) {
+  return MD_FENCE_RE.test(line) || MD_ATX_RE.test(line) || MD_HR_RE.test(line) ||
+    /^ {0,3}>/.test(line) || MD_ITEM_RE.test(line);
+}
+
+// The block token shapes -- `{t:"heading",level,c}`, `{t:"para",c}`, `{t:"code",v,lang}`,
+// `{t:"hr"}`, `{t:"quote",c:[blocks]}`, `{t:"list",ordered,start,tight,items:[[blocks]]}`,
+// `{t:"table",head:[inline],align:[..],rows:[[inline]]}`. Lines are consumed
+// by tests on their text only; nothing is ever evaluated or interpolated.
+function mdBlockTokens(text) {
+  const lines = String(text).replace(/\r\n?/g, "\n").replace(/\t/g, "    ").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    let m = MD_FENCE_RE.exec(line);
+    if (m) {
+      const fence = m[1];
+      const body = [];
+      i++;
+      while (i < lines.length) {
+        const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines[i]);
+        if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { i++; break; }
+        body.push(lines[i]);
+        i++;
+      }
+      out.push({ t: "code", v: body.join("\n"), lang: m[2] || "" });
+      continue;
+    }
+    m = MD_ATX_RE.exec(line);
+    if (m) {
+      out.push({ t: "heading", level: m[1].length, c: mdInlineTokens((m[2] || "").trim()) });
+      i++;
+      continue;
+    }
+    if (MD_HR_RE.test(line)) { out.push({ t: "hr" }); i++; continue; }
+    if (/^ {0,3}>/.test(line)) {
+      const inner = [];
+      while (i < lines.length && /^ {0,3}>/.test(lines[i])) {
+        inner.push(lines[i].replace(/^ {0,3}> ?/, ""));
+        i++;
+      }
+      out.push({ t: "quote", c: mdBlockTokens(inner.join("\n")) });
+      continue;
+    }
+    m = MD_ITEM_RE.exec(line);
+    if (m) {
+      const ordered = /\d/.test(m[2][0]);
+      const bulletKind = ordered ? m[2].slice(-1) : m[2];
+      const items = [];
+      let tight = true;
+      let start = ordered ? parseInt(m[2], 10) : 1;
+      while (i < lines.length) {
+        const im = MD_ITEM_RE.exec(lines[i]);
+        if (!im || /\d/.test(im[2][0]) !== ordered ||
+            (ordered ? im[2].slice(-1) : im[2]) !== bulletKind || MD_HR_RE.test(lines[i])) break;
+        const width = im[1].length + im[2].length + (im[3].length || 1);
+        const body = [im[4]];
+        i++;
+        let sawBlank = false;
+        while (i < lines.length) {
+          const l = lines[i];
+          if (!l.trim()) {
+            // a blank line continues the item only when an indented line follows
+            let j = i;
+            while (j < lines.length && !lines[j].trim()) j++;
+            if (j < lines.length && /^ +\S/.test(lines[j]) &&
+                lines[j].length - lines[j].trimStart().length >= width) {
+              for (; i < j; i++) body.push("");
+              sawBlank = true;
+              continue;
+            }
+            break;
+          }
+          const indent = l.length - l.trimStart().length;
+          if (indent >= width) { body.push(l.slice(width)); i++; continue; }
+          if (!sawBlank && !mdStartsBlock(l)) { body.push(l.trim()); i++; continue; }
+          break;
+        }
+        if (sawBlank) tight = false;
+        items.push(mdBlockTokens(body.join("\n")));
+        // blank lines between two items make the list loose
+        let j = i;
+        while (j < lines.length && !lines[j].trim()) j++;
+        const nx = j > i && j < lines.length ? MD_ITEM_RE.exec(lines[j]) : null;
+        if (nx && /\d/.test(nx[2][0]) === ordered &&
+            (ordered ? nx[2].slice(-1) : nx[2]) === bulletKind) { tight = false; i = j; }
+      }
+      out.push({ t: "list", ordered, start, tight, items });
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && MD_TABLE_SEP_RE.test(lines[i + 1]) &&
+        lines[i + 1].includes("-") && mdSplitRow(line).length === mdSplitRow(lines[i + 1]).length) {
+      const head = mdSplitRow(line);
+      const align = mdSplitRow(lines[i + 1]).map((c) =>
+        c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" :
+          c.startsWith(":") ? "left" : "");
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !mdStartsBlock(lines[i])) {
+        const cells = mdSplitRow(lines[i]);
+        while (cells.length < head.length) cells.push("");
+        rows.push(cells.slice(0, head.length).map(mdInlineTokens));
+        i++;
+      }
+      out.push({ t: "table", head: head.map(mdInlineTokens), align, rows });
+      continue;
+    }
+    const para = [line.replace(/^ +/, "")];
+    i++;
+    while (i < lines.length && lines[i].trim() && !mdStartsBlock(lines[i])) {
+      para.push(lines[i].replace(/^ +/, ""));
+      i++;
+    }
+    out.push({ t: "para", c: mdInlineTokens(para.join("\n").replace(/\s+$/, "")) });
+  }
+  return out;
+}
+
+function mdInlineNodes(tokens, ctx) {
+  const nodes = [];
+  for (const tok of tokens) {
+    if (tok.t === "text") nodes.push(document.createTextNode(tok.v));
+    else if (tok.t === "br") nodes.push(h("br", {}, []));
+    else if (tok.t === "code") nodes.push(h("code", {}, [tok.v]));
+    else if (tok.t === "em") nodes.push(h("em", {}, mdInlineNodes(tok.c, ctx)));
+    else if (tok.t === "strong") nodes.push(h("strong", {}, mdInlineNodes(tok.c, ctx)));
+    else if (tok.t === "link") {
+      const r = mdResolveDest(tok.dest, ctx && ctx.base);
+      if (r && r.kind === "external") {
+        nodes.push(h("a", { href: r.href, rel: "noopener noreferrer", target: "_blank" },
+                     mdInlineNodes(tok.c, ctx)));
+      } else if (r && r.kind === "artifact" && ctx && ctx.open) {
+        nodes.push(h("a", {
+          href: ctx.runId ? artifactDownloadPath(ctx.runId, r.path) : "#",
+          class: "md-artifact-link", "data-artifact": r.path,
+          onclick: (ev) => {
+            if (ev.button || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+            ev.preventDefault();
+            ctx.open(r.path);
+          },
+        }, mdInlineNodes(tok.c, ctx)));
+      } else {
+        nodes.push(document.createTextNode(tok.src));
+      }
+    } else if (tok.t === "image") {
+      const r = mdResolveDest(tok.dest, ctx && ctx.base);
+      if (r && r.kind === "artifact" && ctx && ctx.runId) {
+        const img = h("img", { class: "md-image", alt: tok.alt, src: artifactRawPath(ctx.runId, r.path) }, []);
+        // The raw route serves sniffed images only; anything else is shown as text.
+        img.addEventListener("error", () => {
+          if (img.parentNode) img.parentNode.replaceChild(document.createTextNode(tok.src), img);
+        });
+        nodes.push(img);
+      } else {
+        nodes.push(document.createTextNode(tok.src));
+      }
+    }
+  }
+  return nodes;
+}
+
+function mdBlockNodes(tokens, ctx, tightItem) {
+  const nodes = [];
+  for (const tok of tokens) {
+    if (tok.t === "heading") {
+      nodes.push(h("h" + tok.level, {}, mdInlineNodes(tok.c, ctx)));
+    } else if (tok.t === "para") {
+      if (tightItem) nodes.push(...mdInlineNodes(tok.c, ctx));
+      else nodes.push(h("p", {}, mdInlineNodes(tok.c, ctx)));
+    } else if (tok.t === "code") {
+      const attrs = tok.lang ? { class: "md-lang-" + tok.lang.replace(/[^A-Za-z0-9_-]/g, "") } : {};
+      nodes.push(h("pre", {}, [h("code", attrs, [tok.v])]));
+    } else if (tok.t === "hr") {
+      nodes.push(h("hr", {}, []));
+    } else if (tok.t === "quote") {
+      nodes.push(h("blockquote", {}, mdBlockNodes(tok.c, ctx, false)));
+    } else if (tok.t === "list") {
+      const attrs = tok.ordered && tok.start !== 1 ? { start: String(tok.start) } : {};
+      nodes.push(h(tok.ordered ? "ol" : "ul", attrs,
+        tok.items.map((blocks) => h("li", {}, mdBlockNodes(blocks, ctx, tok.tight)))));
+    } else if (tok.t === "table") {
+      const cell = (tag, toks, k) => h(tag, tok.align[k] ? { class: "md-align-" + tok.align[k] } : {},
+                                       mdInlineNodes(toks, ctx));
+      nodes.push(h("table", {}, [
+        h("thead", {}, [h("tr", {}, tok.head.map((c, k) => cell("th", c, k)))]),
+        h("tbody", {}, tok.rows.map((r) => h("tr", {}, r.map((c, k) => cell("td", c, k))))),
+      ]));
+    }
+  }
+  return nodes;
+}
+
+// The one entry point: markdown text -> an ARRAY of DOM nodes, every one an
+// allowlisted element (no wrapper `div`). Each top-level element carries the
+// class `md`, the hook `style.css` scopes the rendered look to.
+function renderMarkdown(text, ctx) {
+  const nodes = mdBlockNodes(mdBlockTokens(text), ctx || {}, false);
+  for (const n of nodes) if (n.setAttribute) n.className = (n.className ? n.className + " " : "") + "md";
+  return nodes;
+}
+
+// A relative link in a previewed artifact: the target's `kind` is the
+// listing's own extension rule (`state._ARTIFACT_EXT_KINDS`), restated here
+// only for the two kinds the preview treats differently.
+function artifactEntryFor(path) {
+  const name = String(path).split("/").pop();
+  const kind = /\.(md|markdown)$/i.test(name) ? ARTIFACT_KIND_MARKDOWN :
+    /\.html?$/i.test(name) ? ARTIFACT_KIND_HTML : "text";
+  return { path, name, kind };
 }
 
 async function openArtifactBrowser(runId) {
@@ -1269,7 +1727,8 @@ async function openArtifactBrowser(runId) {
     const { ok, body } = await getJSON(
       `/api/runs/${encodeURIComponent(runId)}/artifacts/` +
       encodeURIComponent(String(entry.path || "")));
-    for (const n of artifactPreviewNodes(runId, entry, ok ? body : null)) preview.appendChild(n);
+    for (const n of artifactPreviewNodes(runId, entry, ok ? body : null,
+        (p) => { previewFile(artifactEntryFor(p)); })) preview.appendChild(n);
   };
 
   form.addEventListener("submit", (ev) => {

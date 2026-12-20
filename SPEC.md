@@ -8836,7 +8836,33 @@ file through the 1 MiB `ARTIFACT_PREVIEW_MAX_BYTES` cap (`artifact_entry`
 carries `truncated: true` and the full size when the file is larger), serves an
 image under `ARTIFACT_INLINE_MAX_BYTES` (5 MiB), and hands out any file whole
 as an attachment (`artifact_download`). Every one of those resolves its name
-through `artifact_relpath`, the one guard. `ralphctl artifacts <id> show`
+through `artifact_relpath`, the one guard.
+
+**Markdown previews (v0.43 requirement D.1).** The hub renders a `.md` preview
+(`kind: markdown`) as DOM instead of a `<pre>` text node. The renderer is
+**in-repo** (the `md*` functions in `web/app.js`), not a vendored library:
+the safety boundary is the DOM builder, and a vendored parser would put a third
+party's output rules between agent text and the page, and a new asset (and a
+runtime dependency, or a pinned copy to keep current) for a dialect this small.
+It tokenises the markdown, then builds nodes with `h()` for exactly these
+elements: h1-h6, p, em, strong, code, pre, ul, ol, li, blockquote, table, thead,
+tbody, tr, th, td, hr, a, img and br. No agent text reaches `innerHTML`,
+`outerHTML`, `insertAdjacentHTML` or `document.write`; raw HTML and `&entity;`
+text have no meaning to the tokenizer and show as the literal characters.
+Syntax is what the golden fixtures pin: ATX headings, paragraphs, emphasis,
+strong emphasis, inline code, fenced code, lists, blockquotes, pipe tables,
+rules, links and images. A link becomes an `a` only for `http:`, `https:`,
+`mailto:` (these carry `rel="noopener noreferrer" target="_blank"`) or a
+relative path, which resolves against the previewed file's directory and opens
+that artifact in the artifact view; a path that resolves outside the artifacts
+root, any other scheme, a `//host` or `/rooted` path and any destination holding
+whitespace or control characters show as the text they were written as. An
+image is built only for a relative path, which resolves the same way and is
+served by the artifact raw route (sniffed images only; a file that is not one
+falls back to its text). With no artifact base (a dialog that is not an
+artifact) a relative link or image shows as literal text. `HUB_CSP` is
+unchanged (`script-src 'self'`, no `'unsafe-inline'`) and the package gains no
+runtime dependency. `ralphctl artifacts <id> show`
 prints the same capped view, naming the cap when it applied; `pull` copies
 whole files.
 

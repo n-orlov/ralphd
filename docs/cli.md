@@ -4897,7 +4897,11 @@ JSON endpoints served under `/api/`:
   the section's "Browse artifacts" button opens a modal over the listing below
   (directory navigation, a name search backed by `q`, paging, a preview pane
   and a download link per file; an html file previews in an `<iframe sandbox>`
-  with no `allow-scripts` and no `allow-same-origin`).
+  with no `allow-scripts` and no `allow-same-origin`, and a markdown file
+  renders as an allowlisted DOM built by the page's own renderer, never as
+  injected HTML: relative links open the target artifact, relative images load
+  through the raw route, and raw HTML, other schemes and paths outside the
+  artifacts root show as text; see SPEC.md §12 "Markdown previews").
 - `GET /api/runs/<id>/artifacts?offset=&limit=&q=&dir=&top=` and `GET
   /api/runs/<id>/artifacts/<path>` — what the job left behind in `artifacts/`,
   for the hub's **Artifacts** panel and its dialogs (issue #18.3, #294). The
