@@ -358,6 +358,83 @@ def test_status_records_the_scrubbed_log_tail_once_and_reuses_it(fake_ctl):
     assert len(_log_calls(fake_ctl)) == 1   # reused, not re-read
 
 
+# A synthetic multiline credential (a PEM-shaped value) registered in the run's
+# secret map through its llm-wiring env: each line on its own is a long,
+# distinctive string, so any one of them in an output is a leak.
+_PEM_LINES = ("-----BEGIN SYNTHETIC TEST KEY-----",
+              "c3ludGhldGljLWtleS1saW5lLW9uZS1BQUFBQUFBQUFB",
+              "c3ludGhldGljLWtleS1saW5lLXR3by1CQkJCQkJCQkJC",
+              "-----END SYNTHETIC TEST KEY-----")
+MULTILINE_SECRET = "\n".join(_PEM_LINES)
+
+
+def _seed_multiline_secret(fctl: FakeCtl, run_id: str) -> None:
+    fctl.seed(run_id, state=None)
+    (fctl.config_dir(run_id) / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": MULTILINE_SECRET}}))
+
+
+def _assert_no_secret_line(text: str) -> None:
+    for line in _PEM_LINES:
+        assert line not in text, f"secret line leaked: {line!r}"
+
+
+def test_status_redacts_a_multiline_secret_in_the_log_tail_as_a_whole(fake_ctl):
+    """The log tail is scrubbed as one text before it is split, selected or
+    persisted: a registered credential that spans line breaks is masked across
+    them, in the first and the cached `status` (text and JSON) and in
+    startup-failure.json, while the neighbouring lines and the exit code stay
+    and the cached call asks docker for no second log."""
+    _seed_multiline_secret(fake_ctl, "tst-pem")
+    fake_ctl.container("tst-pem", "exited")
+    fake_ctl.fake.exit_code = "23"
+    fake_ctl.fake.logs_out = ("engine: loading provider key\n"
+                              f"{MULTILINE_SECRET}\n"
+                              "engine: fatal: key rejected\n")
+
+    _, first = _status_json(fake_ctl, "tst-pem")
+    first_text = fake_ctl.run("status", "tst-pem").stdout
+    on_disk = (fake_ctl.run_dir("tst-pem") / "startup-failure.json").read_text()
+    assert len(_log_calls(fake_ctl)) == 1
+
+    fake_ctl.fake.exited.clear()            # the container is removed meanwhile
+    _, cached = _status_json(fake_ctl, "tst-pem")
+    cached_text = fake_ctl.run("status", "tst-pem").stdout
+    assert len(_log_calls(fake_ctl)) == 1   # the saved tail, not a second docker logs
+
+    for out in (json.dumps(first), first_text, on_disk, json.dumps(cached), cached_text):
+        _assert_no_secret_line(out)
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["state"] == "startup_failed"
+        assert doc["startupFailure"]["exitCode"] == "23"
+        assert tail[0] == "engine: loading provider key"
+        assert tail[-1] == "engine: fatal: key rejected"
+        assert any("[REDACTED" in line for line in tail)
+    assert cached["startupFailure"] == first["startupFailure"]
+    assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
+    for text in (first_text, cached_text):
+        assert "exited with code 23" in text
+        assert "engine: loading provider key" in text
+        assert "engine: fatal: key rejected" in text
+
+
+def test_status_masks_the_lines_of_a_multiline_secret_the_log_tail_cut(fake_ctl):
+    """`docker logs --tail` can start inside a multiline value, and a container
+    can write it with CRLF line ends; neither leaves the whole value to match,
+    so each of its lines is still masked on its own."""
+    _seed_multiline_secret(fake_ctl, "tst-cut")
+    fake_ctl.container("tst-cut", "exited")
+    fake_ctl.fake.logs_out = ("\r\n".join(_PEM_LINES[1:]) + "\r\n"
+                              "engine: fatal: key rejected\n")
+
+    _, doc = _status_json(fake_ctl, "tst-cut")
+    on_disk = (fake_ctl.run_dir("tst-cut") / "startup-failure.json").read_text()
+    for out in (json.dumps(doc), on_disk, fake_ctl.run("status", "tst-cut").stdout):
+        _assert_no_secret_line(out)
+    assert doc["startupFailure"]["logTail"][-1] == "engine: fatal: key rejected"
+
+
 def test_status_of_an_absent_container_without_status_json_is_startup_failed_with_no_log(fake_ctl):
     _seed_no_status(fake_ctl, "tst-absent")
     res, doc = _status_json(fake_ctl, "tst-absent")

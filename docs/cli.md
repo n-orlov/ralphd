@@ -572,7 +572,9 @@ docker's explicit missing-container response for that name, as the whole of its
 error output — a refusal that merely quotes the phrase is **unknown**; **exited**, **running**, and
 **unknown** for a daemon that cannot say). An **exited** container reports
 `state: startup_failed` with its exit code and the last 50 lines of its log,
-scrubbed with the run's own secret map; they are recorded in the run dir as
+scrubbed with the run's own secret map as one text before it is split into lines
+(a secret that spans line breaks is masked whole, and each of its lines on its own
+when the tail cuts it); they are recorded in the run dir as
 `startup-failure.json` the first time `status` sees them, and later calls reuse
 the record without asking docker for the log again. An **absent** container
 reports `startup_failed` with no log (or the one already recorded). A **running**

@@ -68,7 +68,8 @@ from ..engine import privsep
 from ..engine import providers as providers_mod
 from ..engine.llm import (UnroutableHatModel, _tier_leaf_ref, check_declared_settings,
                           check_hat_routes, check_ref_route)
-from ..engine.redact import is_secret_name, job_yaml_secrets, scrub_text
+from ..engine.redact import (MIN_SECRET_LEN, is_secret_name, job_yaml_secrets,
+                             mask_values, scrub_text)
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
@@ -3551,11 +3552,18 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
             print(f"  {line}", file=sys.stderr)
 
 
-def _dead_container_facts(container: str, n_lines: int) -> tuple[str, list[str]]:
+def _dead_container_facts(container: str, n_lines: int,
+                          scrub=None) -> tuple[str, list[str]]:
     """The exit code (a string, `unknown` when docker would not say) and the
     last `n_lines` merged log lines of an exited container. The one reader
     behind `start`'s die-before-bind report and `status`'s startup-failure
-    record (E.2), so the two cannot disagree on what a dead container said."""
+    record (E.2), so the two cannot disagree on what a dead container said.
+
+    `scrub`, when given, is applied to the WHOLE merged log text before it is
+    split into lines or trimmed to `n_lines` (E.2): a secret value that spans
+    a line break -- a multiline credential -- is only recognisable in the
+    unsplit text, and scrubbing line by line would leave every one of its
+    lines readable."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.ExitCode}}", container])
     exit_code = res.stdout.strip() if res.returncode == 0 else "unknown"
     logs = sh([DOCKER, "logs", "--tail", str(n_lines), container])
@@ -3574,8 +3582,12 @@ def _dead_container_facts(container: str, n_lines: int) -> tuple[str, list[str]]
     # stderr, which is not container output and must not be shown as such.
     tail_lines: list[str] = []
     if logs.returncode == 0:
-        for stream in (logs.stdout, logs.stderr):
-            tail_lines += (stream or "").strip().splitlines()
+        merged = "\n".join(text for text in ((stream or "").strip()
+                                             for stream in (logs.stdout, logs.stderr))
+                           if text)
+        if scrub is not None:
+            merged = scrub(merged)
+        tail_lines = merged.splitlines()
     return exit_code, tail_lines[-n_lines:]
 
 
@@ -4629,12 +4641,37 @@ STARTUP_FAILURE_FILE = "startup-failure.json"
 _STARTUP_LOG_LINES = 50
 
 
+def _startup_log_scrubber(run_id: str):
+    """The scrub `_startup_status` applies to a dead container's whole log
+    text (E.2): the run's own secret map (`job_yaml_secrets` over the run's
+    config dir) through the existing `scrub_text`, on the unsplit text so a
+    multiline value is matched across its line breaks.
+
+    Then, as a backstop, each line of a multiline value (at least
+    `MIN_SECRET_LEN` long) is masked on its own: `docker logs --tail` may cut
+    the log inside such a value, or the container may have written it with
+    other line endings, and neither leaves the whole value to match."""
+    secrets_map = job_yaml_secrets(config_root(run_id))
+    pieces: dict[str, str] = {}
+    for value, label in secrets_map.items():
+        if "\n" in value or "\r" in value:
+            for piece in value.splitlines():
+                piece = piece.strip()
+                if len(piece) >= MIN_SECRET_LEN:
+                    pieces.setdefault(piece, f"[REDACTED:{label}]")
+
+    def scrub(text: str) -> str:
+        return mask_values(scrub_text(text, extra=secrets_map), pieces)
+    return scrub
+
+
 def _startup_status(run_id: str) -> dict:
     """The status document of a run dir that has no status.json (E.2),
     decided from the job container's four states (`container_state`):
 
     * exited -> `startup_failed` with the container's exit code and the last
-      `_STARTUP_LOG_LINES` log lines, scrubbed with the run's own secret map
+      `_STARTUP_LOG_LINES` log lines, scrubbed as one text (`_startup_log_scrubber`,
+      before the split, so a multiline secret is caught) with the run's own secret map
       and recorded in `STARTUP_FAILURE_FILE` the first time they are seen --
       later calls reuse the record and do not ask docker for logs again;
     * absent -> `startup_failed` with no log (or the one already recorded);
@@ -4654,12 +4691,11 @@ def _startup_status(run_id: str) -> dict:
         status["state"] = "startup_failed"
         if recorded is None and liveness == CONTAINER_EXITED:
             exit_code, tail = _dead_container_facts(
-                job_container_name(run_id), _STARTUP_LOG_LINES)
-            secrets_map = job_yaml_secrets(config_root(run_id))
+                job_container_name(run_id), _STARTUP_LOG_LINES,
+                scrub=_startup_log_scrubber(run_id))
             recorded = {
                 "exitCode": exit_code,
-                "logTail": [scrub_text(line, extra=secrets_map)
-                            for line in tail],
+                "logTail": tail,
                 "recordedAt": utcnow(),
             }
             tmp = rdir / (STARTUP_FAILURE_FILE + ".tmp")
