@@ -565,6 +565,23 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
 
+A run dir whose engine never wrote a `status.json` is a run that died at
+startup, and `status` says so instead of "not found" (v0.43 E.2). It asks docker
+about the job container through the strict reading `rm` uses (**absent** only on
+docker's explicit missing-container response; **exited**, **running**, and
+**unknown** for a daemon that cannot say). An **exited** container reports
+`state: startup_failed` with its exit code and the last 50 lines of its log,
+scrubbed with the run's own secret map; they are recorded in the run dir as
+`startup-failure.json` the first time `status` sees them, and later calls reuse
+the record without asking docker for the log again. An **absent** container
+reports `startup_failed` with no log (or the one already recorded). A **running**
+one reports `starting` and an **unknown** one `unknown`, neither claiming a
+failure. `--json` carries `startupContainer` (the four-state reading) and
+`startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
+`null` exit code when none exists). A `status.json` that exists but cannot be
+read or parsed is a different error (exit `3`: "unreadable or malformed") from a
+run dir that does not exist ("not found").
+
 The `state:` line names up to two markers, space-separated after the raw
 state word, whenever they apply (issue #269). The first is the pause
 marker (the same one `ralphctl runs` and the hub run list render): `⏸ parked for input` marks an `awaiting_input` run: the engine is asking the operator about findings (a bare `ralphctl unpause` is refused, naming `ralphctl answer`). `⏸ held on <reason> escalation` marks a run directory written by 0.35 that was holding on an incurable-finding escalation — a pause kept in memory only, so its `state`
@@ -2862,11 +2879,23 @@ it deletes only when the run's recorded state is terminal (`succeeded`,
 (v0.36 requirement G — the budget hold has no iteration in flight at all,
 so it is accepted like a stopped run; plain `rm` gives it no refusal of its own
 either, only the generic container-still-exists one). Anything else —
-`starting`/`running`, an unrecognized state, or a `status.json` that is
-missing or unreadable — exits `5` with
+`starting`/`running` or an unrecognized state — exits `5` with
 "job still running (state: …) — `abort` first, then `rm --force`" and touches
 nothing at all: no container is removed and neither directory is deleted.
 Killing a live job stays explicit (`abort`, or `stop --force`).
+
+`rm` asks docker about the job container through the same strict reading
+`status` uses, and tells four states apart: **absent** (docker answered that no
+such container exists — the only evidence of absence), **exited**, **running**,
+and **unknown** (no docker client, an unreachable or refusing daemon, a
+malformed answer). A run dir with **no `status.json`** is a run whose engine
+died before writing one: with an exited container, `rm --force` removes the
+container through `stop`'s teardown and then the run; with an absent container,
+`rm --force` removes the run. A running or unknown container is refused (`5`),
+as is a `status.json` that exists but cannot be read or parsed — a missing file
+and a corrupt one are different things — and as is a container docker will not
+remove (the run is then kept, with its state). A recorded state other than the
+ones above, on a container that exists, is refused exactly as before.
 
 The reflect unwind's `finishing` state (task 012, #56; a settled verdict not
 yet written as a terminal state, sorted between `running` and `succeeded` in
@@ -5096,6 +5125,12 @@ JSON endpoints served under `/api/`:
   browser is never the only way to make progress. An unknown run id — and any
   id that is not the plain name of a directory directly under
   `<registry>/runs/`, e.g. a percent-encoded `..` — answers `404`.
+
+  Once the state gate passes, the job container is read the way `rm` reads it
+  (v0.43 E.2): a container docker neither shows nor reports missing (an
+  unreachable or refusing daemon) answers `409` "cannot tell whether this run's
+  container exists …" with nothing deleted, and a container docker will not
+  remove answers `500` with the run kept.
 
   Which of the two answers a run would get is also *published*, as
   `deletable`/`deleteRefusal` on `GET /api/runs`' rows and on

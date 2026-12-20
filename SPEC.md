@@ -7655,11 +7655,23 @@ marker) and then deletes both directories. It is a shortcut past a *stale*
 container, not a way to kill live work — it deletes only when the run's recorded
 state is terminal (or `finishing`/`exhausted`, neither of which has an iteration
 in flight), and anything else (`starting`/`running`, an unrecognized
-state, a missing or unreadable `status.json`) exits `5` having touched nothing at
-all: no container removed, no directory deleted. Killing a live job stays
-explicit (`abort`, or `stop --force`). A run with no container record takes the
-plain path, so a zombie run dir still recording `running` remains deletable as
-before.
+state) exits `5` having touched nothing at all: no container removed, no
+directory deleted. Killing a live job stays explicit (`abort`, or `stop
+--force`). A run whose container docker reports absent takes the plain path, so a
+zombie run dir still recording `running` remains deletable as before.
+
+The CLI reads the job container in four states through one strict liveness
+reading: **absent** needs docker's explicit missing-container response, and an
+unreachable daemon, a malformed answer or any other inspect error is
+**unknown**; the other two are **exited** and **running**. A run dir with no
+`status.json` is an engine that died at startup: with an exited container
+`ralphctl status` reports `startup_failed` with the exit code and the last 50
+log lines (scrubbed with the run's secret map, recorded once in the run dir as
+`startup-failure.json` and reused), and `rm --force` removes the container and
+then the run; with an absent container `status` reports `startup_failed` with no
+log and `rm --force` removes the run. `rm` and the hub's delete endpoint refuse a
+running or unknown container, a `status.json` that exists but is unreadable or
+malformed, and a container docker will not remove (the run is kept).
 
 `repair <id>` sits one step outside the control set: it does not talk to a
 running engine but validates a run dir left inconsistent by a crash, reporting
@@ -7899,7 +7911,7 @@ validation-failed / in-progress flags) beside the rendered cells.
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
 | `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream` |
-| `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container; `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
+| `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container; `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
 | `130` | a follow was interrupted with Ctrl+C | `logs -f`, `logsf` |
 
 Code `5` is the one worth designing against: the command was well-formed and

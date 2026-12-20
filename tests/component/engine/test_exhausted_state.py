@@ -27,7 +27,7 @@ from ralphd.engine import transitions as tr
 
 from tests.component.cli.test_cli_docker import Ctl, ctl  # noqa: F401 (fixture re-export)
 from tests.component.cli.test_cli_resume import _seed_run
-from tests.component.cli.test_cli_rm_force import HAS_CONTAINER, rm_targets
+from tests.component.cli.test_cli_rm_force import rm_targets
 from tests.component.cli.test_cli_rm_force import ctl as rm_ctl  # noqa: F401 (fixture re-export)
 
 __all__ = ["ctl", "rm_ctl"]
@@ -104,8 +104,8 @@ def test_plain_stop_accepts_a_exhausted_run_with_no_force(rm_ctl):
     instead of exiting 5 to demand `abort`/`--force` the way it still does
     for `running` (the control node below)."""
     rm_ctl.seed("tst-stop-exhausted", state="exhausted")
-    res = rm_ctl.run("stop", "tst-stop-exhausted",
-                     env={"STUB_DOCKER_PS_IDS": "sibS"})
+    rm_ctl.fake.listed = ["sibS"]
+    res = rm_ctl.run("stop", "tst-stop-exhausted")
 
     assert res.returncode == 0, res.stderr
     assert "job still running" not in res.stderr
@@ -130,8 +130,8 @@ def test_plain_stop_still_refuses_a_running_run_without_force(rm_ctl):
 
 def test_stop_force_tears_down_a_exhausted_run_too(rm_ctl):
     rm_ctl.seed("tst-stop-exhausted-force", state="exhausted")
-    res = rm_ctl.run("stop", "tst-stop-exhausted-force", "--force",
-                     env={"STUB_DOCKER_PS_IDS": "sib1"})
+    rm_ctl.fake.listed = ["sib1"]
+    res = rm_ctl.run("stop", "tst-stop-exhausted-force", "--force")
     assert res.returncode == 0, res.stderr
     rec = rm_ctl.recorded()
     assert ["rm", "-f", "ralphd-tst-stop-exhausted-force"] in rec
@@ -143,8 +143,9 @@ def test_rm_force_deletes_a_exhausted_run_like_a_stopped_one(rm_ctl):
     accepts a terminal (stopped) run: container torn down through `stop`'s
     own sequence, then both directories deleted."""
     rm_ctl.seed("tst-rm-exhausted-force", state="exhausted")
-    res = rm_ctl.run("rm", "tst-rm-exhausted-force", "--yes", "--force",
-                     env={**HAS_CONTAINER, "STUB_DOCKER_PS_IDS": "sibT"})
+    rm_ctl.container("tst-rm-exhausted-force", "exited")
+    rm_ctl.fake.listed = ["sibT"]
+    res = rm_ctl.run("rm", "tst-rm-exhausted-force", "--yes", "--force")
 
     assert res.returncode == 0, res.stderr
     rec = rm_ctl.recorded()
@@ -182,7 +183,8 @@ def test_plain_rm_of_a_exhausted_run_refuses_only_for_the_container(rm_ctl):
     (`succeeded`) run with a leftover container draws, and never the
     `job still running` wording reserved for live work."""
     rm_ctl.seed("tst-rm-exhausted", state="exhausted")
-    res = rm_ctl.run("rm", "tst-rm-exhausted", "--yes", env=HAS_CONTAINER)
+    rm_ctl.container("tst-rm-exhausted", "exited")
+    res = rm_ctl.run("rm", "tst-rm-exhausted", "--yes")
 
     assert res.returncode == 5
     assert "container still exists" in res.stderr
@@ -194,7 +196,8 @@ def test_plain_rm_of_a_exhausted_run_refuses_only_for_the_container(rm_ctl):
 
     # ... byte-for-byte the stopped run's own refusal.
     rm_ctl.seed("tst-rm-succeeded", state="succeeded")
-    stopped = rm_ctl.run("rm", "tst-rm-succeeded", "--yes", env=HAS_CONTAINER)
+    rm_ctl.container("tst-rm-succeeded", "exited")
+    stopped = rm_ctl.run("rm", "tst-rm-succeeded", "--yes")
     assert stopped.returncode == res.returncode
     assert stopped.stderr == res.stderr
 

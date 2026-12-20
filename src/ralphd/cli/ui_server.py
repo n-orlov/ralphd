@@ -254,6 +254,12 @@ DELETE_REFUSED_FINISHING = ("run is finishing (state: finishing) — wait for it
 DELETE_REFUSED_UNKNOWN = ("cannot establish that this run has finished (state: "
                           "{state}) — check ralphctl repair, then delete it "
                           "with ralphctl rm --force")
+# E.2: the job container could be neither found nor shown missing (docker
+# unreachable, refusing, or answering something unreadable).
+DELETE_REFUSED_CONTAINER_UNKNOWN = (
+    "cannot tell whether this run's container exists (docker did not answer "
+    "with the container or a missing-container response) — fix docker access, "
+    "then delete it")
 # What a status.json that is absent, unreadable or records something this build
 # does not recognize is called in those sentences. It is NOT a state value: it
 # is the admission that we have none.
@@ -2763,9 +2769,19 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     if cli.registry().resolve() != reg.resolve():
         return 500, {"error": "hub registry does not match RALPHD_REGISTRY — "
                               "refusing to delete", "runId": run_id}
-    container_exists = cli.container_record_exists(run_id)
-    cli.remove_run_state(run_id, container_exists=container_exists,
-                         reason=DELETE_TERMINATION_REASON)
+    container = cli.container_state(run_id)
+    if container == cli.CONTAINER_LIVENESS_UNKNOWN:
+        # E.2: docker neither showed the container nor said it is missing, so
+        # nothing is deleted on a guess.
+        return 409, {"error": DELETE_REFUSED_CONTAINER_UNKNOWN,
+                     "runId": run_id, "state": status.get("state")}
+    container_exists = container != cli.CONTAINER_ABSENT
+    try:
+        cli.remove_run_state(run_id, container_exists=container_exists,
+                             reason=DELETE_TERMINATION_REASON)
+    except cli.RunRemovalError as exc:
+        return 500, {"error": str(exc), "runId": run_id,
+                     "state": status.get("state")}
     # Task 004 (A.2): a deleted run's directory is gone -- forget its
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.

@@ -276,3 +276,127 @@ def test_live_run_output_is_unchanged(live, capsys):
     assert doc["containerGone"] is False
     assert "sinceLastUpdateSeconds" not in doc
     run.wait_terminal(timeout=90)
+
+
+# --------------------------------------------------------------------------
+# v0.43 E.2: a run dir whose engine never wrote a status.json
+# --------------------------------------------------------------------------
+import pytest  # noqa: E402
+
+from tests.component.cli.test_cli_rm_force import FakeCtl  # noqa: E402
+from tests.component.cli.test_cli_rm_force import ctl as fake_ctl  # noqa: E402,F401
+
+SECRET = "sk-startup-secret-0123456789"
+
+
+def _seed_no_status(fctl: FakeCtl, run_id: str, *, with_secret=False) -> None:
+    fctl.seed(run_id, state=None)
+    if with_secret:
+        creds = fctl.config_dir(run_id) / "creds"
+        creds.mkdir()
+        (creds / "gateway.env").write_text(f"GATEWAY_TOKEN={SECRET}\n")
+
+
+def _status_json(fctl: FakeCtl, run_id: str):
+    res = fctl.run("--json", "status", run_id)
+    return res, (json.loads(res.stdout) if res.stdout.strip() else None)
+
+
+def _log_calls(fctl: FakeCtl) -> list[list[str]]:
+    return [a for a in fctl.recorded() if a[:1] == ["logs"]]
+
+
+def test_status_of_an_exited_container_without_status_json_is_startup_failed(fake_ctl):
+    _seed_no_status(fake_ctl, "tst-sf")
+    fake_ctl.container("tst-sf", "exited")
+    fake_ctl.fake.exit_code = "17"
+    fake_ctl.fake.logs_out = "".join(f"line {i}\n" for i in range(80))
+    fake_ctl.fake.logs_err = "engine: fatal: could not load job.yaml\n"
+
+    res, doc = _status_json(fake_ctl, "tst-sf")
+
+    assert res.returncode == 0, res.stderr
+    assert doc["state"] == "startup_failed"
+    assert doc["startupContainer"] == "exited"
+    failure = doc["startupFailure"]
+    assert failure["exitCode"] == "17"
+    assert len(failure["logTail"]) == 50
+    assert failure["logTail"][-1] == "engine: fatal: could not load job.yaml"
+    assert failure["logTail"][0] == "line 31"       # the last 50 of 81 lines
+    assert _log_calls(fake_ctl) == [["logs", "--tail", "50", "ralphd-tst-sf"]]
+    recorded = json.loads((fake_ctl.run_dir("tst-sf") / "startup-failure.json").read_text())
+    assert recorded["exitCode"] == "17" and recorded["logTail"] == failure["logTail"]
+
+    human = fake_ctl.run("status", "tst-sf")
+    assert "startup_failed" in human.stdout
+    assert "exited with code 17" in human.stdout
+    assert "engine: fatal: could not load job.yaml" in human.stdout
+
+
+def test_status_records_the_scrubbed_log_tail_once_and_reuses_it(fake_ctl):
+    """The first status call asks docker for the log, scrubs it with the run's
+    own secret map (here a token from the run's creds, under a name no name
+    pattern would catch in the log text) and records it in the run dir; the
+    next call, even after the container is gone, serves the record and does
+    not ask docker for the log again."""
+    _seed_no_status(fake_ctl, "tst-reuse", with_secret=True)
+    fake_ctl.container("tst-reuse", "exited")
+    fake_ctl.fake.logs_out = f"calling gateway with {SECRET}\nboom\n"
+
+    _, first = _status_json(fake_ctl, "tst-reuse")
+    on_disk = (fake_ctl.run_dir("tst-reuse") / "startup-failure.json").read_text()
+    assert SECRET not in on_disk
+    assert SECRET not in json.dumps(first)
+    assert first["startupFailure"]["logTail"][1] == "boom"
+    assert "[REDACTED" in first["startupFailure"]["logTail"][0]
+    assert len(_log_calls(fake_ctl)) == 1
+
+    fake_ctl.fake.exited.clear()            # the container is removed meanwhile
+    _, second = _status_json(fake_ctl, "tst-reuse")
+    assert second["state"] == "startup_failed"
+    assert second["startupFailure"] == first["startupFailure"]
+    assert len(_log_calls(fake_ctl)) == 1   # reused, not re-read
+
+
+def test_status_of_an_absent_container_without_status_json_is_startup_failed_with_no_log(fake_ctl):
+    _seed_no_status(fake_ctl, "tst-absent")
+    res, doc = _status_json(fake_ctl, "tst-absent")
+    assert res.returncode == 0, res.stderr
+    assert doc["state"] == "startup_failed"
+    assert doc["startupContainer"] == "absent"
+    assert doc["startupFailure"] == {"exitCode": None, "logTail": []}
+    assert _log_calls(fake_ctl) == []
+    assert not (fake_ctl.run_dir("tst-absent") / "startup-failure.json").exists()
+    assert "no log" in fake_ctl.run("status", "tst-absent").stdout
+
+
+def test_status_of_a_running_container_without_status_json_is_not_a_failure(fake_ctl):
+    _seed_no_status(fake_ctl, "tst-up")
+    fake_ctl.container("tst-up", "running")
+    _, doc = _status_json(fake_ctl, "tst-up")
+    assert doc["state"] == "starting"
+    assert "startupFailure" not in doc
+    assert _log_calls(fake_ctl) == []
+    assert not (fake_ctl.run_dir("tst-up") / "startup-failure.json").exists()
+
+
+def test_status_with_a_daemon_that_refuses_claims_nothing_about_the_run(fake_ctl):
+    _seed_no_status(fake_ctl, "tst-unk")
+    fake_ctl.container("tst-unk", "unknown")
+    _, doc = _status_json(fake_ctl, "tst-unk")
+    assert doc["state"] == "unknown"
+    assert doc["startupContainer"] == "unknown"
+    assert "startupFailure" not in doc
+    assert _log_calls(fake_ctl) == []
+
+
+def test_status_tells_a_corrupt_status_json_from_a_missing_one_and_from_no_run(fake_ctl):
+    fake_ctl.seed("tst-corrupt", status="{ not json")
+    res = fake_ctl.run("status", "tst-corrupt")
+    assert res.returncode == 3
+    assert "unreadable or malformed" in res.stderr
+    assert "not found" not in res.stderr
+
+    res = fake_ctl.run("status", "tst-no-such-run")
+    assert res.returncode == 3
+    assert "not found" in res.stderr

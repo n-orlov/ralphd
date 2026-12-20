@@ -66,7 +66,7 @@ from ..engine import dead_end as dead_end_mod
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
 from ..engine.llm import UnroutableHatModel, _tier_leaf_ref, check_hat_routes
-from ..engine.redact import is_secret_name, scrub_text
+from ..engine.redact import is_secret_name, job_yaml_secrets, scrub_text
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
@@ -3420,7 +3420,14 @@ CONTAINER_LIVENESS_STATES = (CONTAINER_ABSENT, CONTAINER_RUNNING,
 CONTAINER_LIVENESS_UNKNOWN = "unknown"
 
 
-def _container_liveness(name: str) -> str:
+# E.2: what `docker inspect` prints on stderr, with a non-zero exit, when the
+# daemon answered and has no container by that name ("Error response from
+# daemon: No such object: x", or "No such container: x" from older clients).
+_MISSING_CONTAINER_RE = re.compile(r"no such (?:object|container)\b",
+                                   re.IGNORECASE)
+
+
+def _container_liveness(name: str, *, strict: bool = False) -> str:
     """THE liveness question, in its three-valued form (task 021, #31): one
     of `CONTAINER_ABSENT` / `CONTAINER_RUNNING` / `CONTAINER_EXITED`.
 
@@ -3454,13 +3461,29 @@ def _container_liveness(name: str) -> str:
     at all means nobody looked, which is `CONTAINER_LIVENESS_UNKNOWN`. The
     two are distinguished by asking `shutil.which(DOCKER)` -- only on the
     failure path, so the ordinary docker-present reading still costs exactly
-    one docker call and no `PATH` walk."""
+    one docker call and no `PATH` walk.
+
+    E.2: `strict=True` is the reading `ralphctl rm` and the startup-failure
+    report of `status` take before deleting or declaring anything: ABSENT
+    needs Docker's explicit missing-container response (`_MISSING_CONTAINER_RE`
+    on stderr), and any other failed or malformed inspect is UNKNOWN. The
+    default keeps the older readings above for the viewers that only warn."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
     if res.returncode != 0:
-        return (CONTAINER_ABSENT if shutil.which(DOCKER)
+        if not shutil.which(DOCKER):
+            return CONTAINER_LIVENESS_UNKNOWN
+        if not strict:
+            return CONTAINER_ABSENT
+        # E.2: Docker's own missing-container answer is the only evidence of
+        # absence; an unreachable daemon, a permission refusal or any other
+        # failed inspect says nothing about the container.
+        return (CONTAINER_ABSENT
+                if _MISSING_CONTAINER_RE.search(res.stderr or "")
                 else CONTAINER_LIVENESS_UNKNOWN)
-    return (CONTAINER_RUNNING if res.stdout.strip() == "true"
-            else CONTAINER_EXITED)
+    answer = res.stdout.strip()
+    if strict and answer not in ("true", "false"):
+        return CONTAINER_LIVENESS_UNKNOWN  # a malformed response decides nothing
+    return CONTAINER_RUNNING if answer == "true" else CONTAINER_EXITED
 
 
 # How many trailing log lines `start` shows for a container that died before
@@ -3490,10 +3513,24 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
         return
     if _container_liveness(container) != CONTAINER_EXITED:
         return
+    exit_code, tail_lines = _dead_container_facts(
+        container, _DEAD_CONTAINER_LOG_LINES)
+    print(f"ralphctl: container exited with code {exit_code} before "
+          "binding the control API", file=sys.stderr)
+    if tail_lines:
+        print("ralphctl: container log tail:", file=sys.stderr)
+        for line in tail_lines:
+            print(f"  {line}", file=sys.stderr)
+
+
+def _dead_container_facts(container: str, n_lines: int) -> tuple[str, list[str]]:
+    """The exit code (a string, `unknown` when docker would not say) and the
+    last `n_lines` merged log lines of an exited container. The one reader
+    behind `start`'s die-before-bind report and `status`'s startup-failure
+    record (E.2), so the two cannot disagree on what a dead container said."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.ExitCode}}", container])
     exit_code = res.stdout.strip() if res.returncode == 0 else "unknown"
-    logs = sh([DOCKER, "logs", "--tail", str(_DEAD_CONTAINER_LOG_LINES),
-               container])
+    logs = sh([DOCKER, "logs", "--tail", str(n_lines), container])
     # `docker logs` replays the container's OWN two streams onto the matching
     # two streams of its own process: a fatal message the engine wrote to
     # STDERR -- which is where a dying process writes, and the commonest
@@ -3511,13 +3548,7 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
     if logs.returncode == 0:
         for stream in (logs.stdout, logs.stderr):
             tail_lines += (stream or "").strip().splitlines()
-    tail_lines = tail_lines[-_DEAD_CONTAINER_LOG_LINES:]
-    print(f"ralphctl: container exited with code {exit_code} before "
-          "binding the control API", file=sys.stderr)
-    if tail_lines:
-        print("ralphctl: container log tail:", file=sys.stderr)
-        for line in tail_lines:
-            print(f"  {line}", file=sys.stderr)
+    return exit_code, tail_lines[-n_lines:]
 
 
 def _container_running(name: str) -> bool | None:
@@ -4543,14 +4574,83 @@ _SIBLING_WARNING_STATES = (*TERMINAL_STATES, EXHAUSTED_STATE,
                            LEGACY_TIMED_OUT_STATE)
 
 
+# E.2: where `status` records what a container that died at startup said, the
+# first time it sees it, and how much of the log it keeps.
+STARTUP_FAILURE_FILE = "startup-failure.json"
+_STARTUP_LOG_LINES = 50
+
+
+def _startup_status(run_id: str) -> dict:
+    """The status document of a run dir that has no status.json (E.2),
+    decided from the job container's four states (`container_state`):
+
+    * exited -> `startup_failed` with the container's exit code and the last
+      `_STARTUP_LOG_LINES` log lines, scrubbed with the run's own secret map
+      and recorded in `STARTUP_FAILURE_FILE` the first time they are seen --
+      later calls reuse the record and do not ask docker for logs again;
+    * absent -> `startup_failed` with no log (or the one already recorded);
+    * running -> `starting` (the engine has not written its state yet);
+    * unknown -> `unknown`: docker could not say, and nothing is claimed.
+    """
+    rdir = run_root(run_id)
+    liveness = container_state(run_id)
+    status: dict = {"runId": run_id, "startupContainer": liveness,
+                    "state": "unknown"}
+    recorded = _read_json(rdir / STARTUP_FAILURE_FILE)
+    if not isinstance(recorded, dict):
+        recorded = None
+    if liveness == CONTAINER_RUNNING:
+        status["state"] = "starting"
+    elif liveness in (CONTAINER_EXITED, CONTAINER_ABSENT):
+        status["state"] = "startup_failed"
+        if recorded is None and liveness == CONTAINER_EXITED:
+            exit_code, tail = _dead_container_facts(
+                job_container_name(run_id), _STARTUP_LOG_LINES)
+            secrets_map = job_yaml_secrets(config_root(run_id))
+            recorded = {
+                "exitCode": exit_code,
+                "logTail": [scrub_text(line, extra=secrets_map)
+                            for line in tail],
+                "recordedAt": utcnow(),
+            }
+            tmp = rdir / (STARTUP_FAILURE_FILE + ".tmp")
+            tmp.write_text(json.dumps(recorded, indent=2))
+            tmp.replace(rdir / STARTUP_FAILURE_FILE)
+        status["startupFailure"] = recorded or {"exitCode": None,
+                                                "logTail": []}
+    return status
+
+
+def _format_startup_failure_lines(status: dict) -> list[str]:
+    failure = status["startupFailure"]
+    if status.get("startupContainer") == CONTAINER_ABSENT and \
+            not failure.get("logTail") and failure.get("exitCode") is None:
+        lines = ["startup:   the engine never wrote status.json and the job "
+                 "container no longer exists (no log)"]
+    else:
+        lines = ["startup:   the engine never wrote status.json; container "
+                 f"exited with code {failure.get('exitCode')}"]
+    tail = failure.get("logTail") or []
+    if tail:
+        lines.append(f"log tail (last {len(tail)} lines):")
+        lines.extend(f"  {line}" for line in tail)
+    return lines
+
+
 def cmd_status(args):
     live = True
     try:
         status = api(args.run_id, "GET", "/status")
     except SystemExit:
         live = False
-        status = _read_json(run_root(args.run_id) / "status.json")
-        if status is None:
+        kind, status = _status_json_kind(run_root(args.run_id))
+        if kind == "missing" and run_root(args.run_id).is_dir():
+            # E.2: the run dir exists but its engine never wrote a status.json.
+            status = _startup_status(args.run_id)
+        elif kind == "corrupt":
+            die(3, f"status.json of {args.run_id} is unreadable or malformed "
+                   "(not the same as missing — `repair` can rebuild it)")
+        elif status is None:
             die(3, f"run {args.run_id} not found")
         # Task 013 (#5): the on-disk fallback publishes the same
         # health/infraWait contract GET /status guarantees (api.py setdefaults
@@ -4814,6 +4914,12 @@ def cmd_status(args):
     if container_gone is not None:
         lines.extend(_format_container_gone_lines(
             args.run_id, status, container_gone, tty))
+    if status.get("startupFailure") is not None:
+        lines.extend(_format_startup_failure_lines(status))
+    elif status.get("state") in ("starting", "unknown") \
+            and status.get("startupContainer") is not None:
+        lines.append("note:      no status.json yet; job container is "
+                     f"{status['startupContainer']}")
     lines += [
         f"verdict:   {status.get('verdict')}",
         f"duration:  {format_duration(shown_s)}  ({duration_label})",
@@ -7571,7 +7677,8 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
                                source="cli")
 
 
-def _teardown_container(run_id: str, reason: str) -> None:
+def _teardown_container(run_id: str, reason: str, *,
+                        stop_on_failed_removal: bool = False) -> bool:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
 
@@ -7583,15 +7690,27 @@ def _teardown_container(run_id: str, reason: str) -> None:
     `--force` removes the container while status.json may still say
     `running`, which is exactly the shape of a crashed run, and without the
     marker `doctor --fix` would restart it.
+
+    Returns whether the job container is gone (E.2). `stop` ignores it, as it
+    always did; the removal sequence passes `stop_on_failed_removal` so that
+    a container docker would not remove ends the sequence before anything
+    else is touched.
     """
     try:
         api(run_id, "POST", "/shutdown")
     except SystemExit:
         pass
     time.sleep(1)
-    sh([DOCKER, "rm", "-f", job_container_name(run_id)])
+    removal = sh([DOCKER, "rm", "-f", job_container_name(run_id)])
+    removed = (removal.returncode == 0
+               or bool(_MISSING_CONTAINER_RE.search(removal.stderr or "")))
+    if not removed and stop_on_failed_removal:
+        # E.2: a container that is still there keeps the run's state; the
+        # caller reports the refusal and deletes nothing.
+        return False
     _reap_siblings(run_id)
     _record_operator_termination(run_id, "stop", reason)
+    return removed
 
 
 def cmd_stop(args):
@@ -7621,15 +7740,30 @@ def cmd_stop(args):
     out(args, {"stopped": args.run_id}, f"stopped {args.run_id} (run dir kept)")
 
 
-def container_record_exists(run_id: str) -> bool:
-    """Does docker still know a container by this run's job container name?
+def container_state(run_id: str) -> str:
+    """The run's job container, in the four states E.2 tells apart:
+    `CONTAINER_ABSENT` (Docker answered that no such container exists),
+    `CONTAINER_EXITED`, `CONTAINER_RUNNING`, or `CONTAINER_LIVENESS_UNKNOWN`
+    (no docker client, an unreachable or refusing daemon, a malformed answer:
+    nothing established anything about the container).
 
-    The one spelling of that question (task 030, #19): `ralphctl rm` asks it
-    to decide whether it must refuse or stop first, and the hub's delete
-    endpoint asks it through this same function -- so the two surfaces cannot
-    drift on the container NAME or on what "exists" means.
-    """
-    return sh([DOCKER, "inspect", job_container_name(run_id)]).returncode == 0
+    Asked through `_container_liveness` in its strict reading, so `rm`, the
+    hub's delete endpoint and `status` share one inspect path and one
+    meaning of "absent"."""
+    return _container_liveness(job_container_name(run_id), strict=True)
+
+
+def container_record_exists(run_id: str) -> bool:
+    """Does docker positively know a container by this run's job container
+    name (task 030, #19)? The boolean view of `container_state`: True for an
+    exited or running container, False for absent AND for unknown -- callers
+    that must not act on an undecided answer ask `container_state` itself,
+    as `ralphctl rm` and the hub's delete endpoint do."""
+    return container_state(run_id) in (CONTAINER_RUNNING, CONTAINER_EXITED)
+
+
+class RunRemovalError(RuntimeError):
+    """The run's job container could not be removed, so nothing was deleted."""
 
 
 def remove_run_state(run_id: str, *, container_exists: bool,
@@ -7647,17 +7781,43 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     accepts a zombie dir whose container is already gone, the hub insists on
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
+
+    E.2: a job container docker would not remove raises `RunRemovalError`
+    before any directory is touched -- a run whose container is still there
+    keeps its state.
     """
     if container_exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
         # _teardown_container.
-        _teardown_container(run_id, reason)
+        if not _teardown_container(run_id, reason,
+                                   stop_on_failed_removal=True):
+            raise RunRemovalError(
+                f"could not remove container {job_container_name(run_id)} "
+                f"— {run_id} was not deleted")
     else:
         # No container record: nothing to stop, but siblings can outlive it.
         _reap_siblings(run_id)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+
+
+def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
+    """`("ok", doc)`, `("missing", None)` or `("corrupt", None)` for a run's
+    status.json (E.2): an unreadable or malformed file is not an absent one --
+    a missing file is what a run that died before the engine wrote anything
+    leaves, a corrupt one is a record nobody may guess about."""
+    try:
+        text = (rdir / "status.json").read_text()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "corrupt", None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return "corrupt", None
+    return ("ok", doc) if isinstance(doc, dict) else ("corrupt", None)
 
 
 def cmd_rm(args):
@@ -7695,24 +7855,41 @@ def cmd_rm(args):
     run_id = args.run_id
     if not run_root(run_id).exists():
         die(3, f"run {run_id} not found")
-    state = _read_json(run_root(run_id) / "status.json", {}).get("state")
+    kind, doc = _status_json_kind(run_root(run_id))
+    state = (doc or {}).get("state")
     if state == "finishing" and not args.force:
         die(5, "run is finishing (reflect unwind in progress) — wait for it "
                "to reach a terminal state, or use `rm --force`")
-    container_exists = container_record_exists(run_id)
+    if kind == "corrupt":
+        die(5, f"status.json of {run_id} is unreadable or malformed — "
+               "refusing to delete a run whose state cannot be read "
+               "(`repair` can rebuild it)")
+    container = container_state(run_id)
+    if container == CONTAINER_LIVENESS_UNKNOWN:
+        die(5, "cannot tell whether the job container exists (docker did not "
+               "answer with the container or a missing-container response) "
+               "— refusing to delete; fix docker access and retry")
+    container_exists = container != CONTAINER_ABSENT
     if container_exists and not args.force:
         die(5, "container still exists — `stop` first (or `rm --force`)")
+    # A container that has exited under a run that never wrote status.json is
+    # an engine that died at startup: nothing is working, nothing is lost.
+    startup_died = container == CONTAINER_EXITED and kind == "missing"
     if (container_exists and state not in TERMINAL_STATES
             and state not in ("finishing", EXHAUSTED_STATE,
-                              LEGACY_TIMED_OUT_STATE)):
+                              LEGACY_TIMED_OUT_STATE)
+            and not startup_died):
         die(5, f"job still running (state: {state or 'unknown'}) — `abort` "
                "first, then `rm --force`")
     if not args.yes and sys.stdin.isatty():
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":
             sys.exit(1)
-    remove_run_state(run_id, container_exists=container_exists,
-                     reason="stopped by operator (`ralphctl rm --force`)")
+    try:
+        remove_run_state(run_id, container_exists=container_exists,
+                         reason="stopped by operator (`ralphctl rm --force`)")
+    except RunRemovalError as exc:
+        die(5, str(exc))
     out(args, {"removed": run_id, "stoppedContainer": container_exists},
         f"stopped and removed {run_id}" if container_exists
         else f"removed {run_id}")

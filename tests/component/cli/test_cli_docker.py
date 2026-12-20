@@ -247,21 +247,6 @@ def test_stop_reap_failure_is_non_fatal(ctl):
     assert rms == [["rm", "-f", "ralphd-tst-quiet"]]
 
 
-def test_rm_reaps_labeled_siblings(ctl):
-    run_dir = ctl.registry / "runs" / "tst-rm"
-    run_dir.mkdir(parents=True)
-    (run_dir / "status.json").write_text(json.dumps({"state": "succeeded"}))
-
-    res = ctl.run("rm", "tst-rm", "--yes",
-                  env={"STUB_DOCKER_PS_IDS": "sib9"})
-    assert res.returncode == 0, res.stderr
-    rec = ctl.recorded()
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-rm"] in rec
-    assert ["rm", "-f", "sib9"] in rec
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
-    assert not run_dir.exists()
-
-
 def test_doctor_reports_stray_containers(ctl):
     """Containers labeled ralphd.run=<id> with no registry run dir are listed
     (report-only): the ok verdict comes from the regular checks alone."""
