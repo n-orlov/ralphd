@@ -385,3 +385,75 @@ def test_a_selection_naming_nothing_is_an_error_not_a_green_empty_build():
     # A selection of only other stages (the arm64 ones, Risky paths) still declares every Gate stage, each
     # skipped, never an empty parallel map.
     assert "'ONLY_STAGES does not select it'" in text
+
+
+# --- a gate or extended plan that splits a module across shards (C.2 rollout, stage 1) --------------
+
+def _modules_of(plan, selection):
+    return {m for s in plan["selections"][selection]["shards"] for m in ep.sp.shard_modules(s)}
+
+
+def _split_in_two(planted, selection):
+    """Move the first module of the selection's first shard into two shards, by node: its nodes
+    are halved between that shard and the next, the way stage 2's node packing writes them."""
+    shards = planted["selections"][selection]["shards"]
+    module = shards[0]["modules"].pop(0)
+    nodes = sorted(n for n in tier_layers.collect_membership(REPO) if n.split("::", 1)[0] == module)
+    assert len(nodes) >= 2, module
+    shards[0].setdefault("nodes", []).extend(nodes[::2])
+    shards[1].setdefault("nodes", []).extend(nodes[1::2])
+    return module, nodes
+
+
+def test_an_extended_module_split_across_two_shards_passes_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    module, _ = _split_in_two(planted, "e2e-ext")
+    assert ep.plan_problems(planted, membership, gate_plan) == []
+    assert module in _modules_of(planted, "e2e-ext")
+
+
+def test_an_old_whole_module_extended_plan_still_passes_the_guard(plan, membership, gate_plan):
+    assert ep.plan_problems(plan, membership, gate_plan) == []
+
+
+def test_a_node_of_a_split_extended_module_in_two_shards_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    _split_in_two(planted, "e2e-ext")
+    shards = planted["selections"]["e2e-ext"]["shards"]
+    shards[2].setdefault("nodes", []).append(shards[0]["nodes"][0])
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("is in 2 shards" in p for p in problems), problems[:3]
+
+
+def test_a_node_of_a_split_extended_module_in_no_shard_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    _split_in_two(planted, "e2e-ext")
+    planted["selections"]["e2e-ext"]["shards"][0]["nodes"].pop()
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("is in no shard" in p for p in problems), problems[:3]
+
+
+def test_a_split_node_that_collects_nothing_fails_the_guard(plan, membership, gate_plan):
+    planted = copy.deepcopy(plan)
+    module, _ = _split_in_two(planted, "e2e-ext")
+    planted["selections"]["e2e-ext"]["shards"][0]["nodes"].append(f"{module}::test_gone")
+    problems = ep.plan_problems(planted, membership, gate_plan)
+    assert any("test_gone" in p and "not collected" in p for p in problems), problems[:3]
+
+
+def test_a_gate_module_split_across_two_gate_shards_is_still_a_gate_module(plan, membership, gate_plan):
+    """The extended guard reads the GATE plan: a gate module its plan cuts by node is a gate module."""
+    split = copy.deepcopy(gate_plan)
+    gate_shards = next(s for s in split["selections"].values()
+                       if s["marker"] == "e2e and gate")["shards"]
+    module = gate_shards[0]["modules"].pop(0)
+    nodes = sorted(n for n, marks in membership.items() if n.split("::", 1)[0] == module)
+    assert len(nodes) >= 2, module
+    gate_shards[0]["nodes"] = nodes[::2]
+    gate_shards[1].setdefault("nodes", []).extend(nodes[1::2])
+    assert ep.plan_problems(plan, membership, split) == []
+    # The same plan read as 0.42 reads it (nodes ignored) would call the module a gate module no
+    # gate shard holds: the guard names the node when a split node is dropped from the gate plan.
+    gate_shards[1]["nodes"] = []
+    problems = ep.plan_problems(plan, membership, split)
+    assert any("a gate node whose module is in no gate shard" in p for p in problems), problems[:3]

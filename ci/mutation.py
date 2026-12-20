@@ -1870,10 +1870,19 @@ def covering_modules(root: Path, area: str, modules: Sequence[str]) -> list[str]
 
 
 def recorded_module_seconds(shard_plan: Mapping) -> dict[str, float]:
-    """module -> recorded seconds over the unit and component selections of a shard plan."""
+    """module -> recorded seconds over the unit and component selections of a shard plan: the module's
+    aggregate, whether the plan holds the module whole or split across shards by node (a split module
+    `module_seconds` does not carry is summed from the selection's `node_seconds`)."""
     seconds: dict[str, float] = {}
     for name in ("unit", "component"):
-        seconds.update((shard_plan.get("selections", {}).get(name) or {}).get("module_seconds", {}))
+        selection = shard_plan.get("selections", {}).get(name) or {}
+        seconds.update(selection.get("module_seconds", {}))
+        by_module: dict[str, float] = {}
+        for node, node_seconds in (selection.get("node_seconds") or {}).items():
+            module = node.split("::", 1)[0]
+            by_module[module] = by_module.get(module, 0.0) + float(node_seconds)
+        for module, total in by_module.items():
+            seconds.setdefault(module, round(total, 2))
     return seconds
 
 

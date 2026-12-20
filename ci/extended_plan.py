@@ -200,7 +200,8 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
                   gate_plan: Mapping, root: Path = REPO_ROOT) -> list[str]:
     """What is wrong with the extended plan against a collection and the gate plan:
       * a full node (e2e or browser) that no gate shard and no extended shard runs, or that both run;
-      * an extended module that is in two shards, or collects nothing in its selection;
+      * an extended module that is in two shards, or collects nothing in its selection (a module a
+        plan cuts by node lists each node, `nodes`, in exactly one shard);
       * a gate-plan module whose shard marker picks a node the extended plan also picks;
       * a shard whose `l2` flag disagrees with its modules (an L2 module outside the lock);
       * a placement that is not a known worker class, a shard whose placement disagrees with the
@@ -213,15 +214,18 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
     problems: list[str] = sp.budget_and_lane_problems(plan, None)
     selections = plan.get("selections", {})
     homes: dict[str, dict[str, list[str]]] = {}
+    node_homes: dict[str, dict[str, list[str]]] = {}
     for name in SELECTIONS:
         if name not in selections:
             problems.append(f"{name}: the plan has no such selection")
             continue
-        homes[name] = {}
+        homes[name], node_homes[name] = {}, {}
         for s in selections[name]["shards"]:
             for module in s["modules"]:
                 homes[name].setdefault(module, []).append(s["id"])
-            for module in s["modules"]:
+            for node in sp.shard_nodes(s):
+                node_homes[name].setdefault(node, []).append(s["id"])
+            for module in sp.shard_modules(s):
                 if uses_l2_stack(module, root) != bool(s["l2"]):
                     problems.append(f"{name}: shard {s['id']} has l2={s['l2']} but module "
                                     f"{module} {'uses' if uses_l2_stack(module, root) else 'does not use'} "
@@ -231,7 +235,7 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
             if where not in PLACEMENTS:
                 problems.append(f"{name}: shard {s['id']} asks for placement {where!r}, "
                                 f"not one of {', '.join(PLACEMENTS)}")
-            for module in s["modules"]:
+            for module in sp.shard_modules(s):
                 if placement_of(plan, module) != where:
                     problems.append(f"{name}: shard {s['id']} has placement {where!r} but the "
                                     f"plan places module {module} on {placement_of(plan, module)!r}")
@@ -248,16 +252,19 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
                             f"want {SELECTIONS[name]['marker']!r}")
     if problems and any("no such selection" in p for p in problems):
         return problems
-    planned = {m for sel in selections.values() for s in sel["shards"] for m in s["modules"]}
+    planned = {m for sel in selections.values() for s in sel["shards"] for m in sp.shard_modules(s)}
     for module, where in sorted(plan.get("placement", {}).items()):
         if where not in PLACEMENTS:
             problems.append(f"placement: module {module} is placed on {where!r}, "
                             f"not one of {', '.join(PLACEMENTS)}")
         if module not in planned:
             problems.append(f"placement: module {module} is in no extended shard")
-    gate_modules = {m for sel in gate_plan["selections"].values() if sel["marker"] == "e2e and gate"
-                    for s in sel["shards"] for m in s["modules"]}
+    gate_shards = [s for sel in gate_plan["selections"].values() if sel["marker"] == "e2e and gate"
+                   for s in sel["shards"]]
+    gate_modules = {m for s in gate_shards for m in s["modules"]}
+    gate_nodes = {n for s in gate_shards for n in sp.shard_nodes(s)}
     seen: dict[str, set[str]] = {name: set() for name in SELECTIONS}
+    seen_nodes: dict[str, set[str]] = {name: set() for name in SELECTIONS}
     for node, marks in sorted(membership.items()):
         marks = set(marks)
         if not marks & set(FULL_MARKERS):
@@ -269,19 +276,28 @@ def plan_problems(plan: Mapping, membership: Mapping[str, Iterable[str]],
             problems.append(f"{node}: run by the gate and by extended {ext}")
         elif not gate and not ext:
             problems.append(f"{node}: run by neither the gate nor an extended shard")
-        elif gate and module not in gate_modules:
+        elif gate and module not in gate_modules and node not in gate_nodes:
             problems.append(f"{node}: a gate node whose module is in no gate shard")
         for name in ext:
             seen[name].add(module)
-            shards = homes.get(name, {}).get(module, [])
+            seen_nodes[name].add(node)
+            # A node sits in a shard by its module (a whole module) or by its own id (a split one).
+            shards = [*homes.get(name, {}).get(module, []), *node_homes.get(name, {}).get(node, [])]
             if not shards:
                 problems.append(f"{name}: collected node {node} is in no shard")
             elif len(shards) > 1:
                 problems.append(f"{name}: collected node {node} is in {len(shards)} shards "
                                 f"({', '.join(shards)})")
     for name, by_module in homes.items():
-        for module in sorted(set(by_module) - seen[name]):
-            problems.append(f"{name}: module {module} (shard {', '.join(by_module[module])}) "
+        split_modules: dict[str, list[str]] = {}
+        for node, ids in node_homes[name].items():
+            split_modules.setdefault(sp.module_of(node), []).extend(ids)
+            if node not in seen_nodes[name]:
+                problems.append(f"{name}: node {node} (shard {', '.join(ids)}) is not collected "
+                                "in the selection: regenerate the plan")
+        for module in sorted({*by_module, *split_modules} - seen[name]):
+            ids = [*by_module.get(module, []), *split_modules.get(module, [])]
+            problems.append(f"{name}: module {module} (shard {', '.join(ids)}) "
                             "collects no node of the selection: regenerate the plan")
     return problems
 

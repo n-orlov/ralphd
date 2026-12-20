@@ -229,3 +229,52 @@ def test_an_area_without_a_map_or_a_plan_entry_is_set_up_at_the_same_ratio(tmp_p
     timing = mutation.area_timing(tmp_path, "spend", {"areas": {}}, shard_plan)
     assert (timing.setup_seconds, timing.setup_source) == (round(1000.0 * mutation.SETUP_CALIBRATION, 3), "fallback")
     assert timing.setup_seconds < 1000.0
+
+
+# --- the recorded seconds of a module a shard plan splits across shards (C.2 rollout, stage 1) ------
+
+BIG = "tests/component/spend/test_big.py"
+
+
+def test_recorded_module_seconds_keeps_the_aggregate_of_a_split_module():
+    split = {"selections": {"component": {
+        "module_seconds": {BIG: 300.0, "tests/component/spend/test_a.py": 5.0},
+        "node_seconds": {f"{BIG}::test_one": 100.0, f"{BIG}::test_two[a-1]": 200.0},
+        "shards": [{"id": "component-01", "modules": [], "nodes": [f"{BIG}::test_one"]},
+                   {"id": "component-02", "modules": ["tests/component/spend/test_a.py"],
+                    "nodes": [f"{BIG}::test_two[a-1]"]}]}}}
+    assert mutation.recorded_module_seconds(split) == {BIG: 300.0, "tests/component/spend/test_a.py": 5.0}
+
+
+def test_recorded_module_seconds_sums_the_nodes_of_a_split_module_the_aggregate_lacks():
+    split = {"selections": {
+        "unit": {"module_seconds": {"tests/unit/test_u.py": 2.0}},
+        "component": {
+            "module_seconds": {"tests/component/spend/test_a.py": 5.0},
+            "node_seconds": {f"{BIG}::test_one": 100.0, f"{BIG}::test_two[a-1]": 200.5},
+            "shards": [{"id": "component-01", "modules": [], "nodes": [f"{BIG}::test_one"]},
+                       {"id": "component-02", "modules": [], "nodes": [f"{BIG}::test_two[a-1]"]}]}}}
+    assert mutation.recorded_module_seconds(split) == {
+        "tests/unit/test_u.py": 2.0, "tests/component/spend/test_a.py": 5.0, BIG: 300.5}
+
+
+def test_recorded_module_seconds_of_an_old_whole_module_plan_is_unchanged():
+    old = {"selections": {"unit": {"module_seconds": {"tests/unit/test_u.py": 2.0}},
+                          "component": {"module_seconds": {BIG: 300.0}}}}
+    assert mutation.recorded_module_seconds(old) == {"tests/unit/test_u.py": 2.0, BIG: 300.0}
+    assert mutation.recorded_module_seconds({}) == {}
+
+
+def test_a_split_module_sets_the_fallback_setup_of_its_area_as_its_aggregate_does(tmp_path):
+    (tmp_path / "tests" / "data" / "layers").mkdir(parents=True)
+    (tmp_path / "tests" / "data" / "layers" / "area-table.json").write_text(
+        json.dumps({"src/ralphd/": "engine", "src/ralphd/engine/pricing.py": "spend"}))
+    (tmp_path / "tests" / "component" / "spend").mkdir(parents=True)
+    (tmp_path / "tests" / "component" / "spend" / "test_big.py").write_text("")
+    whole = {"selections": {"component": {"module_seconds": {BIG: 1000.0}}}}
+    split = {"selections": {"component": {"node_seconds": {f"{BIG}::test_one": 400.0,
+                                                           f"{BIG}::test_two": 600.0}}}}
+    expected = mutation.area_timing(tmp_path, "spend", {"areas": {}}, whole)
+    got = mutation.area_timing(tmp_path, "spend", {"areas": {}}, split)
+    assert (got.setup_seconds, got.setup_source) == (expected.setup_seconds, "fallback")
+    assert got.setup_seconds > 0

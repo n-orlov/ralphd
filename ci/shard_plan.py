@@ -239,6 +239,27 @@ def cut(module_seconds: Mapping[str, float], *, target: float | None,
     return shards
 
 
+# --- split modules ---------------------------------------------------------------------------
+# A plan holds a module whole (the shard's `modules`) or, when one module is spread over several
+# shards, by node: each of those shards lists the node ids it runs in `nodes`, and the selection's
+# `node_seconds` holds the recorded seconds of every node of such a module. The selection's
+# `module_seconds` keeps a module's aggregate either way (`ci/mutation.py` sums `node_seconds` for one it lacks). A plan with no `nodes` anywhere is the
+# whole-module plan of 0.42 and reads as before.
+
+def shard_nodes(shard: Mapping) -> list[str]:
+    """The node ids of split modules a shard runs (empty for a shard of whole modules only)."""
+    return list(shard.get("nodes", []))
+
+
+def shard_modules(shard: Mapping) -> list[str]:
+    """Every module a shard touches: its whole modules, then the modules its split nodes belong
+    to, each once, in plan order."""
+    seen: dict[str, None] = dict.fromkeys(shard.get("modules", []))
+    for node in shard_nodes(shard):
+        seen.setdefault(module_of(node))
+    return list(seen)
+
+
 # --- classes ---------------------------------------------------------------------------------
 
 PEAK_KEYS = {"memory_mb": "peak_memory_mb", "cpus": "peak_cpus"}
@@ -285,7 +306,7 @@ def class_problems(name: str, selection: Mapping, base: str, module_peaks: Mappi
             problems.append(f"{name}: shard {shard['id']} has class {got!r}, not one of "
                             f"{', '.join(CLASSES)}")
             continue
-        recorded = shard_peaks(module_peaks, shard["modules"])
+        recorded = shard_peaks(module_peaks, shard_modules(shard))
         have = {f: shard[f] for f in PEAK_KEYS.values() if f in shard}
         if have != recorded:
             problems.append(f"{name}: shard {shard['id']} records peaks {have}, its modules "
