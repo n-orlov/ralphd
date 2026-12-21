@@ -50,6 +50,7 @@ from . import hat_tools
 from . import ladder
 from . import petitions
 from . import plan_ingestion
+from . import pre_review_gate
 from . import prd_brief
 from . import resolver as resolver_mod
 from . import privsep
@@ -393,6 +394,11 @@ class LoopSupervisor:
         self.runner = PiRunner(workspace, pricing=pricing)
         # #329: the seam an `until.cmd` poll goes through (tests script it).
         self._poll_runner = deferral_poll.run_poll
+        # PRD v0.43 A.3: the seam the pre-review gate command goes through
+        # (same signature and result as the poll's; tests script it), and
+        # the bell `_record_abort` rings to end a gate that is running.
+        self._gate_runner = deferral_poll.run_poll
+        self._pre_review_gate_abort = asyncio.Event()
         # v0.39 (#321): the chain an unpriced iteration on a capped hat is
         # counted through (`spend_caps.counted_spend`).
         self._pricing = pricing
@@ -2597,6 +2603,7 @@ class LoopSupervisor:
         # deferred-wait attempt (if the run somehow had one, which an
         # ending run never does) clears it before racing its own timer.
         self._deferred_wake.set()
+        self._pre_review_gate_abort.set()
         self._interrupt_runners()
 
     # -- prompts -----------------------------------------------------------
@@ -12760,6 +12767,7 @@ class LoopSupervisor:
         self.run.emit("approach.gate_cure_pass", approach=approach,
                       curePasses=new_count, taskIds=inserted,
                       findings=blocking)
+        self._register_pre_review_gate(approach, "verdict_gate", inserted)
 
     def _gate_operator_input_needed_escalation_text(
         self, approach: int, blocking: list[dict], replan_available: bool,
@@ -13775,6 +13783,11 @@ class LoopSupervisor:
             # is selected, before the petition hold below can see its task
             # as held, and before any success can be reached through review.
             if await self._reverify_pending_form_remedies():
+                continue
+            # PRD v0.43 A.3: a settled cure pass's pre-review gate runs
+            # before a phase review is dispatched and before a task (a
+            # reopened sweep included) is selected.
+            if await self._run_pre_review_gate_if_due():
                 continue
             # PRD v0.37 requirement B.5: a due phase before the last is
             # reviewed at the top of the pass, before a task is selected.
@@ -15875,6 +15888,10 @@ class LoopSupervisor:
         # handling instead (the resolver, or a park), and the worker loop
         # then re-reads the plan from the top.
         if await self._leave_for_unreachable(self.run.read_tasks()):
+            return ("advance", "worker", "no_verdict_yet")
+        # PRD v0.43 A.3: no exit reaches a confirmation review (or a phase
+        # review) past a gate that is due and has not run.
+        if await self._run_pre_review_gate_if_due():
             return ("advance", "worker", "no_verdict_yet")
         open_gate = self._open_gate_before_last()
         if open_gate is not None:
@@ -18311,6 +18328,8 @@ class LoopSupervisor:
                       approach=approach, round=round_, judge=judge,
                       blockingFindings=len(blocking), taskIds=inserted,
                       **extra)
+        self._register_pre_review_gate(
+            approach, judge, inserted, plan_phase=pid)
         return inserted
 
     def _phase_pass_blockers(self, pid: str) -> list[str]:
@@ -19948,7 +19967,8 @@ class LoopSupervisor:
                 if ladder.clause_key(f.get("clause")) not in waived]
         return kept or blocking
 
-    def _take_cure_pass(self, approach: int) -> list[str]:
+    def _take_cure_pass(self, approach: int, *,
+                        mid_run: bool = False) -> list[str]:
         """Task 009 (requirement C.1, #141): the consequence of taking the
         cure-pass edge -- append one cure task per blocking finding to
         THIS approach's `tasks.json` (`state.insert_cure_tasks`),
@@ -20000,6 +20020,9 @@ class LoopSupervisor:
                       curePasses=new_count, taskIds=inserted,
                       findings=blocking, blockingBefore=blocking_before,
                       blockingAfter=blocking_after, passNumber=new_count)
+        if not mid_run:
+            # PRD v0.43 A.3: a mid-plan review's pass never runs the gate.
+            self._register_pre_review_gate(approach, "review", inserted)
         return inserted
 
     def _review_rejection_signature(
@@ -22885,6 +22908,124 @@ class LoopSupervisor:
             self._cancel_form_reverify(tid, reason)
         return out
 
+    def _register_pre_review_gate(self, approach: int, judge: str,
+                                  inserted, *,
+                                  plan_phase: str | None = None) -> None:
+        """PRD v0.43 A.3: open the gate record of a GRANTED cure pass of the
+        final review, a phase review or the peer verdict gate, called by the
+        three places that take one (never by a mid-plan review's pass or a
+        petition remedy). Nothing is recorded when `pre_review_gate_cmd` is
+        unset, so such a run's status.json is what it always was."""
+        if not self.cfg.pre_review_gate_cmd or not inserted:
+            return
+        gates, _ = pre_review_gate.register(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=approach, judge=judge, plan_phase=plan_phase,
+            cure_task_ids=inserted)
+        self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
+
+    def _pre_review_gate_due(self) -> str | None:
+        """The pass id of the first gate record of this approach that has not
+        ended (`pending`, or `running` in a run that stopped inside it) whose
+        surviving cure tasks and replacements have settled, else `None`."""
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        if not isinstance(gates, dict) or not gates:
+            return None
+        approach = self._current_approach()
+        tasks = self.run.read_tasks().get("tasks") or []
+        for pass_id, entry in gates.items():
+            if (isinstance(entry, dict)
+                    and entry.get("approach") == approach
+                    and entry.get("state") in pre_review_gate.OPEN_STATES
+                    and pre_review_gate.settled(
+                        tasks, entry, vigilant=self.cfg.vigilant)):
+                return str(pass_id)
+        return None
+
+    def _set_pre_review_gate(self, pass_id: str, **fields) -> dict:
+        status = self.run.read_status()
+        gates = {k: (dict(v) if isinstance(v, dict) else v)
+                 for k, v in (status.get(pre_review_gate.STATUS_KEY)
+                              or {}).items()}
+        gates[pass_id].update(fields)
+        self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
+        return gates[pass_id]
+
+    async def _run_pre_review_gate_if_due(self) -> bool:
+        """PRD v0.43 A.3: run the project's gate (`pre_review_gate_cmd`) for
+        the first eligible pass whose cure tasks have settled, and end its
+        episode. Called at the top of every `_step_worker` pass, ahead of the
+        phase dispatch and of task selection (so a reopened sweep, or a phase
+        review that would be dispatched first, waits for the gate), and
+        once more where the worker loop leaves for review. Returns True when
+        the pass has to be re-read (the gate ran or an abort ended it), False
+        when nothing was due, which is also every pass of a run with no
+        `pre_review_gate_cmd`.
+
+        The command runs in the workspace as the agent user with its scrubbed
+        environment (`deferral_poll.run_poll`, the seam `_gate_runner`), for
+        at most `min(iteration_timeout_s, the job's remaining time)`. The
+        record is `running` while it does, and `passed` (exit 0) or `failed`
+        (anything else, a timeout included: `exitStatus` null) when it ends,
+        with the matching event. An abort ends it like an iteration: the
+        command is killed, nothing is recorded as an outcome and the record
+        stays `running`, so the resumed run runs the gate again. It is no
+        iteration and no cure pass: no counter moves."""
+        if not self.cfg.pre_review_gate_cmd:
+            return False
+        pass_id = self._pre_review_gate_due()
+        if pass_id is None:
+            return False
+        entry = self._set_pre_review_gate(
+            pass_id, state=pre_review_gate.STATE_RUNNING)
+        bound = max(0.0, min(float(self.cfg.iteration_timeout_s),
+                             self.deadline - time.monotonic()))
+        self._pre_review_gate_abort.clear()
+        runner = asyncio.ensure_future(self._gate_runner(
+            self.cfg.pre_review_gate_cmd, cwd=self.workspace, bound_s=bound,
+            extra_env=current_env()))
+        bell = asyncio.ensure_future(self._pre_review_gate_abort.wait())
+        try:
+            await asyncio.wait({runner, bell},
+                               return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            runner.cancel()
+            bell.cancel()
+            raise
+        bell.cancel()
+        if not runner.done():
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await runner
+            return True
+        try:
+            result = runner.result()
+        except Exception as exc:  # a broken runner is a gate that failed
+            result = deferral_poll.PollResult(
+                None, False, f"gate runner failed: {exc!r}")
+        if self._abort_reason is not None:
+            return True
+        tail = pre_review_gate.output_tail(result.output)
+        ended = {"approach": entry.get("approach"), "passId": pass_id,
+                 "judge": entry.get("judge"),
+                 "exitStatus": result.exit_code,
+                 "timedOut": bool(result.timed_out)}
+        if entry.get("planPhase") is not None:
+            ended["planPhase"] = entry["planPhase"]
+        if result.exit_code == 0 and not result.timed_out:
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_PASSED, exitStatus=0,
+                timedOut=False)
+            self.run.emit(pre_review_gate.EVENT_PASSED, **ended)
+        else:
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_FAILED,
+                exitStatus=result.exit_code, timedOut=bool(result.timed_out),
+                outputTail=tail)
+            self.run.emit(pre_review_gate.EVENT_FAILED, outputTail=tail,
+                          **ended)
+        return True
+
     async def _reverify_pending_form_remedies(self) -> bool:
         """PRD v0.43 A.7 requirement 1: run every pending form
         re-verification, in plan order -- the engine's own business, run at
@@ -24771,7 +24912,7 @@ class LoopSupervisor:
         # clause set into `cureBlocking[approach]` (both read back by the
         # NEXT rejection's own admission check, ordinary or mid-plan
         # alike), emitting its own `approach.cure_pass` event.
-        inserted = self._take_cure_pass(approach)
+        inserted = self._take_cure_pass(approach, mid_run=True)
         self.run.emit(
             "approach.mid_plan_review_cure", approach=approach,
             taskIds=inserted, findings=blocking, admitted=True)

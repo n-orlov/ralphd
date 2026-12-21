@@ -2794,6 +2794,10 @@ def cmd_start(args):
         # job.yaml when the flag is absent, so the engine's own
         # `JobConfig.confirm_last_cure_pass` default (False) applies.
         "confirm_last_cure_pass": args.confirm_last_cure_pass,
+        # PRD v0.43 A.3: forwarded like `on_complete_cmd` -- omitted from
+        # job.yaml when the flag is absent, so the engine's own
+        # `JobConfig.pre_review_gate_cmd` default (unset) applies.
+        "pre_review_gate_cmd": args.pre_review_gate,
         # Task 014 (PRD requirement A.1, #224): resolved by the
         # `_TEMPLATE_SCALAR_FIELDS` loop above (explicit flag > template's
         # own key > hard default `True`), so this is never `None` by the
@@ -10328,6 +10332,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "in awaiting_input (trigger last_cure_pass) instead; "
                         "an answer with no cure-round count starts that "
                         "round and grants none, as does the input timeout")
+    # PRD v0.43 A.3: the project's strict gate before the confirmation
+    # review; unset stays out of job.yaml, `resume` has no equivalent.
+    s.add_argument("--pre-review-gate", default=None, metavar="CMD",
+                   help="shell command run by the engine in the workspace, as "
+                        "the agent user, once a granted cure pass of the "
+                        "final review, a phase review or the peer verdict "
+                        "gate has settled and before the confirmation review "
+                        "is dispatched (PRD v0.43 A.3): the project's own "
+                        "lint/complexity/coverage gate. Its exit status is "
+                        "reported as pre_review_gate.passed/failed; unset, "
+                        "nothing runs")
     # Task 014 (PRD requirement A.1, #224): ON by default (unlike the two
     # peer gates above) -- this flag is the disable, not the enable. Left
     # unpassed, `args.operator_input_needed_pause` stays `None` and the

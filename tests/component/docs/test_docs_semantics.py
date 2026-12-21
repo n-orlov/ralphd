@@ -386,7 +386,7 @@ def test_the_config_shape_check_would_catch_the_missing_flags():
         '"onCompleteCmd": null, "reflect": false, "peerPlanReview": false, '
         '"peerVerdictGate": false, "operatorInputNeededPause": true, '
         '"inputTimeoutMin": 60, "confirmLastCurePass": false, '
-        '"midPlanReview": false, "routeTaskSelection": true, '
+        '"preReviewGateCmd": null, "midPlanReview": false, "routeTaskSelection": true, '
         '"prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default", '
         '"deadEndResolutions": 6, "deadEndResolutionsPerTask": 2},',
         '"flags": {"vigilant": false, "onComplete": "idle"},')

@@ -1,0 +1,642 @@
+"""PRD v0.43 A.3 (gate episode and hold): the project's strict gate runs before
+the confirmation review.
+
+With the optional job key `pre_review_gate_cmd` (default unset, `ralphctl start
+--pre-review-gate CMD`) the engine opens one gate record per GRANTED cure pass
+of the final review, a phase review or the peer verdict gate, and runs the
+command once the pass's surviving cure tasks and their replacements have
+settled (validated when vigilant, completed otherwise; a reopened sweep and a
+retake are not waited for). The episode runs at the top of a `_step_worker`
+pass, ahead of the phase dispatch and of task selection, so a reopened sweep
+and a phase review that would be dispatched first wait for it. It is no
+iteration and no cure pass.
+
+Everything runs through the real `LoopSupervisor` with fake hats, an injected
+command runner (`_gate_runner`) and no sleeps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from ralphd.engine import deferral_poll, pre_review_gate, redact, state
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import RunDir
+
+from tests.component.judges.test_phase_gate_cure import _finding as _cure_finding
+from tests.component.judges.test_phase_review_dispatch import (
+    _events, _git, _init_workspace)
+from tests.conftest import scripted_supervisor
+
+CMD = "make strict-gate"
+CURE = "cure-01-01"
+KEY = pre_review_gate.STATUS_KEY
+
+_supervisor = scripted_supervisor(
+    run_id="pre-review-gate", run_root="run", workspace="workspace",
+    iterations=60, max_approaches=1, vigilant=False, on_complete="exit",
+    infra_outage_budget_s=1000.0, operator_input_needed_pause=False)
+
+
+def _ok(payload) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = payload if isinstance(payload, str) else json.dumps(payload)
+    r.duration_s = 1.0
+    r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+    return r
+
+
+class FakeGate:
+    """The injected command runner: records each call and answers from
+    `results` (the last repeats); `on_call` runs inside the call, with the
+    trace, so a test can look at the plan while the gate is running."""
+
+    def __init__(self, trace, results=None, on_call=None):
+        self.trace = trace
+        self.results = list(results or [(0, "all checks passed")])
+        self.on_call = on_call
+        self.calls: list[dict] = []
+
+    async def __call__(self, cmd, *, cwd, bound_s, extra_env=None):
+        self.calls.append({"cmd": cmd, "cwd": cwd, "bound_s": bound_s,
+                           "extra_env": extra_env})
+        self.trace.append("gate")
+        if self.on_call is not None:
+            await self.on_call(self, len(self.calls))
+        code, output = self.results[min(len(self.calls) - 1,
+                                        len(self.results) - 1)]
+        if code == "timeout":
+            return deferral_poll.PollResult(None, True, output)
+        return deferral_poll.PollResult(code, False, output)
+
+
+def _cure(tid=CURE, status="pending", **extra) -> dict:
+    return {"id": tid, "title": f"cure {tid}", "status": status,
+            "origin": "review-cure", "successCriteria": f"{tid} holds",
+            "dependsOn": [], **extra}
+
+
+def _sweep(tid="sw", status="pending", after=(CURE,), **extra) -> dict:
+    return {"id": tid, "title": "the sweep", "status": status, "sweep": True,
+            "successCriteria": "the sweep is green", "dependsOn": list(after),
+            **extra}
+
+
+def _record(**fields) -> dict:
+    return {"a1-final-1": {"approach": 1, "judge": "review",
+                           "cureTaskIds": [CURE],
+                           "state": "pending", **fields}}
+
+
+def _phase_record(**fields) -> dict:
+    return {"a1-one-1": {"approach": 1, "judge": "review", "planPhase": "one",
+                         "cureTaskIds": [CURE], "state": "pending", **fields}}
+
+
+class World:
+    """One supervisor over a seeded plan, with its trace of what ran."""
+
+    def __init__(self, tmp_path, tasks, *, gates=None, phased=False,
+                 vigilant=False, cmd=CMD, gate_results=None, on_call=None,
+                 status=None, **cfg):
+        self.trace: list[str] = []
+        self.tmp = tmp_path
+        ws = tmp_path / "workspace"
+        _init_workspace(ws)
+        RunDir(root=tmp_path / "run").update_status(state="starting")
+        hats = {"worker": [self._worker], "verify": [self._verify],
+                "review": [self._review], "steer": [lambda s, p: _ok({})]}
+        extra = {"pre_review_gate_cmd": cmd} if cmd else {}
+        self.sup = _supervisor(tmp_path, hats, vigilant=vigilant, **extra,
+                               **cfg)
+        self.sup._approach = 1
+        fields = dict(status or {})
+        if gates is not None:
+            fields[KEY] = gates
+        if fields:
+            self.sup.run.update_status(**fields)
+        self._seed(tasks, phased)
+        self.gate = FakeGate(self.trace, gate_results, on_call)
+        self.sup._gate_runner = self.gate
+
+    def _seed(self, tasks, phased):
+        doc = {"version": 1, "tasks": [dict(t) for t in tasks]}
+        if phased:
+            head = _git(self.sup.workspace, "rev-parse", "HEAD")
+            doc["phases"] = [
+                {"id": pid, "title": f"Phase {pid}", "reviewFocus": "f",
+                 "gate": "closed", "rounds": 0, "startHead": head,
+                 "records": []} for pid in ("one", "two")]
+        self.sup.run.write_tasks(doc)
+
+    # -- the fake hats ---------------------------------------------------
+    def _worker(self, sup, prompt=""):
+        doc = sup.run.read_tasks()
+        claimed = [t for t in doc["tasks"] if t["status"] == "in-progress"]
+        if not claimed:
+            return _ok({"verdict": "plan_complete"})
+        tid = claimed[0]["id"]
+        self.trace.append(f"work:{tid}")
+        claimed[0]["status"] = ("awaiting-validation" if sup.cfg.vigilant
+                                else "completed")
+        sup.run.write_tasks(doc)
+        return _ok({"verdict": "complete", "task_id": tid})
+
+    def _verify(self, sup, prompt=""):
+        doc = sup.run.read_tasks()
+        waiting = [t for t in doc["tasks"]
+                   if t["status"] == "awaiting-validation"]
+        tid = waiting[0]["id"]
+        self.trace.append(f"verify:{tid}")
+        return _ok({"task_id": tid, "verdict": "verified"})
+
+    def _review(self, sup, prompt=""):
+        self.trace.append("phase-review" if "## Phase review" in prompt
+                          else "review")
+        return _ok({"verdict": "verified", "reason": "fine"})
+
+    # -- driving ---------------------------------------------------------
+    def run(self):
+        outcome = asyncio.run(asyncio.wait_for(self.sup._step_worker(), 60))
+        return outcome
+
+    def tasks(self) -> dict:
+        return {t["id"]: t for t in self.sup.run.read_tasks()["tasks"]}
+
+    def gates(self) -> dict:
+        return self.sup.run.read_status().get(KEY) or {}
+
+    def events(self, kind):
+        return _events(self.sup, kind)
+
+
+def _only(events):
+    assert len(events) == 1, events
+    return events[0]
+
+
+# ---------------------------------------------------------------------------
+# the pass: the gate runs once the cure has settled, before the next selection
+# ---------------------------------------------------------------------------
+
+
+def test_a_passing_gate_runs_once_the_cure_settles_and_before_the_reopened_sweep(
+        tmp_path):
+    w = World(tmp_path, [_cure(), _sweep()], gates=_record())
+    seen = {}
+
+    async def at_gate(gate, n):
+        doc = w.tasks()
+        seen.update(cure=doc[CURE]["status"], sweep=doc["sw"]["status"])
+    w.gate.on_call = at_gate
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    # the cure is worked, the gate runs, and only then the reopened sweep
+    assert w.trace == [f"work:{CURE}", "gate", "work:sw"]
+    assert seen == {"cure": "completed", "sweep": "pending"}
+    (call,) = w.gate.calls
+    assert call["cmd"] == CMD and call["cwd"] == w.sup.workspace
+    passed = _only(w.events("pre_review_gate.passed"))
+    assert (passed["exitStatus"], passed["approach"], passed["judge"],
+            passed["timedOut"]) == (0, 1, "review", False)
+    assert passed["passId"] == "a1-final-1"
+    assert w.events("pre_review_gate.failed") == []
+    assert w.gates()["a1-final-1"]["state"] == "passed"
+
+
+def test_the_gate_does_not_run_while_a_cure_is_still_open(tmp_path):
+    w = World(tmp_path, [_cure(), _sweep()], gates=_record())
+
+    async def at_gate(gate, n):
+        assert w.tasks()[CURE]["status"] in ("completed", "validated")
+    w.gate.on_call = at_gate
+    w.run()
+
+    assert w.trace.index("gate") > w.trace.index(f"work:{CURE}")
+    assert len(w.gate.calls) == 1, "one episode per pass"
+
+
+def test_the_gate_waits_for_the_replacement_of_a_superseded_cure(tmp_path):
+    """A cure a replacement took over (`superseded`) is not waited for; its
+    replacement is -- and the gate runs only after the replacement settles."""
+    replacement = {"id": "repl", "title": "the replacement", "status": "pending",
+                   "supersedes": [CURE], "successCriteria": "repl holds",
+                   "dependsOn": []}
+    w = World(tmp_path, [_cure(status="superseded"), replacement,
+                         _sweep(after=("repl",))], gates=_record())
+
+    w.run()
+
+    assert w.trace == ["work:repl", "gate", "work:sw"]
+    assert _only(w.events("pre_review_gate.passed"))["exitStatus"] == 0
+
+
+def test_a_superseded_cure_with_no_replacement_left_does_not_hold_the_gate(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="superseded"), _cure("other",
+                                                           status="completed")],
+              gates=_record(cureTaskIds=[CURE, "other"]))
+
+    w.run()
+
+    assert w.trace == ["gate"]
+    assert w.gates()["a1-final-1"]["state"] == "passed"
+
+
+def test_a_retake_and_a_reopened_sweep_are_not_waited_for(tmp_path):
+    """The gate runs when THIS pass's cure has settled, though a retake of an
+    earlier finding and the reopened sweep are still open."""
+    retake = _cure("retake", reopensCureTaskId="cure-00-01",
+                   dependsOn=[CURE])
+    w = World(tmp_path, [_cure(status="completed"), retake,
+                         _sweep(after=(CURE, "retake"))], gates=_record())
+    first_gate_at = {}
+
+    async def at_gate(gate, n):
+        first_gate_at.update({k: v["status"] for k, v in w.tasks().items()})
+    w.gate.on_call = at_gate
+
+    w.run()
+
+    assert w.trace[0] == "gate"
+    assert first_gate_at == {CURE: "completed", "retake": "pending",
+                             "sw": "pending"}
+
+
+def test_a_vigilant_gate_waits_for_validation_not_just_completion(tmp_path):
+    w = World(tmp_path, [_cure(), _sweep()], gates=_record(), vigilant=True)
+
+    w.run()
+
+    assert w.trace[:3] == [f"work:{CURE}", f"verify:{CURE}", "gate"]
+    assert w.trace.index("gate") < w.trace.index("work:sw")
+
+
+@pytest.mark.parametrize("vigilant,status,settled", [
+    (True, "validated", True), (True, "completed", False),
+    (True, "awaiting-validation", False), (True, "pending", False),
+    (False, "completed", True), (False, "validated", True),
+    (False, "pending", False), (False, "failed", False)])
+def test_settlement_is_validated_when_vigilant_and_completed_otherwise(
+        vigilant, status, settled):
+    entry = {"cureTaskIds": [CURE]}
+    tasks = [_cure(status=status)]
+    assert pre_review_gate.settled(tasks, entry, vigilant=vigilant) is settled
+
+
+# ---------------------------------------------------------------------------
+# the hold: a pending phase review waits for the gate, with or without a sweep
+# ---------------------------------------------------------------------------
+
+
+def test_a_pending_phase_review_waits_for_the_gate_on_a_phase_with_no_sweep(
+        tmp_path):
+    tasks = [_cure(status="completed", phase="one"),
+             {"id": "002", "title": "later", "phase": "two",
+              "status": "pending", "successCriteria": "later holds",
+              "dependsOn": []}]
+    w = World(tmp_path, tasks, gates=_phase_record(), phased=True)
+
+    w.run()
+
+    assert w.trace[:3] == ["gate", "phase-review", "work:002"]
+    passed = _only(w.events("pre_review_gate.passed"))
+    assert passed["planPhase"] == "one"
+    assert _only(w.events("phase_gate.due"))["planPhase"] == "one"
+
+
+def test_the_gate_runs_before_the_reopened_sweep_of_a_phase(tmp_path):
+    tasks = [_cure(phase="one"), _sweep(phase="one"),
+             {"id": "002", "title": "later", "phase": "two",
+              "status": "pending", "successCriteria": "later holds",
+              "dependsOn": []}]
+    w = World(tmp_path, tasks, gates=_phase_record(), phased=True)
+
+    w.run()
+
+    assert w.trace[:4] == [f"work:{CURE}", "gate", "work:sw", "phase-review"]
+
+
+# ---------------------------------------------------------------------------
+# failure, timeout and the bound
+# ---------------------------------------------------------------------------
+
+
+def test_a_failing_gate_reports_its_exit_status_and_releases_the_hold(tmp_path):
+    w = World(tmp_path, [_cure(), _sweep()], gates=_record(),
+              gate_results=[(3, "lint: 2 findings\n")])
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    assert w.trace[:2] == [f"work:{CURE}", "gate"]
+    assert "work:sw" in w.trace, "the pass carries on"
+    failed = _only(w.events("pre_review_gate.failed"))
+    assert (failed["exitStatus"], failed["timedOut"]) == (3, False)
+    assert "lint: 2 findings" in failed["outputTail"]
+    assert w.events("pre_review_gate.passed") == []
+    record = w.gates()["a1-final-1"]
+    assert record["state"] == "failed" and record["exitStatus"] == 3
+    assert "lint: 2 findings" in record["outputTail"]
+
+
+def test_a_timed_out_gate_is_a_failure_without_an_exit_status(tmp_path):
+    w = World(tmp_path, [_cure(status="completed")], gates=_record(),
+              gate_results=[("timeout", "still running")])
+
+    w.run()
+
+    failed = _only(w.events("pre_review_gate.failed"))
+    assert failed["exitStatus"] is None and failed["timedOut"] is True
+    assert w.gates()["a1-final-1"]["timedOut"] is True
+    assert w.events("pre_review_gate.passed") == []
+
+
+def test_the_timeout_is_the_iteration_cap_or_the_remaining_time_whichever_is_less(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="completed")], gates=_record(),
+              iteration_timeout_s=600, job_timeout_s=90)
+    w.run()
+    assert 80 < w.gate.calls[0]["bound_s"] <= 90, "the job's remaining time"
+
+    w = World(tmp_path / "again", [_cure(status="completed")],
+              gates=_record(), iteration_timeout_s=45, job_timeout_s=3600)
+    w.run()
+    assert w.gate.calls[0]["bound_s"] == 45, "the iteration cap"
+
+
+def test_the_gate_carries_the_agent_environment_not_the_engines(tmp_path):
+    w = World(tmp_path, [_cure(status="completed")], gates=_record())
+
+    w.run()
+
+    (call,) = w.gate.calls
+    assert isinstance(call["extra_env"], dict)
+
+
+# ---------------------------------------------------------------------------
+# no cure pass is charged
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("results", [[(0, "ok")], [(1, "bad")], [("timeout", "")]],
+                         ids=["pass", "fail", "timeout"])
+def test_the_gate_charges_no_cure_pass_and_leaves_the_lineage_alone(
+        tmp_path, results):
+    counters = {"curePasses": {"1": 1}, "gateCurePasses": {"1": 1}}
+    w = World(tmp_path, [_cure(status="completed")], gates=_record(),
+              gate_results=results, status=dict(counters))
+    lineage_before = state.read_cure_lineage(w.sup.run.root)
+    plan_before = [t["id"] for t in w.sup.run.read_tasks()["tasks"]]
+
+    w.run()
+
+    status = w.sup.run.read_status()
+    assert status["curePasses"] == counters["curePasses"]
+    assert status["gateCurePasses"] == counters["gateCurePasses"]
+    assert state.read_cure_lineage(w.sup.run.root) == lineage_before
+    assert [t["id"] for t in w.sup.run.read_tasks()["tasks"]] == plan_before
+    assert w.sup.iterations_used == w.sup.runner.calls.get("worker", 0)
+
+
+# ---------------------------------------------------------------------------
+# abort and resume
+# ---------------------------------------------------------------------------
+
+
+def test_an_abort_ends_the_gate_like_an_iteration_and_a_resume_runs_it_again(
+        tmp_path):
+    cancelled = []
+    first = {}
+
+    async def block(gate, n):
+        if n != 1:
+            return
+        loop = asyncio.get_running_loop()
+        loop.call_soon(w.sup.abort, "operator stop")
+        first["tasks"] = {k: v["status"] for k, v in w.tasks().items()}
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    w = World(tmp_path, [_cure(status="completed"), _sweep()],
+              gates=_record(), on_call=block)
+
+    outcome = w.run()
+
+    assert outcome == ("tail",)
+    assert cancelled == [True], "the running command is ended"
+    assert w.events("pre_review_gate.passed") == []
+    assert w.events("pre_review_gate.failed") == []
+    assert w.gates()["a1-final-1"]["state"] == "running"
+    assert "work:sw" not in w.trace, "nothing else was dispatched"
+
+    # a fresh supervisor over the same run dir: the gate runs again
+    resumed = World.__new__(World)
+    resumed.trace = []
+    resumed.tmp = tmp_path
+    resumed.sup = _supervisor(
+        tmp_path, {"worker": [resumed._worker], "verify": [resumed._verify],
+                   "review": [resumed._review]},
+        pre_review_gate_cmd=CMD)
+    resumed.sup._approach = 1
+    resumed.gate = FakeGate(resumed.trace)
+    resumed.sup._gate_runner = resumed.gate
+
+    resumed.run()
+
+    assert resumed.trace[:2] == ["gate", "work:sw"]
+    assert len(resumed.gate.calls) == 1
+    assert resumed.gates()["a1-final-1"]["state"] == "passed"
+    assert len(_events(resumed.sup, "pre_review_gate.passed")) == 1
+
+
+def test_a_run_that_stopped_inside_the_gate_finds_it_running_and_runs_it(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="completed")],
+              gates=_record(state="running"))
+
+    w.run()
+
+    assert len(w.gate.calls) == 1
+    assert w.gates()["a1-final-1"]["state"] == "passed"
+
+
+def test_an_ended_gate_is_not_run_again_by_a_later_pass(tmp_path):
+    w = World(tmp_path, [_cure(status="completed")],
+              gates=_record(state="passed", exitStatus=0))
+
+    w.run()
+
+    assert w.gate.calls == []
+    assert w.events("pre_review_gate.passed") == []
+
+
+# ---------------------------------------------------------------------------
+# redaction
+# ---------------------------------------------------------------------------
+
+
+def test_the_gate_output_is_redacted_before_it_is_cut_and_recorded(
+        tmp_path, monkeypatch):
+    secret = "tok-0123456789abcdef-SECRET"
+    monkeypatch.setattr(redact, "_map", {secret: "test:secret"})
+    # the secret straddles the 4000-character cut
+    output = ("x" * 3000) + secret + ("y" * 3990) + "\n"
+    w = World(tmp_path, [_cure(status="completed")], gates=_record(),
+              gate_results=[(1, output)])
+
+    w.run()
+
+    failed = _only(w.events("pre_review_gate.failed"))
+    record = w.gates()["a1-final-1"]
+    for text in (failed["outputTail"], record["outputTail"]):
+        assert secret not in text and secret[:12] not in text
+        assert len(text) <= pre_review_gate.OUTPUT_TAIL_CHARS
+        assert text.endswith("y\n")
+    whole = json.dumps(w.sup.run.read_status()) + (
+        w.sup.run.root / "events.jsonl").read_text()
+    assert secret not in whole
+
+
+def test_the_output_tail_keeps_the_last_four_thousand_characters():
+    text = "".join(f"{i % 10}" for i in range(9000))
+    tail = pre_review_gate.output_tail(text)
+    assert tail == text[-4000:] and len(tail) == 4000
+
+
+# ---------------------------------------------------------------------------
+# key unset: nothing changes
+# ---------------------------------------------------------------------------
+
+
+def test_with_the_key_unset_the_gate_never_runs_whatever_the_status_holds(
+        tmp_path):
+    w = World(tmp_path, [_cure(), _sweep()], gates=_record(), cmd=None)
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    assert w.gate.calls == []
+    assert w.trace == [f"work:{CURE}", "work:sw"]
+    assert w.events("pre_review_gate.passed") == []
+    assert w.gates()["a1-final-1"]["state"] == "pending"
+
+
+def test_the_default_job_config_has_no_gate_and_the_flag_reaches_the_effective_config():
+    from ralphd.engine.config import JobConfig
+    assert JobConfig().pre_review_gate_cmd is None
+    assert JobConfig().effective()["flags"]["preReviewGateCmd"] is None
+    assert JobConfig(pre_review_gate_cmd=CMD).effective()["flags"][
+        "preReviewGateCmd"] == CMD
+
+
+# ---------------------------------------------------------------------------
+# which passes open a record
+# ---------------------------------------------------------------------------
+
+
+def _blocking(n=2):
+    return [_cure_finding(f"requirement {c}") for c in "AB"[:n]]
+
+
+def _final_pass_supervisor(tmp_path, **cfg):
+    from ralphd.engine import findings
+    sup = _supervisor(tmp_path, {}, **cfg)
+    sup._approach = 1
+    sup.run.write_tasks({"version": 1, "tasks": []})
+    findings.write_findings_json(sup.run.findings_json_file, _blocking())
+    return sup
+
+
+def test_a_final_review_cure_pass_opens_a_record_naming_its_cure_tasks(tmp_path):
+    sup = _final_pass_supervisor(tmp_path, pre_review_gate_cmd=CMD)
+
+    inserted = sup._take_cure_pass(1)
+
+    gates = sup.run.read_status()[KEY]
+    assert gates == {"a1-final-1": {
+        "approach": 1, "judge": "review", "cureTaskIds": inserted,
+        "state": "pending"}}
+    assert len(inserted) == 2
+
+
+def test_a_peer_gate_cure_pass_opens_a_record(tmp_path):
+    from ralphd.engine import findings
+    sup = _final_pass_supervisor(tmp_path, pre_review_gate_cmd=CMD,
+                                 peer_verdict_gate=True)
+    findings.write_findings_json(sup.run.verdict_gate_findings_json_file,
+                                 _blocking())
+
+    sup._take_gate_cure_pass(1)
+
+    (entry,) = sup.run.read_status()[KEY].values()
+    assert entry["judge"] == "verdict_gate" and entry["state"] == "pending"
+    assert "planPhase" not in entry and len(entry["cureTaskIds"]) == 2
+
+
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_phase_cure_pass_opens_a_record_scoped_to_its_phase(tmp_path, judge):
+    from tests.component.judges.test_phase_gate_ladder import _sup
+    sup = _sup(tmp_path, judge, pre_review_gate_cmd=CMD)
+
+    asyncio.run(sup._run_phase_review("one"))
+
+    (entry,) = sup.run.read_status()[KEY].values()
+    assert entry["planPhase"] == "one" and entry["judge"] == judge
+    assert entry["state"] == "pending" and len(entry["cureTaskIds"]) == 2
+    cures = [t["id"] for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert entry["cureTaskIds"] == cures
+
+
+def test_a_mid_plan_review_pass_and_a_petition_remedy_open_no_record(tmp_path):
+    from ralphd.engine import petitions
+    sup = _final_pass_supervisor(tmp_path, pre_review_gate_cmd=CMD)
+
+    assert sup._take_cure_pass(1, mid_run=True)
+    assert KEY not in sup.run.read_status()
+
+    obligation = "requirement C.1 (#141)"
+    assert petitions.file_worker_petition(
+        sup.workspace, obligation, "environmental", "measured in the sandbox",
+        run=sup.run) == []
+    assert sup._insert_refuted_remedy_tasks([
+        {"obligation": obligation, "adjudication": "REFUTED",
+         "remedy": "wire the missing option. "
+                   "Done when: the option is wired."}])
+    assert KEY not in sup.run.read_status()
+
+
+def test_with_the_key_unset_no_pass_opens_a_record(tmp_path):
+    sup = _final_pass_supervisor(tmp_path)
+
+    sup._take_cure_pass(1)
+
+    assert KEY not in sup.run.read_status()
+
+
+def test_a_later_pass_of_the_same_scope_replaces_the_open_record():
+    gates, first = pre_review_gate.register(
+        None, approach=1, judge="review", plan_phase=None,
+        cure_task_ids=["c1"])
+    gates, second = pre_review_gate.register(
+        gates, approach=1, judge="verdict_gate", plan_phase=None,
+        cure_task_ids=["c2"])
+    other, third = pre_review_gate.register(
+        gates, approach=1, judge="review", plan_phase="one",
+        cure_task_ids=["c3"])
+
+    assert (first, second) == ("a1-final-1", "a1-final-2")
+    assert gates[first]["state"] == "replaced"
+    assert gates[second]["state"] == "pending"
+    assert other[second]["state"] == "pending", "another scope is untouched"
+    assert third == "a1-one-1"

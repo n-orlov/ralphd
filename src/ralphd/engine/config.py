@@ -567,6 +567,14 @@ class JobConfig:
     # mid-plan review and a run with `operator_input_needed_pause: false` are
     # never intercepted.
     confirm_last_cure_pass: bool = False
+    # PRD v0.43 A.3: the project's own strict gate (lint, complexity,
+    # coverage), a shell command run in the workspace as the agent user once
+    # a granted cure pass of the final review, a phase review or the peer
+    # verdict gate has settled, BEFORE the confirmation review is dispatched.
+    # Unset by default: nothing changes. `ralphctl start --pre-review-gate
+    # CMD` writes it to job.yaml. A mid-plan review and a petition remedy
+    # never run it.
+    pre_review_gate_cmd: str | None = None
     # Task 018 (PRD requirement K, #101): the opt-in peer plan-review gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no third
     # argument) is byte-identical to today's table whenever this stays
@@ -1187,6 +1195,7 @@ class JobConfig:
                 "operatorInputNeededPause": self.operator_input_needed_pause,
                 "inputTimeoutMin": self.input_timeout_min,
                 "confirmLastCurePass": self.confirm_last_cure_pass,
+                "preReviewGateCmd": self.pre_review_gate_cmd,
                 # Task 022 (PRD requirement K.2, #169): surfaced the same
                 # way the two peer gates above are -- an operator can see
                 # whether this run would ever run a scoped mid-plan review

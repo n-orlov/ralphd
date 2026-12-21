@@ -532,6 +532,7 @@
     "tests/component/engine/test_planning_death_terminal_reason.py": 0.38,
     "tests/component/engine/test_planning_reflection_additions.py": 0.32,
     "tests/component/engine/test_prd_brief_prompts.py": 22.64,
+    "tests/component/engine/test_pre_review_gate.py": 3.0,
     "tests/component/engine/test_progress_budget_estimate_surface_task028.py": 0.21,
     "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py": 3.02,
     "tests/component/engine/test_progress_budget_surface_task014.py": 1.07,
@@ -1985,7 +1986,7 @@
     {
      "id": "component-07",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
       "tests/component/cli/test_cli_status_finishing.py",
@@ -1994,6 +1995,7 @@
       "tests/component/engine/test_cure_progress_identity.py",
       "tests/component/engine/test_dispatch_meta_no_verdict_task028.py",
       "tests/component/engine/test_escalation_commands.py",
+      "tests/component/engine/test_pre_review_gate.py",
       "tests/component/engine/test_run_pause_events.py",
       "tests/component/engine/test_steer_hat_tool_surface.py",
       "tests/component/engine/test_worker_verdict_recovery.py",
