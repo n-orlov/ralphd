@@ -1142,6 +1142,30 @@ _JOIN_ROWS = {
         leaks=("Kd83", "Qm27-Zp51"),
         kept=("engine: loading provider keys", "engine: checkpoint",
               "engine: fatal: provider keys rejected")),
+    # Two registered credentials that OVERLAP in the log: the last line of one
+    # is the first line of the other, so the scrub's own string replaces the
+    # first and leaves the rest of the second readable (verify's note on
+    # db1664c00). The spans cover every occurrence of every value, so no line of
+    # either is shown. The same rule's cases it did not list: a credential that
+    # overlaps ITSELF (it repeats, sharing its last line with its next copy),
+    # an overlapping pair inside one JSON-escaped line, and the pair cut by the
+    # stream boundary inside the line they share.
+    "overlapping-multiline-credentials": dict(
+        secrets=["Pa1x7\nQb2y8", "Qb2y8\nRc3z9"],
+        out=_HEAD + "Pa1x7\nQb2y8\nRc3z9\n", err=_TAIL,
+        leaks=("Pa1x7", "Qb2y8", "Rc3z9")),
+    "credential-overlapping-itself": dict(
+        secrets=["Xy4m1\nZw5n2\nXy4m1"],
+        out=_HEAD + "Xy4m1\nZw5n2\nXy4m1\nZw5n2\nXy4m1\n", err=_TAIL,
+        leaks=("Xy4m1", "Zw5n2")),
+    "overlapping-credentials-in-one-json-line": dict(
+        secrets=["Pa1x7\nQb2y8", "Qb2y8\nRc3z9"],
+        out=_HEAD + json.dumps({"key": "Pa1x7\nQb2y8\nRc3z9"}) + "\n", err=_TAIL,
+        leaks=("Pa1x7", "Qb2y8", "Rc3z9")),
+    "overlapping-credentials-cut-in-their-shared-line": dict(
+        secrets=["Pa1x7\nQb2y8", "Qb2y8\nRc3z9"],
+        out=_HEAD + "Pa1x7\nQb2", err="y8\nRc3z9\n" + _TAIL,
+        leaks=("Pa1x7", "Qb2y8", "Rc3z9")),
     # Two masked stretches thousands of lines apart (a credential near the top
     # of stdout, another near the end of stderr): every nonsecret line between
     # them is still shown, whether the lines between are all different or all
@@ -1260,6 +1284,40 @@ def test_redactor_span_of_a_value_beside_a_repeat_of_the_text_it_kept_is_where_i
                              then={"Kd83-Qm27": "[REDACTED:TWO]",
                                    f"{cp} Ga5k1x": "[REDACTED:TWO]"})[1]
     assert [text[a:b] for a, b, _ in spans] == ["Hb6m2yzHb6m2yz", "Kd83-Qm27", f"{cp} Ga5k1x"]
+
+
+def test_redactor_spans_cover_every_occurrence_of_values_that_overlap():
+    """E.2: where two registered values overlap in the text (one's last line
+    the other's first, a value repeating over itself, either JSON-escaped, the
+    second only overlapping a first pass's marker), the string is still
+    `mask_values`'s, and the spans also cover each occurrence the string's
+    first replacement cut into, so every character of every value is in a span
+    while the text beside them is in none."""
+    one, two = "Pa1x7\nQb2y8", "Qb2y8\nRc3z9"
+    marks = {one: "[REDACTED:ONE]", two: "[REDACTED:TWO]"}
+
+    def covered(text: str, spans) -> set[int]:
+        return {i for a, b, _ in spans for i in range(a, b)}
+
+    for text, values in ((f"pre {one}\nRc3z9 post", (one, two)),
+                         (f"pre {json.dumps('Pa1x7' + chr(10) + two)} post", (one, two)),
+                         ("pre Xy4m1\nZw5n2\nXy4m1\nZw5n2\nXy4m1 post", ("Xy4m1\nZw5n2\nXy4m1",))):
+        mapping = {v: marks.get(v, "[REDACTED:SELF]") for v in values}
+        masked, spans = mask_values_spans(text, mapping)
+        assert masked == mask_values(text, mapping)
+        lo, hi = text.index(" ") + 1, text.rindex(" ")
+        if text[lo] == '"':     # the JSON literal's quotes are not part of a value
+            lo, hi = lo + 1, hi - 1
+        assert covered(text, spans) == set(range(lo, hi)), (text, spans)
+        assert spans == sorted(spans, key=lambda sp: (sp[0], sp[1]))
+    # a second-pass value overlapping the first pass's marker is still covered
+    text = f"pre {one}\nRc3z9 post"
+    masked, spans = mask_values_spans(text, {one: "[REDACTED:ONE]"},
+                                      {"Qb2y8\nRc3z9": "[REDACTED:TWO]"})
+    assert masked == mask_values(mask_values(text, {one: "[REDACTED:ONE]"}),
+                                 {"Qb2y8\nRc3z9": "[REDACTED:TWO]"})
+    assert covered(text, spans) == set(range(4, len(text) - 5))
+    assert ("Qb2y8\nRc3z9", "[REDACTED:TWO]") in [(text[a:b], m) for a, b, m in spans]
 
 
 def test_redactor_spans_name_the_whole_escape_a_value_was_spelled_as():

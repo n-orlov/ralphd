@@ -353,10 +353,23 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
     sequence covers the whole sequence. The text the masking kept is in no span,
     however often it occurs.
 
+    Two registered values can OVERLAP in the text (the last line of one is the
+    first line of the other, or a value repeats over itself): the string
+    `mask_values` returns replaces the first match, and the rest of the other
+    value is left in it. So the spans also cover, beyond the markers, EVERY
+    occurrence of every value -- in any spelling, at any nesting depth, found
+    on the original text and on the text each map is applied to, overlapping
+    or not -- that no single marker span already holds, with the marker that
+    value is replaced by. A reader that hides what the spans touch therefore
+    hides every character of every registered value, whatever the string kept.
+    The spans are sorted by start.
+
     The result text is the string `mask_values` itself gives; `mask_values` is
     not changed by this and stays the one the hot paths call."""
     tracked = _Tracked.of(text)
+    original = tracked
     ids = iter(range(1 << 62))
+    occurrences: list[Span] = []
     for mapping in replacements:
         values = {v: r for v, r in mapping.items() if v}
         if not values or not tracked.text:
@@ -364,6 +377,9 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
         pairs = sorted(((spelling, repl) for value, repl in values.items()
                         for spelling in secret_spellings(value, len(tracked.text))),
                        key=lambda kv: -len(kv[0]))
+        occurrences += _occurrences_tracked(tracked, pairs)
+        if tracked is not original:
+            occurrences += _occurrences_tracked(original, pairs)
         tracked = _mask_tracked(tracked, pairs, ids)
     spans: list[Span] = []
     at = 0
@@ -379,7 +395,37 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
         spans.append((min(tracked.lo[at:end]), max(tracked.hi[at:end]),
                       tracked.text[at:end]))
         at = end
+    seen = set(spans)
+    extra: list[Span] = []
+    for span in occurrences:
+        lo, hi, _marker = span
+        if span in seen or any(a <= lo and hi <= b for a, b, _m in spans):
+            continue
+        seen.add(span)
+        extra.append(span)
+    if extra:
+        spans = sorted(spans + extra, key=lambda sp: (sp[0], sp[1]))
     return tracked.text, spans
+
+
+def _occurrences_tracked(tr: _Tracked, pairs: list[tuple[str, str]]) -> list[Span]:
+    """Every occurrence of every spelling in `pairs` in the tracked text,
+    overlapping ones too, and in every run of it that decodes as a JSON string
+    body (at any depth): `(start, end, replacement)` in ORIGINAL offsets."""
+    out: list[Span] = []
+    text = tr.text
+    for spelling, repl in pairs:
+        at = text.find(spelling)
+        while at >= 0:
+            end = at + len(spelling)
+            out.append((min(tr.lo[at:end]), max(tr.hi[at:end]), repl))
+            at = text.find(spelling, at + 1)
+    if "\\" in text:
+        for m in _ESCAPED_RUN_RE.finditer(text):
+            decoded = _decode_run_tracked(tr, m.start(), m.end())
+            if decoded is not None and decoded.text != m.group(0):
+                out += _occurrences_tracked(decoded, pairs)
+    return out
 
 
 def scrub_text_spans(text: str, extra: dict[str, str] | None = None,
