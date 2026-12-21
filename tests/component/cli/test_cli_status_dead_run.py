@@ -23,7 +23,7 @@ import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
-from ralphd.cli.main import _format_container_gone_lines
+from ralphd.cli.main import _common_lines, _format_container_gone_lines, _masked_hunks
 from ralphd.engine.state import task_counts, utc_from_epoch
 from tests.conftest import call_ralphctl_in_process
 
@@ -997,6 +997,24 @@ _JOIN_ROWS = {
         secrets=["W9xk2-Zt8Vq", "q7Zt4  W9xk2-Zt8Vq-Mn40"],
         out=_HEAD + "echo q7Zt4", err="  W9xk2-Zt8Vq-Mn40 end\n" + _TAIL,
         leaks=("W9xk2-Zt8Vq", "Mn40", "q7Zt4")),
+    # Two masked stretches thousands of lines apart (a credential near the top
+    # of stdout, another near the end of stderr): every nonsecret line between
+    # them is still shown, whether the lines between are all different or all
+    # the same line repeated; only the credentials' own lines are hidden.
+    "masks-thousands-of-lines-apart": dict(
+        secrets=[_KEY3, "Kd83-Qm27-Zp51-Xw64"],
+        out=_HEAD + _KEY3 + "\n" + "".join(f"engine: step {i}\n" for i in range(3000)),
+        err="engine: retry with Kd83-Qm27-Zp51-Xw64\n" + "engine: backoff\n" + _TAIL,
+        leaks=(*_SHORT_INDENTED_LINES, "Kd83-Qm27-Zp51-Xw64"),
+        shown=[*(f"engine: step {i}" for i in range(2953, 3000)), None, "engine: backoff",
+               "engine: fatal: provider keys rejected"]),
+    "masks-apart-across-thousands-of-repeated-lines": dict(
+        secrets=[_KEY3, "Kd83-Qm27-Zp51-Xw64"],
+        out=_HEAD + _KEY3 + "\n" + "engine: waiting\n" * 3000,
+        err="engine: retry with Kd83-Qm27-Zp51-Xw64\n" + "engine: waiting\n" * 20 + _TAIL,
+        leaks=(*_SHORT_INDENTED_LINES, "Kd83-Qm27-Zp51-Xw64"),
+        shown=[*["engine: waiting"] * 27, None,
+               *["engine: waiting"] * 20, "engine: fatal: provider keys rejected"]),
 }
 
 
@@ -1019,6 +1037,58 @@ def test_startup_tail_hides_every_line_any_reading_of_the_streams_masks(fake_ctl
         failure = doc["startupFailure"]
         assert doc["state"] == "startup_failed"
         assert failure["exitCode"] == "29"
-        assert "engine: loading provider keys" in failure["logTail"]
-        assert "engine: fatal: provider keys rejected" in failure["logTail"]
+        shown = row.get("shown")
+        if shown is None:
+            assert "engine: loading provider keys" in failure["logTail"]
+            assert "engine: fatal: provider keys rejected" in failure["logTail"]
+        else:
+            # The last lines are exactly these (None: the masked line, which
+            # carries a marker): no nonsecret line between two distant masked
+            # stretches is hidden.
+            last = failure["logTail"][-len(shown):]
+            assert [None if "[REDACTED" in line else line for line in last] == shown
         assert any("[REDACTED" in line for line in failure["logTail"])
+
+
+def _lcs_length(a: list[str], b: list[str]) -> int:
+    prev = [0] * (len(b) + 1)
+    for x in a:
+        cur = [0]
+        for j, y in enumerate(b):
+            cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1]
+
+
+def test_startup_log_alignment_keeps_a_longest_run_of_unchanged_lines():
+    """E.2: the line alignment behind the union scrub (`_common_lines`) is an
+    exact longest common subsequence for any two line lists -- small alphabets,
+    many repeats, empty sides -- so no line a scrub left intact is ever dropped
+    for want of a match, at any size."""
+    import random
+    rnd = random.Random(20261221)
+    for _ in range(3000):
+        k = rnd.randint(1, 5)
+        a = [str(rnd.randint(0, k)) for _ in range(rnd.randint(0, 12))]
+        b = [str(rnd.randint(0, k)) for _ in range(rnd.randint(0, 12))]
+        pairs = _common_lines(a, b)
+        assert all(a[i] == b[j] for i, j in pairs)
+        assert all(p[0] < q[0] and p[1] < q[1] for p, q in zip(pairs, pairs[1:]))
+        assert len(pairs) == _lcs_length(a, b), (a, b, pairs)
+
+
+def test_startup_log_masked_hunks_cover_only_the_masked_lines_of_a_long_log():
+    """E.2: in a 20,000-line log two masked lines 19,000 lines apart are two
+    hunks of one line each; nothing between them is hidden. And a multiline
+    value whose blank inner line also appears elsewhere is hidden in place."""
+    old = [f"engine: step {i}\n" for i in range(20000)]
+    new = list(old)
+    old[500], old[19500] = "key Kd83-Qm27\n", "key Zp51-Xw64\n"
+    new[500] = new[19500] = "key [REDACTED:EXAMPLE]\n"
+    text = "".join(old)
+    hunks = _masked_hunks(text, "".join(new))
+    assert [text[a:b] for a, b, _ in hunks] == [old[500], old[19500]]
+    old = ["a\n", "\n", "b\n", "BEGIN\n", "\n", "END\n", "c\n", "\n", "d\n"]
+    new = ["a\n", "\n", "b\n", "[REDACTED:EXAMPLE]\n", "c\n", "\n", "d\n"]
+    text = "".join(old)
+    assert [text[a:b] for a, b, _ in _masked_hunks(text, "".join(new))] == ["BEGIN\n\nEND\n"]

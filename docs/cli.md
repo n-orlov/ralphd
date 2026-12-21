@@ -581,7 +581,8 @@ and an LF opening stderr read as one line break), each stream alone and the two
 joined every supported way (stdout-then-stderr with and without a line break
 between, and the same the other way round), before any edge is trimmed. The spans
 every reading masks are combined: a line is shown only when every reading leaves it
-intact, and only then are the last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
+intact (and every such line is shown, however long the log and however far apart
+two masked stretches sit), and only then are the last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
 even when it opens the stderr stream, runs from the end of stdout into stderr, has
 its CRLF split between the two, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept

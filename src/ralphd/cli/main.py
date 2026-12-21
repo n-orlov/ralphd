@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import bisect
 import contextlib
 import dataclasses
-import difflib
 import functools
 import hashlib
 import http.client
@@ -3703,10 +3703,10 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
                               (len(err) + len(rsep), len(err) + len(rsep) + len(out), 0)],
                              False))
     lines = base.splitlines(keepends=True)
-    spans: list[tuple[int, int]] = []
+    starts: list[int] = []
     at = 0
     for line in lines:
-        spans.append((at, at + len(line)))
+        starts.append(at)
         at += len(line)
     # hunks: (display lines touched, replacement text or None, readable)
     hunks: list[tuple[tuple[int, ...], str, bool]] = []
@@ -3719,8 +3719,10 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
                 lo, hi = max(start, ts), min(end, te)
                 if lo < hi:
                     a, b = lo - ts + off, hi - ts + off
-                    touched.update(i for i, (ls, le) in enumerate(spans)
-                                   if ls < b and a < le)
+                    # the display lines [a, b) overlaps: from the one holding a
+                    # to the last one starting before b
+                    touched.update(range(bisect.bisect_right(starts, a) - 1,
+                                         bisect.bisect_left(starts, b)))
             if not touched:
                 continue
             ordered = tuple(sorted(touched))
@@ -3771,47 +3773,138 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
 
 
 _REDACTED_MARK_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
-# Past this many line pairs the middle of a masked log is not aligned line by
-# line: the whole stretch between the first and last changed line is one hunk.
-_MASK_ALIGN_LIMIT = 4_000_000
 
 
 def _masked_hunks(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
     """The stretches of `text` that `scrubbed` (the same text, scrubbed) changed:
     (start, end, scrubbed text), whole lines of `text` with their line ends,
-    for the lines `scrubbed` does not leave as they were."""
+    for the lines `scrubbed` does not leave as they were.
+
+    The lines kept are a LONGEST common subsequence of the two texts' lines
+    (`_common_lines`), whatever the log's size: no line the scrub left intact is
+    hidden because it sits between two masked stretches far apart."""
     if scrubbed == text:
         return []
     old = text.splitlines(keepends=True)
     new = scrubbed.splitlines(keepends=True)
-    top = 0
-    while top < len(old) and top < len(new) and old[top] == new[top]:
-        top += 1
-    bottom = 0
-    while (bottom < len(old) - top and bottom < len(new) - top
-           and old[-1 - bottom] == new[-1 - bottom]):
-        bottom += 1
-    mid_old = old[top:len(old) - bottom]
-    mid_new = new[top:len(new) - bottom]
     offsets = [0]
     for line in old:
         offsets.append(offsets[-1] + len(line))
-    if len(mid_old) * len(mid_new) > _MASK_ALIGN_LIMIT:
-        ops = [("replace", 0, len(mid_old), 0, len(mid_new))]
-    else:
-        ops = [op for op in difflib.SequenceMatcher(
-            None, mid_old, mid_new, autojunk=False).get_opcodes() if op[0] != "equal"]
     hunks = []
-    for _tag, i1, i2, j1, j2 in ops:
-        a, b = top + i1, top + i2
-        if a == b:                  # nothing of the old text: cover its neighbour
-            a, b = (a, a + 1) if a < len(old) else (a - 1, a)
-        if not 0 <= a < b <= len(old):
-            continue
-        hunks.append((offsets[a], offsets[b], "".join(new[top + j1:top + j2])))
+    prev_i = prev_j = -1
+    for i, j in [*_common_lines(old, new), (len(old), len(new))]:
+        if i > prev_i + 1 or j > prev_j + 1:
+            a, b = prev_i + 1, i
+            if a == b:              # nothing of the old text: cover its neighbour
+                a, b = (a, a + 1) if a < len(old) else (a - 1, a)
+            if 0 <= a < b <= len(old):
+                hunks.append((offsets[a], offsets[b], "".join(new[prev_j + 1:j])))
+        prev_i, prev_j = i, j
     if not hunks and old:           # changed, yet no line pair differs: hide it all
         hunks.append((0, len(text), scrubbed))
     return hunks
+
+
+def _common_lines(old: list[str], new: list[str]) -> list[tuple[int, int]]:
+    """The (old index, new index) pairs of one longest common subsequence of two
+    line lists, ascending: Myers' O((N+M)D) diff by middle snake (D the number of
+    lines added or removed). A line the other list does not hold at all -- a line
+    a scrub masked, and the scrubbed line replacing it -- gets an id of its own
+    that matches nothing, in place, so it stays where it is (and so does
+    everything around it). A scrub changes only the lines it masks, so D stays
+    small however long the log is, and nothing is approximated: there is no
+    size past which unchanged lines are given up as one hunk."""
+    in_new, in_old = set(new), set(old)
+    ids: dict[str, int] = {}
+    a = [ids.setdefault(line, len(ids)) if line in in_new else -1 - i
+         for i, line in enumerate(old)]
+    b = [ids.setdefault(line, len(ids)) if line in in_old else -1 - len(old) - j
+         for j, line in enumerate(new)]
+    pairs: list[tuple[int, int]] = []
+    work = [(0, len(a), 0, len(b))]
+    while work:
+        a_lo, a_hi, b_lo, b_hi = work.pop()
+        while a_lo < a_hi and b_lo < b_hi and a[a_lo] == b[b_lo]:
+            pairs.append((a_lo, b_lo))
+            a_lo += 1
+            b_lo += 1
+        while a_lo < a_hi and b_lo < b_hi and a[a_hi - 1] == b[b_hi - 1]:
+            a_hi -= 1
+            b_hi -= 1
+            pairs.append((a_hi, b_hi))
+        if a_lo == a_hi or b_lo == b_hi:
+            continue
+        split = _middle_snake(a, a_lo, a_hi, b, b_lo, b_hi)
+        if split is None:           # no line in common: all of it differs
+            continue
+        x, y = split
+        work.append((a_lo, x, b_lo, y))
+        work.append((x, a_hi, y, b_hi))
+    pairs.sort()
+    return pairs
+
+
+def _middle_snake(a: list[int], a_lo: int, a_hi: int,
+                  b: list[int], b_lo: int, b_hi: int) -> tuple[int, int] | None:
+    """Where an optimal edit path through a[a_lo:a_hi] x b[b_lo:b_hi] crosses its
+    middle, as absolute (a, b) indices strictly inside the box, found by Myers'
+    forward and reverse searches meeting (the bisection of diff-match-patch).
+    The box's first and last items differ (the caller strips common ends), so
+    the point is never a corner. None when the two ranges share no item."""
+    n, m = a_hi - a_lo, b_hi - b_lo
+    max_d = (n + m + 1) // 2
+    off = max_d
+    size = 2 * max_d + 2
+    v1 = [-1] * size
+    v2 = [-1] * size
+    v1[off + 1] = v2[off + 1] = 0
+    delta = n - m
+    front = delta % 2 != 0
+    k1start = k1end = k2start = k2end = 0
+    for d in range(max_d):
+        for k1 in range(-d + k1start, d + 1 - k1end, 2):
+            k1o = off + k1
+            if k1 == -d or (k1 != d and v1[k1o - 1] < v1[k1o + 1]):
+                x1 = v1[k1o + 1]
+            else:
+                x1 = v1[k1o - 1] + 1
+            y1 = x1 - k1
+            while x1 < n and y1 < m and a[a_lo + x1] == b[b_lo + y1]:
+                x1 += 1
+                y1 += 1
+            v1[k1o] = x1
+            if x1 > n:
+                k1end += 2
+            elif y1 > m:
+                k1start += 2
+            elif front:
+                k2o = off + delta - k1
+                if 0 <= k2o < size and v2[k2o] != -1 and x1 >= n - v2[k2o]:
+                    return a_lo + x1, b_lo + y1
+        for k2 in range(-d + k2start, d + 1 - k2end, 2):
+            k2o = off + k2
+            if k2 == -d or (k2 != d and v2[k2o - 1] < v2[k2o + 1]):
+                x2 = v2[k2o + 1]
+            else:
+                x2 = v2[k2o - 1] + 1
+            y2 = x2 - k2
+            while (x2 < n and y2 < m
+                   and a[a_hi - 1 - x2] == b[b_hi - 1 - y2]):
+                x2 += 1
+                y2 += 1
+            v2[k2o] = x2
+            if x2 > n:
+                k2end += 2
+            elif y2 > m:
+                k2start += 2
+            elif not front:
+                k1o = off + delta - k2
+                if 0 <= k1o < size and v1[k1o] != -1:
+                    x1 = v1[k1o]
+                    y1 = off + x1 - k1o
+                    if x1 >= n - x2:
+                        return a_lo + x1, b_lo + y1
+    return None
 
 
 def _container_running(name: str) -> bool | None:
