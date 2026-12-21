@@ -309,6 +309,11 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # above (this one whenever the review-cure blocker is what is
         # outstanding and nothing on the steering side is).
         T("worker", "review_cure_pending_at_verified"),
+        # PRD v0.43 A.7: a VERIFIED verdict discarded while a `petitioned`
+        # task still carries a pending form re-verification (a REFUTED
+        # petition with a `form` remedy); the worker loop runs that one
+        # verify before anything else, then review is asked again.
+        T("worker", "form_reverify_pending_at_verified"),
         # the run's one success edge.
         T("finishing", "verified"),
         # rejected, and an approach is still available — replan.
@@ -735,6 +740,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # pending_at_verified` just above, since this check runs entirely
         # on the VERIFIED branch, ahead of the peer verdict gate itself.
         T("worker", "review_cure_pending_at_verified"),
+        T("worker", "form_reverify_pending_at_verified"),
         T("verdict_gate", "verified_peer_verdict_gate_enabled"),
         # v0.36 requirement B: a review verified after the run's budget was
         # spent holds `exhausted` (the ladder's first step) rather than
@@ -1399,6 +1405,18 @@ ENGINE_SUPERSESSION_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
+# PRD v0.43 A.7: the two exits out of `petitioned` the ENGINE takes for a task
+# that carries a pending form re-verification (`petitions.FORM_REVERIFY_KEY`):
+# `validated` when that one verify passes, `failed` when it rejects.
+# `LoopSupervisor._reverify_pending_form_remedies` is the only caller, and only for a
+# task whose record still holds the pending marker and is still eligible. Like
+# the exits above they are not in `TASK_STATUS_TABLE`: a hat's own report of
+# the move stays refused, in both variants.
+ENGINE_FORM_REVERIFY_EXITS: dict[str, tuple[str, ...]] = {
+    "petitioned": ("validated", "failed"),
+}
+
+
 # v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
 # path back to `pending` out of these two statuses. It is deliberately not an
 # edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
@@ -1437,7 +1455,8 @@ def legal_next_task_statuses(status: str, vigilant: bool) -> tuple[str, ...]:
 
 def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
                                     *, operator_ruling: bool = False,
-                                    engine_supersession: bool = False) -> bool:
+                                    engine_supersession: bool = False,
+                                    form_reverify: bool = False) -> bool:
     """True iff moving a task from `current` to `target` is legal in this
     variant. A no-op (`current == target`) is always legal -- it is not a
     move at all, and a hat re-stating the status it already holds is not a
@@ -1449,13 +1468,21 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
 
     `engine_supersession` (v0.42 B.1): True only for the engine's own
     `petitioned -> skipped` move for a petition a `validated` task
-    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it."""
+    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it.
+
+    `form_reverify` (PRD v0.43 A.7): True only for the engine's own verdict on
+    a task with a pending form re-verification (`ENGINE_FORM_REVERIFY_EXITS`:
+    `petitioned -> validated` on a pass, `petitioned -> failed` on a
+    rejection). A hat report never sets it."""
     if current == target:
         return True
     if operator_ruling and target in OPERATOR_TASK_STATUS_EXITS.get(current, ()):
         return True
     if (engine_supersession
             and target in ENGINE_SUPERSESSION_EXITS.get(current, ())):
+        return True
+    if (form_reverify
+            and target in ENGINE_FORM_REVERIFY_EXITS.get(current, ())):
         return True
     return target in legal_next_task_statuses(current, vigilant)
 

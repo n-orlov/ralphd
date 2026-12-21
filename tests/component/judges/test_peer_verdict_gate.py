@@ -96,6 +96,9 @@ def test_gate_off_by_default_table_is_byte_identical_to_today(vigilant):
         # TODAY's table (now including this edge), not to a pre-task-018
         # snapshot of it.
         tr.T("worker", "review_cure_pending_at_verified"),
+        # PRD v0.43 A.7: a pending form re-verification's own guard, beside
+        # the two above and for the same reason.
+        tr.T("worker", "form_reverify_pending_at_verified"),
         tr.T("finishing", "verified"),
         tr.T("replan", "rejected_approach_left"),
         tr.T("cure", "rejected_curable_pass_available"),

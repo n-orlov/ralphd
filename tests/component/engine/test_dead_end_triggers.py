@@ -731,21 +731,17 @@ def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
     ("unmatched", {"obligation": "Task 099: some other thing",
                    "remedy": "Do it. Done when: it is done."},
      "petition_hold"),
-    ("form", {"obligation": FIRST_OBLIGATION, "remedy_type": "form",
-              "remedy": "Say it in the commit message."}, "dead_end"),
     ("no-remedy", {"obligation": FIRST_OBLIGATION}, "dead_end"),
 ])
-def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
+def test_unmatched_and_no_remedy_refutations_insert_no_cure(
         tmp_path, how, adjudication, parked_as):
-    """B.2 keeps today's outcomes for the three shapes that earn no remedy
+    """B.2 keeps today's outcomes for the two shapes that earn no remedy
     cure: an obligation matching no filed petition leaves the hold unchanged
-    (park `petition_hold`), and a form or absent remedy fails the task with no
-    cure, so the uncovered donor is the dead end that parks the run. A form
-    remedy also leaves its debt row on the donor. Today it fails the task
-    rather than validating it: SPEC.md says a REFUTED petition never
-    validates a task, whatever its `remedy_type` (v0.38 "no status lies"),
-    and only an operator `--status` ruling moves a petitioned task to
-    `validated`."""
+    (park `petition_hold`), and an absent remedy fails the task with no
+    cure, so the uncovered donor is the dead end that parks the run. (PRD
+    v0.43 A.7 replaces this test's third shape, a `form` remedy that failed
+    the task and left a debt row: a `form` remedy is now re-verified, see
+    tests/component/engine/test_form_reverify.py.)"""
     sup = _remedy_chain_supervisor(tmp_path)
 
     def judge(sup, prompt=""):
@@ -762,10 +758,7 @@ def test_unmatched_form_and_no_remedy_refutations_insert_no_cure(
         "petitioned" if how == "unmatched" else "failed")
     assert not _events(sup, "petition.remedy_task_inserted")
     from ralphd.engine.state import read_debt_entries
-    debt = [(e["taskId"], e["suggested"], e["status"])
-            for e in read_debt_entries(sup.run.root)]
-    assert debt == ([("001", "Say it in the commit message.", "open")]
-                    if how == "form" else []), debt
+    assert read_debt_entries(sup.run.root) == []
 
 
 # ---------------------------------------------------------------------------

@@ -234,10 +234,13 @@ also classify the remedy: `remedy_type: "form"` when it changes NO
 deliverable, only how one is produced (rerun a command differently, adjust
 a process, restate something already true), or `remedy_type: "substance"`
 (the default when omitted) when it actually requires a different
-deliverable. A `form` remedy fails the affected task, with the remedy
-recorded as a debt item and no cure task built; a `substance` remedy also
-fails the affected task -- which is then dependency-dead. A REFUTED
-petition never validates a task.
+deliverable. A `form` remedy does not fail the affected task and builds no
+cure task: the engine re-verifies that task once, against its own criteria
+(your remedy is advice for that verify, never a criterion). If that verify
+passes the task is validated and your remedy is recorded as one residual
+debt item; if it rejects, the task fails. A `substance` remedy fails the
+affected task -- which is then dependency-dead. Your adjudication alone
+never validates a task.
 On a `substance` remedy, the engine ALSO builds a cure task out of your
 remedy text (one task, or a chain of them for a marked list longer than 5
 items, see below), on the same path a curable rejection's cure task takes,

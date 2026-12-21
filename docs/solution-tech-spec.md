@@ -728,7 +728,7 @@ or `contract`), and the notifier receives every escalation.
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
 worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy
-(a `substance` remedy inserts the remedy cure, or a dependency-chained series of them for a marked list longer than five items; a remedy cure that is petitioned in its turn and
+(a `form` remedy instead leaves it `petitioned` with a pending re-verification, run before the next hold check; a `substance` remedy inserts the remedy cure, or a dependency-chained series of them for a marked list longer than five items; a remedy cure that is petitioned in its turn and
 REFUTED with another `substance` remedy gets the next remedy cure instead of parking the run);
 if the plan moved, the loop re-selects in the same pass, so a CONFIRMED outcome
 starts the first dependent immediately. The hold means the unsettled `petitioned`
@@ -809,9 +809,11 @@ the same pass that records it (`petitions.apply_confirmed_petition_adjudications
 the task keeps the status `petitioned`, gains a note naming the adjudication,
 and every dependent keeps its `dependsOn` edge, which the settled rule reads as
 satisfied. A `replacement_task_id` naming a task in the plan is added to each
-dependent beside that edge. A REFUTED adjudication fails the task instead
-(`failed`, remedy on `validationNotes`), form remedy included: form debt is
-never validation. A petitioned task reaches `validated` or `skipped` only through
+dependent beside that edge. A REFUTED adjudication with a `substance` remedy fails the task instead
+(`failed`, remedy on `validationNotes`); one with a `form` remedy leaves it
+`petitioned` with a pending form re-verification, which one engine-run verify
+turns into `validated` (the remedy becomes one residual debt row) or `failed`
+(that verify's notes, no retry). A petitioned task reaches `validated` or `skipped` only through
 an operator status ruling (`ralphctl amend <run> <task> --status
 validated|skipped`), which takes either move in both the base and the vigilant
 table, with one engine-only exception: when a `validated` task names the
@@ -857,7 +859,8 @@ stateDiagram-v2
     active --> pending: deferred or re-poll backoff, with deferredUntil
     active --> superseded: forced split children accepted
     active --> skipped: unsatisfiable report
-    petitioned --> failed: REFUTED, either remedy type (substance inserts a cure task or a chain of them, form records debt)
+    petitioned --> failed: REFUTED with a substance remedy (inserts a cure task or a chain of them), or a rejected form re-verification
+    petitioned --> validated: a passing form re-verification (REFUTED with a form remedy), the engine's own verdict
     petitioned --> validated: operator status ruling only
     petitioned --> skipped: operator status ruling, or the engine when a validated task supersedes it
     active --> failed: work failure
@@ -1854,7 +1857,7 @@ current-pass cure through `supersedes`) (`_terminal_success_blockers`). The run 
 | Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Four kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary; `--reopen --file` (v0.42 B.3) returns a `failed` or `petitioned` task to `pending` with the ruling as its replacement criteria, its attempts and fingerprint reset, refuses any other status by name, and is applied at once through `POST /reopen`, which releases the `dead_end` or `petition_hold` park the task caused. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
 | Impossibility petition | Worker declares an obligation impossible with a type and evidence. The engine files it in the run-scope `petitions.md`, never in the workspace (pre-committed workspace `artifacts/reports/*-petitions.md` files are still read), and refuses a duplicate or an out-of-vocabulary type. Independent adjudication must decide it. The types are `environmental`, `temporal`, `contradictory-clauses`, `external`, and `self-referential`. When the PRD declares a petition protocol, validation exhaustion files one too and moves the task to `petitioned` instead of `failed`. |
 | Confirmed petition | Removes the adjudicated obligation from the blocking set and settles the matching `petitioned` task in place: the task keeps the status `petitioned` and its dependents keep their edge to it. A confirmed petition is one of the three sources that settle a `petitioned` task for its dependents and for plan completion (see the task graph section). It is persisted across approaches and episodes with MAC-backed integrity records. |
-| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts its cure work, whose criteria come from the remedy's `Done when:`/`Cured when:` marker; a remedy without one is refused on the review contract ladder. A remedy within the bound of `_REMEDY_MAX_CLAUSES` (5) clauses inserts one `review-cure` task. A marked list (one `1.`, `1)`, `-` or `*` item per line) longer than that is inserted atomically as ordered cure tasks of at most five items each, chained by `dependsOn` in list order, each keeping `remedyFor` and the petitioned task's phase; the petitioned task's dependents wait on the last cure of that chain. Prose longer than five clauses is still refused. A `form` remedy also moves the task to `failed`, records the remedy as debt and inserts no task; REFUTED never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
+| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts its cure work, whose criteria come from the remedy's `Done when:`/`Cured when:` marker; a remedy without one is refused on the review contract ladder. A remedy within the bound of `_REMEDY_MAX_CLAUSES` (5) clauses inserts one `review-cure` task. A marked list (one `1.`, `1)`, `-` or `*` item per line) longer than that is inserted atomically as ordered cure tasks of at most five items each, chained by `dependsOn` in list order, each keeping `remedyFor` and the petitioned task's phase; the petitioned task's dependents wait on the last cure of that chain. Prose longer than five clauses is still refused. A `form` remedy leaves the task `petitioned` with a pending form re-verification and inserts no task: the engine runs one verify of the task against its own criteria before any hold check, phase dispatch or success, and its pass validates the task and records the remedy as one residual debt row, its rejection fails the task with that verify's notes (no retry), and a verifier fault keeps it pending; a settlement, supersession or operator ruling in between cancels it. An adjudication alone never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
 | Verification debt | Durable notes carried forward from verification/adjudication; explicit resolution records preserve what was addressed. |
 
 When a rejection would archive the approach, an `awaiting_input` park stops it

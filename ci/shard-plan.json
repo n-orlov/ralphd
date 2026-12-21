@@ -467,6 +467,7 @@
     "tests/component/engine/test_flowlib_engine_exit_wait.py": 0.87,
     "tests/component/engine/test_flowlib_status_barrier.py": 0.6,
     "tests/component/engine/test_forced_split_budget_task016.py": 0.97,
+    "tests/component/engine/test_form_reverify.py": 3.0,
     "tests/component/engine/test_git_sink_gate_default_and_active_hook.py": 2.84,
     "tests/component/engine/test_git_sink_secret_guard.py": 6.9,
     "tests/component/engine/test_harness_dispatch.py": 0.24,
@@ -1695,7 +1696,7 @@
     {
      "id": "component-03",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_network.py",
       "tests/component/cli/test_cli_prompts_crud.py",
@@ -1712,6 +1713,7 @@
       "tests/component/engine/test_deadline.py",
       "tests/component/engine/test_debt_resolution.py",
       "tests/component/engine/test_exhausted_state.py",
+      "tests/component/engine/test_form_reverify.py",
       "tests/component/engine/test_plan_phases_036_compat.py",
       "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py",
       "tests/component/engine/test_repoll_backoff.py",

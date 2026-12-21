@@ -155,10 +155,25 @@ marker, for one) settles nothing: the petition stays outstanding:
   obligation that opens on a different task id is a different obligation,
   however much text it shares), and only an adjudication that leaves the
   hold unchanged parks the run. A `form` remedy — one that changes no deliverable, only
-  how one is produced — is advice and needs no marker: it fails the
-  `petitioned` task like a `substance` remedy does, becomes a debt row, and
-  builds no cure task. A REFUTED petition never validates a task; only an
-  operator status ruling moves a `petitioned` task to `validated`. The insertion happens only for a petition
+  how one is produced — is advice and needs no marker, and it does not fail
+  the task: the task stays `petitioned` and the engine records a pending form
+  re-verification on it (`formReverify` in `tasks.json`, so it survives a
+  restart). Before the petition hold check, any phase dispatch or any success,
+  the engine runs ONE independent verify of the task against its own
+  `successCriteria` at the current head, in either mode and whatever the
+  task's earlier validation attempts; the verify's prompt carries the remedy
+  under `## Form remedy recorded by review` and says it is not a criterion. A
+  pass moves the task `petitioned -> validated` and records the remedy as one
+  residual debt row; a rejection moves it to `failed` with that verify's notes
+  and no retry; a verifier that reaches no verdict leaves the record pending
+  and it is run again. Until the verdict the task satisfies no dependency and
+  allows no phase or final success. A settlement (waiver, CONFIRMED
+  adjudication), a `validated` task that supersedes it or an operator status
+  ruling in between cancels the record, and the newer decision stands. No cure
+  task is built, and no adjudication validates a task by itself: only that
+  verify (or an operator ruling) does. The path is the same whether review
+  refuted in a final review, a phase review, the mid-run adjudication episode
+  or the hold prompt. The insertion happens only for a petition
   still OPEN on disk, only
   once per obligation, and on both the mid-run adjudication episode and an
   ordinary run-ending review pass (task 019, requirement D.2, #220 —

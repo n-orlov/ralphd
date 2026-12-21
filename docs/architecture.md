@@ -191,6 +191,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `verify` | verify | engine only (spend cap) | `replan` | `stagnation_exhausted` |
 | `review` | review | both | `worker` | `steering_pending_at_verified` |
 | `review` | review | both | `worker` | `review_cure_pending_at_verified` |
+| `review` | review | both | `worker` | `form_reverify_pending_at_verified` |
 | `review` | review | both | `finishing` | `verified` |
 | `review` | review | both | `replan` | `rejected_approach_left` |
 | `review` | review | both | `cure` | `rejected_curable_pass_available` |
@@ -305,6 +306,7 @@ stateDiagram-v2
     worker --> finishing : unschedulable_task_graph
     review --> worker : steering_pending_at_verified
     review --> worker : review_cure_pending_at_verified
+    review --> worker : form_reverify_pending_at_verified
     review --> finishing : verified
     review --> replan : rejected_approach_left
     review --> cure : rejected_curable_pass_available
@@ -1409,8 +1411,10 @@ re-asked forever just because it stays open). The episode reuses
 `_review_verdict(..., mid_run=True)` for the ENGINE side effect an ordinary
 review iteration already applies from the identical `petition_adjudications`
 payload field -- CONFIRMED entries persist at run scope
-(`petitions.record_confirmed_adjudications`), REFUTED entries move the
-matching `petitioned` task straight to `failed` carrying the remedy, and a
+(`petitions.record_confirmed_adjudications`), REFUTED entries with a `substance` remedy move the
+matching `petitioned` task straight to `failed` carrying the remedy (a `form`
+remedy leaves it `petitioned` with a pending re-verification the worker loop
+runs next, PRD v0.43 A.7), and a
 REFUTED `substance` remedy ALSO becomes one cure task through
 `state.insert_cure_tasks`, the same call review's own cure pass makes
 (`LoopSupervisor._insert_refuted_remedy_tasks`, #209 defect 4) -- and,
@@ -1503,8 +1507,9 @@ that put the ancestor into `petitioned` is exactly what
 `_maybe_run_midrun_adjudication_episode` settles the next time it runs
 (before the next `pending_verify` hand-off): CONFIRMED leaves the ancestor
 exactly where it is (still `petitioned`, dependents still held, an operator
-ruling is the next move); REFUTED moves the ancestor to `failed` with the
-remedy attached, which -- being a `failed` status, not `petitioned` -- now
+ruling is the next move); REFUTED with a `substance` remedy moves the ancestor to `failed` with the
+remedy attached (a `form` remedy leaves it `petitioned` until its re-verification
+decides it), which -- being a `failed` status, not `petitioned` -- now
 DOES fall under the ordinary dead/doomed fixpoint, so every task that was
 merely held on it becomes properly doomed -- except that for a `substance`
 remedy the ENGINE now does the re-pointing itself (#209 defect 4): the same
@@ -2973,13 +2978,15 @@ including the REFUTED petition remedy a run-ending review inserts under
 requirement D.2, gets the same "settled is not done" protection one level
 over; since PRD v0.42 A.2 the test is `state.is_review_cure`, so a task of any
 origin whose `supersedes` chain reaches a review-cure task of the current cure
-pass is outstanding too). When it names
+pass is outstanding too; and, PRD v0.43 A.7, a `petitioned` task with a
+pending form re-verification). When it names
 anything, the verdict is discarded and the run defers exactly once back to
-`worker` through whichever of the two declared deferral edges names the
+`worker` through whichever of the three declared deferral edges names the
 blocker being acted on -- `steering_pending_at_verified` while anything on
 the steering side is outstanding, `review_cure_pending_at_verified` when a
-non-terminal cure task is the whole of what is left
-(`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
+non-terminal cure task is the whole of what is left,
+`form_reverify_pending_at_verified` when only a pending form re-verification is
+left (`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
 the event log never records one blocker under the other's name); the
 ordinary dispatch loop then routes an unsettled message to the `steer` hat
 at absolute top priority (which consumes it only on a clean exit) or leaves

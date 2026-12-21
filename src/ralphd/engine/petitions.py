@@ -2310,8 +2310,55 @@ def _refuted_remedy_type(item: dict) -> str:
     return "substance"
 
 
-def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
-                                         form_debt: dict | None = None) -> list[str]:
+# PRD v0.43 A.7: the optional key on a `petitioned` task record that holds a
+# pending form re-verification -- `{"obligation", "remedy"}`, written by
+# `apply_refuted_petition_adjudications` when review REFUTES the task's petition
+# with a `form` remedy, read by `LoopSupervisor._reverify_pending_form_remedies`, which
+# runs the one verify it stands for and removes the key when the verdict (or a
+# cancellation) lands. Persisted in `tasks.json` itself, so it survives a
+# restart; a 0.42 record simply never carries it.
+FORM_REVERIFY_KEY = "formReverify"
+
+FORM_REMEDY_NO_TEXT = "Petition REFUTED with no remedy stated."
+
+# Events (all additive): the record was written, was cancelled before a
+# verdict (the `reason` says why: settled, superseded, status ruling), and the
+# verdict that decided the task (`outcome`: validated | failed).
+FORM_REVERIFY_RECORDED_EVENT = "petition.form_reverify_recorded"
+FORM_REVERIFY_CANCELLED_EVENT = "petition.form_reverify_cancelled"
+FORM_REVERIFY_DECIDED_EVENT = "petition.form_reverify_decided"
+
+
+def pending_form_reverify(task) -> dict | None:
+    """The pending form re-verification recorded on `task`
+    (`FORM_REVERIFY_KEY`), or `None` when it carries none or the value is not
+    a record (a hand-edited or foreign shape is no pending verify)."""
+    if not isinstance(task, dict):
+        return None
+    record = task.get(FORM_REVERIFY_KEY)
+    return record if isinstance(record, dict) else None
+
+
+def form_reverify_debt_note(record: dict) -> dict:
+    """The one residual debt row (`{clause, observed, suggested}`, task 006's
+    `verifyNotes` shape) the engine records when a form re-verification
+    passes: the petition's obligation, what review found, and its remedy."""
+    remedy = record.get("remedy")
+    return {
+        "clause": str(record.get("obligation") or ""),
+        "observed": (
+            "Adjudication REFUTED the petition; the remedy is classified "
+            "'form' -- it changes no deliverable, only how it is produced. "
+            "The task's own criteria were re-verified and hold."),
+        "suggested": (remedy.strip() if isinstance(remedy, str)
+                      and remedy.strip() else FORM_REMEDY_NO_TEXT),
+    }
+
+
+def apply_refuted_petition_adjudications(
+        tasks_doc: dict, adjudications,
+        form_pending: list | None = None,
+        settled=()) -> list[str]:
     """Task 010 (requirement C.2, #114): the REFUTED counterpart to
     `record_confirmed_adjudications` -- but, unlike that function, this
     one is never persisted at run scope (`docs/petition-format.md`:
@@ -2336,26 +2383,30 @@ def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
       function did before task 008 (every pre-existing caller, none of
       which ever supplied `remedy_type`, is unaffected).
     - `"form"` (the remedy changes no deliverable, only how it is
-      produced -- PRD A.4) moves the task to `failed` exactly like
-      `"substance"` does, with the remedy on `validationNotes` and the
-      same `failureKind`: a REFUTED petition is never an acceptance, and
-      form debt is never validation (v0.38, #306, #320: only an operator
-      status ruling moves a `petitioned` task to `validated`). The
-      difference is only that a `form` remedy is advice, so no remedy task
-      is built from it (`refuted_remedy_cure_findings` gates on
-      `substance`), and the remedy is ALSO recorded as a debt-shaped note
-      (`{clause, observed, suggested}`, task 006's `verifyNotes` shape)
-      appended to `form_debt[task_id]` when the caller supplies that dict,
-      for the caller to hand to `state.record_debt_entries`/
-      `RunDir.record_debt` -- the same one write path the verify-notes
-      debt ledger already uses, never a second ledger writer. `form_debt`
-      is optional; this function's own job (routing the task) never
-      depends on the caller wanting the debt side effect too.
+      produced -- PRD A.4; PRD v0.43 A.7 changes what happens next) does NOT
+      fail the task: its deliverable may already meet its criteria. The
+      task stays `petitioned` and gains a pending form re-verification
+      (`FORM_REVERIFY_KEY`: the obligation and the remedy text), which
+      `LoopSupervisor._reverify_pending_form_remedies` runs as one independent verify
+      against the task's own `successCriteria` before the petition hold
+      check, any phase dispatch or any terminal success. Its pass moves the
+      task `petitioned -> validated` and records the remedy as one residual
+      debt row (`form_reverify_debt_note`, handed to `RunDir.record_debt`,
+      the one ledger writer); its rejection moves it to `failed` with that
+      verify's notes and no retry; a verifier fault leaves the record
+      pending. A `form` remedy is advice, so no remedy task is built from
+      it (`refuted_remedy_cure_findings` gates on `substance`), and form
+      debt is still never validation by itself: only a passing verify
+      validates. A `petitioned` task in `settled` (a waiver or a CONFIRMED
+      adjudication already settled it) is left alone: the newer decision
+      stands and no record is written. `form_pending`, when supplied, is
+      appended with the id of every task this call put a record on, for the
+      caller to persist and announce.
 
-    Returns the ids of every task this call moved to `failed` (both
-    branches), in plan order; a no-op call (nothing REFUTED, or nothing
-    `petitioned` to match against) returns `[]` and leaves `tasks_doc`
-    (and `form_debt`) untouched.
+    Returns the ids of every task this call moved to `failed` (the
+    `substance` branch only now), in plan order; a no-op call (nothing
+    REFUTED, or nothing `petitioned` to match against) returns `[]` and
+    leaves `tasks_doc` (and `form_pending`) untouched.
 
     A CONFIRMED entry in `adjudications` is silently ignored here --
     that side is `record_confirmed_adjudications`'s job, at run scope,
@@ -2385,22 +2436,21 @@ def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
             own = _normalize_obligation(task_petition_obligation(t))
             if own and _obligation_confirmed(own, {norm}):
                 handled.add(t.get("id"))
+                if remedy_type == "form":
+                    if str(t.get("id")) in {str(x) for x in settled}:
+                        continue
+                    t[FORM_REVERIFY_KEY] = {
+                        "obligation": obligation,
+                        "remedy": remedy_text or FORM_REMEDY_NO_TEXT,
+                    }
+                    if form_pending is not None:
+                        form_pending.append(t.get("id"))
+                    continue
+                t.pop(FORM_REVERIFY_KEY, None)
                 t["status"] = "failed"
                 t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
-                t["validationNotes"] = remedy_text or (
-                    "Petition REFUTED with no remedy stated.")
+                t["validationNotes"] = remedy_text or FORM_REMEDY_NO_TEXT
                 changed.append(t.get("id"))
-                if remedy_type == "form":
-                    if form_debt is not None:
-                        form_debt.setdefault(t.get("id"), []).append({
-                            "clause": obligation,
-                            "observed": (
-                                "Adjudication REFUTED the petition; the "
-                                "remedy is classified 'form' -- it changes "
-                                "no deliverable, only how it is produced."),
-                            "suggested": remedy_text or (
-                                "Petition REFUTED with no remedy stated."),
-                        })
     return changed
 
 
@@ -2755,7 +2805,9 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     WORSE than nothing -- `apply_refuted_petition_adjudications` moves the
     matching `petitioned` task to `failed`, whose only legal successor is
     `skipped` (`transitions.TASK_STATUS_TABLE`), so `validationNotes` drove
-    no retry and every dependent of it was doomed.
+    no retry and every dependent of it was doomed. (A `form` remedy is not
+    that case: PRD v0.43 A.7 leaves its task `petitioned` with a pending
+    form re-verification and builds no task here.)
 
     An entry earns a record only when ALL SEVEN of these hold:
 
@@ -2769,9 +2821,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     4. `_refuted_remedy_type(item) == "substance"` -- the ADVICE/WORK
        discriminator, and it needs no new contract field, because
        requirement A.4 (#155) already defines `"form"` as a remedy that
-       changes NO deliverable, only how one is produced, already routes it
-       to `validated` plus a debt row, and already calls it explicitly
-       never a retry driver. That IS advice. `"substance"` -- "actually
+       changes NO deliverable, only how one is produced, and calls it
+       explicitly never a retry driver. That IS advice: since PRD v0.43 A.7
+       the task it names is not failed but re-verified once against its own
+       criteria (`apply_refuted_petition_adjudications`,
+       `FORM_REVERIFY_KEY`), and the remedy becomes one residual debt row
+       when that verify passes -- never a task built from it. `"substance"` -- "actually
        requires a different deliverable", and the default for every entry
        omitting the field -- is work.
     5. The obligation matches an entry in `open_petitions` by this module's

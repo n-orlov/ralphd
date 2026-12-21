@@ -13727,6 +13727,13 @@ class LoopSupervisor:
             if self.run.pending_steering():
                 self._advance("worker", "steer", "steering_pending")
                 return ("advance", "steer", "steering_pending")
+            # PRD v0.43 A.7: a pending form re-verification (a REFUTED
+            # petition whose remedy is `form`) is the engine's own business
+            # and runs first -- before a phase is dispatched, before a task
+            # is selected, before the petition hold below can see its task
+            # as held, and before any success can be reached through review.
+            if await self._reverify_pending_form_remedies():
+                continue
             # PRD v0.37 requirement B.5: a due phase before the last is
             # reviewed at the top of the pass, before a task is selected.
             due_phase = self._due_phase_for_review()
@@ -14026,6 +14033,12 @@ class LoopSupervisor:
                     episode_ran = (
                         await self._maybe_run_midrun_adjudication_episode())
                     if episode_ran:
+                        # PRD v0.43 A.7: a REFUTED `form` remedy left its
+                        # task petitioned with a pending re-verification --
+                        # the top of the next pass runs it, so this is
+                        # never parked as a hold.
+                        if self._form_reverify_outstanding():
+                            continue
                         after_doc = self.run.read_tasks()
                         after_blocked = state.task_blocked_by_chain(
                             after_doc.get("tasks", []),
@@ -18228,6 +18241,11 @@ class LoopSupervisor:
             ids = ", ".join(str(t.get("id", "?")) for t in cure)
             blockers.append(f"review-cure-origin task(s) ({ids}) of phase "
                             f"{pid} are not terminal")
+        form_pending = self._form_reverify_outstanding(phase=pid)
+        if form_pending:
+            ids = ", ".join(str(t.get("id", "?")) for t in form_pending)
+            blockers.append(f"petitioned task(s) ({ids}) of phase {pid} await "
+                            "their form re-verification")
         return blockers
 
     async def _run_phase_peer_gate(
@@ -20928,6 +20946,12 @@ class LoopSupervisor:
             blockers.append(
                 f"review-cure-origin task(s) ({ids}) are not terminal "
                 "(the engine-inserted remedy is not `done`)")
+        form_pending = self._form_reverify_outstanding()
+        if form_pending:
+            ids = ", ".join(str(t.get("id", "?")) for t in form_pending)
+            blockers.append(
+                f"petitioned task(s) ({ids}) await their form "
+                "re-verification (a REFUTED petition with a `form` remedy)")
         return blockers
 
     def _unsettled_steering_names(self) -> list[str]:
@@ -20973,10 +20997,15 @@ class LoopSupervisor:
         review-cure blocker that remains. One blocker per deferral, always
         the one being acted on.
         """
-        if (self._review_cure_origin_outstanding()
-                and not self._unsettled_steering_names()
-                and not self._steering_origin_outstanding()):
+        steering_side = (self._unsettled_steering_names()
+                         or self._steering_origin_outstanding())
+        if self._review_cure_origin_outstanding() and not steering_side:
             return "review_cure_pending_at_verified"
+        # PRD v0.43 A.7: a pending form re-verification is the whole of what
+        # is left -- its own declared edge, never borrowed from another.
+        if (not steering_side and not self._review_cure_origin_outstanding()
+                and self._form_reverify_outstanding()):
+            return "form_reverify_pending_at_verified"
         return "steering_pending_at_verified"
 
     def _steering_origin_outstanding(self) -> list[dict]:
@@ -22462,13 +22491,17 @@ class LoopSupervisor:
 
     def _unsettled_petition_obligations(self, tasks_doc: dict) -> list[str]:
         """The obligation of every unsettled `petitioned` task of
-        `tasks_doc`, in plan order."""
+        `tasks_doc`, in plan order. A task whose petition review already
+        REFUTED with a `form` remedy (PRD v0.43 A.7) carries a pending form
+        re-verification and is not listed: it was ruled on, and the engine's
+        own verify decides it, so review is not put it again."""
         settled = self._settled_petitioned_ids(tasks_doc)
         return [
             petitions.task_petition_obligation(t)
             for t in tasks_doc.get("tasks") or []
             if isinstance(t, dict)
             and t.get("status") == state.TASK_STATUS_PETITIONED
+            and petitions.pending_form_reverify(t) is None
             and not state.task_dependency_satisfied(
                 t.get("id"), state.TASK_STATUS_PETITIONED, settled)]
 
@@ -22537,10 +22570,10 @@ class LoopSupervisor:
         `engine.petitions.apply_refuted_petition_adjudications` -- read
         the CURRENT `tasks.json`, apply any REFUTED entries in
         `adjudications` to it (mutating any matching `petitioned` task to
-        `failed`, remedy recorded on `validationNotes` -- for a
-        `remedy_type: "form"` entry too, which ALSO records the remedy as a
-        debt item; a REFUTED petition never validates the task, v0.38
-        #306/#320), and persist + announce the
+        `failed`, remedy recorded on `validationNotes`; a `remedy_type:
+        "form"` entry instead leaves the task `petitioned` with a pending
+        form re-verification, PRD v0.43 A.7, see `_reverify_pending_form_remedies`),
+        and persist + announce the
         change exactly like any other engine-driven task-status move
         (`_emit_task_changes`, the same seam `_verify_task`'s own
         exhaustion routing uses). A no-op call touches neither the file
@@ -22548,10 +22581,11 @@ class LoopSupervisor:
         entirely when nothing changed, so a review pass with no REFUTED
         entries never perturbs `tasks.json`'s mtime.
 
-        Returns the ids of every task this call moved to `failed` (both
-        remedy types), same as the petitions-module function it wraps; a
-        `"form"`-routed task's remedy is also in the debt ledger
-        (`self.run.read_debt()`).
+        Returns the ids of every task this call moved to `failed` (the
+        `substance` type only), same as the petitions-module function it
+        wraps; a `"form"`-routed task is not in that list -- it stays
+        `petitioned` with `petitions.FORM_REVERIFY_KEY` recorded, and its
+        remedy reaches the debt ledger only when its re-verification passes.
 
         Task 007 (requirement B, #114): ALSO calls `petitions.
         record_refuted_adjudications` -- unconditionally, before the
@@ -22563,30 +22597,183 @@ class LoopSupervisor:
         moves the task off its ordinary status). A no-op call (nothing
         REFUTED) records nothing, exactly like the tasks.json half.
 
-        Task 008 (requirement A.4, #155): `form_debt` collects any
-        `"form"`-classified remedy's debt-shaped note, keyed by task id,
-        as `petitions.apply_refuted_petition_adjudications` mutates
-        `tasks_doc` -- recorded through `self.run.record_debt`, the ONE
-        write path task 006 already gives the debt ledger, AFTER
-        `tasks.json` is written back (so a debt entry never outlives the
-        task-status write that motivated it) and counted alongside
-        `changed` for whether anything needs writing/announcing at all --
-        a call with only `"form"`-routed matches still persists
-        `tasks.json` and still emits task changes.
+        PRD v0.43 A.7: `form_pending` collects the ids of the tasks that
+        gained a pending form re-verification; it counts alongside
+        `changed` for whether anything needs writing/announcing at all, so a
+        call with only `"form"`-routed matches still persists `tasks.json`.
+        A `petitioned` task already settled (a waiver, a CONFIRMED
+        adjudication) gets none: the newer decision stands.
         """
         if not adjudications:
             return []
         petitions.record_refuted_adjudications(self.run, adjudications)
         tasks_doc = self.run.read_tasks()
-        form_debt: dict[str, list[dict]] = {}
+        form_pending: list = []
         changed = petitions.apply_refuted_petition_adjudications(
-            tasks_doc, adjudications, form_debt=form_debt)
-        if changed or form_debt:
+            tasks_doc, adjudications, form_pending=form_pending,
+            settled=self._settled_petitioned_ids(tasks_doc))
+        if changed or form_pending:
             self.run.write_tasks(tasks_doc)
             self._emit_task_changes()
-        for task_id, notes in form_debt.items():
-            self.run.record_debt(task_id, notes)
+        for task_id in form_pending:
+            self.run.emit(petitions.FORM_REVERIFY_RECORDED_EVENT, taskId=task_id)
         return changed
+
+    def _form_reverify_cancel_reason(self, tasks_doc: dict,
+                                     task_id: str) -> str | None:
+        """PRD v0.43 A.7: why the pending form re-verification recorded on
+        `task_id` may no longer be run or applied, `None` while it is still
+        eligible: the task is gone or no longer `petitioned` (an operator
+        status ruling or reopen, an engine supersession already moved it),
+        carries no record, is now settled (a waiver or a CONFIRMED
+        adjudication) or a `validated` task now names it in `supersedes`.
+        The newer decision stands in every such case."""
+        tasks = tasks_doc.get("tasks") or []
+        task = next((t for t in tasks if isinstance(t, dict)
+                     and str(t.get("id")) == str(task_id)), None)
+        if task is None:
+            return "task_gone"
+        if petitions.pending_form_reverify(task) is None:
+            return "not_pending"
+        status = task.get("status", "pending")
+        if status != state.TASK_STATUS_PETITIONED:
+            return f"status_{status}"
+        if str(task_id) in self._settled_petitioned_ids(tasks_doc):
+            return "settled"
+        if state.validated_successor_of(tasks, task_id) is not None:
+            return "superseded"
+        return None
+
+    def _cancel_form_reverify(self, task_id: str, reason: str) -> None:
+        """Drop the pending record from `task_id` (its status and every other
+        field stay as they are) and say why on `petition.form_reverify_
+        cancelled`. Never touches a task that carries no record."""
+        data = self.run.read_tasks()
+        for t in data.get("tasks") or []:
+            if (isinstance(t, dict) and str(t.get("id")) == str(task_id)
+                    and petitions.FORM_REVERIFY_KEY in t):
+                t.pop(petitions.FORM_REVERIFY_KEY, None)
+                self.run.write_tasks(data)
+                self.run.emit(petitions.FORM_REVERIFY_CANCELLED_EVENT,
+                              taskId=str(task_id), reason=reason)
+                return
+
+    def _form_reverify_outstanding(self, phase: str | None = None) -> list[dict]:
+        """PRD v0.43 A.7: the `petitioned` tasks with a pending, still
+        eligible form re-verification (restricted to plan phase `phase` when
+        given), in plan order. Until each one's verdict a task satisfies no
+        dependency, and no phase or final success may be reached: this is
+        the blocker `_terminal_success_blockers` and `_phase_pass_blockers`
+        read."""
+        data = self.run.read_tasks()
+        out = []
+        for t in data.get("tasks") or []:
+            if (not isinstance(t, dict)
+                    or petitions.pending_form_reverify(t) is None
+                    or t.get("id") in (None, "")):
+                continue
+            if phase is not None and t.get("phase") != phase:
+                continue
+            if self._form_reverify_cancel_reason(data, t["id"]) is None:
+                out.append(t)
+        return out
+
+    async def _reverify_pending_form_remedies(self) -> bool:
+        """PRD v0.43 A.7 requirement 1: run every pending form
+        re-verification, in plan order -- the engine's own business, run at
+        the top of a `_step_worker` pass before the petition hold check,
+        before any phase dispatch and before a task is selected, in either
+        mode and whatever the task's earlier validation attempts. Each is
+        ONE independent verify episode (`_verify_task(..., form_remedy=)`).
+        A record that is no longer eligible (`_form_reverify_cancel_reason`)
+        is cancelled instead, and the newer decision stands. A verifier
+        that reaches no verdict leaves the record pending, and the next pass
+        runs it again (the budget bounds that). Returns True when anything
+        was run or cancelled, so the caller re-reads the plan."""
+        data = self.run.read_tasks()
+        pending = [t for t in data.get("tasks") or []
+                   if isinstance(t, dict) and t.get("id") not in (None, "")
+                   and petitions.pending_form_reverify(t) is not None]
+        acted = False
+        for t in pending:
+            tid = str(t["id"])
+            data = self.run.read_tasks()
+            reason = self._form_reverify_cancel_reason(data, tid)
+            if reason is not None:
+                self._cancel_form_reverify(tid, reason)
+                acted = True
+                continue
+            if not self.budget_left():
+                break
+            await self._gate()
+            fresh = next(x for x in data.get("tasks") or []
+                         if isinstance(x, dict) and str(x.get("id")) == tid)
+            await self._verify_task(
+                fresh, form_remedy=petitions.pending_form_reverify(fresh))
+            acted = True
+        return acted
+
+    def _decide_form_reverify(self, task_id: str, *, passed: bool,
+                              payload: dict | None,
+                              contract_errors: list[str]) -> bool:
+        """PRD v0.43 A.7 requirement 2: apply one form re-verification's
+        verdict to its task, the engine-only transition
+        (`transitions.ENGINE_FORM_REVERIFY_EXITS`). Eligibility is checked
+        AGAIN here, against the plan as it is now: a settlement,
+        supersession or operator status ruling that landed while the verify
+        ran cancels the record and the newer decision stands (returns
+        False). A pass writes `petitioned -> validated` and records the
+        remedy as ONE residual debt row; a rejection writes `petitioned ->
+        failed` with the verify's own notes and no retry."""
+        data = self.run.read_tasks()
+        reason = self._form_reverify_cancel_reason(data, task_id)
+        if reason is not None:
+            self._cancel_form_reverify(task_id, reason)
+            return False
+        target = "validated" if passed else "failed"
+        t = next(x for x in data.get("tasks") or []
+                 if isinstance(x, dict) and str(x.get("id")) == str(task_id))
+        record = petitions.pending_form_reverify(t) or {}
+        if not transitions.is_legal_task_status_transition(
+                t.get("status", "pending"), target, self.cfg.vigilant,
+                form_reverify=True):
+            return False
+        t.pop(petitions.FORM_REVERIFY_KEY, None)
+        t["status"] = target
+        notes = (payload or {}).get("notes")
+        notes = notes if isinstance(notes, list) else None
+        why = ""
+        if passed:
+            if notes is not None:
+                t["verifyNotes"] = notes
+        else:
+            if contract_errors:
+                why = ("Verifier's final reply carried no valid 'verify' "
+                       "contract payload for this task, so the run treats "
+                       "it as a negative verdict: " + "; ".join(contract_errors))
+            else:
+                why = (payload or {}).get("reason", "").strip() or (
+                    "Verifier ran to completion and reported verdict: "
+                    "\"rejected\" with no reason given.")
+            t["validationNotes"] = why
+            t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+        self.run.emit(petitions.FORM_REVERIFY_DECIDED_EVENT,
+                      taskId=str(task_id), outcome=target)
+        if passed:
+            self.run.record_debt(
+                str(task_id),
+                [petitions.form_reverify_debt_note(record)] + (notes or []))
+            self._reconcile_pre_cure_heads(str(task_id))
+            self.run.emit("signal", signal="taskVerified", taskId=str(task_id))
+            log.info("task %s re-verified after a REFUTED form remedy",
+                     task_id)
+        else:
+            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=str(task_id),
+                          attempt=int(t.get("validationAttempts") or 0),
+                          reason=why)
+        return True
 
     def _insert_refuted_remedy_tasks(self, adjudications) -> list[str]:
         """#209 defect 4: the write-back half of `engine.petitions.refuted_
@@ -24102,9 +24289,13 @@ class LoopSupervisor:
             "is produced (rerun a command differently, restate something "
             "already true, adjust process); `substance` (the default if "
             "omitted) when the remedy actually requires a different "
-            "deliverable. A `form` remedy fails the petitioned task with "
-            "the remedy recorded as a debt item and builds no cure task; "
-            "a REFUTED petition never validates a task. A `substance` "
+            "deliverable. A `form` remedy does NOT fail the petitioned task "
+            "and builds no cure task: the engine re-verifies that task once "
+            "against its own criteria (your remedy is advice for that "
+            "verify, never a criterion); if it passes, the task is "
+            "validated and your remedy is recorded as one residual debt "
+            "item, and if it rejects, the task fails. Your adjudication "
+            "alone never validates a task. A `substance` "
             "remedy fails the petitioned task AND "
             "becomes a cure task built from your remedy text (ONE task, or "
             "a chain of tasks of at most 5 criteria each when you write "
@@ -25087,7 +25278,8 @@ class LoopSupervisor:
         self._emit_task_changes()
         return False
 
-    def _verify_task_extra(self, task: dict) -> str:
+    def _verify_task_extra(self, task: dict,
+                           form_remedy: dict | None = None) -> str:
         """Build the `extra` text `_verify_task` folds into the per-task
         verify prompt (`build_prompt("verify", extra=..., prompt_name=
         "task-verify")`), factored out of `_verify_task` itself so it can be
@@ -25121,6 +25313,25 @@ class LoopSupervisor:
         ))
         # PRD v0.42 A.4: what the worker said last, carried as text only.
         extra += self._worker_final_message_context(tid)
+        # PRD v0.43 A.7: the one form re-verification of a REFUTED petition.
+        # The remedy is review's advice about how the deliverable is
+        # produced; the task's own criteria stay the only thing judged.
+        if form_remedy is not None:
+            extra += (
+                "\n## Form remedy recorded by review\n\n"
+                "Review REFUTED this task's impossibility petition and "
+                "classified its remedy as `form`: it changes no deliverable, "
+                "only how one is produced or described. This is ONE "
+                "independent re-verification of the task against its own "
+                "**successCriteria** above, at the current head of the "
+                "workspace.\n\n"
+                f"- **obligation**: {form_remedy.get('obligation') or ''}\n"
+                f"- **remedy**: {form_remedy.get('remedy') or ''}\n\n"
+                "The remedy is NOT a criterion: do not reject the task "
+                "because the remedy has not been carried out, and do not add "
+                "it to the criteria. Judge only the **successCriteria**; "
+                "report `verified` when they hold and `rejected` with the "
+                "unmet clause when they do not.\n")
         # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
         # the previous verify rejected the task (the notes the engine wrote
         # at that rejection), so it re-checks that ground first. Absent at
@@ -25215,7 +25426,8 @@ class LoopSupervisor:
             )
         return extra
 
-    async def _verify_task(self, task: dict) -> bool:
+    async def _verify_task(self, task: dict,
+                           form_remedy: dict | None = None) -> bool:
         """Run one verify iteration (with bounded retry on transient agent/
         provider errors) for a newly-completed task.
 
@@ -25277,10 +25489,11 @@ class LoopSupervisor:
         # cause. It fails as validation-exhausted, the same label the
         # ordinary exhaustion branch below writes, so `_unresolved_
         # failures` routes it to review.
-        if task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT:
+        if (form_remedy is None
+                and task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT):
             return self._fail_verify_skipped_exhausted(tid)
         attempts = task.get("validationAttempts", 0)
-        extra = self._verify_task_extra(task)
+        extra = self._verify_task_extra(task, form_remedy=form_remedy)
 
         result: IterationResult | None = None
         verified = False
@@ -25358,6 +25571,12 @@ class LoopSupervisor:
                 else:
                     meta["verifyOutcome"] = "fail"
                 atomic_write_json(meta_path, meta)
+
+            if verified and form_remedy is not None:
+                # PRD v0.43 A.7: the form re-verification's own verdict --
+                # a different transition from the ordinary one below.
+                return self._decide_form_reverify(
+                    tid, passed=True, payload=payload, contract_errors=[])
 
             if verified:
                 # Task 020 (requirement F bullet 4, folding the retired
@@ -25446,6 +25665,14 @@ class LoopSupervisor:
                     f"verify iteration for task {tid} {what}; leaving task "
                     "status, validationAttempts and validationNotes "
                     "unchanged (not a validation failure)"))
+            return False
+
+        if form_remedy is not None:
+            # PRD v0.43 A.7: a rejecting form re-verification fails the task
+            # with that verify's notes; no attempt is counted, no retry.
+            self._decide_form_reverify(
+                tid, passed=False, payload=payload,
+                contract_errors=contract_errors)
             return False
 
         # Verification failed with an explicit (non-error) verdict miss: a

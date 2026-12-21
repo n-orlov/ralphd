@@ -622,12 +622,16 @@ def _form_refuting_review(obligation: str, remedy: str = "Rerun the "
     }))
 
 
-def test_a_form_remedy_through_the_filed_petition_path_fails_the_task(tmp_path):
-    """v0.38 (#306, #320): a contract-valid REFUTED adjudication of a filed
-    petition fails the `petitioned` task with its remedy for a `form`
-    remedy too. It never validates the task (form debt is not validation),
-    it builds no remedy task, and the dependent of the failed task stays
-    blocked rather than becoming eligible."""
+def test_a_form_remedy_through_the_filed_petition_path_leaves_the_task_pending_reverification(
+        tmp_path):
+    """PRD v0.43 A.7 (replaces `test_a_form_remedy_through_the_filed_
+    petition_path_fails_the_task`, which pinned `form -> failed`): a
+    contract-valid REFUTED adjudication of a filed petition with a `form`
+    remedy does not fail the `petitioned` task: it keeps the status and
+    carries a pending form re-verification with the remedy. It is never
+    validated by the adjudication itself, builds no remedy task and no debt
+    row, and the dependent stays blocked (the task satisfies no dependency)
+    until the engine's own verify decides it."""
     obligation = petitions.task_petition_obligation(
         {"id": "1", "title": "make the impossible thing work"})
     petitioned_task = _task_record(
@@ -652,21 +656,23 @@ def test_a_form_remedy_through_the_filed_petition_path_fails_the_task(tmp_path):
 
     tasks = run.read_tasks()["tasks"]
     by_id = {t["id"]: t for t in tasks}
-    assert by_id["1"]["status"] == "failed"
-    assert by_id["1"]["validationNotes"] == (
+    assert by_id["1"]["status"] == "petitioned"
+    assert by_id["1"][petitions.FORM_REVERIFY_KEY]["remedy"] == (
         "Rerun the migration with the --dry-run flag first.")
     assert not [t for t in tasks if t.get("origin") == "review-cure"]
     assert by_id["2"]["dependsOn"] == ["1"]
-    assert scheduler.select_next_task(tasks) is None
-    debt = run.read_debt()
-    assert [d["taskId"] for d in debt] == ["1"]
+    assert scheduler.select_next_task(
+        tasks, settled=sup._settled_petitioned_ids()) is None
+    assert run.read_debt() == []
 
 
-def test_a_form_remedy_fails_every_matching_petitioned_task_not_just_one(
+def test_a_form_remedy_and_a_substance_remedy_in_one_reply_each_take_their_own_path(
         tmp_path):
-    """The same rule for a second, unlisted shape: two independently
-    petitioned tasks, one REFUTED as form and one as substance in the same
-    review reply, both end `failed`; neither is validated."""
+    """PRD v0.43 A.7 (replaces `test_a_form_remedy_fails_every_matching_
+    petitioned_task_not_just_one`): two independently petitioned tasks, one
+    REFUTED as form and one as substance in the same review reply: the form
+    one stays `petitioned` with a pending re-verification, the substance one
+    ends `failed`; neither is validated."""
     ob1 = petitions.task_petition_obligation({"id": "1", "title": "first thing"})
     ob3 = petitions.task_petition_obligation({"id": "3", "title": "third thing"})
     t1 = _task_record(status="petitioned", title="first thing")
@@ -693,15 +699,20 @@ def test_a_form_remedy_fails_every_matching_petitioned_task_not_just_one(
     assert contract_errors == []
 
     by_id = {t["id"]: t for t in run.read_tasks()["tasks"]}
-    assert by_id["1"]["status"] == "failed"
+    assert by_id["1"]["status"] == "petitioned"
+    assert by_id["1"][petitions.FORM_REVERIFY_KEY]["remedy"] == (
+        "Restate the already-true criterion.")
     assert by_id["3"]["status"] == "failed"
-    assert by_id["1"]["validationNotes"] == "Restate the already-true criterion."
+    assert petitions.FORM_REVERIFY_KEY not in by_id["3"]
 
 
-def test_a_form_remedy_on_the_mid_run_episode_also_fails_the_task(tmp_path):
-    """The same rule on the mid-run adjudication episode
+def test_a_form_remedy_on_the_mid_run_episode_also_leaves_a_pending_reverification(
+        tmp_path):
+    """PRD v0.43 A.7 (replaces `test_a_form_remedy_on_the_mid_run_episode_
+    also_fails_the_task`): the same rule on the mid-run adjudication episode
     (`_review_verdict(mid_run=True)`): a contract-valid REFUTED form remedy
-    fails the petitioned task with its remedy and never validates it."""
+    leaves the petitioned task `petitioned` with the pending record, and the
+    adjudication alone never validates it."""
     obligation = petitions.task_petition_obligation(
         {"id": "1", "title": "make the impossible thing work"})
     sup, run, workspace = _worker_supervisor(
@@ -714,16 +725,16 @@ def test_a_form_remedy_on_the_mid_run_episode_also_fails_the_task(tmp_path):
 
     assert contract_errors == []
     task = run.read_tasks()["tasks"][0]
-    assert task["status"] == "failed"
-    assert task["status"] != "validated"
-    assert task["validationNotes"] == "Restate it."
+    assert task["status"] == "petitioned"
+    assert task[petitions.FORM_REVERIFY_KEY]["remedy"] == "Restate it."
 
 
 def test_confirmed_settles_in_place_while_refuted_fails_in_one_reply(tmp_path):
     """One contract-valid reply carrying both outcomes: the CONFIRMED task
     stays `petitioned` (settled, its dependent's edge intact and the
-    dependent schedulable), the REFUTED task goes `failed`; neither moves
-    to `validated` or `skipped`."""
+    dependent schedulable), the REFUTED `substance` task goes `failed`;
+    neither moves to `validated` or `skipped`. (A REFUTED `form` remedy is
+    covered by the tests above: it stays `petitioned`, pending.)"""
     ob1 = petitions.task_petition_obligation({"id": "1", "title": "first thing"})
     ob3 = petitions.task_petition_obligation({"id": "3", "title": "third thing"})
     t1 = _task_record(status="petitioned", title="first thing")
@@ -745,7 +756,7 @@ def test_confirmed_settles_in_place_while_refuted_fails_in_one_reply(tmp_path):
         "petition_adjudications": [
             {"obligation": ob1, "adjudication": "CONFIRMED"},
             {"obligation": ob3, "adjudication": "REFUTED",
-             "remedy": "Restate it.", "remedy_type": "form"},
+             "remedy": REMEDY},
         ]}))
     _verified, _payload, contract_errors = sup._review_verdict(
         review, mid_run=False)

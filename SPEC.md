@@ -1783,8 +1783,10 @@ CONFIRMED/REFUTED entry, whatever its verdict said, as well as any outstanding
 now. The park records them on `inputQuestion.unruledPetitions` (additive; absent
 when the review ruled on all of them, and on a 0.41 park). Each one keeps holding
 the answer while its task is still an unsettled `petitioned` task. A REFUTED
-ruling on one petition fails that task, so the plan no longer reads as finished
-but for petitions. The petitions the review left unruled still hold the answer.
+ruling with a `substance` remedy on one petition fails that task, so the plan no
+longer reads as finished but for petitions; a `form` remedy leaves it `petitioned`
+with a pending re-verification (A.7) that the worker loop runs before review is
+asked again. The petitions the review left unruled still hold the answer.
 The same holds for every later pass of that approach's final review, not only
 an answer to its park: the obligations put to it are recorded in `status.json`
 `finalReviewPetitions` (`{approach, obligations}`, additive; absent on a 0.41
@@ -1801,6 +1803,33 @@ fault is still put it. A replanned approach starts with none
 recorded.
 Any other outstanding task (pending, in-progress, validation-failed, `failed`)
 keeps the old refusal.
+
+**A REFUTED petition with a `form` remedy is re-verified, not failed (PRD v0.43
+requirement A.7).** Review REFUTING a matched, unsettled petition whose
+`remedy_type` is `form` leaves the task `petitioned` and records a pending form
+re-verification on it (`tasks[].formReverify`, persisted in `tasks.json`, event
+`petition.form_reverify_recorded`). Every `_step_worker` pass runs it first
+(`LoopSupervisor._reverify_pending_form_remedies`) -- before the petition hold
+check, before any phase dispatch and before a task is selected -- as ONE
+independent verify episode against the task's own `successCriteria` at the
+current head, in a vigilant or a non-vigilant run and whatever the task's
+earlier `validationAttempts` (it is not the ordinary attempt-exhaustion path).
+Its prompt carries the remedy under `## Form remedy recorded by review` and says
+the remedy is not a criterion. The verdict is the engine-only transition
+`transitions.ENGINE_FORM_REVERIFY_EXITS`: a pass moves `petitioned -> validated`
+and records the remedy as one residual debt row; a rejection moves it
+`petitioned -> failed` with that verify's notes and no retry; a verify that
+reaches no verdict (an infrastructure fault) leaves the record pending and it is
+run again. Eligibility is checked again before the verdict is applied: a
+settlement (waiver, CONFIRMED adjudication), a `validated` task that supersedes
+the task, or an operator status ruling in between cancels the record
+(`petition.form_reverify_cancelled`) and the newer decision stands. Until the
+verdict the task satisfies no dependency, and a VERIFIED review verdict (the
+declared edge `form_reverify_pending_at_verified`) and a passing phase review
+(`_phase_pass_blockers`) are held back. The path is the same in a final review,
+a phase review, the mid-run adjudication episode and the hold prompt; a
+`substance` remedy is unchanged (the task fails, a cure is built). No hat may
+report either move.
 
 **A petition a validated task supersedes is skipped by the engine (PRD v0.42
 requirement B.1).** The engine itself takes the one exit out of `petitioned`
@@ -2684,8 +2713,10 @@ is pending.
   the run defers ONCE back to `worker` through the declared edge that names
   the blocker being acted on — `steering_pending_at_verified` while anything
   on the steering side is outstanding, `review_cure_pending_at_verified` when
-  the non-terminal cure task is all that is left
-  (`LoopSupervisor._pending_at_verified_guard`, the one choice site);
+  the non-terminal cure task is all that is left, and
+  `form_reverify_pending_at_verified` when a `petitioned` task with a pending
+  form re-verification (PRD v0.43 A.7) is (`LoopSupervisor.
+  _pending_at_verified_guard`, the one choice site);
   the dispatch loop then routes to the `steer` hat (unsettled message)
   or lets the worker's own scheduler finish the outstanding task, and review
   is asked again the ordinary way. Nothing reads pending steering after a
@@ -4004,7 +4035,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].phase` (engine-inserted tasks) | string \| absent | PRD v0.37 requirement A.4: a task the engine inserts into a phased plan inherits a phase, and an unphased plan never gets the key written by any insertion path. A **cure task** lands in the phase of the gate whose findings it cures (`insert_cure_tasks(..., phase=<id>)`); the final review's and the peer verdict gate's cure tasks, which pass no phase, land in the **last** phase, and so does a fresh re-take task (it takes its cure task's phase). A **remedy task** for a refuted petition lands in the phase of the petitioned task. The children of a worker `proposed_tasks` split (`insert_worker_split_tasks`) land in the parent's phase. A steer `task-insert` with no `phase` lands in the earliest phase whose gate is not `passed` (the last phase when every earlier gate has passed); a steer may name an open phase explicitly. A steer naming a phase whose gate has `passed` is refused, with a message naming the earliest open phase, and one naming a phase the plan does not hold, or any phase on an unphased plan, is refused too. A steer-inserted task's `dependsOn` edge onto a task of a later phase is dropped with a `task.dependency_edge_rejected` event. A cure task is not spliced before, and does not become a dependency of, the plan's last-code-touching task when that task sits in an earlier phase than the cure |
 | `tasks[].id` | string | zero-padded ordinal, e.g. `"001"` |
 | `tasks[].title` | string | imperative, one deliverable |
-| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly two transitions: (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; only this one edge out of `petitioned` is the engine's own |
+| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly three transitions: (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; only this one edge out of `petitioned` is the engine's own, besides (3) the PRD v0.43 A.7 verdict of a pending form re-verification (`transitions.ENGINE_FORM_REVERIFY_EXITS`, written by `LoopSupervisor._decide_form_reverify`): `petitioned -> validated` when its one engine-run verify passes, `petitioned -> failed` when it rejects |
 | `tasks[].successCriteria` | string | independently checkable, in natural language |
 | `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself. The criterion is the finding's own `cured_when`, kept whole (after the lossless clause fold, never cut mid-clause); a finding with none (a pre-0.42 cure, or a direct caller) gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, never text derived from `clause`/`evidence` (v0.42 A.1) |
 | `tasks[].priority` | int | optional scheduler hint, missing means `0` |
@@ -4023,6 +4054,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].effectiveTier` | string | engine-written (§4.7): this task's CURRENT tier, claimed equal to `tier` on first claim, escalated one rung per `validation-failed` re-claim, never de-escalated; absent on a task never yet claimed |
 | `tasks[].tierLadderExhausted` | bool | engine-written, sticky (§4.7): set the moment a validation verdict comes back negative while `effectiveTier` is already `hard` -- there is nowhere left to escalate to |
 | `tasks[].origin` | string | absent (planner-authored, the ordinary case) \| `"steer"` \| `"worker"` \| `"review-cure"` -- engine-written the instant a task is inserted OUTSIDE ordinary planning, never by the agent itself: `"steer"` (`TASK_ORIGIN_STEER`) the moment the `steer` hat's own edit inserts one (v0.14 requirement I, #98, task 013), `"worker"` (`TASK_ORIGIN_WORKER`) the moment an accepted `proposed_tasks` split proposal inserts one (v0.14 requirement N, #102, task 021). `state.is_steering_origin()`/`is_worker_origin()` are the one-place readers every surface that marks such a task (`format_task_status`, the CLI table, the hub row/dialog) calls, so an injected task is never indistinguishable from one the planner reasoned about. A worker-origin task also carries `tasks[].splitFrom`, the id of the task it was split out of. `"review-cure"` (`TASK_ORIGIN_REVIEW_CURE`, `is_review_cure_origin`) is the third such marker -- every task `state.insert_cure_tasks` writes, whether a cure task for a blocking finding, a re-take task for an `invalidates` path, or (#209 defect 4) a remedy task built from a REFUTED petition's `substance` remedy; the last of those also carries `tasks[].remedyFor`, the obligation text it was built from, stamped by `state.cure_task_from_finding` and by nothing else exactly as `splitFrom` is, and read back off disk as that insertion's own idempotence key. A task that REPLACES a cure -- its `tasks[].supersedes` chain reaches a review-cure task of the current cure pass (`state.current_pass_cure_task_ids`; ancestry from an earlier pass is stale) -- is a cure whatever its own `origin` (`state.is_review_cure`): the worker and verify prompts, the outstanding-cure guard and the confirmation review's `reopens` matching all call that one predicate, and a `reopens` naming a replacement resolves to the root cure. A resolver or steer insert that replaces a cure carries the root's effective `cured_when` into its own `successCriteria` (PRD v0.43 A.4, `cure.criteria_carried`). Only the first link -- from the replacement to the cure it replaces -- is resolved against the current pass; every later link (`reopensCureTaskId` to an earlier pass's task, that task's own `supersedes`) is history and is followed unrestricted to the original root (`state.review_cure_lineage_ids`, `root_cure_task_id`). |
+| `tasks[].formReverify` | object | optional, engine-written (PRD v0.43 A.7): `{obligation, remedy}` on a `petitioned` task whose petition review REFUTED with a `form` remedy -- a pending form re-verification, run by `LoopSupervisor._reverify_pending_form_remedies` before the petition hold check, any phase dispatch or any success; removed by the verdict (`validated` or `failed`) or when a settlement, supersession or operator status ruling cancels it. Absent on a 0.42 record |
 | `tasks[].reopensCureTaskId` | string | v0.27 requirement B.5 foundation (#274): present only on a cure task built from a finding that itself carried `reopens` -- a confirmation review's own claim (B.1) that a listed prior finding is still open. Stamped by `state.cure_task_from_finding`, read back by `_review_cure_pass_available`'s identity-based comparison on a confirmation review (B.4, task 007, `state.root_cure_task_id`), which follows this field back to the cure task's own root finding rather than ever comparing a finding id's spelling or its `clause` text. Absent on every ordinary rejection-derived cure task, on every re-take/reopened-record task `insert_cure_tasks` also writes, and on a remedy task (#209 defect 4) -- exactly the same absence discipline `tasks[].remedyFor` above already holds to for the fields it does not apply to. |
 | `tasks[].reviewProbes` | array of strings | v0.43 requirement A.2: present only on a review-cure task built from a finding whose probe directory (`<run dir>/artifacts/review-probes/<attempt>/<n>/`, `n` the finding's 1-based position in the review's findings list) held regular files when the cure was inserted, and on a task that replaces such a cure (`supersedes`; `state.carry_review_probes`): the absolute paths of those files, also listed in the task's `description` under `### Reviewer probes`. Absent otherwise -- the same absence discipline as `remedyFor`. Where the files come from: every runner start of a review dispatch whose findings can become cures (the final review, a phase review and the mid-plan review; not the mid-run petition adjudication or a peer verdict gate) -- an infrastructure retry of the same iteration, a judge retry and a crashed attempt's re-ask each included -- is given a fresh random attempt id -- never the iteration number, whose slot an interrupted iteration reuses -- and the probe directory `<run dir>/artifacts/review-probes/<attempt>/`, rendered in its prompt under `## Reviewer probes`; the id of the latest start, whose result is the one the engine acts on, is kept in the one-line file `<run dir>/artifacts/review-probes/latest` (no `status.json` key and no event, so a run with no probes reads exactly as on 0.42), which is how a cure taken after a restart still knows the accepted attempt, and a phase review's record (`artifacts/phase-reviews/<phase>-r<round>-review.json`) carries it as `probeAttempt` beside `findings`. `review.md` tells review to copy the test proving blocking finding `n` into `<dir>/<n>/`, `n` being the finding's 1-based position in the `findings` list it writes; the engine keeps each finding's original position through the filtering of a cure pass (residual and waived findings), the phase record and an input park, with no schema field (`FINDING_SCHEMA` is unchanged), and ignores any other attempt's directory. A peer verdict gate's cure carries none. What the prompts say of them (built for the case, absent for a cure without probes; none names this repository's own test documentation or runner wrapper): the worker's `## Fixing a review finding` section is followed by a step telling it to commit the probes as regression tests in the project's own test layout with its own runner, and to rewrite a probe that asserts behaviour the PRD does not require, saying so in the commit message; verify's `## Checking the rule, not just the listed cases` section tells it to run those committed tests and reject when one fails or was never committed; a confirmation review's `## Confirmation review` section lists, under `### Reviewer probes of the previous pass's cures`, the previous granted pass's cure tasks that carry `reviewProbes` and tells review to run their committed regression tests before writing any new probe |
 
@@ -4182,8 +4214,8 @@ above) with a second, unrelated cause: a task whose `dependsOn` names a
 `petitioned` task DIRECTLY (one hop only, never propagated through the doomed
 fixpoint) is included too, with that ancestor as its cause. `petitioned` is
 deliberately never added to `dead`/`doomed` itself -- an open petition can
-still resolve (REFUTED moves it to `failed` with the remedy, which dooms its
-dependents unless a cure task re-points them; CONFIRMED leaves it `petitioned`
+still resolve (REFUTED with a `substance` remedy moves it to `failed` with the remedy, which dooms its
+dependents unless a cure task re-points them; REFUTED with a `form` remedy leaves it `petitioned` until its form re-verification validates or fails it; CONFIRMED leaves it `petitioned`
 and settles it in place, so its dependents' edges stand and are satisfied, see
 "A settled `petitioned` task satisfies its dependents" below) -- so treating it as
 permanently dead here would make `_doomed_plan_fault`'s "nothing can ever move
@@ -4228,7 +4260,7 @@ chain of dependents (some of the remainder may instead wait on a dead task),
 `_step_worker` runs
 `_maybe_run_midrun_adjudication_episode` on the FIRST hold, before it spends any
 no-task worker iteration. The episode's adjudications apply as before: CONFIRMED
-settles the task, and REFUTED moves it to `failed` with its remedy. When the
+settles the task, and REFUTED moves it to `failed` with its remedy (a `form` remedy instead records a pending re-verification the next pass runs, A.7). When the
 episode moved the plan (the hold released, or its held set changed) the loop
 re-selects in the same pass, so a CONFIRMED outcome starts the first dependent
 without a no-task worker iteration in between. The hold is the set of unsettled
@@ -4327,11 +4359,13 @@ that needs no operator ruling, and only the engine takes it: when a
 (`transitions.ENGINE_SUPERSESSION_EXITS`), records the successor as
 `supersededBy` and re-points the task's dependents at it (see "A petition a
 validated task supersedes is skipped by the engine" above). Without such a
-successor the operator exits below are the only way out. A REFUTED adjudication, by contrast,
-moves the task to `failed` with the remedy on `validationNotes` for either
-`remedy_type`: a `form` remedy also records the remedy as a debt item and builds
-no cure task, but form debt is never validation, so a REFUTED petition never
-validates a task (`petitions.apply_refuted_petition_adjudications`). A CONFIRMED adjudication
+successor the operator exits below are the only way out. A REFUTED adjudication with a
+`substance` remedy (the default `remedy_type`) moves the task to `failed` with the
+remedy on `validationNotes` (`petitions.apply_refuted_petition_adjudications`).
+A REFUTED adjudication with a `form` remedy does not fail it (PRD v0.43 A.7):
+the task stays `petitioned` and carries a pending form re-verification
+(`tasks[].formReverify`, `{obligation, remedy}`, written to `tasks.json` so it
+survives a restart; see "A REFUTED petition with a `form` remedy is re-verified, not failed" above). A CONFIRMED adjudication
 does not move the task: `petitions.apply_confirmed_petition_adjudications`,
 run in the same pass that records it, leaves the matching task `petitioned`,
 appends the adjudication to its `notes` and leaves every dependent's
@@ -4659,6 +4693,9 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `amendment.refused` | `file`, `taskId`, `previous`, `status`, `reason` | v0.38 C.2 (#306): the engine refused an operator status ruling (`ralphctl amend <run> <task> --status <s>`) when it applied it -- the task's status moved after the ruling was recorded, so `state.task_status_change_refusal` (the check `ralphctl amend` runs at record time, C.1) now refuses it; `reason` is that check's own text. Emitted once per distinct `(file, previous, status, reason)` (alongside the existing `log` line), and not at all once a ruling for the same task recorded after it has taken effect. `ralphctl amend <run> --list` shows the ruling as `refused: <reason>`, and `ralphctl status` prints one line naming it (`refusedRulings` in `--json`) until a later ruling (by ruling file order) for that task is applied (`amendment_status_applied` or `task.un_reopened` with `source: "operator"`) |
 | `task.reopened` | `taskId`, `previous` (`"failed"` or `"petitioned"`), `status` (`"pending"`), `source` (`"operator"`), `file` (the `--reopen` ruling), `approach`, `oldCriteria`, `newCriteria` | v0.42 B.3: an operator `ralphctl amend <run> <task> --reopen --file <ruling>` took effect; emitted once per ruling file. A reopen of a task in another status is an `amendment.refused` event with `mode: "reopen"` instead |
 | `plan.external_edit_refused` | `message` (names `steer` and `amend --reopen`), `taskIds` (up to 20 ids whose entry differed), `viewReadable` | v0.42 B.3.2: immediately before a plan write refreshed the `tasks.json` view, the view differed from the previous authoritative plan (a host edit); the refresh restored it. Any differing view is reported, whatever its shape (unparseable, `"tasks": null`, unusable ids: `viewReadable` false unless the view is a JSON object; `taskIds` names only what it can). Nothing is emitted for an ordinary refresh. The operator is also notified, best-effort |
+| `petition.form_reverify_recorded` | `taskId` | v0.43 A.7: review REFUTED the `petitioned` task's petition with a `form` remedy; the task stays `petitioned` and carries `tasks[].formReverify` |
+| `petition.form_reverify_cancelled` | `taskId`, `reason` (`settled`, `superseded`, `status_<status>`, `task_gone`) | v0.43 A.7: the pending form re-verification was dropped before its verdict applied; the newer decision stands |
+| `petition.form_reverify_decided` | `taskId`, `outcome` (`validated` or `failed`) | v0.43 A.7: the one engine-run verify of the task's own criteria decided it; a pass also records the remedy as one debt row |
 | `task.petition_superseded` | `taskId`, `successor`, `redirected` (ids of the tasks re-pointed from `taskId` to `successor`), `source` (`"engine-supersession"`) | v0.42 B.1: the engine moved the `petitioned` task `taskId` to `skipped` because the `validated` task `successor` names it in `supersedes` (`state.apply_petition_supersession`); the skipped task records `supersededBy`. Emitted once per task; never emitted without a validated successor |
 
 **A run's terminal `state` event is appended before the status.json write
