@@ -3621,26 +3621,47 @@ def _dead_container_facts(container: str, n_lines: int,
     # container) and `sh()`'s own 127 fallback both put THEIR error text on
     # stderr, which is not container output and must not be shown as such.
     #
-    # With `scrub`, each stream is scrubbed whole, exactly as docker returned
-    # it, BEFORE anything trims its edges (E.2): a die-before-bind writes its
-    # fatal output to stderr, so an echoed credential can open that stream,
-    # and stripping first would drop leading whitespace that is part of the
-    # value and leave none of it matchable. Line ends are normalised to LF
-    # first -- lossless for the `splitlines()` below -- so a value written
-    # with CRLF still matches its LF spelling. The merged text is scrubbed
-    # once more before it is split.
+    # With `scrub`, nothing trims a stream's edges before the scrub has seen
+    # the text docker returned (E.2): see `_scrub_merged_streams`.
     tail_lines: list[str] = []
     if logs.returncode == 0:
         streams = [(stream or "") for stream in (logs.stdout, logs.stderr)]
         if scrub is not None:
-            streams = [scrub(stream.replace("\r\n", "\n").replace("\r", "\n"))
-                       for stream in streams]
-        merged = "\n".join(text for text in (stream.strip() for stream in streams)
-                           if text)
-        if scrub is not None:
-            merged = scrub(merged)
+            merged = _scrub_merged_streams(*streams, scrub=scrub)
+        else:
+            merged = "\n".join(text for text in (stream.strip() for stream in streams)
+                               if text)
         tail_lines = merged.splitlines()
     return exit_code, tail_lines[-n_lines:]
+
+
+def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
+    """A dead container's stdout then stderr as one scrubbed text (E.2).
+
+    Line ends are normalised to LF first -- lossless for the `splitlines()`
+    that follows -- so a value written with CRLF or bare CR matches its LF
+    spelling. Then the scrub sees the two streams JOINED, exactly as docker
+    returned them, before anything trims an edge: a credential can open
+    stderr (where a die-before-bind writes) or run from the end of stdout
+    into the start of stderr, and its leading or trailing whitespace is part
+    of the value. Stripping a stream first -- what the unscrubbed path does
+    to drop blank edges -- would leave none of such a value matchable.
+
+    Two joins are scrubbed: the plain concatenation, and, when stdout does
+    not end on a line break, stdout + LF + stderr. When neither masks more
+    than scrubbing each stream on its own does, no secret crosses the
+    boundary, and the streams are scrubbed apart and edge-trimmed as before;
+    otherwise the join that crossed is kept whole (trimmed only at its own
+    two ends), so the crossing value stays masked."""
+    out, err = (text.replace("\r\n", "\n").replace("\r", "\n")
+                for text in (out, err))
+    alone = (scrub(out), scrub(err))
+    seps = [""] if (not out or out.endswith("\n")) else ["\n", ""]
+    for sep in seps:
+        joined = scrub(out + sep + err)
+        if joined != alone[0] + sep + alone[1]:
+            return joined.strip()
+    return "\n".join(text for text in (part.strip() for part in alone) if text)
 
 
 def _container_running(name: str) -> bool | None:

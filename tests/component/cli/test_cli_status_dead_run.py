@@ -758,3 +758,111 @@ def test_status_redacts_a_short_lined_multiline_secret_written_with_bare_cr(fake
     assert doc["startupFailure"]["exitCode"] == "9"
     assert tail[0] == "engine: starting"
     assert tail[-1] == "engine: fatal: provider key rejected"
+
+
+def _status_everywhere(fctl: FakeCtl, run_id: str):
+    """The first and the cached `status` (JSON and text) and the record on
+    disk, with the container removed between the two calls."""
+    _, first = _status_json(fctl, run_id)
+    first_text = fctl.run("status", run_id).stdout
+    on_disk = (fctl.run_dir(run_id) / "startup-failure.json").read_text()
+    fctl.fake.exited.clear()                # the container is removed meanwhile
+    _, cached = _status_json(fctl, run_id)
+    cached_text = fctl.run("status", run_id).stdout
+    assert len(_log_calls(fctl)) == 1       # the saved tail, not a second docker logs
+    assert cached["startupFailure"] == first["startupFailure"]
+    assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
+    return first, cached, (json.dumps(first), first_text, on_disk,
+                           json.dumps(cached), cached_text)
+
+
+def test_status_redacts_a_staged_pi_secret_split_across_stdout_and_stderr(fake_ctl):
+    """One registered multiline credential (an `apiKey` in the staged pi
+    models.json) whose first line ends stdout and whose indented later lines
+    open stderr: neither stream holds the whole value, and trimming either
+    stream's edge before the scrub drops whitespace that is part of it. The
+    streams are scrubbed joined, so no fragment survives in the first or the
+    cached `status` or in startup-failure.json, and the neighbours and exit
+    code stay."""
+    fake_ctl.seed("tst-pisplit", state=None)
+    pi = fake_ctl.config_dir("tst-pisplit") / "pi"
+    pi.mkdir()
+    (pi / "models.json").write_text(json.dumps({"providers": {"example-provider": {
+        "baseUrl": "https://llm.example.invalid/v1", "apiKey": SHORT_INDENTED_SECRET}}}))
+    fake_ctl.container("tst-pisplit", "exited")
+    fake_ctl.fake.exit_code = "29"
+    fake_ctl.fake.logs_out = ("engine: provider key follows\n"
+                              f"{_SHORT_INDENTED_LINES[0]}\n")
+    fake_ctl.fake.logs_err = ("\n".join(_SHORT_INDENTED_LINES[1:]) + "\n"
+                              "engine: fatal: provider key rejected\n")
+
+    first, cached, outputs = _status_everywhere(fake_ctl, "tst-pisplit")
+
+    for out in outputs:
+        _assert_lines_absent(out, _SHORT_INDENTED_LINES)
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["state"] == "startup_failed"
+        assert doc["startupFailure"]["exitCode"] == "29"
+        assert tail[0] == "engine: provider key follows"
+        assert tail[-1] == "engine: fatal: provider key rejected"
+        assert any("[REDACTED" in line for line in tail)
+    for text in outputs[1::3]:
+        assert "exited with code 29" in text
+
+
+def test_status_redacts_a_secret_split_mid_line_across_stdout_and_stderr(fake_ctl):
+    """The stream boundary falls inside a line of the value -- stdout does not
+    end on a line break -- so only the plain concatenation of the two streams
+    holds it. It is masked there; the lines around it and the exit code stay."""
+    fake_ctl.seed("tst-midline", state=None)
+    (fake_ctl.config_dir("tst-midline") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-midline", "exited")
+    fake_ctl.fake.exit_code = "12"
+    fake_ctl.fake.logs_out = ("engine: provider key follows\n"
+                              + SHORT_INDENTED_SECRET[:11])
+    fake_ctl.fake.logs_err = (SHORT_INDENTED_SECRET[11:] + "\n"
+                              "engine: fatal: provider key rejected\n")
+    assert "\n" in SHORT_INDENTED_SECRET[:11] and SHORT_INDENTED_SECRET[11] != "\n"
+
+    first, cached, outputs = _status_everywhere(fake_ctl, "tst-midline")
+
+    for out in outputs:
+        _assert_lines_absent(out, _SHORT_INDENTED_LINES)
+        for fragment in ("9xk2", "m3Rv8"):
+            assert fragment not in out, f"secret fragment leaked: {fragment!r}"
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["startupFailure"]["exitCode"] == "12"
+        assert tail[0] == "engine: provider key follows"
+        assert tail[-1] == "engine: fatal: provider key rejected"
+        assert any("[REDACTED" in line for line in tail)
+
+
+def test_status_redacts_a_crlf_secret_whose_line_break_is_the_stream_boundary(fake_ctl):
+    """A value written with CRLF whose line break falls exactly where stdout
+    stops (stdout carries no line end of its own) and whose indented rest opens
+    stderr, past a stdout longer than 50 lines: it is masked before the last
+    50 lines are chosen, and the neighbouring lines stay."""
+    fake_ctl.seed("tst-crlfsplit", state=None)
+    (fake_ctl.config_dir("tst-crlfsplit") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": OTHER_SHORT_SECRET}}))
+    fake_ctl.container("tst-crlfsplit", "exited")
+    fake_ctl.fake.exit_code = "7"
+    fake_ctl.fake.logs_out = ("".join(f"engine: step {i}\r\n" for i in range(60))
+                              + _OTHER_SHORT_LINES[0])
+    fake_ctl.fake.logs_err = ("\r\n".join(_OTHER_SHORT_LINES[1:]) + "\r\n"
+                              "engine: fatal: provider key rejected\r\n")
+
+    first, cached, outputs = _status_everywhere(fake_ctl, "tst-crlfsplit")
+
+    for out in outputs:
+        _assert_lines_absent(out, _OTHER_SHORT_LINES)
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert len(tail) == 50
+        assert doc["startupFailure"]["exitCode"] == "7"
+        assert tail[-1] == "engine: fatal: provider key rejected"
+        assert tail[-3] == "engine: step 59"
+        assert "[REDACTED" in tail[-2]

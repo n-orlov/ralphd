@@ -575,10 +575,11 @@ error output — a refusal that merely quotes the phrase is **unknown**; **exite
 `state: startup_failed` with its exit code and the last 50 lines of its log,
 scrubbed with the run's own secret map before any line is selected or split: `status`
 asks docker for the whole log (never `docker logs --tail`, which would cut it before
-the scrub), each of its two streams is scrubbed whole, as docker returned it with
-line ends normalised to LF, before its edges are trimmed, and only then are the last
-50 lines taken (a secret that spans line breaks is masked whole, leading whitespace
-and all, even when it opens the stderr stream, was written with CRLF or sits just
+the scrub), its two streams are scrubbed as docker returned them with line ends
+normalised to LF, each whole and also joined stdout-then-stderr, before any edge is
+trimmed, and only then are the last 50 lines taken (a secret that spans line breaks
+is masked whole, leading whitespace and all, even when it opens the stderr stream,
+runs from the end of stdout into stderr, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept
 itself begins inside it); they are recorded in the run dir as
 `startup-failure.json` the first time `status` sees them, and later calls reuse
