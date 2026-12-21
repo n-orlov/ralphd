@@ -2803,8 +2803,7 @@ def review_cured_when_errors(findings: "list[dict] | None") -> list[str]:
         # and is never applied.
         if plan_ingestion.repair_criteria(
                 finding.get("cured_when"),
-                lints=("clause-count-overrun",),
-                marked_lists=True) is not None:
+                lints=("clause-count-overrun",)) is not None:
             continue
         clause_count, overflow_clause = overrun
         errors.append(
@@ -2894,9 +2893,9 @@ def _remedy_item_errors(item: Any) -> list[str]:
     clauses = parsed.clauses
     if parsed.empty_item:
         return [
-            f"petition {label!r}: REFUTED remedy's marked list has an item "
-            "with no content after its marker (PRD v0.43 requirement A.6, "
-            "#351)"]
+            f"petition {label!r}: REFUTED remedy's criteria carry a list "
+            "item with no content after its marker (PRD v0.43 requirement "
+            "A.6, #351)"]
     if not clauses:
         return [
             f"petition {label!r}: REFUTED remedy's done-list marker "

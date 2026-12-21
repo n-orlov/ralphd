@@ -7199,10 +7199,18 @@ def _repair_cure_task_criteria(run: "RunDir", task: dict) -> None:
     A `cured_when` within the bound, and one whose overrun has no lossless
     fold, both leave `successCriteria` exactly as `cure_task_from_finding`
     built it -- `repair_criteria` returns `None` and this is a no-op.
+
+    PRD v0.43 A.6 (#351): a REMEDY cure (`remedyFor` set) has its criteria
+    counted by the remedy's own shared parser, `petitions.parse_remedy_
+    clauses` (`marked_lists=True`), so a marked list -- one clause per item
+    -- is never re-split at an item's internal punctuation. An ordinary
+    finding's cure keeps the prose bound `lint_proposal` applies.
     """
     old = task.get("successCriteria")
+    remedy_for = task.get("remedyFor")
     repaired = plan_ingestion.repair_criteria(
-        old, lints=("clause-count-overrun",), marked_lists=True)
+        old, lints=("clause-count-overrun",),
+        marked_lists=isinstance(remedy_for, str) and bool(remedy_for.strip()))
     if repaired is None:
         return
     lints, new = repaired

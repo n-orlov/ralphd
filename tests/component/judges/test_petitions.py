@@ -114,6 +114,7 @@ from ralphd.engine.state import (
     RunDir,
     atomic_write_json,
     insert_cure_tasks,
+    read_events,
     read_json,
 )
 from ralphd.engine.state import DEPENDENCY_REPOINTED_EVENT
@@ -2501,11 +2502,11 @@ def test_an_item_keeps_its_internal_punctuation_and_the_cure_repair_leaves_it():
         [_remedy_entry(remedy=_marked_remedy(items))], _filed(),
         [_remedy_task()])[0]
     # the prose split would count 8 clauses here; the shared parser counts 3,
-    # so the cure criteria repair (and the bound) leave the criterion alone
-    assert plan_ingestion.clause_count_overrun(finding["cured_when"]) is None
+    # so the cure criteria repair leaves the criterion alone
     assert plan_ingestion.repair_criteria(
         finding["cured_when"], lints=("clause-count-overrun",),
         marked_lists=True) is None
+    assert petitions.parse_remedy_clauses(finding["cured_when"]).clauses == items
 
 
 def test_mixed_prose_and_list_lines_use_the_prose_parser():
@@ -2515,6 +2516,70 @@ def test_mixed_prose_and_list_lines_use_the_prose_parser():
     # the 0.42 prose split, markers and all
     assert parsed.clauses == ["First the fix lands", "1", "Then the test "
                               "passes", "2", "Then the docs"]
+
+
+def test_an_empty_marked_item_among_prose_lines_is_refused_too():
+    """Verify's probe of the first attempt: a mixed text is prose, but its
+    bare `2.` line is still a marked item with no content, so the contract
+    check refuses it and the insertion gate builds no cure from it."""
+    remedy = "Evidence. Cured when:\nProse passes.\n2.\n3. Next check passes."
+    parsed = petitions.parse_remedy_clauses(remedy.split("when:")[1])
+    assert parsed.empty_item and not parsed.marked and parsed.clauses == []
+    errors = transitions._remedy_item_errors(_remedy_entry(remedy=remedy))
+    assert len(errors) == 1 and "no content" in errors[0]
+    assert transitions.review_remedy_errors(
+        {"petition_adjudications": [_remedy_entry(
+            remedy=remedy, remedy_type="substance")]}) == errors
+    assert petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=remedy)], _filed(), [_remedy_task()]) == []
+
+
+def _ordinary_finding(cured_when):
+    return {"severity": "blocking", "curable": True, "clause": "requirement Z",
+            "evidence": "the defect", "cured_when": cured_when}
+
+
+def test_an_ordinary_findings_dashed_cured_when_keeps_the_lint_proposal_bound():
+    """The marked-list count is the REMEDY's alone: an ordinary review
+    finding's `cured_when` becomes a cure task's `successCriteria`, so it is
+    held to the prose bound `lint_proposal` applies, dash or no dash."""
+    seven = "- " + " ".join(
+        f"Check {c} passes on every run of the suite." for c in "ABCDEFG")
+    lint = plan_ingestion.lint_proposal({"tasks": [
+        {"id": "001", "title": "t", "successCriteria": seven}]})
+    assert any("[clause-count-overrun]" in e for e in lint)
+    errors = transitions.review_cured_when_errors([_ordinary_finding(seven)])
+    assert len(errors) == 1 and "7 checkable clauses" in errors[0]
+    assert plan_ingestion.clause_count_overrun(seven) == (
+        7, "Check F passes on every run of the suite")
+
+
+def test_the_cure_repair_reads_marked_lists_for_a_remedy_cure_only(tmp_path):
+    """At insertion a remedy cure's marked criterion is stored as built
+    (no prose fold at an item's internal punctuation), while an ordinary
+    finding's repairable dashed `cured_when` is folded as before."""
+    items = ["Run `a.b` first; then `c`. Check the exit code!",
+             "The docs say why (see 2.5) and when.",
+             "Third, fourth. Fifth! Sixth."]
+    remedy_out = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=_marked_remedy(items))], _filed(),
+        [_remedy_task()])
+    six = "- " + " ".join(f"Check {c} passes." for c in "ABCDEF")
+    run = RunDir(root=tmp_path / "run-a6")
+    run.root.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(run.tasks_file, {"version": 1, "tasks": []})
+    remedy_id, ordinary_id = insert_cure_tasks(
+        run, 1, remedy_out + [_ordinary_finding(six)])
+    by_id = {t["id"]: t for t in run.read_tasks()["tasks"]}
+    assert by_id[remedy_id]["successCriteria"] == remedy_out[0]["cured_when"]
+    assert petitions.parse_remedy_clauses(
+        by_id[remedy_id]["successCriteria"]).clauses == items
+    assert by_id[ordinary_id]["successCriteria"] == (
+        "- Check A passes. Check B passes. Check C passes. Check D passes. "
+        "Check E passes, and Check F passes.")
+    repaired = read_events(
+        run.root, types=[plan_ingestion.CRITERIA_REPAIRED_EVENT])
+    assert [e.get("taskId") for e in repaired] == [ordinary_id]
 
 
 def test_numbers_that_are_not_markers_stay_prose():

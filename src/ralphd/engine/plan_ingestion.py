@@ -1642,18 +1642,8 @@ def clause_count_overrun(criteria: str) -> tuple[int, str] | None:
     exposed for callers outside this module (task 031, `transitions.
     review_cured_when_errors`) that hold some OTHER piece of text to the
     identical ~`MAX_CHECKABLE_CLAUSES`-clause bound `lint_proposal` already
-    enforces on a task's own `successCriteria`.
-
-    PRD v0.43 A.6 (#351): a text that is a marked list
-    (`petitions.marked_list_clauses`) is counted by that one shared parser
-    -- one clause per item -- not by the prose split."""
-    from ralphd.engine import petitions
-    marked = petitions.marked_list_clauses(criteria)
-    if marked is None:
-        return _clause_count_overrun(criteria)
-    if len(marked) <= _MAX_CHECKABLE_CLAUSES:
-        return None
-    return len(marked), marked[_MAX_CHECKABLE_CLAUSES]
+    enforces on a task's own `successCriteria`."""
+    return _clause_count_overrun(criteria)
 
 
 # Task 002 (requirement B): the two lexical ingestion refusals above --
@@ -1914,11 +1904,14 @@ def repair_criteria(
     See that call site's own comment for why the quantifier lint has no
     jurisdiction there.
 
-    `marked_lists` (PRD v0.43 A.6, #351) is set by the two cure-criteria
-    callers: a text that is a marked list is counted one clause per item by
-    `petitions.parse_remedy_clauses` -- the one parser the remedy contract
-    check and insertion gate use -- and has no prose fold to apply, so it is
-    returned as `None` (never rewritten at its internal punctuation).
+    `marked_lists` (PRD v0.43 A.6, #351) is set by the cure criteria repair
+    for a REMEDY cure only (`state._repair_cure_task_criteria`, a task
+    carrying `remedyFor`): a text that is a marked list is counted one
+    clause per item by `petitions.parse_remedy_clauses` -- the one parser
+    the remedy contract check and insertion gate use -- and has no prose
+    fold to apply, so it is returned as `None` (never rewritten at its
+    internal punctuation). An ordinary finding's `cured_when` is repaired
+    with it unset, under the same prose bound `lint_proposal` applies.
 
     `None` is returned for a non-`str`/blank input, when nothing changed,
     when the result is still refused by some OTHER clause lint in this

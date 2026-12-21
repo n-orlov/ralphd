@@ -2585,9 +2585,10 @@ _MARKED_ITEM_RE = re.compile(r"^(?:\d+[.)]|[-*])(?:\s+(?P<content>.*))?$")
 
 class ParsedClauses(NamedTuple):
     """`parse_remedy_clauses`' answer: the `clauses`, whether they came from a
-    `marked` list, and whether that list carried an `empty_item` (a marker
-    with no content -- refused by `transitions._remedy_item_errors`; `clauses`
-    is `[]` then, so no caller can fold half a list)."""
+    `marked` list, and whether the text carried an `empty_item` (a line that
+    is a marker with no content, in a list or among prose lines alike --
+    refused by `transitions._remedy_item_errors`; `clauses` is `[]` then, so
+    no caller can fold half a list)."""
     clauses: list
     marked: bool
     empty_item: bool
@@ -2597,23 +2598,30 @@ def parse_remedy_clauses(text: str) -> ParsedClauses:
     """PRD v0.43 A.6 requirement 2: the clauses of `text`, the criteria after
     a remedy's `Done when:`/`Cured when:` marker.
 
-    The text is a marked list when EVERY non-blank line opens with a marker
-    (`_MARKED_ITEM_RE`); it then has one clause per line, markers stripped,
-    each item's content (internal punctuation included) and the list's order
-    kept. One marked line with no content makes the whole list an
-    `empty_item` and yields no clauses. Anything else -- including a mix of
-    prose and list lines -- is split by the prose parser
+    Any non-blank line that is a marker with no content (`2.`, `-`) is an
+    `empty_item` and yields no clauses, whatever the other lines are. The
+    text is a marked list when EVERY non-blank line opens with a marker
+    (`_MARKED_ITEM_RE`) followed by content; it then has one clause per
+    line, markers stripped, each item's content (internal punctuation
+    included) and the list's order kept. Anything else -- including a mix
+    of prose and list lines -- is split by the prose parser
     (`_REMEDY_CLAUSE_SPLIT_RE`), blanks dropped. Blank or non-`str` text has
     no clauses. Never bounded here: `_REMEDY_MAX_CLAUSES` is a caller's
-    question."""
+    question.
+
+    Only remedy text is read this way: an ordinary review finding's
+    `cured_when` and a task's own `successCriteria` keep the prose count
+    `plan_ingestion.lint_proposal` holds them to."""
     if not isinstance(text, str) or not text.strip():
         return ParsedClauses([], False, False)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     matches = [_MARKED_ITEM_RE.match(ln) for ln in lines]
-    if all(matches):
-        contents = [(m.group("content") or "").strip() for m in matches]
-        if not all(contents):
-            return ParsedClauses([], True, True)
+    contents = [(m.group("content") or "").strip() if m else None
+                for m in matches]
+    marked = all(matches)
+    if any(c == "" for c in contents):
+        return ParsedClauses([], marked, True)
+    if marked:
         return ParsedClauses(contents, True, False)
     return ParsedClauses(
         [c.strip() for c in _REMEDY_CLAUSE_SPLIT_RE.split(text) if c.strip()],
@@ -2622,8 +2630,8 @@ def parse_remedy_clauses(text: str) -> ParsedClauses:
 
 def marked_list_clauses(text: str) -> "list[str] | None":
     """The clauses of `text` when it is a well-formed marked list, else
-    `None` (prose, blank, or a list with an empty item): the question the
-    cure criteria repair and the cured_when bound ask of a criterion."""
+    `None` (prose, blank, or text with an empty marked item): the question
+    the cure criteria repair asks of a remedy cure's criterion."""
     parsed = parse_remedy_clauses(text)
     return parsed.clauses if parsed.marked and not parsed.empty_item else None
 
