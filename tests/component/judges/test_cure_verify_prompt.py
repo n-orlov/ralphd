@@ -316,3 +316,82 @@ def test_notes_of_exactly_4000_characters_carry_no_cut_marker(tmp_path):
     section = prompt.split(PRIOR_HEADING, 1)[1]
     assert "x" * 4000 in section
     assert "earlier text cut" not in section
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.43 A.2 (prompts): a cure carrying `### Reviewer probes` tells the
+# worker to commit them as regression tests and the verifier to run them.
+# Every assertion reads a prompt BUILT FOR THE CASE.
+# ---------------------------------------------------------------------------
+
+PROBE_PATHS = ["/run/ralphd/artifacts/review-probes/0003/1/test_probe_a.py",
+               "/run/ralphd/artifacts/review-probes/0003/1/probe_b.sh"]
+
+
+def _probed_cure(**over) -> dict:
+    task = _cure_task(**over)
+    state.attach_review_probes(task, list(PROBE_PATHS))
+    return task
+
+
+def _worker_probe_prompt(sup, task) -> str:
+    return _flat(sup.build_prompt(
+        "worker", extra=sup._worker_assignment_extra(task)))
+
+
+def _verify_probe_prompt(sup, task) -> str:
+    return _flat(sup.build_prompt(
+        "verify", extra=sup._verify_task_extra(task), prompt_name="task-verify"))
+
+
+def test_the_worker_prompt_of_a_cure_with_probes_says_to_commit_them_as_tests(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _worker_probe_prompt(sup, _probed_cure())
+
+    assert state.REVIEW_PROBES_HEADING in prompt
+    assert "Commit them as regression tests" in prompt
+    assert "in the project's own test layout" in prompt
+    assert "with its own test runner" in prompt
+    assert "asserts behaviour the PRD does not require" in prompt
+    assert "rewrite it to assert what the PRD does require" in prompt
+    assert "say so in the commit message" in prompt
+
+
+def test_the_worker_prompt_of_a_cure_without_probes_omits_the_probe_rules(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    for task in (_cure_task(), _planner_task()):
+        prompt = _worker_probe_prompt(sup, task)
+        assert "Commit them as regression tests" not in prompt
+        assert "asserts behaviour the PRD does not require" not in prompt
+        assert state.REVIEW_PROBES_HEADING not in prompt
+
+
+def test_the_verify_prompt_of_a_cure_with_probes_says_to_run_the_committed_tests(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _verify_probe_prompt(sup, _probed_cure())
+
+    assert SECTION_HEADING in prompt
+    assert state.REVIEW_PROBES_HEADING in prompt
+    assert "Run the regression tests the worker committed from them" in prompt
+    assert "with the project's own test runner" in prompt
+    assert "a committed test that fails, is a reason to reject" in prompt
+
+
+def test_the_verify_prompt_of_a_cure_without_probes_omits_the_probe_rule(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    for task in (_cure_task(), _planner_task()):
+        prompt = _verify_probe_prompt(sup, task)
+        assert "Run the regression tests the worker committed" not in prompt
+        assert state.REVIEW_PROBES_HEADING not in prompt
+
+
+def test_probe_prompts_never_name_this_repositorys_test_tooling(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    plain_w = _worker_probe_prompt(sup, _cure_task())
+    plain_v = _verify_probe_prompt(sup, _cure_task())
+    for prompt in (_worker_probe_prompt(sup, _probed_cure()),
+                   _verify_probe_prompt(sup, _probed_cure())):
+        assert "docs/testing.md" not in prompt
+        assert "verify-task" not in prompt
+    # the probe rules themselves add nothing that names it either
+    assert "docs/testing.md" not in plain_w + plain_v

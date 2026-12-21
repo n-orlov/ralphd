@@ -9947,6 +9947,7 @@ class LoopSupervisor:
                     + self._cure_ruling_text(ruling) + "\n"
                     + self._cure_fix_cause_line(ruling) + "\n")
             block += self._cure_worker_directives(ruling)
+            block += self._cure_probes_worker_directive(task)
         if isinstance(spent_budget, dict):
             block += (
                 "\n## Progress budget exhausted (PRD requirement B.1, #156)\n\n"
@@ -20977,6 +20978,53 @@ class LoopSupervisor:
             "on your own disclosure.\n")
 
     @staticmethod
+    def _cure_probe_paths(task: object) -> list[str]:
+        """PRD v0.43 A.2: the reviewer's probe paths a cure task carries
+        (`reviewProbes`, set by `state.attach_review_probes`); `[]` for a
+        task without any."""
+        if not isinstance(task, dict):
+            return []
+        return [p for p in task.get(state.TASK_REVIEW_PROBES_KEY) or []
+                if isinstance(p, str) and p]
+
+    @classmethod
+    def _cure_probes_worker_directive(cls, task: object) -> str:
+        """PRD v0.43 A.2: the worker's probe step for a cure whose
+        description carries `### Reviewer probes`: commit them as regression
+        tests, rewriting one that asserts more than the PRD requires. The
+        project's own layout and runner are never named here -- a hat prompt
+        does not assume this repository's. Empty for a cure with no probes."""
+        if not cls._cure_probe_paths(task):
+            return ""
+        return (
+            "\n### Reviewer probes: commit them as regression tests\n\n"
+            "This cure's description lists the reviewer's own probes under "
+            f"`{state.REVIEW_PROBES_HEADING}`: tests review ran to prove "
+            "the finding. Commit them as regression tests, in the "
+            "project's own test layout and with its own test runner, "
+            "beside the fix (adapt a probe's imports and fixtures to that "
+            "layout; the probe files themselves stay where review put "
+            "them). If a probe asserts behaviour the PRD does not require, "
+            "do not commit it as written: rewrite it to assert what the "
+            "PRD does require, and say so in the commit message.\n")
+
+    @classmethod
+    def _cure_probes_verify_directive(cls, task: object) -> str:
+        """PRD v0.43 A.2: the verifier's probe step for a cure carrying
+        reviewer probes: run the regression tests the worker committed from
+        them. Empty for a cure with no probes."""
+        if not cls._cure_probe_paths(task):
+            return ""
+        return (
+            "\nThis cure's description lists the reviewer's probes under "
+            f"`{state.REVIEW_PROBES_HEADING}`. Run the regression tests the "
+            "worker committed from them, with the project's own test "
+            "runner: a probe that was never committed as a test, or a "
+            "committed test that fails, is a reason to reject. A probe the "
+            "worker rewrote because it asserted behaviour the PRD does not "
+            "require is fine when the commit message says so.\n")
+
+    @staticmethod
     def _cure_verify_directive(ruling: dict | None) -> str:
         """PRD v0.43 A.4: the verifier's closing cure step -- construct a
         case of the rule in force (`cured_when`, or the `replace` ruling's
@@ -24572,6 +24620,7 @@ class LoopSupervisor:
                     f"{payload.get('clause', '')!r}, `cured_when`: "
                     f"{_confirmation_cured_when(payload)}\n")
         lines.append(f"\n### Diff range\n\n{diff_range}\n\n")
+        lines.append(self._confirmation_probe_tests_context(findings_by_id))
         lines.append(
             "### Check these three things, in this order\n\n"
             "1. each finding listed above is closed at the level of its "
@@ -24602,6 +24651,35 @@ class LoopSupervisor:
             "`clause`/`evidence` text does not, on its own, claim either "
             "exception -- only the explicit field does.\n")
         return "".join(lines)
+
+    def _confirmation_probe_tests_context(self, findings_by_id: dict) -> str:
+        """PRD v0.43 A.2: the confirmation review's list of the previous
+        pass's cure tasks that carried reviewer probes, and the instruction
+        to run their committed regression tests before writing new probes.
+        Read off `tasks.json` (`reviewProbes`); '' when none of the listed
+        cures had probes."""
+        try:
+            tasks = self.run.read_tasks().get("tasks") or []
+        except (OSError, ValueError):
+            return ""
+        by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+        rows = []
+        for cure_task_id in findings_by_id:
+            paths = self._cure_probe_paths(by_id.get(cure_task_id))
+            if paths:
+                rows.append(f"- `{cure_task_id}`: "
+                            + ", ".join(f"`{p}`" for p in paths) + "\n")
+        if not rows:
+            return ""
+        return (
+            "### Reviewer probes of the previous pass's cures\n\n"
+            "These cure tasks carried the reviewer probes listed beside "
+            "them; their workers were told to commit them as regression "
+            "tests. Before you write any new probe, find those committed "
+            "tests in the project's own test layout and run them with its "
+            "own test runner. A failing one is a finding on that cure's "
+            "rule; a probe that was never committed as a test is a gap "
+            "to report.\n\n" + "".join(rows) + "\n")
 
     def _review_extra_context(self) -> str:
         """Everything appended to a review-phase prompt beyond the PRD and
@@ -24911,6 +24989,7 @@ class LoopSupervisor:
                     "\n\n"
                     + self._cure_ruling_text(ruling) + "\n")
             extra += self._cure_verify_directive(ruling)
+            extra += self._cure_probes_verify_directive(task)
         # Task 004 (#121, requirement A.4): task-verify.md step 4 tells the
         # verifier to recognise the LAST available attempt from
         # `validationAttempts` itself -- name that condition explicitly here
