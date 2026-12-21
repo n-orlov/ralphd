@@ -1036,3 +1036,145 @@ def test_a_deferred_cure_can_still_move_so_the_hold_does_not_force_the_gate(
         w.sup.run.read_tasks()["tasks"]) == {retake}
     _set_status(w, second, status="failed", failureKind="requirement-unmet")
     assert not w.sup._pre_review_gate_cures_can_move()
+
+
+# ---------------------------------------------------------------------------
+# a replacement chain: the newest link alone carries the pass's cure, whatever
+# the older links' statuses, and a split carries its parent's work
+# ---------------------------------------------------------------------------
+
+
+def _exhaust(w, tid):
+    _set_status(w, tid, status="failed", validationAttempts=3,
+                failureKind="validation-exhausted")
+
+
+def _replace(w, new_id, old_id, *, skip_old, phase="one"):
+    """The resolver's next answer: insert `new_id` superseding `old_id`, and
+    (when `skip_old`) skip `old_id` in the same edit."""
+    ops = [{"op": "task-insert", "task": {
+        "id": new_id, "title": f"replacement {new_id}", "phase": phase,
+        "successCriteria": f"{new_id} delivers the cure", "dependsOn": [],
+        "supersedes": [old_id]}}]
+    if skip_old:
+        ops.append({"op": "skip", "taskId": old_id,
+                    "justification": f"replaced by {new_id}"})
+    w.resolver_reply = {"plan_edit": {"reason": "replace", "operations": ops}}
+
+
+def _chained_phase_pass(tmp_path, *, skip_middle):
+    """A real vigilant phase pass whose cure ran out of attempts and was
+    replaced (left `failed`) by 003, which ran out of attempts in turn."""
+    w = World(tmp_path, [_done("001", phase="one", status="validated"),
+                         _phase_two_task()], phased=True, vigilant=True)
+    _take_pass(w, "phase", _cure_finding("requirement A"))
+    (cure,) = w.gates()["a1-one-1"]["cureTaskIds"]
+    _exhaust(w, cure)
+    w.sup.run.emit("dead_end.detected", kind="validation_exhausted",
+                   taskIds=[cure], approach=1)
+    doc = w.sup.run.read_tasks()
+    doc["tasks"].append({"id": "003", "title": "replacement 003",
+                         "phase": "one", "status": "pending",
+                         "successCriteria": "003 delivers the cure",
+                         "dependsOn": [], "supersedes": [cure]})
+    w.sup.run.write_tasks(doc)
+    _exhaust(w, "003")
+    _replace(w, "004", "003", skip_old=skip_middle)
+    return w, cure
+
+
+@pytest.mark.parametrize("skip_middle", [True, False])
+def test_the_replacement_of_a_replacement_releases_the_gate_once_it_settles(
+        tmp_path, skip_middle):
+    """The verifier's chain: failed cure <- 003 (exhausted, then skipped or
+    left failed) <- 004. Once 004 is validated it is the only survivor, so
+    the gate runs and the phase confirmation follows -- no park on the
+    replaced root."""
+    w, cure = _chained_phase_pass(tmp_path, skip_middle=skip_middle)
+    entry = w.gates()["a1-one-1"]
+    tasks = w.sup.run.read_tasks()["tasks"]
+    doc_after = tasks + [{"id": "004", "status": "validated",
+                          "supersedes": ["003"]}]
+    assert [t["id"] for t in pre_review_gate.surviving_tasks(
+        doc_after, entry)] == ["004"]
+
+    w.run()
+
+    assert w.trace[:5] == ["resolver", "work:004", "verify:004", "gate",
+                           "phase-review"], w.trace
+    assert w.gates()["a1-one-1"]["state"] == "passed"
+    assert len(w.gate.calls) == 1
+
+
+def test_a_chain_whose_newest_link_is_still_open_holds_the_gate():
+    entry = {"cureTaskIds": [CURE]}
+    chain = [_cure(status="failed"),
+             {"id": "003", "status": "skipped", "supersedes": [CURE]},
+             {"id": "004", "status": "in-progress", "supersedes": ["003"]}]
+
+    assert [t["id"] for t in pre_review_gate.surviving_tasks(
+        chain, entry)] == ["004"]
+    assert not pre_review_gate.settled(chain, entry, vigilant=False)
+    chain[2]["status"] = "completed"
+    assert pre_review_gate.settled(chain, entry, vigilant=False)
+    assert not pre_review_gate.settled(chain, entry, vigilant=True)
+
+
+def test_a_chain_whose_newest_link_failed_parks_on_that_link_without_a_gate(
+        tmp_path):
+    w, cure = _stuck_world(tmp_path, "final", "requirement-unmet")
+    doc = w.sup.run.read_tasks()
+    doc["tasks"] += [
+        {"id": "003", "title": "r3", "status": "skipped",
+         "successCriteria": "r3 holds", "dependsOn": [],
+         "supersedes": [cure]},
+        {"id": "004", "title": "r4", "status": "failed",
+         "failureKind": "requirement-unmet", "successCriteria": "r4 holds",
+         "dependsOn": [], "supersedes": ["003"]}]
+    w.sup.run.write_tasks(doc)
+    snapshot = _park_recorder(w)
+
+    with pytest.raises(_Parked):
+        w.run()
+
+    assert w.trace == [] and w.gate.calls == []
+    assert snapshot["inputQuestion"]["tasks"] == ["004"]
+    (entry,) = w.gates().values()
+    assert entry["state"] == "pending"
+
+
+def test_a_force_split_cure_holds_the_gate_until_every_child_settles(tmp_path):
+    """A cure whose forced split was accepted is `superseded`; its children
+    (`splitFrom`) carry its work, so the gate waits for both of them and
+    runs between the last child and the reopened sweep."""
+    w = World(tmp_path, [
+        _cure(status="superseded"),
+        {"id": "c1", "title": "child 1", "status": "pending",
+         "origin": "worker", "splitFrom": CURE,
+         "successCriteria": "c1 holds", "dependsOn": []},
+        {"id": "c2", "title": "child 2", "status": "pending",
+         "origin": "worker", "splitFrom": CURE,
+         "successCriteria": "c2 holds", "dependsOn": ["c1"]},
+        _sweep(after=("c2",))], gates=_record())
+
+    assert [t["id"] for t in pre_review_gate.surviving_tasks(
+        w.sup.run.read_tasks()["tasks"], w.gates()["a1-final-1"])] == [
+            "c1", "c2"]
+
+    w.run()
+
+    assert w.trace[:4] == ["work:c1", "work:c2", "gate", "work:sw"], w.trace
+
+
+def test_a_replacement_split_into_children_is_waited_for_through_both_links():
+    entry = {"cureTaskIds": [CURE]}
+    tasks = [_cure(status="failed"),
+             {"id": "r", "status": "superseded", "supersedes": [CURE]},
+             {"id": "r-a", "status": "validated", "splitFrom": "r"},
+             {"id": "r-b", "status": "pending", "splitFrom": "r"}]
+
+    assert [t["id"] for t in pre_review_gate.surviving_tasks(
+        tasks, entry)] == ["r-a", "r-b"]
+    assert not pre_review_gate.settled(tasks, entry, vigilant=True)
+    tasks[3]["status"] = "validated"
+    assert pre_review_gate.settled(tasks, entry, vigilant=True)

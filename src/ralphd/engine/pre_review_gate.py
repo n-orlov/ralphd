@@ -119,29 +119,52 @@ def pass_cure_task_ids(inserted, lineage_passes, *, approach: int) -> list[str]:
     return []
 
 
+def _links(task: dict) -> list[str]:
+    """The ids `task` takes work over from: every entry of its `supersedes`
+    (a replacement) and its `splitFrom` (a split child of that task)."""
+    out = [str(s) for s in task.get("supersedes") or []
+           if isinstance(task.get("supersedes"), list) and isinstance(s, str)]
+    if isinstance(task.get("splitFrom"), str):
+        out.append(task["splitFrom"])
+    return out
+
+
+def pass_lineage(tasks: list, entry: dict) -> list[dict]:
+    """Every task, in plan order and whatever its status, that carries work
+    of the pass: its cure tasks and, transitively, every task that replaces
+    (`supersedes`) or is split from (`splitFrom`) one of them -- so a chain
+    of replacements is followed through each link, a skipped or superseded
+    middle link included. A later pass's cure and a retake take nothing over
+    from this pass's cures and are never listed."""
+    members = {str(t) for t in entry.get("cureTaskIds") or []}
+    rows = [t for t in tasks if isinstance(t, dict) and t.get("id") is not None]
+    grew = True
+    while grew:
+        grew = False
+        for t in rows:
+            tid = str(t["id"])
+            if tid not in members and any(s in members for s in _links(t)):
+                members.add(tid)
+                grew = True
+    return [t for t in rows if str(t["id"]) in members]
+
+
 def surviving_tasks(tasks: list, entry: dict) -> list[dict]:
     """The pass's cure tasks that still stand, and every task that replaces
-    one (its `supersedes` chain reaches a cure of this pass), in plan order.
-    A task a replacement took over does not count -- one that is
-    `superseded`, or one another listed task names in its `supersedes` (a
-    failed cure a resolver replaced stays `failed`): its replacement carries
-    the work. A `skipped` task carries nothing and does not count either. A
-    later pass's cure and a retake are not this pass's, so they are never
-    listed."""
-    ids = frozenset(str(t) for t in entry.get("cureTaskIds") or [])
-    listed = []
-    for t in tasks:
-        if not isinstance(t, dict) or t.get("id") is None:
-            continue
-        if t.get("status") in (state.TASK_STATUS_SUPERSEDED, "skipped"):
-            continue
-        if str(t["id"]) in ids or state.review_cure_supersedes_chain(
-                tasks, t, ids) is not None:
-            listed.append(t)
-    replaced = {str(s) for t in listed
+    one or is split from one (`pass_lineage`), in plan order. A task a
+    replacement took over does not count -- one that is `superseded` (a
+    forced split's parent: its children carry the work), or one ANY task of
+    the lineage names in its `supersedes`, even a link that is itself skipped
+    or superseded by now (a failed cure a resolver replaced stays `failed`,
+    and the replacement of a replacement takes over the whole chain). A
+    `skipped` task carries nothing and does not count either."""
+    lineage = pass_lineage(tasks, entry)
+    replaced = {str(s) for t in lineage
                 for s in (t.get("supersedes") or [])
                 if isinstance(t.get("supersedes"), list)}
-    return [t for t in listed if str(t["id"]) not in replaced]
+    return [t for t in lineage
+            if t.get("status") not in (state.TASK_STATUS_SUPERSEDED, "skipped")
+            and str(t["id"]) not in replaced]
 
 
 def settled(tasks: list, entry: dict, *, vigilant: bool) -> bool:
