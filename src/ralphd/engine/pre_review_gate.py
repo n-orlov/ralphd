@@ -15,13 +15,20 @@ One record per eligible pass, keyed by a pass id::
      "cureTaskIds": ["cure-01-01", ...],     # the pass's own cure tasks
                                              # (`pass_cure_task_ids`: never
                                              # a sweep, retake or record)
-     "state": "pending" | "running" | "passed" | "failed" | "replaced",
+     "state": "pending" | "running" | "repair" | "passed" | "failed"
+              | "replaced",
+     "repairTaskId": "gate-repair-<pass id>",   # once the first run failed
      "exitStatus": 1, "timedOut": false, "outputTail": "..."}   # once ended
 
 `pending` waits for the pass's surviving cure tasks and their replacements to
 settle; `running` is the episode (a run stopped inside it finds it still
-`running` and runs the gate again); `passed`/`failed` end it; `replaced` is a
-record a later pass of the same scope took over before it ended.
+`running` and runs the gate again); `repair` is the first run having failed:
+the engine inserted ONE repair task (`repair_task`, no review cure), the
+record names it as `repairTaskId` and stays open until the worker completes
+it, when the engine reruns the gate in place of verify (`running` again, now
+carrying `repairTaskId`, so a stopped run reruns). `passed`/`failed` end the
+episode; `replaced` is a record a later pass of the same scope took over
+before it ended.
 
 A record also names, as `heldTaskIds` (only when there are any), the tasks the
 pass's insertion reopened that are no cure of it -- a reopened sweep, a
@@ -41,8 +48,14 @@ STATE_RUNNING = "running"
 STATE_PASSED = "passed"
 STATE_FAILED = "failed"
 STATE_REPLACED = "replaced"
+STATE_REPAIR = "repair"
 # The states in which a record still holds the pass's confirmation review.
-OPEN_STATES = (STATE_PENDING, STATE_RUNNING)
+OPEN_STATES = (STATE_PENDING, STATE_RUNNING, STATE_REPAIR)
+
+# The optional key a repair task carries: the pass id of the record it
+# repairs for. The engine's own marker -- nothing a hat can set.
+REPAIR_KEY = "gateRepairFor"
+REPAIR_ID_PREFIX = "gate-repair-"
 
 EVENT_PASSED = "pre_review_gate.passed"
 EVENT_FAILED = "pre_review_gate.failed"
@@ -199,3 +212,84 @@ def held_task_ids(tasks: list, gates, *, approach: int) -> frozenset:
         if isinstance(t, dict) and t.get("id") is not None
         and t.get("status", "pending") == "pending"
         and (str(t["id"]) in named or t.get("sweep") is True))
+
+
+def is_repair_task(task) -> bool:
+    """True for the repair task a failed first gate run inserted."""
+    return isinstance(task, dict) and isinstance(task.get(REPAIR_KEY), str)
+
+
+def _failure_line(exit_status, timed_out: bool) -> str:
+    if timed_out:
+        return "timed out (no exit status)"
+    return f"exit status {exit_status}"
+
+
+def repair_task(pass_id: str, *, cmd: str, exit_status, timed_out: bool,
+                output_tail: str, phase: str | None = None) -> dict:
+    """The one repair task of a pass whose first gate run failed. It is no
+    review cure (no `origin`, nothing in the lineage), asks the worker to make
+    the gate pass, and carries the exit status and the last
+    `OUTPUT_TAIL_CHARS` characters of the output in its description.
+    `phase` is the phase it joins on a phased plan."""
+    failure = _failure_line(exit_status, timed_out)
+    task = {
+        "id": f"{REPAIR_ID_PREFIX}{pass_id}",
+        "title": "Make the pre-review gate pass",
+        "successCriteria": (f"Running `{cmd}` in the workspace exits 0."),
+        "description": (
+            "The project's pre-review gate failed after a review cure pass, "
+            "before the confirmation review. Make it pass: run the command "
+            f"below in the workspace and fix what it reports, without "
+            "weakening the gate or any test. The engine reruns the gate "
+            "itself once you report this task complete.\n\n"
+            f"- command: `{cmd}`\n- result: {failure}\n\n"
+            f"Last {OUTPUT_TAIL_CHARS} characters of its output:\n\n"
+            f"```\n{output_tail}\n```\n"),
+        "status": "pending",
+        "dependsOn": [],
+        "tier": "normal",
+        REPAIR_KEY: pass_id,
+    }
+    if phase is not None:
+        task["phase"] = phase
+    return task
+
+
+def repair_note(exit_status, timed_out: bool, output_tail: str) -> str:
+    """What a repair task's `notes` carries when the rerun did not pass."""
+    return (f"The engine's rerun of the pre-review gate failed: "
+            f"{_failure_line(exit_status, timed_out)}.\n{output_tail}")
+
+
+def failed_for_review(gates, *, approach: int,
+                      plan_phase: str | None) -> dict | None:
+    """The newest record of this approach and scope when its episode ended
+    in `failed`, else `None`: what the confirmation review is told."""
+    if not isinstance(gates, dict):
+        return None
+    newest = None
+    for entry in gates.values():
+        if (isinstance(entry, dict) and entry.get("approach") == approach
+                and entry.get("planPhase") == plan_phase
+                and entry.get("state") != STATE_REPLACED):
+            newest = entry
+    if newest is not None and newest.get("state") == STATE_FAILED:
+        return newest
+    return None
+
+
+def review_section(entry: dict) -> str:
+    """The `## Pre-review gate failed` section of a confirmation review's
+    prompt: the exit status and the last `OUTPUT_TAIL_CHARS` characters of
+    the output of the gate's last run."""
+    failure = _failure_line(entry.get("exitStatus"),
+                            bool(entry.get("timedOut")))
+    tail = str(entry.get("outputTail") or "")[-OUTPUT_TAIL_CHARS:]
+    return ("\n## Pre-review gate failed\n\n"
+            "The project's own gate ran before this review and did not pass "
+            "(a repair was tried where one was possible). This is a "
+            "mechanical failure to weigh like any other finding.\n\n"
+            f"- result: {failure}\n\n"
+            f"Last {OUTPUT_TAIL_CHARS} characters of its output:\n\n"
+            f"```\n{tail}\n```\n")

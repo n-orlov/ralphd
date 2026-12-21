@@ -13191,6 +13191,7 @@ class LoopSupervisor:
         # PRD v0.37 requirement C.2: a phase-scoped peer gate carries the
         # same `## Phase review` section the phase review's prompt does ('' on
         # a final peer gate, so its prompt is unchanged).
+        extra += self._pre_review_gate_failed_context()
         extra += self._phase_review_context()
         # PRD v0.37 requirement E.1: the FINAL peer gate on a phased plan
         # reads the earlier phase verdicts too ('' on a phase-scoped gate).
@@ -15460,9 +15461,12 @@ class LoopSupervisor:
                 # what B.3/B.4 (tasks 005/006) pin next -- never this
                 # method's job again.
                 tasks_after = self._relabel_vigilant_claims(tasks_after)
+                # PRD v0.43 A.3: a gate repair task is checked by the
+                # engine's own rerun of the gate, never by verify
                 pending_verify = [
                     t for t in tasks_after.get("tasks", [])
                     if t.get("status") == "awaiting-validation"
+                    and not pre_review_gate.is_repair_task(t)
                 ]
                 if pending_verify:
                     # Task 005 PART 2 (requirement A.2, #114): the bounded
@@ -22992,10 +22996,31 @@ class LoopSupervisor:
         tasks = self.run.read_tasks().get("tasks") or []
         for pass_id in pre_review_gate.open_records(
                 gates, approach=self._current_approach()):
-            if pre_review_gate.settled(
+            if gates[pass_id].get("repairTaskId"):
+                # the first run failed: the episode is the repair task's
+                # and the engine's rerun, due once the worker is done with
+                # the task (or the task can no longer be done)
+                if not self._gate_repair_waiting(tasks, gates[pass_id]):
+                    return pass_id
+            elif pre_review_gate.settled(
                     tasks, gates[pass_id], vigilant=self.cfg.vigilant):
                 return pass_id
         return None
+
+    # A repair task in one of these statuses is still the worker's: the
+    # gate's rerun waits for it. Past them (`completed`, or the vigilant
+    # `awaiting-validation`) the rerun is due; anything else is a task that
+    # can no longer be done.
+    _GATE_REPAIR_WAITING_STATUSES = ("pending", "in-progress",
+                                     "validation-failed")
+
+    def _gate_repair_waiting(self, tasks: list, entry: dict) -> bool:
+        """True while the repair task `entry` names is still the worker's."""
+        rid = str(entry.get("repairTaskId"))
+        task = next((t for t in tasks if isinstance(t, dict)
+                     and str(t.get("id")) == rid), None)
+        return (task is not None and task.get("status", "pending")
+                in self._GATE_REPAIR_WAITING_STATUSES)
 
     def _pre_review_gate_holding(self) -> bool:
         """PRD v0.43 A.3: True while a gate record of this approach has not
@@ -23074,6 +23099,10 @@ class LoopSupervisor:
         chain: dict | None = None
         stuck: set[str] = set()
         for pass_id in records:
+            if (gates[pass_id].get("repairTaskId")
+                    and self._gate_repair_waiting(tasks, gates[pass_id])):
+                # the gate's repair task is the worker's to do
+                return True, []
             for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
                 status = t.get("status", "pending")
                 if status in done:
@@ -23151,12 +23180,15 @@ class LoopSupervisor:
             tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
             approach=self._current_approach())
 
-    def _set_pre_review_gate(self, pass_id: str, **fields) -> dict:
+    def _set_pre_review_gate(self, pass_id: str, *, drop=(),
+                             **fields) -> dict:
         status = self.run.read_status()
         gates = {k: (dict(v) if isinstance(v, dict) else v)
                  for k, v in (status.get(pre_review_gate.STATUS_KEY)
                               or {}).items()}
         gates[pass_id].update(fields)
+        for key in drop:
+            gates[pass_id].pop(key, None)
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
         return gates[pass_id]
 
@@ -23174,12 +23206,22 @@ class LoopSupervisor:
         The command runs in the workspace as the agent user with its scrubbed
         environment (`deferral_poll.run_poll`, the seam `_gate_runner`), for
         at most `min(iteration_timeout_s, the job's remaining time)`. The
-        record is `running` while it does, and `passed` (exit 0) or `failed`
-        (anything else, a timeout included: `exitStatus` null) when it ends,
-        with the matching event. An abort ends it like an iteration: the
-        command is killed, nothing is recorded as an outcome and the record
-        stays `running`, so the resumed run runs the gate again. It is no
-        iteration and no cure pass: no counter moves.
+        record is `running` while it does, and `passed` (exit 0) when it
+        ends well, with the matching event. Anything else (a timeout
+        included: `exitStatus` null) is a failure, with `pre_review_gate.
+        failed`: the FIRST failure of a pass inserts ONE repair task
+        (`_insert_gate_repair_task`, no review cure) and leaves the record
+        open in `repair`, still holding the confirmation. Once the worker
+        completes that task the engine reruns the gate in place of verify,
+        in either mode (`_decide_gate_repair`): exit 0 validates the task
+        and passes the pass; anything else completes it with the failure in
+        its notes, inserts and parks nothing, and ends the record `failed`,
+        releasing the hold -- the confirmation review's prompt then carries
+        the failure (`_pre_review_gate_failed_context`). An abort ends a run
+        like an iteration: the command is killed, nothing is recorded as an
+        outcome and the record stays `running`, so the resumed run runs the
+        gate (or the rerun) again. It is no iteration and no cure pass: no
+        counter moves.
 
         Only a pass whose surviving cures and replacements have ALL settled
         is run. A cure that ends `failed` with nothing to replace it never
@@ -23190,6 +23232,19 @@ class LoopSupervisor:
         pass_id = self._pre_review_gate_due()
         if pass_id is None:
             return False
+        entry = self._pre_review_gate_record(pass_id)
+        repair_id = entry.get("repairTaskId")
+        repair = (self._gate_repair_task(str(repair_id))
+                  if repair_id else None)
+        if repair_id and (repair is None or repair.get("status") not in (
+                "completed", "awaiting-validation")):
+            # the repair task was skipped, failed or replaced: it can no
+            # longer be done, so there is nothing to rerun against. The
+            # episode ends on the first run's failure, which the record
+            # still holds, and the pass carries on to its confirmation.
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_FAILED)
+            return True
         entry = self._set_pre_review_gate(
             pass_id, state=pre_review_gate.STATE_RUNNING)
         bound = max(0.0, min(float(self.cfg.iteration_timeout_s),
@@ -23226,19 +23281,121 @@ class LoopSupervisor:
                  "timedOut": bool(result.timed_out)}
         if entry.get("planPhase") is not None:
             ended["planPhase"] = entry["planPhase"]
-        if result.exit_code == 0 and not result.timed_out:
+        passed = result.exit_code == 0 and not result.timed_out
+        if repair_id:
+            # the engine's own rerun decides the repair task, in place of
+            # verify and in either mode: exit 0 validates it, anything else
+            # completes it with the failure in its notes, no retry
+            ended["repairTaskId"] = str(repair_id)
+            ended["rerun"] = True
+            self._decide_gate_repair(str(repair_id), passed=passed,
+                                     result=result, tail=tail)
+        if passed:
             self._set_pre_review_gate(
                 pass_id, state=pre_review_gate.STATE_PASSED, exitStatus=0,
-                timedOut=False)
+                timedOut=False, drop=("outputTail",))
             self.run.emit(pre_review_gate.EVENT_PASSED, **ended)
-        else:
+        elif repair_id:
+            # a failed rerun inserts nothing and parks nothing: the hold is
+            # released and the confirmation review is told
             self._set_pre_review_gate(
                 pass_id, state=pre_review_gate.STATE_FAILED,
                 exitStatus=result.exit_code, timedOut=bool(result.timed_out),
                 outputTail=tail)
             self.run.emit(pre_review_gate.EVENT_FAILED, outputTail=tail,
                           **ended)
+        else:
+            # the first failure of the pass: one repair task, checked by the
+            # rerun of the gate. The task lands before the record names it,
+            # so a run stopped between the two finds the task and reuses it.
+            repair_id = self._insert_gate_repair_task(
+                pass_id, entry, result, tail)
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_REPAIR,
+                repairTaskId=repair_id, exitStatus=result.exit_code,
+                timedOut=bool(result.timed_out), outputTail=tail)
+            self.run.emit(pre_review_gate.EVENT_FAILED, outputTail=tail,
+                          repairTaskId=repair_id, **ended)
         return True
+
+    def _pre_review_gate_record(self, pass_id: str) -> dict:
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY) or {}
+        return dict(gates.get(pass_id) or {})
+
+    def _gate_repair_task(self, task_id: str) -> dict | None:
+        return next((t for t in self.run.read_tasks().get("tasks") or []
+                     if isinstance(t, dict) and str(t.get("id")) == task_id),
+                    None)
+
+    def _insert_gate_repair_task(self, pass_id: str, entry: dict, result,
+                                 tail: str) -> str:
+        """PRD v0.43 A.3: append the pass's ONE repair task (`pre_review_
+        gate.repair_task`) to the plan and return its id. It is no review
+        cure: no lineage entry, no cure pass charged, no counter moved. On a
+        phased plan it joins the phase the pass belongs to (the last phase
+        for a final or peer-gate pass). An id already in the plan is
+        reused, so a resumed run never inserts a second one."""
+        data = self.run.read_tasks()
+        tasks = data.setdefault("tasks", [])
+        rid = f"{pre_review_gate.REPAIR_ID_PREFIX}{pass_id}"
+        if any(isinstance(t, dict) and str(t.get("id")) == rid
+               for t in tasks):
+            return rid
+        phase = None
+        if state.plan_phase_ids(data):
+            phase = entry.get("planPhase") or state.last_phase_id(data)
+        tasks.append(pre_review_gate.repair_task(
+            pass_id, cmd=str(self.cfg.pre_review_gate_cmd),
+            exit_status=result.exit_code, timed_out=bool(result.timed_out),
+            output_tail=tail, phase=phase))
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+        return rid
+
+    def _decide_gate_repair(self, task_id: str, *, passed: bool, result,
+                            tail: str) -> None:
+        """PRD v0.43 A.3: the rerun's verdict on the repair task, the
+        engine-only transition `transitions.ENGINE_GATE_RERUN_EXITS`: exit 0
+        validates it; anything else completes it with the failure in its
+        notes and no validation retry (the vigilant `awaiting-validation`
+        claim is never verified)."""
+        data = self.run.read_tasks()
+        t = next((x for x in data.get("tasks") or []
+                  if isinstance(x, dict) and str(x.get("id")) == task_id),
+                 None)
+        if t is None:
+            return
+        target = "validated" if passed else "completed"
+        if not transitions.is_legal_task_status_transition(
+                t.get("status", "pending"), target, self.cfg.vigilant,
+                gate_rerun=True):
+            return
+        t["status"] = target
+        if not passed:
+            note = pre_review_gate.repair_note(
+                result.exit_code, bool(result.timed_out), tail)
+            t["notes"] = (f"{t['notes']}\n{note}"
+                          if isinstance(t.get("notes"), str) and t["notes"]
+                          else note)
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+
+    def _pre_review_gate_failed_context(self) -> str:
+        """PRD v0.43 A.3: the `## Pre-review gate failed` section of the
+        confirmation review's prompt -- the exit status and the last 4,000
+        characters of the output of the gate's last run -- when the newest
+        gate record of the scope under review (the phase of a phase-scoped
+        review or peer gate, else the final scope) ended `failed`. Built from
+        `status.json`, so a resumed run builds the same text. Empty with no
+        `pre_review_gate_cmd` and for every scope with no failed record."""
+        if not self.cfg.pre_review_gate_cmd:
+            return ""
+        scope = self._phase_review_scope
+        entry = pre_review_gate.failed_for_review(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach(),
+            plan_phase=scope["planPhase"] if scope else None)
+        return pre_review_gate.review_section(entry) if entry else ""
 
     async def _reverify_pending_form_remedies(self) -> bool:
         """PRD v0.43 A.7 requirement 1: run every pending form
@@ -25691,6 +25848,7 @@ class LoopSupervisor:
                 self._duplicate_petitions_review_context() +
                 self._petition_adjudications_tamper_context() +
                 self._confirmation_review_context() +
+                self._pre_review_gate_failed_context() +
                 self._phase_review_context() +
                 self._earlier_phase_reviews_context())
 
@@ -26468,7 +26626,10 @@ class LoopSupervisor:
         """
         changed = False
         for t in tasks_data.get("tasks", []):
-            if t.get("status") == "completed":
+            # a gate repair task rests at `completed` when the engine's
+            # rerun of the gate did not pass: it is never verified
+            if (t.get("status") == "completed"
+                    and not pre_review_gate.is_repair_task(t)):
                 t["status"] = "awaiting-validation"
                 changed = True
         if changed:

@@ -38,6 +38,7 @@ from tests.conftest import scripted_supervisor
 
 CMD = "make strict-gate"
 CURE = "cure-01-01"
+REPAIR = "gate-repair-a1-final-1"
 KEY = pre_review_gate.STATUS_KEY
 
 _supervisor = scripted_supervisor(
@@ -108,6 +109,7 @@ class World:
                  vigilant=False, cmd=CMD, gate_results=None, on_call=None,
                  status=None, **cfg):
         self.trace: list[str] = []
+        self.prompts: list[str] = []
         self.tmp = tmp_path
         ws = tmp_path / "workspace"
         _init_workspace(ws)
@@ -179,6 +181,7 @@ class World:
         return _ok(reply)
 
     def _review(self, sup, prompt=""):
+        self.prompts.append(prompt)
         self.trace.append("phase-review" if "## Phase review" in prompt
                           else "review")
         return _ok({"verdict": "verified", "reason": "fine"})
@@ -352,18 +355,25 @@ def test_the_gate_runs_before_the_reopened_sweep_of_a_phase(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_a_failing_gate_reports_its_exit_status_and_releases_the_hold(tmp_path):
+def test_a_failing_gate_reports_its_exit_status_and_repairs_before_releasing_the_hold(
+        tmp_path):
+    """Replaces the 030 pin `test_a_failing_gate_reports_its_exit_status_and_
+    releases_the_hold`: the first failure of a pass now inserts a repair task,
+    and the hold is released by the rerun's failure, not by the first run."""
     w = World(tmp_path, [_cure(), _sweep()], gates=_record(),
               gate_results=[(3, "lint: 2 findings\n")])
 
     outcome = w.run()
 
     assert outcome == ("advance", "review", "verdict_ready")
-    assert w.trace[:2] == [f"work:{CURE}", "gate"]
+    assert w.trace[:4] == [f"work:{CURE}", "gate", f"work:{REPAIR}", "gate"]
     assert "work:sw" in w.trace, "the pass carries on"
-    failed = _only(w.events("pre_review_gate.failed"))
-    assert (failed["exitStatus"], failed["timedOut"]) == (3, False)
-    assert "lint: 2 findings" in failed["outputTail"]
+    first, rerun = w.events("pre_review_gate.failed")
+    for ev in (first, rerun):
+        assert (ev["exitStatus"], ev["timedOut"]) == (3, False)
+        assert "lint: 2 findings" in ev["outputTail"]
+    assert first["repairTaskId"] == REPAIR and "rerun" not in first
+    assert rerun["rerun"] is True
     assert w.events("pre_review_gate.passed") == []
     record = w.gates()["a1-final-1"]
     assert record["state"] == "failed" and record["exitStatus"] == 3
@@ -376,8 +386,10 @@ def test_a_timed_out_gate_is_a_failure_without_an_exit_status(tmp_path):
 
     w.run()
 
-    failed = _only(w.events("pre_review_gate.failed"))
-    assert failed["exitStatus"] is None and failed["timedOut"] is True
+    failures = w.events("pre_review_gate.failed")
+    assert len(failures) == 2, "the first run and the rerun"
+    for failed in failures:
+        assert failed["exitStatus"] is None and failed["timedOut"] is True
     assert w.gates()["a1-final-1"]["timedOut"] is True
     assert w.events("pre_review_gate.passed") == []
 
@@ -418,6 +430,9 @@ def test_the_gate_charges_no_cure_pass_and_leaves_the_lineage_alone(
               gate_results=results, status=dict(counters))
     lineage_before = state.read_cure_lineage(w.sup.run.root)
     plan_before = [t["id"] for t in w.sup.run.read_tasks()["tasks"]]
+    failing = results[0][0] != 0
+    # a failing first run adds exactly the one repair task, nothing else
+    expected = plan_before + ([REPAIR] if failing else [])
 
     w.run()
 
@@ -425,8 +440,202 @@ def test_the_gate_charges_no_cure_pass_and_leaves_the_lineage_alone(
     assert status["curePasses"] == counters["curePasses"]
     assert status["gateCurePasses"] == counters["gateCurePasses"]
     assert state.read_cure_lineage(w.sup.run.root) == lineage_before
-    assert [t["id"] for t in w.sup.run.read_tasks()["tasks"]] == plan_before
+    assert [t["id"] for t in w.sup.run.read_tasks()["tasks"]] == expected
     assert w.sup.iterations_used == w.sup.runner.calls.get("worker", 0)
+
+
+# ---------------------------------------------------------------------------
+# the repair task and the engine's rerun (PRD v0.43 A.3 requirement 5 and 6)
+# ---------------------------------------------------------------------------
+
+BIG = "".join(f"line {i:04d} of the gate output\n" for i in range(400))
+
+
+def _confirm(w):
+    """Dispatch the final confirmation review and return its prompt."""
+    w.prompts.clear()
+    asyncio.run(asyncio.wait_for(w.sup._step_review(), 60))
+    (prompt,) = w.prompts[-1:]
+    return prompt
+
+
+@pytest.mark.parametrize("vigilant", [False, True], ids=["plain", "vigilant"])
+def test_a_failed_gate_inserts_one_repair_task_and_the_rerun_validates_it(
+        tmp_path, vigilant):
+    cure_done = "validated" if vigilant else "completed"
+    w = World(tmp_path, [_cure(status=cure_done), _sweep()], gates=_record(),
+              vigilant=vigilant, gate_results=[(2, BIG), (0, "all green")])
+    counters = {"curePasses": {"1": 1}, "gateCurePasses": {"1": 1}}
+    w.sup.run.update_status(**counters)
+    lineage_before = state.read_cure_lineage(w.sup.run.root)
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    # the gate, the repair worker, the gate again -- and only then the sweep
+    assert w.trace[:4] == ["gate", f"work:{REPAIR}", "gate", "work:sw"]
+    assert not any(t == f"verify:{REPAIR}" for t in w.trace), "no verify"
+    repair = w.tasks()[REPAIR]
+    assert repair["status"] == "validated"
+    assert "origin" not in repair and repair["dependsOn"] == []
+    description = repair["description"]
+    assert CMD in description and "exit status 2" in description
+    assert BIG[-pre_review_gate.OUTPUT_TAIL_CHARS:] in description
+    assert BIG[:200] not in description, "only the last 4,000 characters"
+    record = w.gates()["a1-final-1"]
+    assert record["state"] == "passed" and record["exitStatus"] == 0
+    assert "outputTail" not in record
+    first = _only(w.events("pre_review_gate.failed"))
+    assert first["exitStatus"] == 2 and first["repairTaskId"] == REPAIR
+    passed = _only(w.events("pre_review_gate.passed"))
+    assert passed["rerun"] is True and passed["exitStatus"] == 0
+    # not a review cure: nothing charged, the lineage and counters stand
+    status = w.sup.run.read_status()
+    assert status["curePasses"] == counters["curePasses"]
+    assert status["gateCurePasses"] == counters["gateCurePasses"]
+    assert state.read_cure_lineage(w.sup.run.root) == lineage_before
+    assert len(w.gate.calls) == 2
+
+
+def test_a_persistent_failure_with_vigilant_hats_repairs_once_and_tells_the_confirmation(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="validated"), _sweep()],
+              gates=_record(), vigilant=True, gate_results=[(2, BIG)])
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    # one repair, checked by the rerun: no verify of it, no retry, no second
+    assert w.trace.count(f"work:{REPAIR}") == 1
+    assert [t for t in w.trace if t.startswith("verify:")] == ["verify:sw"]
+    assert len(w.gate.calls) == 2, "the first run and one rerun"
+    repairs = [t for t in w.tasks() if t.startswith("gate-repair-")]
+    assert repairs == [REPAIR]
+    repair = w.tasks()[REPAIR]
+    assert repair["status"] == "completed", "completed, not validated"
+    assert repair.get("validationAttempts", 0) == 0
+    assert "validationNotes" not in repair
+    assert "exit status 2" in repair["notes"]
+    assert BIG[-200:] in repair["notes"]
+    record = w.gates()["a1-final-1"]
+    assert record["state"] == "failed" and record["exitStatus"] == 2
+    assert len(w.events("pre_review_gate.failed")) == 2
+
+    prompt = _confirm(w)
+
+    section = prompt[prompt.index("## Pre-review gate failed"):]
+    assert "exit status 2" in section
+    assert BIG[-pre_review_gate.OUTPUT_TAIL_CHARS:] in section
+    assert BIG[:200] not in section
+    assert w.trace.count("review") == 1
+    assert len(w.gate.calls) == 2, "the confirmation runs no third gate"
+
+
+def test_a_passed_gate_leaves_the_confirmation_prompt_without_the_section(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="completed")], gates=_record(),
+              gate_results=[(2, BIG), (0, "ok")])
+    w.run()
+
+    assert "## Pre-review gate failed" not in _confirm(w)
+
+
+def test_the_hold_stays_while_the_repair_is_open_and_a_phase_review_follows_the_rerun(
+        tmp_path):
+    tasks = [_cure(status="completed", phase="one"),
+             _sweep(phase="one"),
+             {"id": "002", "title": "later", "phase": "two",
+              "status": "pending", "successCriteria": "later holds",
+              "dependsOn": []}]
+    w = World(tmp_path, tasks, gates=_phase_record(), phased=True,
+              gate_results=[(5, BIG)])
+
+    w.run()
+
+    repair_id = "gate-repair-a1-one-1"
+    assert w.trace[:5] == ["gate", f"work:{repair_id}", "gate", "work:sw",
+                           "phase-review"]
+    assert w.tasks()[repair_id]["phase"] == "one", "the phase it repairs for"
+    prompt = w.prompts[0]
+    assert "## Phase review" in prompt
+    assert "## Pre-review gate failed" in prompt
+    assert "exit status 5" in prompt
+    assert BIG[-pre_review_gate.OUTPUT_TAIL_CHARS:] in prompt
+
+
+def test_a_repair_task_the_worker_cannot_do_ends_the_episode_on_the_first_failure(
+        tmp_path):
+    w = World(tmp_path, [_cure(status="completed"), _sweep()],
+              gates=_record(), gate_results=[(4, "boom")])
+    w.worker_script[REPAIR] = [lambda sup: _skip_claimed(sup, REPAIR)]
+
+    outcome = w.run()
+
+    assert outcome == ("advance", "review", "verdict_ready")
+    assert len(w.gate.calls) == 1, "nothing to rerun against"
+    assert len([t for t in w.tasks() if t.startswith("gate-repair-")]) == 1
+    record = w.gates()["a1-final-1"]
+    assert record["state"] == "failed" and record["exitStatus"] == 4
+    assert "boom" in record["outputTail"]
+    assert "work:sw" in w.trace, "the hold is released, nothing is parked"
+    assert "## Pre-review gate failed" in _confirm(w)
+
+
+def _skip_claimed(sup, tid):
+    doc = sup.run.read_tasks()
+    for t in doc["tasks"]:
+        if t["id"] == tid:
+            t["status"] = "skipped"
+    sup.run.write_tasks(doc)
+    return {"verdict": "no_verdict"}
+
+
+def test_a_run_stopped_inside_the_rerun_runs_the_rerun_again_without_a_second_repair(
+        tmp_path):
+    repair = {"id": REPAIR, "title": "repair", "status": "completed",
+              "successCriteria": "the gate exits 0", "dependsOn": [],
+              "gateRepairFor": "a1-final-1"}
+    w = World(tmp_path, [_cure(status="completed"), repair, _sweep()],
+              gates=_record(state="running", repairTaskId=REPAIR,
+                            exitStatus=2, outputTail="old"),
+              gate_results=[(0, "fixed")])
+
+    w.run()
+
+    assert len(w.gate.calls) == 1
+    assert [t for t in w.tasks() if t.startswith("gate-repair-")] == [REPAIR]
+    assert w.tasks()[REPAIR]["status"] == "validated"
+    assert w.gates()["a1-final-1"]["state"] == "passed"
+    assert w.trace[:2] == ["gate", "work:sw"]
+
+
+def test_a_stop_between_the_repair_insert_and_the_record_reuses_the_repair_task(
+        tmp_path):
+    repair = {"id": REPAIR, "title": "repair", "status": "pending",
+              "successCriteria": "the gate exits 0", "dependsOn": [],
+              "gateRepairFor": "a1-final-1"}
+    w = World(tmp_path, [_cure(status="completed"), repair],
+              gates=_record(state="running"), gate_results=[(2, "bad")])
+
+    w.run()
+
+    assert [t for t in w.tasks() if t.startswith("gate-repair-")] == [REPAIR]
+    assert w.gates()["a1-final-1"]["repairTaskId"] == REPAIR
+
+
+def test_a_repair_in_flight_holds_the_confirmation_and_the_sweep_across_a_restart(
+        tmp_path):
+    repair = {"id": REPAIR, "title": "repair", "status": "in-progress",
+              "successCriteria": "the gate exits 0", "dependsOn": [],
+              "gateRepairFor": "a1-final-1"}
+    w = World(tmp_path, [_cure(status="completed"), repair, _sweep()],
+              gates=_record(state="repair", repairTaskId=REPAIR,
+                            exitStatus=2, outputTail="old"),
+              gate_results=[(0, "fixed")])
+
+    w.run()
+
+    assert w.trace[:3] == [f"work:{REPAIR}", "gate", "work:sw"]
 
 
 # ---------------------------------------------------------------------------
@@ -520,12 +729,18 @@ def test_the_gate_output_is_redacted_before_it_is_cut_and_recorded(
 
     w.run()
 
-    failed = _only(w.events("pre_review_gate.failed"))
+    failures = w.events("pre_review_gate.failed")
+    assert len(failures) == 2, "the first run and the rerun"
     record = w.gates()["a1-final-1"]
-    for text in (failed["outputTail"], record["outputTail"]):
+    repair = w.tasks()[REPAIR]
+    for text in ([f["outputTail"] for f in failures]
+                 + [record["outputTail"]]):
         assert secret not in text and secret[:12] not in text
         assert len(text) <= pre_review_gate.OUTPUT_TAIL_CHARS
         assert text.endswith("y\n")
+    for text in (repair["description"], repair["notes"]):
+        assert secret not in text and secret[:12] not in text
+        assert "y" * 3990 in text
     whole = json.dumps(w.sup.run.read_status()) + (
         w.sup.run.root / "events.jsonl").read_text()
     assert secret not in whole

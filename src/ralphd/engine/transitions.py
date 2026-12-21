@@ -1417,6 +1417,18 @@ ENGINE_FORM_REVERIFY_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
+# PRD v0.43 A.3: the exits the ENGINE takes for a gate repair task
+# (`pre_review_gate.repair_task`) when its own rerun of the gate decides it,
+# in place of verify and in either mode: `validated` on exit 0, `completed`
+# (with the failure in the task's notes) otherwise. Like the exits above they
+# are not in `TASK_STATUS_TABLE`: a hat's own report of the move stays
+# refused.
+ENGINE_GATE_RERUN_EXITS: dict[str, tuple[str, ...]] = {
+    "completed": ("validated",),
+    "awaiting-validation": ("validated", "completed"),
+}
+
+
 # v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
 # path back to `pending` out of these two statuses. It is deliberately not an
 # edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
@@ -1456,7 +1468,8 @@ def legal_next_task_statuses(status: str, vigilant: bool) -> tuple[str, ...]:
 def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
                                     *, operator_ruling: bool = False,
                                     engine_supersession: bool = False,
-                                    form_reverify: bool = False) -> bool:
+                                    form_reverify: bool = False,
+                                    gate_rerun: bool = False) -> bool:
     """True iff moving a task from `current` to `target` is legal in this
     variant. A no-op (`current == target`) is always legal -- it is not a
     move at all, and a hat re-stating the status it already holds is not a
@@ -1473,7 +1486,11 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
     `form_reverify` (PRD v0.43 A.7): True only for the engine's own verdict on
     a task with a pending form re-verification (`ENGINE_FORM_REVERIFY_EXITS`:
     `petitioned -> validated` on a pass, `petitioned -> failed` on a
-    rejection). A hat report never sets it."""
+    rejection). A hat report never sets it.
+
+    `gate_rerun` (PRD v0.43 A.3): True only for the engine's own verdict on a
+    gate repair task after its rerun of the gate (`ENGINE_GATE_RERUN_EXITS`).
+    A hat report never sets it."""
     if current == target:
         return True
     if operator_ruling and target in OPERATOR_TASK_STATUS_EXITS.get(current, ()):
@@ -1483,6 +1500,8 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
         return True
     if (form_reverify
             and target in ENGINE_FORM_REVERIFY_EXITS.get(current, ())):
+        return True
+    if gate_rerun and target in ENGINE_GATE_RERUN_EXITS.get(current, ()):
         return True
     return target in legal_next_task_statuses(current, vigilant)
 
