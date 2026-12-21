@@ -115,6 +115,11 @@ def test_golden_scalar_json_documents(hub):
     assert render(session, " 1.5e3 ") == (
         '<pre class="artifact-preview-json json-tree"><span class="json-row">'
         '<span class="json-number">1500</span></span></pre>')
+    assert render(session, "[1e400, -1e400]") == (
+        '<pre class="artifact-preview-json json-tree"><span class="json-row">[</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-number">Infinity</span>,</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-number">-Infinity</span></span>'
+        '<span class="json-row">]</span></pre>')
 
 
 def test_golden_invalid_json_stays_raw(hub):

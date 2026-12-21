@@ -1654,7 +1654,11 @@ function jsonTreeLines(root) {
     const value = w[1], depth = w[2];
     if (value === null) { line.parts.push(["null", "null"]); continue; }
     if (typeof value === "string") { line.parts.push(["string", JSON.stringify(value)]); continue; }
-    if (typeof value === "number") { line.parts.push(["number", JSON.stringify(value)]); continue; }
+    // an out-of-range literal (`1e400`) parses to +-Infinity, which JSON.stringify would print as null
+    if (typeof value === "number") {
+      line.parts.push(["number", Number.isFinite(value) ? JSON.stringify(value) : String(value)]);
+      continue;
+    }
     if (typeof value === "boolean") { line.parts.push(["bool", String(value)]); continue; }
     const isArray = Array.isArray(value);
     const keys = isArray ? null : Object.keys(value);
