@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -648,6 +649,9 @@ class LoopSupervisor:
         # this process performs, atomically, rather than prompt advice the
         # hat may or may not follow.
         self._review_tool_broker: hat_tools.SteerToolBroker | None = None
+        # PRD v0.43 A.2: the probe attempt id of the review dispatch in
+        # flight (or the last one run); persisted in `<artifacts>/review-probes/latest`.
+        self._review_probe_attempt: str | None = None
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -17124,6 +17128,7 @@ class LoopSupervisor:
         broker.place()
         self._review_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
+        self._begin_review_probe_attempt()
         extra = self._review_extra_context()
         if retry_wording:
             # #300: a judge retry appends the bounded-budget wording and runs
@@ -17142,6 +17147,7 @@ class LoopSupervisor:
                 tier=state.run_level_verify_tier())
         finally:
             self._judge_retry_step_down = False
+            self._review_probe_attempt = None
             serving.cancel()
             try:
                 await serving
@@ -17149,6 +17155,64 @@ class LoopSupervisor:
                 pass
             broker.serve_once()
             self._review_tool_broker = None
+
+    def _begin_review_probe_attempt(self) -> str:
+        """PRD v0.43 A.2: a fresh attempt id for the review dispatch about to
+        run, never reused (random, and checked against the probe directories
+        already on disk), so an interrupted iteration whose slot is reused
+        cannot leave a crashed attempt's files where the next one's verdict
+        would be read. Persisted as the one-line file
+        `<artifacts>/review-probes/latest` -- the attempt whose findings
+        sidecar the engine then reads is the latest one dispatched, and that
+        survives a restart. Neither a status key nor an event is added: the
+        unchanged-run guards pin both for a run with no phases. Its directory
+        is created here."""
+        base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
+        while True:
+            attempt = secrets.token_hex(6)
+            if not (base / attempt).exists():
+                break
+        try:
+            (base / attempt).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._review_probe_attempt = attempt
+        try:
+            state.atomic_write(base / state.REVIEW_PROBES_LATEST_FILE,
+                               attempt + "\n")
+        except OSError:
+            pass
+        return attempt
+
+    def _accepted_review_probe_attempt(self) -> str | None:
+        """The attempt id of the review dispatch whose verdict the engine is
+        acting on: the latest one dispatched, read from the `latest` file so
+        it holds across a restart."""
+        path = (self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
+                / state.REVIEW_PROBES_LATEST_FILE)
+        try:
+            attempt = path.read_text().strip()
+        except OSError:
+            return None
+        return attempt or None
+
+    def _review_probe_dir_context(self) -> str:
+        """PRD v0.43 A.2: the `## Reviewer probes` section of a review
+        dispatch's prompt -- the probe directory of THIS attempt. Empty
+        outside a dispatch."""
+        attempt = self._review_probe_attempt
+        if not attempt:
+            return ""
+        directory = state.review_probe_attempt_dir(
+            self.run.artifacts_dir, attempt)
+        return (
+            "\n## Reviewer probes\n\n"
+            f"- Probe directory for this review: `{directory}/`\n"
+            "- For each blocking, curable finding you proved with a probe "
+            "test, copy that test into `<probe directory>/<n>/`, where `<n>` "
+            "is the finding's 1-based position in the `findings` list you "
+            "write to `review-findings.json`. Copy the file as it ran; do "
+            "not write one for a finding you did not probe.\n")
 
     def _review_unjudged_at_budget_end(self, approach: int) -> tuple:
         """Requirement A (#72): budget/wall clock ran out while review
@@ -17761,6 +17825,12 @@ class LoopSupervisor:
             "reason": (payload or {}).get("reason"),
             "iteration": iteration,
             "startHead": start_head, "headReviewed": head_reviewed}
+        if judge != "verdict_gate":
+            # PRD v0.43 A.2: the review attempt whose verdict this record
+            # holds; a cure taken from a park after a restart reads it back.
+            attempt = self._accepted_review_probe_attempt()
+            if attempt:
+                record["probeAttempt"] = attempt
         atomic_write_json(d / f"{stem}.json", record, any_depth=True)
         (d / f"{stem}.md").write_text(md_text)
         rel = Path("artifacts") / "phase-reviews"
@@ -18058,10 +18128,15 @@ class LoopSupervisor:
         count. The phase is due again once its cure tasks are terminal, and
         that re-review is a confirmation review of this phase's pass."""
         approach = self._approach
+        cured = self._unwaived(blocking)
+        probe_attempt, probe_positions = (
+            self._phase_record_probe_info(pid, cured) if judge == "review"
+            else (None, None))
         inserted = state.insert_cure_tasks(
-            self.run, approach, self._unwaived(blocking),
+            self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(), phase=pid,
-            pre_cure_repo_heads=self._pre_cure_repo_heads())
+            pre_cure_repo_heads=self._pre_cure_repo_heads(),
+            probe_attempt=probe_attempt, probe_positions=probe_positions)
         key = "curePasses" if judge == "review" else "gateCurePasses"
         status = self.run.read_status()
         counter = dict(status.get(key) or {})
@@ -18293,6 +18368,38 @@ class LoopSupervisor:
             return [f for f in record.get("findings") or []
                     if isinstance(f, dict) and f.get("severity") == "blocking"]
         return []
+
+    def _latest_phase_record(self, pid: str, judge: str) -> dict | None:
+        """The parsed latest `artifacts/phase-reviews/<phase>-r<round>-
+        <judge>.json` record of phase `pid`, or `None`."""
+        data = self.run.read_tasks()
+        phase = state.phase_entry(data, pid) or {}
+        suffix = f"-{judge}.json"
+        for rel in reversed(phase.get("records") or []):
+            if not str(rel).endswith(suffix):
+                continue
+            try:
+                record = json.loads((self.run.root / rel).read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict):
+                return record
+        return None
+
+    def _phase_record_probe_info(
+            self, pid: str, cured: list[dict]
+    ) -> tuple[str | None, list[int | None] | None]:
+        """PRD v0.43 A.2: `(attempt, positions)` for the findings `cured` of
+        phase `pid`'s latest review record: the review attempt that produced
+        the record's verdict (`probeAttempt`, written beside the findings so a
+        park resumed after a restart still has it) and each finding's 1-based
+        position in the record's full findings list. `(None, None)` when
+        there is no such record or it names no attempt."""
+        record = self._latest_phase_record(pid, "review")
+        if record is None or not isinstance(record.get("probeAttempt"), str):
+            return None, None
+        full = [f for f in record.get("findings") or []]
+        return record["probeAttempt"], state.finding_positions(full, cured)
 
     def _phase_parked_round(self, pid: str) -> int:
         data = self.run.read_tasks()
@@ -19533,10 +19640,13 @@ class LoopSupervisor:
         """
         findings_list = self._review_findings() or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
+        cured = self._unwaived(blocking)
         inserted = state.insert_cure_tasks(
-            self.run, approach, self._unwaived(blocking),
+            self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(),
-            pre_cure_repo_heads=self._pre_cure_repo_heads())
+            pre_cure_repo_heads=self._pre_cure_repo_heads(),
+            probe_attempt=self._accepted_review_probe_attempt(),
+            probe_positions=state.finding_positions(findings_list, cured))
         status = self.run.read_status()
         cure_passes = dict(status.get("curePasses") or {})
         new_count = self._cure_passes_for_approach(approach) + 1
@@ -21701,6 +21811,8 @@ class LoopSupervisor:
         as `cure.criteria_carried` once the insert is accepted. Writes
         nothing itself."""
         tasks = self.run.read_tasks().get("tasks") or []
+        # PRD v0.43 A.2: a replacement of a cure also inherits its probes.
+        state.carry_review_probes(tasks, task)
         return state.carry_cure_criteria(
             self.run.root, tasks, task, **self._cure_criteria_kwargs())
 
@@ -24505,7 +24617,8 @@ class LoopSupervisor:
                 self._petition_adjudications_tamper_context() +
                 self._confirmation_review_context() +
                 self._phase_review_context() +
-                self._earlier_phase_reviews_context())
+                self._earlier_phase_reviews_context() +
+                self._review_probe_dir_context())
 
     @staticmethod
     def _verify_no_verdict(result: IterationResult) -> str:

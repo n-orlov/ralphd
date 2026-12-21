@@ -554,6 +554,7 @@
     "tests/component/engine/test_resume_by_state.py": 25.66,
     "tests/component/engine/test_resume_state_event.py": 10.45,
     "tests/component/engine/test_retry_now.py": 1.86,
+    "tests/component/engine/test_review_probes.py": 1.5,
     "tests/component/engine/test_route_inventory.py": 0.73,
     "tests/component/engine/test_router_call_link.py": 0.22,
     "tests/component/engine/test_router_calls_surface.py": 0.61,
@@ -1631,7 +1632,7 @@
     {
      "id": "component-01",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 233.2,
      "modules": [
       "tests/component/cli/test_cli_config.py",
       "tests/component/cli/test_cli_resume.py",
@@ -1642,6 +1643,7 @@
       "tests/component/docs/test_wheelhouse.py",
       "tests/component/engine/test_event_wait.py",
       "tests/component/engine/test_plan_ingestion_rejection.py",
+      "tests/component/engine/test_review_probes.py",
       "tests/component/engine/test_self_heal_stagnation_graph.py",
       "tests/component/engine/test_terminal_sibling_reap.py",
       "tests/component/engine/test_unconsumed_steering_live.py",

@@ -1,0 +1,380 @@
+"""PRD v0.43 A.2 (probe directory and cure description): every review dispatch
+gets a fresh, never-reused attempt id and its probe directory
+`<artifacts>/review-probes/<attempt>/`; review copies the probe that proves
+finding `n` into `<dir>/<n>/`, `n` being the finding's 1-based position in
+the findings list it wrote. The engine keeps the accepted attempt and each
+finding's original position through filtering, phase records and input
+parks, and a cure built from finding `n` lists that directory's regular
+files under `### Reviewer probes` (a replacement inheriting them).
+
+Driven with fake hats and a real `LoopSupervisor`; nothing sleeps."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+from ralphd.engine import findings, state
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import atomic_write_json
+from tests.component.judges.test_phase_gate_cure import (
+    _seeded_sup, _two_findings)
+from tests.conftest import supervisor_factory
+
+_supervisor = supervisor_factory(
+    run_id="review-probes", cfg_defaults=False, status={"state": "running"},
+    prd="# fixture PRD\n\nDo the thing.\n", max_approaches=3,
+    operator_input_needed_pause=False)
+
+HEADING = "### Reviewer probes"
+
+
+def _bounded(coro, timeout: float = 30.0):
+    return asyncio.run(asyncio.wait_for(coro, timeout))
+
+
+def _result(text: str) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = text
+    r.duration_s = 5.0
+    r.usage = {"input": 10, "output": 5, "totalTokens": 15}
+    return r
+
+
+def _crashed() -> IterationResult:
+    r = IterationResult(exit_code=None)
+    r.interrupted = True
+    r.duration_s = 5.0
+    r.final_text = "partial output before the engine cut this attempt short"
+    r.usage = {"input": 3, "output": 1, "totalTokens": 4}
+    return r
+
+
+def _finding(severity: str, clause: str, curable: bool = True) -> dict:
+    out = {"severity": severity, "curable": curable, "clause": clause,
+           "evidence": f"{clause} fails"}
+    if severity == "blocking" and curable:
+        out["cured_when"] = f"{clause} holds"
+    return out
+
+
+_NO_DIRECTORY = Path("/nonexistent-probe-directory-the-prompt-did-not-render")
+
+
+def _probe_dir(prompt: str) -> Path:
+    """The probe directory the review prompt renders. A prompt that renders
+    none yields an unwritable stand-in: an assertion raised inside a fake hat
+    would be retried as an infrastructure fault, so the miss shows up as the
+    tests' own assertions instead."""
+    found = re.findall(r"Probe directory for this review: `([^`]+)/`", prompt)
+    return Path(found[0]) if len(found) == 1 else _NO_DIRECTORY
+
+
+def _drop(directory: Path, position: int, name: str, text: str = "x") -> Path:
+    path = directory / str(position) / name
+    if directory == _NO_DIRECTORY:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def _review_run(tmp_path, items, probes, *, attempts=None):
+    """A supervisor whose review rejects with `items`, first copying
+    `probes` -- `{position: [file name, ...]}` -- into its prompt's probe
+    directory. `attempts` collects the directories it was given."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        if attempts is not None:
+            attempts.append(directory)
+        for position, names in probes.items():
+            for name in names:
+                _drop(directory, position, name)
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    return sup
+
+
+def _cures(sup) -> list[dict]:
+    return [t for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"]
+
+
+def _listed(task: dict) -> list[str]:
+    """The paths a cure's description lists under the probes heading."""
+    description = task.get("description") or ""
+    if HEADING not in description:
+        return []
+    block = description.split(HEADING, 1)[1]
+    return [line[2:] for line in block.splitlines() if line.startswith("- ")]
+
+
+# -- the probe directory -------------------------------------------------------
+
+def test_a_review_dispatch_renders_its_own_probe_directory(tmp_path):
+    attempts: list[Path] = []
+    sup = _review_run(tmp_path, [_finding("blocking", "rule A")], {},
+                      attempts=attempts)
+    prompts: list[str] = []
+    real = sup.runner.run
+
+    async def spy(prompt, transcript, **kw):
+        prompts.append(prompt)
+        return await real(prompt, transcript, **kw)
+
+    sup.runner.run = spy  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (directory,) = attempts
+    assert directory != _NO_DIRECTORY
+    assert directory.parent == sup.run.artifacts_dir / "review-probes"
+    assert str(directory) in prompts[0]
+    assert "1-based position" in prompts[0]
+    assert directory.is_dir()
+    # a dispatch's attempt is not the iteration number
+    assert directory.name not in {str(n) for n in range(0, 1000)}
+
+
+def test_a_crashed_review_and_the_next_in_the_same_slot_get_different_directories(
+        tmp_path):
+    """The crashed attempt's files are ignored: its directory is not the
+    accepted one, so the cure lists only the accepted attempt's probe."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    attempts: list[Path] = []
+    item = _finding("blocking", "rule A")
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        findings.write_findings_json(sup.run.findings_json_file, [item])
+        if len(attempts) == 1:
+            _drop(directory, 1, "crashed_probe.py")
+            return _crashed()
+        _drop(directory, 1, "accepted_probe.py")
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    first, second = attempts
+    assert first != second and first.name != second.name
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == second.name
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(second / "1" / "accepted_probe.py")]
+    assert "crashed_probe" not in json.dumps(cure)
+
+
+# -- the cure description ------------------------------------------------------
+
+def test_a_cure_built_from_the_blocker_lists_the_blockers_probes_only(tmp_path):
+    """A residual finding before the blocking one: the blocker is finding 2
+    of the list, so its probes are `<dir>/2/`, never `<dir>/1/`."""
+    attempts: list[Path] = []
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    sup = _review_run(tmp_path, items,
+                      {1: ["residual_probe.py"], 2: ["b_probe.py", "b_fix.json"]},
+                      attempts=attempts)
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    base = attempts[0]
+    assert _listed(cure) == sorted([str(base / "2" / "b_fix.json"),
+                                    str(base / "2" / "b_probe.py")])
+    assert "residual_probe" not in json.dumps(cure)
+    assert cure["reviewProbes"] == _listed(cure)
+
+
+def test_a_waived_finding_before_the_blocker_does_not_shift_the_probes(tmp_path):
+    attempts: list[Path] = []
+    items = [_finding("blocking", "rule W"), _finding("blocking", "rule B")]
+    sup = _review_run(tmp_path, items,
+                      {1: ["waived_probe.py"], 2: ["b_probe.py"]},
+                      attempts=attempts)
+    state.write_waiver(sup.run.root, clause="rule W", finding="rule W fails",
+                       judge="review")
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(attempts[0] / "2" / "b_probe.py")]
+    assert "waived_probe" not in json.dumps(cure)
+
+
+def test_each_cure_of_a_pass_lists_its_own_findings_probes(tmp_path):
+    attempts: list[Path] = []
+    items = [_finding("blocking", "rule A"), _finding("blocking", "rule B")]
+    sup = _review_run(tmp_path, items, {1: ["a.py"], 2: ["b.py"]},
+                      attempts=attempts)
+    _bounded(sup._step_review())
+    a, b = _cures(sup)
+    assert _listed(a) == [str(attempts[0] / "1" / "a.py")]
+    assert _listed(b) == [str(attempts[0] / "2" / "b.py")]
+
+
+def test_an_empty_or_missing_probe_directory_leaves_the_cure_with_no_section(
+        tmp_path):
+    attempts: list[Path] = []
+    items = [_finding("blocking", "rule A"), _finding("blocking", "rule B")]
+    sup = _review_run(tmp_path, items, {}, attempts=attempts)
+
+    real = sup.runner.run
+
+    async def one_empty_directory(prompt, transcript, **kw):
+        out = await real(prompt, transcript, **kw)
+        if _probe_dir(prompt) != _NO_DIRECTORY:
+            (_probe_dir(prompt) / "1").mkdir(parents=True, exist_ok=True)
+        return out
+
+    sup.runner.run = one_empty_directory  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    for cure in _cures(sup):
+        assert HEADING not in (cure.get("description") or "")
+        assert "reviewProbes" not in cure
+
+
+def test_only_regular_files_are_listed(tmp_path):
+    attempts: list[Path] = []
+    sup = _review_run(tmp_path, [_finding("blocking", "rule A")],
+                      {1: ["real.py"]}, attempts=attempts)
+    real = sup.runner.run
+
+    async def with_extras(prompt, transcript, **kw):
+        out = await real(prompt, transcript, **kw)
+        directory = _probe_dir(prompt) / "1"
+        if directory.parent == _NO_DIRECTORY:
+            return out
+        (directory / "nested").mkdir()
+        (directory / "nested" / "deep.py").write_text("y")
+        (directory / "link.py").symlink_to(directory / "real.py")
+        (directory / "empty_dir").mkdir()
+        return out
+
+    sup.runner.run = with_extras  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    base = attempts[0] / "1"
+    assert _listed(cure) == [str(base / "nested" / "deep.py"),
+                             str(base / "real.py")]
+
+
+# -- a replacement inherits the probes -----------------------------------------
+
+def test_a_replacement_of_a_cure_inherits_its_probes(tmp_path):
+    attempts: list[Path] = []
+    sup = _review_run(tmp_path, [_finding("blocking", "rule A")],
+                      {1: ["a.py"]}, attempts=attempts)
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    probe = str(attempts[0] / "1" / "a.py")
+    assert _listed(cure) == [probe]
+
+    replacement = {"id": "sub-1", "title": "redo", "supersedes": [cure["id"]],
+                   "successCriteria": "the redo is done",
+                   "description": "do it again"}
+    sup._carry_cure_criteria(replacement)
+    assert replacement["reviewProbes"] == [probe]
+    assert _listed(replacement) == [probe]
+    assert replacement["description"].startswith("do it again")
+    # idempotent: carrying again adds nothing, and a second hop inherits too
+    sup._carry_cure_criteria(replacement)
+    assert _listed(replacement) == [probe]
+    data = sup.run.read_tasks()
+    data["tasks"].append(replacement)
+    sup.run.write_tasks(data)
+    second = {"id": "sub-2", "title": "again", "supersedes": ["sub-1"],
+              "successCriteria": "done"}
+    sup._carry_cure_criteria(second)
+    assert _listed(second) == [probe]
+
+
+def test_a_replacement_of_a_task_with_no_probes_gains_none(tmp_path):
+    sup = _supervisor(tmp_path / "run")
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": "t1", "title": "t", "status": "failed",
+         "successCriteria": "c"}]})
+    replacement = {"id": "sub", "title": "r", "supersedes": ["t1"],
+                   "successCriteria": "c2", "description": "d"}
+    sup._carry_cure_criteria(replacement)
+    assert replacement["description"] == "d"
+    assert "reviewProbes" not in replacement
+
+
+# -- a phase review parked for input and resumed across a restart ---------------
+
+def test_a_parked_phase_review_keeps_its_probe_association_across_a_restart(
+        tmp_path):
+    attempts: list[Path] = []
+    items = [_finding("residual", "requirement R", curable=False),
+             _finding("blocking", "requirement A"),
+             _finding("blocking", "requirement B")]
+
+    def review(sup, prompt=""):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        _drop(directory, 1, "residual_probe.py")
+        _drop(directory, 2, "a_probe.py")
+        _drop(directory, 3, "b_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "run" / "prd.md").write_text("# PRD\n")
+    sup = _seeded_sup(tmp_path, {"review": [review]},
+                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+    assert asyncio.run(sup._run_phase_review("one")) == (
+        "advance", "paused", "phase_gate_operator_input_needed")
+    # the phase record carries the attempt that produced its verdict
+    (record_path,) = [p for p in state.phase_entry(
+        sup.run.read_tasks(), "one")["records"] if p.endswith("-review.json")]
+    record = json.loads((sup.run.root / record_path).read_text())
+    assert record["probeAttempt"] == attempts[0].name
+    # a second review attempt (a different run of the same hat) must not
+    # change what the parked phase's cure reads
+    (sup.run.artifacts_dir / "review-probes" / "latest").write_text(
+        "someotherattempt\n")
+
+    # restart: a fresh supervisor over the same run directory
+    from tests.component.judges.test_phase_gate_cure import _supervisor as mk
+    fresh = mk(tmp_path, {}, operator_input_needed_pause=True,
+               cure_pass_ceiling=0)
+    fresh._approach = 1
+    fresh.answer(cure_rounds=1)
+    outcome = asyncio.run(fresh._step_paused())
+    assert outcome == ("advance", "worker", "paused_resumed_phase_gate")
+    a, b = [t for t in fresh.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure"]
+    assert (a["title"], b["title"]) == ("requirement A", "requirement B")
+    assert _listed(a) == [str(attempts[0] / "2" / "a_probe.py")]
+    assert _listed(b) == [str(attempts[0] / "3" / "b_probe.py")]
+    assert "residual_probe" not in json.dumps([a, b])
+
+
+def test_a_phase_peer_gate_cure_has_no_probes(tmp_path):
+    """The peer gate writes its own findings list; its positions mean nothing
+    in the review's probe directory, so its cures carry no section."""
+    from tests.component.judges.test_phase_gate_cure import (
+        _rejecting, _verified)
+    sup = _seeded_sup(
+        tmp_path, {"review": [_verified],
+                   "verdict_gate": [lambda s, p="": _rejecting(
+                       s, _two_findings(), gate=True)]},
+        peer_verdict_gate=True)
+    asyncio.run(sup._run_phase_review("one"))
+    cures = [t for t in sup.run.read_tasks()["tasks"]
+             if t.get("origin") == "review-cure"]
+    assert len(cures) == 2
+    assert all(HEADING not in (t.get("description") or "") for t in cures)
+
+
+def test_the_findings_schema_is_unchanged_by_probe_positions():
+    assert "reviewProbes" not in findings.FINDING_SCHEMA["properties"]
+    assert not any("probe" in key.lower()
+                   for key in findings.FINDING_SCHEMA["properties"])

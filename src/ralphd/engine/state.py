@@ -6450,6 +6450,137 @@ def _cure_task_description(finding: dict) -> str:
     return " -- ".join(parts) if parts else "resolve the review finding"
 
 
+# PRD v0.43 A.2: the reviewer's probes. Each review dispatch gets a fresh
+# attempt id and the directory `<artifacts>/review-probes/<attempt>/`; review
+# copies a proving probe into `<attempt dir>/<n>/` for the finding at 1-based
+# position `n` of the findings list it writes. A cure built from that finding
+# lists the regular files under that directory in its `description`, beneath
+# `REVIEW_PROBES_HEADING`, and records the same paths in `reviewProbes` so a
+# replacement (and the prompts built for either) read them without parsing
+# prose. None of this touches `FINDING_SCHEMA`: the position is the index in
+# the list the engine already holds.
+REVIEW_PROBES_DIRNAME = "review-probes"
+REVIEW_PROBES_HEADING = "### Reviewer probes"
+REVIEW_PROBES_LATEST_FILE = "latest"
+TASK_REVIEW_PROBES_KEY = "reviewProbes"
+_PROBE_ATTEMPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def review_probe_attempt_dir(artifacts_dir: Path, attempt: str) -> Path:
+    """The probe directory of review dispatch `attempt` under `artifacts_dir`
+    (not created)."""
+    return Path(artifacts_dir) / REVIEW_PROBES_DIRNAME / str(attempt)
+
+
+def review_probe_files(artifacts_dir: Path, attempt: object,
+                       position: object) -> list[Path]:
+    """The regular files beneath `<attempt dir>/<position>/`, sorted, or `[]`
+    for a missing or empty directory, an attempt id or position that is not a
+    well-formed one (the id comes off disk), and anything that is not a
+    regular file: symlinks and special files are never listed, and a symlinked
+    directory is not descended into."""
+    if (not isinstance(attempt, str) or not _PROBE_ATTEMPT_RE.match(attempt)
+            or isinstance(position, bool) or not isinstance(position, int)
+            or position < 1):
+        return []
+    base = review_probe_attempt_dir(artifacts_dir, attempt) / str(position)
+    found: list[Path] = []
+    try:
+        if base.is_symlink() or not base.is_dir():
+            return []
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                except OSError:
+                    continue
+                found.append(path)
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def reviewer_probes_section(paths: list[str]) -> str:
+    """The `### Reviewer probes` block a cure description carries for `paths`
+    (`''` for none)."""
+    if not paths:
+        return ""
+    return (f"{REVIEW_PROBES_HEADING}\n\n"
+            + "\n".join(f"- {p}" for p in paths))
+
+
+def finding_positions(full: list, subset: list) -> list[int | None]:
+    """The 1-based position in `full` of each element of `subset`, found by
+    identity first and, for an element that was copied on the way (a record
+    read back from disk), by equality among the positions not yet taken;
+    `None` for an element `full` does not hold. `subset` keeps `full`'s order
+    (a filter of it), so the walk never goes backwards."""
+    taken: set[int] = set()
+    out: list[int | None] = []
+    for item in subset:
+        pos = next((i for i, f in enumerate(full)
+                    if i not in taken and f is item), None)
+        if pos is None:
+            pos = next((i for i, f in enumerate(full)
+                        if i not in taken and f == item), None)
+        if pos is None:
+            out.append(None)
+        else:
+            taken.add(pos)
+            out.append(pos + 1)
+    return out
+
+
+def attach_review_probes(task: dict, paths: list[str]) -> None:
+    """Record `paths` on a cure `task` (`reviewProbes`) and list them in its
+    `description` under `### Reviewer probes`, once: paths the description
+    already names are not repeated, and the section is not duplicated."""
+    if not paths:
+        return
+    have = [p for p in task.get(TASK_REVIEW_PROBES_KEY) or []
+            if isinstance(p, str)]
+    merged = have + [p for p in paths if p not in have]
+    task[TASK_REVIEW_PROBES_KEY] = merged
+    description = str(task.get("description") or "")
+    new = [p for p in merged if f"- {p}" not in description]
+    if not new:
+        return
+    if REVIEW_PROBES_HEADING in description:
+        task["description"] = description.rstrip() + "\n" + "\n".join(
+            f"- {p}" for p in new)
+    else:
+        task["description"] = ((description.rstrip() + "\n\n")
+                               if description.strip() else "") + (
+            reviewer_probes_section(new))
+
+
+def carry_review_probes(tasks: list, task: dict) -> list[str]:
+    """PRD v0.43 A.2: a replacement of a review cure inherits that cure's
+    probes. For every id in the inserted `task`'s `supersedes` that names a
+    task carrying `reviewProbes`, those paths are attached to `task`
+    (`attach_review_probes`), in place; returns the paths attached. Nothing
+    else about `task` changes, and a predecessor with no probes adds
+    nothing."""
+    superseded = task.get("supersedes")
+    if not isinstance(superseded, list):
+        return []
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    carried: list[str] = []
+    for sid in superseded:
+        prior = by_id.get(sid)
+        if not isinstance(prior, dict):
+            continue
+        paths = [p for p in prior.get(TASK_REVIEW_PROBES_KEY) or []
+                 if isinstance(p, str)]
+        carried.extend(p for p in paths if p not in carried)
+    if carried:
+        attach_review_probes(task, carried)
+    return carried
+
+
 def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     """Task 009 (PRD requirement C.1, #141): the one cure task built from
     a single BLOCKING, curable finding a `rejected` review just returned
@@ -7233,7 +7364,9 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                       pre_cure_head: str | None = None,
                       pass_kind: str = "granted",
                       phase: str | None = None,
-                      pre_cure_repo_heads: dict | None = None) -> list:
+                      pre_cure_repo_heads: dict | None = None,
+                      probe_attempt: str | None = None,
+                      probe_positions: list | None = None) -> list:
     """Task 009 (PRD requirement C.1, #141; cured under task 006, C.1
     finding 4): append exactly one cure task per entry of `blocking` (in
     finding order) to `tasks.json` and return exactly one id per entry.
@@ -7483,6 +7616,15 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     freeze task (`freeze_id is None`) leaves this a no-op, same as the
     list-position splice already does in that case.
 
+    PRD v0.43 requirement A.2: `probe_attempt` names the review dispatch
+    whose verdict `blocking` came from and `probe_positions` gives, aligned
+    with `blocking`, each finding's 1-based position in the findings list
+    that dispatch wrote (`None` where unknown). A cure built from a finding
+    whose directory `<artifacts>/review-probes/<attempt>/<position>/` holds
+    regular files lists them under `### Reviewer probes` in its
+    `description` and in `reviewProbes`; no files, no section, no key. Both
+    parameters absent leaves every cure exactly as before.
+
     PRD v0.37 requirement A.4: on a PHASED plan every task this call
     appends (a cure task, and a fresh re-take task) carries a `phase`, and
     a plan without `phases` never gets the key. `phase` names the phase of
@@ -7531,6 +7673,12 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         new_task = cure_task_from_finding(approach, index, finding)
         new_task["id"] = _unique_task_id(new_task["id"], existing_ids)
         cure_task_id = new_task["id"]
+        if (probe_attempt and probe_positions is not None
+                and index <= len(probe_positions)):
+            attach_review_probes(new_task, [
+                str(p) for p in review_probe_files(
+                    run.artifacts_dir, probe_attempt,
+                    probe_positions[index - 1])])
         pass_findings[cure_task_id] = {
             "clause": str(finding.get("clause") or ""),
             "curedWhen": (finding.get("cured_when")

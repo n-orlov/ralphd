@@ -399,6 +399,18 @@ splinters a single cause into a checklist a cure pass can satisfy probe by
 probe while leaving the rule itself broken, which is exactly what a
 re-audit then rediscovers with a fresh counterexample next pass.
 
+**Keep the probe that proves a blocking finding.** This prompt's `## Reviewer
+probes` section names a probe directory for this review. For each blocking,
+curable finding you proved with a probe test, copy that test (the file as it
+ran, with any fixture it needs) into `<probe directory>/<n>/`, where `<n>` is
+the finding's 1-based position in the `findings` list you write in
+`review-findings.json` — the first finding is `1`. The engine hands the files
+in that directory to the cure, which commits them as regression tests, so a
+probe must assert what the requirement says and nothing the code merely
+happens to do. A finding you did not probe, or a residual one, gets no
+directory; never copy a probe into a position that is not that finding's, and
+never write into another review's probe directory.
+
 Write BOTH channels for every finding, whether the run is `verified` or
 `rejected`: the free-markdown `review-findings.md` you already produce
 (human judgement in prose, kept exactly as it is), and beside it a JSON
