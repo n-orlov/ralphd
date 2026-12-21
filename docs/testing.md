@@ -882,6 +882,17 @@ slow, scarce layer. A behaviour proven below e2e stays proven on every task, and
 declared by the directory alone, so there is no marker to forget. A test never sleeps out a real timeout
 and never sets a `STUB_*` variable ([ratchets](#the-fake-clock-and-nested-pytest-ratchets)).
 
+The distributed package (`src/ralphd/dist/`, specified in [distributed.md](distributed.md)) follows the same order.
+Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that drive its controller, worker and
+launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`,
+and those e2e dist modules run in the full matrix. Test support (the fake engine, the frame fault proxy and the
+schedule driver) lives only in `src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
+read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
+a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
+exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only
+this package's own child processes (no docker, no CLI), so they stay in the component layer, as `tests/component/cli/`
+does (Decision 4).
+
 The per-task recipe:
 
 1. Write the test in its layer's directory, then run it alone: `pytest -q <module>`.
