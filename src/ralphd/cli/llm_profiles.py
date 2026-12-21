@@ -24,10 +24,11 @@ from ..engine.config import (
     BILLING_BASES,
     BILLING_LABEL_CONTROL_RE,
     DEFAULT_BILLING_BASIS,
-    HARNESS_FORCED_BASIS,
     HARNESS_REFUSED_BASES,
     HARNESSES,
     PRICE_STRATEGIES,
+    endpoint_basis,
+    forced_basis,
     normalize_price_strategy,
 )
 from ..engine.redact import MASK
@@ -168,13 +169,21 @@ def expand_mount_host_path(spec: str) -> str:
 
 def resolve_billing(raw: object, *, label: str, harness: str,
                     default_payer: str,
-                    extra_keys: tuple[str, ...] = ()) -> dict:
+                    extra_keys: tuple[str, ...] = (),
+                    model: str | None = None,
+                    anthropic_compatible: dict | None = None) -> dict:
     """Validate a `billing:` mapping (#298) from a profile or the registry.
 
     Values are literal (never resolved, never masked). Returns
     `{"payer", "basis", **extra keys present}`; raises `ProfileError`
     (`<label>: billing ...`) on a non-mapping, an unknown key, a blank payer
     or one holding a control character, an unknown basis, or a basis that contradicts `HARNESS_FORCED_BASIS` or `HARNESS_REFUSED_BASES`.
+
+    E.6: the forced basis is decided per model. `model` is the profile's
+    default model and `anthropic_compatible` its endpoint block; a claude-code
+    profile whose default model the block maps bills the block's basis (the
+    default when none is given, a different one is refused) instead of
+    `subscription`.
     """
     if raw is None:
         raw = {}
@@ -205,7 +214,13 @@ def resolve_billing(raw: object, *, label: str, harness: str,
             raise ProfileError(
                 f"{label}: billing basis: {raw['basis']!r} is not one "
                 f"of {'|'.join(BILLING_BASES)}")
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    endpoint = endpoint_basis(anthropic_compatible, harness, model)
+    forced = forced_basis(harness, model, anthropic_compatible)
+    if endpoint and basis is not None and basis != endpoint:
+        raise ProfileError(
+            f"{label}: billing basis: {basis!r} contradicts the model "
+            f"{model!r}, which runs on the Anthropic-compatible endpoint "
+            f"and bills {endpoint!r}")
     if forced and basis is not None and basis != forced:
         raise ProfileError(
             f"{label}: billing basis: {basis!r} contradicts harness "
@@ -217,7 +232,8 @@ def resolve_billing(raw: object, *, label: str, harness: str,
             f"{basis!r}")
     payer = out.pop("payer", None)
     return {"payer": payer or default_payer,
-            "basis": basis or forced or DEFAULT_BILLING_BASIS, **out}
+            "basis": basis or forced or endpoint or DEFAULT_BILLING_BASIS,
+            **out}
 
 
 def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
@@ -280,10 +296,18 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         raise ProfileError(
             f"llm profile '{name}': harness: {harness!r} is not one "
             f"of {'|'.join(HARNESSES)}")
+    # E.6: `anthropic_compatible:` -- names, a billing basis and a model map,
+    # all literal; read before billing, which is decided per model.
+    try:
+        anthropic_compatible = providers_mod.parse_anthropic_compatible(
+            name, doc.get("anthropic_compatible"))
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
     # #298: who pays -- literal values, so never resolved and never masked.
     billing = resolve_billing(
         doc.get("billing"), label=f"llm profile '{name}'", harness=harness,
-        default_payer=name)
+        default_payer=name, model=doc.get("model"),
+        anthropic_compatible=anthropic_compatible)
     builtin_providers = doc.get("builtin_providers")
     if builtin_providers is None:
         builtin_providers = []
@@ -392,11 +416,8 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
     except providers_mod.ProviderDeclarationError as e:
         raise ProfileError(str(e)) from None
 
-    # E.6: `anthropic_compatible:` -- names, a billing basis and a model map,
-    # all literal; its variable names may not collide with a provider's.
+    # E.6: the block's variable names may not collide with a provider's.
     try:
-        anthropic_compatible = providers_mod.parse_anthropic_compatible(
-            name, doc.get("anthropic_compatible"))
         taken = {n for d in provider_decls.values()
                  for n in (d.get("baseUrlEnv"), d.get("tokenEnv")) if n}
         clash = sorted({anthropic_compatible.get("baseUrlEnv"),

@@ -111,8 +111,12 @@ def _tool_result_payload(content: Any) -> Any:
 class Normaliser:
     """Stateful per-iteration translator. One instance per wrapper run."""
 
-    def __init__(self, *, model_ref: str) -> None:
+    def __init__(self, *, model_ref: str, provider: str = "anthropic") -> None:
         self._model_ref = model_ref.split("/", 1)[1] if model_ref.startswith("anthropic/") else model_ref
+        # The provider stamped on every assistant message (E.6: an opted-in hat
+        # on an Anthropic-compatible endpoint carries the profile's, the
+        # provider of its resolved ralphd ref, not a fixed `anthropic`).
+        self._provider = provider or "anthropic"
         self._group: dict | None = None
         self._tool_names: dict[str, str] = {}
         self._model: str | None = None
@@ -214,7 +218,7 @@ class Normaliser:
             "role": "assistant",
             "content": content,
             "usage": pi_usage(group["usage"]),
-            "provider": "anthropic",
+            "provider": self._provider,
             "model": group["model"] or self._model or self._model_ref,
             "stopReason": stop,
         }
@@ -261,7 +265,7 @@ class Normaliser:
                     "role": "assistant",
                     "content": [{"type": "text", "text": text}],
                     "usage": pi_usage(None),
-                    "provider": "anthropic",
+                    "provider": self._provider,
                     "model": model,
                     "stopReason": "stop",
                 },
@@ -285,7 +289,7 @@ class Normaliser:
                 "role": "assistant",
                 "content": [],
                 "usage": pi_usage(None),
-                "provider": "anthropic",
+                "provider": self._provider,
                 "model": self._model or self._model_ref,
                 "stopReason": "error",
                 "errorMessage": message,

@@ -430,7 +430,8 @@ gateway, keep the gateway profile (`harness: pi`), put
 Such a mixed run reports two payers (#298): the gateway profile's own
 `billing:` for its pi hats, and the registry `config.yaml`'s
 `billing.subscription_payer` (default `claude-code subscription`) for the
-`claude-code` hats, which always bill `subscription`. With `--llm claude-sub`
+`claude-code` hats, which bill `subscription` unless their model is opted into an
+`anthropic_compatible` endpoint. With `--llm claude-sub`
 and a `review=pi` hat as above, review is stamped `claude-sub` and
 `metered`; to show the gateway's own label instead, start on the gateway
 profile and move the subscription hats with `--harness-for HAT=claude-code`. A
@@ -595,6 +596,30 @@ default gateway, when `token_env` is `AWS_BEARER_TOKEN_BEDROCK`). A declared
 name that another harness also reads or strips still feeds the opted-in hat. The
 block is persisted in the run's `llm-wiring.json` (`anthropicCompatible`), so
 `resume` keeps it; a profile without the block changes nothing.
+
+**Billing is decided per hat and model, not per harness.** An opted-in hat bills
+the block's `billing` basis (`metered` or `chargeback`) under the profile's own
+payer; every other `claude-code` hat stays `subscription` under the same payer
+(or `subscription_payer` when the profile is not a `claude-code` one). So a job
+can mix bases, a hat whose tiers cross a mapped and an unmapped model is stamped
+per dispatch by the model that tier resolved to, and the router's and the
+contract re-ask's side calls are stamped by their own model. A hat with any tier
+rung on the subscription still counts as potentially notional in a spend cap's
+display. The profile's own `billing.basis` follows its default `model`: when that
+model is a key of `models` the profile bills the block's basis (the default, and
+the only basis it accepts); otherwise `subscription` as before, and `ralphctl
+start` applies the same rule to `--model` and `--billing-basis`.
+
+The SDK's `total_cost_usd` is a list price, not what the endpoint charges, so
+for an opted-in hat it is counted in none of `costUSD`, `costDerivedUSD` and
+`listEquivalentUSD`. The cost is derived once per message from the operator's
+`pricing:` rate for the **ralphd ref** (never the endpoint's model name, which
+has no rate of its own) and is recorded as unknown, never as free, when the map
+has none; a route declared `free:` is a priced `$0`. Provider spend caps and the
+per-provider counters use the ralphd ref's provider, and the provider the wrapper
+stamps on the call's messages is that provider too, not a fixed `anthropic`.
+An opted-in call reports no subscription rate-limit window: it neither feeds nor
+is held by the subscription's pre-start preempt report.
 
 ## Remapping a model's effort levels (`effort_map`)
 

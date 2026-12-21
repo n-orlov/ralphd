@@ -14,8 +14,8 @@ import yaml
 from . import privsep
 from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
-from .providers import (WIRE_OPENAI_RESPONSES, declared_wire, read_anthropic_compatible,
-                        read_declarations)
+from .providers import (WIRE_OPENAI_RESPONSES, anthropic_endpoint_model, declared_wire,
+                        read_anthropic_compatible, read_declarations)
 
 log = logging.getLogger("ralphd.config")
 
@@ -167,8 +167,14 @@ def normalize_price_strategy(value: object) -> str:
     return DEFAULT_PRICE_STRATEGY
 
 
-def normalize_billing(value: object) -> dict | None:
+def normalize_billing(value: object, *, model: str | None = None,
+                      anthropic_compatible: dict | None = None) -> dict | None:
     """Coerce a job.yaml `billing:` value to its canonical dict (#298).
+
+    `model` and `anthropic_compatible` (E.6) are the job's default model and
+    the profile's endpoint block: a claude-code job whose default model is
+    mapped by the block bills the block's basis rather than `subscription`, so
+    that basis is kept (a different one is repaired to it).
 
     Never raises: only a non-mapping degrades to `None` (a legacy, unstamped
     run); every other defect is repaired with a warning, so a typo never
@@ -205,7 +211,8 @@ def normalize_billing(value: object) -> dict | None:
                     value.get("basis"), "|".join(BILLING_BASES),
                     DEFAULT_BILLING_BASIS)
         basis = DEFAULT_BILLING_BASIS
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    forced = (forced_basis(harness, model, anthropic_compatible)
+              or endpoint_basis(anthropic_compatible, harness, model))
     if forced and basis != forced:
         log.warning("billing basis %r contradicts harness %r (always %r) -- "
                     "using %r", basis, harness, forced, forced)
@@ -395,6 +402,31 @@ HARNESS_FORCED_BASIS: dict[str, str] = {CLAUDE_CODE_HARNESS: "subscription"}
 # repaired to `metered` by `normalize_billing` and `JobConfig.billing_for`.
 HARNESS_REFUSED_BASES: dict[str, tuple[str, ...]] = {
     CODEX_HARNESS: ("subscription",)}
+def endpoint_basis(anthropic_compatible: dict | None, harness: str,
+                   model: str | None) -> str | None:
+    """E.6: the billing basis (`metered` or `chargeback`) of a claude-code hat
+    routed to the profile's Anthropic-compatible endpoint, None for every
+    other hat. The route is decided by the model a hat actually runs on: a
+    `harness` of claude-code and a resolved `model` that is a key of the
+    block's `models`."""
+    if harness != CLAUDE_CODE_HARNESS or not anthropic_compatible:
+        return None
+    if anthropic_endpoint_model(anthropic_compatible, model) is None:
+        return None
+    return anthropic_compatible.get("billing")
+
+
+def forced_basis(harness: str, model: str | None = None,
+                 anthropic_compatible: dict | None = None) -> str | None:
+    """`HARNESS_FORCED_BASIS` for `harness`, decided per hat and model (E.6):
+    a claude-code hat on a model the profile's `anthropic_compatible` block
+    maps is not forced to `subscription` (its route bills the block's basis);
+    every other hat is exactly as before."""
+    if endpoint_basis(anthropic_compatible, harness, model):
+        return None
+    return HARNESS_FORCED_BASIS.get(harness)
+
+
 # Derived from the harness name so no vendor/product name is spelled here;
 # the operator renames it through the registry `billing:` knob.
 DEFAULT_SUBSCRIPTION_PAYER = f"{CLAUDE_CODE_HARNESS} subscription"
@@ -995,7 +1027,9 @@ class JobConfig:
         # strategy that a downstream `== "aws"` check would silently treat as
         # "not aws" with no warning.
         self.price_strategy = normalize_price_strategy(self.price_strategy)
-        self.billing = normalize_billing(self.billing)
+        self.billing = normalize_billing(
+            self.billing, model=self.model,
+            anthropic_compatible=self.anthropic_compatible)
         if self.spend_caps:
             from .spend_caps import normalize_recorded
             self.spend_caps = normalize_recorded(self.spend_caps)
@@ -1050,9 +1084,12 @@ class JobConfig:
         kwargs = {k: v for k, v in raw.items() if k in known}
         kwargs.pop("provider_decls", None)  # never from job.yaml (see the field)
         kwargs.pop("anthropic_compatible", None)  # nor this one
-        cfg = cls(**kwargs, extra={k: v for k, v in raw.items() if k not in known})
+        # The block is read before the config is built: `billing` is
+        # normalised against it (E.6).
+        endpoint_block = read_anthropic_compatible(path.parent)
+        cfg = cls(**kwargs, anthropic_compatible=endpoint_block,
+                  extra={k: v for k, v in raw.items() if k not in known})
         cfg.provider_decls = read_declarations(path.parent)
-        cfg.anthropic_compatible = read_anthropic_compatible(path.parent)
         if tok := os.environ.get("RALPHD_API_TOKEN"):
             cfg.api_token = tok
         if tok := os.environ.get("RALPHD_CONTROL_TOKEN"):
@@ -1307,14 +1344,23 @@ class JobConfig:
             return self.harness_for("review")
         return table.get(key) or DEFAULT_HARNESS
 
-    def billing_for(self, harness: str) -> tuple[str, str] | None:
+    def billing_for(self, harness: str,
+                    model: str | None = None) -> tuple[str, str] | None:
         """#298: the `(payer, basis)` stamped on a `harness` hat's usage, or
         `None` for a legacy / `--llm none` run (never stamped). The
         claude-code runner always bills the subscription, so a hat on it under
-        a non-claude-code profile is stamped with `subscription_payer`."""
+        a non-claude-code profile is stamped with `subscription_payer`.
+
+        E.6: decided per hat and model. A claude-code hat whose resolved
+        `model` is mapped by the profile's `anthropic_compatible` block runs on
+        that endpoint: it is stamped with the profile's own payer and the
+        block's basis. Without `model` (or an unmapped one) nothing changes."""
         b = self.billing
         if not b:
             return None
+        endpoint = endpoint_basis(self.anthropic_compatible, harness, model)
+        if endpoint:
+            return (b["payer"], endpoint)
         forced = HARNESS_FORCED_BASIS.get(harness)
         if forced:
             return (b["payer"] if b["harness"] == harness
@@ -1324,6 +1370,12 @@ class JobConfig:
                 return (b["payer"], DEFAULT_BILLING_BASIS)
             return (b["payer"], b["basis"])
         return (b["profile"] or BILLING_UNLABELLED_PAYER, DEFAULT_BILLING_BASIS)
+
+    def endpoint_route(self, harness: str, model: str | None) -> bool:
+        """E.6: True when a `harness` hat running on `model` is an opted-in
+        claude-code hat (its route is the profile's Anthropic-compatible
+        endpoint, not the subscription)."""
+        return endpoint_basis(self.anthropic_compatible, harness, model) is not None
 
     def bundle_for(self, phase: str) -> HatBundle:
         """Task 007 (PRD requirement C): the (model, thinking) bundle

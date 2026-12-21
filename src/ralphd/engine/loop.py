@@ -3398,7 +3398,7 @@ class LoopSupervisor:
         retry_max = self.cfg.infra_retry_max  # None == no explicit attempt cap
         budget = self._outage_budget_for(phase)
         while True:
-            preempt = self._rate_limit_preempt_report(phase)
+            preempt = self._rate_limit_preempt_report(phase, tier)
             if preempt is not None:
                 # v0.30 F.4: the last report says this harness's window is
                 # nearly spent. Do not start what will be cut: wait for that
@@ -3948,7 +3948,8 @@ class LoopSupervisor:
             self._notify(text)
         return "abort"
 
-    def _rate_limit_preempt_report(self, phase: str) -> tuple[str, dict] | None:
+    def _rate_limit_preempt_report(self, phase: str, tier: str | None = None
+                                   ) -> tuple[str, dict] | None:
         """`(harness, report)` when `phase` is about to start on the
         `claude-code` harness and the run's last rate-limit report for it is
         `allowed_warning` at or above `cfg.rate_limit_preempt_utilization`
@@ -3957,6 +3958,10 @@ class LoopSupervisor:
         a report whose window has already reset."""
         harness = self.cfg.harness_for(phase)
         if harness != CLAUDE_CODE_HARNESS:
+            return None
+        # E.6: a hat on the profile's Anthropic-compatible endpoint is not on
+        # the subscription whose window the report describes.
+        if self.cfg.endpoint_route(harness, self._dispatch_bundle(phase, tier)[1].model):
             return None
         info = self._rate_limit_state.get(harness)
         if not isinstance(info, dict) or info.get("status") != "allowed_warning":
@@ -4555,7 +4560,7 @@ class LoopSupervisor:
         # broken seconds ago" from "the job ended for its own reasons".
         self._last_fault_class = fault_class
         self._last_fault_error = result.error_message or ""
-        self._stamp_billing(result.usage, bundle.harness)
+        self._stamp_billing(result.usage, bundle.harness, model)
         meta.update(endedAt=utcnow(), exitCode=result.exit_code,
                     interrupted=result.interrupted, timedOut=result.timed_out,
                     noTrafficTimeout=result.no_traffic_timeout,
@@ -4576,7 +4581,11 @@ class LoopSupervisor:
         if rate_limit is not None:
             meta.update(rateLimit=rate_limit,
                         rateLimitFresh=bool(getattr(result, "rate_limit_fresh", False)))
-            self._rate_limit_state[getattr(result, "harness", "pi")] = rate_limit
+            # E.6: an opted-in dispatch (claude-code on the profile's
+            # Anthropic-compatible endpoint) reports no subscription window,
+            # so it never feeds the preempt report.
+            if not self.cfg.endpoint_route(bundle.harness, model):
+                self._rate_limit_state[getattr(result, "harness", "pi")] = rate_limit
         if getattr(result, "output_truncated", False):
             # Optional: only a truncated, text-free final reply records it,
             # so `ralphctl fault` re-derives `output_truncated` from meta.json.
@@ -4798,12 +4807,19 @@ class LoopSupervisor:
         state.accumulate_payer_usage(total, usage, model=model)
         self.run.update_status(usage=total)
 
-    def _stamp_billing(self, usage: dict, harness: str) -> None:
+    def _stamp_billing(self, usage: dict, harness: str,
+                       model: str | None = None) -> None:
         """#298: stamp `payer`/`basis` onto one iteration's usage, copied
         from job.yaml's `billing` at call time. A run without `billing`
         (every pre-0.32.1 run, and `--llm none`) stays unstamped and keeps
-        the legacy layout."""
-        pb = self.cfg.billing_for(harness)
+        the legacy layout.
+
+        E.6: `model` is the ref the call ran on (after tier resolution); a
+        claude-code call on a model the profile's `anthropic_compatible` block
+        maps is stamped with the block's basis, every other call as before.
+        Every caller passes it, the router's and the contract re-ask's side
+        calls included."""
+        pb = self.cfg.billing_for(harness, model)
         if pb:
             state.stamp_billing(usage, *pb)
 
@@ -11489,7 +11505,7 @@ class LoopSupervisor:
                            else timeout_s),
                 extra_env=current_env(), **kw)
         if result.usage:
-            self._stamp_billing(result.usage, harness)
+            self._stamp_billing(result.usage, harness, model)
             self._accumulate_usage(result.usage, phase=usage_phase, model=model)
             self._record_iteration_spend(
                 self._spend_approach(), spend_phase, model, result.usage,

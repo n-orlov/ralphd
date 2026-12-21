@@ -40,7 +40,7 @@ from .privsep import agent_child_kwargs
 from .providers import (
     ENDPOINT_NOT_CONFIGURED, anthropic_endpoint_model, anthropic_token_names,
     declared_env_names, declared_token_names, effort_map_for, mapped_effort,
-    other_token_names, read_anthropic_compatible, read_declarations,
+    other_token_names, provider_of, read_anthropic_compatible, read_declarations,
     read_model_settings,
 )
 from .redact import MIN_SECRET_LEN, scrub_text
@@ -915,6 +915,10 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         self._last_rate_limit: dict | None = None
         # The SDK result's `total_cost_usd` for the call in flight.
         self.sdk_total_cost_usd: float | None = None
+        # E.6: True while the call in flight is routed to the profile's
+        # Anthropic-compatible endpoint (its model is a key of the block's
+        # `models`): its cost is not the subscription's.
+        self._endpoint_route = False
         self._raw_path: Path | None = None
 
     # -- pre-spawn ---------------------------------------------------------
@@ -953,8 +957,14 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
-        result = IterationResult(harness=self.harness,
-                                 rate_limit=self._last_rate_limit)
+        # E.6: an opted-in call (the resolved model is a key of the profile's
+        # `anthropic_compatible` models) is not on the subscription, so it
+        # neither carries nor reports the subscription's rate-limit window.
+        endpoint = self._anthropic_compatible()
+        self._endpoint_route = anthropic_endpoint_model(endpoint, model) is not None
+        result = IterationResult(
+            harness=self.harness,
+            rate_limit=None if self._endpoint_route else self._last_rate_limit)
         if self._child_uid() == 0:
             result.error_message = (
                 f"{CLAUDE_CODE_ROOT_REFUSAL}: the claude-code wrapper never runs "
@@ -979,7 +989,6 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             # E.6: a hat whose resolved model is a key of the profile's
             # `anthropic_compatible` models runs on that endpoint, under the
             # endpoint's own model name; every other hat is unchanged.
-            endpoint = self._anthropic_compatible()
             endpoint_model = anthropic_endpoint_model(endpoint, model)
             if endpoint_model:
                 cli_model = endpoint_model
@@ -996,7 +1005,9 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 "run_root": run_root,
                 "skills": skills,
                 "stderr_log": str(scratch / "stderr.log"),
-                **({"anthropic_endpoint": True} if endpoint_model else {}),
+                **({"anthropic_endpoint": True,
+                    "provider": provider_of(model) or "anthropic"}
+                   if endpoint_model else {}),
             }
             cfg_path = scratch / "wrapper.json"
             cfg_path.write_text(json.dumps(wrapper_cfg, indent=2) + "\n")
@@ -1111,7 +1122,17 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                       pricing: PricingSource | None = None,
                       model: str | None = None) -> None:
         """Subscription cost: `costUSD` stays `0.0` whatever the message's own
-        figures say, and `pricing` is never consulted."""
+        figures say, and `pricing` is never consulted.
+
+        E.6: a call routed to the profile's Anthropic-compatible endpoint is
+        metered instead: the operator's rate for the ralphd ref (`model`, never
+        the endpoint's own model name) gives its cost once, and a ref without
+        one is recorded as unknown. The SDK's `total_cost_usd` is a list price
+        and counts nowhere."""
+        if self._endpoint_route:
+            _account_operator_rated(usage, result, pricing, model,
+                                    derive_builtin=False)
+            return
         self._mark_subscription(result)
         result.usage["costUSD"] = round(result.usage.get("costUSD", 0.0) + 0.0, 6)
 
@@ -1119,7 +1140,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         kind = payload.get("kind")
         if kind == "RateLimitEvent":
             info = payload.get("rate_limit_info")
-            if isinstance(info, dict):
+            # E.6: an endpoint call reports no subscription window.
+            if isinstance(info, dict) and not self._endpoint_route:
                 self._last_rate_limit = info
                 result.rate_limit = info
                 result.rate_limit_fresh = True
@@ -1130,6 +1152,10 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             cost = payload.get("total_cost_usd")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool):
                 self.sdk_total_cost_usd = float(cost)
+                if self._endpoint_route:
+                    # E.6: a list price on an endpoint that bills something
+                    # else; kept on the runner, counted in no bucket.
+                    return
                 # The SDK's list price for this call: shown apart, never
                 # folded into `costUSD`.
                 self._mark_subscription(result)
@@ -1275,6 +1301,34 @@ def _accumulate_cost(usage: dict, result: IterationResult,
         result.usage["costDerivedUSD"] = round(
             result.usage.get("costDerivedUSD", 0.0) + derived, 6)
         result.usage.setdefault("costDerived", True)
+
+
+def _account_operator_rated(usage: dict, result: IterationResult,
+                            pricing: PricingSource | None, model: str | None,
+                            *, derive_builtin: bool = True) -> None:
+    """Metered cost of one message that quotes no price (codex; a claude-code
+    call on an Anthropic-compatible endpoint, E.6): `costBasis` is `metered`;
+    a rate in the operator's `pricing:` map for `model` gives `costUSD`
+    (`costPriced`), a route the operator declared `free:` is a priced `$0`,
+    and anything else is unpriced, never free: with `derive_builtin` a rate
+    only a built-in table knows is derived (`costDerivedUSD`); without it
+    the tokens are recorded as an unknown cost."""
+    result.usage["costBasis"] = state.COST_BASIS_METERED
+    billed = sum(int(usage.get(k) or 0) for k in state.COST_TOKEN_KEYS)
+    if billed and pricing is not None:
+        amount = None
+        if pricing.is_free(model):
+            amount = 0.0
+            result.usage["costFree"] = True
+        elif pricing.table_for(model) == OPERATOR_TABLE:
+            amount = pricing.derive(usage, model)
+        if amount is not None:
+            result.usage["costUSD"] = round(
+                result.usage.get("costUSD", 0) + amount, 6)
+            result.usage.setdefault("costPriced", True)
+            return
+    _accumulate_cost(usage, result, pricing=pricing if derive_builtin else None,
+                     model=model)
 
 
 # The wrapper module `CodexRunner` spawns.
@@ -1457,21 +1511,7 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         (`costPriced: false`, no `costUSD`), never free; a route the operator
         declared `free:` is a priced `$0`. `costBasis` is `metered`; the payer
         is stamped by the loop from `billing_for("codex")`."""
-        result.usage["costBasis"] = state.COST_BASIS_METERED
-        billed = sum(int(usage.get(k) or 0) for k in state.COST_TOKEN_KEYS)
-        if billed and pricing is not None:
-            amount = None
-            if pricing.is_free(model):
-                amount = 0.0
-                result.usage["costFree"] = True
-            elif pricing.table_for(model) == OPERATOR_TABLE:
-                amount = pricing.derive(usage, model)
-            if amount is not None:
-                result.usage["costUSD"] = round(
-                    result.usage.get("costUSD", 0) + amount, 6)
-                result.usage.setdefault("costPriced", True)
-                return
-        _accumulate_cost(usage, result, pricing=pricing, model=model)
+        _account_operator_rated(usage, result, pricing, model)
 
     def _after_child(self, pgid: int, result: IterationResult) -> None:
         """When the ladder or an interrupt ended the iteration, SIGKILL

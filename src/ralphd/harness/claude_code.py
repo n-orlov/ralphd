@@ -505,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         index = skills_index(list(cfg.get("skills") or []))
         if index:
             prompt = f"{index}\n\n{prompt}"
-    norm = Normaliser(model_ref=cfg.get("model") or "")
+    norm = Normaliser(model_ref=cfg.get("model") or "",
+                      provider=cfg.get("provider") or "anthropic")
     out = _Out()
     if endpoint:
         absent = [n for n in sorted(ENDPOINT_ENV) if not os.environ.get(n)]

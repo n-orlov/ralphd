@@ -1642,7 +1642,8 @@ never sums them silently:
 
 The operator map always wins over the built-in table, which carries an `AS_OF`
 date and a staleness verdict (the table includes Opus 5.5 and the gpt-6 family).
-A `claude-code` iteration is always `$0` with `costBasis: subscription`.
+A `claude-code` iteration is `$0` with `costBasis: subscription`, except a hat
+on an `anthropic_compatible` endpoint model (`costBasis: metered`).
 Requested and observed model identities (`model`, `modelRaw`) are retained so a
 gateway's actual routing can be examined. Surfaces consume the server-rendered
 `costDisplay` instead of re-deriving it; the runs list also sorts on a numeric
@@ -1651,11 +1652,15 @@ gateway's actual routing can be examined. Surfaces consume the server-rendered
 **Payer and basis (#298, 0.32.1).** A profile's `billing:` block names who pays
 (`payer`, a free-text label) and how (`basis`: `metered`, `subscription`,
 `chargeback` or `free`). Without the block the payer is the profile name and the
-basis `metered`; a `harness: claude-code` profile is always `subscription`;
+basis `metered`; a `harness: claude-code` profile is `subscription` (the block's basis for a mapped default model);
 `--llm host` takes the registry `billing:` (default payer `host models.json`);
 `--billing-payer`/`--billing-basis` override per run. `start` inlines the result
 into `job.yaml`, so a later profile edit never rewrites history.
-`JobConfig.billing_for(harness)` decides each hat's stamp: a `claude-code` hat
+`JobConfig.billing_for(harness, model)` decides each hat's stamp (E.6: a
+`claude-code` hat on a model the profile's `anthropic_compatible` block maps is
+stamped with the profile's payer and the block's `metered`/`chargeback` basis, and
+its cost is derived once from the operator's rate for the ralphd ref, never the
+SDK list price): a `claude-code` hat
 under a non-`claude-code` profile is stamped with `subscription_payer` (default
 `claude-code subscription`), and a pi hat under a `claude-code` profile with the
 profile name and `metered`. `stamp_billing` labels metered and chargeback usage

@@ -52,7 +52,6 @@ from ..engine.config import (
     DEFAULT_HARNESS,
     DEFAULT_PRICE_STRATEGY,
     DEFAULT_SUBSCRIPTION_PAYER,
-    HARNESS_FORCED_BASIS,
     HARNESS_REFUSED_BASES,
     HOST_BILLING_PAYER,
     HARNESSES,
@@ -60,6 +59,8 @@ from ..engine.config import (
     MUTATING_METHODS,
     PRICE_STRATEGIES,
     JobConfig,
+    endpoint_basis,
+    forced_basis,
 )
 from ..engine import findings
 from ..engine import petitions
@@ -2445,7 +2446,19 @@ def _job_billing(args, llm_profile, registry_billing: dict) -> dict | None:
         base, profile, harness = registry_billing, "host", DEFAULT_HARNESS
     payer = flag_payer.strip() if flag_payer else base["payer"]
     basis = flag_basis or base["basis"]
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    # E.6: decided per model -- a claude-code job whose default model the
+    # profile's `anthropic_compatible` block maps bills the block's basis.
+    block = (llm_profile or {}).get("anthropic_compatible") or {}
+    job_model = args.model or ((llm_profile or {}).get("model"))
+    endpoint = endpoint_basis(block, harness, job_model)
+    if flag_basis is None:
+        # `--model` may move the default on or off the endpoint's models.
+        basis = endpoint or forced_basis(harness, job_model, block) or basis
+    if endpoint and basis != endpoint:
+        die(2, f"--billing-basis {basis!r} contradicts the model {job_model!r}, "
+               f"which runs on the Anthropic-compatible endpoint and bills "
+               f"{endpoint!r}")
+    forced = forced_basis(harness, job_model, block)
     if forced and basis != forced:
         die(2, f"--billing-basis {basis!r} contradicts harness {harness!r}, "
                f"which always bills {forced!r}")
