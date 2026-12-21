@@ -79,43 +79,84 @@ def open_connection(path: str | Path, *, create: bool = False, connect: Connect 
     ``O_EXCL`` before calling :func:`create_catalogue`). ``create=True`` is for ``--init`` only: it
     sets WAL on the fresh file and expects no schema yet. Every other open reads the journal mode back
     and refuses a file that is not already in WAL mode (an ordinary start never repairs a catalogue),
-    then refuses a file that holds no ``catalogue_meta`` row. Any SQLite error while opening or
-    checking (a missing or read-only file, a file that is not a database) is ``catalogue_unsupported``
-    too, never a bare driver error. The connection is in autocommit mode: the caller runs explicit
+    then refuses a file that holds no ``catalogue_meta`` row. A pragma that reads back no value, and a
+    handle that cannot write the file (SQLite silently opens a write-protected file read-only even
+    under ``mode=rw``; a rolled-back write probe shows it), are refused too. Any error while opening
+    or checking (a missing file, a file that is not a database) is ``catalogue_unsupported`` as well,
+    never a bare driver error. The connection is in autocommit mode: the caller runs explicit
     transactions. ``connect`` is the seam a test substitutes to simulate a build that ignores a
     pragma or defaults to another level.
     """
     uri = f"{Path(path).absolute().as_uri()}?mode=rw"
     try:
         conn = connect(uri, uri=True, isolation_level=None, timeout=30.0)
-    except sqlite3.Error as exc:
+    except Exception as exc:  # noqa: BLE001 - every failure to open is a refusal, never a bare error
         raise CatalogueUnsupported(f"cannot open the file: {exc}") from exc
     try:
         try:
             _apply_pragmas(conn, create=create)
+            _probe_writable(conn)
             if not create:
                 schema_version(conn)
-        except sqlite3.Error as exc:
-            raise CatalogueUnsupported(f"cannot set up the connection: {exc}") from exc
+        except CatalogueUnsupported:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed on anything the driver or a build answers
+            raise CatalogueUnsupported(f"cannot set up the connection: {exc!r}") from exc
     except BaseException:
-        conn.close()
+        _close_quietly(conn)
         raise
     return conn
+
+
+def _close_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001 - the refusal already raised is the one that matters
+        pass
+
+
+def _pragma(conn: sqlite3.Connection, sql: str) -> object:
+    """The single value a pragma query reads back; no row, or not exactly one column, is a refusal."""
+    row = conn.execute(sql).fetchone()
+    if row is None or len(row) != 1:
+        raise CatalogueUnsupported(f"{sql} read back {row!r}, not one value")
+    return row[0]
 
 
 def _apply_pragmas(conn: sqlite3.Connection, *, create: bool) -> None:
     if create:
         conn.execute("PRAGMA journal_mode=WAL")
-    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-    if str(mode).lower() != "wal":
+    mode = _pragma(conn, "PRAGMA journal_mode")
+    if not isinstance(mode, str) or mode.lower() != "wal":
         raise CatalogueUnsupported(f"journal mode is {mode!r}, not wal")
     conn.execute("PRAGMA synchronous=FULL")
-    level = conn.execute("PRAGMA synchronous").fetchone()[0]
-    if level != SYNCHRONOUS_FULL:
+    level = _pragma(conn, "PRAGMA synchronous")
+    if type(level) is not int or level != SYNCHRONOUS_FULL:
         raise CatalogueUnsupported(f"synchronous reads back {level!r}, not FULL")
     conn.execute("PRAGMA foreign_keys=ON")
-    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+    enforced = _pragma(conn, "PRAGMA foreign_keys")
+    if type(enforced) is not int or enforced != 1:
         raise CatalogueUnsupported("foreign key enforcement cannot be enabled")
+
+
+_WRITE_PROBE = "CREATE TABLE main.catalogue_write_probe (x INTEGER)"
+
+
+def _probe_writable(conn: sqlite3.Connection) -> None:
+    """Prove the handle can write the file, then roll the probe back: nothing reaches the file.
+
+    SQLite opens a file this uid cannot write read-only even under ``mode=rw``, and the pragmas
+    still read back WAL and FULL on such a handle; only a write shows it. The probe takes the write
+    lock (waiting out the busy timeout behind another writer) and always ends rolled back.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_WRITE_PROBE)
+    except sqlite3.Error as exc:
+        raise CatalogueUnsupported(f"the file cannot be written through this connection: {exc}") from exc
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 _SCHEMA_V1: tuple[str, ...] = (
@@ -256,12 +297,19 @@ def schema_version(conn: sqlite3.Connection) -> int:
     return int(row[0])
 
 
+def _meta(conn: sqlite3.Connection, column: str) -> object:
+    row = conn.execute(f"SELECT {column} FROM catalogue_meta WHERE id = 1").fetchone()
+    if row is None:
+        raise CatalogueUnsupported("no catalogue_meta row")
+    return row[0]
+
+
 def catalogue_id(conn: sqlite3.Connection) -> str:
-    return str(conn.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone()[0])
+    return str(_meta(conn, "catalogue_id"))
 
 
 def generation(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT generation FROM catalogue_meta WHERE id = 1").fetchone()[0])
+    return int(_meta(conn, "generation"))
 
 
 def create_catalogue(

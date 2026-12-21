@@ -174,6 +174,81 @@ def test_creation_on_a_read_only_file_is_catalogue_unsupported(path, how):
     assert not path.with_name(path.name + "-wal").exists()
 
 
+class _NoRow(sqlite3.Connection):
+    """A connection whose answer to one pragma query is an empty result, not a value."""
+
+    silent: str = ""
+
+    def execute(self, sql, *args):  # noqa: D401
+        if sql.strip().upper() == self.silent:
+            return super().execute("SELECT 1 WHERE 0")
+        return super().execute(sql, *args)
+
+
+def _connect_answering_no_row(query: str):
+    cls = type("NoRow", (_NoRow,), {"silent": query})
+
+    def connect(target, **kwargs):
+        return sqlite3.connect(target, factory=cls, **kwargs)
+
+    return connect
+
+
+@pytest.mark.parametrize("query", ["PRAGMA JOURNAL_MODE", "PRAGMA SYNCHRONOUS", "PRAGMA FOREIGN_KEYS"])
+@pytest.mark.parametrize("create", [False, True])
+def test_a_pragma_that_reads_back_no_row_is_catalogue_unsupported(path, query, create):
+    if not create:
+        store.create_catalogue(path, CATALOGUE_ID).close()
+    connect = _connect_answering_no_row(query)
+    with pytest.raises(store.CatalogueUnsupported) as info:
+        if create:
+            store.create_catalogue(path, CATALOGUE_ID, connect=connect)
+        else:
+            store.open_connection(path, connect=connect)
+    assert info.value.reason == "catalogue_unsupported"
+    assert type(info.value) is store.CatalogueUnsupported
+
+
+@pytest.mark.parametrize("how", ["file_mode", "read_only_handle"])
+def test_an_ordinary_open_of_a_read_only_catalogue_is_catalogue_unsupported(path, how):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    before = path.read_bytes()
+    connect = sqlite3.connect
+    if how == "file_mode":
+        path.chmod(0o444)
+        if os.geteuid() == 0:  # root writes through the mode bits; SQLite must still see it read-only
+            connect = _read_only()
+    else:
+        connect = _read_only()
+    try:
+        with pytest.raises(store.CatalogueUnsupported) as info:
+            store.open_connection(path, connect=connect)
+    finally:
+        path.chmod(0o644)
+    assert info.value.reason == "catalogue_unsupported"
+    assert "written" in str(info.value)
+    assert path.read_bytes() == before
+
+
+def test_every_factory_connection_can_write_and_the_probe_leaves_nothing(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    conn = store.open_connection(path)
+    try:
+        assert not conn.in_transaction
+        assert _tables(conn) == set(store.CATALOGUE_TABLES)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE catalogue_meta SET generation = generation + 1 WHERE id = 1")
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    reopened = store.open_connection(path)
+    try:
+        assert store.generation(reopened) == 1
+        assert _tables(reopened) == set(store.CATALOGUE_TABLES)
+    finally:
+        reopened.close()
+
+
 def test_the_factory_never_creates_a_missing_file(tmp_path):
     missing = tmp_path / "absent.db"
     for create in (False, True):
