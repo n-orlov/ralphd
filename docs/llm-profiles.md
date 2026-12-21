@@ -557,6 +557,42 @@ An unset or unmapped level falls back to `medium`. The tier step-down of a
 codex hat's verify tier works unchanged on this table: whatever level the
 stepped-down rung carries maps to one of the three values.
 
+## Claude Code on an Anthropic-compatible endpoint (`anthropic_compatible`)
+
+By default every `claude-code` hat runs on the Claude subscription, with
+`CLAUDE_CODE_OAUTH_TOKEN`. A profile can opt chosen models into an
+Anthropic-compatible endpoint instead:
+
+```yaml
+anthropic_compatible:
+  base_url_env: EXAMPLE_ANTHROPIC_ENDPOINT   # names of variables, never values
+  token_env: EXAMPLE_ANTHROPIC_CRED
+  billing: metered                           # metered | chargeback
+  models:                                    # ralphd ref -> the endpoint's model name
+    example/glm-x: glm-x-endpoint-name
+```
+
+Routing is by model. A `claude-code` hat whose resolved model ref (after tier
+resolution) is a key of `models` is an opted-in hat: its Claude Code child gets
+`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the two declared variables,
+runs the endpoint's model name, and never receives `CLAUDE_CODE_OAUTH_TOKEN`.
+Every other `claude-code` hat, an unmapped `anthropic/*` ref included, keeps the
+subscription exactly as before, so one job can mix both, and a tier override
+moves a hat on or off the endpoint with its model. The route check accepts a
+mapped ref whatever its provider is spelled like and still refuses every other
+non-`anthropic/*` ref on `claude-code`.
+
+An opted-in hat fails closed. A missing or empty endpoint or token variable
+refuses `start` (and `llm test`) naming the variable, and a dispatch that still
+finds one unset ends with `claude_code_endpoint_not_configured`, a `refused`
+fault (the `cc-endpoint` family); it never falls back to the subscription. The
+two names must be valid variable names, differ, not be names ralphd reserves and
+not collide with a provider block's `base_url_env`/`token_env`; `billing` and a
+non-empty `models` are required. The token's value is redacted whatever its
+variable is called and is kept out of every other hat's child environment. The
+block is persisted in the run's `llm-wiring.json` (`anthropicCompatible`), so
+`resume` keeps it; a profile without the block changes nothing.
+
 ## Remapping a model's effort levels (`effort_map`)
 
 A provider may accept other effort strings than the harness tables send, or may

@@ -4751,7 +4751,9 @@ Three deliberate details:
   (`model_not_found`, only with the structured `http_status` a `claude-code`
   runner reports, so pi's text-only gateway 404 stays `infra`, in a run and in
   `llm test`), and the `claude-code` harness's own pre-flight
-  refusals `cc-version`, `cc-cli-missing` and `cc-root`, and the `codex`
+  refusals `cc-version`, `cc-cli-missing`, `cc-root` and `cc-endpoint`
+  (`claude_code_endpoint_not_configured`: an opted-in hat's endpoint or token
+  variable is unset), and the `codex`
   harness's `codex-gateway` (`codex_gateway_not_configured`), `codex-version`
   (`codex_version_too_old`) and `codex-cli-missing` (`codex_cli_not_found`). `matched_refusal()`
   needs a provider family to come with an HTTP 400, 401, 403 or 404 (the

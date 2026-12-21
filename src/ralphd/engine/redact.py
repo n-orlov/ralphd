@@ -42,7 +42,8 @@ import threading
 from pathlib import Path
 
 from .llm import current_env
-from .providers import declared_token_names, read_declarations
+from .providers import (anthropic_token_names, declared_token_names,
+                        read_anthropic_compatible, read_declarations)
 
 # Secret-shaped env var *names* (case-insensitive) that are candidates for
 # redaction regardless of source (process env or a `PUT /config/llm`
@@ -155,12 +156,15 @@ def build_redaction_map(home: Path | None = None,
 
     E.3: a variable a provider declares as its `token_env` (the run's
     persisted `llm-wiring.json` under `config_dir`, `CONFIG_DIR` by default) is
-    a candidate whatever its name looks like.
+    a candidate whatever its name looks like, and so is the `token_env` of an
+    `anthropic_compatible` block (E.6).
     """
     home = home or _home()
     out: dict[str, str] = {}
     from . import config as engine_config  # read at call time (repointable)
-    declared = declared_token_names(read_declarations(config_dir or engine_config.CONFIG_DIR))
+    wiring_dir = config_dir or engine_config.CONFIG_DIR
+    declared = (declared_token_names(read_declarations(wiring_dir))
+                | anthropic_token_names(read_anthropic_compatible(wiring_dir)))
     _from_env(dict(os.environ), "env:", out, declared)
     _from_env(current_env(), "env:", out, declared)
     creds_dir = home / ".creds"

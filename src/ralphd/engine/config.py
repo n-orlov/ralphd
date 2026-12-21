@@ -14,7 +14,8 @@ import yaml
 from . import privsep
 from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
-from .providers import WIRE_OPENAI_RESPONSES, declared_wire, read_declarations
+from .providers import (WIRE_OPENAI_RESPONSES, declared_wire, read_anthropic_compatible,
+                        read_declarations)
 
 log = logging.getLogger("ralphd.config")
 
@@ -974,6 +975,12 @@ class JobConfig:
     # from the run's persisted `llm-wiring.json`, so a resume routes like the
     # start did; empty (the default) leaves every route as it was.
     provider_decls: dict = field(default_factory=dict)
+    # E.6: the profile's `anthropic_compatible` block (`baseUrlEnv`, `tokenEnv`,
+    # `billing`, `models`), loaded like `provider_decls`: never from job.yaml.
+    # A claude-code hat whose resolved model is a key of `models` routes to the
+    # endpoint; empty (the default) leaves every claude-code hat on the
+    # subscription.
+    anthropic_compatible: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
     def _validate_judge_retry_max(self) -> None:
@@ -1042,8 +1049,10 @@ class JobConfig:
         known = {f for f in cls.__dataclass_fields__ if f != "extra"}
         kwargs = {k: v for k, v in raw.items() if k in known}
         kwargs.pop("provider_decls", None)  # never from job.yaml (see the field)
+        kwargs.pop("anthropic_compatible", None)  # nor this one
         cfg = cls(**kwargs, extra={k: v for k, v in raw.items() if k not in known})
         cfg.provider_decls = read_declarations(path.parent)
+        cfg.anthropic_compatible = read_anthropic_compatible(path.parent)
         if tok := os.environ.get("RALPHD_API_TOKEN"):
             cfg.api_token = tok
         if tok := os.environ.get("RALPHD_CONTROL_TOKEN"):

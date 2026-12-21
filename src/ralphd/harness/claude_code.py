@@ -15,7 +15,12 @@ What it does, in order:
    `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_BEDROCK_*`,
    `ANTHROPIC_VERTEX_*`, `AWS_BEARER_TOKEN_BEDROCK`, `CLAUDECODE`,
    `CLAUDE_EFFORT`, `CLAUDE_PID`, `CLAUDE_CONFIG_DIR` and every `CLAUDE_CODE_*` except
-   `CLAUDE_CODE_OAUTH_TOKEN` are removed. The SDK itself then sets
+   `CLAUDE_CODE_OAUTH_TOKEN` are removed (E.6: for a hat routed to the
+   profile's Anthropic-compatible endpoint, the config's `anthropic_endpoint`
+   flag keeps `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`, which the
+   engine set from the declared variables, and removes the OAuth token; an
+   unset one ends the call in-band with `claude_code_endpoint_not_configured`).
+   The SDK itself then sets
    `CLAUDE_CODE_ENTRYPOINT=sdk-py`, `CLAUDE_AGENT_SDK_VERSION` and
    `CLAUDE_CODE_SDK_READS_SESSION_STATE`.
 3. Runs `<cli> -v` and refuses to go on below
@@ -70,6 +75,7 @@ from ..cli.versions import (
     EmptyProbeOutput, ProbeFailed, cli_file_exists, compare_versions,
 )
 from ..engine import hat_tools as hat_tools_mod
+from ..engine import providers as providers_mod
 from ..engine.config import CLAUDE_CODE_MIN_VERSION
 from .normalise import RAW_ENVELOPE_TYPE, Normaliser
 from .skills_index import skills_index  # noqa: F401  (re-exported)
@@ -163,13 +169,26 @@ def effort_options(thinking: str | None, effort: str | None,
     return dict(EFFORT_TABLE.get(level, {}))
 
 
-def scrub_environ(env: Any) -> list[str]:
+ENDPOINT_ENV = frozenset({"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"})
+ENDPOINT_NOT_CONFIGURED = providers_mod.ENDPOINT_NOT_CONFIGURED
+
+
+def scrub_environ(env: Any, *, endpoint: bool = False) -> list[str]:
     """Remove from `env` (in place) what the CLI child must not inherit.
-    Returns the removed names, sorted."""
+    Returns the removed names, sorted.
+
+    `endpoint` (E.6: the hat is routed to the profile's Anthropic-compatible
+    endpoint) keeps `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`, which the
+    engine set from the declared variables, and removes
+    `CLAUDE_CODE_OAUTH_TOKEN`: the subscription's token never rides along to
+    an endpoint. Everything else is stripped as for any hat."""
     removed = []
     for name in list(env):
+        keep_oauth = name == KEPT_CLAUDE_CODE_ENV and not endpoint
+        if endpoint and name in ENDPOINT_ENV:
+            continue
         if (name in STRIPPED_ENV or name.startswith(STRIPPED_ENV_PREFIXES)
-                or (name.startswith("CLAUDE_CODE_") and name != KEPT_CLAUDE_CODE_ENV)):
+                or (name.startswith("CLAUDE_CODE_") and not keep_oauth)):
             del env[name]
             removed.append(name)
     return sorted(removed)
@@ -477,7 +496,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = json.loads(Path(args.config).read_text())
     _redirect_stderr(cfg.get("stderr_log"))
     prompt = sys.stdin.read()
-    removed = scrub_environ(os.environ)
+    endpoint = bool(cfg.get("anthropic_endpoint"))
+    removed = scrub_environ(os.environ, endpoint=endpoint)
     if removed:
         _log(f"ralphd: removed from the CLI env: {', '.join(removed)}")
     os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] = "1"
@@ -487,6 +507,14 @@ def main(argv: list[str] | None = None) -> int:
             prompt = f"{index}\n\n{prompt}"
     norm = Normaliser(model_ref=cfg.get("model") or "")
     out = _Out()
+    if endpoint:
+        absent = [n for n in sorted(ENDPOINT_ENV) if not os.environ.get(n)]
+        if absent:
+            # Fail closed: an endpoint hat never runs on the subscription.
+            out.finish(norm, {"type": ENDPOINT_NOT_CONFIGURED,
+                              "message": f"{', '.join(absent)} not set for the "
+                                         f"Anthropic-compatible endpoint"})
+            return 1
     cli = resolve_cli_path()
     refusal = version_gate(cli, cli_version(cli))
     if refusal is not None:

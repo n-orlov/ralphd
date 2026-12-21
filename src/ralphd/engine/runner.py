@@ -38,8 +38,10 @@ from .config import CONTROL_PLANE_ENV_VARS
 from .pricing import OPERATOR_TABLE, PricingSource
 from .privsep import agent_child_kwargs
 from .providers import (
+    ENDPOINT_NOT_CONFIGURED, anthropic_endpoint_model, anthropic_token_names,
     declared_env_names, declared_token_names, effort_map_for, mapped_effort,
-    other_token_names, read_declarations, read_model_settings,
+    other_token_names, read_anthropic_compatible, read_declarations,
+    read_model_settings,
 )
 from .redact import MIN_SECRET_LEN, scrub_text
 from .skills import ambient_home, link_skills, skill_description, verify_placement_and_report
@@ -317,6 +319,14 @@ class _ChildProcessRunner:
         # that repoints `config.CONFIG_DIR` repoints this read too.
         from . import config as engine_config
         return read_declarations(Path(cfg or engine_config.CONFIG_DIR))
+
+    def _anthropic_compatible(self) -> dict:
+        """E.6: the profile's `anthropic_compatible` block from the run's
+        persisted LLM wiring, `{}` without one (or without a config dir)."""
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        from . import config as engine_config
+        return read_anthropic_compatible(Path(cfg or engine_config.CONFIG_DIR))
 
     def _effort_map(self, model: str | None) -> dict[str, str]:
         """E.5: the `effort_map` the profile declares for `model`, the model
@@ -811,8 +821,12 @@ class PiRunner(_ChildProcessRunner):
         # E.3: a pi hat sees only the token its own model's provider declares;
         # every declared token's value is still scrubbed from what it writes.
         decls = self._declarations()
-        self._extra_secrets = self._declared_secret_map(declared_token_names(decls), env)
-        for name in other_token_names(decls, model):
+        # E.6: nor the token of an Anthropic-compatible endpoint, which only a
+        # claude-code hat routed to it ever gets.
+        anthropic_tokens = anthropic_token_names(self._anthropic_compatible())
+        self._extra_secrets = self._declared_secret_map(
+            declared_token_names(decls) | anthropic_tokens, env)
+        for name in other_token_names(decls, model) | anthropic_tokens:
             env.pop(name, None)
         return await self._run_child(cmd, env, prompt, transcript,
                                      IterationResult(), timeout_s,
@@ -959,6 +973,13 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             cli_model = model
             if cli_model and cli_model.startswith(_ANTHROPIC_PREFIX):
                 cli_model = cli_model[len(_ANTHROPIC_PREFIX):]
+            # E.6: a hat whose resolved model is a key of the profile's
+            # `anthropic_compatible` models runs on that endpoint, under the
+            # endpoint's own model name; every other hat is unchanged.
+            endpoint = self._anthropic_compatible()
+            endpoint_model = anthropic_endpoint_model(endpoint, model)
+            if endpoint_model:
+                cli_model = endpoint_model
             wrapper_cfg = {
                 "model": cli_model,
                 "thinking": thinking,
@@ -972,6 +993,7 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 "run_root": run_root,
                 "skills": skills,
                 "stderr_log": str(scratch / "stderr.log"),
+                **({"anthropic_endpoint": True} if endpoint_model else {}),
             }
             cfg_path = scratch / "wrapper.json"
             cfg_path.write_text(json.dumps(wrapper_cfg, indent=2) + "\n")
@@ -983,11 +1005,42 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             # everything this runner writes.
             decls = self._declarations()
             declared = declared_token_names(decls)
-            self._extra_secrets = self._declared_secret_map(declared, env)
+            endpoint_vars = anthropic_token_names(endpoint)
+            self._extra_secrets = self._declared_secret_map(
+                declared | endpoint_vars, env)
             # ... nor the codex gateway's default token, which the wrapper
             # would strip before spawning the CLI anyway.
             for name in declared | {codex_harness.TOKEN_ENV}:
                 env.pop(name, None)
+            if endpoint_model:
+                # E.6: the endpoint route. The declared variables become the
+                # CLI's `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, and the
+                # subscription's OAuth token never reaches this child. A
+                # missing one refuses the dispatch: no fallback to the
+                # subscription.
+                base_value = env.get(endpoint["baseUrlEnv"])
+                token_value = env.get(endpoint["tokenEnv"])
+                for name in (endpoint["baseUrlEnv"], endpoint["tokenEnv"]):
+                    env.pop(name, None)
+                env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+                env.pop("ANTHROPIC_BASE_URL", None)
+                env.pop("ANTHROPIC_AUTH_TOKEN", None)
+                absent = [n for n, v in ((endpoint["baseUrlEnv"], base_value),
+                                         (endpoint["tokenEnv"], token_value)) if not v]
+                if absent:
+                    result.error_message = (
+                        f"{ENDPOINT_NOT_CONFIGURED}: {', '.join(absent)} "
+                        f"{'is' if len(absent) == 1 else 'are'} not set; the model "
+                        f"{model!r} is routed to the profile's Anthropic-compatible "
+                        f"endpoint and does not fall back to the subscription")
+                    return result
+                env["ANTHROPIC_BASE_URL"] = base_value
+                env["ANTHROPIC_AUTH_TOKEN"] = token_value
+            else:
+                # An ordinary hat never sees the endpoint's token or URL.
+                for name in endpoint_vars | (
+                        {endpoint["baseUrlEnv"]} if endpoint else set()):
+                    env.pop(name, None)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
             self._raw_path = transcript.with_name(transcript.stem + ".claude.jsonl")
@@ -1358,9 +1411,10 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
             if token_env:
                 self._header_secrets.update(
                     self._declared_secret_map({token_env}, env))
-            self._header_secrets.update(
-                self._declared_secret_map(other_token_names(decls, model), env))
-            for name in other_token_names(decls, model):
+            hidden = other_token_names(decls, model) | anthropic_token_names(
+                self._anthropic_compatible())
+            self._header_secrets.update(self._declared_secret_map(hidden, env))
+            for name in hidden:
                 env.pop(name, None)
             # ... and what the wrapper strips before it spawns `codex` (the
             # Claude OAuth token, other routing variables, the gateway

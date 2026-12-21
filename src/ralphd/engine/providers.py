@@ -322,3 +322,118 @@ def mapped_effort(effort_map: dict[str, str] | None, thinking: str | None,
     wins"), None when there is no map, no level or the level is unmapped."""
     level = thinking or effort
     return (effort_map or {}).get(level) if level else None
+
+
+# -- E.6: an Anthropic-compatible endpoint for claude-code hats ---------------
+
+ANTHROPIC_COMPATIBLE_KEY = "anthropicCompatible"
+# The in-band signature of a claude-code hat routed to an Anthropic-compatible
+# endpoint whose endpoint or token variable is not set: the dispatch is
+# refused, never sent to the subscription.
+ENDPOINT_NOT_CONFIGURED = "claude_code_endpoint_not_configured"
+ANTHROPIC_COMPATIBLE_BILLINGS = ("metered", "chargeback")
+_ANTHROPIC_COMPATIBLE_KEYS = ("base_url_env", "token_env", "billing", "models")
+
+
+def parse_anthropic_compatible(name: str, raw: object) -> dict:
+    """A profile's optional top-level `anthropic_compatible:` block as
+    `{"baseUrlEnv", "tokenEnv", "billing", "models": {ref: endpoint model}}`,
+    `{}` when the profile has none.
+
+    `base_url_env` and `token_env` are the NAMES of the variables holding the
+    endpoint and its bearer token (valid, distinct, not reserved: the same
+    rules a provider declaration follows); `billing` is `metered` or
+    `chargeback`; `models` maps ralphd model refs to the model names the
+    endpoint knows, and is what decides which claude-code hats use the
+    endpoint. Raises `ProviderDeclarationError` naming the profile and key."""
+    if raw is None:
+        return {}
+    where = f"llm profile '{name}': anthropic_compatible"
+    if not isinstance(raw, dict):
+        raise ProviderDeclarationError(f"{where}: must be a mapping")
+    extra = sorted(str(k) for k in raw if k not in _ANTHROPIC_COMPATIBLE_KEYS)
+    if extra:
+        raise ProviderDeclarationError(
+            f"{where}: {', '.join(extra)}: not a key of this block "
+            f"(allowed: {', '.join(_ANTHROPIC_COMPATIBLE_KEYS)})")
+    missing = [k for k in _ANTHROPIC_COMPATIBLE_KEYS if k not in raw]
+    if missing:
+        raise ProviderDeclarationError(f"{where}: {', '.join(missing)}: required")
+    base = _check_env_name(where, "base_url_env", raw["base_url_env"])
+    token = _check_env_name(where, "token_env", raw["token_env"])
+    if base == token:
+        raise ProviderDeclarationError(
+            f"{where}: base_url_env and token_env must name different variables")
+    billing = raw["billing"]
+    if billing not in ANTHROPIC_COMPATIBLE_BILLINGS:
+        raise ProviderDeclarationError(
+            f"{where}: billing: {billing!r} is not one of "
+            f"{'|'.join(ANTHROPIC_COMPATIBLE_BILLINGS)}")
+    models = raw["models"]
+    if not isinstance(models, dict) or not models:
+        raise ProviderDeclarationError(
+            f"{where}: models: must be a non-empty mapping of ralphd model ref "
+            f"to the endpoint's model name")
+    clean: dict[str, str] = {}
+    for ref, endpoint_model in models.items():
+        if not isinstance(ref, str) or not ref.strip():
+            raise ProviderDeclarationError(
+                f"{where}: models: {ref!r} is not a model ref")
+        if not isinstance(endpoint_model, str) or not endpoint_model.strip():
+            raise ProviderDeclarationError(
+                f"{where}: models.{ref}: {endpoint_model!r} is not a non-empty "
+                f"string")
+        clean[ref.strip()] = endpoint_model.strip()
+    return {"baseUrlEnv": base, "tokenEnv": token, "billing": billing,
+            "models": clean}
+
+
+def clean_anthropic_compatible(raw: object) -> dict:
+    """`raw` (a persisted `anthropicCompatible` object) as the dict
+    `parse_anthropic_compatible` returns, `{}` when anything is malformed
+    (a half-read block must never route a hat to an endpoint)."""
+    if not isinstance(raw, dict):
+        return {}
+    base, token = raw.get("baseUrlEnv"), raw.get("tokenEnv")
+    models = raw.get("models")
+    if (not isinstance(base, str) or not ENV_NAME_RE.fullmatch(base)
+            or not isinstance(token, str) or not ENV_NAME_RE.fullmatch(token)
+            or base == token
+            or raw.get("billing") not in ANTHROPIC_COMPATIBLE_BILLINGS
+            or not isinstance(models, dict)):
+        return {}
+    keep = {k: v for k, v in models.items()
+            if isinstance(k, str) and k and isinstance(v, str) and v}
+    if not keep:
+        return {}
+    return {"baseUrlEnv": base, "tokenEnv": token, "billing": raw["billing"],
+            "models": keep}
+
+
+def read_anthropic_compatible(config_dir: Path) -> dict:
+    """The block persisted in `<config_dir>/llm-wiring.json`, `{}` when the
+    file or key is absent or unreadable (read like `read_declarations`)."""
+    from . import privsep
+    try:
+        with privsep.root_for_write():
+            doc = json.loads(wiring_path(config_dir).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    return clean_anthropic_compatible(doc.get(ANTHROPIC_COMPATIBLE_KEY))
+
+
+def anthropic_endpoint_model(block: dict | None, ref: str | None) -> str | None:
+    """The endpoint's model name when `ref` (the model a claude-code hat
+    resolved to, after tier resolution) is a key of the block's `models`,
+    else None: the hat keeps the subscription route."""
+    if not block or not ref:
+        return None
+    return (block.get("models") or {}).get(ref)
+
+
+def anthropic_token_names(block: dict | None) -> set[str]:
+    """The token variable the block declares, as a set (empty without one)."""
+    token = (block or {}).get("tokenEnv")
+    return {token} if token else set()

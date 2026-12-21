@@ -756,7 +756,8 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
                       header_ref_names: set[str] | None = None,
                       builtin_providers: list[str] | None = None,
                       provider_decls: dict | None = None,
-                      model_settings: dict | None = None) -> None:
+                      model_settings: dict | None = None,
+                      anthropic_compatible: dict | None = None) -> None:
     """Persist the *resolved* env vars + extra mounts contributed by
     `--llm` wiring at `start` time (task 058, operator steering 018), and
     the resolved `--llm-header` pairs (task 045, #177), so `ralphctl
@@ -797,10 +798,16 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
     `model_settings` (E.5) is the profile's `models.<ref>.effort_map` entries
     (`{ref: {"effortMap": {...}}}`), stored as `models` and read back by the
     runners; values are provider effort strings, never secrets.
+
+    `anthropic_compatible` (E.6) is the profile's opt-in block for claude-code
+    hats (`baseUrlEnv`, `tokenEnv`, `billing`, `models`: names and a billing
+    basis, never a value), stored as `anthropicCompatible`; the runner, the
+    route check and `resume` read it back unchanged.
     """
     path = _llm_wiring_path(cdir)
     if (not env and not mounts and not headers and not builtin_providers
-            and not provider_decls and not model_settings):
+            and not provider_decls and not model_settings
+            and not anthropic_compatible):
         # nothing --llm-wiring-specific to remember (e.g. `--llm none`, or
         # a profile/host env that set nothing) -- leave no file rather
         # than writing an empty one.
@@ -817,6 +824,9 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
         doc["providers"] = json.loads(json.dumps(provider_decls))
     if model_settings:
         doc["models"] = json.loads(json.dumps(model_settings))
+    if anthropic_compatible:
+        doc[providers_mod.ANTHROPIC_COMPATIBLE_KEY] = json.loads(
+            json.dumps(anthropic_compatible))
     path.write_text(json.dumps(doc, indent=2))
     os.chmod(path, 0o600)
 
@@ -839,7 +849,9 @@ def _read_llm_wiring(cdir: Path) -> dict:
             "headerRefNames": set(headers if recorded is None else recorded),
             "builtinProviders": list(doc.get("builtinProviders") or []),
             "providers": providers_mod.clean_declarations(doc.get("providers")),
-            "models": providers_mod.clean_model_settings(doc.get("models"))}
+            "models": providers_mod.clean_model_settings(doc.get("models")),
+            "anthropicCompatible": providers_mod.clean_anthropic_compatible(
+                doc.get(providers_mod.ANTHROPIC_COMPATIBLE_KEY))}
 
 
 def _extra_env_wiring_path(cdir: Path) -> Path:
@@ -2984,7 +2996,8 @@ def cmd_start(args):
                           wiring_headers, wiring_header_ref_names,
                           llm_profile["builtin_providers"],
                           llm_profile.get("provider_decls"),
-                          llm_profile.get("model_settings"))
+                          llm_profile.get("model_settings"),
+                          llm_profile.get("anthropic_compatible"))
     else:
         _write_llm_wiring(cdir, "none", {}, [])
     # Resolved `name=value` pairs from --forward-env/--llm-env/--env, in
@@ -4333,7 +4346,7 @@ def cmd_resume(args):
         _write_llm_wiring(cdir, wiring["mode"], wiring["env"], wiring["mounts"],
                           effective_headers, effective_ref_names,
                           wiring["builtinProviders"], wiring["providers"],
-                          wiring["models"])
+                          wiring["models"], wiring["anthropicCompatible"])
 
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read
@@ -6875,7 +6888,8 @@ def _llm_test_resolve(name: str) -> dict:
     diagnostic."""
     resolved = {"model": None, "env": {}, "mounts": [], "pi": None,
                 "pi_dir": None, "harness": DEFAULT_HARNESS,
-                "builtin_providers": [], "provider_decls": {}}
+                "builtin_providers": [], "provider_decls": {},
+                "anthropic_compatible": {}}
     if name == "none":
         return resolved
     if name == "host":
@@ -6897,7 +6911,8 @@ def _llm_test_resolve(name: str) -> dict:
             "mounts": profile["mounts"], "pi": profile["pi"],
             "harness": profile.get("harness") or DEFAULT_HARNESS,
             "builtin_providers": list(profile.get("builtin_providers") or []),
-            "provider_decls": dict(profile.get("provider_decls") or {})}
+            "provider_decls": dict(profile.get("provider_decls") or {}),
+            "anthropic_compatible": dict(profile.get("anthropic_compatible") or {})}
 
 
 def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
@@ -6912,7 +6927,8 @@ def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
             model_overrides=_resolve_model_table(args, cfg, reg_cfg),
             model_tiers=_resolve_model_tiers_table(args, cfg, reg_cfg),
             harnesses=_resolve_harness_table(args, cfg, reg_cfg, resolved["harness"]),
-            provider_decls=dict(resolved.get("provider_decls") or {}))
+            provider_decls=dict(resolved.get("provider_decls") or {}),
+            anthropic_compatible=dict(resolved.get("anthropic_compatible") or {}))
     except (TypeError, ValueError) as e:
         die(2, f"llm test --hats: the merged model tables do not load: {e}")
 
@@ -6943,11 +6959,13 @@ def _llm_test_check_pair_routes(pairs: list[tuple], resolved: dict) -> None:
     declared-setting preflight over the profile env -- with or without
     `--no-ping`. A refusal exits 1 and no container runs."""
     decls = resolved.get("provider_decls") or {}
+    anthropic = resolved.get("anthropic_compatible") or {}
     for harness, model in pairs:
         try:
-            check_ref_route(harness, model, decls, where="the model")
+            check_ref_route(harness, model, decls, where="the model",
+                            anthropic=anthropic)
             check_declared_settings(harness, model, decls, resolved["env"],
-                                    where="the model")
+                                    where="the model", anthropic=anthropic)
         except UnroutableHatModel as e:
             die(1, str(e))
 
@@ -7040,9 +7058,15 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
     # E.3: the provider declarations a run persists in `llm-wiring.json`, so
     # the ping's runner routes and names its variables as a run does.
     decls = resolved.get("provider_decls")
-    if decls:
+    anthropic = resolved.get("anthropic_compatible")
+    if decls or anthropic:
         wiring = stage / "llm-wiring.json"
-        wiring.write_text(json.dumps({"mode": "llm-test", "providers": decls}))
+        doc = {"mode": "llm-test"}
+        if decls:
+            doc["providers"] = decls
+        if anthropic:
+            doc[providers_mod.ANTHROPIC_COMPATIBLE_KEY] = anthropic
+        wiring.write_text(json.dumps(doc))
         os.chmod(wiring, 0o600)
         _ensure_run_dir_agent_owned(wiring)
         staged.append(wiring)

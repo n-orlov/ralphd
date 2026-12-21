@@ -532,3 +532,83 @@ def test_a_profile_level_only_profile_with_no_pi_fragment_still_persists(ctl):
     res = _start(ctl, "tst-top-nopi")
     assert res.returncode == 0, res.stderr
     assert _wiring(ctl, "tst-top-nopi")["providers"] == {"example": WIRED}
+
+
+# -- E.6: the `anthropic_compatible` block of a claude-code profile -------------
+
+AC_BLOCK = {"base_url_env": "EXAMPLE_ANTHROPIC_ENDPOINT", "token_env": "EXAMPLE_ANTHROPIC_CRED",
+            "billing": "metered", "models": {"example/glm-x": "glm-x-endpoint-name"}}
+AC_WIRED = {"baseUrlEnv": "EXAMPLE_ANTHROPIC_ENDPOINT", "tokenEnv": "EXAMPLE_ANTHROPIC_CRED",
+            "billing": "metered", "models": {"example/glm-x": "glm-x-endpoint-name"}}
+
+
+def _anthropic_profile(**top) -> dict:
+    return {"description": "example", "model": "example/glm-x", "harness": "claude-code",
+            "env": {"EXAMPLE_ANTHROPIC_ENDPOINT": "https://anthropic.example.invalid",
+                    "EXAMPLE_ANTHROPIC_CRED": "endpoint-bearer-FOR-TESTS-ONLY-0101"},
+            "anthropic_compatible": AC_BLOCK, **top}
+
+
+def test_start_and_resume_keep_the_anthropic_compatible_block(ctl):
+    ctl.write_profile("example", _anthropic_profile())
+    assert _start(ctl, "tst-ac").returncode == 0
+    assert _wiring(ctl, "tst-ac")["anthropicCompatible"] == AC_WIRED
+    assert "endpoint-bearer-FOR-TESTS-ONLY-0101" not in json.dumps(_wiring(ctl, "tst-ac")
+                                                                   ["anthropicCompatible"])
+    for extra in ((), ("--llm-header", "X-Jira-ID=EST-2"), ()):
+        res = _resume(ctl, "tst-ac", *extra)
+        assert res.returncode == 0, res.stderr
+        assert _wiring(ctl, "tst-ac")["anthropicCompatible"] == AC_WIRED
+    from ralphd.engine import config as engine_config
+    cfg = engine_config.JobConfig.load(ctl.config_dir("tst-ac") / "job.yaml")
+    assert cfg.anthropic_compatible == AC_WIRED
+
+
+def test_a_profile_without_the_block_persists_no_anthropic_compatible_key(ctl):
+    doc = _anthropic_profile()
+    del doc["anthropic_compatible"]
+    ctl.write_profile("example", doc)
+    assert _start(ctl, "tst-noac").returncode == 0
+    wiring = ctl.config_dir("tst-noac") / "llm-wiring.json"
+    assert not wiring.exists() or "anthropicCompatible" not in json.loads(wiring.read_text())
+
+
+def test_llm_test_routes_a_mapped_claude_code_ref_and_refuses_an_unmapped_one(ctl):
+    ctl.write_profile("example", _anthropic_profile())
+    ok = ctl.run("llm", "test", "example", "--hats", "--no-ping",
+                 "--model-for-tier", "worker:hard=example/glm-x")
+    assert ok.returncode == 0, ok.stderr
+    refused = ctl.run("llm", "test", "example", "--hats", "--no-ping",
+                      "--model-for-tier", "worker:hard=example/unmapped")
+    assert refused.returncode == 1
+    assert "tier 'hard' runs on the claude-code harness" in refused.stderr
+
+
+@pytest.mark.parametrize("missing", ["EXAMPLE_ANTHROPIC_ENDPOINT", "EXAMPLE_ANTHROPIC_CRED"])
+@pytest.mark.parametrize("hats", [False, True], ids=["plain", "hats"])
+def test_llm_test_refuses_a_mapped_ref_whose_variable_is_unset_as_a_run_does(ctl, missing, hats):
+    doc = _anthropic_profile()
+    del doc["env"][missing]
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--image", "ralphd:pinned",
+                  *(["--hats"] if hats else []))
+    assert res.returncode == 1
+    assert f"{missing} is not set" in res.stderr
+    assert "claude_code_endpoint_not_configured" in res.stderr
+    assert _ping_runs(ctl) == []
+
+
+def test_llm_test_stages_the_block_for_the_ping_container(ctl, monkeypatch):
+    ctl.write_profile("example", _anthropic_profile())
+    staged: dict = {}
+    real = cli_main._llm_test_stage_pi
+
+    def spy(resolved, header_overrides, stage):
+        out = real(resolved, header_overrides, stage)
+        wiring = stage / "llm-wiring.json"
+        staged["doc"] = json.loads(wiring.read_text()) if wiring.exists() else None
+        return out
+
+    monkeypatch.setattr(cli_main, "_llm_test_stage_pi", spy)
+    ctl.run("llm", "test", "example", "--image", "ralphd:pinned")
+    assert staged["doc"]["anthropicCompatible"] == AC_WIRED

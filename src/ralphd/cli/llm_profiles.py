@@ -392,6 +392,22 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
     except providers_mod.ProviderDeclarationError as e:
         raise ProfileError(str(e)) from None
 
+    # E.6: `anthropic_compatible:` -- names, a billing basis and a model map,
+    # all literal; its variable names may not collide with a provider's.
+    try:
+        anthropic_compatible = providers_mod.parse_anthropic_compatible(
+            name, doc.get("anthropic_compatible"))
+        taken = {n for d in provider_decls.values()
+                 for n in (d.get("baseUrlEnv"), d.get("tokenEnv")) if n}
+        clash = sorted({anthropic_compatible.get("baseUrlEnv"),
+                        anthropic_compatible.get("tokenEnv")} & taken)
+        if clash:
+            raise providers_mod.ProviderDeclarationError(
+                f"llm profile '{name}': anthropic_compatible: {', '.join(clash)}: "
+                f"already declared by a provider block; use different variables")
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
     return {
         "description": doc.get("description"),
         "model": doc.get("model"),
@@ -406,6 +422,7 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         "builtin_providers": list(builtin_providers),
         "provider_decls": provider_decls,
         "model_settings": model_settings,
+        "anthropic_compatible": anthropic_compatible,
         "env": resolved_env,
         "mounts": mounts,
         "pi": pi_fragment,

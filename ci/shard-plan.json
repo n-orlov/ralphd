@@ -368,6 +368,7 @@
     "tests/component/engine/test_aborted_stream_fault_class.py": 0.99,
     "tests/component/engine/test_absolute_timestamps.py": 2.81,
     "tests/component/engine/test_answer_outcomes.py": 5.84,
+    "tests/component/engine/test_anthropic_compatible_routing.py": 3.5,
     "tests/component/engine/test_approach_progress_context.py": 0.24,
     "tests/component/engine/test_approach_start_head_persistence.py": 7.34,
     "tests/component/engine/test_artifact_raw_route.py": 6.22,
@@ -2404,11 +2405,12 @@
     {
      "id": "component-17",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 235.2,
      "modules": [
       "tests/component/cli/test_cli_status_degraded.py",
       "tests/component/container/test_dockerfile_arch_guard.py",
       "tests/component/engine/test_aborted_stream_fault_class.py",
+      "tests/component/engine/test_anthropic_compatible_routing.py",
       "tests/component/engine/test_cli_iteration_detail.py",
       "tests/component/engine/test_contract_ladder_writer_limit.py",
       "tests/component/engine/test_docker_run_report.py",
