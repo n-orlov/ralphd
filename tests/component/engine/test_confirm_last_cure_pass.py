@@ -34,6 +34,7 @@ from tests.component.judges.test_rejection_ladder import (
     APPROACH_LEFT_EDGE, CURE_EDGE, JUDGES, PARK_EDGE, _drive, _finding, _make,
     _status)
 
+from ralphd.cli.main import _format_gate_rejection_ending_lines
 from ralphd.engine import answer as answering
 from ralphd.engine import state
 from ralphd.engine.config import JobConfig
@@ -339,6 +340,96 @@ def test_a_restarted_engine_over_the_park_keeps_the_question(tmp_path, judge):
 
     assert before["trigger"] == TRIGGER
     assert outcome == ("advance", "cure", CURE_EDGE[judge])
+
+
+# -- what the final peer gate's rejection is recorded as (`gateRejectionEnding`) --
+
+def _gate_line(sup) -> str:
+    return "\n".join(_format_gate_rejection_ending_lines(
+        _status(sup).get("gateRejectionEnding")))
+
+
+def test_a_final_gate_park_does_not_report_the_budget_exhausted(tmp_path):
+    sup = _final(tmp_path, "verdict_gate", used=0)[0]   # an earlier rejection,
+    assert _status(sup)["gateRejectionEnding"] == state.GATE_REJECTION_ENDING_CURE_TAKEN
+
+    outcome = _drive(sup, "verdict_gate", list(ITEMS))  # then the last round's
+
+    assert outcome == ("advance", "paused", PARK_EDGE["verdict_gate"])
+    assert _status(sup)["inputQuestion"]["trigger"] == TRIGGER
+    # one round is left and none is taken yet: neither "taken" nor "exhausted"
+    assert _status(sup).get("gateRejectionEnding") is None
+    assert "exhausted" not in _gate_line(sup)
+    assert "taken" not in _gate_line(sup)
+
+
+@pytest.mark.parametrize("answer", [
+    pytest.param({}, id="no-number"), pytest.param({"cure_rounds": 1}, id="numbered")])
+def test_an_answer_that_starts_the_last_round_records_the_cure_taken(tmp_path, answer):
+    sup = _parked(tmp_path, "verdict_gate")
+
+    sup.answer(**answer)
+
+    assert _run_paused(sup) == ("advance", "cure", CURE_EDGE["verdict_gate"])
+    assert len(_events(sup, "approach.gate_cure_pass")) == 1
+    assert _status(sup)["gateRejectionEnding"] == state.GATE_REJECTION_ENDING_CURE_TAKEN
+    assert _gate_line(sup) == "gate:      rejected, cure path taken"
+
+
+def test_the_timeout_that_starts_the_last_round_records_the_cure_taken(tmp_path):
+    sup = _parked(tmp_path, "verdict_gate")
+
+    assert _run_paused(sup) == ("advance", "cure", CURE_EDGE["verdict_gate"])
+
+    assert len(_events(sup, "approach.gate_cure_pass")) == 1
+    assert _status(sup)["gateRejectionEnding"] == state.GATE_REJECTION_ENDING_CURE_TAKEN
+
+
+@pytest.mark.parametrize("via", ["answer", "timeout"])
+def test_a_cut_allowance_records_the_spent_budget_at_the_replacement(tmp_path, via):
+    sup = _parked(tmp_path, "verdict_gate")
+    sup.set_cure_pass_ceiling(1)
+
+    if via == "answer":
+        with pytest.raises(answering.AnswerRefused):
+            sup.answer()
+    else:
+        _run_paused(sup)
+
+    assert _status(sup)["gateRejectionEnding"] == (
+        state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
+    assert _events(sup, "approach.gate_cure_pass") == []
+
+
+def test_a_replan_answer_takes_no_cure_and_claims_no_spent_budget(tmp_path):
+    sup = _parked(tmp_path, "verdict_gate")
+
+    sup.answer(cure_rounds=0)
+
+    assert _run_paused(sup) == ("advance", "replan",
+                                APPROACH_LEFT_EDGE["verdict_gate"])
+    assert _status(sup).get("gateRejectionEnding") is None
+    assert _events(sup, "approach.gate_cure_pass") == []
+
+
+# -- a ruling filed at the review park is scoped to this rejection -----------------
+
+def test_the_review_park_records_the_rejection_signature_the_spent_park_does(
+        tmp_path):
+    last = _parked(tmp_path / "last", "review")
+    spent, outcome = _final(tmp_path / "spent", "review", used=2, allowed=2)
+    assert _status(spent)["inputQuestion"]["trigger"] == "cure_rounds_spent"
+
+    signatures = [_status(s).get("rejectionSignatures", {}).get("1")
+                  for s in (last, spent)]
+    assert signatures[0] is not None
+    assert signatures[0] == signatures[1]
+
+    for sup in (last, spent):
+        sup.run.update_status(approach=1)
+        sup.run.add_ruling("keep the B probe as the regression test")
+    stored = [s.run.ruling_entries()[-1].get("signature") for s in (last, spent)]
+    assert stored == signatures
 
 
 # -- the same question at phase scope ------------------------------------------------

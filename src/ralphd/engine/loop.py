@@ -2140,6 +2140,11 @@ class LoopSupervisor:
         }
         if isinstance(question, dict) and question.get("planPhase"):
             record["planPhase"] = question["planPhase"]
+        if (isinstance(question, dict) and question.get("trigger")
+                == ladder.TRIGGER_LAST_CURE_PASS):
+            # v0.43 A.8: the carry-out of a cure from this park records the
+            # cure edge on a peer-gate rejection (`gateRejectionEnding`).
+            record["trigger"] = ladder.TRIGGER_LAST_CURE_PASS
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2314,7 +2319,9 @@ class LoopSupervisor:
             return (self._review_verified_edge(approach) if judge == "review"
                     else self._verdict_gate_approved_edge())
         if outcome == answering.OUTCOME_CURE:
-            return self._rejection_cure_outcome(judge, approach)
+            return self._rejection_cure_outcome(
+                judge, approach, last_round=(
+                    record.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS))
         # (the dispatch loop moves on from `paused` by the edge returned, so
         # `paused -> cure` / `paused -> replan` are declared in the table)
         signatures = self.run.read_status().get("rejectionSignatures") or {}
@@ -18871,18 +18878,24 @@ class LoopSupervisor:
         # PRD v0.43 A.8: a cure with one round left asks the operator first
         # (`confirm_last_cure_pass`); every other step is untouched.
         decision = self._confirm_last_cure_pass(decision, approach)
+        last_round = decision.trigger == ladder.TRIGGER_LAST_CURE_PASS
         if not review:
-            self.run.update_status(gateRejectionEnding=self._gate_rejection_ending(
-                approach, decision.step == ladder.STEP_CURE))
+            # A `last_cure_pass` park has taken no edge yet and its round is
+            # not spent: the field is cleared until the answer or the
+            # timeout starts that round (`rejected_cure_taken`) or a cut
+            # allowance makes it the spent-rounds park.
+            self.run.update_status(gateRejectionEnding=(
+                None if last_round else self._gate_rejection_ending(
+                    approach, decision.step == ladder.STEP_CURE)))
         if decision.step == ladder.STEP_PARK:
             if not self.cfg.operator_input_needed_pause:
                 return self._input_timeout_at_park(
                     judge, approach, decision.trigger, blocking=blocking,
                     signature=signature)
             replan_available = approach < self.cfg.max_approaches
-            if decision.trigger == ladder.TRIGGER_LAST_CURE_PASS:
+            if last_round:
                 self._pause_and_escalate_last_cure_pass(
-                    judge, approach, findings_list)
+                    judge, approach, findings_list, signature=signature)
             elif review:
                 self._pause_and_escalate_operator_input_needed(
                     approach, findings_list, replan_available, signature,
@@ -18897,13 +18910,20 @@ class LoopSupervisor:
             return ("advance", "paused", park_reason)
         return self._rejection_cure_outcome(judge, approach)
 
-    def _rejection_cure_outcome(self, judge: str, approach: int) -> tuple:
+    def _rejection_cure_outcome(self, judge: str, approach: int, *,
+                                last_round: bool = False) -> tuple:
         """Ladder step 5: insert the cure tasks, count one round, go to the
-        worker over the SAME, unarchived approach."""
+        worker over the SAME, unarchived approach. `last_round`: the round
+        starts from a `last_cure_pass` park (A.8), by an answer or the
+        timeout, so a peer-gate rejection's `gateRejectionEnding` -- cleared
+        at that park -- now records the cure edge it took."""
         if judge == "review":
             self._take_cure_pass(approach)
             edge = "rejected_curable_pass_available"
         else:
+            if last_round:
+                self.run.update_status(
+                    gateRejectionEnding=state.GATE_REJECTION_ENDING_CURE_TAKEN)
             self._take_gate_cure_pass(approach)
             edge = "verdict_gate_rejected_curable_pass_available"
         self._advance(judge, "cure", edge)
@@ -18981,7 +19001,9 @@ class LoopSupervisor:
                 f"outcome taken: {self._timeout_outcome_sentence(question)}",
             ]))
         if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
-            return self._rejection_cure_outcome(judge, approach)
+            return self._rejection_cure_outcome(
+                judge, approach, last_round=(
+                    question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS))
         return self._archive_and_replan_outcome(
             judge, approach, signature,
             note=(f"every approach is spent ({approach}/"
@@ -19558,14 +19580,20 @@ class LoopSupervisor:
         return "\n".join(lines)
 
     def _pause_and_escalate_last_cure_pass(
-            self, judge: str, approach: int, findings_list: list[dict] | None
+            self, judge: str, approach: int, findings_list: list[dict] | None,
+            *, signature: str | None = None,
     ) -> None:
         """The final-scope park of A.8 (review or peer gate): the escalation
         text, `operator_escalation`, the `awaiting_input` park with trigger
         `last_cure_pass`, and the park notification. The pause reason is the
         one the judge's ordinary findings park uses, so a restart resumes into
-        the same judge."""
+        the same judge. A review park records the rejection's `signature`
+        (`rejectionSignatures`) exactly as the ordinary review park does, so
+        an operator ruling filed while parked (`RunDir.add_ruling`) is scoped
+        to this rejection."""
         review = judge == "review"
+        if review:
+            self._record_rejection_signature(approach, signature)
         reason = ("operator_input_needed" if review
                   else "verdict_gate_operator_input_needed")
         blocking = [f for f in (findings_list or [])
@@ -19616,6 +19644,12 @@ class LoopSupervisor:
             int(self.cfg.max_approaches),
             all(f.get("curable") is True for f in findings_in))
         self.run.update_status(inputQuestion=replacement)
+        if (question.get("judge") == "verdict_gate"
+                and not question.get("planPhase")):
+            # the final peer-gate rejection is now the curable, rounds-spent
+            # case its ordinary park records
+            self.run.update_status(
+                gateRejectionEnding=state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
         replan_available = approach < self.cfg.max_approaches
         text = (
             f"Run {self.cfg.run_id} approach {approach}: the cure allowance "

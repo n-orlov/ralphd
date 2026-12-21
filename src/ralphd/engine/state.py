@@ -1658,7 +1658,10 @@ TERMINATION_CLASSES: tuple[str, ...] = (TERMINATION_CLASS_OPERATOR,
 # operator with no way to resolve. Written by `LoopSupervisor.
 # _step_verdict_gate` on every gate rejection (`_gate_rejection_ending`),
 # before the cure/replan/tail edge that rejection takes; overwritten by each
-# later gate rejection; absent for a run that has never had one.
+# later gate rejection; absent for a run that has never had one. A final
+# `last_cure_pass` park (v0.43 A.8) clears it until its round starts
+# (`CURE_TAKEN`) or a cut allowance replaces it by the spent park
+# (`CURE_UNAVAILABLE`).
 GATE_REJECTION_ENDING_MERITS = "rejected_on_the_merits"
 GATE_REJECTION_ENDING_CURE_TAKEN = "rejected_cure_taken"
 GATE_REJECTION_ENDING_CURE_UNAVAILABLE = "rejected_cure_unavailable"
