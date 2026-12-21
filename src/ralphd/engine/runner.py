@@ -823,10 +823,13 @@ class PiRunner(_ChildProcessRunner):
         decls = self._declarations()
         # E.6: nor the token of an Anthropic-compatible endpoint, which only a
         # claude-code hat routed to it ever gets.
+        # A variable the hat's own provider declares as its token stays.
         anthropic_tokens = anthropic_token_names(self._anthropic_compatible())
         self._extra_secrets = self._declared_secret_map(
             declared_token_names(decls) | anthropic_tokens, env)
-        for name in other_token_names(decls, model) | anthropic_tokens:
+        _, own_token = declared_env_names(decls, model)
+        for name in (other_token_names(decls, model) | anthropic_tokens) - (
+                {own_token} if own_token else set()):
             env.pop(name, None)
         return await self._run_child(cmd, env, prompt, transcript,
                                      IterationResult(), timeout_s,
@@ -1008,6 +1011,12 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             endpoint_vars = anthropic_token_names(endpoint)
             self._extra_secrets = self._declared_secret_map(
                 declared | endpoint_vars, env)
+            # E.6: the endpoint's declared values are read BEFORE anything is
+            # stripped, so a declared name that is also another harness's
+            # token (the codex default `AWS_BEARER_TOKEN_BEDROCK`, a
+            # provider's `token_env`) still reaches the endpoint route.
+            base_value = env.get(endpoint["baseUrlEnv"]) if endpoint_model else None
+            token_value = env.get(endpoint["tokenEnv"]) if endpoint_model else None
             # ... nor the codex gateway's default token, which the wrapper
             # would strip before spawning the CLI anyway.
             for name in declared | {codex_harness.TOKEN_ENV}:
@@ -1018,8 +1027,6 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 # subscription's OAuth token never reaches this child. A
                 # missing one refuses the dispatch: no fallback to the
                 # subscription.
-                base_value = env.get(endpoint["baseUrlEnv"])
-                token_value = env.get(endpoint["tokenEnv"])
                 for name in (endpoint["baseUrlEnv"], endpoint["tokenEnv"]):
                     env.pop(name, None)
                 env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
@@ -1411,8 +1418,10 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
             if token_env:
                 self._header_secrets.update(
                     self._declared_secret_map({token_env}, env))
-            hidden = other_token_names(decls, model) | anthropic_token_names(
-                self._anthropic_compatible())
+            # E.6: nor the Anthropic-compatible endpoint's token -- unless it
+            # is the very variable this hat's own route reads.
+            hidden = (other_token_names(decls, model) | anthropic_token_names(
+                self._anthropic_compatible())) - {token_env or codex_harness.TOKEN_ENV}
             self._header_secrets.update(self._declared_secret_map(hidden, env))
             for name in hidden:
                 env.pop(name, None)

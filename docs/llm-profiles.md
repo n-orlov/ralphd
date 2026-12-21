@@ -589,7 +589,10 @@ fault (the `cc-endpoint` family); it never falls back to the subscription. The
 two names must be valid variable names, differ, not be names ralphd reserves and
 not collide with a provider block's `base_url_env`/`token_env`; `billing` and a
 non-empty `models` are required. The token's value is redacted whatever its
-variable is called and is kept out of every other hat's child environment. The
+variable is called and is kept out of every other hat's child environment,
+except a hat whose own route reads that same variable (a `codex` hat on the
+default gateway, when `token_env` is `AWS_BEARER_TOKEN_BEDROCK`). A declared
+name that another harness also reads or strips still feeds the opted-in hat. The
 block is persisted in the run's `llm-wiring.json` (`anthropicCompatible`), so
 `resume` keeps it; a profile without the block changes nothing.
 

@@ -367,3 +367,64 @@ def test_the_redaction_map_carries_the_endpoint_token_under_an_unpatterned_name(
     assert ENDPOINT_TOKEN in built
     assert ENDPOINT_TOKEN not in redact.build_redaction_map(
         home=tmp_path / "home", config_dir=_wiring(tmp_path / "d", None))
+
+
+# -- a declared name another harness also reads ---------------------------------------
+
+@pytest.mark.parametrize("base_env, token_env", [
+    # the codex gateway's default pair: the codex harness strips both from a
+    # claude-code child, which must not erase the endpoint's declared values
+    (BASE_ENV, "AWS_BEARER_TOKEN_BEDROCK"),
+    ("AIGW_OPENAI_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK"),
+    # names the claude-code wrapper strips by prefix
+    ("ANTHROPIC_BEDROCK_BASE_URL", "CLAUDE_CODE_GATEWAY_CRED"),
+])
+def test_a_declared_name_another_harness_strips_still_reaches_the_endpoint(
+        tmp_path, monkeypatch, base_env, token_env):
+    yaml = _BLOCK_YAML.replace(f"base_url_env: {BASE_ENV}", f"base_url_env: {base_env}").replace(
+        f"token_env: {TOKEN_ENV}", f"token_env: {token_env}")
+    block = _profile(tmp_path, yaml)["anthropic_compatible"]
+    assert (block["baseUrlEnv"], block["tokenEnv"]) == (base_env, token_env)
+    _env(monkeypatch, base=None, token=None)
+    monkeypatch.setenv(base_env, BASE_URL)
+    monkeypatch.setenv(token_env, ENDPOINT_TOKEN)
+    check_hat_routes(_job(MAPPED, block), home=tmp_path,
+                     env={base_env: BASE_URL, token_env: ENDPOINT_TOKEN})
+    result, env, wrapper, runner = _dispatch(tmp_path, monkeypatch, MAPPED,
+                                             _wiring(tmp_path / "c", block))
+    assert not result.error_message, result.error_message
+    assert env is not None, "the hat was spawned"
+    assert env["ANTHROPIC_BASE_URL"] == BASE_URL
+    assert env["ANTHROPIC_AUTH_TOKEN"] == ENDPOINT_TOKEN
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and OAUTH_TOKEN not in json.dumps(env)
+    assert base_env not in env and token_env not in env
+    assert wrapper["model"] == ENDPOINT_MODEL and wrapper["anthropic_endpoint"] is True
+    assert ENDPOINT_TOKEN in runner._extra_secrets
+    # and the wrapper's own scrub keeps the pair the runner set
+    child = dict(env)
+    claude_code.scrub_environ(child, endpoint=True)
+    assert (child["ANTHROPIC_BASE_URL"], child["ANTHROPIC_AUTH_TOKEN"]) == (BASE_URL, ENDPOINT_TOKEN)
+
+
+def test_a_codex_hat_keeps_its_own_default_token_when_the_endpoint_shares_it(
+        tmp_path, monkeypatch):
+    shared = "AWS_BEARER_TOKEN_BEDROCK"
+    block = {**BLOCK, "tokenEnv": shared}
+    _env(monkeypatch, token=None)
+    monkeypatch.setenv(shared, ENDPOINT_TOKEN)
+    monkeypatch.setenv("AIGW_OPENAI_BASE_URL", "https://gateway.example.invalid")
+    cfg_dir = _wiring(tmp_path / "c", block)
+    monkeypatch.setattr(engine_config, "CONFIG_DIR", cfg_dir)
+    seen: dict = {}
+
+    async def fake(self, cmd, env, *a, **kw):
+        seen["env"] = dict(env)
+        return IterationResult()
+
+    monkeypatch.setattr(CodexRunner, "_run_child", fake)
+    (tmp_path / "ws").mkdir()
+    runner = CodexRunner(tmp_path / "ws", config_dir=cfg_dir, home_fn=lambda: tmp_path / "home")
+    asyncio.run(runner.run("p", tmp_path / "cx.jsonl", model="aigw-openai/gpt-x", timeout_s=60))
+    # the codex route reads this variable itself: it is not an unrelated child
+    assert seen["env"][shared] == ENDPOINT_TOKEN
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen["env"]
