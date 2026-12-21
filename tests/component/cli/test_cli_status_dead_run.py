@@ -24,7 +24,7 @@ from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
 from ralphd.cli.main import _format_container_gone_lines
-from ralphd.engine.redact import mask_values, mask_values_spans, scrub_text_spans
+from ralphd.engine.redact import mask_values, mask_values_spans, scrub_text, scrub_text_spans
 from ralphd.engine.state import task_counts, utc_from_epoch
 from tests.conftest import call_ralphctl_in_process
 
@@ -1166,6 +1166,40 @@ _JOIN_ROWS = {
         secrets=["Pa1x7\nQb2y8", "Qb2y8\nRc3z9"],
         out=_HEAD + "Pa1x7\nQb2", err="y8\nRc3z9\n" + _TAIL,
         leaks=("Pa1x7", "Qb2y8", "Rc3z9")),
+    # A match the masking itself completes: stdout ends on a credential, stderr
+    # opens on `boot checkpoint`, and a line of another multiline credential is
+    # `]boot checkpoint` -- which neither stream nor any join holds until the
+    # first replacement's closing `]` stands before the checkpoint (verify's
+    # probe of cdfb0a658). That match stands for the marker it took in, never
+    # for the checkpoint. The same rule's cases it did not list: the marker's
+    # OPENING `[` completing a fragment with the line before it, a registered
+    # value (not a backstop fragment) completed by a longer one's marker, and a
+    # completion seen only in a JSON-escaped body once it is decoded.
+    "checkpoint-after-a-marker-completing-a-backstop-fragment": dict(
+        secrets=["Kd83-Qm27-Zp51-Xw64", "Zz9q-Ww8r-Tt7u\n]boot checkpoint"],
+        out=_HEAD + "token Kd83-Qm27-Zp51-Xw64", err="boot checkpoint\n" + _TAIL,
+        leaks=("Kd83-Qm27", "Zp51-Xw64"),
+        kept=("engine: loading provider keys", "boot checkpoint",
+              "engine: fatal: provider keys rejected")),
+    "checkpoint-before-a-marker-completing-a-backstop-fragment": dict(
+        secrets=["Kd83-Qm27-Zp51-Xw64", "Zz9q-Ww8r-Tt7u\nboot ok["],
+        out=_HEAD + "engine: boot ok", err="Kd83-Qm27-Zp51-Xw64 rejected\n" + _TAIL,
+        leaks=("Kd83-Qm27", "Zp51-Xw64"),
+        kept=("engine: loading provider keys", "engine: boot ok",
+              "engine: fatal: provider keys rejected")),
+    "checkpoint-after-a-marker-completing-a-registered-value": dict(
+        secrets=["Kd83-Qm27-Zp51-Xw64", "]boot checkpoint"],
+        out=_HEAD + "token Kd83-Qm27-Zp51-Xw64", err="boot checkpoint\n" + _TAIL,
+        leaks=("Kd83-Qm27", "Zp51-Xw64"),
+        kept=("engine: loading provider keys", "boot checkpoint",
+              "engine: fatal: provider keys rejected")),
+    "escaped-checkpoint-after-a-marker-completing-a-backstop-fragment": dict(
+        secrets=["Kd83-Qm27-Zp51-Xw64", "Zz9q-Ww8r-Tt7u\n]\tboot checkpoint"],
+        out=_HEAD + '{"key": "Kd83-Qm27-Zp51-Xw64',
+        err='\\u0009boot checkpoint"}\n' + _TAIL,
+        leaks=("Kd83-Qm27", "Zp51-Xw64"),
+        kept=("engine: loading provider keys", '\\u0009boot checkpoint"}',
+              "engine: fatal: provider keys rejected")),
     # Two masked stretches thousands of lines apart (a credential near the top
     # of stdout, another near the end of stderr): every nonsecret line between
     # them is still shown, whether the lines between are all different or all
@@ -1318,6 +1352,29 @@ def test_redactor_spans_cover_every_occurrence_of_values_that_overlap():
                                  {"Qb2y8\nRc3z9": "[REDACTED:TWO]"})
     assert covered(text, spans) == set(range(4, len(text) - 5))
     assert ("Qb2y8\nRc3z9", "[REDACTED:TWO]") in [(text[a:b], m) for a, b, m in spans]
+
+
+def test_redactor_span_of_a_match_a_marker_completes_is_that_marker_s_alone():
+    """E.2: a value or backstop fragment can match only once an earlier
+    replacement has written its marker -- `]boot checkpoint` after the `]` of
+    `[REDACTED:...]`, `boot ok[` before its `[` -- in the same map or the next,
+    in plain text or in a decoded JSON body. No such match occurs in the
+    original, so its span is the earlier marker's stretch and never the kept
+    text it ran on into; the string returned is still `mask_values`'s."""
+    key = "Kd83-Qm27-Zp51-Xw64"
+    frag = {"]boot checkpoint": "[REDACTED:EXAMPLE]"}
+    text = f"token {key}boot checkpoint\n"
+    assert _spans_of(text, key, then=frag) == [key, key]
+    assert scrub_text_spans(text, extra={key: "EXAMPLE"}, then=frag)[0] == mask_values(
+        scrub_text(text, extra={key: "EXAMPLE"}), frag)
+    assert _spans_of(text, key, "]boot checkpoint") == [key, key]
+    assert set(_spans_of(f"engine: boot ok{key} rejected\n", key,
+                         then={"boot ok[": "[REDACTED:EXAMPLE]"})) == {key}
+    escaped = f'{{"key": "{key}\\u0009boot checkpoint"}}\n'
+    assert set(_spans_of(escaped, key, then={"]\tboot checkpoint": "[REDACTED:EXAMPLE]"})) == {key}
+    # a fragment the original itself holds is still its own span
+    assert _spans_of(f"token {key}\n]boot checkpoint\n", key, then=frag) == [
+        key, "]boot checkpoint"]
 
 
 def test_redactor_spans_name_the_whole_escape_a_value_was_spelled_as():

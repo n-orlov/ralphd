@@ -343,6 +343,43 @@ class _Tracked:
                    [None] * len(text))
 
 
+class _Markers:
+    """The markers one `mask_values_spans` call writes: a fresh id for each
+    (`next`) and, per id, the stretches of the ORIGINAL text it stands for.
+
+    A marker made from a match of plain text stands for that match's stretch.
+    A match can also take in characters an EARLIER marker wrote -- the `]`
+    closing `[REDACTED:...]` followed by the text after it is itself a
+    registered value or backstop fragment once the first replacement put it
+    there -- and such a match occurs nowhere in the original: its plain
+    characters are text the masking kept. Its marker therefore stands for the
+    stretches of the earlier markers it took in, and for nothing else, so the
+    real text beside a credential is never reported masked because a marker
+    happened to complete a match with it."""
+
+    __slots__ = ("_ids", "stretches")
+
+    def __init__(self) -> None:
+        self._ids = iter(range(1 << 62))
+        self.stretches: dict[int, list[tuple[int, int]]] = {}
+
+    def __next__(self) -> int:
+        return next(self._ids)
+
+    def new(self, tr: "_Tracked", start: int, end: int) -> tuple[int, int, int]:
+        """A marker for the match `tr.text[start:end]`: its id and the
+        (lo, hi) its characters carry."""
+        mid = next(self)
+        earlier = list(dict.fromkeys(m for m in tr.mid[start:end] if m is not None))
+        if earlier:
+            stretches = list(dict.fromkeys(
+                st for m in earlier for st in self.stretches[m]))
+        else:
+            stretches = [(min(tr.lo[start:end]), max(tr.hi[start:end]))]
+        self.stretches[mid] = stretches
+        return (mid, min(a for a, _b in stretches), max(b for _a, b in stretches))
+
+
 def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, list[Span]]:
     """What `mask_values` returns for `text` -- one call per map in
     `replacements`, in order, each on the text the one before left -- and the
@@ -368,7 +405,7 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
     not changed by this and stays the one the hot paths call."""
     tracked = _Tracked.of(text)
     original = tracked
-    ids = iter(range(1 << 62))
+    ids = _Markers()
     occurrences: list[Span] = []
     for mapping in replacements:
         values = {v: r for v, r in mapping.items() if v}
@@ -392,8 +429,8 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
         end = at
         while end < n and tracked.mid[end] == m:
             end += 1
-        spans.append((min(tracked.lo[at:end]), max(tracked.hi[at:end]),
-                      tracked.text[at:end]))
+        for lo, hi in ids.stretches[m]:
+            spans.append((lo, hi, tracked.text[at:end]))
         at = end
     seen = set(spans)
     extra: list[Span] = []
@@ -403,8 +440,7 @@ def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, li
             continue
         seen.add(span)
         extra.append(span)
-    if extra:
-        spans = sorted(spans + extra, key=lambda sp: (sp[0], sp[1]))
+    spans = sorted(spans + extra, key=lambda sp: (sp[0], sp[1]))
     return tracked.text, spans
 
 
@@ -418,7 +454,10 @@ def _occurrences_tracked(tr: _Tracked, pairs: list[tuple[str, str]]) -> list[Spa
         at = text.find(spelling)
         while at >= 0:
             end = at + len(spelling)
-            out.append((min(tr.lo[at:end]), max(tr.hi[at:end]), repl))
+            # one that takes in a character a marker wrote is no occurrence in
+            # the original (`_Markers`)
+            if all(m is None for m in tr.mid[at:end]):
+                out.append((min(tr.lo[at:end]), max(tr.hi[at:end]), repl))
             at = text.find(spelling, at + 1)
     if "\\" in text:
         for m in _ESCAPED_RUN_RE.finditer(text):
@@ -475,7 +514,9 @@ def _join_tracked(pieces: list[_Tracked]) -> _Tracked:
 
 def _replace_tracked(tr: _Tracked, spelling: str, repl: str, ids) -> _Tracked:
     """`tr.text.replace(spelling, repl)`: each match becomes `repl`, every
-    character of which stands for the whole stretch the match came from."""
+    character of which stands for the stretch of the original the match came
+    from -- or, for a match that takes in an earlier marker's characters, for
+    that marker's stretches alone (`_Markers`)."""
     pieces: list[_Tracked] = []
     at = 0
     while True:
@@ -485,8 +526,8 @@ def _replace_tracked(tr: _Tracked, spelling: str, repl: str, ids) -> _Tracked:
         end = found + len(spelling)
         pieces.append(_slice_tracked(tr, at, found))
         n = len(repl)
-        pieces.append(_Tracked(repl, [min(tr.lo[found:end])] * n,
-                               [max(tr.hi[found:end])] * n, [next(ids)] * n))
+        mid, lo, hi = ids.new(tr, found, end)
+        pieces.append(_Tracked(repl, [lo] * n, [hi] * n, [mid] * n))
         at = end
     pieces.append(_slice_tracked(tr, at, len(tr.text)))
     return _join_tracked(pieces)

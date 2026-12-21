@@ -7780,7 +7780,8 @@ text, as the redactor itself reports them while it masks (exact offsets, includi
 escaped spellings; never inferred from the masked text), one span per masked value, and one
 per occurrence of a registered value the masking cut into when two values overlap or one
 repeats over itself, so every character of every value is in a span (never the kept text between two masks, such as a
-checkpoint line run on into the other stream's credential), united across readings (every reading is projected, also two whose text is
+checkpoint line run on into the other stream's credential, nor text a match completes only with the characters of an
+earlier replacement's marker, which stands for that marker's spans alone), united across readings (every reading is projected, also two whose text is
 the same at different source locations, as when stdout and stderr are identical): a line is hidden when any span touches it and shown
 whole otherwise (a neighbouring line is never hidden for sharing a reading's line
 with a credential), before any edge is trimmed, the
