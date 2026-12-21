@@ -687,3 +687,74 @@ def test_status_of_a_recorded_running_run_reads_docker_s_own_answer(
     _, doc = _status_json(fake_ctl, "tst-answered")
     assert doc["containerLiveness"] == liveness
     assert doc["containerGone"] is gone
+
+
+_OTHER_SHORT_LINES = ("  h4Pn6", "  Z2cd9", "  t8Ly1")
+OTHER_SHORT_SECRET = "\n".join(_OTHER_SHORT_LINES)
+
+
+def _assert_lines_absent(out: str, lines: tuple[str, ...]) -> None:
+    for line in lines:
+        assert line.strip() not in out, f"secret line leaked: {line!r}"
+
+
+def test_status_redacts_two_multiline_secrets_split_across_stdout_and_stderr(fake_ctl):
+    """Two registered multiline credentials, one opening a stdout that runs past
+    50 lines and one in stderr: both are masked whole before the last 50 lines
+    are chosen, so neither leaks a line in the first or the cached `status` or
+    in startup-failure.json, and the neighbouring lines and exit code stay."""
+    fake_ctl.seed("tst-two", state=None)
+    (fake_ctl.config_dir("tst-two") / "llm-wiring.json").write_text(json.dumps({"env": {
+        "EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET,
+        "EXAMPLE_OTHER_KEY": OTHER_SHORT_SECRET}}))
+    fake_ctl.container("tst-two", "exited")
+    fake_ctl.fake.exit_code = "31"
+    stdout_lines = [*_SHORT_INDENTED_LINES, "engine: first key echoed",
+                    *[f"engine: step {i}" for i in range(55)]]
+    fake_ctl.fake.logs_out = "\n".join(stdout_lines) + "\n"
+    fake_ctl.fake.logs_err = ("engine: second key follows\n"
+                              + "\n".join(_OTHER_SHORT_LINES) + "\n"
+                              "engine: fatal: both keys rejected\n")
+
+    _, first = _status_json(fake_ctl, "tst-two")
+    first_text = fake_ctl.run("status", "tst-two").stdout
+    on_disk = (fake_ctl.run_dir("tst-two") / "startup-failure.json").read_text()
+    fake_ctl.fake.exited.clear()
+    _, cached = _status_json(fake_ctl, "tst-two")
+    cached_text = fake_ctl.run("status", "tst-two").stdout
+    assert len(_log_calls(fake_ctl)) == 1
+
+    for out in (json.dumps(first), first_text, on_disk, json.dumps(cached), cached_text):
+        _assert_lines_absent(out, _SHORT_INDENTED_LINES + _OTHER_SHORT_LINES)
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert len(tail) == 50
+        assert doc["startupFailure"]["exitCode"] == "31"
+        assert tail[-1] == "engine: fatal: both keys rejected"
+        assert tail[-3] == "engine: second key follows"
+        assert "[REDACTED" in tail[-2]
+    assert cached["startupFailure"] == first["startupFailure"]
+    assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
+
+
+def test_status_redacts_a_short_lined_multiline_secret_written_with_bare_cr(fake_ctl):
+    """A value written with bare carriage-return line ends is normalised like a
+    CRLF one before the whole-text scrub, so it is masked whole in `status`
+    and startup-failure.json and its neighbours survive."""
+    fake_ctl.seed("tst-cr", state=None)
+    (fake_ctl.config_dir("tst-cr") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-cr", "exited")
+    fake_ctl.fake.exit_code = "9"
+    fake_ctl.fake.logs_out = ("engine: starting\r"
+                              + "\r".join(_SHORT_INDENTED_LINES) + "\r"
+                              "engine: fatal: provider key rejected\r")
+
+    _, doc = _status_json(fake_ctl, "tst-cr")
+    on_disk = (fake_ctl.run_dir("tst-cr") / "startup-failure.json").read_text()
+    for out in (json.dumps(doc), on_disk, fake_ctl.run("status", "tst-cr").stdout):
+        _assert_lines_absent(out, _SHORT_INDENTED_LINES)
+    tail = doc["startupFailure"]["logTail"]
+    assert doc["startupFailure"]["exitCode"] == "9"
+    assert tail[0] == "engine: starting"
+    assert tail[-1] == "engine: fatal: provider key rejected"
