@@ -353,6 +353,47 @@ def test_a_ruling_that_lands_while_the_verify_runs_beats_its_verdict(tmp_path):
             _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["settled"]
 
 
+@pytest.mark.parametrize("ruling,expected", [
+    ({"status": "skipped"}, "skipped"),
+    ({"status": "validated"}, "validated"),
+    ({"reopen": True}, "pending"),
+])
+def test_an_operator_status_ruling_recorded_while_the_verify_runs_beats_its_verdict(
+        tmp_path, ruling, expected):
+    """A status (or reopen) ruling recorded while the form re-verification
+    ran is applied before its verdict: the newer ruling decides the task,
+    the record is cancelled, and the verify's pass writes no debt row and no
+    decided event."""
+    sup = _supervisor(tmp_path)
+
+    def verify(sup_, prompt):
+        state.write_amendment(loop_mod.CONFIG_DIR, HELD, "ruled", approach=1,
+                              **ruling)
+        return _ok(_pass())
+    _run_worker(sup, {"verify": [verify], "worker": [_completing_worker([])],
+                      "resolver": [lambda s, p: _ok(
+                          {"escalate": {"question": "q"}})],
+                      "review": [lambda s, p: _ok({"verdict": "verified"})]})
+
+    held = _tasks(sup)[HELD]
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert not _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)
+    assert sup.run.read_debt() == []
+    cancelled = [e["reason"] for e in
+                 _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)]
+    assert cancelled == [f"status_{expected}"]
+    if ruling.get("status"):
+        applied = [(e.get("previous"), e.get("status")) for e in
+                   _events(sup, "amendment_status_applied")
+                   if e.get("taskId") == HELD]
+        assert applied[:1] == [("petitioned", expected)]
+        assert held["status"] == expected
+    else:   # reopened to `pending`: the worker may then take it up
+        assert [e["taskId"] for e in
+                _events(sup, state.TASK_REOPENED_EVENT)] == [HELD]
+        assert held["status"] not in ("validated", "failed", "petitioned")
+
+
 # ---------------------------------------------------------------------------
 # the other adjudication contexts
 # ---------------------------------------------------------------------------

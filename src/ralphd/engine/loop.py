@@ -22724,7 +22724,17 @@ class LoopSupervisor:
         ran cancels the record and the newer decision stands (returns
         False). A pass writes `petitioned -> validated` and records the
         remedy as ONE residual debt row; a rejection writes `petitioned ->
-        failed` with the verify's own notes and no retry."""
+        failed` with the verify's own notes and no retry.
+
+        The operator rulings recorded since this worker pass began (a
+        `--status` or `--reopen` ruling, a petition supersession) are
+        applied FIRST, through the same `_apply_operator_status_rulings` the
+        step boundary calls: the boundary ran before the verify was
+        dispatched, so without this a ruling recorded while the verify ran
+        would only be read at the next boundary, after the verdict had
+        already moved the task. Applied here, the ruling moves the task off
+        `petitioned` and the eligibility check below cancels the record."""
+        self._apply_operator_status_rulings()
         data = self.run.read_tasks()
         reason = self._form_reverify_cancel_reason(data, task_id)
         if reason is not None:
