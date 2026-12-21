@@ -246,15 +246,15 @@ def test_a_script_without_a_hold_ends(tmp_path, events: int) -> None:
     assert identity(tmp_path)["exit"]["mark"]["count"] == events == len(source_lines(tmp_path))
 
 
-@pytest.mark.parametrize(
-    "script, held_at",
-    [
-        ('{"events":4,"hold_at":2}', 2),
-        ('{"events":4,"hold_at":0}', 0),
-        ('{"events":4,"hold_at":4}', 4),
-        ('{"events":4,"hold_at":1,"during_hold":2}', 3),
-    ],
-)
+HOLDS_WITHOUT_TIMEOUT = {
+    '{"events":4,"hold_at":2}': 2,
+    '{"events":4,"hold_at":0}': 0,
+    '{"events":4,"hold_at":4}': 4,
+    '{"events":4,"hold_at":1,"during_hold":2}': 3,
+}
+
+
+@pytest.mark.parametrize("script, held_at", HOLDS_WITHOUT_TIMEOUT.items())
 def test_a_hold_stops_the_engine_until_it_is_released(tmp_path, script: str, held_at: int) -> None:
     clock = FakeClock()
     engine = make_engine(tmp_path, script, clock=clock)
@@ -317,6 +317,95 @@ def test_a_release_cancels_the_holds_timer(tmp_path) -> None:
     drive(engine)
     engine.release()
     assert clock.next_deadline() is None
+
+
+# ---- the release command --------------------------------------------------------------------------
+
+
+def send(run_dir, kind: str = "release", *, command: str = "c-1", assignment="a-1", epoch=1, inbox=1) -> None:
+    engine_records.send_command(
+        run_dir, inbox=inbox, command=command, assignment=assignment, epoch=epoch, kind=kind
+    )
+
+
+def reply(run_dir, command: str = "c-1", epoch: int = 1) -> dict | None:
+    return read_record(engine_records.reply_path(run_dir, epoch, command), engine_records.REPLY_FIELDS)
+
+
+@pytest.mark.parametrize("script", HOLDS_WITHOUT_TIMEOUT)
+def test_a_release_command_ends_a_hold_that_has_no_timeout(tmp_path, script: str) -> None:
+    engine = make_engine(tmp_path, script)
+    assert engine.start()
+    drive(engine)
+    assert engine.held
+
+    send(tmp_path, command="../any/id")
+    drive(engine)
+
+    assert engine.done and identity(tmp_path)["exit"]["mark"]["count"] == 4
+    assert reply(tmp_path, "../any/id") == {
+        "command": "../any/id", "assignment": "a-1", "epoch": 1, "answer": "ok", "result": "null",
+    }
+    applied = [(r["command"], r["kind"]) for r in read_oracle(tmp_path) if r["record"] == "command"]
+    assert applied == [("../any/id", "release")]
+
+
+@pytest.mark.parametrize(
+    "command, word",
+    [
+        ({"assignment": "a-2"}, "other_assignment"),
+        ({"epoch": 2}, "other_epoch"),
+        ({"kind": "stop"}, "unknown_kind"),
+    ],
+)
+def test_a_command_the_engine_refuses_leaves_the_hold_and_the_next_release_ends_it(
+    tmp_path, command: dict, word: str
+) -> None:
+    engine = make_engine(tmp_path, '{"events":2,"hold_at":1}')
+    assert engine.start()
+    send(tmp_path, **command)
+    drive(engine)
+
+    assert engine.held and not engine.released
+    refused = reply(tmp_path)
+    assert (refused["answer"], refused["result"]) == ("refused", '"%s"' % word)
+    assert "command" not in [r["record"] for r in read_oracle(tmp_path)]
+    send(tmp_path)  # the id already has its answer
+    assert not engine.step() and reply(tmp_path) == refused
+    send(tmp_path, command="c-2")
+    drive(engine)
+    assert engine.done and reply(tmp_path, "c-2")["answer"] == "ok"
+
+
+def test_what_is_in_the_inbox_and_is_no_command_is_passed_over(tmp_path) -> None:
+    engine = make_engine(tmp_path, '{"events":2,"hold_at":1}')
+    assert engine.start()
+    inbox = tmp_path / "inbox" / "1"
+    inbox.mkdir(parents=True)
+    (inbox / ".0.json.abc.tmp").write_bytes(b'{"command"')
+    (inbox / "0.json").write_bytes(b'{"command"')
+    drive(engine)
+    assert engine.held and not (tmp_path / "replies").exists()
+    send(tmp_path)
+    drive(engine)
+    assert engine.done
+
+
+def test_a_command_reaches_neither_an_exited_engine_nor_the_next_epochs(tmp_path) -> None:
+    first = make_engine(tmp_path, '{"events":1}')
+    assert first.start()
+    drive(first)
+    send(tmp_path)
+    assert not first.step()
+
+    second = make_engine(tmp_path, '{"events":1,"hold_at":0}', epoch=2, assignment="a-2")
+    assert second.start()
+    drive(second)
+    assert second.held
+    assert reply(tmp_path) is None and reply(tmp_path, epoch=2) is None
+    send(tmp_path, assignment="a-2", epoch=2, inbox=2)
+    drive(second)
+    assert second.done
 
 
 @pytest.mark.parametrize(
@@ -431,15 +520,49 @@ def test_a_child_engine_names_its_own_process_and_ends(tmp_path) -> None:
     assert read_lock(tmp_path) is LockState.FREE
 
 
-def test_a_child_engine_signalled_in_its_hold_dies_by_the_signal(tmp_path) -> None:
-    def at_hold_point() -> bool | None:
-        if not os.path.exists(engine_records.identity_path(tmp_path)):
-            return None
-        return True if mark(tmp_path)["count"] == 1 else None
+def wait_for_count(run_dir, count: int) -> None:
+    """Until a child engine's mark says it has emitted `count` events."""
 
+    def emitted() -> bool | None:
+        if not os.path.exists(engine_records.identity_path(run_dir)):
+            return None
+        return True if mark(run_dir)["count"] == count else None
+
+    wait_for_event(emitted, what=f"the child's event {count}")
+
+
+@pytest.mark.parametrize("script, held_at", HOLDS_WITHOUT_TIMEOUT.items())
+def test_a_child_engine_held_without_a_timeout_ends_on_a_release_command(
+    tmp_path, script: str, held_at: int
+) -> None:
+    child = subprocess.Popen(launch(tmp_path, script))
+    try:
+        wait_for_count(tmp_path, held_at)
+        assert child.poll() is None and identity(tmp_path)["exit"] is None
+        send(tmp_path)
+        assert child.wait(timeout=wait_bound()) == EXIT_FINISHED
+    finally:
+        child.kill()
+
+    assert identity(tmp_path)["exit"]["mark"] == expected_mark(tmp_path, source_lines(tmp_path))
+    assert len(source_lines(tmp_path)) == 4
+    assert reply(tmp_path)["answer"] == "ok"
+    assert read_lock(tmp_path) is LockState.FREE
+
+
+def test_a_child_engine_whose_hold_times_out_ends_by_itself(tmp_path) -> None:
+    child = subprocess.Popen(launch(tmp_path, '{"events":3,"hold_at":1,"during_hold":1,"hold_timeout":0}'))
+    try:
+        assert child.wait(timeout=wait_bound()) == EXIT_FINISHED
+    finally:
+        child.kill()
+    assert identity(tmp_path)["exit"]["mark"]["count"] == 3
+
+
+def test_a_child_engine_signalled_in_its_hold_dies_by_the_signal(tmp_path) -> None:
     child = subprocess.Popen(launch(tmp_path, '{"events":2,"hold_at":1}'))
     try:
-        wait_for_event(at_hold_point, what="the child at its hold point")
+        wait_for_count(tmp_path, 1)
         assert engine_records.proc_start_time(child.pid) == identity(tmp_path)["start_time"]
         assert read_lock(tmp_path) is LockState.HELD
         child.send_signal(signal.SIGTERM)

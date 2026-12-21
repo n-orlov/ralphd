@@ -122,7 +122,7 @@ def array_of(inner: Field) -> Field:
     return Field("array", check)
 
 
-def _one_of(allowed: tuple[str, ...]) -> Field:
+def one_of(allowed: tuple[str, ...]) -> Field:
     def check(value: Any) -> Any:
         text = STR.check(value)
         if text not in allowed:
@@ -283,7 +283,7 @@ _SPECS: tuple[FrameSpec, ...] = (
         "link_ack",
         BOTH,
         False,
-        {"dispositions": array_of(object_of({"number": POS, "disposition": _one_of(DISPOSITIONS)}))},
+        {"dispositions": array_of(object_of({"number": POS, "disposition": one_of(DISPOSITIONS)}))},
     ),
     FrameSpec(
         "event_ack",

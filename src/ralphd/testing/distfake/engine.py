@@ -9,17 +9,23 @@ restarted: a source already there stops it before it writes a mark or an identit
 The script is one JSON object:
 
 * ``events``: how many events it emits in all;
-* ``hold_at`` (optional): it holds once that many are emitted, until `FakeEngine.release`;
+* ``hold_at`` (optional): it holds once that many are emitted, until a ``release`` command;
 * ``during_hold`` (optional): how many of the remaining events it emits while holding;
 * ``hold_timeout`` (optional): whole seconds on its clock after which the hold releases itself;
 * ``outcome`` (optional): what its exit record says, ``succeeded`` by default.
+
+Commands come from its epoch's inbox in the run dir (`engine_records.send_command`), whether it runs in
+process or as a child. It takes them until its exit record, waiting ones before its next event and
+before its exit, and replies to each. ``release`` ends the hold. A command naming another assignment or
+epoch, or of a kind it does not know, is refused and has no effect. Commands waiting together are taken
+in no promised order.
 
 A `FakeEngine` moves one unit at a time (`step`), so a schedule drives it in process.
 ``python -m ralphd.testing.distfake.engine <launch argument>`` runs one as a child process.
 
 For the oracles it keeps ``oracle.jsonl`` in the run dir, apart from the records above, which a fault
-may truncate: one line per start, lock take or refusal, event (with its epoch), exit and kill, in the
-order they happened, each with the clock's reading. A killed process cannot record its own death
+may truncate: one line per start, lock take or refusal, event (with its epoch), applied command
+(with its id), exit and kill, in the order they happened, each with the clock's reading. A killed process cannot record its own death
 unless the signal lets it (SIGTERM does): whoever kills it calls `record_kill`.
 """
 
@@ -35,13 +41,22 @@ from typing import Any, NamedTuple
 from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.clock import Clock, SystemClock, Timer
-from ralphd.dist.protocol.durable import REAL, Filesystem, write_record
+from ralphd.dist.protocol.durable import (
+    REAL,
+    Filesystem,
+    UnreadableRecord,
+    is_temporary,
+    read_record,
+    write_record,
+)
 
 ORACLE_FILE = "oracle.jsonl"
 
 EXIT_FINISHED = 0
 EXIT_BAD_LAUNCH = 2
 EXIT_REFUSED = 3  # the lock is held, or the source is already there
+
+INBOX_POLL = 0.05  # seconds between looks at the inbox while `run` waits in a hold
 
 _SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout")
 
@@ -166,10 +181,11 @@ class FakeEngine:
         self._holding = False
         self._timer: Timer | None = None
         self._wake: asyncio.Event | None = None
+        self._taken: set[str] = set()  # the inbox files already replied to
 
     @property
     def held(self) -> bool:
-        """At its hold point with nothing left to do until it is released."""
+        """At its hold point with no event left to emit until it is released."""
         return self._holding and self.count >= (self.script.hold_at or 0) + self.script.during_hold
 
     def start(self) -> bool:
@@ -200,8 +216,15 @@ class FakeEngine:
         return True
 
     def step(self) -> bool:
-        """Emit the next event, or exit after the last. False when there is nothing to do now."""
-        if self._source is None or self.done or self.held:
+        """Take one waiting command, or emit the next event, or exit after the last.
+
+        False when there is nothing to do now.
+        """
+        if self._source is None or self.done:
+            return False
+        if self._take_command():
+            return True
+        if self.held:
             return False
         if self.count < self.script.events:
             self._emit()
@@ -211,7 +234,7 @@ class FakeEngine:
         return True
 
     def release(self) -> None:
-        """End the hold. Before the hold point it means there will be no hold."""
+        """End the hold, as a ``release`` command does. Before the hold point: there will be no hold."""
         self.released = True
         self._holding = False
         self._cancel_timer()
@@ -242,7 +265,10 @@ class FakeEngine:
             if self.step():
                 await asyncio.sleep(0)  # the hold's timer gets its turn between events
             else:
+                poll = self.clock.call_later(INBOX_POLL, self._wake.set)
                 await self._wake.wait()
+                self._wake.clear()
+                poll.cancel()
         return EXIT_FINISHED
 
     def _record(self, record: str, **fields: Any) -> None:
@@ -300,6 +326,49 @@ class FakeEngine:
         self._length += len(line)
         self._chain = engine_records.chain_hash(self._chain, line)
         self._write_mark()
+
+    def _take_command(self) -> bool:
+        inbox = engine_records.inbox_dir(self.run_dir, self.epoch)
+        try:
+            names = sorted(set(os.listdir(inbox)) - self._taken)
+        except FileNotFoundError:  # nobody has sent one
+            return False
+        for name in names:
+            if is_temporary(name):
+                continue
+            try:
+                command = read_record(os.path.join(inbox, name), engine_records.COMMAND_FIELDS, self.fs)
+            except UnreadableRecord:
+                command = None
+            if command is None:  # not a command: it gets no reply
+                continue
+            self._taken.add(name)
+            self._reply(command["command"], *self._apply(command))
+            return True
+        return False
+
+    def _apply(self, command: dict[str, Any]) -> tuple[str, Any]:
+        """The answer to a command and its result, once it has had its effect."""
+        if command["assignment"] != self.assignment:
+            return "refused", "other_assignment"
+        if command["epoch"] != self.epoch:
+            return "refused", "other_epoch"
+        if command["kind"] != "release":
+            return "refused", "unknown_kind"
+        self.release()
+        self._record("command", command=command["command"], kind=command["kind"])
+        return "ok", None
+
+    def _reply(self, command: str, answer: str, result: Any) -> None:
+        engine_records.make_epoch_dir(engine_records.replies_dir(self.run_dir, self.epoch), self.fs)
+        reply = {
+            "command": command,
+            "assignment": self.assignment,
+            "epoch": self.epoch,
+            "answer": answer,
+            "result": codec.canonical_dumps(result).decode("utf-8"),
+        }
+        write_record(engine_records.reply_path(self.run_dir, self.epoch, command), reply, self.fs)
 
     def _enter_hold(self) -> None:
         if self._holding or self.released or self.count != self.script.hold_at:

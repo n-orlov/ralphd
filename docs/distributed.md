@@ -294,6 +294,8 @@ assignment id, epoch, run-root marker and payload.
 | `identity.json` | the identity record: pid, `/proc` start time, argv, assignment id, epoch, run-root marker and `exit`, `null` until the engine exits and then its exit record (assignment id, outcome `succeeded`, `failed` or `aborted`, final mark) |
 | `events/<epoch>.jsonl` | the source: one canonical JSON value per line; an event's seq is its line number |
 | `events/<epoch>.mark` | the mark: the source's device and inode (decimal strings), byte length, event count and chained SHA-256 |
+| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind and arguments; `<name>` is the SHA-256 of the command id |
+| `replies/<epoch>/<name>.json` | the engine's reply to the command of that name: its id, the engine's assignment id and epoch, answer (`ok` or `refused`) and result |
 
 The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to
 the SHA-256 of the previous digest's bytes followed by the line. The engine takes the lock, creates the
@@ -302,11 +304,16 @@ makes the line durable before it replaces the mark. Its exit record, with the fi
 before it releases the lock. An engine is never restarted: one that finds its epoch's source already
 there stops without writing a mark or an identity record.
 
+An engine takes commands only from its epoch's inbox and only until its exit record. It refuses one
+bound to another assignment or epoch, and one of a kind it does not know. A command with no reply may
+or may not have been applied.
+
 The engine of this package is the test support's `ralphd.testing.distfake.engine`, driven by a JSON
 script in its payload: the number of events, an optional hold point with an optional number of events
 emitted while holding, an optional timeout on its clock that releases the hold, and the outcome its
-exit record gives. It runs one step at a time in process or as a child process, and keeps a separate
-append-only record for test oracles: each event per epoch, and its start, lock, exit and kill times.
+exit record gives. A `release` command ends the hold. It runs one step at a time in process or as a
+child process, and keeps a separate append-only record for test oracles: each event per epoch, each
+command it applied, and its start, lock, exit and kill times.
 
 ## The refusal and hold matrix (D.3)
 

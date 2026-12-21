@@ -8,7 +8,13 @@ The engine writes them, and the launcher and the worker read them:
 * ``events/<epoch>.jsonl``: the source, one canonical JSON value per line, an event's seq being its
   line number;
 * ``events/<epoch>.mark``: how far the source is durable: the source's device and inode, the byte
-  length, the event count and the chained SHA-256 of those lines.
+  length, the event count and the chained SHA-256 of those lines;
+* ``inbox/<epoch>/<name>.json``: one command for the engine of that epoch, written by `send_command`;
+* ``replies/<epoch>/<name>.json``: the engine's reply to the command of the same name.
+
+A command's file is named by the SHA-256 of its id, which is the client's choice and may be any
+string. A command without a reply says nothing about whether it was applied. The arguments and the
+result are canonical JSON text, so they may nest deeper than a record does.
 
 The device and inode are decimal strings: an inode can exceed the codec's 2^53. The chain starts at
 `EMPTY_CHAIN` and every line, its newline included, extends it (`chain_hash`).
@@ -23,22 +29,19 @@ import os
 from typing import Any
 
 from ralphd.dist.protocol import codec
-from ralphd.dist.protocol.frames import array_of, object_of
+from ralphd.dist.protocol.durable import REAL, Filesystem, write_record
+from ralphd.dist.protocol.frames import array_of, object_of, one_of
 
 IDENTITY_FILE = "identity.json"
 EVENTS_DIR = "events"
+INBOX_DIR = "inbox"
+REPLIES_DIR = "replies"
 
 OUTCOMES: tuple[str, ...] = ("succeeded", "failed", "aborted")
 
+ANSWERS: tuple[str, ...] = ("ok", "refused")
+
 EMPTY_CHAIN = hashlib.sha256(b"").hexdigest()
-
-
-def _outcome(value: Any) -> str:
-    text = codec.STR.check(value)
-    if text not in OUTCOMES:
-        raise codec.CodecError("not_allowed_value", repr(text))
-    return text
-
 
 MARK_FIELDS: dict[str, codec.Field] = {
     "device": codec.STR,
@@ -49,7 +52,7 @@ MARK_FIELDS: dict[str, codec.Field] = {
 }
 EXIT_FIELDS: dict[str, codec.Field] = {
     "assignment": codec.STR,
-    "outcome": codec.Field("outcome", _outcome),
+    "outcome": one_of(OUTCOMES),
     "mark": object_of(MARK_FIELDS),
 }
 IDENTITY_FIELDS: dict[str, codec.Field] = {
@@ -60,6 +63,20 @@ IDENTITY_FIELDS: dict[str, codec.Field] = {
     "epoch": codec.POS,
     "marker": codec.STR,
     "exit": codec.nullable(object_of(EXIT_FIELDS)),
+}
+COMMAND_FIELDS: dict[str, codec.Field] = {
+    "command": codec.STR,
+    "assignment": codec.STR,
+    "epoch": codec.POS,
+    "kind": codec.STR,
+    "arguments": codec.STR,  # canonical JSON
+}
+REPLY_FIELDS: dict[str, codec.Field] = {
+    "command": codec.STR,
+    "assignment": codec.STR,  # the replying engine's own, as is the epoch
+    "epoch": codec.POS,
+    "answer": one_of(ANSWERS),
+    "result": codec.STR,  # canonical JSON: what the command returned, or the word it was refused with
 }
 LAUNCH_FIELDS: dict[str, codec.Field] = {
     "run_dir": codec.STR,
@@ -84,6 +101,54 @@ def source_path(run_dir: str | os.PathLike[str], epoch: int) -> str:
 
 def mark_path(run_dir: str | os.PathLike[str], epoch: int) -> str:
     return os.path.join(events_dir(run_dir), f"{epoch}.mark")
+
+
+def inbox_dir(run_dir: str | os.PathLike[str], epoch: int) -> str:
+    return os.path.join(os.fspath(run_dir), INBOX_DIR, str(epoch))
+
+
+def replies_dir(run_dir: str | os.PathLike[str], epoch: int) -> str:
+    return os.path.join(os.fspath(run_dir), REPLIES_DIR, str(epoch))
+
+
+def command_name(command: str) -> str:
+    return hashlib.sha256(command.encode("utf-8")).hexdigest() + ".json"
+
+
+def reply_path(run_dir: str | os.PathLike[str], epoch: int, command: str) -> str:
+    return os.path.join(replies_dir(run_dir, epoch), command_name(command))
+
+
+def make_epoch_dir(path: str, fs: Filesystem = REAL) -> None:
+    """Make an inbox or replies directory in an existing run dir, durably."""
+    fs.make_dir(path)
+    parent = os.path.dirname(path)
+    fs.fsync_dir(parent)
+    fs.fsync_dir(os.path.dirname(parent))
+
+
+def send_command(
+    run_dir: str | os.PathLike[str],
+    *,
+    inbox: int,
+    command: str,
+    assignment: str,
+    epoch: int,
+    kind: str,
+    arguments: str = "{}",
+    fs: Filesystem = REAL,
+) -> None:
+    """Put a command, durably, in the inbox of epoch `inbox`'s engine.
+
+    `assignment` and `epoch` are the ones the command is bound to: the engine refuses it when they are
+    not its own. Sending the same command again changes nothing.
+    """
+    directory = inbox_dir(run_dir, inbox)
+    make_epoch_dir(directory, fs)
+    record = {
+        "command": command, "assignment": assignment, "epoch": epoch, "kind": kind, "arguments": arguments,
+    }
+    write_record(os.path.join(directory, command_name(command)), record, fs)
 
 
 def chain_hash(previous: str, line: bytes) -> str:
