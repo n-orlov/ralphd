@@ -267,6 +267,29 @@ def test_an_unparsable_record_is_unreadable_never_defaulted(tmp_path, data: byte
     assert refused.value.path == str(tmp_path / "r") and refused.value.reason
 
 
+@pytest.mark.parametrize("depth", [codec.MAX_NESTING, 900, 1000, 1100, 100_000])
+@pytest.mark.parametrize("spaced", [False, True])
+def test_a_deeply_nested_record_is_unreadable(tmp_path, depth: int, spaced: bool) -> None:
+    # around and beyond the interpreter's default recursion limit; the object adds one level
+    data = b'{"value":' + b" " * spaced + b"[" * depth + b"0" + b"]" * depth + b"}"
+    (tmp_path / "r").write_bytes(data)
+    for fields in (None, {"value": codec.ANY}, {"value": codec.POS}):
+        with pytest.raises(UnreadableRecord):
+            read_record(tmp_path / "r", fields)
+
+
+def test_the_deepest_record_that_can_be_written_reads_back(tmp_path) -> None:
+    value: object = 0
+    for _ in range(codec.MAX_NESTING - 1):
+        value = [value]
+    write_record(tmp_path / "r", {"value": value})
+    assert read_record(tmp_path / "r") == {"value": value}
+    fs = RecordingFilesystem()
+    with pytest.raises(codec.CodecError):
+        write_record(tmp_path / "r", {"value": [value]}, fs)
+    assert fs.ops == []
+
+
 @pytest.mark.parametrize(
     "record",
     [{}, {"epoch": 0, "state": "live"}, {"epoch": 1}, {"epoch": 1, "state": "live", "extra": 1}],

@@ -9,6 +9,8 @@ compared. The rules, in one place:
   value at or above 2**53, `NaN` and the infinities are refused wherever they appear.
 * A duplicate object key, invalid UTF-8 (including a lone surrogate escape), a byte order mark and
   trailing content are refused.
+* Arrays and objects nest at most `MAX_NESTING` deep. The bound is the codec's own, the same when
+  encoding and decoding, so no answer depends on the interpreter's recursion limit.
 * A schema (`decode_object`) types each field: `UINT` (at least 0, `0` meaning none), `POS` (at
   least 1), `STR`, `ANY` (opaque, judged by its own rule later) or `nullable(...)`. A string, a
   boolean or `null` where a number is required is a refusal, as is an unknown or a missing field.
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 INT_LIMIT = 2**53  # numbers are integers in [0, INT_LIMIT)
+MAX_NESTING = 100  # arrays and objects inside one another; a scalar is 0 deep
 
 _INT_TOKEN = re.compile(r"(0|[1-9][0-9]*)\Z")
 
@@ -68,6 +71,29 @@ def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise CodecError("duplicate_key", key)
         result[key] = value
     return result
+
+
+def _too_deep() -> CodecError:
+    return CodecError("invalid_json", f"nested more than {MAX_NESTING} deep")
+
+
+def _check_nesting(value: Any) -> None:
+    # level by level, never recursively: this is what bounds every recursive walk after it
+    level = [value]
+    for _ in range(MAX_NESTING + 1):
+        inner: list[Any] = []
+        nested = False
+        for item in level:
+            if isinstance(item, Mapping):
+                nested = True
+                inner.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                nested = True
+                inner.extend(item)
+        if not nested:
+            return
+        level = inner
+    raise _too_deep()
 
 
 def _check_strings(value: Any) -> None:
@@ -114,9 +140,10 @@ def decode(data: bytes | bytearray | memoryview | str) -> Any:
     except CodecError:
         raise
     except RecursionError:
-        raise CodecError("invalid_json", "nesting too deep") from None
+        raise _too_deep() from None
     except ValueError as exc:
         raise CodecError("invalid_json", str(exc)) from None
+    _check_nesting(value)
     _check_strings(value)
     return value
 
@@ -130,7 +157,7 @@ def _validate_for_encoding(value: Any) -> None:
         return
     if isinstance(value, int):
         if not 0 <= value < INT_LIMIT:
-            raise CodecError("number_out_of_range", repr(value))
+            raise CodecError("number_out_of_range", "integer outside [0, 2**53)")
         return
     if isinstance(value, float):
         raise CodecError("number_not_integer", repr(value))
@@ -149,8 +176,9 @@ def _validate_for_encoding(value: Any) -> None:
 
 def canonical_dumps(value: Any) -> bytes:
     """Canonical JSON bytes: sorted keys, no whitespace, UTF-8; refuses what `decode` would."""
-    _validate_for_encoding(value)
+    _check_nesting(value)
     try:
+        _validate_for_encoding(value)
         text = json.dumps(
             value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
@@ -158,7 +186,7 @@ def canonical_dumps(value: Any) -> bytes:
     except UnicodeEncodeError:
         raise CodecError("invalid_utf8", "lone surrogate") from None
     except RecursionError:
-        raise CodecError("invalid_json", "nesting too deep") from None
+        raise _too_deep() from None
 
 
 def decode_canonical(data: bytes | bytearray | memoryview) -> Any:

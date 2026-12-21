@@ -105,6 +105,40 @@ def test_deep_nesting_is_a_codec_error() -> None:
         codec.decode(b"[" * 100000 + b"]" * 100000)
 
 
+def _nested(depth: int, inner: object = 0) -> object:
+    value = inner
+    for level in range(depth):
+        value = [value] if level % 2 else {"k": value}
+    return value
+
+
+def test_nesting_is_bounded_the_same_way_in_both_directions() -> None:
+    deepest = _nested(codec.MAX_NESTING)
+    data = codec.canonical_dumps(deepest)
+    assert codec.decode_canonical(data) == deepest
+    # one level more, around the interpreter's default recursion limit, and far beyond it
+    for depth in (codec.MAX_NESTING + 1, 400, 900, 990, 1000, 1100, 5000):
+        text = b'{"k":' * depth + b"0" + b"}" * depth
+        for refuse in (codec.decode, codec.decode_canonical, codec.decode_arguments):
+            with pytest.raises(CodecError) as info:
+                refuse(text)
+            assert info.value.reason == "invalid_json"
+        with pytest.raises(CodecError) as info:
+            codec.canonical_dumps(_nested(depth))
+        assert info.value.reason == "invalid_json"
+    loop: list[object] = []
+    loop.append(loop)
+    with pytest.raises(CodecError):
+        codec.canonical_dumps(loop)
+
+
+def test_a_deeply_nested_value_in_a_typed_field_is_a_codec_error() -> None:
+    for depth in (codec.MAX_NESTING - 1, 1000):
+        for field in (codec.POS, codec.STR, codec.nullable(codec.UINT)):
+            with pytest.raises(CodecError):
+                codec.decode_object(b'{"n":' + b"[" * depth + b"]" * depth + b"}", {"n": field})
+
+
 def test_unknown_and_missing_fields_refused() -> None:
     fields = {"epoch": codec.POS, "seq": codec.POS}
     with pytest.raises(CodecError) as info:

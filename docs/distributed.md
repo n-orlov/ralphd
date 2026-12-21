@@ -35,7 +35,9 @@ required, a negative value, 2^53 or more, `NaN` and the infinities are refused. 
 keys, invalid UTF-8 (a lone surrogate escape too), unknown fields and missing fields. Epoch, seq,
 generation, link number and attempt must be at least 1; positions, offsets and counts at least 0, with
 `0` meaning no event. A numeric `null` is allowed only where a schema declares the field nullable (an
-unbound worker's hello). The same refusals apply inside canonical command arguments.
+unbound worker's hello). Arrays and objects may nest at most 100 deep, and a deeper value is refused
+when encoding and when decoding, whatever the interpreter's recursion limit. The same refusals apply
+inside canonical command arguments.
 
 ### Frame types
 
@@ -253,8 +255,8 @@ after all four. A failure before the rename leaves the old record and removes th
 failed directory fsync is raised to the caller. A crash can leave a temporary file behind, named
 `.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object. A
 missing path reads as no record. Anything else that cannot be read as that record is unreadable and
-is never replaced by a default: a torn, empty, non-canonical or wrongly typed file, a directory, FIFO
-or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
+is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
+a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 so a test can record the order of the steps or make one fail.
 
 ### The run-dir lock
