@@ -493,6 +493,14 @@ def test_a_torn_oracle_line_costs_only_itself(tmp_path) -> None:
     assert [r["assignment"] for r in read_oracle(tmp_path)] == ["a-1", "a-2"]
 
 
+def test_an_oracle_line_that_lacks_only_its_newline_reads_the_same_before_and_after_the_next(tmp_path) -> None:
+    record_kill(tmp_path, assignment="a-1", epoch=1, clock=FakeClock())
+    os.truncate(tmp_path / "oracle.jsonl", os.path.getsize(tmp_path / "oracle.jsonl") - 1)
+    assert [r["assignment"] for r in read_oracle(tmp_path)] == ["a-1"]
+    record_kill(tmp_path, assignment="a-2", epoch=2, clock=FakeClock())
+    assert [r["assignment"] for r in read_oracle(tmp_path)] == ["a-1", "a-2"]
+
+
 # ---- as a child process ---------------------------------------------------------------------------
 
 

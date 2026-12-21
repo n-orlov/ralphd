@@ -312,7 +312,8 @@ The engine of this package is the test support's `ralphd.testing.distfake.engine
 script in its payload: the number of events, an optional hold point with an optional number of events
 emitted while holding, an optional timeout on its clock that releases the hold, an optional response
 barrier and the outcome its exit record gives. A `release` command ends the hold. A `note` command
-adds one to a durable counter in the run dir and replies with the new count. With the barrier set, the
+adds one to a durable counter in the run dir and replies with the new count; one durable line holds the
+count and the command's id, so a kill never leaves one without the other. With the barrier set, the
 engine writes a durable reached marker once a `note` has taken effect, and does nothing further, the
 reply included, until the scenario releases it through a file in the run dir. It runs one step at a
 time in process or as a child process, and keeps a separate append-only record for test oracles: each

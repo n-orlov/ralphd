@@ -19,12 +19,16 @@ The script is one JSON object:
 Commands come from its epoch's inbox in the run dir (`engine_records.send_command`), whether it runs in
 process or as a child. It takes them until its exit record, waiting ones before its next event and
 before its exit, and replies to each. ``release`` ends the hold. ``note`` adds one to the run dir's
-durable counter (``note_counter.json``) and replies with the new count. A command naming another
-assignment or epoch, or of a kind it does not know, is refused and has no effect. Commands waiting
-together are taken in no promised order.
+durable counter (`read_counter`) and replies with the new count. A command naming another assignment
+or epoch, or of a kind it does not know, is refused and has no effect. Commands waiting together are
+taken in no promised order.
 
-The response barrier stands between a ``note``'s effect and its reply. The counter and the oracle
-record are durable first, then the reached marker (`barrier_reached`), and until the scenario calls
+An applied command is one line of the oracle file, durable before anything else the command does. A
+``note``'s line holds its id and the count it made, and the counter is read from those lines: there is
+no other record of it, so a kill at any point leaves a note counted with its id or not applied at all.
+
+The response barrier stands between a ``note``'s effect and its reply. The command's line is durable
+first, then the reached marker (`barrier_reached`), and until the scenario calls
 `release_barrier` (or puts any file at `barrier_release_path`) the engine does nothing: no reply, no
 command, no event, no exit. The release is the scenario's own channel, not a command: it needs no
 link and no inbox. A kill at the barrier leaves an applied command with no reply.
@@ -34,7 +38,7 @@ A `FakeEngine` moves one unit at a time (`step`), so a schedule drives it in pro
 
 For the oracles it keeps ``oracle.jsonl`` in the run dir, apart from the records above, which a fault
 may truncate: one line per start, lock take or refusal, event (with its epoch), applied command
-(with its id), exit and kill, in the order they happened, each with the clock's reading. A killed
+(with its id, and a ``note``'s count), exit and kill, in the order they happened, each with the clock's reading. A killed
 process cannot record its own death unless the signal lets it (SIGTERM does): whoever kills it calls
 `record_kill`.
 """
@@ -61,10 +65,8 @@ from ralphd.dist.protocol.durable import (
 )
 
 ORACLE_FILE = "oracle.jsonl"
-COUNTER_FILE = "note_counter.json"
 BARRIER_DIR = "barrier"
 
-COUNTER_FIELDS: dict[str, codec.Field] = {"count": codec.UINT}
 MARKER_FIELDS: dict[str, codec.Field] = {  # the reached marker: whose barrier, and the note's count
     "command": codec.STR,
     "assignment": codec.STR,
@@ -134,21 +136,25 @@ def _append_oracle(run_dir: str, record: dict[str, Any]) -> None:
         size = os.fstat(fd).st_size
         if size and os.pread(fd, 1, size - 1) != b"\n":  # a torn line stays its own line
             line = b"\n" + line
-        os.write(fd, line)
-        os.fsync(fd)
+        REAL.write(fd, line)
+        REAL.fsync(fd)
     finally:
         os.close(fd)
 
 
 def read_oracle(run_dir: str | os.PathLike[str]) -> list[dict[str, Any]]:
-    """The run dir's oracle records, oldest first; a line a kill tore is not one."""
+    """The run dir's oracle records, oldest first; a line a kill tore is not one.
+
+    A last line that lacks only its newline is one: the next append would end it, and what the file says
+    happened must not change with that.
+    """
     try:
         with open(oracle_path(run_dir), "rb") as handle:
             data = handle.read()
     except FileNotFoundError:
         return []
     records = []
-    for line in data.split(b"\n")[:-1]:
+    for line in data.split(b"\n"):
         try:
             records.append(json.loads(line))
         except ValueError:
@@ -162,10 +168,16 @@ def record_kill(run_dir: str | os.PathLike[str], *, assignment: str, epoch: int,
     _append_oracle(os.fspath(run_dir), record)
 
 
-def read_counter(run_dir: str | os.PathLike[str], fs: Filesystem = REAL) -> int:
-    """How many ``note`` commands the run's engines have applied. `UnreadableRecord` if it cannot say."""
-    record = read_record(os.path.join(os.fspath(run_dir), COUNTER_FILE), COUNTER_FIELDS, fs)
-    return 0 if record is None else record["count"]
+def read_counter(run_dir: str | os.PathLike[str]) -> int:
+    """How many ``note`` commands the run's engines have applied.
+
+    The count of the last applied ``note``. `UnreadableRecord` when the notes recorded do not count up
+    from one, so that a lost line is never taken for a lower count.
+    """
+    counts = [r["count"] for r in read_oracle(run_dir) if r["record"] == "command" and r["kind"] == "note"]
+    if counts != list(range(1, len(counts) + 1)):
+        raise UnreadableRecord(oracle_path(run_dir), "count_broken", f"the notes count {counts}")
+    return len(counts)
 
 
 def _barrier_dir(run_dir: str | os.PathLike[str], epoch: int) -> str:
@@ -415,21 +427,21 @@ class FakeEngine:
         return False
 
     def _apply(self, command: dict[str, Any]) -> tuple[str, Any]:
-        """The answer to a command and its result, once it has had its effect."""
+        """The answer to a command and its result, once it is applied and recorded with its id."""
         if command["assignment"] != self.assignment:
             return "refused", "other_assignment"
         if command["epoch"] != self.epoch:
             return "refused", "other_epoch"
+        applied = {"command": command["command"], "kind": command["kind"]}
         if command["kind"] == "release":
+            self._record("command", **applied)
             self.release()
-            result = None
-        elif command["kind"] == "note":
-            result = read_counter(self.run_dir, self.fs) + 1
-            write_record(os.path.join(self.run_dir, COUNTER_FILE), {"count": result}, self.fs)
-        else:
-            return "refused", "unknown_kind"
-        self._record("command", command=command["command"], kind=command["kind"])
-        return "ok", result
+            return "ok", None
+        if command["kind"] == "note":
+            count = read_counter(self.run_dir) + 1
+            self._record("command", **applied, count=count)  # this line is the counter
+            return "ok", count
+        return "refused", "unknown_kind"
 
     def _reach_barrier(self, command: str, count: int) -> None:
         engine_records.make_epoch_dir(_barrier_dir(self.run_dir, self.epoch), self.fs)

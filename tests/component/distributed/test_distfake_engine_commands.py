@@ -18,18 +18,17 @@ from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.durable import UnreadableRecord, read_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import (
-    COUNTER_FILE,
     EXIT_FINISHED,
     FakeEngine,
     ScriptError,
     barrier_reached,
     barrier_release_path,
+    oracle_path,
     parse_script,
     read_counter,
     read_oracle,
     release_barrier,
 )
-from ralphd.testing.distfake.fs import RecordingFilesystem
 from tests.event_wait import wait_bound, wait_for_event
 
 pytestmark = pytest.mark.component
@@ -96,18 +95,78 @@ def test_each_note_adds_one_to_the_counter_returns_it_and_is_recorded_with_its_i
     assert applied(tmp_path) == [*((command, "note") for command in commands), ("c-4", "release")]
 
 
-def test_the_counter_is_durable_before_the_reply(tmp_path) -> None:
-    fs = RecordingFilesystem()
-    engine = make_engine(tmp_path, fs=fs)
-    drive(engine)
-    before = len(fs.ops)
-    send(tmp_path, "c-1")
-    assert engine.step()
+class Killed(BaseException):
+    """Stands for a SIGKILL at a file operation: no code of the engine's runs after it but `finally`."""
 
-    steps = [(op.op, os.path.basename(op.path)) for op in fs.ops[before:]]
-    assert [op for op, _ in steps[:6]] == ["create_temp", "write", "fsync", "close", "rename", "fsync_dir"]
-    renamed = [name.rsplit(".", 2)[0].lstrip(".") for op, name in steps if op == "rename"]
-    assert renamed == [COUNTER_FILE, engine_records.command_name("c-1")]
+
+def killed_at(monkeypatch, engine: FakeEngine, cut: int, *, torn: bool) -> bool:
+    """Step `engine`, dead from its `cut`-th write, fsync or rename on; `torn`: half that write lands.
+
+    False when the step takes fewer operations than that.
+    """
+    calls = 0
+
+    def dying(name: str):
+        real = getattr(os, name)
+
+        def call(*args):
+            nonlocal calls
+            calls += 1
+            if calls < cut:
+                return real(*args)
+            if torn and calls == cut and name == "write":
+                real(args[0], bytes(args[1])[: len(args[1]) // 2])
+            raise Killed
+
+        return call
+
+    with monkeypatch.context() as patch:
+        for name in ("write", "fsync", "rename"):
+            patch.setattr(os, name, dying(name))
+        try:
+            engine.step()
+        except Killed:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("torn", [False, True])
+@pytest.mark.parametrize("kind, payload", [("note", HELD), ("note", BARRIER), ("release", HELD)])
+def test_a_kill_at_any_write_leaves_no_applied_command_without_its_durable_id(
+    tmp_path, monkeypatch, kind: str, payload: str, torn: bool
+) -> None:
+    seen = set()
+    for cut in range(1, 100):
+        run_dir = tmp_path / str(cut)
+        engine = make_engine(run_dir, payload)
+        send(run_dir, "c-1")  # one applied and answered before
+        release_barrier(run_dir, 1, "c-1")
+        drive(engine)
+        send(run_dir, "c-2", kind)
+        died = killed_at(monkeypatch, engine, cut, torn=torn)
+
+        ids = applied(run_dir)
+        assert ids in ([("c-1", "note")], [("c-1", "note"), ("c-2", kind)])
+        assert read_counter(run_dir) == [k for _, k in ids].count("note")
+        recorded = ("c-2", kind) in ids
+        reached, reply = barrier_reached(run_dir, 1, "c-2"), answer(run_dir, "c-2")
+        if engine.released or reached is not None or reply is not None:
+            assert recorded
+        seen.add((recorded, reply is not None))
+
+        engine.kill()  # the record of the kill changes nothing the file said before
+        assert applied(run_dir) == ids
+        later = make_engine(run_dir, epoch=2, assignment="a-2")
+        send(run_dir, "c-3", assignment="a-2", epoch=2, inbox=2)
+        drive(later)
+        assert answer(run_dir, "c-3", epoch=2) == ("ok", read_counter(run_dir))
+        assert applied(run_dir) == [*ids, ("c-3", "note")]
+        assert read_counter(run_dir) == [k for _, k in ids].count("note") + 1
+        later.kill()
+        if not died:
+            break
+    assert not died  # every operation of the step was a cut
+    assert {(False, False), (True, False)} <= seen
 
 
 def test_a_note_sent_again_is_not_applied_again(tmp_path) -> None:
@@ -133,15 +192,23 @@ def test_the_counter_is_the_runs_and_outlives_an_engine(tmp_path) -> None:
     assert answer(tmp_path, "c-3", epoch=2) == ("ok", 2)
 
 
-@pytest.mark.parametrize("content", [b"", b'{"count":-1}', b"{}"])
-def test_a_counter_that_cannot_be_read_is_never_taken_for_zero(tmp_path, content: bytes) -> None:
+def test_a_counter_that_lost_a_note_is_never_taken_for_a_lower_count(tmp_path) -> None:
     engine = make_engine(tmp_path)
-    (tmp_path / COUNTER_FILE).write_bytes(content)
     send(tmp_path, "c-1")
+    drive(engine)
+    send(tmp_path, "c-2")
+    drive(engine)
+    with open(oracle_path(tmp_path), "rb") as handle:
+        lines = handle.read().splitlines(keepends=True)
+    with open(oracle_path(tmp_path), "wb") as handle:
+        handle.writelines(line for line in lines if b'"c-1"' not in line)
+
+    with pytest.raises(UnreadableRecord):
+        read_counter(tmp_path)
+    send(tmp_path, "c-3")
     with pytest.raises(UnreadableRecord):
         drive(engine)
-    assert answer(tmp_path, "c-1") is None
-    assert (tmp_path / COUNTER_FILE).read_bytes() == content
+    assert answer(tmp_path, "c-3") is None and applied(tmp_path) == [("c-2", "note")]
     engine.kill()
 
 
@@ -333,3 +400,32 @@ def test_a_child_engine_signalled_at_the_barrier_never_replies(tmp_path) -> None
 
     assert read_counter(tmp_path) == 1 and answer(tmp_path, "c-1") is None
     assert not exited(tmp_path)
+
+
+KILLED_AFTER_THE_COUNT = """
+import os, signal, sys
+from ralphd.testing.distfake import engine
+
+fsync = os.fsync
+
+def fsync_then_die(fd):
+    fsync(fd)
+    if engine.read_counter(sys.argv[1]):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+os.fsync = fsync_then_die
+engine.main(sys.argv[2:])
+"""
+
+
+def test_a_child_engine_sigkilled_as_the_count_becomes_durable_leaves_the_notes_id(tmp_path) -> None:
+    send(tmp_path, "c-1")
+    argument = launch(tmp_path, HELD)[-1]
+    child = subprocess.Popen([sys.executable, "-c", KILLED_AFTER_THE_COUNT, str(tmp_path), argument])
+    try:
+        assert child.wait(timeout=wait_bound()) == -signal.SIGKILL
+    finally:
+        child.kill()
+
+    assert read_counter(tmp_path) == 1 and applied(tmp_path) == [("c-1", "note")]
+    assert answer(tmp_path, "c-1") is None and not exited(tmp_path)
