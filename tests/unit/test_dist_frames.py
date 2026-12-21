@@ -45,7 +45,15 @@ ASSIGNMENT = {
     "payload": "{}",
     "sha256": "0" * 64,
 }
-COMMAND = {"command": "c-1", "run": "run-1", "epoch": 1, "assignment": "asg-1", "kind": "note", "arguments": "{}"}
+COMMAND = {
+    "command": "c-1",
+    "run": "run-1",
+    "epoch": 1,
+    "assignment": "asg-1",
+    "kind": "note",
+    "arguments": '{"text":"hi"}',
+    "generation": 5,
+}
 HELLO = {
     "type": "hello",
     "version": 1,
@@ -74,9 +82,9 @@ BODIES = {
     "finished": {"run": "run-1", "tuple": TUPLE, "launcher": LAUNCHER},
     "result": {**RUN, "command": "c-1", "answer": "ok", "result": {"n": 1}, "source": "engine"},
     "evidence": {"id": 1, "kind": "foreign_lock", "body": {"run": "run-1"}},
-    "evidence_ack": {"id": 1},
+    "evidence_ack": {"id": 1, "generation": 6},
     "link_ack": {"dispositions": [{"number": 1, "disposition": "applied"}]},
-    "event_ack": {"run": "run-1", "epoch": 1, "position": 2},
+    "event_ack": {"run": "run-1", "epoch": 1, "position": 2, "generation": 6},
     "nack": {"missing": 3},
     "position_query": {"run": "run-1", "epoch": 1},
     "heartbeat": {},
@@ -186,19 +194,62 @@ def test_a_frame_that_is_not_an_object_or_has_no_type_is_refused() -> None:
             frames.decode_frame(data)
 
 
-def test_a_tuples_null_evidence_is_judged_by_its_own_rule_not_the_codec() -> None:
-    nulled = {**TUPLE, "evidence": None}
-    frame = frames.decode_frame(frame_bytes("finished", tuple=nulled))
-    assert frame["tuple"]["evidence"] is None  # decoded; P.9's rule (completion_unproven) judges it later
-    # a missing evidence is a codec failure, a null is not; a number there is neither a string nor null
+@pytest.mark.parametrize("evidence", [None, 5, True, ["child"], {"kind": "child"}, "", "guess"])
+def test_a_tuples_bad_evidence_decodes_and_is_judged_completion_unproven(evidence: object) -> None:
+    # P.3: a field the schema types as nullable (a tuple's evidence) is judged by P.9's own rule,
+    # never as a codec failure: the frame decodes and the rule holds the run completion_unproven
+    frame = frames.decode_frame(frame_bytes("finished", tuple={**TUPLE, "evidence": evidence}))
+    assert frame["tuple"]["evidence"] == evidence
+    assert frames.tuple_form_cause(frame["tuple"]) == "completion_unproven"
+
+
+def test_a_tuples_missing_evidence_is_a_codec_failure() -> None:
     with pytest.raises(CodecError) as info:
         frames.decode_frame(frame_bytes("finished", tuple={k: v for k, v in TUPLE.items() if k != "evidence"}))
     assert info.value.reason == "missing_field"
-    with pytest.raises(CodecError):
-        frames.decode_frame(frame_bytes("finished", tuple={**TUPLE, "evidence": 5}))
-    # the launcher's own optional readings are nullable the same way
-    launcher = {"state": "live", "outcome": None, "evidence": None, "mark": None}
-    assert frames.decode_frame(frame_bytes("finished", launcher=launcher))["launcher"] == launcher
+
+
+def test_the_codec_rules_still_apply_inside_a_judged_field() -> None:
+    good = frame_bytes("finished").decode()
+    assert '"evidence":"child"' in good
+    for bad in ('"evidence":2.0', '"evidence":NaN', '"evidence":-1'):
+        with pytest.raises(CodecError):
+            frames.decode_frame(good.replace('"evidence":"child"', bad, 1))
+
+
+@pytest.mark.parametrize(
+    ("outcome", "evidence", "final", "cause"),
+    [
+        ("succeeded", "child", 3, None),
+        ("failed", "record", 0, None),
+        ("aborted", "child", 7, None),
+        ("aborted", "cancelled", 0, None),
+        ("failed", "refused", 0, None),
+        ("finished", "child", 3, "completion_unproven"),
+        ("failed", "cancelled", 0, "completion_unproven"),
+        ("aborted", "refused", 0, "completion_unproven"),
+        ("aborted", "cancelled", 2, "completion_unproven"),
+        ("succeeded", "cancelled", 0, "completion_unproven"),
+    ],
+)
+def test_the_tuple_form_rule(outcome: str, evidence: str, final: int, cause: str | None) -> None:
+    completion = {**TUPLE, "outcome": outcome, "evidence": evidence, "final": final}
+    frame = frames.decode_frame(frame_bytes("finished", tuple=completion))
+    assert frames.tuple_form_cause(frame["tuple"]) == cause
+
+
+def test_the_launchers_readings_are_judged_not_decoded() -> None:
+    for launcher in (
+        {"state": "live", "outcome": None, "evidence": None, "mark": None},
+        {"state": "exited", "outcome": "succeeded", "evidence": "child", "mark": {"count": 3, "bytes": 30, "hash": "h"}},
+        {"state": "unreadable", "outcome": 5, "evidence": ["x"], "mark": "torn"},
+    ):
+        assert frames.decode_frame(frame_bytes("finished", launcher=launcher))["launcher"] == launcher
+    for name in ("state", "outcome", "evidence", "mark"):
+        partial = {k: v for k, v in LAUNCHER.items() if k != name}
+        with pytest.raises(CodecError) as info:
+            frames.decode_frame(frame_bytes("finished", launcher=partial))
+        assert info.value.reason == "missing_field"
 
 
 @pytest.mark.parametrize("name", ["epoch", "final"])
@@ -267,6 +318,52 @@ def test_encode_refuses_what_decode_would() -> None:
         frames.encode_frame("heartbeat", link=1, attempt=1, extra=1)
     with pytest.raises(CodecError):
         frames.encode_frame("nack", link=1, attempt=1, missing=1.5)
+
+
+@pytest.mark.parametrize("frame_type", ["welcome", "assignment", "resend", "command", "lookup", "evidence_ack", "event_ack"])
+def test_every_frame_a_commit_causes_carries_its_generation(frame_type: str) -> None:
+    # P.3: every frame a commit causes carries its generation, at least 1, never null or absent
+    assert "generation" in frames.SPECS[frame_type].fields
+    assert frames.SPECS[frame_type].sender == frames.CONTROLLER
+    frame = frames.decode_frame(frame_bytes(frame_type, generation=4))
+    assert frame["generation"] == 4
+    for bad in (0, None, "4", True):
+        with pytest.raises(CodecError):
+            frames.decode_frame(frame_bytes(frame_type, generation=bad))
+    body = codec.decode(frame_bytes(frame_type))
+    del body["generation"]
+    with pytest.raises(CodecError) as info:
+        frames.decode_frame(codec.canonical_dumps(body))
+    assert info.value.reason == "missing_field"
+
+
+@pytest.mark.parametrize("frame_type", ["command", "lookup"])
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        ('{"n":2.0}', "number_not_integer"),
+        ('{"n":1e2}', "number_not_integer"),
+        ('{"n":NaN}', "number_not_finite"),
+        ('{"n":-1}', "number_out_of_range"),
+        ('{"a":1,"a":2}', "duplicate_key"),
+        ('{"b":1,"a":2}', "not_canonical"),
+        ('{"a": 1}', "not_canonical"),
+        ("[1]", "not_object"),
+        ("not json", "invalid_json"),
+    ],
+)
+def test_command_arguments_obey_the_codec_in_the_frame(frame_type: str, arguments: str, reason: str) -> None:
+    with pytest.raises(CodecError) as info:
+        frames.decode_frame(frame_bytes(frame_type, arguments=arguments))
+    assert info.value.reason == reason
+
+
+@pytest.mark.parametrize("frame_type", ["command", "lookup"])
+def test_canonical_command_arguments_decode_unchanged(frame_type: str) -> None:
+    arguments = codec.canonical_arguments({"z": [1, {"y": None}], "a": "x"}).decode()
+    frame = frames.decode_frame(frame_bytes(frame_type, arguments=arguments))
+    assert frame["arguments"] == arguments
+    assert codec.decode_arguments(frame["arguments"].encode()) == {"z": [1, {"y": None}], "a": "x"}
 
 
 # --- (2) the protocol version in hello ----------------------------------------------------------

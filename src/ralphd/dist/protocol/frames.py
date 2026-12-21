@@ -11,9 +11,19 @@ other frame carries the controller-chosen `link` id and the connection `attempt`
 number from 1 in the order of the sender's durable changes. Link acks, event acks, nacks, position
 queries and heartbeats carry no number and are never acknowledged.
 
-Nulls. A field that a schema types as nullable is judged by its own rule later (a tuple's `evidence`:
-P.9) and is never a codec failure. A numeric `null` appears only in an unbound worker's `hello`, the
-catalogue id and the generation, together (`decode_frame` refuses one without the other).
+Generation. Every frame a ledger commit causes carries that commit's `generation` (P.3): `welcome`,
+`assignment` and `resend` (the issue generation), `command` and `lookup` (the binding's), the
+`evidence_ack` and the `event_ack`.
+
+Arguments. A `command` or `lookup` carries the binding's canonical argument bytes as text, decoded
+through `codec.decode_arguments`: a float form, a duplicate key, a non-finite number or bytes that
+are not their own canonical form are codec failures, in the frame as in the store.
+
+Judged fields. A field a schema types as judged (`JUDGED`: a tuple's `evidence`, the launcher's
+outcome, evidence and mark) decodes whatever its value and is judged by its own rule (P.9,
+`tuple_form_cause`), never as a codec failure; a missing one is a codec failure. A numeric `null`
+appears only in an unbound worker's `hello`, the catalogue id and the generation, together
+(`decode_frame` refuses one without the other).
 
 Versioning. `hello` carries the protocol version. `check_version` refuses an unsupported one with the
 reason `unsupported_version`; the worker retries at its backoff. The frame types `log` and `service`
@@ -122,21 +132,46 @@ def _one_of(allowed: tuple[str, ...]) -> Field:
     return Field("enum", check)
 
 
-# a completion tuple (P.9): `evidence` is nullable and judged by its own rule, never by the codec
+def _judged(value: Any) -> Any:
+    return value
+
+
+# a field the codec passes whatever its value (it must still be present, and the whole frame still
+# obeys the codec's number, key and UTF-8 rules); its own rule judges it later (P.9)
+JUDGED = Field("judged", _judged)
+
+
+def _arguments(value: Any) -> str:
+    text = STR.check(value)
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CodecError("invalid_utf8", "lone surrogate") from None
+    codec.decode_arguments(data)  # an object, canonical, no float form, duplicate key or NaN
+    return text
+
+
+# a command binding's canonical arguments, carried as text (P.3: refused in frames as in the store)
+ARGUMENTS = Field("arguments", _arguments)
+
+# a completion tuple (P.9): `evidence` is judged by its own rule (`tuple_form_cause`), never by
+# the codec, so a `null` or another non-kind there holds `completion_unproven` instead of ending
+# the link
 TUPLE_FIELDS: dict[str, Field] = {
     "assignment": STR,
     "epoch": POS,
     "outcome": STR,
-    "evidence": nullable(STR),
+    "evidence": JUDGED,
     "final": UINT,
 }
 # the launcher's state, outcome and exit evidence read for one delivery; `mark` is the exit record's
-# final mark (count, byte length, chained hash) when it has one
+# final mark (count, byte length, chained hash) when it has one. The readings are judged by the
+# launcher-agreement rule (P.9), never by the codec.
 LAUNCHER_FIELDS: dict[str, Field] = {
     "state": STR,
-    "outcome": nullable(STR),
-    "evidence": nullable(STR),
-    "mark": nullable(object_of({"count": UINT, "bytes": UINT, "hash": STR})),
+    "outcome": JUDGED,
+    "evidence": JUDGED,
+    "mark": JUDGED,
 }
 _POSITION = object_of({"run": STR, "epoch": POS, "position": UINT})
 
@@ -158,7 +193,8 @@ _COMMAND_FIELDS: dict[str, Field] = {
     "epoch": POS,
     "assignment": STR,
     "kind": STR,
-    "arguments": STR,  # the binding's canonical argument bytes, as text
+    "arguments": ARGUMENTS,  # the binding's canonical argument bytes, as text
+    "generation": POS,  # the binding commit's generation
 }
 _RUN_EPOCH_ASSIGNMENT: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR}
 
@@ -242,14 +278,19 @@ _SPECS: tuple[FrameSpec, ...] = (
         {**_RUN_EPOCH_ASSIGNMENT, "command": STR, "answer": STR, "result": ANY, "source": STR},
     ),
     FrameSpec("evidence", WORKER, True, {"id": POS, "kind": STR, "body": ANY}),
-    FrameSpec("evidence_ack", CONTROLLER, True, {"id": POS}),
+    FrameSpec("evidence_ack", CONTROLLER, True, {"id": POS, "generation": POS}),
     FrameSpec(
         "link_ack",
         BOTH,
         False,
         {"dispositions": array_of(object_of({"number": POS, "disposition": _one_of(DISPOSITIONS)}))},
     ),
-    FrameSpec("event_ack", CONTROLLER, False, {"run": STR, "epoch": POS, "position": UINT}),
+    FrameSpec(
+        "event_ack",
+        CONTROLLER,
+        False,
+        {"run": STR, "epoch": POS, "position": UINT, "generation": POS},
+    ),
     FrameSpec("nack", BOTH, False, {"missing": POS}),
     FrameSpec("position_query", WORKER, False, {"run": STR, "epoch": POS}),
     FrameSpec("heartbeat", BOTH, False, {}),
@@ -362,6 +403,41 @@ def peek_envelope(data: bytes | bytearray | memoryview | str) -> tuple[int, int]
         if name not in value:
             raise CodecError("missing_field", name)
     return POS.check(value["link"]), POS.check(value["attempt"])
+
+
+# ---------------------------------------------------------------------------------------------
+# a tuple's own rule (P.9)
+
+# the outcomes an engine run can end with (P.5)
+EXIT_OUTCOMES: tuple[str, ...] = ("succeeded", "failed", "aborted")
+# the evidence kinds of an `exited` tuple (P.5): a matched child or an adopted engine's record
+EXIT_EVIDENCE: tuple[str, ...] = ("child", "record")
+# a never-started tuple's evidence is the launcher state, and its outcome follows from it (P.9)
+NEVER_STARTED_OUTCOME: Mapping[str, str] = {"cancelled": "aborted", "refused": "failed"}
+
+COMPLETION_UNPROVEN = "completion_unproven"
+
+
+def tuple_form_cause(completion: Mapping[str, Any]) -> str | None:
+    """P.9's own rule for a decoded tuple's form, evidence and outcome.
+
+    Returns `completion_unproven` for a bad form, evidence or outcome (a `null` or non-string
+    evidence included), else `None`. Two forms: `exited` (evidence `child` or `record`, an exit
+    outcome) and never-started (evidence `cancelled` with `aborted`, or `refused` with `failed`,
+    final 0). Ids, epoch, installation and launcher agreement need the catalogue and are the
+    controller's checks; this is only what the tuple says of itself.
+    """
+    evidence = completion.get("evidence")
+    outcome = completion.get("outcome")
+    if not isinstance(evidence, str) or not isinstance(outcome, str):
+        return COMPLETION_UNPROVEN
+    if evidence in EXIT_EVIDENCE:
+        return None if outcome in EXIT_OUTCOMES else COMPLETION_UNPROVEN
+    if evidence in NEVER_STARTED_OUTCOME:
+        if outcome != NEVER_STARTED_OUTCOME[evidence] or completion.get("final") != 0:
+            return COMPLETION_UNPROVEN
+        return None
+    return COMPLETION_UNPROVEN
 
 
 # ---------------------------------------------------------------------------------------------

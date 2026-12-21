@@ -51,7 +51,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
-| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments` |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the binding commit's `generation` |
 | `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
 | `accepted` | worker | yes | run, epoch, assignment |
 | `live` | worker | yes | run, epoch, assignment |
@@ -59,17 +59,25 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `finished` | worker | yes | run, the completion `tuple` (assignment, epoch, outcome, evidence, final) and the launcher's own state, outcome, evidence and final `mark` |
 | `result` | worker | yes | command id, run, epoch, assignment, `answer`, `result`, evidence `source` |
 | `evidence` | worker | yes | evidence entry `id`, `kind`, `body` |
-| `evidence_ack` | controller | yes | the acknowledged evidence `id` |
+| `evidence_ack` | controller | yes | the acknowledged evidence `id`, the recording commit's `generation` |
 | `link_ack` | either | no | each acknowledged number's disposition, `applied` or `refused` |
-| `event_ack` | controller | no | run, epoch and the committed position |
+| `event_ack` | controller | no | run, epoch, the committed position and its commit's `generation` |
 | `nack` | either | no | the first `missing` number |
 | `position_query` | worker | no | run and epoch |
 | `heartbeat` | either | no | nothing |
 
 Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
-acknowledged. A field a schema types as nullable (a tuple's `evidence`, the launcher's outcome,
-evidence and mark) decodes whatever its value and is judged by its own rule later, never as a codec
-failure. The only numeric `null` is the catalogue id and generation of an unbound worker's `hello`,
+acknowledged. Every frame a commit causes carries that commit's `generation` (`welcome`,
+`assignment` and `resend` the issue generation, `command` and `lookup` the binding's, `evidence_ack`
+and `event_ack` the recording commit's). A command's `arguments` are the binding's canonical bytes as
+text and pass the same codec in the frame as in the store: a float form, a duplicate key, a
+non-finite number or bytes that are not their own canonical form fail the codec. A field a schema
+types as nullable (a tuple's `evidence`, the launcher's outcome, evidence and mark) decodes whatever
+its value, present but `null`, a number or an unknown word, and is judged by its own rule, never as
+a codec failure; a missing one is a codec failure. A tuple's own rule (`tuple_form_cause`) holds
+`completion_unproven` unless it is an `exited` tuple (evidence `child` or `record`, outcome
+`succeeded`, `failed` or `aborted`) or a never-started one (`cancelled` with `aborted`, or `refused`
+with `failed`, final 0). The only numeric `null` is the catalogue id and generation of an unbound worker's `hello`,
 which are `null` together or not at all.
 
 ### Versioning and reserved types
