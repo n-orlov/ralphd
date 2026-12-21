@@ -222,6 +222,22 @@ is written. The target is created exclusively (mode `0600`), fsynced after the c
 copy fails. This module is what the admin `backup` verb runs. Restoring a backup is not supported (see the known
 limits).
 
+### Listings
+
+`ralphd.dist.store.listing` pages the read listings behind the admin verbs `runs`, `jobs`, `assignments`
+and `events`. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to
+100 is refused `bad_limit`. Each listing is ordered by a unique key that only grows as the ledger inserts:
+runs by creation generation and run id, jobs by submission generation and job id, assignments by issue
+generation and assignment id, and the events of one run by epoch and seq. `jobs` and `assignments` may be
+narrowed to one run. `events` is always one run's history and is refused `run_required` without one:
+across runs no key only grows, since an earlier run gains events after a later one.
+
+The cursor is an opaque token holding the last key returned, the listing it belongs to and its run. A row
+inserted after it never moves or hides a row already listed, and the same cursor names the same position
+however many rows arrive later, across a controller restart too. A token that does not decode, or that was
+made for another listing or run, is refused `bad_cursor`. The last page carries no cursor. A page is one
+read snapshot, and listing never writes.
+
 ## The protocol P
 
 The sections of the protocol: records and fields, durable writes, the ledger and the codec,
