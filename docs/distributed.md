@@ -211,6 +211,17 @@ The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unkno
 `history_unavailable`, `command_unproven` and `command_conflict`; both lists are
 `ralphd.dist.protocol.causes`. Row 6 of the matrix below is this check.
 
+### The online backup
+
+`ralphd.dist.store.backup` takes an online backup: the SQLite backup API in one step (`pages=-1`) on its own
+connection, so the copy is that connection's single read snapshot while the controller keeps writing. The
+connection comes from the factory like every other. The target must be an absolute path that does not exist
+yet, in an existing directory, and must not be the catalogue, its `-wal`, its `-shm` or its lock
+(`<catalogue>.lock`), however it is spelled or linked: anything else is refused `backup_target` before a byte
+is written. The target is created exclusively (mode `0600`), fsynced after the copy and removed again if the
+copy fails. This module is what the admin `backup` verb runs. Restoring a backup is not supported (see the known
+limits).
+
 ## The protocol P
 
 The sections of the protocol: records and fields, durable writes, the ledger and the codec,
@@ -228,5 +239,5 @@ permanent; nothing in the package clears either. A stop takes precedence over ho
 
 The limits of the guarantee are stated here, one sentence each. The package does not recover or roll
 back a catalogue, detect node loss, clear a hold or a stop, authenticate clients, serve an HTTP API or
-run a real engine; an absent node may leave a run waiting indefinitely, and a held or ambiguous
+run a real engine, and restoring a backup is not supported; an absent node may leave a run waiting indefinitely, and a held or ambiguous
 execution is never replaced.
