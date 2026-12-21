@@ -1556,8 +1556,12 @@ every later `resume`.
 terminal-success, the engine runs one review iteration scoped to those
 requirements, opening a cure task per blocking finding through the
 existing cure machinery (`state.insert_cure_tasks`) — see
-`midPlanReviewEpisodes` under `GET /status` above. No `resume` equivalent,
-for the same reason the two peer gates above have none.
+`midPlanReviewEpisodes` under `GET /status` above. A phased plan has no
+mid-plan review (v0.43 requirement A.5): the episode is suppressed and
+`mid_plan_review.suppressed_phased` is emitted once per approach, across
+restarts (`midPlanReviewSuppressedPhased`), while phase and final reviews run
+as usual. No `resume` equivalent, for the same reason the two peer gates
+above have none.
 
 `flags.inputTimeoutMin` (`job.yaml` key `input_timeout_min`, `ralphctl start
 --input-timeout`; default 60, `0` = never) is the input timeout in minutes: how
@@ -1579,9 +1583,11 @@ start --confirm-last-cure-pass`; default `false`, v0.43 requirement A.8) asks th
 operator before the last cure round: a review or peer-gate rejection at phase or
 final scope that the rejection ladder would cure parks the run `awaiting_input`
 with `inputQuestion.trigger: "last_cure_pass"` when exactly one round is left of
-the approach's shared allowance. `POST /answer` with no `cureRounds` (and no
-`approaches`) on that question, like its input timeout (`cure_now`), starts that
-round and grants none; a `cureRounds` number keeps its ordinary meaning. When a
+the approach's shared allowance. An otherwise-curing `POST /answer` with no
+`cureRounds` (and no `approaches`) on that question, like its input timeout
+(`cure_now`), starts that round and grants none; a `cureRounds` number keeps its
+ordinary meaning; a waiver answer and a replan answer (`cureRounds: 0`, or
+`approaches` with no rounds) keep their usual outcomes and spend no round. When a
 budget change while parked left no round, the question is replaced by the
 `cure_rounds_spent` park and a no-number answer is refused (`409`). No `resume`
 equivalent.

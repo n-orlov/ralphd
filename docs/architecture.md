@@ -5098,8 +5098,9 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.3 the project's gate runs before the confirmation.** `pre_review_gate_cmd` (`start
   --pre-review-gate`) runs a granted cure pass's gate once its cures settle, before any sweep, phase
   review or confirmation dispatch (`engine/pre_review_gate.py`, `status.json`'s `preReviewGate`). A
-  first failure inserts one gate-repair task, checked by an engine rerun of the gate rather than by verify;
-  the pass is never charged as a cure round. Unset, nothing changes.
+  first failure inserts one gate-repair task, checked by an engine rerun of the gate rather than by verify.
+  The pass itself is charged as a cure round when it is granted, as before; the gate and the repair task
+  add no charge on top and leave the pass's lineage and counters alone. Unset, nothing changes.
 - **A.4 a substitute carries the cure's `cured_when`.** A resolver or steer insert that supersedes a
   review cure is normalised before the amendment check and the lint, so the effective clause (the
   operator ruling's, or none when waived) travels down the replacement chain
@@ -5116,8 +5117,9 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   (`transitions.ENGINE_FORM_REVERIFY_EXITS`).
 - **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
   `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
-  shared allowance is left; a mid-plan review and a run with the operator pause disabled are never
-  intercepted.
+  shared allowance is left; an otherwise-curing answer with no number of rounds, or the timeout,
+  starts that round and grants none, and a waiver or replan answer keeps its usual outcome. A
+  mid-plan review and a run with the operator pause disabled are never intercepted.
 - **B.1, C.1-C.3 CI.** `ci/images.Jenkinsfile` cleans only its allocated workspace and `@tmp`, the CI jobs
   keep age-bounded history, `ci/failure_class.py` reads a failed name lookup as infrastructure, a
   target-mode shard plan may split a module by node, and the named timing tests wait on events through

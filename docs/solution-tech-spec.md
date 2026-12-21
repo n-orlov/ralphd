@@ -57,7 +57,7 @@ invocation; it does not imply concurrent workers.
 |---|---|
 | Autonomous delivery | Plan, execute tasks, review the entire result, cure findings (bounded by `cure_pass_ceiling`, default 3) or start another approach. |
 | Task verification | Optional vigilant mode independently verifies each completion claim. |
-| Peer checks | Optional plan review before work, an optional one-off mid-plan review once a fixed fraction of the plan is done (`mid_plan_review`), and an optional blind verdict gate after the main reviewer approves. |
+| Peer checks | Optional plan review before work, an optional one-off mid-plan review once a fixed fraction of an unphased plan is done (`mid_plan_review`; a phased plan's phase reviews take its place), and an optional blind verdict gate after the main reviewer approves. |
 | Bounded recovery | Separate handling for infrastructure outages, work failures, signal interruptions, malformed responses, lack of progress, provider refusals and, on `claude-code` hats, subscription rate-limit windows. An exhausted job deadline or iteration budget holds the run in the resumable `exhausted` state instead of failing it. |
 | Task deferral | A worker can defer a task to a later time (`deferredUntil`); repeated CI-wait re-polls back off in wall-clock time instead of spending iterations. The operator can release a deferred task early. |
 | Operator intervention | Durable steering, rulings (`ralphctl rule`), amendments, interrupt, pause/unpause, answers to an `awaiting_input` question (`ralphctl answer`), budget changes, retry-now, undefer, and abort. |
@@ -519,7 +519,7 @@ A park happens before an approach is archived, and only for findings:
 Two harness episodes run in the worker step but have no state in the table:
 
 - the mid-run petition adjudication episode, which runs before a verify pass;
-- the opt-in `--mid-plan-review` episode, once per approach.
+- the opt-in `--mid-plan-review` episode, once per approach of an unphased plan.
 
 **Run endings.** Running out of iterations or reaching the job deadline at a step
 boundary does not end the run `failed`: `_finish_exhausted` holds it in
@@ -1100,8 +1100,10 @@ The first matching rule wins.
    parks in `awaiting_input` (`trigger: last_cure_pass`) instead when exactly one
    round is left of the approach's shared allowance. It runs after steps 1-4, so
    no earlier priority moves; a mid-plan review and a run with
-   `operator_input_needed_pause: false` are never intercepted. An answer that
-   grants no rounds, or the input timeout, starts that last round.
+   `operator_input_needed_pause: false` are never intercepted. An otherwise-curing
+   answer that gives no number of rounds, or the input timeout, starts that last
+   round and grants none; a waiver or replan answer (`--cure-rounds 0`,
+   `--approaches +N` with no rounds) keeps its usual outcome and spends no round.
 
 Nothing else archives an approach, and a gate rejection never ends the run
 `failed` on the spot. With `operator_input_needed_pause: false` a park resolves at once with
@@ -1257,10 +1259,13 @@ unchanged, and a peer verdict gate's cure carries no probes.
 --pre-review-gate CMD`; unset leaves behaviour unchanged) a granted cure pass of the
 final review, a phase review or the peer gate runs the project's own strict gate once
 the pass's cure tasks have settled, before any sweep, phase review or confirmation
-review is dispatched. A first failure inserts one gate-repair task (not a review cure,
-never counted as a round) and the gate reruns once it completes; a pass, a failure,
-a timeout, an abort and a resume are recorded in `status.json`'s `preReviewGate` and
-the `pre_review_gate.*` events, and the gate's output is redacted. A failed gate is
+review is dispatched. The granted pass is charged as a cure round as before; the gate
+and its repair add no further charge. A first failure inserts one gate-repair task (not
+a review cure, never counted as a round) and the gate reruns once it completes; a pass,
+a failure and a timeout are recorded in `status.json`'s `preReviewGate` and the
+`pre_review_gate.*` events, and the gate's output is redacted. An abort ends the gate
+like an iteration and records no outcome: the record stays `running`, and a resume
+that finds it so runs the gate again. A failed gate is
 rendered into the next review prompt as a "Pre-review gate failed" section.
 
 ### Peer verdict gate
