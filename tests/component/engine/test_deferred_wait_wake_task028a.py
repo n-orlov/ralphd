@@ -225,13 +225,21 @@ def test_a_deadline_bound_still_leaves_the_task_untouched(tmp_path, monkeypatch)
 # ---------------------------------------------------------------------------
 
 
-async def _wake_after(sleep_fn, delay: float, action) -> None:
+async def _wake_after(sleep_fn, delay: float, action,
+                      fired_at: list[float] | None = None) -> None:
     await sleep_fn(delay)
+    if fired_at is not None:
+        # the moment the bell actually rang: a loaded host can oversleep
+        # `delay`, and the engine's `waitedS` must track the EVENT, not the
+        # delay this test merely asked for.
+        fired_at.append(time.time())
     action()
 
 
-async def _run_woken(sleep_fn, sup, tasks_doc: dict, delay: float, action):
-    waker = asyncio.ensure_future(_wake_after(sleep_fn, delay, action))
+async def _run_woken(sleep_fn, sup, tasks_doc: dict, delay: float, action,
+                     fired_at: list[float] | None = None):
+    waker = asyncio.ensure_future(_wake_after(sleep_fn, delay, action,
+                                              fired_at))
     result = await sup._sleep_until_earliest_deferred(tasks_doc)
     await waker
     return result
@@ -252,9 +260,12 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
     started = time.time()
     expected_wait_s = max(0.0, sup._parse_iso_epoch(until) - started)
     tasks_doc = sup.run.read_tasks()
+    fired_at: list[float] = []
     woken = asyncio.run(_run_woken(real_sleep_fn, sup, tasks_doc, wake_delay,
-                                   action_of(sup)))
+                                   action_of(sup), fired_at))
     real_elapsed = time.time() - started
+    assert len(fired_at) == 1, fired_at
+    wake_offset = fired_at[0] - started
 
     # continue the dispatch loop -- exactly like the "until elapsed" case.
     assert woken is True
@@ -275,8 +286,12 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
     assert ev["sleptUntil"] == until, (
         "the TARGET this wait was aimed at must survive an early wake "
         "unchanged")
-    # the real elapsed time to the wake, not the planned ~3s bound.
-    assert ev["waitedS"] == pytest.approx(wake_delay, abs=0.4), ev
+    # the real elapsed time to the wake, not the planned ~3s bound: pinned
+    # to the instant the wake actually fired (the event), so a host that
+    # oversleeps the waker's own 0.15 s cannot fail it while an engine that
+    # reports the planned bound, or notices the bell late, still does.
+    assert ev["waitedS"] == pytest.approx(wake_offset, abs=0.4), (ev,
+                                                                  wake_offset)
     assert ev["waitedS"] < bound_s - 1.0, ev
     return sup
 
