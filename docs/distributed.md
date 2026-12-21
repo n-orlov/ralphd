@@ -114,11 +114,15 @@ schema and the numbered migrations.
 
 ### Connections
 
-Every connection the factory opens is in WAL mode, has `synchronous=FULL` set and read back, and has
-foreign keys on; a file that is not in WAL mode, a `synchronous` that does not read back as FULL and a
-file that is not a catalogue are refused as `catalogue_unsupported`. Only `--init` sets WAL, on the fresh
-file: an ordinary open reads the journal mode and never repairs it. Connections are in autocommit mode and
-the caller runs explicit transactions.
+Every connection the factory opens is in WAL mode, has `synchronous=FULL` set by the factory itself (never
+left to the build's default) and read back, and has foreign keys on. The factory opens the path read-write
+without creating it: a missing file is refused, never created. `catalogue_unsupported` refuses a file that is
+not in WAL mode, a `synchronous` that does not read back as FULL, and any SQLite error while opening or
+setting up the connection (a read-only file, a file that is not a database). An ordinary open also refuses
+a database without the `catalogue_meta` row, so a WAL file holding only other tables is not taken for a
+catalogue. Only `--init` sets WAL, on the fresh empty file: an ordinary open reads the journal mode and
+never repairs it. The start path's finer classification (D.3 rows 1-10) is separate work that runs before
+the first ordinary open. Connections are in autocommit mode and the caller runs explicit transactions.
 
 ### Tables
 

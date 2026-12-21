@@ -7,6 +7,7 @@ that cannot honour it would; a migration that fails part-way is a real statement
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 import pytest
@@ -110,6 +111,105 @@ def test_an_ordinary_open_refuses_a_file_not_in_wal_and_does_not_repair_it(path)
         assert check.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     finally:
         check.close()
+
+
+def _connect_defaulting_to(level: str, executed: list[str]):
+    """A build whose connections start at another ``synchronous`` level; records every statement."""
+
+    def connect(path, **kwargs):
+        conn = sqlite3.connect(path, **kwargs)
+        conn.execute(f"PRAGMA synchronous={level}")
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] != store.SYNCHRONOUS_FULL
+        conn.set_trace_callback(executed.append)
+        return conn
+
+    return connect
+
+
+@pytest.mark.parametrize("level", ["NORMAL", "OFF"])
+def test_the_factory_sets_synchronous_full_itself_on_a_build_that_defaults_lower(path, level):
+    # SQLite's own default is often FULL already, so only a build that starts lower shows the setter works
+    executed: list[str] = []
+    connect = _connect_defaulting_to(level, executed)
+    conn = store.create_catalogue(path, CATALOGUE_ID, connect=connect)
+    try:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == store.SYNCHRONOUS_FULL
+    finally:
+        conn.close()
+    for _ in range(2):
+        conn = store.open_connection(path, connect=connect)
+        try:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == store.SYNCHRONOUS_FULL
+        finally:
+            conn.close()
+    setters = [sql for sql in executed if sql.replace(" ", "").upper() == "PRAGMASYNCHRONOUS=FULL"]
+    assert len(setters) == 3  # one per factory connection: the creation and both ordinary opens
+
+
+def _read_only(connect=sqlite3.connect):
+    """Open the URI read-only, the way SQLite sees a file this uid cannot write."""
+
+    def opener(target, **kwargs):
+        return connect(target.replace("mode=rw", "mode=ro"), **kwargs)
+
+    return opener
+
+
+@pytest.mark.parametrize("how", ["file_mode", "read_only_handle"])
+def test_creation_on_a_read_only_file_is_catalogue_unsupported(path, how):
+    connect = sqlite3.connect
+    if how == "file_mode":
+        path.chmod(0o444)
+        if os.geteuid() == 0:  # root writes through the mode bits; SQLite must still see it read-only
+            connect = _read_only()
+    else:
+        connect = _read_only()
+    try:
+        with pytest.raises(store.CatalogueUnsupported) as info:
+            store.create_catalogue(path, CATALOGUE_ID, connect=connect)
+    finally:
+        path.chmod(0o644)
+    assert info.value.reason == "catalogue_unsupported"
+    assert path.read_bytes() == b""
+    assert not path.with_name(path.name + "-wal").exists()
+
+
+def test_the_factory_never_creates_a_missing_file(tmp_path):
+    missing = tmp_path / "absent.db"
+    for create in (False, True):
+        with pytest.raises(store.CatalogueUnsupported) as info:
+            store.open_connection(missing, create=create)
+        assert info.value.reason == "catalogue_unsupported"
+    assert sorted(tmp_path.iterdir()) == []
+
+
+def test_a_file_that_is_not_sqlite_is_catalogue_unsupported_and_unchanged(path):
+    path.write_bytes(b"not a database, just bytes" * 64)
+    before = path.read_bytes()
+    for create in (False, True):
+        with pytest.raises(store.CatalogueUnsupported) as info:
+            store.open_connection(path, create=create)
+        assert info.value.reason == "catalogue_unsupported"
+    assert path.read_bytes() == before
+
+
+def test_an_ordinary_open_refuses_a_wal_database_that_is_not_a_catalogue(path):
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("PRAGMA journal_mode=WAL")
+    other.execute("CREATE TABLE unrelated (x INTEGER)")
+    other.close()
+    with pytest.raises(store.CatalogueUnsupported) as info:
+        store.open_connection(path)
+    assert info.value.reason == "catalogue_unsupported"
+    assert "catalogue_meta" in str(info.value)
+
+
+def test_an_ordinary_open_refuses_a_meta_table_without_its_row(path):
+    conn = store.create_catalogue(path, CATALOGUE_ID)
+    conn.execute("DELETE FROM catalogue_meta")
+    conn.close()
+    with pytest.raises(store.CatalogueUnsupported):
+        store.open_connection(path)
 
 
 # --- (2) the schema ----------------------------------------------------------------------------------

@@ -75,15 +75,28 @@ Connect = Callable[..., sqlite3.Connection]
 def open_connection(path: str | Path, *, create: bool = False, connect: Connect = sqlite3.connect) -> sqlite3.Connection:
     """Open one connection to the catalogue at ``path``, WAL and ``synchronous=FULL`` verified.
 
-    ``create=True`` is for ``--init`` only: it sets WAL on the fresh file. Every other open reads the
-    journal mode back and refuses a file that is not already in WAL mode (an ordinary start never
-    repairs a catalogue). The connection is in autocommit mode: the caller runs explicit
+    The file is opened ``mode=rw``: the factory never creates a path (``--init`` creates it with
+    ``O_EXCL`` before calling :func:`create_catalogue`). ``create=True`` is for ``--init`` only: it
+    sets WAL on the fresh file and expects no schema yet. Every other open reads the journal mode back
+    and refuses a file that is not already in WAL mode (an ordinary start never repairs a catalogue),
+    then refuses a file that holds no ``catalogue_meta`` row. Any SQLite error while opening or
+    checking (a missing or read-only file, a file that is not a database) is ``catalogue_unsupported``
+    too, never a bare driver error. The connection is in autocommit mode: the caller runs explicit
     transactions. ``connect`` is the seam a test substitutes to simulate a build that ignores a
-    pragma.
+    pragma or defaults to another level.
     """
-    conn = connect(str(path), isolation_level=None, timeout=30.0)
+    uri = f"{Path(path).absolute().as_uri()}?mode=rw"
     try:
-        _apply_pragmas(conn, create=create)
+        conn = connect(uri, uri=True, isolation_level=None, timeout=30.0)
+    except sqlite3.Error as exc:
+        raise CatalogueUnsupported(f"cannot open the file: {exc}") from exc
+    try:
+        try:
+            _apply_pragmas(conn, create=create)
+            if not create:
+                schema_version(conn)
+        except sqlite3.Error as exc:
+            raise CatalogueUnsupported(f"cannot set up the connection: {exc}") from exc
     except BaseException:
         conn.close()
         raise
