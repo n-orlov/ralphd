@@ -975,13 +975,45 @@ def _lock_is_held(run_root: Path) -> bool:
 
 
 def _port_is_open(port: int) -> bool:
+    """Whether THIS process -- the one `amain()` ran in -- still holds a
+    listening socket on `port`. A TCP connect is not that question: the
+    engine's port is ephemeral, and once it is freed another test on a
+    parallel worker can bind the same number, so a connect that succeeds
+    proves nothing about the engine (seen red under the per-task check's
+    eight-worker load). On Linux the answer is read exactly: the socket
+    inodes among this process's own fds, matched against the LISTEN rows
+    of the tcp tables for `port`. Elsewhere it falls back to a connect."""
+    import os
     import socket
 
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5):
-            return True
-    except OSError:
-        return False
+    fd_dir = "/proc/self/fd"
+    if not os.path.isdir(fd_dir):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5):
+                return True
+        except OSError:
+            return False
+    inodes = set()
+    for fd in os.listdir(fd_dir):
+        try:
+            target = os.readlink(os.path.join(fd_dir, fd))
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[len("socket:["):-1])
+    for table in ("/proc/self/net/tcp", "/proc/self/net/tcp6"):
+        try:
+            with open(table) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            local, state, inode = cols[1], cols[3], cols[9]
+            if (state == "0A" and inode in inodes
+                    and int(local.rsplit(":", 1)[1], 16) == port):
+                return True
+    return False
 
 
 async def _abort_a_parked_engine(entry, built: list):
