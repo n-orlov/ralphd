@@ -1828,7 +1828,14 @@ cancellation is made when a VERIFIED verdict or a phase gate asks for the
 blockers, so a stale record is never left persisted behind a success. Until the
 verdict the task satisfies no dependency, and a VERIFIED review verdict (the
 declared edge `form_reverify_pending_at_verified`) and a passing phase review
-(`_phase_pass_blockers`) are held back. The path is the same in a final review,
+(`_phase_pass_blockers`) are held back. Every success edge asks the same
+question: the early-verdict conclusion of a review cut short after its
+`record-verdict` checkpoint (`_conclude_on_provisional_verdict`) cancels stale
+records and defers on an eligible one over the same declared edge, and the peer
+verdict gate's approval cancels a record a decision made stale while the gate
+ran. A VERIFIED deferred for a pending re-verification also drops review's
+early-verdict checkpoint, so a later review cut short cannot conclude the run on
+a verdict given before the re-verification decided the task. The path is the same in a final review,
 a phase review, the mid-run adjudication episode and the hold prompt; a
 `substance` remedy is unchanged (the task fails, a cure is built). No hat may
 report either move.

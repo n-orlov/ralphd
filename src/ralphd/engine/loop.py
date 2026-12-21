@@ -12379,6 +12379,13 @@ class LoopSupervisor:
     def _verdict_gate_approved_edge(self) -> tuple:
         """The peer gate's success edge (also taken when the ladder treats a
         rejection whose blocking findings are all waived as approved)."""
+        # PRD v0.43 A.7: review's VERIFIED edge already held the run for
+        # every eligible form re-verification before the gate was
+        # dispatched, and the gate records none, but a newer decision (a
+        # waiver, an operator status ruling, a validated successor) may
+        # have landed while the gate ran: cancel such stale records before
+        # success, so none is left persisted behind it.
+        self._form_reverify_outstanding()
         self._advance("verdict_gate", "finishing", "verdict_gate_approved")
         self.run.emit("signal", signal="VERIFIED")
         self._finish("succeeded", self._review_success_verdict_label(),
@@ -17395,6 +17402,14 @@ class LoopSupervisor:
         text naming what never got to run).
         """
         verdict = checkpoint.get("verdict")
+        if verdict == "verified":
+            # PRD v0.43 A.7: this early-verdict success edge asks the same
+            # form re-verification question the ordinary VERIFIED edge does
+            # (`_terminal_success_blockers`), so a stale record is cancelled
+            # and an eligible one defers success here too.
+            deferred = self._provisional_verified_form_deferral(approach)
+            if deferred is not None:
+                return deferred
         # Task cure-01-05 (H.2/H.3/H.7, #264): the checkpoint conclusion has
         # two distinct causes now -- budget/wall clock genuinely spent
         # (task 026's original case), or the full `iteration_timeout_s`
@@ -17459,6 +17474,53 @@ class LoopSupervisor:
             "patch": provisional_patch,
         }
         return ("tail",)
+
+    def _provisional_verified_form_deferral(self, approach: int) -> tuple | None:
+        """PRD v0.43 A.7: the form re-verification question on the early-
+        verdict success edge (`_conclude_on_provisional_verdict`), which
+        otherwise reaches `succeeded` without `_terminal_success_blockers`.
+
+        `_form_reverify_outstanding()` cancels every record a newer decision
+        made ineligible (a waiver or CONFIRMED adjudication recorded after
+        the REFUTED(form), an operator status ruling, a validated successor):
+        the decision stands, the record is removed, one cancellation event,
+        no verify, no debt. `None` then lets the conclusion go on. A record
+        still eligible defers success exactly as the ordinary VERIFIED edge
+        does -- back to `worker` on the declared `form_reverify_pending_at_
+        verified` edge, whose next pass runs the re-verification first (or
+        ends the run on a spent budget, never as `succeeded`)."""
+        pending = self._form_reverify_outstanding()
+        if not pending:
+            return None
+        # The checkpoint conclusion did not happen: its one-shot cause flag
+        # must not leak into a later conclusion in this episode.
+        self._review_checkpoint_timeout_not_budget = False
+        self._drop_review_checkpoint_before_form_reverify()
+        ids = ", ".join(str(t.get("id", "?")) for t in pending)
+        blocker = (f"petitioned task(s) ({ids}) await their form "
+                   "re-verification (a REFUTED petition with a `form` remedy)")
+        guard = "form_reverify_pending_at_verified"
+        self._record_deferred_verified_key(approach, [blocker])
+        self.run.emit(
+            "log", level="warning",
+            message=("early VERIFIED verdict deferring: " + blocker
+                     + " -- routing back to worker so the re-verification "
+                       "runs before the run can go terminal-succeeded"))
+        self._advance("review", "worker", guard)
+        return ("advance", "worker", guard)
+
+    def _drop_review_checkpoint_before_form_reverify(self) -> None:
+        """PRD v0.43 A.7: a VERIFIED deferred for a pending form
+        re-verification judged the plan BEFORE that verify's verdict, which
+        may yet fail the task. Its early-verdict checkpoint (`record-
+        verdict`) is removed with the deferral, so a later review cut short
+        at budget end cannot conclude the run `succeeded` on it after the
+        re-verification has decided the task: only a review asked after the
+        verdict may conclude the run."""
+        try:
+            self.run.review_early_verdict_file.unlink()
+        except FileNotFoundError:
+            pass
 
     def _deadline_beat_verdict_patch(self) -> dict:
         """status.json patch (requirement B, #72) for the ONE terminal
@@ -18824,6 +18886,8 @@ class LoopSupervisor:
             # a different blocker would lie in the event log).
             guard = self._pending_at_verified_guard()
             self._record_deferred_verified_key(approach, blockers)
+            if self._form_reverify_outstanding():
+                self._drop_review_checkpoint_before_form_reverify()
             self.run.emit(
                 "log", level="warning",
                 message=("VERIFIED verdict deferring: "

@@ -612,6 +612,203 @@ def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reveri
     assert seen and seen[0]["claimed"] == [DEP]
 
 
+# ---------------------------------------------------------------------------
+# the early-verdict success edge, and the peer gate's approval edge
+# ---------------------------------------------------------------------------
+
+
+def _checkpoint_then_timeout(sup, prompt):
+    """A review that records an early `verified` checkpoint (`record-
+    verdict`) and is then cut off by the full iteration timeout: the run
+    concludes on the checkpoint (`_conclude_on_provisional_verdict`)."""
+    state.write_review_early_verdict(
+        sup.run.root, approach=1, verdict="verified", reason="now addressed",
+        findings_path=None)
+    return _timed_out_review()
+
+
+def _timed_out_review(sup=None, prompt=None):
+    r = IterationResult(exit_code=None, timed_out=True, duration_s=5.0)
+    r.interrupted = True
+    r.final_text = "interrupted"
+    r.usage = {"input": 3, "output": 1, "totalTokens": 4}
+    return r
+
+
+def _reject_elsewhere_and_refute(sup, prompt):
+    """A run-ending review that rejects on an incurable, unrelated finding
+    and REFUTES the petition with a `form` remedy (the record is persisted
+    by the real review handler)."""
+    from ralphd.engine import findings
+    findings.write_findings_json(sup.run.findings_json_file, [
+        {"severity": "blocking", "curable": False,
+         "clause": "Independent review issue", "evidence": "separate issue"}])
+    return _ok({"verdict": "rejected", "reason": "separate issue",
+                "petition_adjudications": _refute()})
+
+
+def _resume_from_pause(sup):
+    async def go():
+        paused = asyncio.create_task(sup._step_paused())
+        await asyncio.sleep(0)
+        sup.resume()
+        return await paused
+    return asyncio.run(asyncio.wait_for(go(), 3.0))
+
+
+@pytest.mark.parametrize("settle", [False, True],
+                         ids=["eligible", "clause-waived"])
+def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
+        tmp_path, settle):
+    """REFUTED(form) is persisted by a real review pass that parks for the
+    operator; after the resume, the next review records a `verified`
+    checkpoint and is cut off. A clause waiver recorded in between makes the
+    record stale: success cancels it once (the waiver stands, no verify, no
+    debt). Without the waiver the record is still eligible and success is
+    deferred to the worker, exactly as on the ordinary VERIFIED edge."""
+    sup = _supervisor(tmp_path, _plan(pending=False)[:1],
+                      operator_input_needed_pause=True)
+    _no_park(sup)
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_reject_elsewhere_and_refute, _checkpoint_then_timeout]}))
+
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    assert first == ("advance", "paused", "operator_input_needed"), first
+    assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
+    if settle:
+        state.write_waiver(sup.run.root, clause=OBLIGATION,
+                           finding="operator accepts petition", judge="review")
+    assert _resume_from_pause(sup)[:2] == ("advance", "review")
+
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+
+    held = _tasks(sup)[HELD]
+    cancelled = _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)
+    assert runner.phases_seen == ["review", "review"]
+    assert not _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)
+    assert sup.run.read_debt() == []
+    assert held["status"] == "petitioned"
+    if settle:
+        assert second == ("done", "succeeded"), second
+        assert sup.run.read_status().get("state") == "succeeded"
+        assert sup.run.waiver_entries()[0]["clause"] == OBLIGATION
+        assert petitions.FORM_REVERIFY_KEY not in held
+        assert [(e["taskId"], e["reason"]) for e in cancelled] == [
+            (HELD, "settled")]
+    else:
+        assert second == ("advance", "worker",
+                          "form_reverify_pending_at_verified"), second
+        assert sup.run.read_status().get("state") != "succeeded"
+        assert held[petitions.FORM_REVERIFY_KEY] == _record()
+        assert cancelled == []
+        assert not _events(sup, "review_provisional_verdict_concluded")
+
+
+@pytest.mark.parametrize("newer,reason,status", [
+    (_newer_waiver, "settled", "petitioned"),
+    (_newer_status_ruling, "status_skipped", "skipped"),
+    (_newer_successor, "status_skipped", "skipped"),
+], ids=["waiver", "status-ruling", "validated-successor"])
+def test_a_stale_record_is_cancelled_once_on_the_early_verdict_success_edge(
+        tmp_path, newer, reason, status):
+    sup = _supervisor(tmp_path)
+    _only_held(sup)
+    newer(sup)
+    verify = _verifier([_pass()])
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_checkpoint_then_timeout], "verify": [verify]}))
+    _no_park(sup)
+
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+
+    assert edge == ("done", "succeeded"), edge
+    status_doc = sup.run.read_status()
+    assert status_doc.get("state") == "succeeded"
+    assert status_doc["provisionalVerdict"]["verdict"] == "verified"
+    held = _tasks(sup)[HELD]
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert held["status"] == status
+    assert [e["reason"] for e in
+            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == [reason]
+    assert not verify.seen and "verify" not in runner.phases_seen
+    assert sup.run.read_debt() == []
+
+
+def test_a_checkpoint_deferred_for_a_reverify_cannot_conclude_after_it_fails(
+        tmp_path):
+    """The deferred checkpoint judged the plan before the re-verification's
+    verdict: it is dropped with the deferral, so once the verify has failed
+    the task, a later review cut off with no checkpoint of its own ends
+    unjudged, never `succeeded` on the stale VERIFIED."""
+    sup = _supervisor(tmp_path)
+    _only_held(sup)
+    verify = _verifier([_reject()])
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_checkpoint_then_timeout, _timed_out_review],
+        "verify": [verify]}))
+    _no_park(sup)
+
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    assert first == ("advance", "worker", "form_reverify_pending_at_verified")
+    assert not sup.run.review_early_verdict_file.exists()
+    assert sup._decisive_review_checkpoint(1) is None
+
+    assert asyncio.run(sup._reverify_pending_form_remedies()) is True
+    assert _tasks(sup)[HELD]["status"] == "failed"
+
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+
+    assert second != ("done", "succeeded"), second
+    assert sup.run.read_status().get("state") != "succeeded"
+    assert not any(e.get("signal") == "VERIFIED"
+                   for e in _events(sup, "signal"))
+    assert runner.phases_seen.count("verify") == 1
+
+
+def test_an_ordinary_verified_deferral_for_a_reverify_drops_the_checkpoint(
+        tmp_path):
+    sup = _supervisor(tmp_path, _plan(pending=False)[:1])
+
+    def verified_with_checkpoint(s, prompt):
+        state.write_review_early_verdict(
+            s.run.root, approach=1, verdict="verified", reason="all good",
+            findings_path=None)
+        return _ok({"verdict": "verified", "reason": "all good",
+                    "petition_adjudications": _refute()})
+    attach_runner(sup, ScriptedRunner({"review": [verified_with_checkpoint]}))
+    _no_park(sup)
+
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+
+    assert edge == ("advance", "worker", "form_reverify_pending_at_verified")
+    assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
+    assert not sup.run.review_early_verdict_file.exists()
+
+
+def test_a_waiver_recorded_while_the_peer_gate_runs_is_cancelled_at_its_approval(
+        tmp_path):
+    sup = _supervisor(tmp_path, peer_verdict_gate=True)
+    _only_held(sup)
+
+    def gate(s, prompt):
+        _newer_waiver(s)        # lands while the gate runs
+        return _ok({"verdict": "verified", "reason": "fine"})
+    runner = attach_runner(sup, ScriptedRunner({"verdict_gate": [gate]}))
+    _no_park(sup)
+    sup._advance("review", "verdict_gate", "verified_peer_verdict_gate_enabled")
+
+    edge = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 30.0))
+
+    assert edge == ("done", "succeeded"), edge
+    held = _tasks(sup)[HELD]
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert held["status"] == "petitioned"
+    assert [e["reason"] for e in
+            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["settled"]
+    assert "verify" not in runner.phases_seen
+    assert sup.run.read_debt() == []
+
+
 def test_a_substance_remedy_is_unchanged_the_task_fails_and_no_reverify_runs(
         tmp_path):
     sup = _supervisor(tmp_path, _plan(pending=False))
