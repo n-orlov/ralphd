@@ -37,6 +37,49 @@ generation, link number and attempt must be at least 1; positions, offsets and c
 `0` meaning no event. A numeric `null` is allowed only where a schema declares the field nullable (an
 unbound worker's hello). The same refusals apply inside canonical command arguments.
 
+### Frame types
+
+`ralphd.dist.protocol.frames` defines every frame type, its schema and whether it is numbered, and
+decodes only through the codec. Every frame carries `type`. A `hello` carries no link id; every other
+frame carries the controller-chosen `link` id and the connection `attempt`, each at least 1. A
+**numbered** frame, one that changes durable state at its receiver, also carries `number`, the link
+number from 1 after `welcome`, in the order of the sender's durable changes.
+
+| Type | Sender | Numbered | Carries |
+|---|---|---|---|
+| `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest` |
+| `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
+| `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
+| `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments` |
+| `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
+| `accepted` | worker | yes | run, epoch, assignment |
+| `live` | worker | yes | run, epoch, assignment |
+| `events` | worker | yes | run, epoch, assignment, events as (`seq`, `content`) |
+| `finished` | worker | yes | run, the completion `tuple` (assignment, epoch, outcome, evidence, final) and the launcher's own state, outcome, evidence and final `mark` |
+| `result` | worker | yes | command id, run, epoch, assignment, `answer`, `result`, evidence `source` |
+| `evidence` | worker | yes | evidence entry `id`, `kind`, `body` |
+| `evidence_ack` | controller | yes | the acknowledged evidence `id` |
+| `link_ack` | either | no | each acknowledged number's disposition, `applied` or `refused` |
+| `event_ack` | controller | no | run, epoch and the committed position |
+| `nack` | either | no | the first `missing` number |
+| `position_query` | worker | no | run and epoch |
+| `heartbeat` | either | no | nothing |
+
+Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
+acknowledged. A field a schema types as nullable (a tuple's `evidence`, the launcher's outcome,
+evidence and mark) decodes whatever its value and is judged by its own rule later, never as a codec
+failure. The only numeric `null` is the catalogue id and generation of an unbound worker's `hello`,
+which are `null` together or not at all.
+
+### Versioning and reserved types
+
+`hello` carries the protocol version (1 today). A controller that cannot drive it refuses the hello with
+the reason `unsupported_version`, before judging any other field, and the worker retries at its backoff.
+The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
+`reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
+type sent by the wrong side as `wrong_sender`.
+
 ## The admin interface
 
 The controller serves a local admin socket. Its verbs, their arguments and the shape of an answer

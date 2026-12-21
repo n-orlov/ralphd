@@ -1,0 +1,382 @@
+"""Frame types, link ids and numbers, versioning and the reserved types (PRD P.3, P.11, Decisions 5, 7).
+
+One frame is one text message holding one canonical JSON object. Every frame is decoded through
+`ralphd.dist.protocol.codec` (strict numbers, duplicate keys, unknown and missing fields) before any
+field is compared, and encoded back to canonical bytes, so a retransmission of the same frame is
+byte for byte identical.
+
+Envelope. Every frame carries `type`. A `hello` carries no link id (its `welcome` assigns one); every
+other frame carries the controller-chosen `link` id and the connection `attempt`, both at least 1. A
+**numbered** frame, one that changes durable state at its receiver, also carries `number`, the link
+number from 1 in the order of the sender's durable changes. Link acks, event acks, nacks, position
+queries and heartbeats carry no number and are never acknowledged.
+
+Nulls. A field that a schema types as nullable is judged by its own rule later (a tuple's `evidence`:
+P.9) and is never a codec failure. A numeric `null` appears only in an unbound worker's `hello`, the
+catalogue id and the generation, together (`decode_frame` refuses one without the other).
+
+Versioning. `hello` carries the protocol version. `check_version` refuses an unsupported one with the
+reason `unsupported_version`; the worker retries at its backoff. The frame types `log` and `service`
+are reserved and refused with the reason `reserved_frame_type`; any other unknown type is
+`unknown_frame_type`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
+
+PROTOCOL_VERSION = 1
+SUPPORTED_VERSIONS: tuple[int, ...] = (1,)
+
+# the frame types the protocol defines, in the order the docs list them
+FRAME_TYPES: tuple[str, ...] = (
+    "hello",
+    "welcome",
+    "assignment",
+    "resend",
+    "command",
+    "lookup",
+    "accepted",
+    "live",
+    "events",
+    "finished",
+    "result",
+    "evidence",
+    "evidence_ack",
+    "link_ack",
+    "event_ack",
+    "nack",
+    "position_query",
+    "heartbeat",
+)
+# types a peer may never send (Decision 5)
+RESERVED_FRAME_TYPES: tuple[str, ...] = ("log", "service")
+# wire refusals this module raises
+REFUSAL_REASONS: tuple[str, ...] = (
+    "unsupported_version",
+    "reserved_frame_type",
+    "unknown_frame_type",
+    "wrong_sender",
+)
+
+WORKER = "worker"
+CONTROLLER = "controller"
+BOTH = "both"
+
+DISPOSITIONS: tuple[str, ...] = ("applied", "refused")
+
+
+class FrameRefusal(ValueError):
+    """A frame or hello refused with a stable `reason` (a wire refusal, not a codec failure)."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.detail = detail
+
+
+# ---------------------------------------------------------------------------------------------
+# nested field types
+
+
+def object_of(fields: Mapping[str, Field]) -> Field:
+    """A nested object typed by `fields`: unknown and missing fields refused, as at top level."""
+
+    def check(value: Any) -> Any:
+        if not isinstance(value, dict):
+            raise CodecError("not_object", type(value).__name__)
+        return codec.decode_object(value, fields)
+
+    return Field("object", check)
+
+
+def array_of(inner: Field) -> Field:
+    """An array whose every item passes `inner`."""
+
+    def check(value: Any) -> Any:
+        if not isinstance(value, list):
+            raise CodecError("not_array", type(value).__name__)
+        result = []
+        for index, item in enumerate(value):
+            try:
+                result.append(inner.check(item))
+            except CodecError as exc:
+                raise CodecError(exc.reason, f"[{index}] {exc.detail}".rstrip()) from None
+        return result
+
+    return Field("array", check)
+
+
+def _one_of(allowed: tuple[str, ...]) -> Field:
+    def check(value: Any) -> Any:
+        text = STR.check(value)
+        if text not in allowed:
+            raise CodecError("not_allowed_value", repr(text))
+        return text
+
+    return Field("enum", check)
+
+
+# a completion tuple (P.9): `evidence` is nullable and judged by its own rule, never by the codec
+TUPLE_FIELDS: dict[str, Field] = {
+    "assignment": STR,
+    "epoch": POS,
+    "outcome": STR,
+    "evidence": nullable(STR),
+    "final": UINT,
+}
+# the launcher's state, outcome and exit evidence read for one delivery; `mark` is the exit record's
+# final mark (count, byte length, chained hash) when it has one
+LAUNCHER_FIELDS: dict[str, Field] = {
+    "state": STR,
+    "outcome": nullable(STR),
+    "evidence": nullable(STR),
+    "mark": nullable(object_of({"count": UINT, "bytes": UINT, "hash": STR})),
+}
+_POSITION = object_of({"run": STR, "epoch": POS, "position": UINT})
+
+_ASSIGNMENT_FIELDS: dict[str, Field] = {
+    "run": STR,
+    "assignment": STR,
+    "job": STR,
+    "epoch": POS,
+    "node": STR,
+    "installation": STR,
+    "catalogue": STR,
+    "generation": POS,
+    "payload": STR,
+    "sha256": STR,
+}
+_COMMAND_FIELDS: dict[str, Field] = {
+    "command": STR,
+    "run": STR,
+    "epoch": POS,
+    "assignment": STR,
+    "kind": STR,
+    "arguments": STR,  # the binding's canonical argument bytes, as text
+}
+_RUN_EPOCH_ASSIGNMENT: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR}
+
+
+@dataclass(frozen=True)
+class FrameSpec:
+    """One frame type: who sends it, whether it is numbered and its own fields."""
+
+    type: str
+    sender: str
+    numbered: bool
+    fields: Mapping[str, Field]
+    linked: bool = True  # carries link id and attempt (every frame but `hello`)
+
+    def envelope(self) -> dict[str, Field]:
+        env: dict[str, Field] = {"type": STR}
+        if self.linked:
+            env["link"] = POS
+            env["attempt"] = POS
+        if self.numbered:
+            env["number"] = POS
+        return env
+
+    def schema(self) -> dict[str, Field]:
+        return {**self.envelope(), **self.fields}
+
+
+_HELLO_FIELDS: dict[str, Field] = {
+    "version": POS,
+    "attempt": POS,
+    "name": STR,
+    "identity": STR,
+    "catalogue": nullable(STR),
+    "generation": nullable(POS),
+    "scan": STR,
+    "watermarks": array_of(_POSITION),
+    "evidence": array_of(ANY),
+    "entries": array_of(ANY),
+    "digest": STR,
+}
+
+_SPECS: tuple[FrameSpec, ...] = (
+    FrameSpec("hello", WORKER, False, _HELLO_FIELDS, linked=False),
+    FrameSpec(
+        "welcome",
+        CONTROLLER,
+        False,
+        {
+            "version": POS,
+            "catalogue": STR,
+            "generation": POS,
+            "positions": array_of(_POSITION),
+        },
+    ),
+    FrameSpec("assignment", CONTROLLER, True, _ASSIGNMENT_FIELDS),
+    FrameSpec("resend", CONTROLLER, True, _ASSIGNMENT_FIELDS),
+    FrameSpec("command", CONTROLLER, True, _COMMAND_FIELDS),
+    FrameSpec("lookup", CONTROLLER, True, _COMMAND_FIELDS),
+    FrameSpec("accepted", WORKER, True, _RUN_EPOCH_ASSIGNMENT),
+    FrameSpec("live", WORKER, True, _RUN_EPOCH_ASSIGNMENT),
+    FrameSpec(
+        "events",
+        WORKER,
+        True,
+        {**_RUN_EPOCH_ASSIGNMENT, "events": array_of(object_of({"seq": POS, "content": ANY}))},
+    ),
+    FrameSpec(
+        "finished",
+        WORKER,
+        True,
+        {
+            "run": STR,
+            "tuple": object_of(TUPLE_FIELDS),
+            "launcher": object_of(LAUNCHER_FIELDS),
+        },
+    ),
+    FrameSpec(
+        "result",
+        WORKER,
+        True,
+        {**_RUN_EPOCH_ASSIGNMENT, "command": STR, "answer": STR, "result": ANY, "source": STR},
+    ),
+    FrameSpec("evidence", WORKER, True, {"id": POS, "kind": STR, "body": ANY}),
+    FrameSpec("evidence_ack", CONTROLLER, True, {"id": POS}),
+    FrameSpec(
+        "link_ack",
+        BOTH,
+        False,
+        {"dispositions": array_of(object_of({"number": POS, "disposition": _one_of(DISPOSITIONS)}))},
+    ),
+    FrameSpec("event_ack", CONTROLLER, False, {"run": STR, "epoch": POS, "position": UINT}),
+    FrameSpec("nack", BOTH, False, {"missing": POS}),
+    FrameSpec("position_query", WORKER, False, {"run": STR, "epoch": POS}),
+    FrameSpec("heartbeat", BOTH, False, {}),
+)
+
+SPECS: Mapping[str, FrameSpec] = {spec.type: spec for spec in _SPECS}
+assert tuple(SPECS) == FRAME_TYPES
+
+NUMBERED_TYPES: frozenset[str] = frozenset(s.type for s in _SPECS if s.numbered)
+
+
+def is_numbered(frame_type: str) -> bool:
+    """Whether `frame_type` carries a link number (and is acknowledged by a link ack)."""
+    return SPECS[frame_type].numbered
+
+
+# ---------------------------------------------------------------------------------------------
+# decoding and encoding
+
+
+@dataclass(frozen=True)
+class Frame:
+    """A decoded frame: its type and its checked fields (the envelope fields included)."""
+
+    type: str
+    fields: Mapping[str, Any]
+
+    @property
+    def link(self) -> int | None:
+        return self.fields.get("link")
+
+    @property
+    def attempt(self) -> int:
+        return self.fields["attempt"]
+
+    @property
+    def number(self) -> int | None:
+        return self.fields.get("number")
+
+    @property
+    def numbered(self) -> bool:
+        return self.type in NUMBERED_TYPES
+
+    def __getitem__(self, name: str) -> Any:
+        return self.fields[name]
+
+
+def _check_hello_nulls(fields: Mapping[str, Any]) -> None:
+    # the only numeric null in the protocol: catalogue id and generation of an unbound worker, together
+    if (fields["catalogue"] is None) != (fields["generation"] is None):
+        raise CodecError("null_not_together", "catalogue and generation are null together or not at all")
+
+
+_CROSS_CHECKS: Mapping[str, Callable[[Mapping[str, Any]], None]] = {"hello": _check_hello_nulls}
+
+
+def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | None = None) -> Frame:
+    """Decode one frame through the codec and check it against its type's schema.
+
+    Raises `CodecError` for anything the codec or the schema refuses (unknown or missing field, a
+    bad number, a numeric `null` outside the unbound hello) and `FrameRefusal` for a reserved or
+    unknown type or, when `sender` is given, a type that sender may not send.
+    """
+    value = codec.decode(data)
+    if not isinstance(value, dict):
+        raise CodecError("not_object", type(value).__name__)
+    if "type" not in value:
+        raise CodecError("missing_field", "type")
+    frame_type = STR.check(value["type"])
+    if frame_type in RESERVED_FRAME_TYPES:
+        raise FrameRefusal("reserved_frame_type", frame_type)
+    spec = SPECS.get(frame_type)
+    if spec is None:
+        raise FrameRefusal("unknown_frame_type", frame_type)
+    if sender is not None and spec.sender not in (BOTH, sender):
+        raise FrameRefusal("wrong_sender", f"{frame_type} is sent by the {spec.sender}")
+    if frame_type == "hello" and "version" in value:
+        # a hello of another version may carry other fields: refuse its version, with the reason,
+        # before judging its schema
+        check_version(POS.check(value["version"]))
+    fields = codec.decode_object(value, spec.schema())
+    check = _CROSS_CHECKS.get(frame_type)
+    if check is not None:
+        check(fields)
+    return Frame(frame_type, fields)
+
+
+def encode_frame(frame_type: str, **fields: Any) -> bytes:
+    """Canonical bytes of one frame; the fields are checked against the type's schema first."""
+    if frame_type in RESERVED_FRAME_TYPES:
+        raise FrameRefusal("reserved_frame_type", frame_type)
+    spec = SPECS.get(frame_type)
+    if spec is None:
+        raise FrameRefusal("unknown_frame_type", frame_type)
+    data = codec.canonical_dumps({"type": frame_type, **fields})
+    decode_frame(data)  # the same checks a receiver applies
+    return data
+
+
+def peek_envelope(data: bytes | bytearray | memoryview | str) -> tuple[int, int]:
+    """The (link id, attempt) of a frame, for classification step 1 (P.3).
+
+    Raises `CodecError` when the bytes are not an object carrying a decodable link id and attempt,
+    which ends the link; nothing else of the frame is read.
+    """
+    value = codec.decode(data)
+    if not isinstance(value, dict):
+        raise CodecError("not_object", type(value).__name__)
+    for name in ("link", "attempt"):
+        if name not in value:
+            raise CodecError("missing_field", name)
+    return POS.check(value["link"]), POS.check(value["attempt"])
+
+
+# ---------------------------------------------------------------------------------------------
+# versioning
+
+
+def check_version(version: int) -> None:
+    """Refuse a protocol version this code cannot drive, with the reason `unsupported_version`."""
+    if version not in SUPPORTED_VERSIONS:
+        supported = ", ".join(str(v) for v in SUPPORTED_VERSIONS)
+        raise FrameRefusal("unsupported_version", f"version {version}; supported: {supported}")
+
+
+def check_hello_version(hello: Frame) -> None:
+    """Check the protocol version a decoded `hello` carries."""
+    if hello.type != "hello":
+        raise FrameRefusal("unknown_frame_type", f"{hello.type} is not a hello")
+    check_version(hello["version"])
