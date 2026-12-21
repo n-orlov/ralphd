@@ -1624,7 +1624,10 @@ the current approach's cure rounds -- and the first match wins, in this order:
    (an accepted replacement validated in vigilant mode, completed otherwise)
    the gate runs before the confirmation, and a plan still stuck parks again
    (a fresh validation-exhausted cure first gets its ordinary dead-end
-   handling and a replacement the gate waits for).
+   handling and a replacement the gate waits for). That holds when the held
+   work is itself blocked behind the failed cure (a reopened sweep that
+   depends on it), and after an answer that left the plan as it was: the
+   pass parks on the cure again; it is not replanned.
    It emits `pre_review_gate.passed` or
    `pre_review_gate.failed`, is no iteration and charges no round, ends with an
    abort like an iteration and runs again on a resume that finds it running. A

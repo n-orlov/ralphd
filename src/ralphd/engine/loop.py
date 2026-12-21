@@ -13850,16 +13850,16 @@ class LoopSupervisor:
                 sched_tasks,
                 phases=tasks_before.get("phases"),
                 settled=settled_petitioned)
-            if (selected is None and gate_held
-                    and not self._pre_review_gate_cures_can_move()
-                    and scheduler.select_next_task(
-                        tasks_before.get("tasks", []),
-                        phases=tasks_before.get("phases"),
-                        settled=settled_petitioned) is not None
+            if (selected is None and self._pre_review_gate_holding()
                     and self._park_pre_review_gate_stuck()):
-                # only held work is left to select and a cure of the pass
-                # can move no further: the gate is not run past it and the
-                # held work stays held, so the pass ends in a park.
+                # nothing is selectable past the hold and a cure of the pass
+                # can move no further (`_park_pre_review_gate_stuck` parks
+                # only then): the gate is not run past it and the held work
+                # stays held -- also when that work is itself blocked by the
+                # failed cure, so no other dead-end check (nor a stagnating
+                # no-task dispatch) gets to end the pass. The pass ends in a
+                # park, and the same park is raised again after an answer
+                # that left the plan as it was.
                 continue
             # Task 002 (#278 B.1/B.4/B.7): the router is asked for the
             # pending-step pick, and ONLY the pending-step pick -- never

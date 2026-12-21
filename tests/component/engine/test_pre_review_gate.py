@@ -1178,3 +1178,134 @@ def test_a_replacement_split_into_children_is_waited_for_through_both_links():
     assert not pre_review_gate.settled(tasks, entry, vigilant=True)
     tasks[3]["status"] = "validated"
     assert pre_review_gate.settled(tasks, entry, vigilant=True)
+
+
+# ---------------------------------------------------------------------------
+# a held sweep blocked behind the failed cure: the operator's answer that left
+# the plan as it was parks the pass again, never stagnation or a replan
+# ---------------------------------------------------------------------------
+
+
+def _blocked_hold_pass(tmp_path, scope, reopened, *, mode, failure, vigilant):
+    """A real granted pass of `scope` whose reopened sweep (or retake)
+    depends on its only cure, which then ends `failed` and is not detected
+    yet: the held work is blocked behind it as well as held."""
+    phase = {"phase": "one"} if scope == "phase" else {}
+    tasks = [_done("001", status="validated", **phase)]
+    extra = {}
+    if reopened == "sweep":
+        tasks.append(_sweep(status="validated", after=("001",), **phase))
+    else:
+        extra["invalidates"] = ["docs/guide.md"]
+    if scope == "phase":
+        tasks.append(_phase_two_task())
+    w = World(tmp_path, tasks, phased=scope == "phase", vigilant=vigilant,
+              peer_verdict_gate=scope == "peer", dead_end=mode)
+    w.resolver_reply = {"escalate": {"question": "stuck"}}
+    _take_pass(w, scope, _cure_finding("requirement A", **extra))
+    (entry,) = w.gates().values()
+    (cure,) = entry["cureTaskIds"]
+    (held,) = entry["heldTaskIds"]
+    assert cure in w.tasks()[held]["dependsOn"]
+    if failure == "validation-exhausted":
+        _exhaust(w, cure)
+    else:
+        _set_status(w, cure, status="failed", failureKind=failure)
+    return w, cure, held
+
+
+def _answering_parks(w, limit=3):
+    """Every park is answered by the real `answer()` handler with the plan
+    left as it was, up to `limit` parks; the next one raises `_Parked`."""
+    parks: list = []
+
+    async def parked():
+        question = w.sup.run.read_status().get("inputQuestion") or {}
+        parks.append((question.get("deadEndKind"), question.get("tasks")))
+        if len(parks) >= limit:
+            raise _Parked()
+        w.sup.answer()
+        return 0.0
+    w.sup._park_until_resumed = parked
+    return parks
+
+
+def _drive(w, steps=6):
+    """`_step_worker` until a park past the limit, or an outcome that leaves
+    the worker loop (which these passes must never reach)."""
+    for _ in range(steps):
+        try:
+            outcome = w.run()
+        except _Parked:
+            return "parked"
+        if outcome[:2] != ("advance", "worker"):
+            return outcome
+    return "no park"
+
+
+@pytest.mark.parametrize("scope", ["final", "peer", "phase"])
+@pytest.mark.parametrize("reopened", ["sweep", "retake"])
+@pytest.mark.parametrize("mode,failure,vigilant", [
+    ("pause", "validation-exhausted", True),
+    ("resolve", "requirement-unmet", False)])
+def test_an_answer_that_leaves_a_blocked_hold_stuck_parks_on_the_cure_again(
+        tmp_path, scope, reopened, mode, failure, vigilant):
+    """The verifier's case (a vigilant phase pass under `dead_end: pause`):
+    the reopened work depends on the cure that failed, so it is blocked as
+    well as held. Each answer that changes nothing re-enters the worker loop,
+    which parks on the cure again -- no stagnation dead end, no replan, no
+    gate, no held work and no confirmation, and the record stays open."""
+    w, cure, held = _blocked_hold_pass(tmp_path, scope, reopened, mode=mode,
+                                       failure=failure, vigilant=vigilant)
+    parks = _answering_parks(w)
+
+    assert _drive(w) == "parked"
+
+    assert len(parks) == 3 and all(cure in tasks for _, tasks in parks), parks
+    assert [e for e in w.events("dead_end.detected")
+            if e.get("kind") == "stagnation"] == []
+    assert w.gate.calls == []
+    assert not any(step in ("gate", "review", "phase-review", f"work:{held}",
+                            "work:002") for step in w.trace), w.trace
+    (entry,) = w.gates().values()
+    assert entry["state"] == "pending"
+    assert w.tasks()[held]["status"] == "pending"
+
+
+def test_a_repair_after_the_blocked_hold_parked_runs_the_gate_then_the_sweep(
+        tmp_path):
+    """The parked phase pass is repaired by hand while parked: a replacement
+    supersedes the failed cure and the sweep is re-pointed onto it. The
+    answer then lets the replacement be worked and validated, and only after
+    that does the gate run, then the sweep, then the phase review."""
+    w, cure, held = _blocked_hold_pass(
+        tmp_path, "phase", "sweep", mode="pause",
+        failure="validation-exhausted", vigilant=True)
+    parks = []
+
+    async def parked():
+        parks.append(w.sup.run.read_status()["inputQuestion"]["tasks"])
+        if len(parks) == 2:
+            doc = w.sup.run.read_tasks()
+            for t in doc["tasks"]:
+                if t["id"] == held:
+                    t["dependsOn"] = ["001", "repl"]
+            doc["tasks"].append({
+                "id": "repl", "title": "the replacement", "phase": "one",
+                "status": "pending", "successCriteria": "repl holds",
+                "dependsOn": [], "supersedes": [cure]})
+            w.sup.run.write_tasks(doc)
+        w.sup.answer()
+        return 0.0
+    w.sup._park_until_resumed = parked
+
+    w.run()
+
+    assert parks == [[cure], [cure]], parks
+    assert w.trace[:5] == ["work:repl", "verify:repl", "gate",
+                           f"work:{held}", f"verify:{held}"], w.trace
+    assert "phase-review" in w.trace[5:]
+    assert w.trace.count("gate") == 1
+    assert w.gates()["a1-one-1"]["state"] == "passed"
+    assert [e for e in w.events("dead_end.detected")
+            if e.get("kind") == "stagnation"] == []
