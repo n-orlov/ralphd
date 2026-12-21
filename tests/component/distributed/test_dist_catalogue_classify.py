@@ -516,6 +516,38 @@ def test_a_driver_that_cannot_open_the_copy_for_io_is_unreadable(work, scratch):
     assert result.reason == cls.UNREADABLE
 
 
+@pytest.mark.parametrize("links", [1, 2, 5])
+def test_a_wal_directory_is_unreadable_whatever_its_link_count(links, work, scratch, monkeypatch):
+    """A directory's link count differs by filesystem (1 on btrfs, 2 and up on ext4 and tmpfs)."""
+    path = _catalogue(work)
+    wal = Path(f"{path}-wal")
+    wal.mkdir()
+    real = os.lstat
+
+    def lstat(target, *args, **kwargs):
+        info = real(target, *args, **kwargs)
+        if os.fspath(target) != str(wal):
+            return info
+        fields = list(info)
+        fields[3] = links  # st_nlink
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(cls.os, "lstat", lstat)
+    result = cls.classify(path, scratch_dir=scratch)
+    assert result.reason == cls.UNREADABLE, result.detail
+
+
+def test_a_wal_fifo_is_unreadable_and_is_never_opened(work, scratch):
+    path = _catalogue(work)
+    os.mkfifo(f"{path}-wal")
+
+    def copier(src, dst):
+        raise AssertionError(f"{src} was about to be opened")
+
+    result = cls.classify(path, scratch_dir=scratch, copier=copier)
+    assert result.reason == cls.UNREADABLE, result.detail
+
+
 # --- the file the classifier accepts ----------------------------------------------------------------
 
 

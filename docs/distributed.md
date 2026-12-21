@@ -158,7 +158,7 @@ matching reason wins:
 |---|---|
 | `catalogue_path_unsupported` | the path is relative, its final component is a symlink, the file has more than one hard link or is not a regular file, the path as supplied differs from its `realpath` (a symlinked, `.` or `..` directory, a doubled or trailing separator), or the `-wal` is a symlink or hard-linked |
 | `catalogue_missing` | nothing at the path (an orphan `-wal` alone is the same) |
-| `catalogue_unreadable` | an I/O error reading the file or its `-wal`, or an I/O-class error from the driver |
+| `catalogue_unreadable` | an I/O error reading the file or its `-wal`, a `-wal` that is not a regular file, or an I/O-class error from the driver |
 | `catalogue_empty` | zero length, or SQLite without the `catalogue_meta` table or its row |
 | `catalogue_corrupt` | not SQLite or a truncated header, a file shorter than its header's page count, a 32-byte-or-longer `-wal` that is not a WAL, a driver corruption error, invalid `catalogue_meta` (an id that is empty or not text, a version or generation that is not a non-negative integer, other than one row), or a failing `integrity_check` |
 | `catalogue_too_new` | a schema version above this build's newest migration, whether written in the main file or only in the `-wal` |

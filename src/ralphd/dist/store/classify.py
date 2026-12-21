@@ -11,9 +11,10 @@ The reasons, first match wins:
 
 * ``catalogue_path_unsupported``: the path is relative, its final component is a symlink, it has more
   than one hard link, it is not a regular file, or it differs from its ``realpath``. The ``-wal`` must
-  be a plain single-link file too.
+  not be a symlink or a hard-linked file either.
 * ``catalogue_missing``: nothing is at the path.
-* ``catalogue_unreadable``: an I/O error reading the file or its ``-wal`` or from the driver.
+* ``catalogue_unreadable``: an I/O error reading the file or its ``-wal`` or from the driver, or a
+  ``-wal`` that is not a regular file.
 * ``catalogue_empty``: zero length, or SQLite without the ``catalogue_meta`` table or its row.
 * ``catalogue_corrupt``: not SQLite, truncated, a ``-wal`` that is not a WAL, a failing
   ``integrity_check`` or invalid metadata.
@@ -162,8 +163,15 @@ def private_copy(
         wal_info = None
     except OSError as exc:
         raise _Refused(UNREADABLE, f"cannot stat the -wal: {exc}") from exc
-    if wal_info is not None and (stat.S_ISLNK(wal_info.st_mode) or wal_info.st_nlink != 1):
-        raise _Refused(PATH_UNSUPPORTED, "the -wal is a symlink or has more than one hard link")
+    if wal_info is not None:
+        if stat.S_ISLNK(wal_info.st_mode):
+            raise _Refused(PATH_UNSUPPORTED, "the -wal is a symlink")
+        # Type before link count: a directory's link count is the filesystem's business (2 or more on
+        # ext4 and tmpfs, 1 on btrfs), and opening a FIFO for reading would block.
+        if not stat.S_ISREG(wal_info.st_mode):
+            raise _Refused(UNREADABLE, "the -wal is not a regular file")
+        if wal_info.st_nlink != 1:
+            raise _Refused(PATH_UNSUPPORTED, f"the -wal has {wal_info.st_nlink} hard links")
     with tempfile.TemporaryDirectory(prefix="ralphd-dist-classify-", dir=scratch_dir) as scratch:
         copy = Path(scratch) / "catalogue.db"
         try:
