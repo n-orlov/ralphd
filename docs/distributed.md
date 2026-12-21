@@ -108,9 +108,34 @@ module defines them.
 
 ## The catalogue schema and migrations
 
-The catalogue is one SQLite file, created only by the controller's explicit `--init`. The tables, the
-numbered migrations that build them and the start consistency check are listed here as the store
-defines them. The controller's ledger is the only code that mutates the catalogue.
+The catalogue is one SQLite file, created only by the controller's explicit `--init`. The controller's
+ledger is the only code that mutates it. `ralphd.dist.store.catalogue` owns the connection factory, the
+schema and the numbered migrations.
+
+### Connections
+
+Every connection the factory opens is in WAL mode, has `synchronous=FULL` set and read back, and has
+foreign keys on; a file that is not in WAL mode, a `synchronous` that does not read back as FULL and a
+file that is not a catalogue are refused as `catalogue_unsupported`. Only `--init` sets WAL, on the fresh
+file: an ordinary open reads the journal mode and never repairs it. Connections are in autocommit mode and
+the caller runs explicit transactions.
+
+### Tables
+
+One SQLite table per P.1 record: `catalogue_meta` (the one row holding the catalogue id chosen at
+`--init`, the schema version and the generation, +1 per commit), `runs`, `jobs`, `queue`, `nodes`,
+`assignments`, `command_bindings`, `events`, `event_cursors` (each (run, epoch)'s committed position),
+`completion_pending`, `verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
+installation), `run_summaries` and `node_disconnects` (the per-node disconnect history).
+
+### Migrations
+
+Migrations are numbered 1 to N and forward only. `--init` creates `catalogue_meta` at version 0 and runs
+every migration; an ordinary start runs the ones above the file's version, before the ledger exists. Each
+migration runs in its own `BEGIN IMMEDIATE` transaction together with its version bump: one that fails
+part-way is rolled back whole, the catalogue stays at the previous version with none of its changes, and
+the earlier migrations stay applied. A file at a version newer than the build knows is
+`catalogue_unsupported` and untouched.
 
 ## The protocol P
 

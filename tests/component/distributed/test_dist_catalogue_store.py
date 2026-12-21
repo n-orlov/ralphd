@@ -1,0 +1,267 @@
+"""D.1 (Decision 8): the catalogue file's connection factory, schema and numbered migrations.
+
+Real SQLite files in a temporary directory. The factory's pragma checks are driven through its
+``connect`` seam with a connection class that ignores one pragma, the way a build or a filesystem
+that cannot honour it would; a migration that fails part-way is a real statement error.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from ralphd.dist.store import catalogue as store
+
+pytestmark = pytest.mark.component
+
+CATALOGUE_ID = "cat-0001"
+
+
+class _Ignoring(sqlite3.Connection):
+    """A connection that answers a pragma with a fixed value instead of applying it."""
+
+    ignored: str = ""
+    answer: str = ""
+
+    def execute(self, sql, *args):  # noqa: D401
+        if sql.strip().upper().startswith(self.ignored):
+            return super().execute(f"SELECT '{self.answer}'")
+        return super().execute(sql, *args)
+
+
+def _connect_ignoring(prefix: str, answer: str):
+    cls = type("Ignoring", (_Ignoring,), {"ignored": prefix, "answer": answer})
+
+    def connect(path, **kwargs):
+        return sqlite3.connect(path, factory=cls, **kwargs)
+
+    return connect
+
+
+@pytest.fixture
+def path(tmp_path):
+    target = tmp_path / "catalogue.db"
+    target.touch()  # --init creates the file with O_EXCL before the store step runs
+    return target
+
+
+def _tables(conn) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {name for (name,) in rows if not name.startswith("sqlite_")}
+
+
+# --- (1) the factory: WAL, synchronous=FULL set and read back on every connection --------------------
+
+
+def test_every_factory_connection_is_wal_with_synchronous_full(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    for _ in range(3):
+        conn = store.open_connection(path)
+        try:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == store.SYNCHRONOUS_FULL == 2
+            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        finally:
+            conn.close()
+
+
+def test_synchronous_that_does_not_read_back_as_full_is_catalogue_unsupported(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    # the build ignores `synchronous=FULL` and reads back NORMAL (1)
+    connect = _connect_ignoring("PRAGMA SYNCHRONOUS", "1")
+    with pytest.raises(store.CatalogueUnsupported) as info:
+        store.open_connection(path, connect=connect)
+    assert info.value.reason == "catalogue_unsupported"
+    assert "synchronous" in str(info.value)
+
+
+def test_a_creation_whose_synchronous_does_not_stick_leaves_no_schema(path):
+    connect = _connect_ignoring("PRAGMA SYNCHRONOUS", "0")
+    with pytest.raises(store.CatalogueUnsupported):
+        store.create_catalogue(path, CATALOGUE_ID, connect=connect)
+    check = sqlite3.connect(path)
+    try:
+        assert check.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+    finally:
+        check.close()
+
+
+def test_creation_refuses_a_filesystem_that_will_not_give_wal(path):
+    connect = _connect_ignoring("PRAGMA JOURNAL_MODE", "delete")
+    with pytest.raises(store.CatalogueUnsupported) as info:
+        store.create_catalogue(path, CATALOGUE_ID, connect=connect)
+    assert info.value.reason == "catalogue_unsupported"
+    assert "journal" in str(info.value)
+
+
+def test_an_ordinary_open_refuses_a_file_not_in_wal_and_does_not_repair_it(path):
+    plain = sqlite3.connect(path)
+    plain.execute("CREATE TABLE t (x)")
+    plain.commit()
+    assert plain.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    plain.close()
+    before = path.read_bytes()
+    with pytest.raises(store.CatalogueUnsupported):
+        store.open_connection(path)
+    assert path.read_bytes() == before
+    check = sqlite3.connect(path)
+    try:
+        assert check.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        check.close()
+
+
+# --- (2) the schema ----------------------------------------------------------------------------------
+
+
+def test_the_schema_holds_every_p1_table_and_the_meta_record(path):
+    conn = store.create_catalogue(path, CATALOGUE_ID)
+    try:
+        assert _tables(conn) == set(store.CATALOGUE_TABLES)
+        assert store.catalogue_id(conn) == CATALOGUE_ID
+        assert store.schema_version(conn) == store.latest_version() >= 1
+        assert store.generation(conn) == 0
+    finally:
+        conn.close()
+
+
+def test_the_meta_record_is_one_row_and_reopens_with_the_same_id(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    conn = store.open_connection(path)
+    try:
+        assert conn.execute("SELECT count(*) FROM catalogue_meta").fetchone()[0] == 1
+        assert store.catalogue_id(conn) == CATALOGUE_ID
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO catalogue_meta VALUES (2, 'other', 1, 0)")
+    finally:
+        conn.close()
+
+
+def test_creation_refuses_a_file_that_already_holds_a_schema(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    with pytest.raises(store.CatalogueUnsupported):
+        store.create_catalogue(path, "cat-0002")
+    conn = store.open_connection(path)
+    try:
+        assert store.catalogue_id(conn) == CATALOGUE_ID
+    finally:
+        conn.close()
+
+
+def test_a_file_without_the_meta_table_is_not_a_catalogue(path):
+    conn = store.open_connection(path, create=True)
+    try:
+        with pytest.raises(store.CatalogueUnsupported):
+            store.schema_version(conn)
+    finally:
+        conn.close()
+
+
+# --- (3) numbered forward migrations, one per transaction ---------------------------------------------
+
+M2 = store.Migration(2, ("CREATE TABLE extra_two (x INTEGER) STRICT",))
+M3_GOOD = store.Migration(3, ("CREATE TABLE extra_three (x INTEGER) STRICT",))
+M3_HALF_FAILED = store.Migration(
+    3,
+    (
+        "CREATE TABLE half_built (x INTEGER) STRICT",
+        "INSERT INTO half_built VALUES (1)",
+        "INSERT INTO table_that_does_not_exist VALUES (1)",
+    ),
+)
+
+
+def test_one_migration_applies_and_the_catalogue_reopens_at_the_new_version(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    conn = store.open_connection(path)
+    try:
+        assert store.schema_version(conn) == 1
+        assert store.migrate(conn, (*store.MIGRATIONS, M2)) == 2
+    finally:
+        conn.close()
+    reopened = store.open_connection(path)
+    try:
+        assert store.schema_version(reopened) == 2
+        assert "extra_two" in _tables(reopened)
+        assert store.catalogue_id(reopened) == CATALOGUE_ID
+        assert store.migrate(reopened, (*store.MIGRATIONS, M2)) == 2  # nothing left to apply
+    finally:
+        reopened.close()
+
+
+def test_a_half_failed_migration_leaves_the_previous_version_and_none_of_its_changes(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    conn = store.open_connection(path)
+    try:
+        with pytest.raises(store.MigrationFailed) as info:
+            store.migrate(conn, (*store.MIGRATIONS, M2, M3_HALF_FAILED))
+        assert info.value.version == 3
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+    reopened = store.open_connection(path)
+    try:
+        # migration 2 committed on its own; the half-built third left nothing, not even its table
+        assert store.schema_version(reopened) == 2
+        assert "extra_two" in _tables(reopened)
+        assert "half_built" not in _tables(reopened)
+    finally:
+        reopened.close()
+
+
+def test_a_failed_first_migration_leaves_the_catalogue_at_its_own_version(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    broken = store.Migration(2, ("CREATE TABLE half_two (x INTEGER) STRICT", "NOT A STATEMENT"))
+    conn = store.open_connection(path)
+    try:
+        with pytest.raises(store.MigrationFailed):
+            store.migrate(conn, (*store.MIGRATIONS, broken))
+        assert store.schema_version(conn) == 1
+        assert "half_two" not in _tables(conn)
+    finally:
+        conn.close()
+
+
+def test_a_later_start_applies_the_fixed_migration_after_a_failed_one(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    conn = store.open_connection(path)
+    try:
+        with pytest.raises(store.MigrationFailed):
+            store.migrate(conn, (*store.MIGRATIONS, M2, M3_HALF_FAILED))
+        assert store.migrate(conn, (*store.MIGRATIONS, M2, M3_GOOD)) == 3
+        assert {"extra_two", "extra_three"} <= _tables(conn)
+        assert "half_built" not in _tables(conn)
+    finally:
+        conn.close()
+
+
+def test_each_migration_commits_in_its_own_transaction(path):
+    store.create_catalogue(path, CATALOGUE_ID).close()
+    seen: list[int] = []
+    conn = store.open_connection(path)
+    conn.set_trace_callback(lambda sql: seen.append(sql.split()[0].upper()) if sql else None)
+    try:
+        store.migrate(conn, (*store.MIGRATIONS, M2, M3_GOOD))
+    finally:
+        conn.close()
+    assert seen.count("BEGIN") == 2
+    assert seen.count("COMMIT") == 2
+
+
+def test_a_catalogue_newer_than_the_build_is_unsupported_and_untouched(path):
+    store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS, M2)).close()
+    conn = store.open_connection(path)
+    try:
+        with pytest.raises(store.CatalogueUnsupported) as info:
+            store.migrate(conn)  # this build knows only MIGRATIONS
+        assert info.value.reason == "catalogue_unsupported"
+        assert store.schema_version(conn) == 2
+    finally:
+        conn.close()
+
+
+def test_migrations_must_be_numbered_from_one_without_gaps(path):
+    gap = store.Migration(3, ("CREATE TABLE gap (x INTEGER) STRICT",))
+    with pytest.raises(ValueError):
+        store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS, gap))
