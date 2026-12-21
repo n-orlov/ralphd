@@ -1153,6 +1153,11 @@ def test_startup_tail_hides_every_line_any_reading_of_the_streams_masks(fake_ctl
             failure = doc["startupFailure"]
             assert doc["state"] == "startup_failed"
             assert failure["exitCode"] == "29"
+            # the 50-line cap: a log thousands of lines long gives exactly 50
+            if "shown" in row:
+                assert len(failure["logTail"]) == 50
+            else:
+                assert len(failure["logTail"]) <= 50
             shown = row.get("shown")
             for line in kept:
                 assert line in failure["logTail"], f"neighbour line hidden: {line!r}"
