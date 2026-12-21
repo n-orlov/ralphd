@@ -370,6 +370,19 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         if redact:
             pi_fragment = _mask_ref_paths(pi_fragment, ref_paths, "pi")
 
+    # E.3: the profile's own top-level `providers.<name>` block is the other
+    # supported spelling of the same three keys (`pi.providers.<name>` above).
+    # A `provider_decls` key in the YAML is NOT an input: that is the name of the
+    # resolved mapping this function returns, and the loader never reads it.
+    try:
+        top_decls = providers_mod.resolve_profile_providers(
+            name, _resolve_value(doc.get("providers"), combined, name=name,
+                                 where="providers"))
+        provider_decls = providers_mod.merge_declarations(
+            name, provider_decls, top_decls)
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
     return {
         "description": doc.get("description"),
         "model": doc.get("model"),

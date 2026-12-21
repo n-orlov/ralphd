@@ -1,6 +1,7 @@
 """Provider declarations an LLM profile may carry (E.3).
 
-A profile's `pi.providers.<name>` block may declare, besides what pi reads:
+A profile's `pi.providers.<name>` block, or the same-named block under the
+profile's own top-level `providers:` mapping, may declare, besides what pi reads:
 
 - `wire: openai-responses` -- the provider speaks the OpenAI Responses wire,
   whatever its ref is spelled like (the `"openai"` substring in a ref stays
@@ -97,6 +98,61 @@ def resolve_declarations(name: str, pi_fragment: object) -> tuple[object, dict[s
         if decl:
             decls[str(pname)] = decl
     return {**pi_fragment, "providers": cleaned}, decls
+
+
+def resolve_profile_providers(name: str, raw: object) -> dict[str, dict]:
+    """The declarations in a profile's own top-level `providers:` mapping (the
+    other supported spelling of `pi.providers.<name>`'s three keys), as
+    `{provider: {wire?, baseUrlEnv?, tokenEnv?}}`. A block that declares none of
+    the three keys is left alone (0.42 ignored the whole mapping), and a block
+    that does declare one carries nothing else: the rest of a provider (its
+    `baseUrl`, `models`, ...) is pi's and stays under `pi.providers`."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProviderDeclarationError(
+            f"llm profile '{name}': `providers:` must be a mapping")
+    decls: dict[str, dict] = {}
+    for pname, block in raw.items():
+        if not isinstance(block, dict) or not any(k in block for k in DECLARATION_KEYS):
+            continue
+        where = f"llm profile '{name}': providers.{pname}"
+        extra = sorted(str(k) for k in block if k not in DECLARATION_KEYS)
+        if extra:
+            raise ProviderDeclarationError(
+                f"{where}: {', '.join(extra)}: not a provider declaration key "
+                f"(only {', '.join(DECLARATION_KEYS)} go here; pi's own provider "
+                f"settings belong under pi.providers.{pname})")
+        decl = parse_block(where, block)
+        if decl:
+            decls[str(pname)] = decl
+    return decls
+
+
+_YAML_KEY = {"baseUrlEnv": "base_url_env", "tokenEnv": "token_env"}
+
+
+def merge_declarations(name: str, nested: dict[str, dict],
+                       top: dict[str, dict]) -> dict[str, dict]:
+    """`nested` (from `pi.providers`) and `top` (from `providers`) as one
+    mapping. A provider in both has the union of its keys; a key both set to
+    different values is an error naming the provider, never a silent winner."""
+    merged = {p: dict(d) for p, d in nested.items()}
+    for pname, decl in top.items():
+        into = merged.setdefault(pname, {})
+        for key, value in decl.items():
+            if key in into and into[key] != value:
+                raise ProviderDeclarationError(
+                    f"llm profile '{name}': provider {pname!r}: "
+                    f"{_YAML_KEY.get(key, key)} is "
+                    f"{into[key]!r} under pi.providers and {value!r} under "
+                    f"providers; declare it once")
+            into[key] = value
+        if "baseUrlEnv" in into and into["baseUrlEnv"] == into.get("tokenEnv"):
+            raise ProviderDeclarationError(
+                f"llm profile '{name}': providers.{pname}: base_url_env and "
+                f"token_env must name different variables")
+    return merged
 
 
 def wiring_path(config_dir: Path) -> Path:

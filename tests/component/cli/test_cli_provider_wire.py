@@ -328,3 +328,134 @@ def test_llm_test_without_a_declaration_stages_no_wiring(ctl, monkeypatch):
     monkeypatch.setattr(cli_main, "_llm_test_stage_pi", capture)
     ctl.run("llm", "test", "example", "--image", "ralphd:pinned")
     assert seen["files"] == ["pi"]
+
+
+# -- the profile-level `providers.<name>` spelling -----------------------------
+#
+# The same three keys may sit in the profile's own top-level `providers:` map
+# instead of `pi.providers.<name>`; pi's own settings (baseUrl, api, models)
+# stay under `pi`. A `provider_decls` key in the YAML is not an input.
+
+PI_BLOCK = {"baseUrl": "https://example.invalid/v1", "api": "openai-responses"}
+
+
+def _profile_level(declaration: dict | None = None, **top) -> dict:
+    doc = _profile(top.pop("nested", {"baseUrl": "https://example.invalid/v1"}), **top)
+    doc["providers"] = {"example": dict(DECL if declaration is None else declaration)}
+    return doc
+
+
+def test_a_profile_level_declaration_resolves_like_the_nested_form(tmp_path):
+    resolved = _resolve(tmp_path, _profile_level())
+    assert resolved["provider_decls"] == {"example": WIRED}
+    assert resolved["pi"]["providers"]["example"] == PI_BLOCK
+
+
+def test_the_internal_provider_decls_key_is_not_a_yaml_input(tmp_path):
+    doc = _profile({"baseUrl": "https://example.invalid/v1"})
+    doc["provider_decls"] = {"example": WIRED}
+    assert _resolve(tmp_path, doc)["provider_decls"] == {}
+
+
+def test_both_spellings_of_one_provider_merge_and_a_conflict_is_refused(tmp_path):
+    split = _profile_level({"base_url_env": "EXAMPLE_ENDPOINT", "token_env": "EXAMPLE_CRED"},
+                           nested={"baseUrl": "https://example.invalid/v1",
+                                   "wire": "openai-responses"})
+    assert _resolve(tmp_path, split)["provider_decls"] == {"example": WIRED}
+    conflict = _profile_level({"token_env": "OTHER_CRED"},
+                              nested={"baseUrl": "https://example.invalid/v1", **DECL})
+    with pytest.raises(llm_profiles.ProfileError) as exc:
+        _resolve(tmp_path, conflict)
+    assert "token_env is 'EXAMPLE_CRED' under pi.providers and 'OTHER_CRED' under providers" \
+        in str(exc.value)
+
+
+@pytest.mark.parametrize("declaration, message", [
+    ({"wire": "chat-completions"}, "wire: 'chat-completions' is not one of openai-responses"),
+    ({"token_env": "1STARTS_WITH_DIGIT"}, "token_env: '1STARTS_WITH_DIGIT' is not a valid"),
+    ({"base_url_env": "SAME_VAR", "token_env": "SAME_VAR"}, "must name different variables"),
+    ({"token_env": "RALPHD_API_TOKEN"}, "'RALPHD_API_TOKEN' is a name ralphd reserves"),
+    ({"token_env": "EXAMPLE_CRED\n"}, "token_env: 'EXAMPLE_CRED\\n' is not a valid"),
+    ({**DECL, "baseUrl": "https://example.invalid/v1"}, "baseUrl: not a provider declaration key"),
+])
+def test_an_invalid_profile_level_declaration_is_refused_naming_the_provider(
+        tmp_path, declaration, message):
+    doc = _profile_level(declaration)
+    del doc["pi"]
+    with pytest.raises(llm_profiles.ProfileError) as exc:
+        _resolve(tmp_path, doc)
+    assert "providers.example" in str(exc.value)
+    assert message in str(exc.value)
+
+
+def test_a_profile_level_providers_map_with_no_declaration_is_left_alone(tmp_path):
+    doc = _profile({"baseUrl": "https://example.invalid/v1"})
+    doc["providers"] = {"example": {"anything": 1}, "other": "text"}
+    assert _resolve(tmp_path, doc)["provider_decls"] == {}
+
+
+def test_a_profile_level_providers_that_is_not_a_mapping_is_refused(tmp_path):
+    doc = _profile({"baseUrl": "https://example.invalid/v1"})
+    doc["providers"] = ["example"]
+    with pytest.raises(llm_profiles.ProfileError, match="`providers:` must be a mapping"):
+        _resolve(tmp_path, doc)
+
+
+@pytest.mark.parametrize("hats", [False, True], ids=["plain", "hats"])
+def test_llm_test_routes_a_profile_level_declaration_on_codex_like_a_run(ctl, hats):
+    ctl.write_profile("example", _profile_level())
+    res = ctl.run("llm", "test", "example", "--no-ping", *(["--hats"] if hats else []))
+    assert res.returncode == 0, res.stderr
+    assert "resolves OK" in res.stdout
+
+
+@pytest.mark.parametrize("missing", ["EXAMPLE_ENDPOINT", "EXAMPLE_CRED"])
+def test_llm_test_refuses_a_missing_profile_level_declared_setting(ctl, missing):
+    doc = _profile_level()
+    del doc["env"][missing]
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 1
+    assert f"{missing} is not set" in res.stderr
+
+
+def test_llm_test_still_refuses_an_undeclared_ref_beside_a_profile_level_block(ctl):
+    doc = _profile_level({"base_url_env": "EXAMPLE_ENDPOINT"})  # no wire
+    ctl.write_profile("example", doc)
+    res = ctl.run("llm", "test", "example", "--no-ping")
+    assert res.returncode == 1
+    assert "runs on the codex harness" in res.stderr
+
+
+def test_start_persists_a_profile_level_declaration_and_resume_keeps_it(ctl):
+    ctl.write_profile("example", _profile_level())
+    res = _start(ctl, "tst-top")
+    assert res.returncode == 0, res.stderr
+    assert _wiring(ctl, "tst-top")["providers"] == {"example": WIRED}
+    models = json.loads((ctl.config_dir("tst-top") / "pi" / "models.json").read_text())
+    assert models["providers"]["example"] == PI_BLOCK
+
+    res = _resume(ctl, "tst-top", "--llm-header", "X-Jira-ID=EST-2")
+    assert res.returncode == 0, res.stderr
+    rewritten = _wiring(ctl, "tst-top")
+    assert rewritten["headers"] == {"X-Jira-ID": "EST-2"}
+    assert rewritten["providers"] == {"example": WIRED}
+    res = _resume(ctl, "tst-top")
+    assert res.returncode == 0, res.stderr
+    assert _wiring(ctl, "tst-top")["providers"] == {"example": WIRED}
+
+    from ralphd.engine import config as engine_config
+    cfg = engine_config.JobConfig.load(ctl.config_dir("tst-top") / "job.yaml")
+    assert cfg.provider_decls == {"example": WIRED}
+    cfg.harnesses = {h: "codex" for h in engine_config.MODEL_HATS}
+    cfg.model = "example/qwen-x"
+    check_hat_routes(cfg, home=ctl.tmp)
+
+
+def test_a_profile_level_only_profile_with_no_pi_fragment_still_persists(ctl):
+    doc = _profile_level()
+    del doc["pi"]
+    ctl.write_profile("example", doc)
+    res = _start(ctl, "tst-top-nopi")
+    assert res.returncode == 0, res.stderr
+    assert _wiring(ctl, "tst-top-nopi")["providers"] == {"example": WIRED}

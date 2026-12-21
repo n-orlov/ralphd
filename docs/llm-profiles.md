@@ -590,7 +590,9 @@ family): use an OpenAI-gateway LLM profile for the hat. A model on any other
 route is refused earlier, at the route check.
 
 **A declared wire and declared variable names.** A provider block under
-`pi.providers.<name>` may declare, beside what pi reads:
+`pi.providers.<name>` may declare, beside what pi reads (the same three keys are
+also accepted in a block under the profile's own top-level `providers.<name>`,
+shown after the bullets):
 
 ```yaml
 env:
@@ -624,6 +626,25 @@ pi:
   the two must differ, and neither may be a name ralphd
   reserves (`RALPHD_*`, `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and the like). A
   declaration that breaks a rule is a `ProfileError` naming the provider.
+- The same three keys may instead sit under a top-level `providers:` map of the
+  profile, which leaves `pi.providers` for what pi reads:
+
+  ```yaml
+  providers:
+    example:
+      wire: openai-responses
+      base_url_env: EXAMPLE_ENDPOINT
+      token_env: EXAMPLE_CRED
+  ```
+
+  Both spellings are supported YAML inputs and resolve through the same
+  validation and routing. A provider named in both has the union of its keys, and a
+  key set to two different values is a `ProfileError`. A top-level block that
+  declares any of the three carries nothing else (`baseUrl`, `models` and the rest
+  stay under `pi.providers`); one that declares none is ignored. `provider_decls`
+  is not a YAML key: it is what the resolved profile calls the validated result
+  internally, `{provider: {wire, baseUrlEnv, tokenEnv}}`, and it is what lands in
+  `llm-wiring.json` as `providers`.
 - The three keys are ralphd's: they are removed from the `models.json` pi reads. They
   are persisted in the run's `llm-wiring.json` (`providers`: `wire`, `baseUrlEnv`,
   `tokenEnv`, names only), so `resume`, `resume --llm-header` and a plain resume
