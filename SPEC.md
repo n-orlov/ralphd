@@ -7818,6 +7818,8 @@ log and `rm --force` removes the run. `rm` and the hub's delete endpoint refuse 
 running or unknown container, a `status.json` that exists but is unreadable, not
 UTF-8 or malformed, and a container docker will not remove (the run is kept).
 
+Known limitation of the startup tail: the neighbour-preservation claims above are best effort, and the tail may mask an untouched line next to a credential (for instance a stdout without a final line break, repeated retained text or a re-encoded escaped spelling), which fails safe because no credential fragment is ever shown.
+
 `repair <id>` sits one step outside the control set: it does not talk to a
 running engine but validates a run dir left inconsistent by a crash, reporting
 every issue it finds — malformed JSON, missing fields, unrecognized `state` or
