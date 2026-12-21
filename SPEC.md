@@ -5739,11 +5739,18 @@ Before any ping and with or without `--no-ping`, the pairs go through the route
 check `start` runs before iteration 1 (§4.7): with `--hats` the merged job goes
 through `engine/llm.py:check_hat_routes`, and without it the one pair goes
 through the same per-ref rules (`check_ref_route`, `check_declared_settings`),
-with the profile's provider declarations and its env. A `claude-code` hat whose
-model or tier reference is not `anthropic/*`, a `codex` hat whose reference is
-not an OpenAI-family route (the provider's declared `wire`, else `openai` in the
+with the profile's provider declarations, its `anthropic_compatible` block and
+its env. A `claude-code` hat whose model or tier reference is neither
+`anthropic/*` nor a key of the profile's `anthropic_compatible` `models` (E.6), a
+`claude-code` hat on such a mapped reference whose block's `base_url_env` or
+`token_env` the profile env does not set (`... routes to its endpoint, and X is
+not set; it does not fall back to the subscription
+(claude_code_endpoint_not_configured)`), a `codex` hat whose reference is not
+an OpenAI-family route (the provider's declared `wire`, else `openai` in the
 ref), and a `codex` hat whose provider declares a `base_url_env`/`token_env` the
 profile env does not set exit `1` with `start`'s message, and no container runs.
+A mapped reference with both of its block's variables set passes, whatever its
+provider is spelled like.
 The `pi` provider-key rule reads the staged `~/.pi/agent/models.json`, which
 `llm test` stages only when it pings, so it is skipped.
 

@@ -6734,7 +6734,9 @@ def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
 def _llm_test_check_routes(job: JobConfig, env: dict) -> None:
     """The route check `start` runs before iteration 1 (the engine's own
     `check_hat_routes`), applied to the merged `--hats` job: a claude-code hat
-    whose plain or tier ref is not `anthropic/*`, or a codex hat whose ref is
+    whose plain or tier ref is neither `anthropic/*` nor a key of the profile's
+    `anthropic_compatible` `models` (E.6; a mapped ref needs the block's
+    endpoint and token variables set in `env`), or a codex hat whose ref is
     not an OpenAI-family route (E.3: its provider's declared `wire`, else the
     `openai` substring), is refused with the engine's message and exit 1, with
     or without `--no-ping`. E.3's preflight runs over `env` (the profile env

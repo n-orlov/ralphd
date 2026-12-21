@@ -508,9 +508,14 @@ ralphctl llm test claude-sub --hats --template mixed \
 ```
 
 Plain or with `--hats`, what it pings is first checked as `start` checks a
-run, with or without `--no-ping`: a `claude-code` hat whose model is not
-`anthropic/*`, or a `codex` hat whose model is not an OpenAI-family route, is
-refused with `start`'s message and exit `1` before any container runs.
+run, with or without `--no-ping`: a `claude-code` hat whose model is neither
+`anthropic/*` nor a key of the profile's `anthropic_compatible` `models`, or a
+`codex` hat whose model is not an OpenAI-family route, is refused with
+`start`'s message and exit `1` before any container runs. A `claude-code` hat
+on a mapped model passes only when the profile env sets both of the block's
+`base_url_env` and `token_env` variables; with either unset it is refused the
+same way (`claude_code_endpoint_not_configured`), never sent to the
+subscription.
 
 A gateway that resolves only on the host (a tailnet or VPN name) cannot be
 reached from the default docker bridge, and the ping fails `infra` with

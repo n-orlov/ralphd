@@ -3533,11 +3533,17 @@ error is `model_not_found` is `refused`, as `not_found_error` is; a pi gateway
 Before the ping and with or without `--no-ping`, every pair goes through the
 route check `start` runs before iteration 1: with `--hats` the merged job,
 without it the one pair (the profile's model on its harness, or on
-`--harness`). A `claude-code` hat whose model or tier reference is not
-`anthropic/*` is refused with `start`'s message and exit `1`, and no container
-runs (`hat 'planning' runs on the claude-code harness but is configured with
-model 'X', whose provider 'Y' is not 'anthropic'; ...`; without `--hats` the
-message begins `the model runs on ...`). A `codex` hat whose reference is not
+`--harness`). A `claude-code` hat whose model or tier reference is neither
+`anthropic/*` nor a key of the profile's `anthropic_compatible` `models` (E.6)
+is refused with `start`'s message and exit `1`, and no container runs (`hat
+'planning' runs on the claude-code harness but is configured with model 'X',
+whose provider 'Y' is not 'anthropic'; ...`; without `--hats` the message
+begins `the model runs on ...`). A reference the block maps passes whatever its
+provider is spelled like, but only when the profile env sets both of the
+block's `base_url_env` and `token_env` variables; an unset one is refused the
+same way (`... which the profile's anthropic_compatible block routes to its
+endpoint, and X is not set; it does not fall back to the subscription
+(claude_code_endpoint_not_configured)`). A `codex` hat whose reference is not
 an OpenAI-family route (the provider's declared `wire`, else `openai` in the
 ref) is refused the same way (`... the codex harness only serves OpenAI-family
 models`). A `codex` hat whose provider declares `base_url_env` or `token_env`
