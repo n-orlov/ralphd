@@ -23,8 +23,8 @@ import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
-from ralphd.cli.main import (_common_lines, _format_container_gone_lines, _masked_hunks,
-                             _masked_spans)
+from ralphd.cli.main import _format_container_gone_lines
+from ralphd.engine.redact import mask_values, mask_values_spans, scrub_text_spans
 from ralphd.engine.state import task_counts, utc_from_epoch
 from tests.conftest import call_ralphctl_in_process
 
@@ -1106,6 +1106,42 @@ _JOIN_ROWS = {
     "bracketed-multiline-credential": dict(
         secrets=['[\n"Tk41x",\n"Vq52y"\n]'], out=_HEAD + '[\n"Tk41x",\n"Vq52y"\n]\n',
         err=_TAIL, leaks=("Tk41x", "Vq52y"), lines_absent=("[", "]")),
+    # A checkpoint line whose text REPEATS inside a credential: stdout ends on
+    # the checkpoint with no final line break, so the plain join runs it on into
+    # the credential that opens stderr, and the second credential holds the same
+    # checkpoint text again -- working a mask's place out from the text the scrub
+    # kept cannot tell which of the two repeats the value stood beside (verify's
+    # probe of f4e676cc9). The same rule's cases it did not list: the repeat as
+    # the neighbour of a credential's last line, the checkpoint between two
+    # streams' credentials with the repeat in both, and a JSON-escaped credential.
+    "repeated-prefix-checkpoint-before-the-credential": dict(
+        secrets=["Hb6m2yzHb6m2yz", "Kd83-Qm27Kd83-Qm27\nengine: checkpoint Ga5k1x"],
+        out=_HEAD + "Hb6m2yzHb6m2yz\nengine: checkpoint",
+        err="Kd83-Qm27Kd83-Qm27\nengine: checkpoint Ga5k1x\n" + _TAIL,
+        leaks=("Hb6m2yzHb6m2yz", "Kd83-Qm27Kd83-Qm27", "Ga5k1x"),
+        kept=("engine: loading provider keys", "engine: checkpoint",
+              "engine: fatal: provider keys rejected")),
+    "repeated-prefix-checkpoint-after-a-credential-ending-in-it": dict(
+        secrets=["Ga5k1x\nZp51-Xw64 engine: checkpoint\nGa5k1x", "Ga5k1xZp51-Xw64"],
+        out=_HEAD + "engine: checkpoint\nGa5k1xZp51-Xw64",
+        err="Ga5k1x\nZp51-Xw64 engine: checkpoint\nGa5k1x\n" + _TAIL,
+        leaks=("Ga5k1x", "Zp51-Xw64"),
+        kept=("engine: loading provider keys", "engine: checkpoint",
+              "engine: fatal: provider keys rejected")),
+    "repeated-prefix-checkpoint-in-both-streams": dict(
+        secrets=["Zp51-Xw64\nengine: checkpoint Hb6m2yz", "Ga5k1xGa5k1x"],
+        out=_HEAD + "Zp51-Xw64\nengine: checkpoint Hb6m2yz\nengine: checkpoint",
+        err="Ga5k1xGa5k1x\nengine: checkpoint\n" + _TAIL,
+        leaks=("Zp51-Xw64", "Hb6m2yz", "Ga5k1xGa5k1x"),
+        kept=("engine: loading provider keys", "engine: checkpoint",
+              "engine: fatal: provider keys rejected")),
+    "repeated-prefix-checkpoint-and-an-escaped-credential": dict(
+        secrets=['Kd83"Qm27-Zp51'],
+        out=_HEAD + 'engine: checkpoint',
+        err='{"key": "Kd83\\"Qm27-Zp51"}\nengine: checkpoint\n' + _TAIL,
+        leaks=("Kd83", "Qm27-Zp51"),
+        kept=("engine: loading provider keys", "engine: checkpoint",
+              "engine: fatal: provider keys rejected")),
     # Two masked stretches thousands of lines apart (a credential near the top
     # of stdout, another near the end of stderr): every nonsecret line between
     # them is still shown, whether the lines between are all different or all
@@ -1174,79 +1210,124 @@ def test_startup_tail_hides_every_line_any_reading_of_the_streams_masks(fake_ctl
             assert "exited with code 29" in text
 
 
-def _lcs_length(a: list[str], b: list[str]) -> int:
-    prev = [0] * (len(b) + 1)
-    for x in a:
-        cur = [0]
-        for j, y in enumerate(b):
-            cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[j]))
-        prev = cur
-    return prev[-1]
+def _spans_of(text: str, *values: str, then: dict[str, str] | None = None) -> list[str]:
+    """The stretches of `text` the redactor reports it masked, for `values`
+    registered under one label."""
+    _, spans = scrub_text_spans(text, extra={v: "EXAMPLE" for v in values}, then=then)
+    return [text[a:b] for a, b, _ in spans]
 
 
-def test_startup_log_alignment_keeps_a_longest_run_of_unchanged_lines():
-    """E.2: the line alignment behind the union scrub (`_common_lines`) is an
-    exact longest common subsequence for any two line lists -- small alphabets,
-    many repeats, empty sides -- so no line a scrub left intact is ever dropped
-    for want of a match, at any size."""
+def test_redactor_reports_the_exact_source_span_of_every_value_it_masks():
+    """E.2: `scrub_text_spans` / `mask_values_spans` say WHERE in the original
+    text each mask stood -- the stretch of a credential across lines, the one
+    that shares its first and last character with the marker (`[` ... `]`),
+    two credentials on one line with the text between them kept, a checkpoint
+    line run on between two credentials kept -- so a displayed line is hidden
+    only when a real mask touches it. (These cases moved here from the
+    comparison-based `_masked_spans`, which no longer exists.)"""
+    head = "engine: local configuration loaded"
+    assert _spans_of(f"{head}  q7Zt4\n  W9xk2\n  m3Rv8\nafter\n",
+                     "  q7Zt4\n  W9xk2\n  m3Rv8") == ["  q7Zt4\n  W9xk2\n  m3Rv8"]
+    assert _spans_of('a [\n  "Tk41x"\n]\nb\n', '[\n  "Tk41x"\n]') == ['[\n  "Tk41x"\n]']
+    assert _spans_of("key Kd83-Qm27 and Zp51-Xw64 end\n", "Kd83-Qm27", "Zp51-Xw64") == [
+        "Kd83-Qm27", "Zp51-Xw64"]
+    assert _spans_of("Ga5k1\nHb6m2\nengine: stdout checkpointJc7n3\nKd8p4\nend\n",
+                     "Ga5k1\nHb6m2", "Jc7n3\nKd8p4") == ["Ga5k1\nHb6m2", "Jc7n3\nKd8p4"]
+    assert _spans_of("a\nKd83-Qm27\nb\nc\nZp51-Xw64\nd\n", "Kd83-Qm27", "Zp51-Xw64") == [
+        "Kd83-Qm27", "Zp51-Xw64"]
+    assert _spans_of("same\n", "Kd83-Qm27") == []
+    assert scrub_text_spans("same\n", extra={}) == ("same\n", [])
+
+
+def test_redactor_span_of_a_value_beside_a_repeat_of_the_text_it_kept_is_where_it_stood():
+    """E.2: the text a scrub keeps can occur again beside the value it masks (a
+    checkpoint line, a prefix of a credential's own line), and the span is still
+    the value's own place -- never stretched to cover the repeat, which is what
+    working the place out from the masked text had to guess at. Two
+    credentials with a checkpoint line between them, the checkpoint repeated
+    inside the second credential, and the same text in a second pass."""
+    cp = "engine: checkpoint"
+    second = f"Kd83-Qm27\n{cp} Ga5k1x"
+    text = f"{cp}Hb6m2yzHb6m2yz\n{cp}\n{second}\n{cp}\n"
+    assert _spans_of(text, "Hb6m2yzHb6m2yz", second) == ["Hb6m2yzHb6m2yz", second]
+    _, spans = scrub_text_spans(text, extra={"Hb6m2yzHb6m2yz": "ONE", second: "TWO"})
+    assert [(text[a:b], mark) for a, b, mark in spans] == [
+        ("Hb6m2yzHb6m2yz", "[REDACTED:ONE]"), (second, "[REDACTED:TWO]")]
+    assert text.index("Hb6m2yzHb6m2yz") == spans[0][0]
+    # the same text masked by the second pass (the per-line backstop), where the
+    # first pass has already put its marker in the text
+    spans = scrub_text_spans(text, extra={"Hb6m2yzHb6m2yz": "ONE"},
+                             then={"Kd83-Qm27": "[REDACTED:TWO]",
+                                   f"{cp} Ga5k1x": "[REDACTED:TWO]"})[1]
+    assert [text[a:b] for a, b, _ in spans] == ["Hb6m2yzHb6m2yz", "Kd83-Qm27", f"{cp} Ga5k1x"]
+
+
+def test_redactor_spans_name_the_whole_escape_a_value_was_spelled_as():
+    """E.2: a value the log spells with JSON escapes (a quoted document, one
+    nested inside another, a `\\uXXXX` for every character, a surrogate pair)
+    is masked by the same routine, and its span is the stretch of the ORIGINAL
+    text the escaped spelling filled -- the escape sequences whole, none of the
+    text beside them -- on the first pass and on the second."""
+    value = 'Kd83"Qm27-\u00e9\U0001f600'
+    once = json.dumps(value)[1:-1]
+    twice = json.dumps(once)[1:-1]
+    every = "".join(f"\\u{ord(c):04x}" if ord(c) < 0x10000 else "\\ud83d\\ude00" for c in value)
+    raw = json.dumps(value, ensure_ascii=False)[1:-1]
+    mark = "[REDACTED:EXAMPLE]"
+    for text, spelling in ((f'pre {{"k": "{once}"}} post', once),
+                           (f'pre {{"doc": "{twice}"}} post', twice),
+                           (f'pre "{every}" post', every),
+                           (f'pre "{raw}" post', raw),
+                           (f"pre {value} post", value)):
+        masked, spans = mask_values_spans(text, {value: mark})
+        assert masked == mask_values(text, {value: mark})
+        assert "Qm27" not in masked
+        assert [(text[a:b], m) for a, b, m in spans] == [(spelling, mark)]
+        # a second pass over the first one's output keeps the first pass's offsets
+        both = mask_values_spans(text, {value: mark}, {"post": "[REDACTED:TAIL]"})[1]
+        assert both == [*spans, (len(text) - 4, len(text), "[REDACTED:TAIL]")]
+
+
+def test_redactor_spans_return_the_text_mask_values_returns_whatever_the_input():
+    """E.2: `mask_values_spans` changes nothing about what is masked: for a
+    seeded mix of plain, escaped (once, twice, `\\uXXXX`) and noise text, two
+    maps one after the other, its text is `mask_values`'s string, every span is a
+    non-empty stretch inside the original, and putting the markers into the
+    original at the spans gives the same string whenever no escape sequence
+    beside a mask was re-spelled."""
     import random
     rnd = random.Random(20261221)
+    secrets = ["Kd83-Qm27", "Zp51\nXw64", 'q"uo\\te-9', "\u00fcn\u00ef-c\u00f6d\u00e9-1",
+               "a\U0001f600bcdefg", "Tk41x[]ab"]
+
+    def esc(v: str) -> str:
+        return json.dumps(v, ensure_ascii=rnd.random() < 0.5)[1:-1]
+
+    first = {v: f"[REDACTED:{i}]" for i, v in enumerate(secrets[:4])}
+    then = {v: f"[REDACTED:p{i}]" for i, v in enumerate(secrets[2:])}
     for _ in range(3000):
-        k = rnd.randint(1, 5)
-        a = [str(rnd.randint(0, k)) for _ in range(rnd.randint(0, 12))]
-        b = [str(rnd.randint(0, k)) for _ in range(rnd.randint(0, 12))]
-        pairs = _common_lines(a, b)
-        assert all(a[i] == b[j] for i, j in pairs)
-        assert all(p[0] < q[0] and p[1] < q[1] for p, q in zip(pairs, pairs[1:]))
-        assert len(pairs) == _lcs_length(a, b), (a, b, pairs)
-
-
-def test_startup_log_masked_hunks_cover_only_the_masked_lines_of_a_long_log():
-    """E.2: in a 20,000-line log two masked lines 19,000 lines apart are two
-    hunks of one line each; nothing between them is hidden. And a multiline
-    value whose blank inner line also appears elsewhere is hidden in place."""
-    old = [f"engine: step {i}\n" for i in range(20000)]
-    new = list(old)
-    old[500], old[19500] = "key Kd83-Qm27\n", "key Zp51-Xw64\n"
-    new[500] = new[19500] = "key [REDACTED:EXAMPLE]\n"
-    text = "".join(old)
-    hunks = _masked_hunks(text, "".join(new))
-    assert [text[a:b] for a, b, _ in hunks] == [old[500], old[19500]]
-    old = ["a\n", "\n", "b\n", "BEGIN\n", "\n", "END\n", "c\n", "\n", "d\n"]
-    new = ["a\n", "\n", "b\n", "[REDACTED:EXAMPLE]\n", "c\n", "\n", "d\n"]
-    text = "".join(old)
-    assert [text[a:b] for a, b, _ in _masked_hunks(text, "".join(new))] == ["BEGIN\n\nEND\n"]
-
-
-def test_startup_log_masked_spans_are_the_characters_a_scrub_replaced():
-    """E.2: `_masked_spans` narrows a hunk of whole lines to the characters the
-    scrub changed, so the text before and after a credential on its first and
-    last line is not part of the span; a credential that shares its first or
-    last character with the marker replacing it (`[` ... `]`) is covered whole;
-    and each marker is a span of its own, so the unchanged text between two
-    credentials -- on one line, or a whole line run on into the next
-    credential -- is in none."""
-    def spans(text: str, *values: str) -> list[str]:
-        scrubbed = text
-        for value in values:
-            scrubbed = scrubbed.replace(value, "[REDACTED:EXAMPLE]")
-        return [text[a:b] for a, b, _ in _masked_spans(text, scrubbed)]
-    head = "engine: local configuration loaded"
-    assert spans(f"{head}  q7Zt4\n  W9xk2\n  m3Rv8\nafter\n",
-                 "  q7Zt4\n  W9xk2\n  m3Rv8") == ["  q7Zt4\n  W9xk2\n  m3Rv8"]
-    assert spans('a [\n  "Tk41x"\n]\nb\n', '[\n  "Tk41x"\n]') == ['[\n  "Tk41x"\n]']
-    assert spans("key Kd83-Qm27 and Zp51-Xw64 end\n", "Kd83-Qm27", "Zp51-Xw64") == [
-        "Kd83-Qm27", "Zp51-Xw64"]
-    assert spans("Ga5k1\nHb6m2\nengine: stdout checkpointJc7n3\nKd8p4\nend\n",
-                 "Ga5k1\nHb6m2", "Jc7n3\nKd8p4") == ["Ga5k1\nHb6m2", "Jc7n3\nKd8p4"]
-    # Where a kept piece occurs twice, the span covers every place the value
-    # could stand: here "ab" is kept between two values, and is found twice.
-    text = "X1ab\nabY2\n"
-    assert [text[a:b] for a, b, _ in _masked_spans(text, "[REDACTED:A]ab[REDACTED:B]\n")] == [
-        "X1ab\n", "\nabY2"]
-    assert spans("a\nKd83-Qm27\nb\nc\nZp51-Xw64\nd\n", "Kd83-Qm27", "Zp51-Xw64") == [
-        "Kd83-Qm27", "Zp51-Xw64"]
-    assert _masked_spans("same\n", "same\n") == []
+        parts = []
+        for _ in range(rnd.randint(1, 6)):
+            v, kind = rnd.choice(secrets), rnd.random()
+            parts.append(v if kind < 0.3 else esc(v) if kind < 0.6 else esc(esc(v)) if kind < 0.7
+                         else "".join(f"\\u{ord(c):04x}" if ord(c) < 0x10000 else "\\ud83d\\ude00"
+                                      for c in v) if kind < 0.8
+                         else rnd.choice(["noise ", "\\n", 'x\\"y', "\\u00e9 ", "[REDACTED:A]"]))
+        text = "".join(parts)
+        if rnd.random() < 0.3:
+            text = '{"k": "' + text + '"}'
+        masked, spans = mask_values_spans(text, first, then)
+        assert masked == mask_values(mask_values(text, first), then)
+        assert all(0 <= a < b <= len(text) for a, b, _ in spans), (text, spans)
+    plain = [rnd.choice(secrets + ["noise ", "\n"]) for _ in range(200)]
+    for _ in range(2000):
+        text = "".join(rnd.choice(plain) for _ in range(rnd.randint(1, 8)))
+        masked, spans = mask_values_spans(text, first)
+        pos, rebuilt = 0, []
+        for a, b, mark in spans:
+            rebuilt += [text[pos:a], mark]
+            pos = b
+        assert "".join(rebuilt) + text[pos:] == masked
 
 
 def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it():
@@ -1259,7 +1340,6 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
     of the two streams can."""
     import random
     from ralphd.cli.main import MIN_SECRET_LEN, _scrub_merged_streams
-    from ralphd.engine.redact import mask_values, scrub_text
     rnd = random.Random(20261221)
     for _ in range(1500):
         toks = [f"{rnd.choice('ABCDEFGH')}{rnd.randint(10, 99)}{rnd.choice('wxyz')}"
@@ -1282,8 +1362,8 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
         out, err = (first, second) if rnd.random() < 0.5 else (second, first)
         lf_value = value.replace("\r\n", "\n")
 
-        def scrub(t: str) -> str:
-            return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
+        def scrub(t: str):
+            return scrub_text_spans(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"})[1]
         shown = _scrub_merged_streams(out, err, scrub=scrub)
         assert not [tok for tok in toks if tok in shown], (value, out, err, shown)
     # Identical streams, each ending on a value's head and opening on its rest:
@@ -1301,8 +1381,8 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
         twin = (rest + ("\n" if rest and rnd.random() < 0.5 else "")
                 + rnd.choice(["engine: boot checkpoint\n", "x\n", ""]) + head)
 
-        def scrub(t: str) -> str:
-            return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
+        def scrub(t: str):
+            return scrub_text_spans(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"})[1]
         shown = _scrub_merged_streams(twin, twin, scrub=scrub)
         assert not [tok for tok in toks if tok in shown], (value, twin, shown)
     # Each stream opens on its own value and ends on its own checkpoint line,
@@ -1323,8 +1403,8 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
         for _toks, value in values:
             extra[value] = extra[value.replace("\r\n", "\n")] = "EXAMPLE"
 
-        def scrub(t: str) -> str:
-            return mask_values(scrub_text(t, extra=extra), {})
+        def scrub(t: str):
+            return scrub_text_spans(t, extra=extra)[1]
         shown = _scrub_merged_streams(*streams, scrub=scrub)
         assert not [tok for toks, _v in values for tok in toks if tok in shown], (
             streams, shown)

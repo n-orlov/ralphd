@@ -71,7 +71,7 @@ from ..engine import providers as providers_mod
 from ..engine.llm import (UnroutableHatModel, _tier_leaf_ref, check_declared_settings,
                           check_hat_routes, check_ref_route)
 from ..engine.redact import (MIN_SECRET_LEN, is_secret_name, job_yaml_secrets,
-                             mask_values, scrub_text)
+                             scrub_text, scrub_text_spans)
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
@@ -3645,7 +3645,8 @@ def _dead_container_facts(container: str, n_lines: int,
     behind `start`'s die-before-bind report and `status`'s startup-failure
     record (E.2), so the two cannot disagree on what a dead container said.
 
-    `scrub`, when given, is applied to the WHOLE log -- all of it, as docker
+    `scrub`, when given, maps one reading of the log to the spans of it that
+    it masks (`_scrub_merged_streams`), and is applied to the WHOLE log -- all of it, as docker
     keeps it, not docker's own `--tail` selection -- before it is
     split into lines or trimmed to `n_lines` (E.2): a secret value that spans
     a line break -- a multiline credential -- is only recognisable in the
@@ -3714,8 +3715,13 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     one), and both of those with the streams the other way round (a value a
     process began on stderr and finished on stdout) -- and what each reading
     masked is carried back as SOURCE SPANS: the exact stretches of the original
-    stdout and stderr text (`_masked_spans`, mapped through the reading's own
-    offsets), never the whole line of the reading that held them. The spans of
+    stdout and stderr text, mapped through the reading's own offsets, never the
+    whole line of the reading that held them. `scrub(text)` is given a reading
+    and returns the spans of THAT text it masked, `(start, end, marker)`, as
+    the redactor itself reports them (`redact.mask_values_spans`): where each
+    mask stood is read off the masking, never worked out afterwards by
+    comparing the masked text with the original, which cannot tell where a
+    value stood when the text the scrub kept occurs again beside it. The spans of
     all the readings are united on the one text that is displayed, stdout and
     stderr one line apart: a displayed line is hidden when any span of any
     reading touches it, and is shown whole otherwise -- so a line that only
@@ -3786,9 +3792,9 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
         if not text:
             continue
         if text not in spans_of:
-            spans_of[text] = _masked_spans(text, scrub(text))
-        for start, end, repl in spans_of[text]:
-            marks = _REDACTED_MARK_RE.findall(repl)
+            spans_of[text] = scrub(text)
+        for start, end, marker in spans_of[text]:
+            marks = [marker]
             for ts, te, off in pieces:
                 lo, hi = max(start, ts), min(end, te)
                 if lo < hi:
@@ -3817,235 +3823,6 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     while result and not result[-1].strip():
         result.pop()
     return "\n".join(result)
-
-
-_REDACTED_MARK_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
-
-
-def _masked_spans(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
-    """The stretches of `text` that `scrubbed` (the same text, scrubbed) masked:
-    (start, end, marker) as character offsets into `text`, ONE per
-    `[REDACTED...]` marker of each of `_masked_hunks`' whole-line hunks -- so a
-    line that merely shares a hunk's first line with a credential (stdout's last
-    line, no final line break, running on into one) is not part of a span, and
-    neither is the unchanged text BETWEEN two markers of one hunk (a checkpoint
-    line ending one credential's stream, run on into the other's): the scrub
-    kept it, so it is no part of what was masked (`_marker_spans`).
-
-    A hunk whose markers cannot be placed back on `text` that way (the scrub
-    re-spelled text beside a mask, as its JSON-escape layer may) falls back to
-    one span from its first to its last differing character, snapped out to
-    whole markers: a value that itself begins with `[` or ends with `]` shares
-    that character with the marker, and the shared character is still part of
-    the value."""
-    spans = []
-    for start, end, repl in _masked_hunks(text, scrubbed):
-        old = text[start:end]
-        placed = _marker_spans(old, repl)
-        if placed is not None:
-            spans.extend((start + lo, start + hi, mark) for lo, hi, mark in placed)
-            continue
-        top = min(len(old), len(repl))
-        lead = 0
-        while lead < top and old[lead] == repl[lead]:
-            lead += 1
-        trail = 0
-        while trail < top - lead and old[-1 - trail] == repl[-1 - trail]:
-            trail += 1
-        for mark in _REDACTED_MARK_RE.finditer(repl):
-            if mark.start() < lead < mark.end():
-                lead = mark.start()
-            if mark.start() < len(repl) - trail < mark.end():
-                trail = len(repl) - mark.end()
-        if lead + trail >= len(old):    # no differing character to narrow to
-            spans.append((start, end, repl))
-        else:
-            spans.append((start + lead, end - trail, repl))
-    return spans
-
-
-def _marker_spans(old: str, repl: str) -> list[tuple[int, int, str]] | None:
-    """Where in `old` each `[REDACTED...]` marker of `repl` (`old` with some
-    values masked) stands: (start, end, marker) per marker, offsets into `old`.
-
-    `repl` is literal text the scrub kept, then a marker, then kept text, and so
-    on: `L0 M1 L1 ... Mk Lk`, and `old` is `L0 S1 L1 ... Sk Lk`, each `Si` the
-    non-empty value `Mi` replaced. `L0` is a prefix of `old`, `Lk` a suffix, and
-    each `Li` between is found in order -- but a kept piece can occur more than
-    once, so where a value stands is not always unique. Every placement is
-    covered: `Si` runs from the end of `L(i-1)` placed as EARLY as it can be to
-    the start of `Li` placed as LATE as it can be, so whichever placement the
-    scrub made, every character it masked is inside a span, and only the kept
-    text no placement can hold a value in is left out.
-
-    None when `repl` holds no marker or the kept pieces are not in `old` in
-    that order (the scrub changed more than the masked values)."""
-    marks = list(_REDACTED_MARK_RE.finditer(repl))
-    if not marks:
-        return None
-    kept = [repl[:marks[0].start()]]
-    kept += [repl[a.end():b.start()] for a, b in zip(marks, marks[1:])]
-    kept.append(repl[marks[-1].end():])
-    k = len(marks)
-    if not old.startswith(kept[0]):
-        return None
-    tail_at = len(old) - len(kept[k])
-    if not old.endswith(kept[k]):
-        return None
-    early = [0] * (k + 1)           # where each kept piece starts, placed early
-    pos = len(kept[0])
-    for i in range(1, k):
-        at = old.find(kept[i], pos + 1)
-        if at < 0:
-            return None
-        early[i] = at
-        pos = at + len(kept[i])
-    if tail_at < pos + 1:
-        return None
-    early[k] = tail_at
-    late = [0] * (k + 1)            # ... and placed late
-    late[k] = tail_at
-    end = tail_at
-    for i in range(k - 1, 0, -1):
-        at = old.rfind(kept[i], 0, end - 1)
-        if at < 0:
-            return None
-        late[i] = at
-        end = at
-    return [(early[i - 1] + len(kept[i - 1]), late[i], marks[i - 1].group(0))
-            for i in range(1, k + 1)]
-
-
-def _masked_hunks(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
-    """The stretches of `text` that `scrubbed` (the same text, scrubbed) changed:
-    (start, end, scrubbed text), whole lines of `text` with their line ends,
-    for the lines `scrubbed` does not leave as they were.
-
-    The lines kept are a LONGEST common subsequence of the two texts' lines
-    (`_common_lines`), whatever the log's size: no line the scrub left intact is
-    hidden because it sits between two masked stretches far apart."""
-    if scrubbed == text:
-        return []
-    old = text.splitlines(keepends=True)
-    new = scrubbed.splitlines(keepends=True)
-    offsets = [0]
-    for line in old:
-        offsets.append(offsets[-1] + len(line))
-    hunks = []
-    prev_i = prev_j = -1
-    for i, j in [*_common_lines(old, new), (len(old), len(new))]:
-        if i > prev_i + 1 or j > prev_j + 1:
-            a, b = prev_i + 1, i
-            if a == b:              # nothing of the old text: cover its neighbour
-                a, b = (a, a + 1) if a < len(old) else (a - 1, a)
-            if 0 <= a < b <= len(old):
-                hunks.append((offsets[a], offsets[b], "".join(new[prev_j + 1:j])))
-        prev_i, prev_j = i, j
-    if not hunks and old:           # changed, yet no line pair differs: hide it all
-        hunks.append((0, len(text), scrubbed))
-    return hunks
-
-
-def _common_lines(old: list[str], new: list[str]) -> list[tuple[int, int]]:
-    """The (old index, new index) pairs of one longest common subsequence of two
-    line lists, ascending: Myers' O((N+M)D) diff by middle snake (D the number of
-    lines added or removed). A line the other list does not hold at all -- a line
-    a scrub masked, and the scrubbed line replacing it -- gets an id of its own
-    that matches nothing, in place, so it stays where it is (and so does
-    everything around it). A scrub changes only the lines it masks, so D stays
-    small however long the log is, and nothing is approximated: there is no
-    size past which unchanged lines are given up as one hunk."""
-    in_new, in_old = set(new), set(old)
-    ids: dict[str, int] = {}
-    a = [ids.setdefault(line, len(ids)) if line in in_new else -1 - i
-         for i, line in enumerate(old)]
-    b = [ids.setdefault(line, len(ids)) if line in in_old else -1 - len(old) - j
-         for j, line in enumerate(new)]
-    pairs: list[tuple[int, int]] = []
-    work = [(0, len(a), 0, len(b))]
-    while work:
-        a_lo, a_hi, b_lo, b_hi = work.pop()
-        while a_lo < a_hi and b_lo < b_hi and a[a_lo] == b[b_lo]:
-            pairs.append((a_lo, b_lo))
-            a_lo += 1
-            b_lo += 1
-        while a_lo < a_hi and b_lo < b_hi and a[a_hi - 1] == b[b_hi - 1]:
-            a_hi -= 1
-            b_hi -= 1
-            pairs.append((a_hi, b_hi))
-        if a_lo == a_hi or b_lo == b_hi:
-            continue
-        split = _middle_snake(a, a_lo, a_hi, b, b_lo, b_hi)
-        if split is None:           # no line in common: all of it differs
-            continue
-        x, y = split
-        work.append((a_lo, x, b_lo, y))
-        work.append((x, a_hi, y, b_hi))
-    pairs.sort()
-    return pairs
-
-
-def _middle_snake(a: list[int], a_lo: int, a_hi: int,
-                  b: list[int], b_lo: int, b_hi: int) -> tuple[int, int] | None:
-    """Where an optimal edit path through a[a_lo:a_hi] x b[b_lo:b_hi] crosses its
-    middle, as absolute (a, b) indices strictly inside the box, found by Myers'
-    forward and reverse searches meeting (the bisection of diff-match-patch).
-    The box's first and last items differ (the caller strips common ends), so
-    the point is never a corner. None when the two ranges share no item."""
-    n, m = a_hi - a_lo, b_hi - b_lo
-    max_d = (n + m + 1) // 2
-    off = max_d
-    size = 2 * max_d + 2
-    v1 = [-1] * size
-    v2 = [-1] * size
-    v1[off + 1] = v2[off + 1] = 0
-    delta = n - m
-    front = delta % 2 != 0
-    k1start = k1end = k2start = k2end = 0
-    for d in range(max_d):
-        for k1 in range(-d + k1start, d + 1 - k1end, 2):
-            k1o = off + k1
-            if k1 == -d or (k1 != d and v1[k1o - 1] < v1[k1o + 1]):
-                x1 = v1[k1o + 1]
-            else:
-                x1 = v1[k1o - 1] + 1
-            y1 = x1 - k1
-            while x1 < n and y1 < m and a[a_lo + x1] == b[b_lo + y1]:
-                x1 += 1
-                y1 += 1
-            v1[k1o] = x1
-            if x1 > n:
-                k1end += 2
-            elif y1 > m:
-                k1start += 2
-            elif front:
-                k2o = off + delta - k1
-                if 0 <= k2o < size and v2[k2o] != -1 and x1 >= n - v2[k2o]:
-                    return a_lo + x1, b_lo + y1
-        for k2 in range(-d + k2start, d + 1 - k2end, 2):
-            k2o = off + k2
-            if k2 == -d or (k2 != d and v2[k2o - 1] < v2[k2o + 1]):
-                x2 = v2[k2o + 1]
-            else:
-                x2 = v2[k2o - 1] + 1
-            y2 = x2 - k2
-            while (x2 < n and y2 < m
-                   and a[a_hi - 1 - x2] == b[b_hi - 1 - y2]):
-                x2 += 1
-                y2 += 1
-            v2[k2o] = x2
-            if x2 > n:
-                k2end += 2
-            elif y2 > m:
-                k2start += 2
-            elif not front:
-                k1o = off + delta - k2
-                if 0 <= k1o < size and v1[k1o] != -1:
-                    x1 = v1[k1o]
-                    y1 = off + x1 - k1o
-                    if x1 >= n - x2:
-                        return a_lo + x1, b_lo + y1
-    return None
 
 
 def _container_running(name: str) -> bool | None:
@@ -5110,7 +4887,9 @@ def _startup_log_scrubber(run_id: str):
     multiline value (at least `MIN_SECRET_LEN` long) is masked on its own: the
     log docker kept may itself begin inside such a value (its log rotation
     drops the oldest part), or the container may have written it with other
-    line endings, and neither leaves the whole value to match. The log is
+    line endings, and neither leaves the whole value to match. What it
+    returns for a text is the exact stretches of it those two maskings
+    replaced, from the redactor itself (`scrub_text_spans`). The log is
     never cut by `docker logs --tail` first: `_dead_container_facts` asks for
     all of it when it scrubs."""
     secrets_map = job_yaml_secrets(config_root(run_id))
@@ -5126,8 +4905,10 @@ def _startup_log_scrubber(run_id: str):
                 if len(piece) >= MIN_SECRET_LEN:
                     pieces.setdefault(piece, f"[REDACTED:{label}]")
 
-    def scrub(text: str) -> str:
-        return mask_values(scrub_text(text, extra=secrets_map), pieces)
+    def scrub(text: str) -> list[tuple[int, int, str]]:
+        """The stretches of `text` the two scrubs mask, as exact offsets into it
+        (`scrub_text_spans`)."""
+        return scrub_text_spans(text, extra=secrets_map, then=pieces)[1]
     return scrub
 
 

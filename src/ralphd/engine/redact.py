@@ -227,14 +227,20 @@ def scrub_text(text: str, extra: dict[str, str] | None = None) -> str:
     (`build_redaction_map` + `config_dir_secrets`), so one scrubber serves both
     sides instead of a second implementation growing on the host.
     """
+    replacements = _scrub_replacements(extra)
+    if not replacements:
+        return text
+    return mask_values(text, replacements)
+
+
+def _scrub_replacements(extra: dict[str, str] | None) -> dict[str, str]:
+    """What `scrub_text` masks: the live map merged under `extra`, as
+    value -> `[REDACTED:<label>]`."""
     with _lock:
         merged = dict(_map)
     if extra:
         merged.update(extra)
-    if not merged:
-        return text
-    return mask_values(text, {value: f"[REDACTED:{label}]"
-                              for value, label in merged.items() if value})
+    return {value: f"[REDACTED:{label}]" for value, label in merged.items() if value}
 
 
 # A run of JSON string-body text holding at least one valid escape: what
@@ -305,6 +311,210 @@ def _mask_run(run: str, pairs: list[tuple[str, str]]) -> str:
 
 
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+# ---------------------------------------------------------------------------
+# Source offsets (E.2). `mask_values` answers WHAT a text reads as once its
+# secrets are masked; a reader that must keep every line the masking did not
+# touch (the startup log of a dead container, joined from two streams) also
+# needs to know WHERE in the original text each mask stood. Inferring that by
+# comparing the masked text with the original is ambiguous whenever the text
+# the scrub kept occurs more than once, so the masking itself reports it: the
+# same two layers as `mask_values`, run over a text whose every character
+# remembers the stretch of the ORIGINAL text it came from.
+
+Span = tuple[int, int, str]     # (start, end, marker): offsets into the original text
+
+
+class _Tracked:
+    """A text being masked, and for each of its characters the stretch
+    [lo, hi) of the original text it stands for and, when it is part of a
+    marker, which replacement wrote it (`mid`)."""
+
+    __slots__ = ("text", "lo", "hi", "mid")
+
+    def __init__(self, text: str, lo: list[int], hi: list[int],
+                 mid: list[int | None]) -> None:
+        self.text, self.lo, self.hi, self.mid = text, lo, hi, mid
+
+    @classmethod
+    def of(cls, text: str) -> "_Tracked":
+        return cls(text, list(range(len(text))), list(range(1, len(text) + 1)),
+                   [None] * len(text))
+
+
+def mask_values_spans(text: str, *replacements: dict[str, str]) -> tuple[str, list[Span]]:
+    """What `mask_values` returns for `text` -- one call per map in
+    `replacements`, in order, each on the text the one before left -- and the
+    stretches of the ORIGINAL `text` that were masked: one `(start, end,
+    marker)` per marker of the result, `start`/`end` exact character offsets
+    into `text`, however the value was spelled there (a JSON escape, a nested
+    document, a `\\uXXXX` for every character). A marker that replaces an escape
+    sequence covers the whole sequence. The text the masking kept is in no span,
+    however often it occurs.
+
+    The result text is the string `mask_values` itself gives; `mask_values` is
+    not changed by this and stays the one the hot paths call."""
+    tracked = _Tracked.of(text)
+    ids = iter(range(1 << 62))
+    for mapping in replacements:
+        values = {v: r for v, r in mapping.items() if v}
+        if not values or not tracked.text:
+            continue
+        pairs = sorted(((spelling, repl) for value, repl in values.items()
+                        for spelling in secret_spellings(value, len(tracked.text))),
+                       key=lambda kv: -len(kv[0]))
+        tracked = _mask_tracked(tracked, pairs, ids)
+    spans: list[Span] = []
+    at = 0
+    n = len(tracked.text)
+    while at < n:
+        m = tracked.mid[at]
+        if m is None:
+            at += 1
+            continue
+        end = at
+        while end < n and tracked.mid[end] == m:
+            end += 1
+        spans.append((min(tracked.lo[at:end]), max(tracked.hi[at:end]),
+                      tracked.text[at:end]))
+        at = end
+    return tracked.text, spans
+
+
+def scrub_text_spans(text: str, extra: dict[str, str] | None = None,
+                     then: dict[str, str] | None = None) -> tuple[str, list[Span]]:
+    """`mask_values(scrub_text(text, extra), then)` and the masked spans of the
+    original `text` (`mask_values_spans`): `then` is a second map masked on the
+    result of the first, exactly as the two calls compose."""
+    return mask_values_spans(text, _scrub_replacements(extra), then or {})
+
+
+def _mask_tracked(tr: _Tracked, pairs: list[tuple[str, str]],
+                  ids) -> _Tracked:
+    """`_mask` over a tracked text."""
+    for spelling, repl in pairs:
+        if spelling in tr.text:
+            tr = _replace_tracked(tr, spelling, repl, ids)
+    if "\\" in tr.text:
+        pieces: list[_Tracked] = []
+        at = 0
+        for m in _ESCAPED_RUN_RE.finditer(tr.text):
+            masked = _mask_run_tracked(tr, m.start(), m.end(), pairs, ids)
+            if masked is None:
+                continue
+            pieces.append(_slice_tracked(tr, at, m.start()))
+            pieces.append(masked)
+            at = m.end()
+        if pieces:
+            pieces.append(_slice_tracked(tr, at, len(tr.text)))
+            tr = _join_tracked(pieces)
+    return tr
+
+
+def _slice_tracked(tr: _Tracked, start: int, end: int) -> _Tracked:
+    return _Tracked(tr.text[start:end], tr.lo[start:end], tr.hi[start:end],
+                    tr.mid[start:end])
+
+
+def _join_tracked(pieces: list[_Tracked]) -> _Tracked:
+    out = _Tracked("", [], [], [])
+    out.text = "".join(p.text for p in pieces)
+    for p in pieces:
+        out.lo += p.lo
+        out.hi += p.hi
+        out.mid += p.mid
+    return out
+
+
+def _replace_tracked(tr: _Tracked, spelling: str, repl: str, ids) -> _Tracked:
+    """`tr.text.replace(spelling, repl)`: each match becomes `repl`, every
+    character of which stands for the whole stretch the match came from."""
+    pieces: list[_Tracked] = []
+    at = 0
+    while True:
+        found = tr.text.find(spelling, at)
+        if found < 0:
+            break
+        end = found + len(spelling)
+        pieces.append(_slice_tracked(tr, at, found))
+        n = len(repl)
+        pieces.append(_Tracked(repl, [min(tr.lo[found:end])] * n,
+                               [max(tr.hi[found:end])] * n, [next(ids)] * n))
+        at = end
+    pieces.append(_slice_tracked(tr, at, len(tr.text)))
+    return _join_tracked(pieces)
+
+
+_SIMPLE_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n",
+                   "r": "\r", "t": "\t"}
+
+
+def _decode_run_tracked(tr: _Tracked, start: int, end: int) -> _Tracked | None:
+    """The run `tr.text[start:end]` decoded as a JSON string body, as
+    `json.loads` decodes it, each decoded character standing for the stretch of
+    the original text its source (a plain character, or the whole escape
+    sequence) stood for. None when it does not decode."""
+    run = tr.text[start:end]
+    try:
+        decoded = json.loads('"' + run + '"')
+    except ValueError:
+        return None
+    chars: list[tuple[str, int, int]] = []     # (char, run start, run end)
+    i = 0
+    while i < len(run):
+        c = run[i]
+        if c != "\\":
+            chars.append((c, i, i + 1))
+            i += 1
+        elif run[i + 1] == "u":
+            code, j = int(run[i + 2:i + 6], 16), i + 6
+            if (0xD800 <= code < 0xDC00 and run[j:j + 2] == "\\u"
+                    and 0xDC00 <= int(run[j + 2:j + 6], 16) < 0xE000):
+                low = int(run[j + 2:j + 6], 16)
+                code, j = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00), j + 6
+            chars.append((chr(code), i, j))
+            i = j
+        else:
+            chars.append((_SIMPLE_ESCAPES[run[i + 1]], i, i + 2))
+            i += 2
+    if "".join(c for c, _a, _b in chars) != decoded:
+        # not what json.loads read: every decoded character stands for the whole run
+        chars = [(c, 0, len(run)) for c in decoded]
+    lo, hi, mid = [], [], []
+    for _c, a, b in chars:
+        lo.append(min(tr.lo[start + a:start + b]))
+        hi.append(max(tr.hi[start + a:start + b]))
+        mid.append(next((m for m in tr.mid[start + a:start + b] if m is not None), None))
+    return _Tracked(decoded, lo, hi, mid)
+
+
+def _mask_run_tracked(tr: _Tracked, start: int, end: int,
+                      pairs: list[tuple[str, str]], ids) -> _Tracked | None:
+    """`_mask_run` over a tracked text: the run's replacement, or None when the
+    run is left as it is."""
+    decoded = _decode_run_tracked(tr, start, end)
+    if decoded is None:
+        return None
+    masked = _mask_tracked(decoded, pairs, ids)
+    if masked.text == decoded.text:
+        return None
+    run = tr.text[start:end]
+    ascii_run = run.isascii()
+    raw_surrogates = bool(_SURROGATE_RE.search(run))
+    text, lo, hi, mid = [], [], [], []
+    for k, c in enumerate(masked.text):
+        if ascii_run:
+            enc = json.dumps(c)[1:-1]
+        else:
+            enc = json.dumps(c, ensure_ascii=False)[1:-1]
+            if not raw_surrogates and _SURROGATE_RE.match(c):
+                enc = f"\\u{ord(c):04x}"
+        text.append(enc)
+        lo += [masked.lo[k]] * len(enc)
+        hi += [masked.hi[k]] * len(enc)
+        mid += [masked.mid[k]] * len(enc)
+    return _Tracked("".join(text), lo, hi, mid)
 
 
 def secret_spellings(value: str, max_len: int | None = None) -> tuple[str, ...]:

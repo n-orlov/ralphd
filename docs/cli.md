@@ -582,7 +582,8 @@ join puts the two streams), each stream alone and the two
 joined every supported way (stdout-then-stderr with and without a line break
 between, and the same the other way round), before any edge is trimmed. What every
 reading masks is carried back as source spans (the exact characters of the original
-stdout and stderr) and the spans are united: a line is hidden when any span of any
+stdout and stderr, reported by the redactor as it masks, never worked out afterwards by
+comparing the masked text with the original) and the spans are united: a line is hidden when any span of any
 reading touches it and shown whole otherwise, so a line that only sits beside a
 credential in one reading (stdout's last line, no final line break, running on into
 the credential that opens stderr) stays (and every untouched line is shown, however

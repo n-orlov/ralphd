@@ -7776,7 +7776,8 @@ opening the other are one line break of the join that puts them together (stdout
 then stderr, or stderr then stdout), each stream apart and the two joined every
 supported way (with and without a line break between, in either order), and what
 each reading masks is carried back as source spans of the original stdout and stderr
-text, one span per masked value (never the kept text between two masks, such as a
+text, as the redactor itself reports them while it masks (exact offsets, including for
+escaped spellings; never inferred from the masked text), one span per masked value (never the kept text between two masks, such as a
 checkpoint line run on into the other stream's credential), united across readings (every reading is projected, also two whose text is
 the same at different source locations, as when stdout and stderr are identical): a line is hidden when any span touches it and shown
 whole otherwise (a neighbouring line is never hidden for sharing a reading's line
