@@ -145,6 +145,20 @@ def real_pi_image():
     docker_image_share.release(state, remove)
 
 
+def endpoint_host(gateway_ip: str) -> str:
+    """The address a sibling container dials to reach a listener of this process.
+
+    On the host's own network (or on the host) docker0's gateway address is local, and a
+    sibling reaches this process there. A CI lane runs in a container on the default bridge:
+    the gateway is then the host, not the lane, and only the lane's own bridge address reaches
+    the fake endpoint. The source address the kernel picks to reach the gateway is the right
+    one in both cases (the gateway itself when it is local, the lane's own bridge IP otherwise).
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((gateway_ip, 9))  # a UDP connect sends nothing; it only selects a route
+        return probe.getsockname()[0]
+
+
 def _docker(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run([REAL_DOCKER, *args], capture_output=True, timeout=scaled(timeout))
 
@@ -165,7 +179,7 @@ def test_a_pi_profile_pings_in_the_real_image_with_a_writable_auth_json(
             "description": "fake OpenAI-compatible endpoint",
             "model": MODEL_REF,
             "pi": {"providers": {"fakegw": {
-                "baseUrl": f"http://{gateway_ip}:{endpoint.port}/v1",
+                "baseUrl": f"http://{endpoint_host(gateway_ip)}:{endpoint.port}/v1",
                 "api": "openai-completions", "apiKey": "fake-key-0123456789",
                 "models": [{"id": "fake-m", "name": "fake-m", "reasoning": False,
                             "input": ["text"], "contextWindow": 32000, "maxTokens": 2000,
@@ -238,7 +252,7 @@ def _ping_reasoning_model(work_root, gateway_ip, image, monkeypatch, capsys, *, 
             "description": "fake endpoint without the developer role",
             "model": "openai/fake-m",
             "pi": {"providers": {"openai": {
-                "baseUrl": f"http://{gateway_ip}:{endpoint.port}/v1",
+                "baseUrl": f"http://{endpoint_host(gateway_ip)}:{endpoint.port}/v1",
                 "api": "openai-completions", "apiKey": "fake-key-0123456789",
                 "models": [model]}}},
         }))
