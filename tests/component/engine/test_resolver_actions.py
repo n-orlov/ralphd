@@ -1265,3 +1265,87 @@ def test_a_steer_insert_that_has_the_clause_is_unchanged_and_a_refused_one_is_si
     assert refused["ok"] is False
     assert sup.run.tasks_file.read_bytes() == before
     assert _events(sup, CARRIED) == []
+
+
+def test_a_steer_insert_with_no_criteria_carries_the_cured_when_as_its_criteria(
+        tmp_path, config_dir):
+    """An insert that names no `successCriteria` (the key absent, or null)
+    still supersedes the cure: the carried clause becomes its criteria, and
+    the carry is recorded."""
+    from ralphd.engine import hat_tools
+    sup = _cure_supervisor(tmp_path)
+    broker = hat_tools.SteerToolBroker(
+        sup.run, carry_cure_criteria=sup._carry_cure_criteria)
+
+    assert broker.execute("task-insert", {"task": {
+        "id": "003", "title": "lex per base",
+        "supersedes": ["cure-01-01"]}})["ok"] is True
+    assert broker.execute("task-insert", {"task": {
+        "id": "004", "title": "lex per base again", "successCriteria": None,
+        "supersedes": ["cure-01-01"]}})["ok"] is True
+
+    assert _tasks(sup)["003"]["successCriteria"] == CURED
+    assert _tasks(sup)["004"]["successCriteria"] == CURED
+    assert [(e["taskId"], e["clause"]) for e in _events(sup, CARRIED)] == [
+        ("003", CURED), ("004", CURED)]
+
+
+def test_an_unamended_carry_event_has_no_ruling_field(tmp_path, config_dir):
+    """SPEC.md's event table: `ruling` is ABSENT (not null) when the clause
+    is the root's own `cured_when` -- on the resolver's event and the
+    steer's alike; with a ruling it names the ruling file."""
+    from ralphd.engine import hat_tools
+    sup = _cure_supervisor(tmp_path)
+    _resolve_cure(sup, _cure_edit(
+        sup, sup_id="cure-01-01", new_id="003", dependent="002",
+        skip="cure-01-01", criteria="the lexer rejects 0o17"))
+    broker = hat_tools.SteerToolBroker(
+        sup.run, carry_cure_criteria=sup._carry_cure_criteria)
+    assert broker.execute("task-insert", {"task": {
+        "id": "004", "title": "t", "supersedes": ["cure-01-01"],
+        "successCriteria": "the lexer rejects 0x01"}})["ok"] is True
+
+    events = _events(sup, CARRIED)
+    assert [e["source"] for e in events] == ["resolver", "steer"]
+    for ev in events:
+        assert "ruling" not in ev, ev
+
+
+@pytest.mark.asyncio
+async def test_a_real_steer_iteration_carries_the_cured_when_onto_its_inserts(
+        tmp_path, config_dir):
+    """Through the live path -- `_step_generic_hat("steer", ...)` building
+    the broker the engine serves the hat's spooled calls from -- an insert
+    with no criteria and one with criteria both get the cure's clause, and
+    each carry is recorded once."""
+    from ralphd.engine import transitions
+    from tests.component.engine.test_steer_hat_tools_live import (
+        _ThreadedAgent, _hat_that_calls_tools)
+    sup = _cure_supervisor(tmp_path)
+    sup.run.update_status(state="starting")
+    answers: list[dict] = []
+    handler = _hat_that_calls_tools([
+        ("task-insert", {"task": {"id": "003", "title": "lex it",
+                                  "supersedes": ["cure-01-01"]}}),
+        ("task-insert", {"task": {"id": "004", "title": "lex it per base",
+                                  "supersedes": ["cure-01-01"],
+                                  "successCriteria": "the lexer rejects 0o17"}}),
+    ], answers)
+    agent = _ThreadedAgent(handler)
+    agent.sup = sup                            # type: ignore[attr-defined]
+    sup.runner = agent                         # type: ignore[assignment]
+    sup.run.add_steering("replace the failed cure", "opCure")
+    sup.iterations_used = 1
+
+    await sup._step_generic_hat(
+        "steer", transitions.successors("steer", vigilant=False))
+
+    assert [a["ok"] for a in answers] == [True, True], answers
+    assert _tasks(sup)["003"]["successCriteria"] == CURED
+    assert _tasks(sup)["004"]["successCriteria"] == (
+        f"the lexer rejects 0o17; {CURED}")
+    events = _events(sup, CARRIED)
+    assert [(e["taskId"], e["source"]) for e in events] == [
+        ("003", "steer"), ("004", "steer")]
+    assert all("ruling" not in e for e in events)
+    assert sup._steer_tool_broker is None

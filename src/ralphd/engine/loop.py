@@ -9888,20 +9888,27 @@ class LoopSupervisor:
                       or self.run.read_tasks()).get("tasks") or []
         replaced = self._cure_replacement_lineage(cure_tasks, task)
         if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
+            # PRD v0.43 A.4: an operator ruling on the root's `cured_when`
+            # decides which rule every directive below names -- the
+            # ruling's version (`replace`), or none at all (`waive`): a
+            # waived cure is never told to test the historical text.
+            ruling = (replaced.get("ruling") if replaced is not None
+                      else self._cure_ruling(cure_tasks, task))
             if replaced is not None:
                 block += (
                     "\n## Fixing a review finding\n\n"
                     "This task REPLACES review-cure task "
                     f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
                     "a cure whatever its own origin. Its **successCriteria** "
-                    "above stay authoritative; the root finding's own "
-                    "`cured_when` is the broken RULE review named, and its "
-                    "probe history is what verify already rejected:\n\n"
-                    + self._cure_replacement_lineage_text(replaced) +
-                    "\nFix the CAUSE `cured_when` names, not just whatever "
-                    "narrow symptom the finding's own examples happened to "
-                    "hit.\n\n")
-            else:
+                    "above stay authoritative; "
+                    + (self._cure_ruling_lead(ruling) if ruling is not None
+                       else "the root finding's own `cured_when` is the "
+                            "broken RULE review named")
+                    + ", and its probe history is what verify already "
+                    "rejected:\n\n"
+                    + self._cure_replacement_lineage_text(replaced) + "\n"
+                    + self._cure_fix_cause_line(ruling) + "\n")
+            elif ruling is None:
                 block += (
                     "\n## Fixing a review finding\n\n"
                     "This task is engine-inserted output from a REFUTED "
@@ -9912,30 +9919,18 @@ class LoopSupervisor:
                     "CAUSE `cured_when` names, not just whatever narrow "
                     "symptom the finding's own examples happened to hit."
                     "\n\n")
-                ruling = self._cure_ruling(cure_tasks, task)
-                if ruling is not None:
-                    block += (
-                        "An operator ruling bears on that `cured_when` "
-                        "(PRD v0.43 A.4); the rule is the ruling's, not "
-                        "the original:\n\n"
-                        + self._cure_ruling_text(ruling) + "\n")
-            block += (
-                "Before you report complete: write and pass at least two "
-                "cases of the SAME rule that the finding did not list, "
-                "beside (not instead of) the finding's own examples -- a "
-                "fix that only covers the cases the finding already named "
-                "is a narrower fix, not a cure.\n\n"
-                "If satisfying `cured_when` as written turns out to "
-                "conflict with something else, petition (see 'Declaring a "
-                "structured impossibility petition on a single obligation' "
-                "above) rather than shipping a narrower fix that quietly "
-                "dodges the conflict.\n\n"
-                "A cure is not complete while you know of a case "
-                "`cured_when` rejects: if your own closing message would "
-                "say \"Known gap: ...\" about a case the rule covers, do "
-                "NOT report complete -- fix that case, split the task, or "
-                "petition. The verifier rejects such a completion at once "
-                "on your own disclosure.\n")
+            else:
+                block += (
+                    "\n## Fixing a review finding\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above were built from the "
+                    "finding's own `cured_when`, and "
+                    + self._cure_ruling_lead(ruling) + " (PRD v0.43 A.4):"
+                    "\n\n"
+                    + self._cure_ruling_text(ruling) + "\n"
+                    + self._cure_fix_cause_line(ruling) + "\n")
+            block += self._cure_worker_directives(ruling)
         if isinstance(spent_budget, dict):
             block += (
                 "\n## Progress budget exhausted (PRD requirement B.1, #156)\n\n"
@@ -20771,7 +20766,8 @@ class LoopSupervisor:
         lines = [
             f"- **original root `cured_when` (HISTORICAL, no longer the "
             f"rule -- operator ruling `{ruling['file']}` "
-            f"(mode {ruling['mode']}) replaced it)**: "
+            f"(mode {ruling['mode']}) "
+            f"{'waived' if ruling['waived'] else 'replaced'} it)**: "
             f"{ruling['original']}\n"]
         if ruling["waived"]:
             lines.append(
@@ -20783,6 +20779,98 @@ class LoopSupervisor:
                 f"- **the rule now** (the ruling's version): "
                 f"{ruling['rule']}\n")
         return "".join(lines)
+
+    @staticmethod
+    def _cure_ruling_lead(ruling: dict) -> str:
+        """The clause that tells a worker or verifier an operator ruling,
+        not the root's original `cured_when`, now decides the rule."""
+        if ruling["waived"]:
+            return ("an operator ruling WAIVED the root finding's own "
+                    "`cured_when`, so no review rule binds this cure any "
+                    "more")
+        return ("an operator ruling REPLACED the root finding's own "
+                "`cured_when`, so the rule is the ruling's version, not "
+                "the original")
+
+    @staticmethod
+    def _cure_fix_cause_line(ruling: dict | None) -> str:
+        """The worker's "fix the cause" line, naming the rule in force:
+        `cured_when` with no ruling, the ruling's version when it replaced
+        it, and nothing when it waived it."""
+        if ruling is None:
+            return ("Fix the CAUSE `cured_when` names, not just whatever "
+                    "narrow symptom the finding's own examples happened to "
+                    "hit.\n")
+        if ruling["waived"]:
+            return ""
+        return ("Fix the CAUSE the ruling's rule names, not just whatever "
+                "narrow symptom the finding's own examples happened to "
+                "hit.\n")
+
+    @staticmethod
+    def _cure_worker_directives(ruling: dict | None) -> str:
+        """PRD v0.43 A.4: the worker's closing cure directives. With no
+        ruling they name `cured_when` (the text every 0.42 prompt carried);
+        with a `replace` ruling they name the ruling's version and never the
+        historical text; with a `waive` ruling there is no rule left, so the
+        worker is told NOT to write, test or petition cases of the waived
+        text and is held to the task's remaining criteria."""
+        if ruling is not None and ruling["waived"]:
+            return (
+                "Because the operator waived this cure's `cured_when`, "
+                "there is no review rule left to generalise: do NOT write "
+                "cases of the historical `cured_when`, do NOT test the work "
+                "against it and do NOT petition it -- wherever that waived "
+                "text appears, including in the criteria above, it is no "
+                "obligation. Finish the task against the rest of its "
+                "**successCriteria**; it is still not complete while you "
+                "know of a case those remaining criteria reject.\n")
+        rule = ("`cured_when`" if ruling is None
+                else "the ruling's rule (not the historical `cured_when`)")
+        short = "`cured_when`" if ruling is None else "the ruling's rule"
+        return (
+            "Before you report complete: write and pass at least two "
+            "cases of the SAME rule that the finding did not list, "
+            "beside (not instead of) the finding's own examples -- a "
+            "fix that only covers the cases the finding already named "
+            "is a narrower fix, not a cure.\n\n"
+            f"If satisfying {rule} as written turns out to "
+            "conflict with something else, petition (see 'Declaring a "
+            "structured impossibility petition on a single obligation' "
+            "above) rather than shipping a narrower fix that quietly "
+            "dodges the conflict.\n\n"
+            "A cure is not complete while you know of a case "
+            f"{short} rejects: if your own closing message would "
+            "say \"Known gap: ...\" about a case the rule covers, do "
+            "NOT report complete -- fix that case, split the task, or "
+            "petition. The verifier rejects such a completion at once "
+            "on your own disclosure.\n")
+
+    @staticmethod
+    def _cure_verify_directive(ruling: dict | None) -> str:
+        """PRD v0.43 A.4: the verifier's closing cure step -- construct a
+        case of the rule in force (`cured_when`, or the `replace` ruling's
+        version) and reject if it fails; for a `waive` ruling, construct no
+        case of the waived text and never reject on it."""
+        if ruling is not None and ruling["waived"]:
+            return (
+                "The operator waived this cure's `cured_when`: do NOT "
+                "construct or run cases of the historical text and do NOT "
+                "reject on it -- wherever that waived text appears, "
+                "including in the criteria above, it is no obligation. "
+                "Validate the task against the rest of its "
+                "**successCriteria**.\n")
+        rule = ("the rule `cured_when` states" if ruling is None
+                else "the rule the operator ruling states (not the "
+                     "historical `cured_when`)")
+        return (
+            "Before you validate: try at least one case of the SAME "
+            "rule that is NOT taken from the finding's own evidence and "
+            "NOT taken from any test the worker added -- construct it "
+            f"yourself from {rule}. If that case "
+            "still fails, the cause is not fixed even though the "
+            "finding's own examples and the worker's own tests pass --"
+            " reject.\n")
 
     @staticmethod
     def _cure_replacement_lineage_text(lineage: dict) -> str:
@@ -24647,18 +24735,25 @@ class LoopSupervisor:
         cure_tasks = self.run.read_tasks().get("tasks") or []
         if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
             replaced = self._cure_replacement_lineage(cure_tasks, task)
+            # PRD v0.43 A.4: the rule the check below constructs cases of is
+            # the operator ruling's version when one bears on the root, and
+            # there is none to check when the ruling waived it.
+            ruling = (replaced.get("ruling") if replaced is not None
+                      else self._cure_ruling(cure_tasks, task))
             if replaced is not None:
                 extra += (
                     "\n## Checking the rule, not just the listed cases\n\n"
                     "This task REPLACES review-cure task "
                     f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
                     "a cure whatever its own origin. Its **successCriteria** "
-                    "above stay authoritative; the root finding's own "
-                    "`cured_when` is the broken RULE review named, and its "
-                    "probe history is what an earlier verify already "
-                    "rejected:\n\n"
+                    "above stay authoritative; "
+                    + (self._cure_ruling_lead(ruling) if ruling is not None
+                       else "the root finding's own `cured_when` is the "
+                            "broken RULE review named")
+                    + ", and its probe history is what an earlier verify "
+                    "already rejected:\n\n"
                     + self._cure_replacement_lineage_text(replaced) + "\n")
-            else:
+            elif ruling is None:
                 extra += (
                     "\n## Checking the rule, not just the listed cases\n\n"
                     "This task is engine-inserted output from a REFUTED "
@@ -24666,22 +24761,17 @@ class LoopSupervisor:
                     "**successCriteria** above IS the finding's own "
                     "`cured_when` -- the broken RULE review named, not a "
                     "checklist of the finding's own probe cases.\n\n")
-                ruling = self._cure_ruling(cure_tasks, task)
-                if ruling is not None:
-                    extra += (
-                        "An operator ruling bears on that `cured_when` "
-                        "(PRD v0.43 A.4); the rule is the ruling's, not "
-                        "the original:\n\n"
-                        + self._cure_ruling_text(ruling) + "\n")
-            extra += (
-                "Before you validate: try at least one case of the SAME "
-                "rule that is NOT taken from the finding's own evidence and "
-                "NOT taken from any test the worker added -- construct it "
-                "yourself from the rule `cured_when` states. If that case "
-                "still fails, the cause is not fixed even though the "
-                "finding's own examples and the worker's own tests pass --"
-                " reject.\n"
-            )
+            else:
+                extra += (
+                    "\n## Checking the rule, not just the listed cases\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above were built from the "
+                    "finding's own `cured_when`, and "
+                    + self._cure_ruling_lead(ruling) + " (PRD v0.43 A.4):"
+                    "\n\n"
+                    + self._cure_ruling_text(ruling) + "\n")
+            extra += self._cure_verify_directive(ruling)
         # Task 004 (#121, requirement A.4): task-verify.md step 4 tells the
         # verifier to recognise the LAST available attempt from
         # `validationAttempts` itself -- name that condition explicitly here

@@ -6364,6 +6364,12 @@ def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
     carried: list[dict] = []
     superseded = task.get("supersedes")
     criteria = task.get("successCriteria")
+    # An insert that names no criteria at all (a steer `task-insert` may
+    # omit the key, or send `null`) still carries the cure's rule: it
+    # becomes the whole of its criteria. Any other non-string shape is left
+    # to the lint / the tool's own validation to refuse.
+    if criteria is None:
+        criteria = ""
     if not isinstance(superseded, list) or not isinstance(criteria, str):
         return carried
     for sid in superseded:
@@ -6380,10 +6386,14 @@ def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
         base = criteria.rstrip()
         sep = " " if base[-1:] in (".", "!", "?", ";") else "; "
         criteria = f"{base}{sep}{clause}" if base else clause
-        carried.append({
-            "taskId": task.get("id"), "supersedes": sid,
-            "rootId": eff["rootId"], "clause": clause,
-            "ruling": (eff["ruling"] or {}).get("file")})
+        record = {"taskId": task.get("id"), "supersedes": sid,
+                  "rootId": eff["rootId"], "clause": clause}
+        # `ruling` names the operator ruling file the clause came from, and
+        # is ABSENT (never null) when the clause is the root's own
+        # `cured_when` (SPEC.md's event table).
+        if eff["ruling"] is not None and eff["ruling"].get("file"):
+            record["ruling"] = eff["ruling"]["file"]
+        carried.append(record)
     if carried:
         task["successCriteria"] = criteria
     return carried

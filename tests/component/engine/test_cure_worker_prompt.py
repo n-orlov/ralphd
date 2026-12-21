@@ -479,3 +479,93 @@ def test_prompts_for_a_cure_with_no_ruling_have_no_historical_marker(
             assert "the rule now" not in prompt
     worker, _ = _built(sup, replacement)
     assert f"- **root `cured_when`**: {ROOT_CURED_WHEN}" in worker
+
+
+def _cure_section(prompt: str) -> str:
+    """The cure section of a built worker or verify prompt: from its heading
+    to the next second-level heading."""
+    for heading in (SECTION_HEADING, VERIFY_HEADING):
+        if heading in prompt:
+            start = prompt.index(heading)
+            end = prompt.find("\n## ", start + len(heading))
+            return prompt[start:end if end != -1 else len(prompt)]
+    raise AssertionError("no cure section in the prompt")
+
+
+# Every directive that tells a worker or verifier to test, generalise,
+# petition or reject on the rule `cured_when` states.
+RULE_DIRECTIVES = (
+    "Fix the CAUSE `cured_when` names",
+    "at least two cases of the SAME rule",
+    "If satisfying `cured_when` as written",
+    "a case `cured_when` rejects",
+    "try at least one case of the SAME rule",
+    "from the rule `cured_when` states",
+    "If that case still fails",
+)
+WAIVED_WORKER = "do NOT write cases of the historical `cured_when`"
+WAIVED_VERIFY = "do NOT construct or run cases of the historical text"
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_a_waived_cures_prompts_never_ask_for_the_waived_text_to_be_tested(
+        tmp_path, config_dir, which):
+    """The waiver leaves no rule: neither the worker nor the verify prompt
+    may then tell the hat to generalise, test, petition or reject on the
+    historical `cured_when` -- only the 'none' rule and the instruction not
+    to test it."""
+    _ruling(config_dir, "not an obligation after all", waive=True)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for section in (worker, verify):
+        assert "the rule now**: none" in section
+        for directive in RULE_DIRECTIVES:
+            assert directive not in section, (directive, section)
+        assert "Fix the CAUSE" not in section
+    assert WAIVED_WORKER in worker and "do NOT petition it" in worker
+    assert WAIVED_VERIFY in verify and "do NOT reject on it" in verify
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_an_amended_cures_directives_name_the_rulings_rule(
+        tmp_path, config_dir, which):
+    _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for section in (worker, verify):
+        assert RULED in section
+        # no directive holds the work to the historical text any more
+        for directive in RULE_DIRECTIVES:
+            if "`cured_when`" in directive:
+                assert directive not in section, (directive, section)
+    assert "Fix the CAUSE the ruling's rule names" in worker
+    assert "at least two cases of the SAME rule" in worker
+    assert "If satisfying the ruling's rule (not the historical" in worker
+    assert "a case the ruling's rule rejects" in worker
+    assert ("construct it yourself from the rule the operator ruling states "
+            "(not the historical `cured_when`)") in verify
+    assert verify.rstrip().endswith("reject.")
+    assert WAIVED_WORKER not in worker and WAIVED_VERIFY not in verify
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_an_unruled_cures_directives_still_name_cured_when(tmp_path, which):
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for directive in RULE_DIRECTIVES[:4]:
+        assert directive in worker, directive
+    for directive in RULE_DIRECTIVES[4:]:
+        assert directive in verify, directive
+    assert WAIVED_WORKER not in worker and WAIVED_VERIFY not in verify
