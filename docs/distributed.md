@@ -182,9 +182,9 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | Relation | Holds when |
 |---|---|
 | `schema_tables` | every table of the schema exists |
-| `types` | every column has its declared type and range, and stored JSON (event content, a tuple, command arguments) decodes through the codec and is its own canonical form |
+| `types` | every table has its columns and every column its declared type and range, every stored text is valid UTF-8 (read as bytes and decoded by the check, so bad bytes are this finding and never `catalogue_corrupt`), and stored JSON (event content, a tuple, command arguments) decodes through the codec and is its own canonical form |
 | `references` | every foreign key resolves, and an event or cursor names the (run, epoch) of an assignment |
-| `generations` | no row carries a generation above the catalogue's, and an assignment is issued after its job was submitted |
+| `generations` | no row carries a generation above the catalogue's; a run is created no earlier than its owner job was submitted, an assignment is issued no earlier than its run was created and its job submitted, and a hold is no older than its run |
 | `catalogue_id` | every assignment is stamped with this catalogue's id |
 | `event_seqs` | per (run, epoch) the committed seqs are exactly 1 to c, each once |
 | `event_cursors` | per (run, epoch) the cursor is c (a missing cursor row means 0) |
@@ -201,6 +201,8 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `owners` | a run's owner is the job of every assignment of the run, that job names the run, and no second job names it |
 | `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
 | `hold_cause` | every hold has evidence and a hold cause |
+| `held_run_frozen` | no assignment of a held run is issued, and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
+| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised) |
 
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,

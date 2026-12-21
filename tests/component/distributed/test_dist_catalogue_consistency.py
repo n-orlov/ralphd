@@ -1,8 +1,8 @@
 """D.3 row 6: the start consistency check, one failing fixture per relation of Decision 8.
 
 Every catalogue is a real SQLite file made by ``create_catalogue`` and filled with one consistent set of
-rows (two runs, a resumed run with a failed first epoch, a never-started epoch, bindings, a hold and a
-stop). Each fixture then breaks exactly one relation with SQL, either with the writer closed or with the
+rows (two runs, a resumed run with a failed first epoch, a never-started epoch, bindings, a hold raised
+after the last assignment and verdict, a stop after it). Each fixture then breaks exactly one relation with SQL, either with the writer closed or with the
 damage still only in the ``-wal``. A start reads a private copy, so each refusal must name its relation
 and leave the catalogue, its ``-wal`` and its ``-shm`` byte for byte, and in modification time, as they were.
 """
@@ -145,6 +145,11 @@ FIXTURES: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
     ("types", "tuple_not_json", False, _sql("UPDATE completion_pending SET tuple_json = 'nope'")),
     ("types", "tuple_missing_field", False, _sql("UPDATE verdicts SET tuple_json = '{\"assignment\":\"a-2-1\"}' WHERE run_id = 'run-2'")),
     ("types", "arguments_not_canonical", False, _sql("UPDATE command_bindings SET arguments = '{\"n\": 1}' WHERE command_id = 'c-1'")),
+    ("types", "event_content_not_utf8", False, _sql("UPDATE events SET content = CAST(x'7b226e223aff7d' AS TEXT) WHERE seq = 2")),
+    ("types", "hold_evidence_not_utf8", False, _sql("UPDATE holds SET evidence = CAST(x'c328' AS TEXT)")),
+    ("types", "tuple_not_utf8", False, _sql("UPDATE completion_pending SET tuple_json = CAST(x'7bfe7d' AS TEXT)")),
+    ("types", "run_node_not_utf8", False, _sql("UPDATE runs SET node = CAST(x'ed9fbf80' AS TEXT) WHERE run_id = 'run-2'")),
+    ("types", "empty_table_missing_a_column", False, _sql("DROP TABLE run_summaries", "CREATE TABLE run_summaries (run_id TEXT)")),
     ("references", "queue_names_missing_job", False, _sql("DELETE FROM jobs WHERE job_id = 'job-3'")),
     ("references", "events_without_assignment", False, _sql("INSERT INTO events VALUES ('run-1', 3, 1, '{}')", "INSERT INTO event_cursors VALUES ('run-1', 3, 1)")),
     ("references", "binding_on_missing_assignment", False, _sql("UPDATE command_bindings SET assignment_id = 'a-9' WHERE command_id = 'c-1'")),
@@ -153,6 +158,9 @@ FIXTURES: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
     ("generations", "hold_above_catalogue", False, _sql("UPDATE holds SET generation = 21")),
     ("generations", "stop_above_catalogue", False, _sql("UPDATE stop SET generation = 21")),
     ("generations", "verdict_above_catalogue", False, _sql("UPDATE verdicts SET committed_generation = 21 WHERE run_id = 'run-2'")),
+    ("generations", "run_created_before_its_job", False, _sql("UPDATE runs SET created_generation = 2 WHERE run_id = 'run-1'")),
+    ("generations", "assignment_issued_before_its_run", False, _sql("UPDATE runs SET created_generation = 6 WHERE run_id = 'run-2'")),
+    ("generations", "hold_older_than_its_run", False, _sql("UPDATE holds SET generation = 3")),
     ("catalogue_id", "assignment_of_another_catalogue", False, _sql("UPDATE assignments SET catalogue_id = 'cat-9' WHERE assignment_id = 'a-2-1'")),
     ("event_seqs", "gap", False, _sql("DELETE FROM events WHERE run_id = 'run-1' AND epoch = 1 AND seq = 1", "UPDATE event_cursors SET cursor = 1 WHERE run_id = 'run-1' AND epoch = 1")),
     ("event_seqs", "duplicate_seq", True, _sql("INSERT INTO events VALUES ('run-1', 2, 1, '{\"n\":1}')", "UPDATE event_cursors SET cursor = 2 WHERE run_id = 'run-1' AND epoch = 2")),
@@ -210,6 +218,14 @@ FIXTURES: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
     ("stop_cause", "a_hold_cause_as_stop", False, _sql("UPDATE stop SET cause = 'history_conflict'")),
     ("hold_cause", "unknown_cause", False, _sql("UPDATE holds SET cause = 'bogus'")),
     ("hold_cause", "no_evidence", False, _sql("UPDATE holds SET evidence = ''")),
+    ("held_run_frozen", "verdict_after_the_hold", False, _sql("INSERT INTO verdicts VALUES ('run-1', 2, 'a-1-2', 'succeeded', '" + _tuple("a-1-2", 2, "succeeded", "record", 1) + "', 1, 13)")),
+    ("held_run_frozen", "verdict_at_the_hold_generation", False, _sql("INSERT INTO verdicts VALUES ('run-1', 2, 'a-1-2', 'succeeded', '" + _tuple("a-1-2", 2, "succeeded", "record", 1) + "', 1, 12)")),
+    ("held_run_frozen", "assignment_at_the_hold_generation", False, _sql("UPDATE holds SET generation = 9")),
+    ("held_run_frozen", "earlier_verdict_under_a_second_older_hold", False, _sql("INSERT INTO holds VALUES ('run-1', 'launch_ambiguous', NULL, '{}', 6)")),
+    ("stopped_catalogue_frozen", "assignment_at_the_stop_generation", False, _sql("UPDATE stop SET generation = 9")),
+    ("stopped_catalogue_frozen", "verdict_after_the_stop", False, _sql("UPDATE stop SET generation = 7", "UPDATE holds SET generation = 10")),
+    ("stopped_catalogue_frozen", "node_registered_after_the_stop", False, _sql("INSERT INTO nodes VALUES ('node-c', 'inst-c', 14)")),
+    ("stopped_catalogue_frozen", "job_submitted_after_the_stop", False, _sql("INSERT INTO jobs VALUES ('job-9', x'7b7d', '" + hashlib.sha256(b"{}").hexdigest() + "', NULL, 'run-9', 15)")),
     ("hold_cause", "a_stop_cause_as_hold", False, _sql("UPDATE holds SET cause = 'gen_ahead'")),
 )
 
@@ -263,6 +279,19 @@ def test_an_earlier_row_wins_over_the_consistency_check(tmp_path):
     garbage = tmp_path / "catalogue.db"
     garbage.write_bytes(b"not a database" * 100)
     assert cons.classify_with_consistency(garbage).reason == "catalogue_corrupt"
+
+
+def test_the_check_reads_text_itself_and_restores_the_connection(tmp_path):
+    path = _catalogue(tmp_path)
+    _break(path, ("UPDATE events SET content = CAST(x'ff' AS TEXT) WHERE seq = 2",), contextlib.ExitStack(), keep_wal=False)
+    conn = sqlite3.connect(path)
+    try:
+        findings = cons.check_consistency(conn)
+        assert conn.text_factory is str
+    finally:
+        conn.close()
+    assert [f.relation for f in findings] == ["types"]
+    assert "not valid UTF-8" in findings[0].detail
 
 
 def test_the_summary_names_the_first_findings_and_counts_the_rest():

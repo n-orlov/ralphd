@@ -11,12 +11,15 @@ Relations (:data:`RELATIONS`):
 ``schema_tables``
     every P.1 table exists.
 ``types``
-    every column holds its declared type and range; stored JSON (events, tuples, command arguments)
-    decodes through the codec, canonical byte for byte.
+    every column holds its declared type and range, and every stored text is valid UTF-8 (the check
+    decodes TEXT itself, so bad bytes are this finding, never a driver error); stored JSON (events,
+    tuples, command arguments) decodes through the codec, canonical byte for byte.
 ``references``
     every foreign key resolves; an event or cursor names an assignment's (run, epoch).
 ``generations``
-    no row carries a generation above the catalogue's own.
+    no row carries a generation above the catalogue's own; a run is created no earlier than its owner
+    job's submission, an assignment is issued no earlier than its run's creation, its job's submission
+    and its node's registration, and a hold is no earlier than its run.
 ``catalogue_id``
     every assignment is stamped with this catalogue's id.
 ``event_seqs``
@@ -55,6 +58,13 @@ Relations (:data:`RELATIONS`):
     the stop (if any) has evidence and names only stop causes (a comma-separated list).
 ``hold_cause``
     every hold names a hold cause and has evidence.
+``held_run_frozen``
+    a hold blocks its run (P.13, P.9): no assignment of a held run is issued, and no verdict of it is
+    committed, at or after the generation of any of its holds.
+``stopped_catalogue_frozen``
+    the stop is terminal (P.13): from its generation on the ledger records evidence only, so no job,
+    run, node registration, assignment or verdict carries a generation at or above the stop's. Holds
+    are evidence and may still be raised.
 
 ``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
 that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.
@@ -102,6 +112,8 @@ RELATIONS: tuple[str, ...] = (
     "owners",
     "stop_cause",
     "hold_cause",
+    "held_run_frozen",
+    "stopped_catalogue_frozen",
 )
 
 MAX_FINDINGS = 100
@@ -232,6 +244,17 @@ class _Findings:
         self.items.append(Finding(relation, detail))
 
 
+class _BadText(bytes):
+    """A stored TEXT value that is not valid UTF-8: a ``types`` finding, never a driver error."""
+
+
+def _text(raw: bytes) -> str | _BadText:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _BadText(raw)
+
+
 def _rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     cursor = conn.execute(f"SELECT * FROM {table}")  # noqa: S608 - the table names are this module's constants
     names = [d[0] for d in cursor.description]
@@ -241,11 +264,10 @@ def _rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
 def _check_types(table: str, rows: Sequence[Mapping[str, Any]], out: _Findings) -> None:
     for column, (kind, nullable, minimum) in _TYPES[table].items():
         for row in rows:
-            if column not in row:
-                out.add("types", f"{table} has no column {column}")
-                break
             value = row[column]
-            if value is None:
+            if isinstance(value, _BadText):
+                out.add("types", f"{table}.{column} is not valid UTF-8 text in {_ident(table, row)}")
+            elif value is None:
                 if not nullable:
                     out.add("types", f"{table}.{column} is null in {_ident(table, row)}")
             elif type(value) is not kind:
@@ -319,7 +341,20 @@ def _check_tuple(
 
 
 def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
-    """Every violated relation in the catalogue ``conn`` reads (read only), in a stable order."""
+    """Every violated relation in the catalogue ``conn`` reads (read only), in a stable order.
+
+    TEXT is read as bytes and decoded here for the duration of the check (the connection's own
+    ``text_factory`` is restored after), so a value that is not UTF-8 is a ``types`` finding.
+    """
+    previous = conn.text_factory
+    conn.text_factory = _text
+    try:
+        return _check(conn)
+    finally:
+        conn.text_factory = previous
+
+
+def _check(conn: sqlite3.Connection) -> list[Finding]:
     out = _Findings()
     existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     missing = [t for t in CATALOGUE_TABLES if t not in existing]
@@ -328,6 +363,11 @@ def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
         return out.items
     data = {table: _rows(conn, table) for table in CATALOGUE_TABLES}
     for table, rows in data.items():
+        columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]  # noqa: S608 - this module's constants
+        absent = [c for c in _TYPES[table] if c not in columns]
+        if absent:
+            out.add("types", f"{table} has no column {', '.join(absent)}")
+            continue
         _check_types(table, rows, out)
     meta_rows = data["catalogue_meta"]
     if out.items or len(meta_rows) != 1:
@@ -352,6 +392,7 @@ def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
     _check_owners_and_pins(data, nodes, jobs, runs, by_run, out)
     _check_bindings(data, by_id, out)
     _check_causes(data, out)
+    _check_frozen(data, runs, out)
     return out.items
 
 
@@ -425,6 +466,17 @@ def _check_assignments(
         job = jobs.get(a["job_id"])
         if job is not None and job["submitted_generation"] > a["issue_generation"]:
             out.add("generations", f"{ident} was issued before its job was submitted")
+        run = runs.get(a["run_id"])
+        if run is not None and run["created_generation"] > a["issue_generation"]:
+            out.add("generations", f"{ident} was issued before its run was created")
+    for run in data["runs"]:
+        owner = jobs.get(run["owner_job"]) if run["owner_job"] is not None else None
+        if owner is not None and owner["submitted_generation"] > run["created_generation"]:
+            out.add("generations", f"run {run['run_id']} was created before its job {owner['job_id']} was submitted")
+    for h in data["holds"]:
+        run = runs.get(h["run_id"])
+        if run is not None and run["created_generation"] > h["generation"]:
+            out.add("generations", f"run {h['run_id']} hold {h['cause']} is older than the run")
     for job in data["jobs"]:
         if hashlib.sha256(job["payload"]).hexdigest() != job["payload_sha256"]:
             out.add("payload_digests", f"{_ident('jobs', job)} payload does not match its digest")
@@ -588,6 +640,32 @@ def _check_causes(data: Mapping[str, list[dict[str, Any]]], out: _Findings) -> N
             out.add("stop_cause", f"the stop names {s['cause']!r}, not a list of distinct stop causes")
         if not s["evidence"]:
             out.add("stop_cause", "the stop has no evidence")
+
+
+def _check_frozen(data: Mapping[str, list[dict[str, Any]]], runs: Mapping[str, Any], out: _Findings) -> None:
+    held: dict[str, dict[str, Any]] = {}
+    for h in data["holds"]:
+        if h["run_id"] not in held or h["generation"] < held[h["run_id"]]["generation"]:
+            held[h["run_id"]] = h
+    for table, column in (("assignments", "issue_generation"), ("verdicts", "committed_generation")):
+        for r in data[table]:
+            h = held.get(r["run_id"])
+            if h is not None and r[column] >= h["generation"]:
+                out.add(
+                    "held_run_frozen",
+                    f"{_ident(table, r)} {column} {r[column]} is at or after run {r['run_id']}'s"
+                    f" {h['cause']} hold at generation {h['generation']}",
+                )
+    for s in data["stop"]:
+        for table, column in _GENERATIONS.items():
+            if table in ("stop", "holds"):
+                continue
+            for r in data[table]:
+                if r[column] >= s["generation"]:
+                    out.add(
+                        "stopped_catalogue_frozen",
+                        f"{_ident(table, r)} {column} {r[column]} is at or after the stop at generation {s['generation']}",
+                    )
 
 
 def summarise(findings: Sequence[Finding], limit: int = 3) -> str:
