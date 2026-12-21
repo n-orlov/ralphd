@@ -259,7 +259,8 @@ a deeper value is refused before any file is touched, and a deeper file is unrea
 missing path reads as no record. Anything else that cannot be read as that record is unreadable and
 is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
-so a test can record the order of the steps or make one fail.
+as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
+test can record the order of the steps or make one fail.
 
 ### The clock
 
@@ -280,6 +281,32 @@ momentary shared lock, never the exclusive one a decision holds, so two readings
 as a holder and a reading creates nothing. An exclusive take that races a reading can still find the
 lock busy, so the launcher reads under the same per-run serialization as its decisions. An error other
 than "another holder has it" is raised: it reads as neither free nor held.
+
+### The engine's records
+
+`ralphd.dist.protocol.engine_records` defines what an engine keeps in its run dir. The launcher starts
+an engine as its engine command with one argument appended: a canonical JSON object of the run dir,
+assignment id, epoch, run-root marker and payload.
+
+| File | Holds |
+|---|---|
+| `.lock` | the run-dir lock, held for the engine's life |
+| `identity.json` | the identity record: pid, `/proc` start time, argv, assignment id, epoch, run-root marker and `exit`, `null` until the engine exits and then its exit record (assignment id, outcome `succeeded`, `failed` or `aborted`, final mark) |
+| `events/<epoch>.jsonl` | the source: one canonical JSON value per line; an event's seq is its line number |
+| `events/<epoch>.mark` | the mark: the source's device and inode (decimal strings), byte length, event count and chained SHA-256 |
+
+The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to
+the SHA-256 of the previous digest's bytes followed by the line. The engine takes the lock, creates the
+source and makes it durable, writes a zero mark and only then its identity record. For each event it
+makes the line durable before it replaces the mark. Its exit record, with the final mark, is durable
+before it releases the lock. An engine is never restarted: one that finds its epoch's source already
+there stops without writing a mark or an identity record.
+
+The engine of this package is the test support's `ralphd.testing.distfake.engine`, driven by a JSON
+script in its payload: the number of events, an optional hold point with an optional number of events
+emitted while holding, an optional timeout on its clock that releases the hold, and the outcome its
+exit record gives. It runs one step at a time in process or as a child process, and keeps a separate
+append-only record for test oracles: each event per epoch, and its start, lock, exit and kill times.
 
 ## The refusal and hold matrix (D.3)
 

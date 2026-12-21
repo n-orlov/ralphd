@@ -7,8 +7,10 @@ carries its target).
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
+from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol.durable import Filesystem
 
 
@@ -22,6 +24,26 @@ class RecordingFilesystem(Filesystem):
     def __init__(self) -> None:
         self.ops: list[Op] = []
         self._open: dict[int, str] = {}
+
+    def lock(self, run_dir: str) -> RunLock | None:
+        lock = super().lock(run_dir)
+        if lock is not None:
+            self.ops.append(Op("lock", run_dir))
+        return lock
+
+    def unlock(self, lock: RunLock) -> None:
+        super().unlock(lock)
+        self.ops.append(Op("unlock", os.path.dirname(lock.path)))
+
+    def make_dir(self, path: str) -> None:
+        super().make_dir(path)
+        self.ops.append(Op("make_dir", path))
+
+    def create(self, path: str) -> int:
+        fd = super().create(path)
+        self._open[fd] = path
+        self.ops.append(Op("create", path))
+        return fd
 
     def create_temp(self, directory: str, name: str) -> tuple[int, str]:
         fd, path = super().create_temp(directory, name)

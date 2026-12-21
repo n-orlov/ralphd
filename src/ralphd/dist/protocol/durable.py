@@ -26,6 +26,7 @@ import tempfile
 from collections.abc import Mapping
 from typing import Any
 
+from ralphd.dist.lock import RunLock, try_lock
 from ralphd.dist.protocol import codec
 
 MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
@@ -44,7 +45,25 @@ class UnreadableRecord(Exception):
 
 
 class Filesystem:
-    """The real file operations of a durable write, one method per step."""
+    """The real file operations of a durable write, one method per step.
+
+    With them the steps an ordered sequence of writes is checked against: taking and releasing a
+    run's lock, making a directory and creating a file that must be new.
+    """
+
+    def lock(self, run_dir: str) -> RunLock | None:
+        return try_lock(run_dir)
+
+    def unlock(self, lock: RunLock) -> None:
+        lock.release()
+
+    def make_dir(self, path: str) -> None:
+        """Make the directory, its parents included; one already there is fine."""
+        os.makedirs(path, exist_ok=True)
+
+    def create(self, path: str) -> int:
+        """A new owner-only file at `path`, open for appending; `FileExistsError` otherwise."""
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
 
     def create_temp(self, directory: str, name: str) -> tuple[int, str]:
         """A new owner-only temporary file beside the record `name`: its descriptor and path."""
