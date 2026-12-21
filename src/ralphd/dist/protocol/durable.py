@@ -1,0 +1,139 @@
+"""Durable records (PRD P.2): atomic replacement, and a torn record is unreadable.
+
+A record is one JSON object in canonical form. `write_record` replaces it whole: a temporary file in
+the same directory is written and fsync'd, renamed over the old one, and then the directory is
+fsync'd. It returns only after all of that, so the caller's next step never runs ahead of the record.
+A crash leaves the old record or the new one, and possibly a temporary file (`is_temporary`) that no
+reader takes for a record.
+
+`read_record` returns the record, ``None`` when nothing is at the path, or raises
+`UnreadableRecord`. It never fills in a default: what an unreadable record means is its caller's rule
+(P.2: a held run, or a failed scan).
+
+Every file operation goes through a `Filesystem`, the seam that lets a test record the order of the
+steps, stop between two of them or make one fail.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import stat
+import tempfile
+from collections.abc import Mapping
+from typing import Any
+
+from ralphd.dist.protocol import codec
+
+_TEMP_SUFFIX = ".tmp"
+
+
+class UnreadableRecord(Exception):
+    """Something is at a record's path and it cannot be read as that record."""
+
+    def __init__(self, path: str, reason: str, detail: str = "") -> None:
+        super().__init__(f"{path}: {reason}" + (f": {detail}" if detail else ""))
+        self.path = path
+        self.reason = reason
+        self.detail = detail
+
+
+class Filesystem:
+    """The real file operations of a durable write, one method per step."""
+
+    def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+        """A new owner-only temporary file beside the record `name`: its descriptor and path."""
+        return tempfile.mkstemp(prefix=f".{name}.", suffix=_TEMP_SUFFIX, dir=directory)
+
+    def write(self, fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def fsync(self, fd: int) -> None:
+        os.fsync(fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def rename(self, source: str, target: str) -> None:
+        os.rename(source, target)
+
+    def fsync_dir(self, directory: str) -> None:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def unlink(self, path: str) -> None:
+        os.unlink(path)
+
+    def read(self, path: str) -> bytes:
+        """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
+        # O_NONBLOCK: a FIFO at the path is refused, not waited on
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb", closefd=True) as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise UnreadableRecord(path, "not_a_file")
+            return handle.read()
+
+
+REAL = Filesystem()
+
+
+def is_temporary(name: str) -> bool:
+    """Whether a directory entry is a temporary file a crashed replacement left behind."""
+    return name.startswith(".") and name.endswith(_TEMP_SUFFIX)
+
+
+def replace(path: str | os.PathLike[str], data: bytes, fs: Filesystem = REAL) -> None:
+    """Replace the file at `path` with `data`, durably and atomically."""
+    target = os.fspath(path)
+    directory = os.path.dirname(target) or "."
+    fd, temp = fs.create_temp(directory, os.path.basename(target))
+    try:
+        try:
+            fs.write(fd, data)
+            fs.fsync(fd)
+        finally:
+            fs.close(fd)
+        fs.rename(temp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            fs.unlink(temp)
+        raise
+    fs.fsync_dir(directory)
+
+
+def write_record(path: str | os.PathLike[str], record: Mapping[str, Any], fs: Filesystem = REAL) -> None:
+    """Replace the record at `path`; a value the codec refuses raises before any file is touched."""
+    replace(path, codec.canonical_dumps(dict(record)), fs)
+
+
+def read_record(
+    path: str | os.PathLike[str],
+    fields: Mapping[str, codec.Field] | None = None,
+    fs: Filesystem = REAL,
+) -> dict[str, Any] | None:
+    """The record at `path`, or ``None`` when there is none. `UnreadableRecord` otherwise.
+
+    With `fields` the record is also typed, and an unknown, missing or mistyped field makes it
+    unreadable.
+    """
+    name = os.fspath(path)
+    try:
+        data = fs.read(name)
+    except FileNotFoundError as exc:
+        if os.path.islink(name):  # something is there, pointing nowhere
+            raise UnreadableRecord(name, "io_error", str(exc)) from None
+        return None
+    except OSError as exc:
+        raise UnreadableRecord(name, "io_error", str(exc)) from None
+    try:
+        record = codec.decode_canonical(data)
+        if not isinstance(record, dict):
+            raise codec.CodecError("not_object", type(record).__name__)
+        return codec.decode_object(record, fields) if fields is not None else record
+    except codec.CodecError as exc:
+        raise UnreadableRecord(name, exc.reason, exc.detail) from None

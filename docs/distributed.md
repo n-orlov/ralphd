@@ -245,6 +245,28 @@ installations and ownership, the launcher, the scan and the hello, the manifest 
 compatibility table, completion and the verdict, history and ingestion, links, commands, the stop and
 holds, and process start. Each is described here as the code implements it.
 
+### Durable writes
+
+`ralphd.dist.protocol.durable` replaces a durable record whole: it writes a temporary file in the
+record's directory, fsyncs it, renames it over the old one and fsyncs the directory, and returns only
+after all four. A failure before the rename leaves the old record and removes the temporary file; a
+failed directory fsync is raised to the caller. A crash can leave a temporary file behind, named
+`.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object. A
+missing path reads as no record. Anything else that cannot be read as that record is unreadable and
+is never replaced by a default: a torn, empty, non-canonical or wrongly typed file, a directory, FIFO
+or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
+so a test can record the order of the steps or make one fail.
+
+### The run-dir lock
+
+`ralphd.dist.lock` is the run's lock: a kernel `flock` on `<run dir>/.lock`. The kernel drops it when
+its holder dies, so the file's existence means nothing. Taking it is exclusive and never waits; it
+creates the run directory and the file when absent. Reading whether it is free or held takes only a
+momentary shared lock, never the exclusive one a decision holds, so two readings never see each other
+as a holder and a reading creates nothing. An exclusive take that races a reading can still find the
+lock busy, so the launcher reads under the same per-run serialization as its decisions. An error other
+than "another holder has it" is raised: it reads as neither free nor held.
+
 ## The refusal and hold matrix (D.3)
 
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that
