@@ -167,8 +167,47 @@ matching reason wins:
 The version is read before the journal mode and before `integrity_check`, so a newer catalogue is
 `catalogue_too_new` even when its header says a journal mode this build does not use. A `-wal` shorter
 than its 32-byte header is a torn first write, which committed nothing, and is not corruption. A
-catalogue that passes is returned with its id, schema version and generation; the consistency check
-(`catalogue_inconsistent`) and the migrations are separate steps on the same copy.
+catalogue that passes is returned with its id, schema version and generation; the migrations are a
+separate step.
+
+### The consistency check
+
+`ralphd.dist.store.consistency` runs after the classification, on the same private copy, and only ever
+reads it (`classify_with_consistency` is the one call a start makes; `inspect` also returns every
+finding). A catalogue that passes every earlier row but fails a relation below is refused
+`catalogue_inconsistent`, and the catalogue, its `-wal` and its `-shm` stay byte for byte as they were.
+The refusal's detail names the failing relations; the check finds every violation up to a bound, not
+only the first. A file that failed an earlier row keeps that row's reason.
+
+| Relation | Holds when |
+|---|---|
+| `schema_tables` | every table of the schema exists |
+| `types` | every column has its declared type and range, and stored JSON (event content, a tuple, command arguments) decodes through the codec and is its own canonical form |
+| `references` | every foreign key resolves, and an event or cursor names the (run, epoch) of an assignment |
+| `generations` | no row carries a generation above the catalogue's, and an assignment is issued after its job was submitted |
+| `catalogue_id` | every assignment is stamped with this catalogue's id |
+| `event_seqs` | per (run, epoch) the committed seqs are exactly 1 to c, each once |
+| `event_cursors` | per (run, epoch) the cursor is c (a missing cursor row means 0) |
+| `assignment_ids` | assignment ids are unique, and so is each (run, epoch) |
+| `epoch_sequence` | a run's epochs are exactly 1 to k |
+| `epoch_after_verdict` | every epoch below the highest has a committed `failed` or `aborted` verdict, committed before the next epoch's assignment was issued; only the highest may be unsettled |
+| `payload_digests` | every job and assignment payload matches its SHA-256 |
+| `completion_pending_tuple` | a `completion_pending` row holds a valid tuple of its own assignment (the codec's form rule), its columns equal the tuple, its final is not below the committed position, and a never-started tuple has no events |
+| `verdict_tuple` | the same for a verdict, equal to the assignment's pending tuple when both exist, committed after the assignment was issued |
+| `verdict_history_final` | a verdict's committed events and cursor both equal its final |
+| `bindings` | a command binding is on an existing assignment of its own run and epoch, has a kind and canonical arguments, and its answer is none or non-empty |
+| `pins` | a run's node and installation are set together, registered together, and are those of every assignment of the run and of its job's requested node (a run never moves) |
+| `registrations` | one name per identity; each assignment's node is registered with its installation and before the assignment was issued; each connection attempt and hold installation is registered |
+| `owners` | a run's owner is the job of every assignment of the run, that job names the run, and no second job names it |
+| `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
+| `hold_cause` | every hold has evidence and a hold cause |
+
+The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
+`catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
+`execution_mismatch`, `holder_record_missing`, `history_conflict`, `completion_conflict`,
+`completion_unproven`, `live_after_verdict`, `stale_epoch_live`, `launch_ambiguous`,
+`history_unavailable`, `command_unproven` and `command_conflict`; both lists are
+`ralphd.dist.protocol.causes`. Row 6 of the matrix below is this check.
 
 ## The protocol P
 

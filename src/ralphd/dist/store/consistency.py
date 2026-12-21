@@ -1,0 +1,643 @@
+"""The start consistency check (Decision 8, D.3 row 6): every relation the catalogue alone can check.
+
+An ordinary start reads a **private copy** of the quiescent catalogue and its ``-wal``, opened
+read-only (see :mod:`ralphd.dist.store.classify`), and refuses ``catalogue_inconsistent`` unless every
+relation below holds. The check only reads: the supplied file, its ``-wal`` and its ``-shm`` stay byte
+for byte as they were. It finds every violation (up to a bound) rather than the first, each named by its
+relation, so the refusal says which one failed.
+
+Relations (:data:`RELATIONS`):
+
+``schema_tables``
+    every P.1 table exists.
+``types``
+    every column holds its declared type and range; stored JSON (events, tuples, command arguments)
+    decodes through the codec, canonical byte for byte.
+``references``
+    every foreign key resolves; an event or cursor names an assignment's (run, epoch).
+``generations``
+    no row carries a generation above the catalogue's own.
+``catalogue_id``
+    every assignment is stamped with this catalogue's id.
+``event_seqs``
+    per (run, epoch) the committed seqs are exactly 1..c, each once.
+``event_cursors``
+    per (run, epoch) the cursor is c (a missing cursor row means c = 0).
+``assignment_ids``
+    assignment ids are unique, and so is each (run, epoch).
+``epoch_sequence``
+    a run's epochs are exactly 1..k.
+``epoch_after_verdict``
+    every epoch below the highest has a committed ``failed`` or ``aborted`` verdict, issued before the
+    next epoch's assignment; only the highest may be unsettled.
+``payload_digests``
+    every job and assignment payload matches its SHA-256.
+``completion_pending_tuple``
+    each ``completion_pending`` row holds a valid tuple of its own assignment, its columns equal the
+    tuple, its final is not below the committed position, and a never-started tuple has no events.
+``verdict_tuple``
+    the same for a verdict (and equal to the assignment's pending tuple when both exist).
+``verdict_history_final``
+    a verdict's committed history (count and cursor) equals its final.
+``bindings``
+    a command binding is on an existing assignment of its own run and epoch, with canonical
+    arguments, and an answer is none or text.
+``pins``
+    a run's node and installation are its assignments' (a run never moves), its pin is registered,
+    and a job's requested node is the run's.
+``registrations``
+    one name per identity; every assignment's node is registered with its installation; every
+    connection attempt, hold installation and pin names a registered installation.
+``owners``
+    a run's owner is the job of every one of its assignments, that job names the run, and no second
+    job names it.
+``stop_cause``
+    the stop (if any) has evidence and names only stop causes (a comma-separated list).
+``hold_cause``
+    every hold names a hold cause and has evidence.
+
+``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
+that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
+from ralphd.dist.protocol.frames import TUPLE_FIELDS, tuple_form_cause
+from ralphd.dist.store import classify as cls
+from ralphd.dist.store.catalogue import CATALOGUE_TABLES, MIGRATIONS, Migration
+
+INCONSISTENT = "catalogue_inconsistent"
+
+# the start refusal this module raises (the docs check names it)
+REFUSAL_REASONS: tuple[str, ...] = (INCONSISTENT,)
+
+RELATIONS: tuple[str, ...] = (
+    "schema_tables",
+    "types",
+    "references",
+    "generations",
+    "catalogue_id",
+    "event_seqs",
+    "event_cursors",
+    "assignment_ids",
+    "epoch_sequence",
+    "epoch_after_verdict",
+    "payload_digests",
+    "completion_pending_tuple",
+    "verdict_tuple",
+    "verdict_history_final",
+    "bindings",
+    "pins",
+    "registrations",
+    "owners",
+    "stop_cause",
+    "hold_cause",
+)
+
+MAX_FINDINGS = 100
+_EXIT_FAIL = ("failed", "aborted")
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One violated relation and what violated it."""
+
+    relation: str
+    detail: str
+
+    def __str__(self) -> str:
+        return f"{self.relation}: {self.detail}"
+
+
+# column -> (python type, nullable, minimum for an integer). Every column of every table.
+_S, _I, _B = str, int, bytes
+_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    "catalogue_meta": {
+        "id": (_I, False, 1),
+        "catalogue_id": (_S, False, 0),
+        "schema_version": (_I, False, 0),
+        "generation": (_I, False, 0),
+    },
+    "jobs": {
+        "job_id": (_S, False, 0),
+        "payload": (_B, False, 0),
+        "payload_sha256": (_S, False, 0),
+        "node": (_S, True, 0),
+        "run_id": (_S, False, 0),
+        "submitted_generation": (_I, False, 1),
+    },
+    "runs": {
+        "run_id": (_S, False, 0),
+        "owner_job": (_S, True, 0),
+        "node": (_S, True, 0),
+        "installation": (_S, True, 0),
+        "created_generation": (_I, False, 1),
+    },
+    "queue": {"position": (_I, False, 1), "job_id": (_S, False, 0), "node": (_S, True, 0)},
+    "nodes": {"name": (_S, False, 0), "installation": (_S, False, 0), "registered_generation": (_I, False, 1)},
+    "assignments": {
+        "assignment_id": (_S, False, 0),
+        "run_id": (_S, False, 0),
+        "job_id": (_S, False, 0),
+        "epoch": (_I, False, 1),
+        "node": (_S, False, 0),
+        "installation": (_S, False, 0),
+        "catalogue_id": (_S, False, 0),
+        "issue_generation": (_I, False, 1),
+        "payload": (_B, False, 0),
+        "payload_sha256": (_S, False, 0),
+        "delivery": (_S, False, 0),
+    },
+    "command_bindings": {
+        "command_id": (_S, False, 0),
+        "run_id": (_S, False, 0),
+        "epoch": (_I, False, 1),
+        "assignment_id": (_S, False, 0),
+        "kind": (_S, False, 0),
+        "arguments": (_S, False, 0),
+        "answer": (_S, True, 0),
+    },
+    "events": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "seq": (_I, False, 1), "content": (_S, False, 0)},
+    "event_cursors": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "cursor": (_I, False, 0)},
+    "completion_pending": {
+        "assignment_id": (_S, False, 0),
+        "run_id": (_S, False, 0),
+        "epoch": (_I, False, 1),
+        "outcome": (_S, False, 0),
+        "evidence": (_S, True, 0),
+        "final_position": (_I, False, 0),
+        "tuple_json": (_S, False, 0),
+    },
+    "verdicts": {
+        "run_id": (_S, False, 0),
+        "epoch": (_I, False, 1),
+        "assignment_id": (_S, False, 0),
+        "outcome": (_S, False, 0),
+        "tuple_json": (_S, False, 0),
+        "final_position": (_I, False, 0),
+        "committed_generation": (_I, False, 1),
+    },
+    "holds": {
+        "run_id": (_S, False, 0),
+        "cause": (_S, False, 0),
+        "installation": (_S, True, 0),
+        "evidence": (_S, False, 0),
+        "generation": (_I, False, 1),
+    },
+    "stop": {"id": (_I, False, 1), "cause": (_S, False, 0), "evidence": (_S, False, 0), "generation": (_I, False, 1)},
+    "connection_attempts": {"installation": (_S, False, 0), "attempt": (_I, False, 1)},
+    "run_summaries": {"run_id": (_S, False, 0), "summary": (_S, False, 0)},
+    "node_disconnects": {
+        "id": (_I, False, 1),
+        "node": (_S, False, 0),
+        "link": (_I, False, 1),
+        "cause": (_S, False, 0),
+        "at": (_S, False, 0),
+    },
+}
+assert set(_TYPES) == set(CATALOGUE_TABLES)
+
+# the tables whose rows carry a generation (column name), checked against the catalogue's own
+_GENERATIONS: Mapping[str, str] = {
+    "jobs": "submitted_generation",
+    "runs": "created_generation",
+    "nodes": "registered_generation",
+    "assignments": "issue_generation",
+    "verdicts": "committed_generation",
+    "holds": "generation",
+    "stop": "generation",
+}
+
+
+class _Findings:
+    def __init__(self) -> None:
+        self.items: list[Finding] = []
+        self.dropped = 0
+
+    def add(self, relation: str, detail: str) -> None:
+        assert relation in RELATIONS, relation
+        if len(self.items) >= MAX_FINDINGS:
+            self.dropped += 1
+            return
+        self.items.append(Finding(relation, detail))
+
+
+def _rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+    cursor = conn.execute(f"SELECT * FROM {table}")  # noqa: S608 - the table names are this module's constants
+    names = [d[0] for d in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+
+def _check_types(table: str, rows: Sequence[Mapping[str, Any]], out: _Findings) -> None:
+    for column, (kind, nullable, minimum) in _TYPES[table].items():
+        for row in rows:
+            if column not in row:
+                out.add("types", f"{table} has no column {column}")
+                break
+            value = row[column]
+            if value is None:
+                if not nullable:
+                    out.add("types", f"{table}.{column} is null in {_ident(table, row)}")
+            elif type(value) is not kind:
+                out.add("types", f"{table}.{column} is {type(value).__name__}, not {kind.__name__}, in {_ident(table, row)}")
+            elif kind is int and value < minimum:
+                out.add("types", f"{table}.{column} is {value}, below {minimum}, in {_ident(table, row)}")
+            elif kind is int and value >= codec.INT_LIMIT:
+                out.add("types", f"{table}.{column} is {value}, not below 2^53, in {_ident(table, row)}")
+
+
+def _ident(table: str, row: Mapping[str, Any]) -> str:
+    for key in ("assignment_id", "command_id", "job_id", "run_id", "name", "installation", "id"):
+        if key in row:
+            extra = f"/{row['epoch']}" if "epoch" in row else ""
+            return f"{table}[{row[key]}{extra}]"
+    return table
+
+
+def _canonical_json(text: str) -> Any:
+    return codec.decode_canonical(text.encode("utf-8"))
+
+
+def _tuple_of(table: str, row: Mapping[str, Any], out: _Findings) -> dict[str, Any] | None:
+    """The row's tuple decoded and typed, or ``None`` after a finding (a ``types`` one for bad JSON)."""
+    ident = _ident(table, row)
+    try:
+        value = _canonical_json(row["tuple_json"])
+    except (codec.CodecError, UnicodeEncodeError) as exc:
+        out.add("types", f"{ident} tuple is not canonical JSON: {exc}")
+        return None
+    if not isinstance(value, dict) or set(value) != set(TUPLE_FIELDS):
+        out.add("types", f"{ident} tuple does not have exactly the fields {sorted(TUPLE_FIELDS)}")
+        return None
+    try:
+        return codec.decode_object(value, TUPLE_FIELDS)
+    except codec.CodecError as exc:
+        out.add("types", f"{ident} tuple field invalid: {exc}")
+        return None
+
+
+def _check_tuple(
+    table: str,
+    relation: str,
+    row: Mapping[str, Any],
+    tup: Mapping[str, Any],
+    assignment: Mapping[str, Any] | None,
+    committed: int,
+    out: _Findings,
+) -> None:
+    ident = _ident(table, row)
+    if assignment is None:
+        out.add(relation, f"{ident} names assignment {row['assignment_id']}, which does not exist")
+        return
+    if (row["run_id"], row["epoch"]) != (assignment["run_id"], assignment["epoch"]):
+        out.add(relation, f"{ident} is not the run and epoch of its assignment")
+    if tup["assignment"] != row["assignment_id"] or tup["epoch"] != row["epoch"] or tup["epoch"] != assignment["epoch"]:
+        out.add(relation, f"{ident} tuple names another assignment or epoch")
+    cause = tuple_form_cause(tup)
+    if cause is not None:
+        out.add(relation, f"{ident} tuple is not a valid completion tuple ({cause})")
+    if row["outcome"] != tup["outcome"]:
+        out.add(relation, f"{ident} outcome differs from its tuple's")
+    if "evidence" in row and row["evidence"] != tup["evidence"]:
+        out.add(relation, f"{ident} evidence differs from its tuple's")
+    if row["final_position"] != tup["final"]:
+        out.add(relation, f"{ident} final differs from its tuple's")
+    if committed > row["final_position"]:
+        out.add(relation, f"{ident} final {row['final_position']} is below the committed position {committed}")
+    if tup["evidence"] in ("cancelled", "refused") and (committed or tup["final"]):
+        out.add(relation, f"{ident} is a never-started tuple with committed events or a final above 0")
+
+
+def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
+    """Every violated relation in the catalogue ``conn`` reads (read only), in a stable order."""
+    out = _Findings()
+    existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    missing = [t for t in CATALOGUE_TABLES if t not in existing]
+    if missing:
+        out.add("schema_tables", f"missing tables {missing}")
+        return out.items
+    data = {table: _rows(conn, table) for table in CATALOGUE_TABLES}
+    for table, rows in data.items():
+        _check_types(table, rows, out)
+    meta_rows = data["catalogue_meta"]
+    if out.items or len(meta_rows) != 1:
+        return out.items  # the later relations compare values; a mistyped one cannot be compared
+    cid, top = meta_rows[0]["catalogue_id"], meta_rows[0]["generation"]
+
+    _check_references(conn, data, out)
+    _check_generations(data, top, out)
+    nodes = {r["name"]: r for r in data["nodes"]}
+    _check_registrations(data, nodes, out)
+    jobs = {r["job_id"]: r for r in data["jobs"]}
+    runs = {r["run_id"]: r for r in data["runs"]}
+    by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_id: dict[str, dict[str, Any]] = {}
+    for a in data["assignments"]:
+        by_run[a["run_id"]].append(a)
+        by_id.setdefault(a["assignment_id"], a)
+    _check_assignments(data, cid, nodes, jobs, runs, by_run, out)
+    counts = _check_events(data, by_run, out)
+    _check_epochs(data, by_run, out)
+    _check_completions(data, by_id, counts, out)
+    _check_owners_and_pins(data, nodes, jobs, runs, by_run, out)
+    _check_bindings(data, by_id, out)
+    _check_causes(data, out)
+    return out.items
+
+
+def _check_references(conn: sqlite3.Connection, data: Mapping[str, list[dict[str, Any]]], out: _Findings) -> None:
+    try:
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    except sqlite3.OperationalError as exc:  # a parent key that is not unique cannot be matched at all
+        out.add("references", f"the foreign keys cannot be checked: {exc}")
+        violations = []
+    for table, rowid, parent, _fk in violations:
+        out.add("references", f"{table} row {rowid} names a missing {parent}")
+    keys = {(a["run_id"], a["epoch"]) for a in data["assignments"]}
+    for table in ("events", "event_cursors"):
+        for key in sorted({(r["run_id"], r["epoch"]) for r in data[table]} - keys):
+            out.add("references", f"{table} for run {key[0]} epoch {key[1]} has no assignment")
+    ids = {a["assignment_id"] for a in data["assignments"]}
+    for table in ("completion_pending", "verdicts", "command_bindings"):
+        for r in data[table]:
+            if r["assignment_id"] not in ids:
+                out.add("references", f"{_ident(table, r)} names a missing assignment {r['assignment_id']}")
+
+
+def _check_generations(data: Mapping[str, list[dict[str, Any]]], top: int, out: _Findings) -> None:
+    for table, column in _GENERATIONS.items():
+        for r in data[table]:
+            if r[column] > top:
+                out.add("generations", f"{_ident(table, r)} {column} {r[column]} is above the catalogue's {top}")
+
+
+def _check_registrations(data: Mapping[str, list[dict[str, Any]]], nodes: Mapping[str, Any], out: _Findings) -> None:
+    for installation, n in Counter(r["installation"] for r in data["nodes"]).items():
+        if n > 1:
+            out.add("registrations", f"installation {installation} is registered under {n} names")
+    known = {r["installation"] for r in data["nodes"]}
+    for r in data["connection_attempts"]:
+        if r["installation"] not in known:
+            out.add("registrations", f"a connection attempt of unregistered installation {r['installation']}")
+    for r in data["holds"]:
+        if r["installation"] is not None and r["installation"] not in known:
+            out.add("registrations", f"{_ident('holds', r)} names unregistered installation {r['installation']}")
+
+
+def _check_assignments(
+    data: Mapping[str, list[dict[str, Any]]],
+    cid: str,
+    nodes: Mapping[str, Any],
+    jobs: Mapping[str, Any],
+    runs: Mapping[str, Any],
+    by_run: Mapping[str, list[dict[str, Any]]],
+    out: _Findings,
+) -> None:
+    for aid, n in Counter(a["assignment_id"] for a in data["assignments"]).items():
+        if n > 1:
+            out.add("assignment_ids", f"assignment id {aid} appears {n} times")
+    for key, n in Counter((a["run_id"], a["epoch"]) for a in data["assignments"]).items():
+        if n > 1:
+            out.add("assignment_ids", f"run {key[0]} epoch {key[1]} has {n} assignments")
+    for a in data["assignments"]:
+        ident = _ident("assignments", a)
+        if a["catalogue_id"] != cid:
+            out.add("catalogue_id", f"{ident} is stamped with catalogue {a['catalogue_id']}")
+        if hashlib.sha256(a["payload"]).hexdigest() != a["payload_sha256"]:
+            out.add("payload_digests", f"{ident} payload does not match its digest")
+        node = nodes.get(a["node"])
+        if node is None:
+            out.add("registrations", f"{ident} is on unregistered node {a['node']}")
+        elif node["installation"] != a["installation"]:
+            out.add("registrations", f"{ident} installation is not node {a['node']}'s registered one")
+        elif node["registered_generation"] > a["issue_generation"]:
+            out.add("registrations", f"{ident} was issued before its node was registered")
+        job = jobs.get(a["job_id"])
+        if job is not None and job["submitted_generation"] > a["issue_generation"]:
+            out.add("generations", f"{ident} was issued before its job was submitted")
+    for job in data["jobs"]:
+        if hashlib.sha256(job["payload"]).hexdigest() != job["payload_sha256"]:
+            out.add("payload_digests", f"{_ident('jobs', job)} payload does not match its digest")
+
+
+def _check_events(
+    data: Mapping[str, list[dict[str, Any]]], by_run: Mapping[str, list[dict[str, Any]]], out: _Findings
+) -> dict[tuple[str, int], int]:
+    """Committed event count per (run, epoch); checks seqs, cursors and content."""
+    seqs: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for e in data["events"]:
+        seqs[(e["run_id"], e["epoch"])].append(e["seq"])
+        try:
+            _canonical_json(e["content"])
+        except (codec.CodecError, UnicodeEncodeError) as exc:
+            out.add("types", f"{_ident('events', e)} seq {e['seq']} content is not canonical JSON: {exc}")
+    cursors: dict[tuple[str, int], int] = {}
+    for c in data["event_cursors"]:
+        cursors[(c["run_id"], c["epoch"])] = c["cursor"]
+    counts: dict[tuple[str, int], int] = {}
+    for key in sorted(set(seqs) | set(cursors)):
+        found = sorted(seqs.get(key, []))
+        count = len(found)
+        counts[key] = count
+        if found != list(range(1, count + 1)):
+            out.add("event_seqs", f"run {key[0]} epoch {key[1]} committed seqs are not exactly 1..{count}: {found[:8]}")
+        if cursors.get(key, 0) != count:
+            out.add("event_cursors", f"run {key[0]} epoch {key[1]} cursor {cursors.get(key, 0)} but {count} events")
+    return counts
+
+
+def _check_epochs(
+    data: Mapping[str, list[dict[str, Any]]], by_run: Mapping[str, list[dict[str, Any]]], out: _Findings
+) -> None:
+    verdicts = {(v["run_id"], v["epoch"]): v for v in data["verdicts"]}
+    for run, items in by_run.items():
+        epochs = sorted(a["epoch"] for a in items)
+        if epochs != list(range(1, len(epochs) + 1)):
+            out.add("epoch_sequence", f"run {run} epochs are {epochs}, not 1..{len(epochs)}")
+            continue
+        by_epoch = {a["epoch"]: a for a in items}
+        for epoch in range(1, len(epochs)):
+            verdict = verdicts.get((run, epoch))
+            if verdict is None:
+                out.add("epoch_after_verdict", f"run {run} epoch {epoch} has a later epoch but no verdict")
+            elif verdict["outcome"] not in _EXIT_FAIL:
+                out.add("epoch_after_verdict", f"run {run} epoch {epoch} was {verdict['outcome']}, yet epoch {epoch + 1} exists")
+            elif by_epoch[epoch + 1]["issue_generation"] <= verdict["committed_generation"]:
+                out.add("epoch_after_verdict", f"run {run} epoch {epoch + 1} was issued before epoch {epoch}'s verdict")
+
+
+def _check_completions(
+    data: Mapping[str, list[dict[str, Any]]],
+    by_id: Mapping[str, dict[str, Any]],
+    counts: Mapping[tuple[str, int], int],
+    out: _Findings,
+) -> None:
+    pending: dict[str, dict[str, Any]] = {}
+    for row in data["completion_pending"]:
+        tup = _tuple_of("completion_pending", row, out)
+        if tup is not None:
+            pending[row["assignment_id"]] = tup
+            _check_tuple(
+                "completion_pending", "completion_pending_tuple", row, tup,
+                by_id.get(row["assignment_id"]), counts.get((row["run_id"], row["epoch"]), 0), out,
+            )
+    cursors = {(c["run_id"], c["epoch"]): c["cursor"] for c in data["event_cursors"]}
+    for row in data["verdicts"]:
+        tup = _tuple_of("verdicts", row, out)
+        if tup is None:
+            continue
+        key = (row["run_id"], row["epoch"])
+        count = counts.get(key, 0)
+        _check_tuple("verdicts", "verdict_tuple", row, tup, by_id.get(row["assignment_id"]), count, out)
+        if count != row["final_position"] or cursors.get(key, 0) != row["final_position"]:
+            out.add(
+                "verdict_history_final",
+                f"{_ident('verdicts', row)} final {row['final_position']} but {count} committed events"
+                f" and cursor {cursors.get(key, 0)}",
+            )
+        other = pending.get(row["assignment_id"])
+        if other is not None and other != tup:
+            out.add("verdict_tuple", f"{_ident('verdicts', row)} tuple differs from the assignment's pending tuple")
+        assignment = by_id.get(row["assignment_id"])
+        if assignment is not None and row["committed_generation"] <= assignment["issue_generation"]:
+            out.add("verdict_tuple", f"{_ident('verdicts', row)} was committed before its assignment was issued")
+
+
+def _check_owners_and_pins(
+    data: Mapping[str, list[dict[str, Any]]],
+    nodes: Mapping[str, Any],
+    jobs: Mapping[str, Any],
+    runs: Mapping[str, Any],
+    by_run: Mapping[str, list[dict[str, Any]]],
+    out: _Findings,
+) -> None:
+    for run_id, n in Counter(j["run_id"] for j in data["jobs"]).items():
+        if n > 1:
+            out.add("owners", f"run {run_id} is named by {n} jobs")
+    installations = {r["installation"]: r["name"] for r in data["nodes"]}
+    for job in data["jobs"]:
+        run = runs.get(job["run_id"])
+        if run is not None and run["owner_job"] is not None and run["owner_job"] != job["job_id"]:
+            out.add("owners", f"job {job['job_id']} names run {job['run_id']}, owned by job {run['owner_job']}")
+    for run in data["runs"]:
+        rid = run["run_id"]
+        owner = run["owner_job"]
+        if owner is not None:
+            job = jobs.get(owner)
+            if job is not None and job["run_id"] != rid:
+                out.add("owners", f"run {rid} is owned by job {owner}, which names run {job['run_id']}")
+        if (run["node"] is None) != (run["installation"] is None):
+            out.add("pins", f"run {rid} pins a node without an installation or the reverse")
+        elif run["node"] is not None:
+            node = nodes.get(run["node"])
+            if node is None or node["installation"] != run["installation"] or installations.get(run["installation"]) != run["node"]:
+                out.add("pins", f"run {rid} is pinned to a node and installation that are not registered together")
+        items = by_run.get(rid, [])
+        if not items:
+            continue
+        if owner is None:
+            out.add("owners", f"run {rid} has assignments but no owner")
+        for a in items:
+            if owner is not None and a["job_id"] != owner:
+                out.add("owners", f"{_ident('assignments', a)} is of job {a['job_id']}, not run {rid}'s owner {owner}")
+            if (a["node"], a["installation"]) != (run["node"], run["installation"]):
+                out.add("pins", f"{_ident('assignments', a)} is not on run {rid}'s pinned node and installation")
+        job = jobs.get(owner) if owner is not None else None
+        if job is not None and job["node"] is not None and job["node"] != run["node"]:
+            out.add("pins", f"run {rid} is pinned to {run['node']}, not its job's requested node {job['node']}")
+    for rid in sorted(set(by_run) - set(runs)):
+        out.add("references", f"assignments name run {rid}, which does not exist")
+
+
+def _check_bindings(data: Mapping[str, list[dict[str, Any]]], by_id: Mapping[str, dict[str, Any]], out: _Findings) -> None:
+    for b in data["command_bindings"]:
+        ident = _ident("command_bindings", b)
+        assignment = by_id.get(b["assignment_id"])
+        if assignment is not None and (assignment["run_id"], assignment["epoch"]) != (b["run_id"], b["epoch"]):
+            out.add("bindings", f"{ident} is not the run and epoch of assignment {b['assignment_id']}")
+        if not b["kind"]:
+            out.add("bindings", f"{ident} has no kind")
+        try:
+            codec.decode_arguments(b["arguments"].encode("utf-8"))
+        except (codec.CodecError, UnicodeEncodeError) as exc:
+            out.add("types", f"{ident} arguments are not canonical JSON arguments: {exc}")
+        if b["answer"] is not None and not b["answer"]:
+            out.add("bindings", f"{ident} has an empty answer")
+
+
+def _check_causes(data: Mapping[str, list[dict[str, Any]]], out: _Findings) -> None:
+    for h in data["holds"]:
+        if h["cause"] not in HOLD_CAUSES:
+            out.add("hold_cause", f"run {h['run_id']} is held for {h['cause']!r}, which is not a hold cause")
+        if not h["evidence"]:
+            out.add("hold_cause", f"run {h['run_id']} hold {h['cause']} has no evidence")
+    for s in data["stop"]:
+        causes = s["cause"].split(",")
+        bad = [c for c in causes if c not in STOP_CAUSES]
+        if bad or len(set(causes)) != len(causes):
+            out.add("stop_cause", f"the stop names {s['cause']!r}, not a list of distinct stop causes")
+        if not s["evidence"]:
+            out.add("stop_cause", "the stop has no evidence")
+
+
+def summarise(findings: Sequence[Finding], limit: int = 3) -> str:
+    """The refusal's one-line detail: the first findings, and how many more there are."""
+    shown = "; ".join(str(f) for f in findings[:limit])
+    more = len(findings) - limit
+    return shown + (f" (and {more} more)" if more > 0 else "")
+
+
+def inspect(
+    path: str | os.PathLike[str],
+    *,
+    migrations: Sequence[Migration] = MIGRATIONS,
+    connect: Callable[..., sqlite3.Connection] = sqlite3.connect,
+    copier: cls.Copier = cls._copy_file,
+    scratch_dir: str | os.PathLike[str] | None = None,
+) -> tuple[cls.Classification, list[Finding]]:
+    """Classify the catalogue at ``path`` (rows 2-5, 7-9), then check its relations (row 6), on one private copy.
+
+    The original, its ``-wal`` and its ``-shm`` are only ever read. Returns the classification (reason
+    ``catalogue_inconsistent`` when a relation fails) and every finding.
+    """
+    try:
+        with cls.private_copy(path, copier=copier, scratch_dir=scratch_dir) as copy:
+            first = cls.classify_copy(copy, migrations=migrations, connect=connect)
+            if not first.ok:
+                return first, []
+            try:
+                conn = connect(f"{copy.absolute().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=0.0)
+                try:
+                    conn.execute("PRAGMA query_only=ON")
+                    conn.execute("BEGIN")
+                    findings = check_consistency(conn)
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                refused = cls._driver_refusal(exc, "checking the private copy")
+                return cls.Classification(refused.reason, refused.detail), []
+            except OSError as exc:
+                return cls.Classification(cls.UNREADABLE, f"cannot read the private copy: {exc}"), []
+            if findings:
+                verdict = cls.Classification(
+                    INCONSISTENT, summarise(findings), first.catalogue_id, first.schema_version, first.generation
+                )
+                return verdict, findings
+            return first, []
+    except cls._Refused as refused:
+        return cls.Classification(refused.reason, refused.detail), []
+
+
+def classify_with_consistency(path: str | os.PathLike[str], **kwargs: Any) -> cls.Classification:
+    """:func:`inspect`'s classification alone: ``catalogue_inconsistent`` only for a file every earlier row passed."""
+    return inspect(path, **kwargs)[0]
