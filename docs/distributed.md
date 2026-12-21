@@ -125,8 +125,7 @@ write probe inside `BEGIN IMMEDIATE` that it always rolls back: nothing reaches 
 waits out the busy timeout behind another writer. An ordinary open also refuses
 a database without the `catalogue_meta` row, so a WAL file holding only other tables is not taken for a
 catalogue. Only `--init` sets WAL, on the fresh empty file: an ordinary open reads the journal mode and
-never repairs it. The start path's finer classification (D.3 rows 1-10) is separate work that runs before
-the first ordinary open. Connections are in autocommit mode and the caller runs explicit transactions.
+never repairs it. The start path's classification (below) runs before the first ordinary open. Connections are in autocommit mode and the caller runs explicit transactions.
 
 ### Tables
 
@@ -144,6 +143,32 @@ migration runs in its own `BEGIN IMMEDIATE` transaction together with its versio
 part-way is rolled back whole, the catalogue stays at the previous version with none of its changes, and
 the earlier migrations stay applied. A file at a version newer than the build knows is
 `catalogue_unsupported` and untouched.
+
+### Classifying a supplied file
+
+`ralphd.dist.store.classify` classifies the file an ordinary start was given, before any ordinary open,
+listener or admin socket exists. The caller holds the controller lock, so the file is quiescent. The
+classifier reads a **private copy** of the file and its `-wal` in an owner-only scratch directory it
+removes afterwards, opened read-only (`mode=ro`, `query_only`); it only reads the original. The
+catalogue, its `-wal` and its `-shm` stay byte for byte as they were (the `-shm` is never opened, the
+copy rebuilds its own wal-index from the copied `-wal`), and nothing is created beside them. The first
+matching reason wins:
+
+| Reason | Evidence |
+|---|---|
+| `catalogue_path_unsupported` | the path is relative, its final component is a symlink, the file has more than one hard link or is not a regular file, the path differs from its `realpath` (a symlinked or `..` directory), or the `-wal` is a symlink or hard-linked |
+| `catalogue_missing` | nothing at the path (an orphan `-wal` alone is the same) |
+| `catalogue_unreadable` | an I/O error reading the file or its `-wal`, or an I/O-class error from the driver |
+| `catalogue_empty` | zero length, or SQLite without the `catalogue_meta` table or its row |
+| `catalogue_corrupt` | not SQLite or a truncated header, a file shorter than its header's page count, a 32-byte-or-longer `-wal` that is not a WAL, a driver corruption error, invalid `catalogue_meta` (an id that is empty or not text, a version or generation that is not a non-negative integer, other than one row), or a failing `integrity_check` |
+| `catalogue_too_new` | a schema version above this build's newest migration, whether written in the main file or only in the `-wal` |
+| `catalogue_unsupported` | a journal mode (read from the file header) that is not WAL, or a schema older than the oldest migration |
+
+The version is read before the journal mode and before `integrity_check`, so a newer catalogue is
+`catalogue_too_new` even when its header says a journal mode this build does not use. A `-wal` shorter
+than its 32-byte header is a torn first write, which committed nothing, and is not corruption. A
+catalogue that passes is returned with its id, schema version and generation; the consistency check
+(`catalogue_inconsistent`) and the migrations are separate steps on the same copy.
 
 ## The protocol P
 
