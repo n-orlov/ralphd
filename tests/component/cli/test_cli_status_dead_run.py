@@ -1077,6 +1077,30 @@ _JOIN_ROWS = {
     "identical-streams-split-crlf-joins": dict(
         secrets=["A4m9q\nB7v2x"], out="\n" + _TWIN + "\r", err="\n" + _TWIN + "\r",
         leaks=("A4m9q", "B7v2x"), kept=("engine: boot checkpoint",)),
+    # Each stream opens on its OWN registered multiline credential and ends on
+    # its own checkpoint line with no final LF: in each plain join the
+    # checkpoint runs on into the other stream's credential, so one hunk holds
+    # both masks with the checkpoint, unchanged, between them -- the scrub kept
+    # it, so it is shown (verify's probe of d2c0a853d). The same rule's cases
+    # it did not list: single-line credentials, and CRLF line ends throughout.
+    "checkpoint-between-each-streams-own-credential": dict(
+        secrets=["Ga5k1\nHb6m2", "Jc7n3\nKd8p4"],
+        out="Ga5k1\nHb6m2\nengine: stdout checkpoint",
+        err="Jc7n3\nKd8p4\nengine: stderr checkpoint",
+        leaks=("Ga5k1", "Hb6m2", "Jc7n3", "Kd8p4"),
+        kept=("engine: stdout checkpoint", "engine: stderr checkpoint")),
+    "checkpoint-between-each-streams-own-single-line-credential": dict(
+        secrets=["Mx4Lq-Vt83-Rn27", "Wz6Pk-Hs51-Cd09"],
+        out="Mx4Lq-Vt83-Rn27\nengine: stdout checkpoint",
+        err="Wz6Pk-Hs51-Cd09\nengine: stderr checkpoint",
+        leaks=("Mx4Lq-Vt83-Rn27", "Wz6Pk-Hs51-Cd09"),
+        kept=("engine: stdout checkpoint", "engine: stderr checkpoint")),
+    "crlf-checkpoint-between-each-streams-own-credential": dict(
+        secrets=["Ga5k1\r\nHb6m2", "Jc7n3\r\nKd8p4"],
+        out="Ga5k1\r\nHb6m2\r\nengine: stdout checkpoint",
+        err="Jc7n3\r\nKd8p4\r\nengine: stderr checkpoint",
+        leaks=("Ga5k1", "Hb6m2", "Jc7n3", "Kd8p4"),
+        kept=("engine: stdout checkpoint", "engine: stderr checkpoint")),
     # A credential that shares its first and last character with the marker
     # that replaces it ([ ... ]) is hidden to its last line.
     "bracketed-multiline-credential": dict(
@@ -1194,7 +1218,9 @@ def test_startup_log_masked_spans_are_the_characters_a_scrub_replaced():
     scrub changed, so the text before and after a credential on its first and
     last line is not part of the span; a credential that shares its first or
     last character with the marker replacing it (`[` ... `]`) is covered whole;
-    and two credentials on one line are one span from the first to the last."""
+    and each marker is a span of its own, so the unchanged text between two
+    credentials -- on one line, or a whole line run on into the next
+    credential -- is in none."""
     def spans(text: str, *values: str) -> list[str]:
         scrubbed = text
         for value in values:
@@ -1205,7 +1231,14 @@ def test_startup_log_masked_spans_are_the_characters_a_scrub_replaced():
                  "  q7Zt4\n  W9xk2\n  m3Rv8") == ["  q7Zt4\n  W9xk2\n  m3Rv8"]
     assert spans('a [\n  "Tk41x"\n]\nb\n', '[\n  "Tk41x"\n]') == ['[\n  "Tk41x"\n]']
     assert spans("key Kd83-Qm27 and Zp51-Xw64 end\n", "Kd83-Qm27", "Zp51-Xw64") == [
-        "Kd83-Qm27 and Zp51-Xw64"]
+        "Kd83-Qm27", "Zp51-Xw64"]
+    assert spans("Ga5k1\nHb6m2\nengine: stdout checkpointJc7n3\nKd8p4\nend\n",
+                 "Ga5k1\nHb6m2", "Jc7n3\nKd8p4") == ["Ga5k1\nHb6m2", "Jc7n3\nKd8p4"]
+    # Where a kept piece occurs twice, the span covers every place the value
+    # could stand: here "ab" is kept between two values, and is found twice.
+    text = "X1ab\nabY2\n"
+    assert [text[a:b] for a, b, _ in _masked_spans(text, "[REDACTED:A]ab[REDACTED:B]\n")] == [
+        "X1ab\n", "\nabY2"]
     assert spans("a\nKd83-Qm27\nb\nc\nZp51-Xw64\nd\n", "Kd83-Qm27", "Zp51-Xw64") == [
         "Kd83-Qm27", "Zp51-Xw64"]
     assert _masked_spans("same\n", "same\n") == []
@@ -1267,3 +1300,29 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
             return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
         shown = _scrub_merged_streams(twin, twin, scrub=scrub)
         assert not [tok for tok in toks if tok in shown], (value, twin, shown)
+    # Each stream opens on its own value and ends on its own checkpoint line,
+    # with or without a final line break, in any line ends: no token survives,
+    # and both checkpoint lines are shown whole, however the joins run them on
+    # into the other stream's value.
+    for _ in range(1500):
+        values, streams = [], []
+        for name in ("stdout", "stderr"):
+            toks = [f"{rnd.choice('ABCDEFGH')}{rnd.randint(10, 99)}{rnd.choice('wxyz')}"
+                    for _ in range(rnd.randint(1, 3))]
+            eol = rnd.choice(["\n", "\r\n"])
+            value = eol.join(toks)
+            values.append((toks, value))
+            streams.append(rnd.choice(["", "engine: start" + eol]) + value + eol
+                           + f"engine: {name} checkpoint" + rnd.choice(["", eol]))
+        extra = {}
+        for _toks, value in values:
+            extra[value] = extra[value.replace("\r\n", "\n")] = "EXAMPLE"
+
+        def scrub(t: str) -> str:
+            return mask_values(scrub_text(t, extra=extra), {})
+        shown = _scrub_merged_streams(*streams, scrub=scrub)
+        assert not [tok for toks, _v in values for tok in toks if tok in shown], (
+            streams, shown)
+        lines = shown.splitlines()
+        assert "engine: stdout checkpoint" in lines, (streams, shown)
+        assert "engine: stderr checkpoint" in lines, (streams, shown)

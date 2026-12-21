@@ -3798,19 +3798,27 @@ _REDACTED_MARK_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
 
 def _masked_spans(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
     """The stretches of `text` that `scrubbed` (the same text, scrubbed) masked:
-    (start, end, scrubbed stretch) as character offsets into `text`, narrowed
-    from `_masked_hunks`' whole lines to the characters that differ -- so a
+    (start, end, marker) as character offsets into `text`, ONE per
+    `[REDACTED...]` marker of each of `_masked_hunks`' whole-line hunks -- so a
     line that merely shares a hunk's first line with a credential (stdout's last
-    line, no final line break, running on into one) is not part of the span.
+    line, no final line break, running on into one) is not part of a span, and
+    neither is the unchanged text BETWEEN two markers of one hunk (a checkpoint
+    line ending one credential's stream, run on into the other's): the scrub
+    kept it, so it is no part of what was masked (`_marker_spans`).
 
-    A mask replaces a value with a `[REDACTED...]` marker, so where the first
-    (or last) difference falls INSIDE a marker the span is snapped out to the
-    marker's whole stretch: a value that itself begins with `[` or ends with
-    `]` shares that character with the marker, and the shared character is
-    still part of the value."""
+    A hunk whose markers cannot be placed back on `text` that way (the scrub
+    re-spelled text beside a mask, as its JSON-escape layer may) falls back to
+    one span from its first to its last differing character, snapped out to
+    whole markers: a value that itself begins with `[` or ends with `]` shares
+    that character with the marker, and the shared character is still part of
+    the value."""
     spans = []
     for start, end, repl in _masked_hunks(text, scrubbed):
         old = text[start:end]
+        placed = _marker_spans(old, repl)
+        if placed is not None:
+            spans.extend((start + lo, start + hi, mark) for lo, hi, mark in placed)
+            continue
         top = min(len(old), len(repl))
         lead = 0
         while lead < top and old[lead] == repl[lead]:
@@ -3828,6 +3836,58 @@ def _masked_spans(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
         else:
             spans.append((start + lead, end - trail, repl))
     return spans
+
+
+def _marker_spans(old: str, repl: str) -> list[tuple[int, int, str]] | None:
+    """Where in `old` each `[REDACTED...]` marker of `repl` (`old` with some
+    values masked) stands: (start, end, marker) per marker, offsets into `old`.
+
+    `repl` is literal text the scrub kept, then a marker, then kept text, and so
+    on: `L0 M1 L1 ... Mk Lk`, and `old` is `L0 S1 L1 ... Sk Lk`, each `Si` the
+    non-empty value `Mi` replaced. `L0` is a prefix of `old`, `Lk` a suffix, and
+    each `Li` between is found in order -- but a kept piece can occur more than
+    once, so where a value stands is not always unique. Every placement is
+    covered: `Si` runs from the end of `L(i-1)` placed as EARLY as it can be to
+    the start of `Li` placed as LATE as it can be, so whichever placement the
+    scrub made, every character it masked is inside a span, and only the kept
+    text no placement can hold a value in is left out.
+
+    None when `repl` holds no marker or the kept pieces are not in `old` in
+    that order (the scrub changed more than the masked values)."""
+    marks = list(_REDACTED_MARK_RE.finditer(repl))
+    if not marks:
+        return None
+    kept = [repl[:marks[0].start()]]
+    kept += [repl[a.end():b.start()] for a, b in zip(marks, marks[1:])]
+    kept.append(repl[marks[-1].end():])
+    k = len(marks)
+    if not old.startswith(kept[0]):
+        return None
+    tail_at = len(old) - len(kept[k])
+    if not old.endswith(kept[k]):
+        return None
+    early = [0] * (k + 1)           # where each kept piece starts, placed early
+    pos = len(kept[0])
+    for i in range(1, k):
+        at = old.find(kept[i], pos + 1)
+        if at < 0:
+            return None
+        early[i] = at
+        pos = at + len(kept[i])
+    if tail_at < pos + 1:
+        return None
+    early[k] = tail_at
+    late = [0] * (k + 1)            # ... and placed late
+    late[k] = tail_at
+    end = tail_at
+    for i in range(k - 1, 0, -1):
+        at = old.rfind(kept[i], 0, end - 1)
+        if at < 0:
+            return None
+        late[i] = at
+        end = at
+    return [(early[i - 1] + len(kept[i - 1]), late[i], marks[i - 1].group(0))
+            for i in range(1, k + 1)]
 
 
 def _masked_hunks(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
