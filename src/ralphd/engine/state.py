@@ -4180,6 +4180,138 @@ def _depends_on_claimed_refusal(task_id: str, status: str) -> str:
         "reach a terminal status (or be skipped) on its own.")
 
 
+# PRD v0.43 A.6: a single resolver or steer `task-insert` that `supersedes`
+# exactly one `failed` or `petitioned` task takes over that task's dependents.
+# The engine names the re-pointed ids once the edit is accepted.
+DEPENDENTS_REPOINTED_EVENT = "task.dependents_repointed"
+REPLACEMENT_REPOINT_SOURCES = ("steer-replacement", "resolver-replacement")
+REPOINTABLE_DONOR_STATUSES: tuple[str, ...] = ("failed", "petitioned")
+
+
+def replacement_donor_id(data: dict, task: dict) -> str | None:
+    """The one task `task` (a task being inserted) supersedes, when it
+    supersedes exactly one and that task is `failed` or `petitioned` in
+    `data`; else `None` (nothing to re-point)."""
+    supersedes = task.get("supersedes")
+    if not isinstance(supersedes, list):
+        return None
+    ids = {str(s) for s in supersedes if s not in (None, "")}
+    if len(ids) != 1:
+        return None
+    donor_id = next(iter(ids))
+    donor = next((t for t in data.get("tasks") or []
+                  if isinstance(t, dict) and str(t.get("id")) == donor_id),
+                 None)
+    if donor is None or donor.get("status") not in REPOINTABLE_DONOR_STATUSES:
+        return None
+    return donor_id
+
+
+def repointed_depends_on(depends: list, donor_id: str,
+                         successor_id: str) -> list[str]:
+    """`depends` with `donor_id` swapped for `successor_id` (once)."""
+    out = [str(d) for d in depends if str(d) != donor_id]
+    if successor_id not in out:
+        out.append(successor_id)
+    return out
+
+
+def replacement_dependents(data: dict, donor_id: str) -> list[dict]:
+    """Every task of `data` whose `dependsOn` names `donor_id`, in plan order."""
+    return [t for t in data.get("tasks") or []
+            if isinstance(t, dict)
+            and donor_id in [str(d) for d in t.get("dependsOn") or []]]
+
+
+def replacement_repoint_errors(data: dict, task: dict, donor_id: str
+                               ) -> list[str]:
+    """Why re-pointing the dependents of `donor_id` onto `task` (the task
+    being inserted) must refuse the insert: a dependent the picker has
+    already claimed, a `dependsOn` cycle through `task`, or a dependency on
+    a later phase than the dependent's own. Empty means it may proceed.
+    Reads only."""
+    tasks = data.get("tasks") or []
+    successor_id = str(task.get("id"))
+    dependents = replacement_dependents(data, donor_id)
+    errors: list[str] = []
+    for dep in dependents:
+        if dep.get("status") in TASK_CLAIMED_STATUSES:
+            errors.append(
+                f"re-pointing {donor_id} onto {successor_id}: "
+                + _depends_on_claimed_refusal(str(dep.get("id")),
+                                              str(dep.get("status"))))
+    edges = {str(t.get("id")): [str(d) for d in t.get("dependsOn") or []]
+             for t in tasks if isinstance(t, dict)}
+    ancestors: set[str] = set()
+    stack = [str(d) for d in task.get("dependsOn") or []]
+    while stack:
+        node = stack.pop()
+        if node in ancestors:
+            continue
+        ancestors.add(node)
+        stack.extend(edges.get(node, []))
+    for dep in dependents:
+        if str(dep.get("id")) in ancestors:
+            errors.append(
+                f"re-pointing {donor_id} onto {successor_id} would make task "
+                f"{dep.get('id')} and {successor_id} depend on each other "
+                "(a dependsOn cycle)")
+    if plan_phase_ids(data):
+        requested = task.get("phase")
+        phase = (requested if requested in plan_phase_ids(data)
+                 else earliest_open_phase_id(data))
+        own = _phase_index(data, phase)
+        for dep in dependents:
+            dep_index = _phase_index(data, dep.get("phase") if isinstance(
+                dep.get("phase"), str) else None)
+            if own is not None and dep_index is not None and own > dep_index:
+                errors.append(
+                    f"re-pointing {donor_id} onto {successor_id}: task "
+                    f"{dep.get('id')} (phase {dep.get('phase')!r}) would "
+                    f"depend on a task in the later phase {phase!r}")
+    return errors
+
+
+def emit_replacement_repoints(run: "RunDir", successor_id: str,
+                              donor_id: str, changed: list[tuple[str, list,
+                              list]], *, source: str) -> None:
+    """The audit of an accepted re-point: one `task.dependency_repointed`
+    per dependent (`changed`: `(task id, old dependsOn, new dependsOn)`),
+    then `task.dependents_repointed` naming them all. Nothing when empty."""
+    for tid, old, new in changed:
+        run.emit(DEPENDENCY_REPOINTED_EVENT, taskId=tid,
+                 removed=sorted(set(old) - set(new)),
+                 added=sorted(set(new) - set(old)), dependsOn=list(new),
+                 reason=(f"task {successor_id} supersedes {donor_id} "
+                         f"and takes over its dependents"),
+                 source=source)
+    if changed:
+        run.emit(DEPENDENTS_REPOINTED_EVENT, successor=successor_id,
+                 superseded=donor_id, taskIds=[c[0] for c in changed],
+                 source=source)
+
+
+def apply_replacement_repoints(run: "RunDir", successor_id: str,
+                               donor_id: str, *, source: str) -> list[str]:
+    """After a steer `task-insert` of `successor_id` landed: swap `donor_id`
+    for it in every dependent's `dependsOn`, in one `tasks.json` write, and
+    emit the audit. Returns the re-pointed ids."""
+    data = run.read_tasks()
+    changed: list[tuple[str, list, list]] = []
+    for t in replacement_dependents(data, donor_id):
+        if t.get("status") in TASK_CLAIMED_STATUSES:
+            continue
+        old = [str(d) for d in t.get("dependsOn") or []]
+        new = repointed_depends_on(old, donor_id, successor_id)
+        t["dependsOn"] = new
+        changed.append((str(t.get("id")), old, new))
+    if changed:
+        run.write_tasks(data)
+        emit_replacement_repoints(run, successor_id, donor_id, changed,
+                                  source=source)
+    return [c[0] for c in changed]
+
+
 def steer_task_update(run: "RunDir", task_id: str, changes: dict,
                       vigilant: bool, *, justification: str | None = None
                       ) -> dict:

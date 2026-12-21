@@ -445,8 +445,11 @@ REFUSALS = {
     "c_skip_without_a_superseding_insert": (
         _edit(_insert(supersedes=()), _repoint(), _skip()),
         "supersedes"),
+    # A.6: a single successor takes over the dependents by itself (see
+    # test_resolver_replacement_repoint.py), so the refusal is pinned on a
+    # multi-successor edit, which is never re-pointed automatically.
     "d_dependent_not_repointed": (
-        _edit(_insert(), _skip()),
+        _edit(_insert(), _insert("004"), _skip()),
         "still depends on skipped task 001"),
     "d_dependent_repointed_to_nothing_that_supersedes": (
         _edit(_insert(), _repoint(deps=()), _skip()),

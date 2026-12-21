@@ -1528,6 +1528,16 @@ permanently stuck: either the ancestor resolves and the hold lifts, or it
 fails and the hold becomes an actionable doom -- with, where the refutation
 named work, a replacement task already carrying its dependents.
 
+A replacement the resolver or the steer hat inserts is the third such path
+(v0.43 A.6): an edit that inserts exactly one task that `supersedes` exactly
+one `failed` or `petitioned` task has the dependents of that task re-pointed
+onto the inserted task by the engine, before the edit is checked
+(`LoopSupervisor._repoint_resolver_replacement` for a resolver batch, once, as a
+whole; `SteerToolBroker.repoint_replacement` for one steer `task-insert`). The
+edit is refused as a whole when that would touch an `in-progress` or
+`validation-failed` dependent, close a cycle or add a later-phase edge; an edit
+inserting several tasks that supersede the same task is not re-pointed.
+
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 
 `petition_adjudications_recorded` (`petitions.record_confirmed_adjudications`)

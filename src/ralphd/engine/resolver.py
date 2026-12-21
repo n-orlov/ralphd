@@ -598,6 +598,24 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                                   for d in changes["dependsOn"])):
                     errors.append(f"{where}: dependsOn must be a list of "
                                   "task ids")
+                elif phases:
+                    # PRD v0.43 A.6: an edge the update ADDS may not run
+                    # forward onto a later phase (the gate keeps that phase
+                    # closed until this task's own phase passes).
+                    own = state._phase_index(tasks_doc, task.get("phase"))
+                    for edge in changes["dependsOn"]:
+                        if str(edge) in before.get(tid, []):
+                            continue
+                        other = by_id.get(str(edge))
+                        theirs = state._phase_index(
+                            tasks_doc, (other or {}).get("phase"))
+                        if (own is not None and theirs is not None
+                                and theirs > own):
+                            errors.append(
+                                f"{where}: task {tid} (phase "
+                                f"{task.get('phase')!r}) would depend on "
+                                f"task {edge} in the later phase "
+                                f"{other.get('phase')!r}")
             if any(e.startswith(where + ":") for e in errors):
                 continue
             for key, value in changes.items():

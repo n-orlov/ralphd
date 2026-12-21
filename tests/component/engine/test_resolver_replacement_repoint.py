@@ -1,0 +1,357 @@
+"""v0.43 A.6 re-pointing: a replacement takes over its predecessor's dependents.
+
+A resolver plan edit that inserts exactly one task superseding exactly one
+`failed` or `petitioned` task, or a single steer `task-insert` of that shape,
+is normalised before it is checked: every task whose `dependsOn` names the
+superseded task points at the inserted one. The refusals (a claimed dependent,
+a cycle, a later-phase edge) refuse the whole edit and leave `tasks.json`
+byte-identical; a multi-successor resolver insert is never re-pointed.
+
+Every node drives `_run_resolver`, the steer tool broker or the live steer
+iteration with fake hats: nothing sleeps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from ralphd.engine import hat_tools, scheduler, state
+from ralphd.engine.state import atomic_write_json
+from tests.component.engine.test_resolver_actions import (
+    _dispatch, _edit, _events, _insert, _repoint, _reply, _skip, _supervisor,
+    _task, _tasks)
+from tests.conftest import ScriptedRunner, attach_runner
+from tests.covers import covers
+
+pytestmark = covers("SPEC §4.6", reference=True)
+
+REPOINTED = "task.dependents_repointed"
+
+
+def _plan(donor_status: str, dependent_status: str = "pending",
+          extra: list[dict] | None = None) -> list[dict]:
+    """A dead donor 001, a dependent 002 that waits on it, a bystander 000."""
+    donor = _task("001", donor_status)
+    if donor_status == "failed":
+        donor.update(failureKind="validation_exhausted", validationAttempts=3)
+    return [_task("000", "validated"), donor,
+            _task("002", dependent_status, title="dependent",
+                  dependsOn=["001", "000"]), *(extra or [])]
+
+
+def _drive(sup, *edits):
+    attach_runner(sup, ScriptedRunner({"resolver": [_reply(e) for e in edits]}))
+    return _dispatch(sup)
+
+
+# -- the resolver: a single replacement is normalised ------------------------
+
+@pytest.mark.parametrize("status,ops", [
+    ("failed", lambda: [_insert()]),
+    ("failed", lambda: [_insert(), _skip()]),
+    ("petitioned", lambda: [_insert()]),
+])
+def test_a_single_resolver_replacement_takes_over_the_dependents(
+        tmp_path, status, ops):
+    sup = _supervisor(tmp_path, tasks=_plan(status))
+
+    assert _drive(sup, _edit(*ops())) == "edited"
+
+    by_id = _tasks(sup)
+    assert by_id["002"]["dependsOn"] == ["000", "003"]
+    assert by_id["002"]["status"] == "pending"
+    assert by_id["003"]["supersedes"] == ["001"]
+    [event] = _events(sup, REPOINTED)
+    assert (event["successor"], event["superseded"], event["taskIds"]) == (
+        "003", "001", ["002"])
+    assert event["source"] == "resolver-replacement"
+    # the edit is normalised once: the broker's per-insert path adds nothing
+    updates = [e for e in _events(sup, "steer.tool_call")
+               if e["op"] == "task-update"]
+    assert len(updates) == 1
+    [one] = [e for e in _events(sup, "task.dependency_repointed")]
+    assert one["taskId"] == "002" and one["added"] == ["003"]
+
+
+def test_an_edit_that_already_repoints_its_dependents_is_unchanged(tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+
+    assert _drive(sup, _edit(_insert(), _repoint("002", ("003", "000")),
+                             _skip())) == "edited"
+
+    assert _tasks(sup)["002"]["dependsOn"] == ["003", "000"]
+    assert _events(sup, REPOINTED) == []
+
+
+def test_the_normalised_edit_is_what_the_amendment_backing_check_sees(
+        tmp_path, monkeypatch):
+    from ralphd.engine import resolver as resolver_mod
+    seen: list[list[dict]] = []
+    original = resolver_mod.amendment_backing
+
+    def backing(edit, covering, tasks):
+        seen.append(json.loads(json.dumps(edit["operations"])))
+        return original(edit, covering, tasks)
+
+    monkeypatch.setattr(resolver_mod, "amendment_backing", backing)
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+
+    assert _drive(sup, _edit(_insert(), _skip())) == "edited"
+
+    assert seen, "the amendment-backing check ran"
+    for ops in seen:
+        updates = [op for op in ops if op["op"] == "task-update"]
+        assert [(u["taskId"], u["changes"]["dependsOn"]) for u in updates] == [
+            ("002", ["000", "003"])]
+
+
+REFUSED = {
+    "claimed_in_progress": (
+        lambda: _plan("failed", "in-progress"), [_insert()],
+        "dependsOn refused: task '002' is 'in-progress'"),
+    "claimed_validation_failed": (
+        lambda: _plan("failed", "validation-failed"), [_insert()],
+        "dependsOn refused: task '002' is 'validation-failed'"),
+    "cycle": (
+        lambda: _plan("failed"), [_insert(deps=("002",))],
+        "task 002 is on a dependsOn cycle"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED))
+def test_a_refused_repoint_refuses_the_whole_edit_and_changes_nothing(
+        tmp_path, name):
+    make, ops, needle = REFUSED[name]
+    sup = _supervisor(tmp_path, tasks=make(), contract_retry_max=1)
+    before = sup.run.tasks_file.read_bytes()
+    prints = {t["id"]: t.get("criteriaFingerprint")
+              for t in sup.run.read_tasks()["tasks"]}
+
+    assert _drive(sup, _edit(*ops)) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    assert {t["id"]: t.get("criteriaFingerprint")
+            for t in sup.run.read_tasks()["tasks"]} == prints
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert needle in errors, errors
+    assert _events(sup, REPOINTED) == []
+
+
+def test_a_repoint_onto_a_later_phase_refuses_the_whole_edit(tmp_path):
+    """The donor's phase has passed its gate, so the replacement lands in the
+    earliest open phase, later than the dependent's own phase."""
+    sup = _supervisor(tmp_path, tasks=_plan("failed"), contract_retry_max=1)
+    doc = sup.run.read_tasks()
+    for task in doc["tasks"]:
+        task["phase"] = "one"
+    doc["phases"] = [
+        {"id": "one", "title": "one", "reviewFocus": "", "gate": "passed",
+         "rounds": 0, "startHead": None, "records": []},
+        {"id": "two", "title": "two", "reviewFocus": "", "gate": "closed",
+         "rounds": 0, "startHead": None, "records": []}]
+    atomic_write_json(sup.run.tasks_file, doc)
+    before = sup.run.tasks_file.read_bytes()
+
+    assert _drive(sup, _edit(_insert())) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert "task 002" in errors and "later phase 'two'" in errors, errors
+
+
+# -- a multi-successor insert is never re-pointed ----------------------------
+
+def test_a_multi_successor_insert_over_a_skipped_donor_names_the_dependents(
+        tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"), contract_retry_max=0)
+    before = sup.run.tasks_file.read_bytes()
+
+    assert _drive(sup, _edit(_insert(), _insert("004"), _skip())) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert "task 002 still depends on skipped task 001" in errors, errors
+    assert _events(sup, REPOINTED) == []
+
+
+def test_a_multi_successor_insert_over_an_unskipped_donor_keeps_its_own_repoints(
+        tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+
+    assert _drive(sup, _edit(_insert(), _insert("004"),
+                             _repoint("002", ("004", "000")))) == "edited"
+
+    by_id = _tasks(sup)
+    assert by_id["002"]["dependsOn"] == ["004", "000"]
+    assert by_id["001"]["status"] == "failed"
+    assert _events(sup, REPOINTED) == []
+
+
+def test_a_multi_successor_insert_over_an_unskipped_donor_leaves_the_rest(
+        tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+
+    assert _drive(sup, _edit(_insert(), _insert("004"))) == "edited"
+
+    assert _tasks(sup)["002"]["dependsOn"] == ["001", "000"]
+    assert _events(sup, REPOINTED) == []
+
+
+# -- the steer hat's task-insert ---------------------------------------------
+
+def _broker(sup) -> hat_tools.SteerToolBroker:
+    return hat_tools.SteerToolBroker(
+        sup.run, carry_cure_criteria=sup._carry_cure_criteria,
+        repoint_replacement=True)
+
+
+def _steer_task(tid="003", **over) -> dict:
+    task = {"id": tid, "title": f"replacement {tid}",
+            "successCriteria": f"task {tid} delivers what 001 owed",
+            "supersedes": ["001"]}
+    task.update(over)
+    return task
+
+
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_a_steer_task_insert_takes_over_the_dependents(tmp_path, status):
+    sup = _supervisor(tmp_path, tasks=_plan(status))
+
+    record = _broker(sup).execute("task-insert", {"task": _steer_task()})
+
+    assert record["ok"] is True, record
+    assert _tasks(sup)["002"]["dependsOn"] == ["000", "003"]
+    [event] = _events(sup, REPOINTED)
+    assert (event["successor"], event["superseded"], event["taskIds"],
+            event["source"]) == ("003", "001", ["002"], "steer-replacement")
+
+
+STEER_REFUSED = {
+    "claimed": (lambda: _plan("failed", "in-progress"), {},
+                "dependsOn refused: task '002' is 'in-progress'"),
+    "claimed_validation_failed": (
+        lambda: _plan("failed", "validation-failed"), {},
+        "dependsOn refused: task '002' is 'validation-failed'"),
+    "cycle": (lambda: _plan("failed"), {"dependsOn": ["002"]},
+              "(a dependsOn cycle)"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(STEER_REFUSED))
+def test_a_refused_steer_repoint_inserts_nothing(tmp_path, name):
+    make, over, needle = STEER_REFUSED[name]
+    sup = _supervisor(tmp_path, tasks=make())
+    before = sup.run.tasks_file.read_bytes()
+
+    record = _broker(sup).execute("task-insert", {"task": _steer_task(**over)})
+
+    assert record["ok"] is False and needle in record["error"], record
+    assert sup.run.tasks_file.read_bytes() == before
+    assert _events(sup, REPOINTED) == []
+
+
+def test_a_steer_repoint_onto_a_later_phase_inserts_nothing(tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+    doc = sup.run.read_tasks()
+    for task in doc["tasks"]:
+        task["phase"] = "one"
+    doc["phases"] = [
+        {"id": p, "title": p, "reviewFocus": "", "gate": "closed",
+         "rounds": 0, "startHead": None, "records": []} for p in ("one", "two")]
+    atomic_write_json(sup.run.tasks_file, doc)
+    before = sup.run.tasks_file.read_bytes()
+
+    record = _broker(sup).execute(
+        "task-insert", {"task": _steer_task(phase="two")})
+
+    assert record["ok"] is False and "later phase 'two'" in record["error"]
+    assert sup.run.tasks_file.read_bytes() == before
+
+
+def test_a_steer_insert_superseding_two_tasks_repoints_nothing(tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed", extra=[
+        _task("003", "failed")]))
+
+    record = _broker(sup).execute(
+        "task-insert", {"task": _steer_task("004", supersedes=["001", "003"])})
+
+    assert record["ok"] is True
+    assert _tasks(sup)["002"]["dependsOn"] == ["001", "000"]
+    assert _events(sup, REPOINTED) == []
+
+
+def test_a_resolver_batch_is_not_normalised_again_by_the_broker(tmp_path):
+    """The resolver's staged broker is built without `repoint_replacement`."""
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+    plain = hat_tools.SteerToolBroker(sup.run)
+
+    assert plain.repoint_replacement is False
+    assert plain.execute("task-insert", {"task": _steer_task()})["ok"] is True
+    assert _tasks(sup)["002"]["dependsOn"] == ["001", "000"]
+
+
+@pytest.mark.asyncio
+async def test_a_real_steer_iteration_repoints_the_dependents(tmp_path):
+    """Through the live path: `_step_generic_hat("steer", ...)` builds the
+    broker the hat's spooled calls are served from."""
+    from ralphd.engine import transitions
+    from tests.component.engine.test_steer_hat_tools_live import (
+        _ThreadedAgent, _hat_that_calls_tools)
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+    sup.run.update_status(state="starting")
+    answers: list[dict] = []
+    agent = _ThreadedAgent(_hat_that_calls_tools(
+        [("task-insert", {"task": _steer_task()})], answers))
+    agent.sup = sup                            # type: ignore[attr-defined]
+    sup.runner = agent                         # type: ignore[assignment]
+    sup.run.add_steering("replace the failed task", "opReplace")
+    sup.iterations_used = 1
+
+    await sup._step_generic_hat(
+        "steer", transitions.successors("steer", vigilant=False))
+
+    assert [a["ok"] for a in answers] == [True], answers
+    assert _tasks(sup)["002"]["dependsOn"] == ["000", "003"]
+    assert [e["taskIds"] for e in _events(sup, REPOINTED)] == [["002"]]
+
+
+# -- the scheduler waits for the replacement ---------------------------------
+
+def test_the_scheduler_selects_the_dependent_only_after_the_replacement_validates(
+        tmp_path):
+    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+    assert _drive(sup, _edit(_insert(), _skip())) == "edited"
+
+    def pick() -> str | None:
+        chosen = scheduler.select_next_task(sup.run.read_tasks()["tasks"])
+        return chosen["id"] if chosen else None
+
+    assert pick() == "003"                      # the replacement first
+    for stage in ("in-progress", "awaiting-validation", "validation-failed"):
+        doc = sup.run.read_tasks()
+        next(t for t in doc["tasks"] if t["id"] == "003")["status"] = stage
+        sup.run.write_tasks(doc)
+        assert pick() != "002", stage
+    doc = sup.run.read_tasks()
+    next(t for t in doc["tasks"] if t["id"] == "003")["status"] = "validated"
+    sup.run.write_tasks(doc)
+    assert pick() == "002"
+
+
+def test_the_helper_names_only_failed_or_petitioned_donors():
+    data = {"tasks": [_task("001", "pending"), _task("002", "failed"),
+                      _task("003", "petitioned"), _task("004", "skipped")]}
+
+    def donor(*ids):
+        return state.replacement_donor_id(data, {"supersedes": list(ids)})
+
+    assert [donor("001"), donor("002"), donor("003"), donor("004"),
+            donor("002", "003"), donor()] == [
+        None, "002", "003", None, None, None]

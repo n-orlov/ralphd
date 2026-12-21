@@ -552,6 +552,10 @@ class LoopSupervisor:
         # PRD v0.43 A.4: `cure.criteria_carried` records a resolver edit's
         # normalisation produced, with the task dict they were appended to, until accepted.
         self._resolver_carried: list[tuple[dict, list[dict]]] = []
+        # PRD v0.43 A.6: the same memory for the dependents a resolver
+        # insert's normalisation re-pointed: (inserted task dict, donor id,
+        # [(dependent id, old dependsOn, new dependsOn)]).
+        self._resolver_repointed: list[tuple[dict, str, list]] = []
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -7509,7 +7513,8 @@ class LoopSupervisor:
             self.run, vigilant=bool(self.cfg.vigilant),
             steering=tuple(p.name for p in self.run.pending_steering()),
             notifier_url=self.cfg.notifier_url,
-            carry_cure_criteria=self._carry_cure_criteria)
+            carry_cure_criteria=self._carry_cure_criteria,
+            repoint_replacement=True)
         broker.place()
         self._steer_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
@@ -22037,6 +22042,7 @@ class LoopSupervisor:
         dispatching the hat."""
         ids = sorted(str(t) for t in task_ids)
         self._resolver_carried = []
+        self._resolver_repointed = []
         if self._resolver_budget_spent(ids):
             await self._escalate_dead_end(kind, ids, "budget")
             return None
@@ -22114,6 +22120,11 @@ class LoopSupervisor:
         for record in self._take_resolver_carried(plan_edit, summary["inserted"]):
             self.run.emit(state.CURE_CRITERIA_CARRIED_EVENT,
                           source=resolver_mod.ORIGIN, **record)
+        for successor, donor, changed in self._take_resolver_repointed(
+                plan_edit, summary["inserted"]):
+            state.emit_replacement_repoints(
+                self.run, successor, donor, changed,
+                source=state.REPLACEMENT_REPOINT_SOURCES[1])
         self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
                       action=transitions.RESOLVER_ACTION_PLAN_EDIT,
                       taskIds=list(ids), approach=self._approach,
@@ -22159,6 +22170,62 @@ class LoopSupervisor:
             records = self._carry_cure_criteria(op["task"])
             if records:
                 self._resolver_carried.append((op["task"], records))
+        self._repoint_resolver_replacement(plan_edit)
+
+    def _repoint_resolver_replacement(self, plan_edit: dict) -> None:
+        """PRD v0.43 A.6: when `plan_edit` inserts exactly one task that
+        `supersedes` exactly one `failed` or `petitioned` task, append one
+        `task-update` per dependent of that task, swapping it for the
+        inserted task, so the amendment-backing check, the lint and the
+        application all see the normalised edit. A dependent the edit
+        already updates `dependsOn` for is left as the resolver wrote it
+        (an edit that already re-points is unchanged); a second call adds
+        nothing. A re-point the lint must refuse (a claimed dependent, a
+        cycle, a later phase) is added all the same: the lint's own error
+        names the task. Several superseding inserts re-point nothing."""
+        ops = plan_edit.get("operations") or []
+        inserts = [op["task"] for op in ops
+                   if isinstance(op, dict) and op.get("op") == "task-insert"
+                   and isinstance(op.get("task"), dict)
+                   and op["task"].get("supersedes")]
+        if len(inserts) != 1:
+            return
+        new = inserts[0]
+        data = self.run.read_tasks()
+        donor = state.replacement_donor_id(data, new)
+        if donor is None or new.get("id") in (None, ""):
+            return
+        successor = str(new["id"])
+        explicit = {str(op.get("taskId")) for op in ops
+                    if isinstance(op, dict) and op.get("op") == "task-update"
+                    and isinstance(op.get("changes"), dict)
+                    and "dependsOn" in op["changes"]}
+        changed: list[tuple[str, list, list]] = []
+        for dep in state.replacement_dependents(data, donor):
+            tid = str(dep.get("id"))
+            if tid in explicit:
+                continue
+            old = [str(d) for d in dep.get("dependsOn") or []]
+            fresh = state.repointed_depends_on(old, donor, successor)
+            ops.append({"op": "task-update", "taskId": tid,
+                        "changes": {"dependsOn": fresh}})
+            changed.append((tid, old, fresh))
+        if changed:
+            plan_edit["operations"] = ops
+            self._resolver_repointed.append((new, donor, changed))
+
+    def _take_resolver_repointed(self, plan_edit: dict, inserted: list[str]
+                                 ) -> list[tuple[str, str, list]]:
+        """`(successor, donor, changed)` for the accepted `plan_edit`'s
+        re-pointed insert; the whole memory is dropped either way."""
+        kept, self._resolver_repointed = self._resolver_repointed, []
+        live = [op["task"] for op in plan_edit.get("operations") or []
+                if isinstance(op, dict) and op.get("op") == "task-insert"
+                and isinstance(op.get("task"), dict)
+                and str(op["task"].get("id")) in set(map(str, inserted))]
+        return [(str(task["id"]), donor, changed)
+                for task, donor, changed in kept
+                if any(task is t for t in live)]
 
     def _take_resolver_carried(self, plan_edit: dict,
                                inserted: list[str]) -> list[dict]:

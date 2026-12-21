@@ -558,6 +558,7 @@
     "tests/component/engine/test_repoll_backoff.py": 1.56,
     "tests/component/engine/test_resolver_actions.py": 5.16,
     "tests/component/engine/test_resolver_hat.py": 4.34,
+    "tests/component/engine/test_resolver_replacement_repoint.py": 3.0,
     "tests/component/engine/test_resume.py": 10.46,
     "tests/component/engine/test_resume_by_state.py": 25.66,
     "tests/component/engine/test_resume_state_event.py": 10.45,
@@ -1797,7 +1798,7 @@
     {
      "id": "component-06",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_status_rate_limit.py",
       "tests/component/cli/test_doctor_claude_code_runtime.py",
@@ -1815,7 +1816,8 @@
       "tests/component/judges/test_resume_after_incurable_rejection.py",
       "tests/component/judges/test_review_provisional_verdict.py",
       "tests/component/judges/test_verdict_gate.py",
-      "tests/component/judges/test_verify_notes.py"
+      "tests/component/judges/test_verify_notes.py",
+      "tests/component/engine/test_resolver_replacement_repoint.py"
      ],
      "nodes": [
       "tests/component/docs/test_jenkinsfile_gate_guard.py::test_a_build_wide_or_constant_lock_in_a_shard_closure_fails[build-wide-lock-around-every-shard-old0-new0]",

@@ -74,6 +74,14 @@ don't pass one separately — refused (with the applier's own diagnostic) when
 neither is given; the applier writes it into the task's own `notes`, the same
 way the worker's own escape does.
 
+**A replacement inherits dependents.** A `task-insert` whose `supersedes` names
+exactly one `failed` or `petitioned` task takes over that task's dependents in
+the same call: the engine swaps the superseded id for the inserted one in each
+dependent's `dependsOn`, and refuses the insert, naming the task, when a
+dependent is `in-progress` or `validation-failed`, the swap would make a cycle,
+or the inserted task sits in a later phase than a dependent. Nothing is
+re-pointed when the insert supersedes several tasks.
+
 **A cure inherits dependents.** The
 engine already does this move automatically the moment its own review cure
 pass appends a cure task for a finding whose evidence names a `failed`
