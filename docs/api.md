@@ -1570,7 +1570,7 @@ own strict gate. The engine runs it in the workspace as the agent user once a
 granted cure pass's cure tasks and replacements have settled and before the
 confirmation review is dispatched. Until it ends, the pass's reopened tasks, every
 sweep task, a phase review and the confirmation review are held. A cure left
-`failed` with no replacement makes it run once only held work is left. The run emits `pre_review_gate.passed` or
+`failed` with no replacement never settles: no gate runs past it and no confirmation is dispatched; the pass parks until the plan is repaired. The run emits `pre_review_gate.passed` or
 `pre_review_gate.failed` with the exit status, and `status.json`'s
 `preReviewGate` records each pass's episode.
 

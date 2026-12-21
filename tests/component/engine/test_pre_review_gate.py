@@ -10,9 +10,10 @@ retake are not waited for). The episode runs at the top of a `_step_worker`
 pass, ahead of the phase dispatch and of task selection. While its record is
 open, what the pass reopened (a sweep, a retake), every sweep task, a phase
 review and the confirmation review are held -- also while the gate is still
-not due; a cure left `failed` with nothing to replace it makes the gate run
-once only held work is left or the worker loop leaves for review. It is no
-iteration and no cure pass.
+not due. A cure left `failed` with nothing to replace it never settles: the
+pass runs no gate and dispatches no confirmation or held work, and parks like
+an unreachable plan until the plan is repaired. It is no iteration and no cure
+pass.
 
 Everything runs through the real `LoopSupervisor` with fake hats, an injected
 command runner (`_gate_runner`) and no sleeps.
@@ -789,21 +790,30 @@ def test_a_phase_review_waits_while_an_exhausted_cure_is_replaced_and_settles(
     assert w.gates()["a1-one-1"]["state"] == "passed"
 
 
-@pytest.mark.parametrize("scope", ["final", "phase"])
-@pytest.mark.parametrize("failure", ["requirement-unmet",
-                                     "validation-exhausted-already-handled"])
-def test_a_cure_left_failed_still_runs_the_gate_before_the_confirmation(
-        tmp_path, scope, failure):
-    """A cure that ends `failed` with nothing left to replace it never
-    settles, so nothing would ever make the gate due: the confirmation (the
-    phase review, or the final review the worker loop leaves for) is held
-    until the gate has run, and the gate then runs (forced) -- before the
-    review, never skipped and never waited for forever."""
+class _Parked(Exception):
+    """Raised by the stubbed park wait: the run reached `awaiting_input`."""
+
+
+def _park_recorder(w) -> dict:
+    snapshot: dict = {}
+
+    async def parked():
+        snapshot.update(w.sup.run.read_status())
+        raise _Parked()
+
+    w.sup._park_until_resumed = parked
+    return snapshot
+
+
+def _stuck_world(tmp_path, scope, failure, **cfg):
+    """A real granted pass of `scope` whose only cure ended `failed` with
+    nothing to replace it."""
     phase = {"phase": "one"} if scope == "phase" else {}
     tasks = [_done("001", **phase)]
     if scope == "phase":
         tasks.append(_phase_two_task())
-    w = World(tmp_path, tasks, phased=scope == "phase")
+    w = World(tmp_path, tasks, phased=scope == "phase",
+              peer_verdict_gate=scope == "peer", **cfg)
     _take_pass(w, scope, _cure_finding("requirement A"))
     (entry,) = w.gates().values()
     (cure,) = entry["cureTaskIds"]
@@ -816,21 +826,101 @@ def test_a_cure_left_failed_still_runs_the_gate_before_the_confirmation(
                     failureKind="validation-exhausted")
         w.sup.run.emit("dead_end.detected", kind="validation_exhausted",
                        taskIds=[cure], approach=1)
+    return w, cure
 
-    outcome = w.run()
 
-    if scope == "phase":
-        assert w.trace[:3] == ["gate", "phase-review", "work:002"], w.trace
-    else:
-        # the worker exit runs the gate and re-reads the plan; the next
-        # pass, with the episode ended, leaves for the confirmation review
-        assert w.trace == ["gate"]
-        assert outcome == ("advance", "worker", "no_verdict_yet")
-        assert w.run()[:2] == ("advance", "review")
-        assert w.trace == ["gate"], "one episode, not two"
+@pytest.mark.parametrize("scope", ["final", "peer", "phase"])
+@pytest.mark.parametrize("failure", ["requirement-unmet",
+                                     "validation-exhausted-already-handled"])
+def test_a_cure_left_failed_runs_no_gate_and_dispatches_no_confirmation(
+        tmp_path, scope, failure):
+    """A cure that ends `failed` with nothing left to replace it never
+    settles. The pass exits without running the gate and without dispatching
+    the confirmation (the phase review, or the final review the worker loop
+    leaves for) or the later phase's work: it parks like an unreachable plan,
+    naming the cure, and its record stays open."""
+    w, cure = _stuck_world(tmp_path, scope, failure)
+    snapshot = _park_recorder(w)
+
+    with pytest.raises(_Parked):
+        w.run()
+
+    assert w.trace == [], w.trace
+    assert w.gate.calls == []
+    assert w.events("pre_review_gate.passed") == []
+    assert w.events("pre_review_gate.failed") == []
     (entry,) = w.gates().values()
-    assert entry["state"] == "passed"
-    assert _only(w.events("pre_review_gate.passed"))["exitStatus"] == 0
+    assert entry["state"] == "pending"
+    question = snapshot["inputQuestion"]
+    assert snapshot["state"] == "awaiting_input"
+    assert (question["kind"], question["tasks"]) == ("dead_end", [cure])
+    assert question["deadEndKind"] == (
+        "validation_exhausted" if failure != "requirement-unmet"
+        else "unreachable")
+
+
+@pytest.mark.parametrize("scope", ["final", "phase"])
+@pytest.mark.parametrize("vigilant", [False, True])
+def test_an_accepted_replacement_of_a_failed_cure_permits_the_gate_once_it_settles(
+        tmp_path, scope, vigilant):
+    """The pass that was parked on its failed cure is repaired with a
+    replacement: the gate waits for the replacement to be validated (when
+    vigilant) or completed, runs, and only then does the confirmation go."""
+    w, cure = _stuck_world(tmp_path, scope, "requirement-unmet",
+                           vigilant=vigilant)
+    _park_recorder(w)
+    with pytest.raises(_Parked):
+        w.run()
+    assert w.trace == []
+    doc = w.sup.run.read_tasks()
+    doc["tasks"].append({
+        "id": "repl", "title": "the replacement", "status": "pending",
+        "successCriteria": "repl holds", "dependsOn": [],
+        "supersedes": [cure],
+        **({"phase": "one"} if scope == "phase" else {})})
+    w.sup.run.write_tasks(doc)
+
+    async def unparked():
+        return 0.0
+    w.sup._park_until_resumed = unparked
+    w.sup._pause.set()
+
+    w.run()
+
+    settle = w.trace.index("verify:repl" if vigilant else "work:repl")
+    assert w.trace.index("gate") == settle + 1, w.trace
+    assert w.trace.count("gate") == 1
+    if scope == "phase":
+        assert w.trace[settle + 2] == "phase-review"
+    assert w.gates()["a1-" + ("one" if scope == "phase" else "final") + "-1"][
+        "state"] == "passed"
+
+
+def test_a_replacement_that_itself_failed_leaves_the_pass_parked_without_a_gate(
+        tmp_path):
+    w, cure = _stuck_world(tmp_path, "final", "requirement-unmet")
+    doc = w.sup.run.read_tasks()
+    doc["tasks"].append({
+        "id": "repl", "title": "the replacement", "status": "failed",
+        "failureKind": "requirement-unmet", "successCriteria": "repl holds",
+        "dependsOn": [], "supersedes": [cure]})
+    w.sup.run.write_tasks(doc)
+    snapshot = _park_recorder(w)
+
+    with pytest.raises(_Parked):
+        w.run()
+
+    assert w.trace == [] and w.gate.calls == []
+    assert snapshot["inputQuestion"]["tasks"] == ["repl"]
+
+
+def test_a_failed_cure_with_the_key_unset_parks_nothing_and_runs_no_gate(
+        tmp_path):
+    w, cure = _stuck_world(tmp_path, "final", "requirement-unmet")
+    w.sup.cfg.pre_review_gate_cmd = None
+
+    assert w.sup._pre_review_gate_stuck_ids() == []
+    assert w.sup._park_pre_review_gate_stuck() is False
 
 
 @pytest.mark.parametrize("scope", ["final", "peer", "phase"])
@@ -913,20 +1003,25 @@ def _two_cure_final_pass(w):
     return first, second, retake
 
 
-def test_when_only_held_work_is_left_and_no_cure_can_move_the_gate_runs(
+def test_when_only_held_work_is_left_and_a_cure_cannot_move_no_gate_runs(
         tmp_path):
     """The first cure is done, the second ended `failed` with nothing to
     replace it, and the retake the first one reopened is the only task left:
-    the hold may not starve it, so the gate runs and then the retake."""
+    the gate is not run past the failed cure and the retake stays held, so
+    the pass parks instead of releasing it."""
     w = World(tmp_path, [_done("001")])
     first, second, retake = _two_cure_final_pass(w)
     _set_status(w, first, status="completed")
     _set_status(w, second, status="failed", failureKind="requirement-unmet")
+    snapshot = _park_recorder(w)
 
-    w.run()
+    with pytest.raises(_Parked):
+        w.run()
 
-    assert w.trace[:2] == ["gate", f"work:{retake}"], w.trace
-    assert _only(w.events("pre_review_gate.passed"))["passId"] == "a1-final-1"
+    assert w.trace == [], w.trace
+    assert w.tasks()[retake]["status"] == "pending"
+    assert w.gates()["a1-final-1"]["state"] == "pending"
+    assert snapshot["inputQuestion"]["tasks"] == [second]
 
 
 def test_a_deferred_cure_can_still_move_so_the_hold_does_not_force_the_gate(
