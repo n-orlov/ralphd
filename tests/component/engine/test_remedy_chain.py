@@ -250,3 +250,66 @@ def test_an_eleven_item_chain_reopens_the_sweep_once_and_every_cure_carries_the_
                 if e.get("type") == "cure.sweep_reopened"]
     assert len(reopened) == 1
     assert reopened[0]["cureTaskIds"] == [c["id"] for c in cures]
+
+
+def test_each_donor_s_dependents_reach_the_last_cure_of_its_own_chain(
+        tmp_path):
+    # Two petitions refuted in one verdict, on different phases, the first
+    # remedy's preamble naming the OTHER donor: each donor's dependents must
+    # still reach the last cure of that donor's own chain, never the chain
+    # whose prose happened to mention it.
+    phases = [{"id": p, "title": p, "reviewFocus": "", "gate": "closed",
+               "rounds": 0, "startHead": None, "records": []}
+              for p in ("one", "two")]
+    other = "Task 101: thing 101"
+    sup = _setup(
+        tmp_path,
+        [_task("101", "one", "petitioned"),
+         _task("102", "one", dependsOn=["101"]),
+         _task("201", "two", "petitioned"),
+         _task("202", "two", dependsOn=["201"])], phases=phases)
+    _file(sup, other)
+    _file(sup, OBLIGATION)
+    naming = (f"Unlike task 201, this one is reachable. Done when:\n"
+              f"{_marked(_items(6))}")
+    _verdict(sup, [_refute(other, naming),
+                   _refute(OBLIGATION, _remedy(_items(6)))])
+    cures = _cures(sup.run)
+    one = [c for c in cures if c["remedyFor"] == other]
+    two = [c for c in cures if c["remedyFor"] == OBLIGATION]
+    assert len(one) == 2 and len(two) == 2
+    assert {c["phase"] for c in one} == {"one"}
+    assert {c["phase"] for c in two} == {"two"}
+    by_id = _by_id(sup.run)
+    assert by_id["102"]["dependsOn"] == [one[-1]["id"]]
+    assert by_id["202"]["dependsOn"] == [two[-1]["id"]]
+    repointed = {e["taskId"]: e["added"] for e in _events(sup.run)
+                 if e.get("type") == "task.dependency_repointed"}
+    assert repointed == {"102": [one[-1]["id"]], "202": [two[-1]["id"]]}
+
+
+def test_chain_keys_on_a_reviewer_finding_chain_nothing(tmp_path):
+    # `chain_part`/`chain_parts` are engine-owned remedy metadata. A
+    # reviewer's findings sidecar carrying them is an ordinary cure pass:
+    # its cures are not chained or titled as parts, and a failed task the
+    # first finding names hands its dependents to that finding's cure.
+    from ralphd.engine import findings
+
+    sup = _setup(tmp_path, [_task("811", status="failed"),
+                            _task("812", dependsOn=["811"])])
+    items = [
+        {"severity": "blocking", "curable": True, "clause": "first defect",
+         "evidence": "task 811 left it broken", "cured_when": "it works",
+         "chain_part": 1, "chain_parts": 2},
+        {"severity": "blocking", "curable": True, "clause": "second defect",
+         "evidence": "unrelated", "cured_when": "it also works",
+         "chain_part": 2, "chain_parts": 2},
+    ]
+    findings.write_findings_json(sup.run.findings_json_file, items)
+    inserted = sup._take_cure_pass(1)
+    assert len(inserted) == 2
+    by_id = _by_id(sup.run)
+    first, second = (by_id[i] for i in inserted)
+    assert "(part" not in first["title"] and "(part" not in second["title"]
+    assert first["id"] not in (second.get("dependsOn") or [])
+    assert by_id["812"]["dependsOn"] == [first["id"]]

@@ -2857,10 +2857,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     engine-filed obligation (`task_petition_obligation`) fuzzy-matching
     this one -- i.e. the task this very refutation just failed -- its id
     is appended to `evidence` as `"(petition REFUTED for task <id>)"`.
-    That suffix is load-bearing, not decoration: it is what makes
-    `insert_cure_tasks`' existing whole-word `_failed_task_ids_named_in`
-    scan recognise the dead task and hand every one of its dependents to
-    the remedy task.
+    The same id is carried as `petitioned_task_id`, and that key -- not
+    the suffix -- is what `insert_cure_tasks` redirects on (PRD v0.43
+    A.6): on the engine's own remedy pass it hands the dependents of that
+    donor, and of no other task the preamble happens to name, to the
+    remedy task (to the LAST part of a chain). The suffix stays as context
+    in the cure task's `description`.
 
     `cured_when` is the marker's own clause split of the text AFTER it,
     joined verbatim -- never truncated here, because gate 7 above already

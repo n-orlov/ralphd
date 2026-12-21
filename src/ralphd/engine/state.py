@@ -7681,7 +7681,12 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     # clause bound arrives as consecutive findings carrying `chain_part`/
     # `chain_parts` (`petitions.refuted_remedy_cure_findings`). Each part's
     # cure task depends on the one built just before it; the lineage is
-    # recorded under every cure task's own phase.
+    # recorded under every cure task's own phase. Those keys are ENGINE-
+    # owned: they are honoured only on the engine's own remedy insertion
+    # (`pass_kind="remedy"`, whose findings `refuted_remedy_cure_findings`
+    # builds from scratch), never on a reviewer's or a peer gate's finding,
+    # where the findings reader already names them as ignored keys.
+    engine_remedy_pass = pass_kind == "remedy"
     previous_cure_id: str | None = None
     cure_phases: dict = {}
     for index, finding in enumerate(blocking, start=1):
@@ -7690,7 +7695,10 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         cure_task_id = new_task["id"]
         chain_part = finding.get("chain_part")
         chain_parts = finding.get("chain_parts")
-        in_chain = (isinstance(chain_part, int) and isinstance(chain_parts, int)
+        in_chain = (engine_remedy_pass
+                    and isinstance(chain_part, int)
+                    and isinstance(chain_parts, int)
+                    and not isinstance(chain_part, bool)
                     and chain_parts > 1 and 1 <= chain_part <= chain_parts)
         if in_chain:
             new_task["title"] = (
@@ -7774,16 +7782,35 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         # it off (only REJECTED edges emit). Scanning `evidence` alone costs
         # defect 4 nothing: it plants the one id it wants re-pointed there
         # itself, as `"(petition REFUTED for task <id>)"`, under the same
-        # obligation match that failed the task in the first place.
+        # obligation match that failed the task in the first place. Since
+        # PRD v0.43 A.6 the engine's own remedy pass goes one step further
+        # and reads no prose at all (see just below).
         scan_keys = (("evidence",) if finding.get("remedy_for")
                      else ("clause", "evidence"))
+        if engine_remedy_pass:
+            # PRD v0.43 A.6: the engine's own remedy insertion knows its
+            # donor -- the `failed` task whose filed obligation the
+            # refutation matched (`petitioned_task_id`) -- so it redirects
+            # THAT task's dependents and no other's. Scanning the preamble
+            # would hand a different donor's dependents to this remedy
+            # whenever the judge's prose names that task, which in a
+            # verdict refuting two petitions sends them to the wrong chain.
+            # No matched donor, no redirect.
+            donor = finding.get("petitioned_task_id")
+            redirect_ids = [
+                t.get("id") for t in tasks
+                if isinstance(t, dict) and isinstance(donor, str)
+                and t.get("id") == donor and t.get("status") == "failed"]
+        else:
+            redirect_ids = _failed_task_ids_named_in(
+                " ".join(str(finding.get(key) or "")
+                         for key in scan_keys), tasks)
         # A chain redirects ONCE, onto its last part: the first part (and
         # any between) must not take the dependents, or they would run
         # after part 1 alone.
-        for failed_id in ([] if in_chain and chain_part < chain_parts
-                          else _failed_task_ids_named_in(
-                " ".join(str(finding.get(key) or "")
-                         for key in scan_keys), tasks)):
+        if in_chain and chain_part < chain_parts:
+            redirect_ids = []
+        for failed_id in redirect_ids:
             _repoint_dependents_onto_cure_task(
                 run, tasks, failed_id, cure_task_id)
 

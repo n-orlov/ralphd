@@ -1441,8 +1441,12 @@ tasks, each depending on the one before it, each titled `(part i of n)`
 and keeping `remedyFor`, the petitioned task's phase and a lineage entry
 under that phase (remedies of different phases in one verdict record one
 entry per phase); the petitioned task's dependents are re-pointed once,
-onto the last part, and sweep and freeze edges attach to every part as for
-any cure pass. A
+onto the last part of its own chain, and sweep and freeze edges attach to
+every part as for any cure pass. The re-point follows the donor the
+refutation matched (`petitioned_task_id`), never task ids the remedy's
+prose happens to name, and `chain_part`/`chain_parts` count only on this
+engine-built remedy insertion: on a reviewer's or a peer gate's finding
+they are ignored keys and chain nothing. A
 remedy with no marker, or whose PROSE criteria past the marker overrun that
 bound, is refused on the review contract ladder by name
 (`transitions.review_remedy_errors`, the exact sibling of `review_cured_
