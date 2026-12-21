@@ -96,6 +96,7 @@ import os
 import re
 import secrets
 from dataclasses import dataclass
+from typing import NamedTuple
 from pathlib import Path
 
 # Task 013 (requirement E.3/E.4, #212): the one logger this module ever
@@ -2574,38 +2575,96 @@ _REMEDY_MAX_CLAUSES = 5
 _REMEDY_MARKER_RE = re.compile(r"(?i)\b(?:done|cured)\s+when\s*:")
 
 
-def remedy_marker_fold(remedy: str) -> "tuple[str, list[str]] | None":
-    """PRD v0.28 requirement C.1 (#276): split a REFUTED remedy's text at
-    its first case-insensitive `Done when:`/`Cured when:` marker
-    (`_REMEDY_MARKER_RE`). Returns `None` when `remedy` carries no such
-    marker at all -- the shape `transitions.review_remedy_errors` refuses
-    on the contract ladder rather than this function silently falling
-    back to folding the whole remedy, which is the exact defect (#276)
-    this task closes: review writes evidence first and criteria last, so
-    folding the whole text let the preamble crowd the actual criteria out
-    of a bounded `cured_when`.
+# PRD v0.43 A.6 (#351): ONE parser decides what a clause is in the text after
+# a remedy's done-list marker. A line is a MARKED item when it opens with a
+# decimal number plus `.` or `)`, or a `-`/`*` bullet, followed by whitespace
+# (or by nothing at all, which is an EMPTY marked item). The `(?:\s|$)` after
+# the marker keeps `1.5x`, `-5 degrees` and `*args` out of it.
+_MARKED_ITEM_RE = re.compile(r"^(?:\d+[.)]|[-*])(?:\s+(?P<content>.*))?$")
 
-    Otherwise returns `(preamble, clauses)`: `preamble` is the text BEFORE
-    the marker, stripped -- the only text that may ever reach the cure
-    task's `description`; `clauses` is the marker's own clause split
-    (`_REMEDY_CLAUSE_SPLIT_RE`) of the text AFTER it, blanks dropped.
-    Deliberately UNBOUNDED here -- the `_REMEDY_MAX_CLAUSES` bound is a
-    caller's question, never this function's: `refuted_remedy_cure_
-    findings` only ever uses the result once its own gate has confirmed
-    `clauses` is non-empty and within the bound, and `transitions.review_
-    remedy_errors` is that bound's own refusal gate, needing the raw
-    count to report it.
-    """
+
+class ParsedClauses(NamedTuple):
+    """`parse_remedy_clauses`' answer: the `clauses`, whether they came from a
+    `marked` list, and whether that list carried an `empty_item` (a marker
+    with no content -- refused by `transitions._remedy_item_errors`; `clauses`
+    is `[]` then, so no caller can fold half a list)."""
+    clauses: list
+    marked: bool
+    empty_item: bool
+
+
+def parse_remedy_clauses(text: str) -> ParsedClauses:
+    """PRD v0.43 A.6 requirement 2: the clauses of `text`, the criteria after
+    a remedy's `Done when:`/`Cured when:` marker.
+
+    The text is a marked list when EVERY non-blank line opens with a marker
+    (`_MARKED_ITEM_RE`); it then has one clause per line, markers stripped,
+    each item's content (internal punctuation included) and the list's order
+    kept. One marked line with no content makes the whole list an
+    `empty_item` and yields no clauses. Anything else -- including a mix of
+    prose and list lines -- is split by the prose parser
+    (`_REMEDY_CLAUSE_SPLIT_RE`), blanks dropped. Blank or non-`str` text has
+    no clauses. Never bounded here: `_REMEDY_MAX_CLAUSES` is a caller's
+    question."""
+    if not isinstance(text, str) or not text.strip():
+        return ParsedClauses([], False, False)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    matches = [_MARKED_ITEM_RE.match(ln) for ln in lines]
+    if all(matches):
+        contents = [(m.group("content") or "").strip() for m in matches]
+        if not all(contents):
+            return ParsedClauses([], True, True)
+        return ParsedClauses(contents, True, False)
+    return ParsedClauses(
+        [c.strip() for c in _REMEDY_CLAUSE_SPLIT_RE.split(text) if c.strip()],
+        False, False)
+
+
+def marked_list_clauses(text: str) -> "list[str] | None":
+    """The clauses of `text` when it is a well-formed marked list, else
+    `None` (prose, blank, or a list with an empty item): the question the
+    cure criteria repair and the cured_when bound ask of a criterion."""
+    parsed = parse_remedy_clauses(text)
+    return parsed.clauses if parsed.marked and not parsed.empty_item else None
+
+
+def remedy_cured_when(clauses: list, marked: bool) -> str:
+    """The `cured_when` a remedy's `clauses` fold to: a marked list is kept as
+    a marked list (`1. ...` per line), so every consumer that re-parses it
+    through `parse_remedy_clauses` counts the same items; prose clauses are
+    joined with `; ` as before."""
+    if marked:
+        return "\n".join(f"{i}. {c}" for i, c in enumerate(clauses, 1))
+    return "; ".join(clauses)
+
+
+def remedy_marker_parse(remedy: str) -> "tuple[str, ParsedClauses] | None":
+    """PRD v0.28 requirement C.1 (#276) and v0.43 A.6: split a REFUTED
+    remedy's text at its first case-insensitive `Done when:`/`Cured when:`
+    marker (`_REMEDY_MARKER_RE`). `None` when `remedy` carries no marker --
+    the shape `transitions.review_remedy_errors` refuses on the contract
+    ladder rather than this function folding the whole remedy (#276).
+
+    Otherwise `(preamble, parsed)`: `preamble` is the text BEFORE the marker,
+    stripped -- the only text that may reach the cure task's `description`;
+    `parsed` is `parse_remedy_clauses` of the text AFTER it. Deliberately
+    UNBOUNDED: `_REMEDY_MAX_CLAUSES` is a caller's question."""
     if not isinstance(remedy, str):
         return None
     match = _REMEDY_MARKER_RE.search(remedy)
     if match is None:
         return None
-    preamble = remedy[:match.start()].strip()
-    clauses = [c.strip() for c
-               in _REMEDY_CLAUSE_SPLIT_RE.split(remedy[match.end():])
-               if c.strip()]
-    return preamble, clauses
+    return (remedy[:match.start()].strip(),
+            parse_remedy_clauses(remedy[match.end():]))
+
+
+def remedy_marker_fold(remedy: str) -> "tuple[str, list[str]] | None":
+    """`remedy_marker_parse` reduced to `(preamble, clauses)`; a marked list
+    with an empty item folds to no clauses at all."""
+    parsed = remedy_marker_parse(remedy)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1].clauses
 
 
 def failed_task_covered_by_remedy(task: dict, tasks: list[dict]) -> bool:
@@ -2830,10 +2889,11 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
         # OLD unconditional clause-split used to truncate silently; this
         # gate is what makes "never silently truncated" (#276) hold even
         # on the degenerate path where the ladder never got the chance.
-        fold = remedy_marker_fold(remedy)
+        fold = remedy_marker_parse(remedy)
         if fold is None:
             continue
-        preamble, clauses = fold
+        preamble, parsed = fold
+        clauses = parsed.clauses
         if not clauses or len(clauses) > _REMEDY_MAX_CLAUSES:
             continue
         seen.append(norm)
@@ -2860,7 +2920,7 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
             "curable": True,
             "clause": obligation.strip(),
             "evidence": evidence,
-            "cured_when": "; ".join(clauses),
+            "cured_when": remedy_cured_when(clauses, parsed.marked),
             "remedy_for": obligation.strip(),
         }
         if petitioned_task_id is not None:

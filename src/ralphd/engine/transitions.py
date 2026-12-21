@@ -2803,7 +2803,8 @@ def review_cured_when_errors(findings: "list[dict] | None") -> list[str]:
         # and is never applied.
         if plan_ingestion.repair_criteria(
                 finding.get("cured_when"),
-                lints=("clause-count-overrun",)) is not None:
+                lints=("clause-count-overrun",),
+                marked_lists=True) is not None:
             continue
         clause_count, overflow_clause = overrun
         errors.append(
@@ -2882,14 +2883,20 @@ def _remedy_item_errors(item: Any) -> list[str]:
     label = (obligation.strip()
              if isinstance(obligation, str) and obligation.strip()
              else "(unlabeled obligation)")
-    fold = petitions.remedy_marker_fold(remedy)
+    fold = petitions.remedy_marker_parse(remedy)
     if fold is None:
         return [
             f"petition {label!r}: a REFUTED substance remedy requires "
             "a case-insensitive 'Done when:'/'Cured when:' marker -- "
             "the criteria a remedy cure task's successCriteria is "
             "folded from (PRD v0.28 requirement C.1, #276)"]
-    _preamble, clauses = fold
+    _preamble, parsed = fold
+    clauses = parsed.clauses
+    if parsed.empty_item:
+        return [
+            f"petition {label!r}: REFUTED remedy's marked list has an item "
+            "with no content after its marker (PRD v0.43 requirement A.6, "
+            "#351)"]
     if not clauses:
         return [
             f"petition {label!r}: REFUTED remedy's done-list marker "

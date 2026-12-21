@@ -7202,7 +7202,7 @@ def _repair_cure_task_criteria(run: "RunDir", task: dict) -> None:
     """
     old = task.get("successCriteria")
     repaired = plan_ingestion.repair_criteria(
-        old, lints=("clause-count-overrun",))
+        old, lints=("clause-count-overrun",), marked_lists=True)
     if repaired is None:
         return
     lints, new = repaired

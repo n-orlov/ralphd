@@ -2444,3 +2444,111 @@ def test_a_failed_task_is_covered_while_any_link_of_its_remedy_chain_is_live():
     assert covered(donor, [donor, first, second])      # the chain lives on
     assert covered(first, [donor, first, second])
     assert not covered(first, [donor, first, {**second, "status": "failed"}])
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.43 A.6 (#351): ONE parser counts the clauses after a remedy's marker
+# -- the contract check, the insertion gate and the cure criteria repair all
+# ask it.
+# ---------------------------------------------------------------------------
+
+_FIVE_SENTENCES = [
+    "The reaper closes the session by its exact name.",
+    "A second run leaves no daemon behind.",
+    "The fixture reads its HOME from the session.",
+    "The test fails when the close is skipped.",
+    "The docs name the cleanup step.",
+]
+
+
+def _numbered(items, fmt="{n}. {c}"):
+    return "\n".join(fmt.format(n=n, c=c) for n, c in enumerate(items, 1))
+
+
+def _marked_remedy(items, fmt="{n}. {c}"):
+    return f"The evidence is in the log. Cured when:\n{_numbered(items, fmt)}"
+
+
+@pytest.mark.parametrize("fmt", ["{n}. {c}", "{n}) {c}", "- {c}", "* {c}"])
+def test_each_of_the_four_markers_is_one_clause_per_line_with_the_marker_stripped(
+        fmt):
+    parsed = petitions.parse_remedy_clauses(_numbered(_FIVE_SENTENCES, fmt))
+    assert parsed.marked and not parsed.empty_item
+    assert parsed.clauses == _FIVE_SENTENCES        # order and punctuation
+
+
+def test_five_one_sentence_numbered_items_count_as_five_not_ten_351():
+    """#351's shape: the 0.42 prose split cut `1.` at the number's full stop
+    and counted ten clauses, so `_remedy_item_errors` refused it."""
+    remedy = _marked_remedy(_FIVE_SENTENCES)
+    assert transitions._remedy_item_errors(
+        _remedy_entry(remedy=remedy)) == []
+    assert petitions.remedy_marker_fold(remedy)[1] == _FIVE_SENTENCES
+    out = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=remedy)], _filed(), [_remedy_task()])
+    assert len(out) == 1
+    assert petitions.parse_remedy_clauses(
+        out[0]["cured_when"]).clauses == _FIVE_SENTENCES
+
+
+def test_an_item_keeps_its_internal_punctuation_and_the_cure_repair_leaves_it():
+    items = ["Run `a.b` first; then `c`. Check the exit code!",
+             "The docs say why (see 2.5) and when.",
+             "Third, fourth. Fifth!"]
+    parsed = petitions.parse_remedy_clauses(_numbered(items))
+    assert parsed.clauses == items
+    finding = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=_marked_remedy(items))], _filed(),
+        [_remedy_task()])[0]
+    # the prose split would count 8 clauses here; the shared parser counts 3,
+    # so the cure criteria repair (and the bound) leave the criterion alone
+    assert plan_ingestion.clause_count_overrun(finding["cured_when"]) is None
+    assert plan_ingestion.repair_criteria(
+        finding["cured_when"], lints=("clause-count-overrun",),
+        marked_lists=True) is None
+
+
+def test_mixed_prose_and_list_lines_use_the_prose_parser():
+    text = "First the fix lands.\n1. Then the test passes.\n2. Then the docs."
+    parsed = petitions.parse_remedy_clauses(text)
+    assert not parsed.marked
+    # the 0.42 prose split, markers and all
+    assert parsed.clauses == ["First the fix lands", "1", "Then the test "
+                              "passes", "2", "Then the docs"]
+
+
+def test_numbers_that_are_not_markers_stay_prose():
+    for text in ("1.5x faster", "-5 degrees", "*args are kept", "2024-01 done"):
+        assert not petitions.parse_remedy_clauses(text).marked, text
+
+
+@pytest.mark.parametrize("empty", ["2.", "2.   ", "-", "* "])
+def test_an_empty_marked_item_is_refused_and_yields_no_clauses(empty):
+    remedy = f"Evidence. Done when:\n1. The first holds.\n{empty}\n"
+    parsed = petitions.parse_remedy_clauses(remedy.split("when:")[1])
+    assert parsed.marked and parsed.empty_item and parsed.clauses == []
+    errors = transitions._remedy_item_errors(_remedy_entry(remedy=remedy))
+    assert len(errors) == 1 and "no content" in errors[0]
+    assert petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=remedy)], _filed(), [_remedy_task()]) == []
+
+
+def test_a_blank_or_missing_remedy_behaves_as_before():
+    for remedy in ("", "   \n ", None):
+        assert transitions._remedy_item_errors(
+            _remedy_entry(remedy=remedy)) == []
+        assert petitions.refuted_remedy_cure_findings(
+            [_remedy_entry(remedy=remedy)], _filed(), [_remedy_task()]) == []
+    assert petitions.parse_remedy_clauses("").clauses == []
+    assert petitions.parse_remedy_clauses(None).clauses == []
+    # a marker followed by nothing is still "no checkable criteria"
+    errors = transitions._remedy_item_errors(
+        _remedy_entry(remedy="Evidence. Done when:   "))
+    assert len(errors) == 1 and "no checkable criteria" in errors[0]
+
+
+def test_a_marked_list_longer_than_the_bound_is_still_counted_by_item():
+    six = _FIVE_SENTENCES + ["A sixth item lands."]
+    errors = transitions._remedy_item_errors(
+        _remedy_entry(remedy=_marked_remedy(six)))
+    assert len(errors) == 1 and "6 checkable clauses" in errors[0]

@@ -1642,8 +1642,18 @@ def clause_count_overrun(criteria: str) -> tuple[int, str] | None:
     exposed for callers outside this module (task 031, `transitions.
     review_cured_when_errors`) that hold some OTHER piece of text to the
     identical ~`MAX_CHECKABLE_CLAUSES`-clause bound `lint_proposal` already
-    enforces on a task's own `successCriteria`."""
-    return _clause_count_overrun(criteria)
+    enforces on a task's own `successCriteria`.
+
+    PRD v0.43 A.6 (#351): a text that is a marked list
+    (`petitions.marked_list_clauses`) is counted by that one shared parser
+    -- one clause per item -- not by the prose split."""
+    from ralphd.engine import petitions
+    marked = petitions.marked_list_clauses(criteria)
+    if marked is None:
+        return _clause_count_overrun(criteria)
+    if len(marked) <= _MAX_CHECKABLE_CLAUSES:
+        return None
+    return len(marked), marked[_MAX_CHECKABLE_CLAUSES]
 
 
 # Task 002 (requirement B): the two lexical ingestion refusals above --
@@ -1887,6 +1897,7 @@ def repair_criteria(
     *,
     lints: tuple[str, ...] = ("unenumerated-quantifier",
                               "clause-count-overrun"),
+    marked_lists: bool = False,
 ) -> tuple[list[str], str] | None:
     """`(lints_applied, repaired_criteria)` when the two lexical lints'
     own already-computed rewrites turn `criteria` into text
@@ -1903,6 +1914,12 @@ def repair_criteria(
     See that call site's own comment for why the quantifier lint has no
     jurisdiction there.
 
+    `marked_lists` (PRD v0.43 A.6, #351) is set by the two cure-criteria
+    callers: a text that is a marked list is counted one clause per item by
+    `petitions.parse_remedy_clauses` -- the one parser the remedy contract
+    check and insertion gate use -- and has no prose fold to apply, so it is
+    returned as `None` (never rewritten at its internal punctuation).
+
     `None` is returned for a non-`str`/blank input, when nothing changed,
     when the result is still refused by some OTHER clause lint in this
     module, and -- mandatory, see the block comment above -- whenever the
@@ -1918,6 +1935,10 @@ def repair_criteria(
     """
     if not isinstance(criteria, str) or not criteria.strip():
         return None
+    if marked_lists:
+        from ralphd.engine import petitions
+        if petitions.marked_list_clauses(criteria) is not None:
+            return None
     current = criteria
     applied: list[str] = []
     for _ in range(len(_checkable_clauses(criteria)) + 1):
