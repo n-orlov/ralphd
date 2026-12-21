@@ -1640,7 +1640,7 @@ never sums them silently:
 | Derived | `costDerivedUSD` from the operator `pricing:` map, then the built-in Bedrock table when `price_strategy: aws`. | `~$0.45 derived`, shown beside, never added to, a quote. |
 | Unavailable | Billable tokens with no quote and no rate; an implausible zero quote counts here. | `unavailable`, or `+ (partial, rest unavailable)` on a partly priced total. |
 | Declared free | A `pricing.free` pattern or a `free` billing basis. | `$0.00` that is believed. |
-| List-equivalent | The SDK's `total_cost_usd` for `claude-code`, and the relocated quoted/derived money of a pi route billed `subscription`/`free`. | A separate `list-equiv` figure; never part of the cost. |
+| List-equivalent | The SDK's `total_cost_usd` for a `claude-code` subscription call (never for a mapped `anthropic_compatible` model), and the relocated quoted/derived money of a pi route billed `subscription`/`free`. | A separate `list-equiv` figure; never part of the cost. |
 
 The operator map always wins over the built-in table, which carries an `AS_OF`
 date and a staleness verdict (the table includes Opus 5.5 and the gpt-6 family).

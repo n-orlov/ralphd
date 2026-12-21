@@ -3802,8 +3802,8 @@ price of zero**:
 | `costPriced` | iteration usage | `false` when tokens were billed that the provider quoted no usable price for |
 | `costZeroQuoted` | iteration usage | `true` when the provider quoted exactly `0` for non-zero billable tokens — an *implausible zero*, recorded as unknown rather than as free (§8.6) |
 | `costFree` | iteration usage and buckets | `true` only when a route the operator **declared** free priced this traffic, which is the one way a `$0.00` over billable tokens is believed |
-| `costBasis` | iteration usage and buckets | `subscription` for a `claude-code` iteration (billed against the plan, `costUSD` is exactly `0.0`); on a bucket, `subscription` while every contributor was subscription and `mixed` once anything else billed (§8.6) |
-| `listEquivalentUSD` | iteration usage, buckets and `cost_breakdown` | the SDK's list price for subscription traffic, summed per bucket and **never** added to `costUSD` (§8.6); readers add `listEquivalentDisplay` |
+| `costBasis` | iteration usage and buckets | `subscription` for a `claude-code` iteration on the subscription route (billed against the plan, `costUSD` is exactly `0.0`); `metered` for a `claude-code` iteration on a model the profile's `anthropic_compatible` block maps (E.6, `ClaudeCodeRunner._account_cost`), whose `costUSD` is the operator's `pricing:` rate for the ralphd ref (`costPriced: true`), else unpriced (unknown cost), and which never carries the SDK's `total_cost_usd` in `costUSD`, `costDerivedUSD` or `listEquivalentUSD`; on a bucket, `subscription` while every contributor was subscription and `mixed` once anything else billed (§8.6) |
+| `listEquivalentUSD` | iteration usage, buckets and `cost_breakdown` | the SDK's list price for subscription traffic (never for a mapped `anthropic_compatible` `claude-code` call, E.6), summed per bucket and **never** added to `costUSD` (§8.6); readers add `listEquivalentDisplay` |
 | `payer` / `basis` | iteration usage (and router/contract usage) | who pays for this call and how (#298): stamped by the engine from job.yaml's `billing` at call time (`JobConfig.billing_for`, `state.stamp_billing`), so a later profile edit never rewrites history. `basis` is one of `metered`, `subscription`, `chargeback`, `free`; it never replaces `costBasis`. Absent for a run with no `billing` (every run started before 0.32.1, and `--llm none`) |
 | `listEquivalentQuotedUSD` / `listEquivalentDerivedUSD` | iteration usage and buckets | a `pi` route stamped `subscription`/`free` (#298): the provider-quoted `costUSD` and the derived `costDerivedUSD` the runner recorded, RELOCATED here (their sum is added to `listEquivalentUSD`) while `costUSD` becomes `0.0` with `costFree: true` (and `costBasis: "subscription"` for a subscription). Money only moves between keys; the rates are never changed |
 | `listEquivalentPriced` / `listEquivalentDerived` / `listEquivalentZeroQuoted` | iteration usage only | the same stamp renames `costPriced`/`costDerived`/`costZeroQuoted`, values kept, so iteration usage stays an information superset of the unstamped record |
@@ -6559,7 +6559,7 @@ profiles declared, and several profiles may share one. A `metered` or
 `chargeback` stamp only labels the usage. A `subscription` or `free` stamp
 makes a `pi` route's cost `0.0` and moves its quoted and derived money into
 `listEquivalentQuotedUSD`/`listEquivalentDerivedUSD` (summed into
-`listEquivalentUSD`); a `claude-code` iteration already has that shape.
+`listEquivalentUSD`); a `claude-code` iteration on the subscription route already has that shape, and one on a mapped `anthropic_compatible` model (E.6) is metered and keeps its operator-rated `costUSD` under its `metered`/`chargeback` stamp.
 `state.payer_view` is the one wording of the table, used by `ralphctl cost`,
 `ralphctl status`, the hub and the run record: a `spend:` headline (metered
 and chargeback money as ONE `~` figure when any of it was derived -- a
