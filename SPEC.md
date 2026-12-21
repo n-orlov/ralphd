@@ -7750,8 +7750,11 @@ docker returned them, and its two streams are scrubbed with the run's secret map
 line ends normalised to LF on each joined text, so a CR ending one stream and an LF
 opening the other are one line break of the join that puts them together (stdout
 then stderr, or stderr then stdout), each stream apart and the two joined every
-supported way (with and without a line break between, in either order), and a line
-is shown only when every reading leaves it intact, before any edge is trimmed, the
+supported way (with and without a line break between, in either order), and what
+each reading masks is carried back as source spans of the original stdout and stderr
+text, united across readings: a line is hidden when any span touches it and shown
+whole otherwise (a neighbouring line is never hidden for sharing a reading's line
+with a credential), before any edge is trimmed, the
 log is split or the last 50 lines are selected, so a
 multiline secret is masked across its line breaks, also when it runs from the end
 of stdout into stderr; recorded once in the run dir as

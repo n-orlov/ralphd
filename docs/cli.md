@@ -580,10 +580,14 @@ normalised to LF on each joined text (never stream by stream, so a CR ending one
 stream and an LF opening the other read as one line break, in whichever order the
 join puts the two streams), each stream alone and the two
 joined every supported way (stdout-then-stderr with and without a line break
-between, and the same the other way round), before any edge is trimmed. The spans
-every reading masks are combined: a line is shown only when every reading leaves it
-intact (and every such line is shown, however long the log and however far apart
-two masked stretches sit), and only then are the last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
+between, and the same the other way round), before any edge is trimmed. What every
+reading masks is carried back as source spans (the exact characters of the original
+stdout and stderr) and the spans are united: a line is hidden when any span of any
+reading touches it and shown whole otherwise, so a line that only sits beside a
+credential in one reading (stdout's last line, no final line break, running on into
+the credential that opens stderr) stays (and every untouched line is shown, however
+long the log and however far apart two masked stretches sit), and only then are the
+last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
 even when it opens the stderr stream, runs from the end of stdout into stderr, has
 its CRLF split between the two, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept

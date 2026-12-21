@@ -3686,13 +3686,17 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     original text -- each stream alone, stdout then stderr as docker returned
     them, the same with a line break between them (when stdout does not end on
     one), and both of those with the streams the other way round (a value a
-    process began on stderr and finished on stdout) -- and the spans each
-    reading masks are COMBINED on the one text that is displayed, stdout and
-    stderr one line apart. A line of that text is shown only when every
-    reading leaves it intact; the lines a reading masked are replaced by that
-    reading's own scrubbed text when no other reading touched them, and by a
-    bare `[REDACTED...]` marker when two readings did (masking a little more
-    than needed beside the boundary is the price of never choosing a join)."""
+    process began on stderr and finished on stdout) -- and what each reading
+    masked is carried back as SOURCE SPANS: the exact stretches of the original
+    stdout and stderr text (`_masked_spans`, mapped through the reading's own
+    offsets), never the whole line of the reading that held them. The spans of
+    all the readings are united on the one text that is displayed, stdout and
+    stderr one line apart: a displayed line is hidden when any span of any
+    reading touches it, and is shown whole otherwise -- so a line that only
+    SITS BESIDE a credential in one reading (stdout's last line, with no final
+    line break, running on into the credential that opens stderr) is not
+    hidden with it. Each run of hidden lines is replaced by one marker line
+    naming what masked it."""
     raw = {"out": out, "err": err}
     norm = {name: _lf_line_ends(text) for name, text in raw.items()}
     # A CR ending one stream and an LF opening the next one in a join are ONE
@@ -3723,22 +3727,20 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
                 pieces.append((lo + shift, te + shift, off + lo - ts))
         return head + rsep + tail, pieces
 
-    # Each reading: its text, where each stretch of it sits in `base`, and
-    # whether its own scrubbed text may stand in for the lines it masked.
-    readings: list[tuple[str, list[tuple[int, int, int]], bool]] = [
-        (out_n, maps["out"], True),
-        (err_n, maps["err"], not crlf),
+    # Each reading: its text, and where each stretch of it sits in `base`.
+    readings: list[tuple[str, list[tuple[int, int, int]]]] = [
+        (out_n, maps["out"]),
+        (err_n, maps["err"]),
     ]
     if out and err:
         for first, second in (("out", "err"), ("err", "out")):
-            in_order = first == "out"
             cut = split(first, second)
             # the two streams as one raw text, normalised as one text
-            readings.append((*joined(first, second, "", 1 if cut else 0), in_order))
+            readings.append(joined(first, second, "", 1 if cut else 0))
             if cut:     # ... and normalised apart (a CR, then an LF, two breaks)
-                readings.append((*joined(first, second, "", 0), False))
+                readings.append(joined(first, second, "", 0))
             if not norm[first].endswith("\n"):
-                readings.append((*joined(first, second, "\n", 0), in_order))
+                readings.append(joined(first, second, "\n", 0))
     seen: set[str] = set()
     readings = [r for r in readings if not (r[0] in seen or seen.add(r[0]))]
     lines = base.splitlines(keepends=True)
@@ -3747,63 +3749,37 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     for line in lines:
         starts.append(at)
         at += len(line)
-    # hunks: (display lines touched, replacement text or None, readable)
-    hunks: list[tuple[tuple[int, ...], str, bool]] = []
-    for text, pieces, in_order in readings:
+    # The union: every displayed line any reading's masked span touches, with
+    # the markers those spans were replaced by.
+    hidden: dict[int, list[str]] = {}
+    for text, pieces in readings:
         if not text:
             continue
-        for start, end, repl in _masked_hunks(text, scrub(text)):
-            touched: set[int] = set()
+        for start, end, repl in _masked_spans(text, scrub(text)):
+            marks = _REDACTED_MARK_RE.findall(repl)
             for ts, te, off in pieces:
                 lo, hi = max(start, ts), min(end, te)
                 if lo < hi:
                     a, b = lo - ts + off, hi - ts + off
-                    # the display lines [a, b) overlaps: from the one holding a
-                    # to the last one starting before b
-                    touched.update(range(bisect.bisect_right(starts, a) - 1,
-                                         bisect.bisect_left(starts, b)))
-            if not touched:
-                continue
-            ordered = tuple(sorted(touched))
-            contiguous = ordered[-1] - ordered[0] + 1 == len(ordered)
-            hunks.append((ordered, repl, in_order and contiguous))
-    # Hunks that share a display line are one group.
-    group_of: dict[int, int] = {}
-    groups: list[list[tuple[tuple[int, ...], str, bool]]] = []
-    for hunk in hunks:
-        hit = sorted({group_of[i] for i in hunk[0] if i in group_of})
-        if hit:
-            target = hit[0]
-            for other in hit[1:]:
-                groups[target].extend(groups[other])
-                groups[other] = []
-        else:
-            target = len(groups)
-            groups.append([])
-        groups[target].append(hunk)
-        for h in groups[target]:
-            for i in h[0]:
-                group_of[i] = target
-    emit_at: dict[int, list[str]] = {}
-    hidden: set[int] = set()
-    for group in groups:
-        if not group:
-            continue
-        lines_of_group = sorted({i for h in group for i in h[0]})
-        hidden.update(lines_of_group)
-        distinct = {(h[0], h[1]) for h in group}
-        if len(distinct) == 1 and group[0][2]:
-            emit_at[lines_of_group[0]] = group[0][1].splitlines() or ["[REDACTED]"]
-        else:
-            labels = list(dict.fromkeys(
-                m for h in group for m in _REDACTED_MARK_RE.findall(h[1])))
-            emit_at[lines_of_group[0]] = [" ".join(labels) or "[REDACTED]"]
+                    # the lines [a, b) overlaps: from the one holding a to the
+                    # last one starting before b
+                    for i in range(bisect.bisect_right(starts, a) - 1,
+                                   bisect.bisect_left(starts, b)):
+                        hidden.setdefault(i, []).extend(marks)
     result: list[str] = []
+    run: list[str] = []         # the markers of the run of hidden lines being passed
+    in_run = False
     for i, line in enumerate(lines):
-        if i in emit_at:
-            result.extend(emit_at[i])
-        elif i not in hidden:
-            result.append(line.rstrip("\r\n") if line.endswith(("\n", "\r")) else line)
+        if i in hidden:
+            in_run = True
+            run.extend(hidden[i])
+            continue
+        if in_run:
+            result.append(" ".join(dict.fromkeys(run)) or "[REDACTED]")
+            run, in_run = [], False
+        result.append(line.rstrip("\r\n") if line.endswith(("\n", "\r")) else line)
+    if in_run:
+        result.append(" ".join(dict.fromkeys(run)) or "[REDACTED]")
     while result and not result[0].strip():
         result.pop(0)
     while result and not result[-1].strip():
@@ -3812,6 +3788,40 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
 
 
 _REDACTED_MARK_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
+
+
+def _masked_spans(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
+    """The stretches of `text` that `scrubbed` (the same text, scrubbed) masked:
+    (start, end, scrubbed stretch) as character offsets into `text`, narrowed
+    from `_masked_hunks`' whole lines to the characters that differ -- so a
+    line that merely shares a hunk's first line with a credential (stdout's last
+    line, no final line break, running on into one) is not part of the span.
+
+    A mask replaces a value with a `[REDACTED...]` marker, so where the first
+    (or last) difference falls INSIDE a marker the span is snapped out to the
+    marker's whole stretch: a value that itself begins with `[` or ends with
+    `]` shares that character with the marker, and the shared character is
+    still part of the value."""
+    spans = []
+    for start, end, repl in _masked_hunks(text, scrubbed):
+        old = text[start:end]
+        top = min(len(old), len(repl))
+        lead = 0
+        while lead < top and old[lead] == repl[lead]:
+            lead += 1
+        trail = 0
+        while trail < top - lead and old[-1 - trail] == repl[-1 - trail]:
+            trail += 1
+        for mark in _REDACTED_MARK_RE.finditer(repl):
+            if mark.start() < lead < mark.end():
+                lead = mark.start()
+            if mark.start() < len(repl) - trail < mark.end():
+                trail = len(repl) - mark.end()
+        if lead + trail >= len(old):    # no differing character to narrow to
+            spans.append((start, end, repl))
+        else:
+            spans.append((start + lead, end - trail, repl))
+    return spans
 
 
 def _masked_hunks(text: str, scrubbed: str) -> list[tuple[int, int, str]]:

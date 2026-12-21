@@ -23,7 +23,8 @@ import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
-from ralphd.cli.main import _common_lines, _format_container_gone_lines, _masked_hunks
+from ralphd.cli.main import (_common_lines, _format_container_gone_lines, _masked_hunks,
+                             _masked_spans)
 from ralphd.engine.state import task_counts, utc_from_epoch
 from tests.conftest import call_ralphctl_in_process
 
@@ -304,8 +305,9 @@ def _status_json(fctl: FakeCtl, run_id: str):
     return res, (json.loads(res.stdout) if res.stdout.strip() else None)
 
 
-def _log_calls(fctl: FakeCtl) -> list[list[str]]:
-    return [a for a in fctl.recorded() if a[:1] == ["logs"]]
+def _log_calls(fctl: FakeCtl, run_id: str | None = None) -> list[list[str]]:
+    return [a for a in fctl.recorded() if a[:1] == ["logs"]
+            and (run_id is None or a[-1] == f"ralphd-{run_id}")]
 
 
 def test_status_of_an_exited_container_without_status_json_is_startup_failed(fake_ctl):
@@ -762,16 +764,25 @@ def test_status_redacts_a_short_lined_multiline_secret_written_with_bare_cr(fake
     assert tail[-1] == "engine: fatal: provider key rejected"
 
 
-def _status_everywhere(fctl: FakeCtl, run_id: str):
+def _status_everywhere(fctl: FakeCtl, run_id: str, fresh: str = "json"):
     """The first and the cached `status` (JSON and text) and the record on
-    disk, with the container removed between the two calls."""
-    _, first = _status_json(fctl, run_id)
-    first_text = fctl.run("status", run_id).stdout
+    disk, with the container removed between the two calls. `fresh` is the
+    format of the one call that reads the container's log (the other format is
+    then served from the record it wrote); the outputs come back in the same
+    order either way: JSON, text, the record, cached JSON, cached text."""
+    assert fresh in ("json", "text")
+    if fresh == "json":
+        _, first = _status_json(fctl, run_id)
+        first_text = fctl.run("status", run_id).stdout
+    else:
+        first_text = fctl.run("status", run_id).stdout
+        _, first = _status_json(fctl, run_id)
     on_disk = (fctl.run_dir(run_id) / "startup-failure.json").read_text()
     fctl.fake.exited.clear()                # the container is removed meanwhile
     _, cached = _status_json(fctl, run_id)
     cached_text = fctl.run("status", run_id).stdout
-    assert len(_log_calls(fctl)) == 1       # the saved tail, not a second docker logs
+    # the saved tail, not a second docker logs
+    assert len(_log_calls(fctl, run_id)) == 1
     assert cached["startupFailure"] == first["startupFailure"]
     assert json.loads(on_disk)["logTail"] == first["startupFailure"]["logTail"]
     return first, cached, (json.dumps(first), first_text, on_disk,
@@ -1014,6 +1025,46 @@ _JOIN_ROWS = {
         out="\nRy4\nTz5\n" + _TAIL + "engine: dumping Kd83-Qm27\r",
         err="\nZp51-Xw64\n" + _HEAD + "Px3\r",
         leaks=("Px3", "Ry4", "Tz5", "Kd83-Qm27", "Zp51-Xw64")),
+    # Only the masked SOURCE SPANS are carried to the displayed text, never the
+    # whole line of the reading that held them. A stdout that ends with no final
+    # line break runs on, in the plain join, into the credential that opens
+    # stderr (and the other way round): the line beside the credential is not
+    # part of it, and is shown.
+    "no-final-lf-neighbour-before-the-credential": dict(
+        secrets=[_KEY3], out=_HEAD + "engine: local configuration loaded",
+        err=_KEY3 + "\n" + _TAIL, leaks=_SHORT_INDENTED_LINES,
+        kept=("engine: loading provider keys", "engine: local configuration loaded",
+              "engine: fatal: provider keys rejected")),
+    "no-final-lf-credential-before-a-neighbour": dict(
+        secrets=[_KEY3], out=_HEAD + _KEY3, err=_TAIL, leaks=_SHORT_INDENTED_LINES),
+    "neighbours-on-both-sides-of-a-split-credential": dict(
+        secrets=[_KEY3], out=_HEAD + "engine: before it " + _SHORT_INDENTED_LINES[0],
+        err="\n".join(_SHORT_INDENTED_LINES[1:]) + "\nengine: after it\n" + _TAIL,
+        leaks=_SHORT_INDENTED_LINES[1:],
+        kept=("engine: loading provider keys", "engine: after it",
+              "engine: fatal: provider keys rejected")),
+    # Two registered MULTILINE credentials crossing one boundary, one matched
+    # only by the plain join of the streams and one only by the join with a
+    # line break inserted between them, the second overlapping the first (the
+    # review's dual-join probe). Every line of both is hidden, the lines
+    # around them stay.
+    "dual-join-multiline-credentials": dict(
+        secrets=["Pa1x7\nQb2y8\nRc3z9", "Qb2y\n8\nRc3z"],
+        out=_HEAD + "engine: local configuration loaded\nPa1x7\nQb2y",
+        err="8\nRc3z9\n" + _TAIL, leaks=("Pa1x7", "Qb2y", "Rc3z9", "Rc3z"),
+        kept=("engine: loading provider keys", "engine: local configuration loaded",
+              "engine: fatal: provider keys rejected")),
+    "dual-join-credentials-neighbours-in-the-shared-line": dict(
+        secrets=["Pa1x7\nQb2y8\nRc3z9", "Qb2y\n8\nRc3z"],
+        out=_HEAD + "engine: local configuration loaded",
+        err="Pa1x7\nQb2y8\nRc3z9\n" + _TAIL, leaks=("Pa1x7", "Qb2y", "Rc3z9"),
+        kept=("engine: loading provider keys", "engine: local configuration loaded",
+              "engine: fatal: provider keys rejected")),
+    # A credential that shares its first and last character with the marker
+    # that replaces it ([ ... ]) is hidden to its last line.
+    "bracketed-multiline-credential": dict(
+        secrets=['[\n"Tk41x",\n"Vq52y"\n]'], out=_HEAD + '[\n"Tk41x",\n"Vq52y"\n]\n',
+        err=_TAIL, leaks=("Tk41x", "Vq52y"), lines_absent=("[", "]")),
     # Two masked stretches thousands of lines apart (a credential near the top
     # of stdout, another near the end of stderr): every nonsecret line between
     # them is still shown, whether the lines between are all different or all
@@ -1037,34 +1088,44 @@ _JOIN_ROWS = {
 
 @pytest.mark.parametrize("row", _JOIN_ROWS.values(), ids=_JOIN_ROWS.keys())
 def test_startup_tail_hides_every_line_any_reading_of_the_streams_masks(fake_ctl, row):
-    fake_ctl.seed("tst-union", state=None)
-    (fake_ctl.config_dir("tst-union") / "llm-wiring.json").write_text(json.dumps({"env": {
-        f"EXAMPLE_PROVIDER_KEY_{n}": value for n, value in enumerate(row["secrets"])}}))
-    fake_ctl.container("tst-union", "exited")
-    fake_ctl.fake.exit_code = "29"
-    fake_ctl.fake.logs_out = row["out"]
-    fake_ctl.fake.logs_err = row["err"]
+    """Each row is driven twice, on two separate unrecorded runs: once with the
+    first `status` asked for JSON (the text is then the record's) and once with
+    it asked for text. Each run reads the container's log exactly once."""
+    for fresh in ("json", "text"):
+        run_id = f"tst-union-{fresh}"
+        fake_ctl.seed(run_id, state=None)
+        (fake_ctl.config_dir(run_id) / "llm-wiring.json").write_text(json.dumps({"env": {
+            f"EXAMPLE_PROVIDER_KEY_{n}": value for n, value in enumerate(row["secrets"])}}))
+        fake_ctl.container(run_id, "exited")
+        fake_ctl.fake.exit_code = "29"
+        fake_ctl.fake.logs_out = row["out"]
+        fake_ctl.fake.logs_err = row["err"]
 
-    first, cached, outputs = _status_everywhere(fake_ctl, "tst-union")
+        first, cached, outputs = _status_everywhere(fake_ctl, run_id, fresh)
 
-    for out in outputs:
-        for fragment in row["leaks"]:
-            assert fragment.strip() not in out, f"credential fragment leaked: {fragment!r}"
-    for doc in (first, cached):
-        failure = doc["startupFailure"]
-        assert doc["state"] == "startup_failed"
-        assert failure["exitCode"] == "29"
-        shown = row.get("shown")
-        if shown is None:
-            assert "engine: loading provider keys" in failure["logTail"]
-            assert "engine: fatal: provider keys rejected" in failure["logTail"]
-        else:
-            # The last lines are exactly these (None: the masked line, which
-            # carries a marker): no nonsecret line between two distant masked
-            # stretches is hidden.
-            last = failure["logTail"][-len(shown):]
-            assert [None if "[REDACTED" in line else line for line in last] == shown
-        assert any("[REDACTED" in line for line in failure["logTail"])
+        for out in outputs:
+            for fragment in row["leaks"]:
+                assert fragment.strip() not in out, f"credential fragment leaked: {fragment!r}"
+        kept = row.get("kept", () if "shown" in row else (
+            "engine: loading provider keys", "engine: fatal: provider keys rejected"))
+        for doc in (first, cached):
+            failure = doc["startupFailure"]
+            assert doc["state"] == "startup_failed"
+            assert failure["exitCode"] == "29"
+            shown = row.get("shown")
+            for line in kept:
+                assert line in failure["logTail"], f"neighbour line hidden: {line!r}"
+            for line in row.get("lines_absent", ()):
+                assert line not in failure["logTail"], f"credential line shown: {line!r}"
+            if shown is not None:
+                # The last lines are exactly these (None: the masked line, which
+                # carries a marker): no nonsecret line between two distant masked
+                # stretches is hidden.
+                last = failure["logTail"][-len(shown):]
+                assert [None if "[REDACTED" in line else line for line in last] == shown
+            assert any("[REDACTED" in line for line in failure["logTail"])
+        for text in outputs[1::3]:
+            assert "exited with code 29" in text
 
 
 def _lcs_length(a: list[str], b: list[str]) -> int:
@@ -1109,6 +1170,28 @@ def test_startup_log_masked_hunks_cover_only_the_masked_lines_of_a_long_log():
     new = ["a\n", "\n", "b\n", "[REDACTED:EXAMPLE]\n", "c\n", "\n", "d\n"]
     text = "".join(old)
     assert [text[a:b] for a, b, _ in _masked_hunks(text, "".join(new))] == ["BEGIN\n\nEND\n"]
+
+
+def test_startup_log_masked_spans_are_the_characters_a_scrub_replaced():
+    """E.2: `_masked_spans` narrows a hunk of whole lines to the characters the
+    scrub changed, so the text before and after a credential on its first and
+    last line is not part of the span; a credential that shares its first or
+    last character with the marker replacing it (`[` ... `]`) is covered whole;
+    and two credentials on one line are one span from the first to the last."""
+    def spans(text: str, *values: str) -> list[str]:
+        scrubbed = text
+        for value in values:
+            scrubbed = scrubbed.replace(value, "[REDACTED:EXAMPLE]")
+        return [text[a:b] for a, b, _ in _masked_spans(text, scrubbed)]
+    head = "engine: local configuration loaded"
+    assert spans(f"{head}  q7Zt4\n  W9xk2\n  m3Rv8\nafter\n",
+                 "  q7Zt4\n  W9xk2\n  m3Rv8") == ["  q7Zt4\n  W9xk2\n  m3Rv8"]
+    assert spans('a [\n  "Tk41x"\n]\nb\n', '[\n  "Tk41x"\n]') == ['[\n  "Tk41x"\n]']
+    assert spans("key Kd83-Qm27 and Zp51-Xw64 end\n", "Kd83-Qm27", "Zp51-Xw64") == [
+        "Kd83-Qm27 and Zp51-Xw64"]
+    assert spans("a\nKd83-Qm27\nb\nc\nZp51-Xw64\nd\n", "Kd83-Qm27", "Zp51-Xw64") == [
+        "Kd83-Qm27", "Zp51-Xw64"]
+    assert _masked_spans("same\n", "same\n") == []
 
 
 def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it():
