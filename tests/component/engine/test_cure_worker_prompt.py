@@ -569,3 +569,23 @@ def test_an_unruled_cures_directives_still_name_cured_when(tmp_path, which):
     for directive in RULE_DIRECTIVES[4:]:
         assert directive in verify, directive
     assert WAIVED_WORKER not in worker and WAIVED_VERIFY not in verify
+
+
+def test_prompts_for_a_replacement_of_an_amended_reopened_cure_name_its_own_original(
+        tmp_path, config_dir):
+    """A ruling on the current pass's reopened cure `cure-02-01` makes ITS
+    `cured_when` the historical text, never the pass-1 root's: the cure a
+    replacement supersedes is the one whose clause it is held to."""
+    name = _ruling(config_dir, RULED, task="cure-02-01")
+    sup, hop2 = _two_pass_run(tmp_path)
+
+    for prompt in _built(sup, hop2):
+        assert name in prompt
+        historical = prompt.index(HISTORICAL)
+        line = prompt[prompt.rindex("\n", 0, historical):
+                      prompt.index("\n", historical)]
+        assert "cure `cure-02-01`" in line
+        assert "pass-2 cured_when of the reopened finding" in line
+        assert ROOT_CURED_WHEN not in line
+        rule = prompt.index("the rule now")
+        assert RULED in prompt[rule:rule + 200]

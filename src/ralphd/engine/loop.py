@@ -20742,7 +20742,9 @@ class LoopSupervisor:
     def _cure_ruling(self, tasks: list, task: dict) -> dict | None:
         """PRD v0.43 A.4: the operator ruling that replaced or waived the
         `cured_when` of the cure `task` descends from, as `{"file", "mode",
-        "original", "rule", "waived"}` -- `original` the root's `cured_when`
+        "cureId", "original", "rule", "waived"}` -- `cureId` the nearest
+        review cure on `task`'s replacement chain
+        (`state.cure_replacement_chain_ids`), `original` its `cured_when`
         (now historical), `rule` the ruling's text (`None` when waived) --
         or `None` when no ruling bears on it (or `task` is no cure)."""
         tasks = (tasks if any(isinstance(t, dict)
@@ -20755,6 +20757,7 @@ class LoopSupervisor:
             return None
         return {"file": eff["ruling"].get("file"),
                 "mode": eff["ruling"].get("mode"),
+                "cureId": eff["rootId"],
                 "original": eff["original"] or "unknown",
                 "rule": eff["rule"], "waived": eff["waived"]}
 
@@ -20764,7 +20767,8 @@ class LoopSupervisor:
         HISTORICAL and the operator ruling's version (or none, when waived)
         as the rule, for a worker or verify prompt."""
         lines = [
-            f"- **original root `cured_when` (HISTORICAL, no longer the "
+            f"- **original `cured_when` of cure `"
+            f"{ruling.get('cureId') or 'unknown'}` (HISTORICAL, no longer the "
             f"rule -- operator ruling `{ruling['file']}` "
             f"(mode {ruling['mode']}) "
             f"{'waived' if ruling['waived'] else 'replaced'} it)**: "

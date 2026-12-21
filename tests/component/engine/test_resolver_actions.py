@@ -1349,3 +1349,125 @@ async def test_a_real_steer_iteration_carries_the_cured_when_onto_its_inserts(
         ("003", "steer"), ("004", "steer")]
     assert all("ruling" not in e for e in events)
     assert sup._steer_tool_broker is None
+
+
+# -- A.4: the clause carried is the SUPERSEDED cure's own, never a reopened
+# earlier pass's root --------------------------------------------------------
+
+REOPENED = ("every numeric literal token rejects a leading zero, inside a "
+            "macro body too")
+
+
+def _reopened_cure_supervisor(tmp_path: Path, *, hop: bool = False,
+                              ruling_on: str | None = None):
+    """Pass 1 granted `cure-01-01` (CURED, now skipped); pass 2's
+    confirmation review reopened it as `cure-01-02`, with a `cured_when` of
+    its own (REOPENED) and `reopensCureTaskId: cure-01-01`. `cure-01-02`
+    failed and the sweep `002` waits on it; with `hop`, a resolver
+    replacement `003` of `cure-01-02` failed in turn and the sweep `004`
+    waits on that. `ruling_on` records an operator amend ruling (AMENDED)
+    on that task."""
+    import re
+    from ralphd.engine import loop as loop_mod, state
+    root = _task("cure-01-01", "skipped", origin="review-cure",
+                 successCriteria=CURED)
+    reopened = _task("cure-01-02", "skipped" if hop else "failed",
+                     origin="review-cure", successCriteria=REOPENED,
+                     reopensCureTaskId="cure-01-01",
+                     failureKind="validation_exhausted")
+    if hop:
+        tasks = [root, reopened,
+                 _task("003", "failed", origin="resolver",
+                       supersedes=["cure-01-02"], successCriteria="lex it",
+                       failureKind="validation_exhausted"),
+                 _task("004", title="sweep", dependsOn=["003"])]
+    else:
+        tasks = [root, reopened,
+                 _task("002", title="sweep", dependsOn=["cure-01-02"])]
+    sup = _supervisor(tmp_path, tasks=tasks)
+    for cid, cured in (("cure-01-01", CURED), ("cure-01-02", REOPENED)):
+        state.record_cure_pass_lineage(
+            sup.run.root, approach=1, pre_cure_head="abc",
+            findings_by_cure_task_id={cid: {
+                "clause": "leading zero", "curedWhen": cured}})
+    sup._emit_task_changes()
+    failed_id = "003" if hop else "cure-01-02"
+    with open(sup.run.root / "events.jsonl", "a") as f:
+        f.write(json.dumps({"id": 9000, "ts": "2026-01-01T10:00:00Z",
+                            "type": "task", "taskId": failed_id,
+                            "oldStatus": "validation-failed",
+                            "newStatus": "failed"}) + "\n")
+    if ruling_on is not None:
+        name = state.write_amendment(loop_mod.CONFIG_DIR, ruling_on, AMENDED,
+                                     approach=1)
+        path = state.amendments_dir(loop_mod.CONFIG_DIR) / name
+        path.write_text(re.sub(r"^ts: .*$", "ts: 2026-01-01T10:05:00Z",
+                               path.read_text(), flags=re.MULTILINE))
+    return sup
+
+
+def test_a_resolver_insert_over_a_reopened_cure_carries_that_cures_own_clause(
+        tmp_path, config_dir):
+    sup = _reopened_cure_supervisor(tmp_path)
+
+    assert _resolve_cure(sup, _cure_edit(
+        sup, sup_id="cure-01-02", new_id="003", dependent="002",
+        skip="cure-01-02", criteria="the lexer rejects 0o17"),
+        ids=("cure-01-02",)) == "edited"
+
+    carried = _tasks(sup)["003"]["successCriteria"]
+    assert carried == f"the lexer rejects 0o17; {REOPENED}"
+    assert CURED not in carried
+    [ev] = _events(sup, CARRIED)
+    assert (ev["taskId"], ev["supersedes"], ev["rootId"], ev["clause"]) == (
+        "003", "cure-01-02", "cure-01-02", REOPENED)
+
+
+def test_a_steer_insert_over_a_reopened_cure_carries_that_cures_own_clause(
+        tmp_path, config_dir):
+    from ralphd.engine import hat_tools
+    sup = _reopened_cure_supervisor(tmp_path)
+    broker = hat_tools.SteerToolBroker(
+        sup.run, carry_cure_criteria=sup._carry_cure_criteria)
+
+    assert broker.execute("task-insert", {"task": {
+        "id": "006", "title": "lex macro bodies", "supersedes": ["cure-01-02"],
+        "successCriteria": "the lexer rejects 0o17"}})["ok"] is True
+
+    carried = _tasks(sup)["006"]["successCriteria"]
+    assert carried == f"the lexer rejects 0o17; {REOPENED}"
+    assert CURED not in carried
+    [ev] = _events(sup, CARRIED)
+    assert (ev["rootId"], ev["clause"], ev["source"]) == (
+        "cure-01-02", REOPENED, "steer")
+
+
+def test_an_insert_two_hops_from_a_reopened_cure_carries_that_cures_clause(
+        tmp_path, config_dir):
+    sup = _reopened_cure_supervisor(tmp_path, hop=True)
+
+    assert _resolve_cure(sup, _cure_edit(
+        sup, sup_id="003", new_id="005", dependent="004", skip="003",
+        criteria="the lexer rejects 0o17"), ids=("003",)) == "edited"
+
+    assert _tasks(sup)["005"]["successCriteria"] == (
+        f"the lexer rejects 0o17; {REOPENED}")
+    [ev] = _events(sup, CARRIED)
+    assert (ev["supersedes"], ev["rootId"]) == ("003", "cure-01-02")
+
+
+@pytest.mark.parametrize("ruling_on, expected", [
+    ("cure-01-01", REOPENED),   # a ruling on the reopened root is history
+    ("cure-01-02", AMENDED),    # a ruling on the superseded cure is the rule
+])
+def test_a_ruling_counts_only_on_the_replacement_chain_of_the_superseded_cure(
+        tmp_path, config_dir, ruling_on, expected):
+    sup = _reopened_cure_supervisor(tmp_path, ruling_on=ruling_on)
+
+    assert _resolve_cure(sup, _cure_edit(
+        sup, sup_id="cure-01-02", new_id="003", dependent="002",
+        skip="cure-01-02", criteria="the lexer rejects 0o17"),
+        ids=("cure-01-02",)) == "edited"
+
+    assert _tasks(sup)["003"]["successCriteria"] == (
+        f"the lexer rejects 0o17; {expected}")

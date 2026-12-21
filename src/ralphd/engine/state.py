@@ -6313,18 +6313,39 @@ def cure_ruling_for(task_id: str, amendments: list | None, approach,
     return chosen
 
 
+def cure_replacement_chain_ids(tasks: list, task_id: str,
+                               current_pass_ids=None) -> list[str]:
+    """PRD v0.43 A.4: the ids from `task_id` (first) to the NEAREST
+    review-cure-origin task it replaces (last), along `supersedes` only --
+    `[task_id]` when `task_id` is itself a review-cure-origin task. Unlike
+    `review_cure_lineage_ids` it never follows `reopensCureTaskId`: a cure
+    that reopens an earlier pass's finding carries its own, later
+    `cured_when`, so the clause a substitute inherits is THAT cure's, never
+    the historical root's. The first link is resolved against
+    `current_pass_ids` exactly as `is_review_cure` resolves it."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    task = by_id.get(task_id)
+    if not isinstance(task, dict) or is_review_cure_origin(task):
+        return [task_id]
+    chain = review_cure_supersedes_chain(tasks, task, current_pass_ids)
+    return [task_id, *(str(t.get("id")) for t in chain or [])]
+
+
 def effective_cure_criteria(run_root: Path, tasks: list, task_id: str, *,
                             amendments: list | None, approach,
                             applied_reopens=(), current_pass_ids=None
                             ) -> dict | None:
     """PRD v0.43 A.4: the rule a cure (`is_review_cure`) `task_id` is held to,
     or `None` when `task_id` is no cure. Walks the replacement chain from
-    `task_id` up to its root cure (`review_cure_lineage_ids`, so two hops are
-    followed) and takes the NEAREST operator ruling on it (`cure_ruling_for`);
-    with none, the rule is the root's own `cured_when`.
+    `task_id` up to the nearest review-cure-origin task it replaces
+    (`cure_replacement_chain_ids`: `supersedes` only, so two hops are
+    followed, but a reopened earlier pass's cure is not) and takes the
+    NEAREST operator ruling on it (`cure_ruling_for`); with none, the rule is
+    that cure's own `cured_when`.
 
-    Returns `{"rootId", "original", "ruling", "rule", "waived"}`: `original`
-    is the root's `cured_when` (`None` when unknown), `ruling` the entry or
+    Returns `{"rootId", "original", "ruling", "rule", "waived"}`: `rootId` is
+    that nearest cure, `original` its `cured_when` (`None` when unknown),
+    `ruling` the entry or
     `None`, `rule` the text to hold the work to (`None` for a waived
     obligation or an unknown `cured_when`), `waived` true for a `waive`
     ruling."""
@@ -6332,7 +6353,7 @@ def effective_cure_criteria(run_root: Path, tasks: list, task_id: str, *,
     task = by_id.get(task_id)
     if task is None or not is_review_cure(tasks, task, current_pass_ids):
         return None
-    path = review_cure_lineage_ids(tasks, task_id, current_pass_ids)
+    path = cure_replacement_chain_ids(tasks, task_id, current_pass_ids)
     root_id = path[-1]
     original = cure_root_cured_when(run_root, tasks, root_id)
     ruling = None
@@ -6355,8 +6376,10 @@ def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
                         ) -> list[dict]:
     """PRD v0.43 A.4: when the inserted `task` supersedes an `is_review_cure`
     task, append the cure's effective rule (`effective_cure_criteria`: the
-    operator ruling's version along the replacement chain, the root's
-    `cured_when` otherwise, nothing for a waived cure) to its
+    operator ruling's version along the replacement chain, otherwise the
+    `cured_when` of the nearest review cure that chain reaches -- the
+    superseded cure's own, never a reopened earlier pass's -- nothing for a
+    waived cure) to its
     `successCriteria` IN PLACE, unless that text is already verbatim in it.
     Returns one `{"taskId", "supersedes", "rootId", "clause", "ruling"}` per
     clause appended (the data of the `cure.criteria_carried` events the
