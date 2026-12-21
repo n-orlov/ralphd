@@ -970,6 +970,7 @@ _PLAIN_ONLY = "Prefix-A1  q7Zt4  W9xk2-Tail9"        # matches the plain join al
 _LF_ONLY = "  q7Zt4\n  W9xk2"                        # matches stdout+LF+stderr alone
 _HEAD = "engine: loading provider keys\n"
 _TAIL = "engine: fatal: provider keys rejected\n"
+_TWIN = "B7v2x\nengine: boot checkpoint\nA4m9q"     # both streams, no final LF
 _JOIN_ROWS = {
     "wholly-in-stdout": dict(
         secrets=[_KEY3], out=_HEAD + _KEY3 + "\n", err=_TAIL,
@@ -1060,6 +1061,22 @@ _JOIN_ROWS = {
         err="Pa1x7\nQb2y8\nRc3z9\n" + _TAIL, leaks=("Pa1x7", "Qb2y", "Rc3z9"),
         kept=("engine: loading provider keys", "engine: local configuration loaded",
               "engine: fatal: provider keys rejected")),
+    # Two readings with the SAME text at different source locations: stdout
+    # and stderr identical, so both join orders read alike, yet each matches
+    # the credential at its own boundary (stdout's end into stderr's start,
+    # and stderr's end into stdout's start). Every reading is projected, not
+    # one per text (verify's probe of bbf3e879a: the inserted-LF joins), and
+    # the same rule's cases it did not list: the plain joins, and the joins
+    # of a CRLF the boundary cut in both orders.
+    "identical-streams-inserted-lf-joins": dict(
+        secrets=["A4m9q\nB7v2x"], out=_TWIN, err=_TWIN,
+        leaks=("A4m9q", "B7v2x"), kept=("engine: boot checkpoint",)),
+    "identical-streams-plain-joins": dict(
+        secrets=["A4m9qB7v2x"], out=_TWIN, err=_TWIN,
+        leaks=("A4m9q", "B7v2x"), kept=("engine: boot checkpoint",)),
+    "identical-streams-split-crlf-joins": dict(
+        secrets=["A4m9q\nB7v2x"], out="\n" + _TWIN + "\r", err="\n" + _TWIN + "\r",
+        leaks=("A4m9q", "B7v2x"), kept=("engine: boot checkpoint",)),
     # A credential that shares its first and last character with the marker
     # that replaces it ([ ... ]) is hidden to its last line.
     "bracketed-multiline-credential": dict(
@@ -1231,3 +1248,22 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
             return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
         shown = _scrub_merged_streams(out, err, scrub=scrub)
         assert not [tok for tok in toks if tok in shown], (value, out, err, shown)
+    # Identical streams, each ending on a value's head and opening on its rest:
+    # every join order reads alike, yet each matches at its own boundary, so
+    # every copy of every token is part of a match and none may survive.
+    for _ in range(600):
+        toks = [f"{rnd.choice('ABCDEFGH')}{rnd.randint(10, 99)}{rnd.choice('wxyz')}"
+                for _ in range(rnd.randint(2, 3))]
+        sep = rnd.choice(["\n", "\r\n", ""])
+        value = sep.join(toks)
+        lf_value = value.replace("\r\n", "\n")
+        k = rnd.randint(1, len(toks) - 1)
+        head = sep.join(toks[:k]) + (sep if rnd.random() < 0.5 else "")
+        rest = value[len(head):]
+        twin = (rest + ("\n" if rest and rnd.random() < 0.5 else "")
+                + rnd.choice(["engine: boot checkpoint\n", "x\n", ""]) + head)
+
+        def scrub(t: str) -> str:
+            return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
+        shown = _scrub_merged_streams(twin, twin, scrub=scrub)
+        assert not [tok for tok in toks if tok in shown], (value, twin, shown)

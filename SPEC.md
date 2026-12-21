@@ -7752,7 +7752,8 @@ opening the other are one line break of the join that puts them together (stdout
 then stderr, or stderr then stdout), each stream apart and the two joined every
 supported way (with and without a line break between, in either order), and what
 each reading masks is carried back as source spans of the original stdout and stderr
-text, united across readings: a line is hidden when any span touches it and shown
+text, united across readings (every reading is projected, also two whose text is
+the same at different source locations, as when stdout and stderr are identical): a line is hidden when any span touches it and shown
 whole otherwise (a neighbouring line is never hidden for sharing a reading's line
 with a credential), before any edge is trimmed, the
 log is split or the last 50 lines are selected, so a

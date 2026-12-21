@@ -3741,8 +3741,12 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
                 readings.append(joined(first, second, "", 0))
             if not norm[first].endswith("\n"):
                 readings.append(joined(first, second, "\n", 0))
-    seen: set[str] = set()
-    readings = [r for r in readings if not (r[0] in seen or seen.add(r[0]))]
+    # Two readings can hold the SAME text at different source locations --
+    # stdout and stderr identical, so each join order reads alike -- and each
+    # one's spans map back to different stretches of the streams: every
+    # reading is projected, and only the scrub of a text already seen is
+    # reused, never its mapping.
+    spans_of: dict[str, list[tuple[int, int, str]]] = {}
     lines = base.splitlines(keepends=True)
     starts: list[int] = []
     at = 0
@@ -3755,7 +3759,9 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     for text, pieces in readings:
         if not text:
             continue
-        for start, end, repl in _masked_spans(text, scrub(text)):
+        if text not in spans_of:
+            spans_of[text] = _masked_spans(text, scrub(text))
+        for start, end, repl in spans_of[text]:
             marks = _REDACTED_MARK_RE.findall(repl)
             for ts, te, off in pieces:
                 lo, hi = max(start, ts), min(end, te)
