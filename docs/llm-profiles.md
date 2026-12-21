@@ -106,17 +106,23 @@ Resolution rules:
   provider's quote, then `pricing:`, then the built-in table);
   `subscription`/`free` report `$0` and keep the would-be price apart as the
   list-equivalent, for those rows only. Fallbacks: no block means payer = the
-  profile name and basis = `metered`, and a `harness: claude-code` profile is
-  always `subscription` (any other basis is a `ProfileError`). A `harness:
+  profile name and basis = `metered`, and a `harness: claude-code` profile on
+  a subscription route is always `subscription` (any other basis is a
+  `ProfileError`); one whose default `model` its `anthropic_compatible` block
+  maps bills that block's basis instead (see "Claude Code on an
+  Anthropic-compatible endpoint" below). A `harness:
   codex` profile bills `metered` by default and refuses `subscription` (a
   `ProfileError`, and `ralphctl start --billing-basis subscription` exits `2`
   with `--billing-basis 'subscription' contradicts harness 'codex'`); a codex
   hat is always stamped `metered` unless the profile labels it `chargeback`
   or `free`, with the profile's payer. In a mixed run
   a `pi` hat under a `claude-code` profile is stamped with the profile name
-  and `metered`, and a `claude-code` hat under any other profile (or `--llm
-  host`) with the registry `config.yaml`'s `billing.subscription_payer`
-  (default `claude-code subscription`). Several profiles may share one payer
+  and `metered`, and a `claude-code` hat on a subscription route under any
+  other profile (or `--llm host`) with the registry `config.yaml`'s
+  `billing.subscription_payer` (default `claude-code subscription`) and
+  `subscription`; a `claude-code` hat whose resolved model the profile's
+  `anthropic_compatible` block maps is stamped with the profile's own payer
+  and the block's basis instead, whatever the profile's harness. Several profiles may share one payer
   label; their rows merge. `--llm host` takes payer and basis from the
   registry `config.yaml`'s `billing:` block (default `host models.json`,
   `metered`), and `--llm none` is never grouped. `ralphctl start

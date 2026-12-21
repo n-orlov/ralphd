@@ -132,7 +132,7 @@ there, and a `ralphctl rule` is recorded for the judges but releases nothing). S
   and `router`. Override with `--model-for HAT=REF` and
   `--model-for-tier HAT:TIER=REF` (tiers `trivial|normal|hard`).
 - **Harnesses.** `pi` is the default; `claude-code` drives the Claude Code SDK and
-  always bills as a subscription; `codex` runs an OpenAI-family hat on the Codex CLI. Choose per hat with `--harness-for HAT=NAME` or a
+  bills as a subscription unless a profile's `anthropic_compatible` block maps the hat's model to an endpoint; `codex` runs an OpenAI-family hat on the Codex CLI. Choose per hat with `--harness-for HAT=NAME` or a
   profile's `harness:`.
 - **Payer and basis.** `--billing-payer TEXT` and `--billing-basis
   metered|subscription|chargeback|free` override the profile's `billing:` block for

@@ -192,9 +192,11 @@ as its weakest layer (profile, registry `config.yaml`, template,
 `--billing-payer`/`--billing-basis`, else the profile's `billing:` (the
 registry `config.yaml`'s for `--llm host`), else the profile name and
 `metered`. It is inlined into `job.yaml` so `resume` replays it, and
-`--llm none` writes none. A `claude-code` hat is always stamped
-`subscription`, under the registry's `subscription_payer` label when the
-run's profile is not itself a `claude-code` one. LLM profiles and engine
+`--llm none` writes none. A `claude-code` hat on a subscription route is
+always stamped `subscription`, under the registry's `subscription_payer` label
+when the run's profile is not itself a `claude-code` one; a `claude-code` hat
+whose resolved model the profile's `anthropic_compatible` block maps (E.6) is
+stamped with the profile's own payer and the block's basis. LLM profiles and engine
 environment overrides have their own documented merge rules. In particular, `RALPHD_NOTIFIER_URL` in the engine
 process overrides `job.yaml`'s notifier URL; the URL has a flag/template
 setting but no registry-wide default.

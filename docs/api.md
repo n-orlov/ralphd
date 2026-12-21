@@ -1732,7 +1732,8 @@ started before 0.32.1, and `--llm none`), which is never payer-stamped. Like
 `priceStrategy` it is the **effective** value: a hand-edited block with a bad
 `basis` or a blank `payer` is repaired (with a warning in the engine log) to
 `metered` or the profile name, a `claude-code` profile's basis is always
-`subscription`, and only a value that is not a mapping at all degrades to
+`subscription` unless its default model is mapped by its `anthropic_compatible`
+block (E.6, which keeps that block's basis), and only a value that is not a mapping at all degrades to
 `null`.
 
 `priceTables` (v0.6, #14) answers *which* table may produce a rate for this
