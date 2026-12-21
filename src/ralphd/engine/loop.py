@@ -23017,52 +23017,89 @@ class LoopSupervisor:
 
     def _pre_review_gate_cures_can_move(self) -> bool:
         """PRD v0.43 A.3: True while a surviving cure task (or replacement)
-        of an open gate record can still move: it is in one of
-        `_GATE_CURE_MOVING_STATUSES`, or it is `failed` with `failureKind:
+        of an open gate record can still move (`_pre_review_gate_progress`).
+        False means the pass's cures will move no further (a cure left
+        `failed` with nothing to replace it, or a replacement blocked behind
+        one): the gate is not run past them (`_park_pre_review_gate_stuck`)."""
+        return self._pre_review_gate_progress()[0]
+
+    def _pre_review_gate_progress(self) -> tuple[bool, list[str]]:
+        """PRD v0.43 A.3: `(can move, stuck ids)` over the surviving cures
+        and replacements of this approach's open gate records.
+
+        A survivor can still move when it is `failed` with `failureKind:
         validation-exhausted` and that dead end has not been detected on
         this approach yet -- its handling (`_detect_validation_exhausted`)
         may still replace it, and the gate waits for a replacement like any
-        surviving task. False means the pass's cures will move no further
-        (a cure left `failed` with nothing to replace it): the gate is not
-        run past them (`_park_pre_review_gate_stuck`)."""
-        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
-        tasks = self.run.read_tasks().get("tasks") or []
-        seen = self._dead_end_seen_exhausted()
-        for pass_id in pre_review_gate.open_records(
-                gates, approach=self._current_approach()):
-            for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
-                status = t.get("status", "pending")
-                if status in self._GATE_CURE_MOVING_STATUSES:
-                    return True
-                if (status == "failed"
-                        and t.get("failureKind")
-                        == TASK_FAILURE_VALIDATION_EXHAUSTED
-                        and (self._approach, str(t["id"])) not in seen):
-                    return True
-        return False
+        surviving task -- or when it is in one of
+        `_GATE_CURE_MOVING_STATUSES` and every dead (`failed`/`skipped`)
+        root it depends on, directly or through a chain of other tasks
+        (`state.task_blocked_by_chain`), can still move in the same sense.
+        A replacement that depends on a different cure which ran out of
+        attempts and was already handled with nothing to replace it can
+        therefore move no further, however `pending` it reads.
 
-    def _pre_review_gate_stuck_ids(self) -> list[str]:
-        """PRD v0.43 A.3: the surviving cures (and replacements) of this
-        approach's open gate records that are unsettled and can move no
-        further -- a cure left `failed` with nothing to replace it, say --
-        in plan order. Empty with no `pre_review_gate_cmd`, with no open
-        record, and while any surviving cure can still move (a gate that
-        cannot run yet is waiting, not stuck)."""
-        if (not self.cfg.pre_review_gate_cmd
-                or self._pre_review_gate_cures_can_move()):
-            return []
+        While any survivor can move the result is `(True, [])`: a gate that
+        cannot run yet is waiting, not stuck. Otherwise the stuck ids are
+        what the park names, in plan order: each unsettled survivor that
+        cannot move on its own, and the dead roots blocking each survivor
+        that would otherwise move (the exhausted cure, not only the
+        replacement waiting on it)."""
         gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
-        tasks = self.run.read_tasks().get("tasks") or []
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks") or []
+        records = pre_review_gate.open_records(
+            gates, approach=self._current_approach())
+        if not records:
+            return False, []
+        seen = self._dead_end_seen_exhausted()
+        by_id = {str(t.get("id")): t for t in tasks
+                 if isinstance(t, dict) and t.get("id") not in (None, "")}
+        order = {tid: i for i, tid in enumerate(by_id)}
         done = ("validated",) if self.cfg.vigilant else (
             "completed", "validated")
-        stuck: list[str] = []
-        for pass_id in pre_review_gate.open_records(
-                gates, approach=self._current_approach()):
+
+        def may_be_replaced(t: dict) -> bool:
+            return (t.get("status") == "failed"
+                    and t.get("failureKind")
+                    == TASK_FAILURE_VALIDATION_EXHAUSTED
+                    and (self._approach, str(t.get("id"))) not in seen)
+
+        chain: dict | None = None
+        stuck: set[str] = set()
+        for pass_id in records:
             for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
-                if (t.get("status", "pending") not in done
-                        and str(t["id"]) not in stuck):
-                    stuck.append(str(t["id"]))
-        return stuck
+                status = t.get("status", "pending")
+                if status in done:
+                    continue
+                if may_be_replaced(t):
+                    return True, []
+                if status not in self._GATE_CURE_MOVING_STATUSES:
+                    stuck.add(str(t["id"]))
+                    continue
+                if chain is None:
+                    chain = state.task_blocked_by_chain(
+                        tasks, settled=self._settled_petitioned_ids(doc))
+                dead = [r for r in chain.get(str(t["id"]), [])
+                        if by_id.get(r, {}).get("status")
+                        in state.TASK_DEPENDENCY_DEAD_STATUSES
+                        and not may_be_replaced(by_id[r])]
+                if not dead:
+                    return True, []
+                stuck.update(dead)
+        return False, sorted(stuck, key=lambda tid: order.get(tid, len(order)))
+
+    def _pre_review_gate_stuck_ids(self) -> list[str]:
+        """PRD v0.43 A.3: what the park of a stuck gate pass names
+        (`_pre_review_gate_progress`): the surviving cures (and
+        replacements) of this approach's open gate records that are
+        unsettled and can move no further -- a cure left `failed` with
+        nothing to replace it, say -- and the dead roots a blocked survivor
+        waits on, in plan order. Empty with no `pre_review_gate_cmd`, with
+        no open record, and while any surviving cure can still move."""
+        if not self.cfg.pre_review_gate_cmd:
+            return []
+        return self._pre_review_gate_progress()[1]
 
     def _park_pre_review_gate_stuck(self) -> bool:
         """PRD v0.43 A.3: the pass of an open gate record ends here when one
