@@ -6532,6 +6532,16 @@ rollups, and it is carried only while every contributor to the bucket was free:
 a bucket that mixes priced money (or billed-but-unpriced tokens) with free
 iterations is priced.
 
+The anomaly is announced once, as a warning (`COST_ZERO_QUOTE_NOTICE`) when
+`_accumulate_cost` meets the quote. Under an effective `subscription` basis a
+$0 quote is the route's expected price, so no warning is logged: the loop tells
+the runner the call's basis (`runner.run(billing_basis=...)`, from
+`JobConfig.billing_for(harness, model)`, absent for a run without `billing`)
+before the message is accounted, because the stamp itself comes only after the
+iteration. `metered` and `chargeback` calls and unstamped runs warn as before,
+and the usage fields (`costZeroQuoted`, `costPriced: false`) are recorded
+either way.
+
 **A subscription bills nothing per token.** An iteration on the `claude-code`
 harness (a hat on a model the profile's `anthropic_compatible` block maps is
 metered instead, E.6: its SDK price counts in no bucket and its cost is derived

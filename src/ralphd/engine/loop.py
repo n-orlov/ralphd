@@ -4422,6 +4422,7 @@ class LoopSupervisor:
             if watch := self._spend_watch_for(phase, model=model):
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
+            extension_kw.update(self._billing_basis_kw(bundle.harness, model))
             async with self._condition_polls_beside():
                 result = await runner.run(
                     prompt, itdir / "output.jsonl", model=model,
@@ -4811,6 +4812,13 @@ class LoopSupervisor:
         # (unstamped) usage leaves `total` untouched.
         state.accumulate_payer_usage(total, usage, model=model)
         self.run.update_status(usage=total)
+
+    def _billing_basis_kw(self, harness: str, model: str | None) -> dict:
+        """E.7: the effective billing basis of a call, as the `runner.run`
+        keyword that tells the runner before it accounts a message. Empty for
+        a run without `billing`, so such a call is exactly what it was."""
+        pb = self.cfg.billing_for(harness, model)
+        return {"billing_basis": pb[1]} if pb else {}
 
     def _stamp_billing(self, usage: dict, harness: str,
                        model: str | None = None) -> None:
@@ -11503,6 +11511,7 @@ class LoopSupervisor:
         kw = dict(runner_kw or {})
         if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
+        kw.update(self._billing_basis_kw(harness, model))
         async with self._condition_polls_beside():
             result = await runner.run(
                 prompt, transcript, model=model,

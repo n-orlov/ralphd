@@ -181,6 +181,10 @@ class IterationResult:
     # because its running cost reached a spend cap (`spend_caps.SpendWatch`).
     # It took the `iteration_timeout_s` kill path, so `timed_out` is set too.
     spend_interrupted: bool = False
+    # E.7: the billing basis the hat's call is stamped with, told to the runner
+    # before it accounts a message (`_accumulate_cost`), because the loop only
+    # stamps it afterwards. None when the run carries no `billing`.
+    billing_basis: str | None = None
 
     @property
     def last_line(self) -> str:
@@ -264,7 +268,8 @@ class AgentRunner(Protocol):
                   hat_tools: list | None = None,
                   spend_watch: spend_caps.SpendWatch | None = None,
                   cwd: Path | None = None,
-                  no_tools: bool = False
+                  no_tools: bool = False,
+                  billing_basis: str | None = None
                   ) -> IterationResult: ...
 
 
@@ -780,6 +785,7 @@ class PiRunner(_ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `hat_tools` is the `AgentRunner` slot for a harness that wires
         # ralphd's hat tools itself; pi receives them as `extensions`
@@ -832,7 +838,8 @@ class PiRunner(_ChildProcessRunner):
                 {own_token} if own_token else set()):
             env.pop(name, None)
         return await self._run_child(cmd, env, prompt, transcript,
-                                     IterationResult(), timeout_s,
+                                     IterationResult(billing_basis=billing_basis),
+                                     timeout_s,
                                      startup_timeout_s, model=model,
                                      spend_watch=spend_watch, cwd=cwd)
 
@@ -960,6 +967,7 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
@@ -969,7 +977,7 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         endpoint = self._anthropic_compatible()
         self._endpoint_route = anthropic_endpoint_model(endpoint, model) is not None
         result = IterationResult(
-            harness=self.harness,
+            harness=self.harness, billing_basis=billing_basis,
             rate_limit=None if self._endpoint_route else self._last_rate_limit)
         if self._child_uid() == 0:
             result.error_message = (
@@ -1309,8 +1317,12 @@ def _accumulate_cost(usage: dict, result: IterationResult,
     result.usage["costPriced"] = False
     if zero_quote:
         result.usage["costZeroQuoted"] = True
-        log.warning("cost: %s (model=%s, %d tokens)",
-                    state.COST_ZERO_QUOTE_NOTICE, model or "unknown", billed)
+        # E.7: on a subscription route a $0 quote is the expected price, so
+        # the anomaly notice is not given; every other basis warns as before.
+        if result.billing_basis != state.COST_BASIS_SUBSCRIPTION:
+            log.warning("cost: %s (model=%s, %d tokens)",
+                        state.COST_ZERO_QUOTE_NOTICE, model or "unknown",
+                        billed)
     derived = pricing.derive(usage, model) if pricing else None
     if derived is None:
         result.usage["costDerived"] = False
@@ -1433,10 +1445,12 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
-        result = IterationResult(harness=self.harness)
+        result = IterationResult(harness=self.harness,
+                                 billing_basis=billing_basis)
         # Absolute: the wrapper runs with the workspace as its cwd.
         scratch = Path(os.path.abspath(
             transcript.with_name(transcript.stem + ".codex-scratch")))

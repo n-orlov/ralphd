@@ -845,6 +845,11 @@ billed (the sentinel row above), or the operator **declared** the route free in
 `pricing.free` (`costFree: true`, carried into the run/`byPhase`/`byApproach`
 rollups so a reader cannot mistake it for the anomaly).
 
+The log warning for the anomaly is given only when the call's effective billing
+basis is not `subscription`: a $0 quote on a subscription route is its expected
+price. The warning is the only thing that changes; the recorded usage is the
+same under every basis.
+
 ### `GET /iterations/{n}`
 One iteration's `meta.json`. Besides the model and harness it carries `thinking` or `effort`, the level the dispatch handed the harness; each key is written only when the hat's bundle carries that setting, so both are absent for a hat with neither. The iteration-detail payload behind `ralphctl iteration --json` and the hub dialog adds `thinkingDisplay` (`thinking: <level>`, `effort: <level>`, or the empty string).
 
