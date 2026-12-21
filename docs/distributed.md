@@ -25,6 +25,18 @@ certificate otherwise). Every frame is one text message holding one canonical JS
 `log` and `service` frame types are refused. Frame types, their schemas and which of them are numbered
 on a link are listed here as the frames module defines them.
 
+### The codec
+
+`ralphd.dist.protocol.codec` decodes every frame and every command's canonical arguments before
+anything is compared. Canonical JSON has sorted keys, no whitespace and UTF-8 text, so equal values
+have equal bytes, and a stored binding must equal its own canonical form byte for byte. Every number is
+a JSON integer in [0, 2^53): a float form (`2.0`), a string, a boolean or `null` where a number is
+required, a negative value, 2^53 or more, `NaN` and the infinities are refused. So are duplicate object
+keys, invalid UTF-8 (a lone surrogate escape too), unknown fields and missing fields. Epoch, seq,
+generation, link number and attempt must be at least 1; positions, offsets and counts at least 0, with
+`0` meaning no event. A numeric `null` is allowed only where a schema declares the field nullable (an
+unbound worker's hello). The same refusals apply inside canonical command arguments.
+
 ## The admin interface
 
 The controller serves a local admin socket. Its verbs, their arguments and the shape of an answer
