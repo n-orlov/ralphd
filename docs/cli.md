@@ -5290,6 +5290,16 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   run-detail payload (`tasks`), so no extra request is made, and the same
   text-nodes-only discipline applies: criteria are agent-authored prose full
   of backticks, `<` and fenced snippets.
+  Between status and title the table has a **tier** column (PRD v0.43 D.2): a
+  pill with the task's effective tier, `normal → hard` when escalation moved it
+  off the baseline, and a `ladder spent` marker (its title explains that the
+  task already ran at the top tier and was still rejected) once
+  `tierLadderExhausted` is set; a task with no `tier` reads `normal`. The words
+  come from the server (the payload's `taskTierDisplay` map, the same on an archived
+  approach's table); the page only places text nodes. Under 700px the column
+  hides and the same pill shows inside the status cell, so the table never
+  scrolls sideways. The task dialog lists `baseline tier:`, `effective tier:`
+  and `tier ladder exhausted:`.
   A **failed** row carries a second pill naming which kind of failed it is
   (task 025, issue #33: `requirement-unmet` or `validation-exhausted`, also on
   the row as `data-failure-kind`), and its dialog's `status:` line reads

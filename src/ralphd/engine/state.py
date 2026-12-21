@@ -5523,6 +5523,45 @@ def task_effective_tier(task: dict) -> str:
     return task_baseline_tier(task)
 
 
+# The hub payload's `{task id: format_task_tier(task)}` map (D.2), beside `tasks`.
+TASK_TIER_DISPLAY_FIELD = "taskTierDisplay"
+TASK_LADDER_SPENT_MARKER = "ladder spent"
+TASK_LADDER_SPENT_TITLE = (
+    "this task already ran at the top tier (`hard`) and was still rejected, "
+    "so the tier ladder has nowhere left to escalate to")
+
+
+def format_task_tier(task: dict) -> dict:
+    """PRD v0.43 D.2: the hub's tier wording for one task, decided here so the
+    page only places text nodes (the `taskStatusText` discipline).
+
+    `text` is the effective tier, or `baseline -> effective` (with an arrow)
+    when escalation moved it off the baseline; a record with no recognised
+    `tier` reads `normal` (`task_baseline_tier`'s own degrade rule).
+    `marker`/`markerTitle` are the `ladder spent` pill and its explanation,
+    empty unless the record carries `tierLadderExhausted`. `lines` are the
+    task dialog's own lines: baseline, effective tier and the exhausted flag.
+    Read-only; never writes the record."""
+    baseline = task_baseline_tier(task)
+    effective = task_effective_tier(task)
+    exhausted = bool(isinstance(task, dict)
+                     and task.get(TASK_TIER_LADDER_EXHAUSTED_FIELD) is True)
+    text = effective if baseline == effective else f"{baseline} \u2192 {effective}"
+    return {
+        "text": text,
+        "baseline": baseline,
+        "effective": effective,
+        "ladderExhausted": exhausted,
+        "marker": TASK_LADDER_SPENT_MARKER if exhausted else "",
+        "markerTitle": TASK_LADDER_SPENT_TITLE if exhausted else "",
+        "lines": [
+            f"baseline tier: {baseline}",
+            f"effective tier: {effective}",
+            f"tier ladder exhausted: {'yes' if exhausted else 'no'}",
+        ],
+    }
+
+
 def task_row_effective_tier(tasks: list) -> str | None:
     """Task 019 (#68 requirement G, hub row): the highest effective tier ANY
     task in `tasks` currently sits at (task 014's escalation ladder,

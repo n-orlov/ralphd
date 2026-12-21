@@ -462,9 +462,10 @@ def test_a_hyphenated_status_pill_never_breaks_across_two_lines(tmp_path, pw):
 
         # Task 036 (G.4) added the time/cost columns after title -- 5
         # headers now, not 3 -- but the squeeze rules above only target the
-        # first three (id/status/title), which is all this test's pill-wrap
-        # property needs.
-        assert int(pw.eval_js(_SQUEEZE)) == 5
+        # first three, which is all this test's pill-wrap property needs.
+        # PRD v0.43 D.2 put the tier column between status and title: 6
+        # headers, the third squeezed one being the tier column.
+        assert int(pw.eval_js(_SQUEEZE)) == 6
         width = float(pw.eval_js(_PILL_WIDTH))
         height = float(pw.eval_js(_PILL_HEIGHT))
         cell = float(pw.eval_js(_PILL_CELL_WIDTH))

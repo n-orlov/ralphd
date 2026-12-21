@@ -762,9 +762,43 @@ function taskStatusText(doc, t) {
   return text;
 }
 
+// PRD v0.43 D.2: the tier pill's nodes. Every word -- the tier text, the
+// `ladder spent` marker and its explanatory title -- is the server's
+// (`engine.state.format_task_tier`, attached as the `taskTierDisplay` map by
+// `ui_server._with_task_tier_display`); this only places text nodes. A payload
+// that carries no `taskTierDisplay` (an engine older than this field) shows a dash
+// rather than a tier this page would have to word itself.
+function taskTierDisplay(doc, t) {
+  const map = doc && typeof doc.taskTierDisplay === "object" && doc.taskTierDisplay
+    ? doc.taskTierDisplay : null;
+  const td = map && t ? map[t.id == null ? "" : String(t.id)] : null;
+  return td && typeof td === "object" ? td : null;
+}
+
+function taskTierNodes(doc, t) {
+  const td = taskTierDisplay(doc, t);
+  if (!td) return [h("span", { class: "pill pill-tier tier-unknown" }, ["\u2014"])];
+  const nodes = [h("span", {
+    class: "pill pill-tier tier-" + String(td.effective || "").replace(/[^a-z0-9-]/g, "-"),
+    "data-tier-baseline": String(td.baseline || ""),
+    "data-tier-effective": String(td.effective || ""),
+  }, [String(td.text || "")])];
+  if (td.marker) {
+    nodes.push(" ", h("span", {
+      class: "pill pill-tier-spent",
+      title: String(td.markerTitle || ""),
+    }, [String(td.marker)]));
+  }
+  return nodes;
+}
+
 function taskDialogText(t, doc) {
   const lines = [];
   lines.push("status: " + taskStatusText(doc, t));
+  const tierDisplay = taskTierDisplay(doc, t);
+  if (tierDisplay && Array.isArray(tierDisplay.lines)) {
+    for (const line of tierDisplay.lines) lines.push(String(line));
+  }
   if (isSteeringOrigin(t)) lines.push("origin: steer");
   if (isWorkerOrigin(t)) lines.push("origin: worker");
   if (t.priority != null) lines.push("priority: " + String(t.priority));
@@ -4084,7 +4118,7 @@ function phaseHeaderRow(phase, pid, runId) {
     class: "phase-group-header",
     "data-phase-id": String(pid),
     "data-phase-gate": phase ? String(phase.gate || "closed") : "",
-  }, [h("th", { colspan: "5" }, kids)]);
+  }, [h("th", { colspan: "6" }, kids)]);
 }
 
 function renderTasks(el, tasks, progressBudget, undefer) {
@@ -4121,7 +4155,8 @@ function renderTasks(el, tasks, progressBudget, undefer) {
     return;
   }
   const table = h("table", {}, [h("thead", {}, [h("tr", {}, [
-    h("th", {}, ["id"]), h("th", {}, ["status"]), h("th", {}, ["title"]),
+    h("th", {}, ["id"]), h("th", {}, ["status"]),
+    h("th", { class: "task-tier-col" }, ["tier"]), h("th", {}, ["title"]),
     h("th", {}, ["time"]), h("th", {}, ["cost"]),
   ])])]);
   const tbody = h("tbody", {});
@@ -4191,7 +4226,11 @@ function renderTasks(el, tasks, progressBudget, undefer) {
         ...(t.deferredUntil && undefer && undefer.live && undefer.undeferAvailable === true && undefer.runId
             ? [" ", ...undeferButton(undefer.runId, t.id)] : []),
         ...(budget ? [" ", pill("budget " + budget.used + "/" + budget.budget)] : []),
+        // PRD v0.43 D.2: on a narrow screen the tier column below is hidden
+        // and this copy of its nodes shows in the status cell instead.
+        h("span", { class: "task-tier-inline" }, [" ", ...taskTierNodes(doc, t)]),
       ]),
+      h("td", { class: "task-tier" }, taskTierNodes(doc, t)),
       h("td", {}, [String(t.title || "")]),
       // Task 036 (G.4; re-scoped task 001/PRD I.1, #207): each task's own
       // aggregated time and cost -- `timeDisplay`/`costDisplay`, summed

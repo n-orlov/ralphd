@@ -464,3 +464,78 @@ def test_task_dialog_text_carries_the_plan_fields():
     for field in ("status:", "priority:", "dependsOn:", "successCriteria:"):
         assert field in block, f"{field!r} missing from the task dialog: {block}"
     assert "t.successCriteria" in block, block
+
+
+# ----------------------------------------------------------------------
+# PRD v0.43 D.2: the task table's tier column -- the wording is the server's.
+# ----------------------------------------------------------------------
+
+_TIER_PLAN = {"tasks": [
+    {"id": "001", "title": "same", "status": "in-progress", "tier": "hard", "effectiveTier": "hard"},
+    {"id": "002", "title": "escalated", "status": "validation-failed", "tier": "normal",
+     "effectiveTier": "hard"},
+    {"id": "003", "title": "spent", "status": "failed", "tier": "hard", "effectiveTier": "hard",
+     "tierLadderExhausted": True},
+    {"id": "004", "title": "no tier", "status": "pending"},
+]}
+
+
+def test_format_task_tier_words_the_four_cases():
+    from ralphd.engine.state import format_task_tier
+    same, escalated, spent, bare = (format_task_tier(t) for t in _TIER_PLAN["tasks"])
+    assert same["text"] == "hard" and same["marker"] == "" and same["markerTitle"] == ""
+    assert escalated["text"] == "normal → hard" and escalated["marker"] == ""
+    assert spent["text"] == "hard" and spent["marker"] == "ladder spent"
+    assert "top tier" in spent["markerTitle"] and "escalate" in spent["markerTitle"]
+    assert bare["text"] == "normal" and bare["marker"] == ""
+    assert (bare["baseline"], bare["effective"], bare["ladderExhausted"]) == ("normal", "normal", False)
+    assert spent["lines"] == ["baseline tier: hard", "effective tier: hard", "tier ladder exhausted: yes"]
+    assert escalated["lines"] == ["baseline tier: normal", "effective tier: hard",
+                                  "tier ladder exhausted: no"]
+
+
+def test_format_task_tier_reads_an_unrecognised_tier_as_normal_and_ignores_a_non_true_flag():
+    from ralphd.engine.state import format_task_tier
+    got = format_task_tier({"id": "1", "tier": "legendary", "effectiveTier": 3,
+                            "tierLadderExhausted": "yes"})
+    assert got["text"] == "normal" and got["marker"] == "" and got["ladderExhausted"] is False
+
+
+def test_the_hub_run_detail_carries_the_tier_wording_per_task_and_replaces_a_forged_one(tmp_path, ui):
+    from tests.component.hub.test_cli_ui import _write_dead_run
+    reg = tmp_path / "reg"
+    run_dir = _write_dead_run(reg, "run-tier", state="failed", verdict="unverified")
+    plan = json.loads(json.dumps(_TIER_PLAN))
+    plan["taskTierDisplay"] = {"004": {"text": "forged", "marker": "forged"}}
+    (run_dir / "tasks.json").write_text(json.dumps(plan))
+    code, detail = ui(reg).get("/api/runs/run-tier")
+    assert code == 200, detail
+    shown = detail["tasks"]["taskTierDisplay"]
+    assert detail["tasks"]["tasks"] == plan["tasks"]       # the records stay what GET /tasks serves
+    assert [shown[i]["text"] for i in ("001", "002", "003", "004")] == [
+        "hard", "normal → hard", "hard", "normal"]
+    assert [shown[i]["marker"] for i in ("001", "002", "003", "004")] == ["", "", "ladder spent", ""]
+
+
+def test_app_js_places_the_server_tier_text_as_text_nodes_between_status_and_title():
+    rows = hd_APP_JS.split("function renderTasks(")[1].split("\nfunction ")[0]
+    assert rows.index('h("td", {}, [\n        pill(t.status)') < rows.index('class: "task-tier"') < \
+        rows.index('h("td", {}, [String(t.title')
+    nodes = hd_APP_JS.split("function taskTierNodes(")[1].split("\nfunction ")[0]
+    assert "td.text" in nodes and "td.marker" in nodes and "td.markerTitle" in nodes
+    for forbidden in ("innerHTML", "html:", "insertAdjacentHTML"):
+        assert forbidden not in nodes
+    assert "tierDisplay.lines" in hd_APP_JS.split("function taskDialogText(")[1].split("\n}")[0]
+
+
+def test_an_archived_approachs_task_table_carries_the_same_tier_wording(tmp_path):
+    from tests.component.hub.test_cli_ui import _write_dead_run
+    reg = tmp_path / "reg"
+    run_dir = _write_dead_run(reg, "run-tier-old", state="failed", verdict="unverified")
+    adir = run_dir / "approaches" / "01"
+    adir.mkdir(parents=True)
+    (adir / "tasks.json").write_text(json.dumps(_TIER_PLAN))
+    view = ui_server.approach_view(reg, "run-tier-old", 1)
+    shown = view["tasks"]["taskTierDisplay"]
+    assert [shown[i]["text"] for i in ("001", "002", "003", "004")] == [
+        "hard", "normal \u2192 hard", "hard", "normal"]

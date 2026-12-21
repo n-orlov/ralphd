@@ -820,3 +820,13 @@ a.parked-panel-link { color: inherit; text-decoration: underline; }
 .spend-bar.warn .spend-bar-fill { background: #d97706; }
 .spend-bar.spent .spend-bar-fill { background: #b91c1c; }
 .spend-bar.notional .spend-bar-fill { opacity: 0.6; }
+
+/* PRD v0.43 D.2: the task table's tier column (between status and title).
+   Under 700px the column folds into the status cell -- the inline copy shows,
+   the column hides -- so the table gains no horizontal scroll. */
+.pill-tier-spent { color: var(--err); border-color: var(--err); }
+.task-tier-inline { display: none; }
+@media (max-width: 700px) {
+  th.task-tier-col, td.task-tier { display: none; }
+  .task-tier-inline { display: inline; }
+}
