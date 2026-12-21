@@ -612,7 +612,8 @@ def out(args, obj, human: str | None = None):
         print(human if human is not None else json.dumps(obj, indent=2))
 
 
-def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+def sh(cmd: list[str], *, keep_line_ends: bool = False,
+       **kw) -> subprocess.CompletedProcess:
     """THE one call site for a docker-or-any-other-external-binary invocation
     in this file (steer 013 section 2, #183): a bare `subprocess.run` used to
     let `FileNotFoundError` escape straight past this wrapper whenever `cmd[0]`
@@ -637,7 +638,13 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
 
     E.2: output is captured as bytes and decoded by `_decode_output` (UTF-8,
     invalid bytes replaced), so a client answering with bytes that are not
-    UTF-8 hands its caller a malformed answer to decline, not a traceback."""
+    UTF-8 hands its caller a malformed answer to decline, not a traceback.
+
+    `keep_line_ends=True` leaves each stream's CR and CRLF line ends as the
+    child wrote them (E.2): `_dead_container_facts` joins a container's two
+    log streams before it normalises them, because a CRLF split across the
+    two (CR ending stdout, LF opening stderr) is ONE line break of the log,
+    and translating each stream on its own reads it as two."""
     if isinstance(kw.get("input"), str):
         kw["input"] = kw["input"].encode("utf-8")
     try:
@@ -646,30 +653,39 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(
             cmd, 127, stdout="",
             stderr=f"{cmd[0]}: command not found")
-    return decoded_process(res)
+    return decoded_process(res, keep_line_ends=keep_line_ends)
 
 
-def _decode_output(data) -> str:
+def _decode_output(data, *, keep_line_ends: bool = False) -> str:
     """A child's captured output as text (E.2): UTF-8, with every byte that
     is not valid UTF-8 replaced by U+FFFD rather than raised on, and line ends
     translated exactly as `text=True` translates them. A docker client (or a
     daemon behind it) that answers with bytes that are not UTF-8 is a
     malformed answer, which every reader of `sh()` already knows how to
     decline -- `_container_liveness` reads it as unknown -- never a
-    `UnicodeDecodeError` traceback out of `status` or `rm`."""
+    `UnicodeDecodeError` traceback out of `status` or `rm`. With
+    `keep_line_ends`, the line ends are left untranslated (see `sh`)."""
     if data is None:
         return ""
     if isinstance(data, str):
         return data
-    return data.decode("utf-8", errors="replace").replace(
-        "\r\n", "\n").replace("\r", "\n")
+    text = data.decode("utf-8", errors="replace")
+    return text if keep_line_ends else _lf_line_ends(text)
 
 
-def decoded_process(res: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+def _lf_line_ends(text: str) -> str:
+    """`text` with CRLF and bare CR line ends translated to LF, as `text=True`
+    translates them."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def decoded_process(res: subprocess.CompletedProcess, *,
+                    keep_line_ends: bool = False) -> subprocess.CompletedProcess:
     """`res` with its stdout and stderr decoded by `_decode_output`."""
-    return subprocess.CompletedProcess(res.args, res.returncode,
-                                       _decode_output(res.stdout),
-                                       _decode_output(res.stderr))
+    return subprocess.CompletedProcess(
+        res.args, res.returncode,
+        _decode_output(res.stdout, keep_line_ends=keep_line_ends),
+        _decode_output(res.stderr, keep_line_ends=keep_line_ends))
 
 
 def docker_sock() -> str:
@@ -3605,8 +3621,11 @@ def _dead_container_facts(container: str, n_lines: int,
     # would select the last lines before anything here could redact them, and
     # a cut through a multiline secret leaves fragments no whole-value match
     # can find (E.2). The last `n_lines` are selected below, after the scrub.
-    logs = sh([DOCKER, "logs", container] if scrub is not None
-              else [DOCKER, "logs", "--tail", str(n_lines), container])
+    # It is also read with its line ends as docker returned them: they are
+    # normalised once, on the joined streams (`_scrub_merged_streams`).
+    logs = (sh([DOCKER, "logs", container], keep_line_ends=True)
+            if scrub is not None
+            else sh([DOCKER, "logs", "--tail", str(n_lines), container]))
     # `docker logs` replays the container's OWN two streams onto the matching
     # two streams of its own process: a fatal message the engine wrote to
     # STDERR -- which is where a dying process writes, and the commonest
@@ -3638,10 +3657,15 @@ def _dead_container_facts(container: str, n_lines: int,
 def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     """A dead container's stdout then stderr as one scrubbed text (E.2).
 
-    Line ends are normalised to LF first -- lossless for the `splitlines()`
-    that follows -- so a value written with CRLF or bare CR matches its LF
-    spelling. Then the scrub sees the two streams JOINED, exactly as docker
-    returned them, before anything trims an edge: a credential can open
+    Line ends are normalised to LF -- lossless for the `splitlines()` that
+    follows -- so a value written with CRLF or bare CR matches its LF
+    spelling, and they are normalised as ONE text, never per stream: a CR
+    ending stdout and an LF opening stderr are one CRLF line break of the
+    log (a value's own CRLF the stream boundary cut in two), and normalising
+    each stream apart would read two line breaks where the value has one.
+    So `out` and `err` arrive with their line ends untranslated (`sh`'s
+    `keep_line_ends`). The scrub sees the two streams JOINED, exactly as
+    docker returned them, before anything trims an edge: a credential can open
     stderr (where a die-before-bind writes) or run from the end of stdout
     into the start of stderr, and its leading or trailing whitespace is part
     of the value. Stripping a stream first -- what the unscrubbed path does
@@ -3653,8 +3677,9 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     boundary, and the streams are scrubbed apart and edge-trimmed as before;
     otherwise the join that crossed is kept whole (trimmed only at its own
     two ends), so the crossing value stays masked."""
-    out, err = (text.replace("\r\n", "\n").replace("\r", "\n")
-                for text in (out, err))
+    if out.endswith("\r") and err.startswith("\n"):
+        err = err[1:]               # the LF of the CRLF that stdout's CR opened
+    out, err = _lf_line_ends(out), _lf_line_ends(err)
     alone = (scrub(out), scrub(err))
     seps = [""] if (not out or out.endswith("\n")) else ["\n", ""]
     for sep in seps:

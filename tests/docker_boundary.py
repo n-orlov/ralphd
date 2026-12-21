@@ -338,7 +338,8 @@ def fake_docker_installed(monkeypatch, tmp: Path):
         if cmd and cmd[0] == cli_main.DOCKER:
             # Through the product's own decoder, as `sh` reads a real client: an answer set as
             # bytes (`running_reply`, `inspect_error`) is decoded exactly as real output would be.
-            return cli_main.decoded_process(fake(list(cmd[1:])))
+            return cli_main.decoded_process(
+                fake(list(cmd[1:])), keep_line_ends=kw.get("keep_line_ends", False))
         return real_sh(cmd, **kw)
 
     monkeypatch.setenv("PATH", f"{_canary_bin(fake, tmp)}{os.pathsep}{os.environ.get('PATH', '')}")

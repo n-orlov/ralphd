@@ -866,3 +866,79 @@ def test_status_redacts_a_crlf_secret_whose_line_break_is_the_stream_boundary(fa
         assert tail[-1] == "engine: fatal: provider key rejected"
         assert tail[-3] == "engine: step 59"
         assert "[REDACTED" in tail[-2]
+
+
+def _assert_split_crlf_secret_masked(fctl: FakeCtl, run_id: str, lines: tuple[str, ...],
+                                     exit_code: str, first_line: str, last_line: str):
+    first, cached, outputs = _status_everywhere(fctl, run_id)
+    for out in outputs:
+        _assert_lines_absent(out, lines)
+    for doc in (first, cached):
+        tail = doc["startupFailure"]["logTail"]
+        assert doc["state"] == "startup_failed"
+        assert doc["startupFailure"]["exitCode"] == exit_code
+        assert tail[0] == first_line
+        assert tail[-1] == last_line
+        assert any("[REDACTED" in line for line in tail)
+    return first
+
+
+def test_status_redacts_a_secret_whose_crlf_is_split_cr_on_stdout_lf_on_stderr(fake_ctl):
+    """The value's CRLF line break is itself split by the stream boundary: stdout
+    ends on its CR, stderr opens with its LF. That pair is ONE line break of the
+    joined log, so it is normalised after the join, never per stream (which would
+    read two line breaks and leave no whole value to match)."""
+    fake_ctl.seed("tst-crlf-cut", state=None)
+    (fake_ctl.config_dir("tst-crlf-cut") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": SHORT_INDENTED_SECRET}}))
+    fake_ctl.container("tst-crlf-cut", "exited")
+    fake_ctl.fake.exit_code = "37"
+    fake_ctl.fake.logs_out = ("engine: provider key follows\r\n"
+                              f"{_SHORT_INDENTED_LINES[0]}\r")
+    fake_ctl.fake.logs_err = ("\n" + "\r\n".join(_SHORT_INDENTED_LINES[1:]) + "\r\n"
+                              "engine: fatal: provider key rejected\r\n")
+
+    _assert_split_crlf_secret_masked(fake_ctl, "tst-crlf-cut", _SHORT_INDENTED_LINES, "37",
+                                     "engine: provider key follows",
+                                     "engine: fatal: provider key rejected")
+
+
+def test_status_redacts_a_split_crlf_secret_docker_answers_with_as_bytes(fake_ctl):
+    """The same CR-on-stdout, LF-on-stderr split, answered as BYTES the way a real
+    docker client's output is captured, past a stdout longer than 50 lines: the
+    logs are read with their line ends untouched (decoding must not translate
+    each stream's line ends on its own), so the value is masked whole before the
+    last 50 lines are chosen."""
+    fake_ctl.seed("tst-crlf-bytes", state=None)
+    (fake_ctl.config_dir("tst-crlf-bytes") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_OTHER_KEY": OTHER_SHORT_SECRET}}))
+    fake_ctl.container("tst-crlf-bytes", "exited")
+    fake_ctl.fake.exit_code = "41"
+    fake_ctl.fake.logs_out = ("".join(f"engine: step {i}\r\n" for i in range(60))
+                              + "\r\n".join(_OTHER_SHORT_LINES[:2]) + "\r").encode()
+    fake_ctl.fake.logs_err = (f"\n{_OTHER_SHORT_LINES[2]}\r\n"
+                              "engine: fatal: other key rejected\r\n").encode()
+
+    first = _assert_split_crlf_secret_masked(fake_ctl, "tst-crlf-bytes", _OTHER_SHORT_LINES,
+                                             "41", "engine: step 12",
+                                             "engine: fatal: other key rejected")
+    tail = first["startupFailure"]["logTail"]
+    assert len(tail) == 50
+    assert tail[-3] == "engine: step 59"
+
+
+def test_status_redacts_a_crlf_registered_secret_split_cr_lf_across_the_streams(fake_ctl):
+    """A value REGISTERED with CRLF line breaks (as a credential file written on
+    another platform keeps it), whose first break is split CR-on-stdout and
+    LF-on-stderr: matched by its LF spelling in the joined, normalised log."""
+    fake_ctl.seed("tst-crlf-reg", state=None)
+    (fake_ctl.config_dir("tst-crlf-reg") / "llm-wiring.json").write_text(
+        json.dumps({"env": {"EXAMPLE_PROVIDER_KEY": "\r\n".join(_OTHER_SHORT_LINES)}}))
+    fake_ctl.container("tst-crlf-reg", "exited")
+    fake_ctl.fake.exit_code = "5"
+    fake_ctl.fake.logs_out = f"engine: key follows\n{_OTHER_SHORT_LINES[0]}\r".encode()
+    fake_ctl.fake.logs_err = ("\n" + "\r\n".join(_OTHER_SHORT_LINES[1:]) + "\n"
+                              "engine: fatal: key rejected\n").encode()
+
+    _assert_split_crlf_secret_masked(fake_ctl, "tst-crlf-reg", _OTHER_SHORT_LINES, "5",
+                                     "engine: key follows", "engine: fatal: key rejected")

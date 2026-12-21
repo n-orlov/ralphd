@@ -576,10 +576,12 @@ error output — a refusal that merely quotes the phrase is **unknown**; **exite
 scrubbed with the run's own secret map before any line is selected or split: `status`
 asks docker for the whole log (never `docker logs --tail`, which would cut it before
 the scrub), its two streams are scrubbed as docker returned them with line ends
-normalised to LF, each whole and also joined stdout-then-stderr, before any edge is
-trimmed, and only then are the last 50 lines taken (a secret that spans line breaks
-is masked whole, leading whitespace and all, even when it opens the stderr stream,
-runs from the end of stdout into stderr, was written with CRLF or sits just
+normalised to LF on the joined text (never stream by stream, so a CR ending stdout
+and an LF opening stderr read as one line break), each whole and also joined
+stdout-then-stderr, before any edge is trimmed, and only then are the last 50 lines
+taken (a secret that spans line breaks is masked whole, leading whitespace and all,
+even when it opens the stderr stream, runs from the end of stdout into stderr, has
+its CRLF split between the two, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept
 itself begins inside it); they are recorded in the run dir as
 `startup-failure.json` the first time `status` sees them, and later calls reuse

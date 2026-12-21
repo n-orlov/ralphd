@@ -7743,11 +7743,13 @@ that is not valid UTF-8 included) or any other inspect error is
 **unknown**; the other two are **exited** and **running**. A run dir with no
 `status.json` is an engine that died at startup: with an exited container
 `ralphctl status` reports `startup_failed` with the exit code and the last 50
-log lines (docker is asked for the whole log, never `--tail`, and its two streams
-are scrubbed with the run's secret map, line ends normalised to LF, both apart and
-joined stdout-then-stderr, before any edge is trimmed, the log is split or the last
-50 lines are selected, so a multiline secret is masked across its line breaks, also
-when it runs from the end of stdout into stderr; recorded once in the run dir as
+log lines (docker is asked for the whole log, never `--tail`, with its line ends as
+docker returned them, and its two streams are scrubbed with the run's secret map,
+line ends normalised to LF on the joined text, so a CR ending stdout and an LF
+opening stderr are one line break, both apart and joined stdout-then-stderr, before
+any edge is trimmed, the log is split or the last 50 lines are selected, so a
+multiline secret is masked across its line breaks, also when it runs from the end
+of stdout into stderr; recorded once in the run dir as
 `startup-failure.json` and reused), and `rm --force` removes the container and
 then the run; with an absent container `status` reports `startup_failed` with no
 log and `rm --force` removes the run. `rm` and the hub's delete endpoint refuse a
