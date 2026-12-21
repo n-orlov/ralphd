@@ -82,7 +82,11 @@ def try_lock(run_dir: str | os.PathLike[str]) -> RunLock | None:
     run no engine has touched.
     """
     os.makedirs(run_dir, exist_ok=True)
-    path = lock_path(run_dir)
+    return try_lock_file(lock_path(run_dir))
+
+
+def try_lock_file(path: str) -> RunLock | None:
+    """Take the exclusive `flock` of the file at `path` without waiting, creating it when absent."""
     fd = _open(path, os.O_RDWR | os.O_CREAT)
     taken = False
     try:

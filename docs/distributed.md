@@ -319,6 +319,43 @@ reply included, until the scenario releases it through a file in the run dir. It
 time in process or as a child process, and keeps a separate append-only record for test oracles: each
 event per epoch, each command it applied with its id, and its start, lock, exit and kill times.
 
+### The launcher
+
+`ralphd.dist.launcher` is the one process on a node that starts engines; an engine is never the
+worker's child. `python -m ralphd.dist.launcher <config>` reads one JSON object: `socket` and
+`run_root` (absolute paths), `engine_command` (the argument list an engine is started with) and
+`launch_timeout` (whole seconds).
+
+The launcher holds a `flock` on `<run root>/.launcher.lock` for its life; a second launcher of the
+run root exits `launcher_locked`. It keeps one durable record per assignment id under
+`<run root>/.launcher/state/` (assignment, run, epoch, state, reason), and the run dir of a run is
+`<run root>/<run id>`. It reads the installation's identity from the run-root marker,
+`<run root>/.installation`, and hands it to each engine it starts.
+
+The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
+`start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
+assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
+`ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. The
+launcher handles one request at a time, each to its end, the spawn included.
+
+A recorded state is not decided again, and nothing spawns twice. From `none`:
+
+| Request | The run's lock is free | Another holds it |
+|---|---|---|
+| `start` | `starting` is durable, the lock is released, the engine is spawned | `ambiguous` (`lock_held`) |
+| `start`, unusable payload | `refused` (`invalid_payload`) | `ambiguous` (`lock_held`) |
+| `cancel`, `stop` | `cancelled` | `ambiguous` (`lock_held`) |
+
+A never-started decision (`cancelled`, `refused`) holds the run's lock until its record is durable,
+so no engine can appear while it is being made. A payload is usable when it is one JSON object the
+codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
+`ambiguous` (`spawn_failed`).
+
+A request that is refused changes no state: `bad_request` (not a request of the wire), `bad_run` (a
+run id that is not one directory name, or starts with a dot), `assignment_mismatch` (the id's record
+names another run or epoch), `marker_missing` (no readable run-root marker, so nothing can start) and
+`io_error`.
+
 ## The refusal and hold matrix (D.3)
 
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that

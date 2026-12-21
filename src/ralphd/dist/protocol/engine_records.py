@@ -12,6 +12,9 @@ The engine writes them, and the launcher and the worker read them:
 * ``inbox/<epoch>/<name>.json``: one command for the engine of that epoch, written by `send_command`;
 * ``replies/<epoch>/<name>.json``: the engine's reply to the command of the same name.
 
+The launcher and the worker also read the **run-root marker**, `<run root>/.installation`: the one
+record holding the identity of the installation that owns the run root (P.4).
+
 A command's file is named by the SHA-256 of its id, which is the client's choice and may be any
 string. A command without a reply says nothing about whether it was applied. The arguments and the
 result are canonical JSON text, so they may nest deeper than a record does.
@@ -36,6 +39,7 @@ IDENTITY_FILE = "identity.json"
 EVENTS_DIR = "events"
 INBOX_DIR = "inbox"
 REPLIES_DIR = "replies"
+RUN_ROOT_MARKER = ".installation"
 
 OUTCOMES: tuple[str, ...] = ("succeeded", "failed", "aborted")
 
@@ -64,6 +68,7 @@ IDENTITY_FIELDS: dict[str, codec.Field] = {
     "marker": codec.STR,
     "exit": codec.nullable(object_of(EXIT_FIELDS)),
 }
+RUN_ROOT_MARKER_FIELDS: dict[str, codec.Field] = {"identity": codec.STR}
 COMMAND_FIELDS: dict[str, codec.Field] = {
     "command": codec.STR,
     "assignment": codec.STR,
@@ -85,6 +90,10 @@ LAUNCH_FIELDS: dict[str, codec.Field] = {
     "marker": codec.STR,
     "payload": codec.STR,
 }
+
+
+def run_root_marker_path(run_root: str | os.PathLike[str]) -> str:
+    return os.path.join(os.fspath(run_root), RUN_ROOT_MARKER)
 
 
 def identity_path(run_dir: str | os.PathLike[str]) -> str:

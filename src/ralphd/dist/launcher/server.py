@@ -1,0 +1,110 @@
+"""The launcher's Unix socket and its configuration (PRD Decision 2, P.5).
+
+The configuration is one JSON object: ``socket`` and ``run_root`` (absolute paths),
+``engine_command`` (the argument list an engine is started with, before its launch argument) and
+``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
+request of `ralphd.dist.protocol.launcher_wire` and gets one line back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import os
+import sys
+from typing import Any
+
+from ralphd.dist.launcher.launcher import Launcher, LauncherRefused
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.protocol.frames import array_of
+
+EXIT_REFUSED = 1
+EXIT_BAD_CONFIG = 2
+
+# a payload of one frame, escaped once more, and the rest of a request
+MAX_REQUEST_BYTES = 4 << 20
+
+CONFIG_FIELDS: dict[str, codec.Field] = {
+    "socket": codec.STR,
+    "run_root": codec.STR,
+    "engine_command": array_of(codec.STR),
+    "launch_timeout": codec.POS,
+}
+
+
+class BadConfig(Exception):
+    """The configuration cannot be used."""
+
+
+def load_config(path: str) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as handle:
+            config = codec.decode_object(handle.read(), CONFIG_FIELDS)
+    except (OSError, codec.CodecError) as exc:
+        raise BadConfig(str(exc)) from None
+    for name in ("socket", "run_root"):
+        if not os.path.isabs(config[name]) or "\0" in config[name]:
+            raise BadConfig(f"{name} is an absolute path")
+    command = config["engine_command"]
+    if not command or any("\0" in part for part in command):
+        raise BadConfig("engine_command is a list of arguments, the program first")
+    return config
+
+
+async def _connection(
+    launcher: Launcher, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    try:
+        while line := await reader.readline():
+            if not line.endswith(b"\n"):  # cut off: not a request
+                break
+            writer.write(codec.canonical_dumps(launcher.handle(line)) + b"\n")
+            await writer.drain()
+    except (ConnectionError, ValueError):  # gone, or a line over the bound
+        pass
+    finally:
+        writer.close()
+
+
+async def serve(launcher: Launcher, socket_path: str) -> asyncio.Server:
+    """Serve an open launcher's requests on the Unix socket at `socket_path`."""
+    server = await asyncio.start_unix_server(
+        functools.partial(_connection, launcher),
+        path=socket_path,
+        limit=MAX_REQUEST_BYTES,
+        start_serving=False,
+    )
+    os.chmod(socket_path, 0o600)  # before the socket listens
+    await server.start_serving()
+    return server
+
+
+async def _serve_forever(launcher: Launcher, socket_path: str) -> None:
+    server = await serve(launcher, socket_path)
+    async with server:
+        await server.serve_forever()
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        print("usage: python -m ralphd.dist.launcher <config>", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    try:
+        config = load_config(argv[0])
+    except BadConfig as exc:
+        print(f"launcher: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    launcher = Launcher(
+        run_root=config["run_root"],
+        engine_command=config["engine_command"],
+        launch_timeout=config["launch_timeout"],
+        clock=SystemClock(),
+    )
+    try:
+        launcher.open()
+    except LauncherRefused as exc:
+        print(f"launcher: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    asyncio.run(_serve_forever(launcher, config["socket"]))
+    return 0
