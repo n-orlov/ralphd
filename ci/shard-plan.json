@@ -446,6 +446,7 @@
     "tests/component/engine/test_effort_map.py": 2.5,
     "tests/component/engine/test_end_write_preserves_dispatch_task029.py": 0.38,
     "tests/component/engine/test_endpoint_billing_loop.py": 1.0,
+    "tests/component/engine/test_endpoint_billing_through_loop.py": 2.0,
     "tests/component/engine/test_engine_child_import_path.py": 9.06,
     "tests/component/engine/test_engine_exit_wait_wiring.py": 0.41,
     "tests/component/engine/test_engine_finishing_state.py": 3.15,
@@ -2407,7 +2408,7 @@
     {
      "id": "component-17",
      "class": "light",
-     "recorded_seconds": 237.2,
+     "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_status_degraded.py",
       "tests/component/container/test_dockerfile_arch_guard.py",
@@ -2425,7 +2426,8 @@
       "tests/component/judges/test_petition_hold_phase_gate.py",
       "tests/component/judges/test_review_interrupted_not_rejection.py",
       "tests/component/spend/test_cost_zero_quote_surfaces.py",
-      "tests/component/spend/test_endpoint_billing.py"
+      "tests/component/spend/test_endpoint_billing.py",
+      "tests/component/engine/test_endpoint_billing_through_loop.py"
      ]
     },
     {
