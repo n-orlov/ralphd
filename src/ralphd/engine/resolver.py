@@ -603,24 +603,6 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                                   for d in changes["dependsOn"])):
                     errors.append(f"{where}: dependsOn must be a list of "
                                   "task ids")
-                elif phases:
-                    # PRD v0.43 A.6: an edge the update ADDS may not run
-                    # forward onto a later phase (the gate keeps that phase
-                    # closed until this task's own phase passes).
-                    own = state._phase_index(tasks_doc, task.get("phase"))
-                    for edge in changes["dependsOn"]:
-                        if str(edge) in before.get(tid, []):
-                            continue
-                        other = by_id.get(str(edge))
-                        theirs = state._phase_index(
-                            tasks_doc, (other or {}).get("phase"))
-                        if (own is not None and theirs is not None
-                                and theirs > own):
-                            errors.append(
-                                f"{where}: task {tid} (phase "
-                                f"{task.get('phase')!r}) would depend on "
-                                f"task {edge} in the later phase "
-                                f"{other.get('phase')!r}")
             if any(e.startswith(where + ":") for e in errors):
                 continue
             for key, value in changes.items():
@@ -719,6 +701,31 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                 "each dependent (a task-update replacing "
                 f"{sid} with the successor that carries its obligation) in "
                 "the same edit")
+    # PRD v0.43 A.6: an edge the edit ADDS may not run forward onto a later
+    # phase (the gate keeps that phase closed until the dependent's own phase
+    # passes). Checked once every operation has applied, against both tasks'
+    # FINAL phase assignments: a `phase` change in the same update, or in a
+    # separate update before or after it, counts, for the engine's implicit
+    # re-points and the resolver's explicit ones alike.
+    if phases:
+        replacement_of = {tid: sid for sid, succ in superseded_by.items()
+                          for tid in succ}
+        for tid in updated:
+            task = by_id[tid]
+            own = state._phase_index(tasks_doc, task.get("phase"))
+            for edge in task.get("dependsOn") or []:
+                if str(edge) in before.get(tid, []):
+                    continue
+                other = by_id.get(str(edge))
+                theirs = state._phase_index(
+                    tasks_doc, (other or {}).get("phase"))
+                if own is not None and theirs is not None and theirs > own:
+                    role = (f"replacement {edge} (of {replacement_of[edge]})"
+                            if edge in replacement_of else f"task {edge}")
+                    errors.append(
+                        f"task {tid} (phase {task.get('phase')!r}) would "
+                        f"depend on {role} in the later phase "
+                        f"{other.get('phase')!r}")
     errors.extend(_graph_errors(tasks, touched))
     return ({"inserted": inserted, "updated": updated, "skipped": skipped},
             errors)

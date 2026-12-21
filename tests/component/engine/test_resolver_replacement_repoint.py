@@ -171,6 +171,102 @@ def test_a_repoint_onto_a_later_phase_refuses_the_whole_edit(tmp_path):
     assert "task 002" in errors and "later phase 'two'" in errors, errors
 
 
+def _phased(sup, dependent_phase: str, donor_phase: str = "one") -> None:
+    """Phase `one` (gate passed) holds the bystander and the donor; the
+    inserted replacement therefore lands in the earliest open phase `two`."""
+    doc = sup.run.read_tasks()
+    for task in doc["tasks"]:
+        task["phase"] = dependent_phase if task["id"] == "002" else donor_phase
+    doc["phases"] = [
+        {"id": "one", "title": "one", "reviewFocus": "", "gate": "passed",
+         "rounds": 0, "startHead": None, "records": []},
+        {"id": "two", "title": "two", "reviewFocus": "", "gate": "closed",
+         "rounds": 0, "startHead": None, "records": []}]
+    atomic_write_json(sup.run.tasks_file, doc)
+
+
+def _phase(tid: str, phase: str) -> dict:
+    return {"op": "task-update", "taskId": tid, "changes": {"phase": phase}}
+
+
+def _refused_for_the_later_phase(sup, *ops) -> None:
+    before = sup.run.tasks_file.read_bytes()
+    prints = {t["id"]: t.get("criteriaFingerprint")
+              for t in sup.run.read_tasks()["tasks"]}
+
+    assert _drive(sup, _edit(*ops)) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    assert {t["id"]: t.get("criteriaFingerprint")
+            for t in sup.run.read_tasks()["tasks"]} == prints
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert ("task 002" in errors and "replacement 003" in errors
+            and "later phase 'two'" in errors), errors
+    assert _events(sup, REPOINTED) == []
+
+
+# Each batch ends with the dependent (002) in phase one and the replacement
+# (003) in phase two, however the phase move is spelled: the implicit re-point
+# the engine appends, the resolver's own re-point, a phase change inside that
+# update, or one in a separate update before or after it.
+LATER_PHASE_AFTER_A_MOVE = {
+    "implicit_with_a_separate_phase_update": (
+        lambda: [_phase("002", "one")]),
+    "implicit_with_an_earlier_phase_update": (
+        lambda: [_phase("002", "one"), _skip()]),
+    "explicit_repoint_with_the_phase_in_the_same_update": (
+        lambda: [{"op": "task-update", "taskId": "002", "changes": {
+            "dependsOn": ["003", "000"], "phase": "one"}}]),
+    "explicit_repoint_then_a_separate_phase_update": (
+        lambda: [_repoint("002", ("003", "000")), _phase("002", "one")]),
+    "a_separate_phase_update_then_the_explicit_repoint": (
+        lambda: [_phase("002", "one"), _repoint("002", ("003", "000"))]),
+    "donor_edge_kept_in_the_same_update_as_the_phase": (
+        lambda: [{"op": "task-update", "taskId": "002", "changes": {
+            "dependsOn": ["001", "000"], "phase": "one"}}]),
+}
+
+
+@pytest.mark.parametrize("donor_status", ["failed", "petitioned"])
+@pytest.mark.parametrize("name", sorted(LATER_PHASE_AFTER_A_MOVE))
+def test_a_phase_move_in_the_batch_cannot_hide_a_later_phase_replacement_edge(
+        tmp_path, donor_status, name):
+    """The dependent starts in phase two beside the replacement (a legal
+    edge) and the same batch moves it to phase one: the check reads the
+    final phases, so the edge it would persist is refused, whole batch."""
+    sup = _supervisor(tmp_path, tasks=_plan(donor_status),
+                      contract_retry_max=1)
+    _phased(sup, dependent_phase="two")
+
+    _refused_for_the_later_phase(
+        sup, _insert(), *LATER_PHASE_AFTER_A_MOVE[name]())
+
+
+@pytest.mark.parametrize("donor_status", ["failed", "petitioned"])
+@pytest.mark.parametrize("separate", [False, True])
+def test_a_phase_move_in_the_batch_that_clears_the_edge_is_accepted(
+        tmp_path, donor_status, separate):
+    """The dependent starts in phase one (the replacement lands in two) and
+    the batch moves it to two: the final phases are legal, so the re-point
+    stands whether the move shares its update or not."""
+    sup = _supervisor(tmp_path, tasks=_plan(donor_status),
+                      contract_retry_max=1)
+    _phased(sup, dependent_phase="one")
+    moves = ([_phase("002", "two")] if separate else
+             [{"op": "task-update", "taskId": "002", "changes": {
+                 "dependsOn": ["003", "000"], "phase": "two"}}])
+
+    assert _drive(sup, _edit(_insert(), *moves)) == "edited"
+
+    task = _tasks(sup)["002"]
+    assert task["phase"] == "two" and "003" in task["dependsOn"]
+    assert "001" not in task["dependsOn"]
+    # the engine's own re-point (and its event) exists only when the
+    # resolver left the dependent on the donor
+    assert len(_events(sup, REPOINTED)) == (1 if separate else 0)
+
+
 # -- a multi-successor insert is never re-pointed ----------------------------
 
 def test_a_multi_successor_insert_over_a_skipped_donor_names_the_dependents(
