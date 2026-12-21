@@ -221,8 +221,11 @@ def test_two_remedies_from_different_phases_keep_their_own_lineage_phase(
     _file(sup, other)
     _verdict(sup, [_refute(other, _remedy(_items(6))),
                    _refute(OBLIGATION, _remedy(_items(5)))])
+    passes = state.read_cure_lineage(sup.run.root)["passes"]
+    # One insert_cure_tasks call, one lineage entry per donor phase (SPEC).
+    assert [p["planPhase"] for p in passes] == ["one", "two"]
     by_phase = {}
-    for entry in state.read_cure_lineage(sup.run.root)["passes"]:
+    for entry in passes:
         assert entry["kind"] == "remedy"
         by_phase[entry["planPhase"]] = set(entry["findings"])
     assert set(by_phase) == {"one", "two"}

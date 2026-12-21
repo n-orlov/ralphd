@@ -9543,7 +9543,9 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
     passes carry none. Readers filter on it (`_latest_granted_cure_pass`).
 
     Called once per granted cure pass, from `insert_cure_tasks` itself
-    (never from its two callers directly) -- so a THIRD caller of `insert_
+    (never from its two callers directly; a remedy insertion whose cures
+    sit in more than one plan phase calls it once per donor phase, PRD
+    v0.43 A.6) -- so a THIRD caller of `insert_
     cure_tasks` (`LoopSupervisor._insert_refuted_remedy_tasks`, #209 defect
     4) also gets a lineage entry for its own remedy-derived cure task, with
     no special case needed here beyond the `kind` tag above: a remedy
