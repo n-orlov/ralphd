@@ -563,6 +563,8 @@ img.md, .md img { max-width: 100%; }
   border: 1px solid var(--border); border-radius: 4px; padding: 0.5rem; margin: 0; }
 pre.json-tree, .json-tree pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .json-tree pre { margin: 0; background: none; }
+/* one row per output line; the indent is its depth (set by app.js through the CSSOM), never text */
+.json-row { --json-depth: 0; display: block; padding-left: calc(var(--json-depth) * 2ch); }
 .json-tree .json-record + .json-record { margin-top: 0.4rem; padding-top: 0.4rem; border-top: 1px dashed var(--border); }
 .json-key { color: var(--json-key); }
 .json-string { color: var(--json-string); }

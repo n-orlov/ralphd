@@ -1,7 +1,7 @@
 """D.1: the hub shows `.json` / `.jsonl` artifact previews as a coloured token tree.
 
 Browser tier, one real Chromium page per module. The goldens call `renderJsonPreview` (the page's own builder)
-on valid, invalid, truncated, oversized and JSONL input and compare the `outerHTML`; the real-route tests open
+on valid, deeply nested, invalid, truncated, oversized and JSONL input and compare the `outerHTML`; the real-route tests open
 files through the browse modal, so the server's own `truncated`/`truncationNotice`/`bytes` fields decide.
 """
 
@@ -39,6 +39,8 @@ def hub(tmp_path_factory):
     (artifacts / "valid.json").write_text(json.dumps(VALID))
     (artifacts / "hostile.json").write_text(HOSTILE)
     (artifacts / "invalid.json").write_text('{"a": 1,}')
+    # nested deeper than a recursive builder survives, well under the size limit
+    (artifacts / "deep.json").write_text('{"a":' * 20000 + "1" + "}" * 20000)
     (artifacts / "records.jsonl").write_text('{"a": 1}\nnot json at all\n\n[true, null]\n')
     # 300 KiB of valid JSON: over the 256 KiB tree limit, under the server's preview cap
     (artifacts / "oversized.json").write_text(json.dumps({"pad": "x" * (300 * 1024)}))
@@ -90,24 +92,29 @@ def open_preview(session: Pw, server, name: str):
 def test_golden_valid_json_is_a_pretty_printed_span_tree(hub):
     session, _ = hub
     assert render(session, '{"a":1,"b":[true,null,"s"],"c":{},"d":[]}') == (
-        '<pre class="artifact-preview-json json-tree">{\n'
-        '  <span class="json-key">"a"</span>: <span class="json-number">1</span>,\n'
-        '  <span class="json-key">"b"</span>: [\n'
-        '    <span class="json-bool">true</span>,\n'
-        '    <span class="json-null">null</span>,\n'
-        '    <span class="json-string">"s"</span>\n'
-        '  ],\n'
-        '  <span class="json-key">"c"</span>: {},\n'
-        '  <span class="json-key">"d"</span>: []\n'
-        '}</pre>')
+        '<pre class="artifact-preview-json json-tree">'
+        '<span class="json-row">{</span>'
+        '<span class="json-row" style="--json-depth: 1;">'
+        '<span class="json-key">"a"</span>: <span class="json-number">1</span>,</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-key">"b"</span>: [</span>'
+        '<span class="json-row" style="--json-depth: 2;"><span class="json-bool">true</span>,</span>'
+        '<span class="json-row" style="--json-depth: 2;"><span class="json-null">null</span>,</span>'
+        '<span class="json-row" style="--json-depth: 2;"><span class="json-string">"s"</span></span>'
+        '<span class="json-row" style="--json-depth: 1;">],</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-key">"c"</span>: {},</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-key">"d"</span>: []</span>'
+        '<span class="json-row">}</span>'
+        '</pre>')
 
 
 def test_golden_scalar_json_documents(hub):
     session, _ = hub
     assert render(session, '"just a string"') == (
-        '<pre class="artifact-preview-json json-tree"><span class="json-string">"just a string"</span></pre>')
+        '<pre class="artifact-preview-json json-tree"><span class="json-row">'
+        '<span class="json-string">"just a string"</span></span></pre>')
     assert render(session, " 1.5e3 ") == (
-        '<pre class="artifact-preview-json json-tree"><span class="json-number">1500</span></pre>')
+        '<pre class="artifact-preview-json json-tree"><span class="json-row">'
+        '<span class="json-number">1500</span></span></pre>')
 
 
 def test_golden_invalid_json_stays_raw(hub):
@@ -138,11 +145,15 @@ def test_golden_jsonl_renders_line_by_line_with_an_unparsable_line_raw_and_marke
     session, _ = hub
     assert render(session, '{"a":1}\nnot json {\n\r\n[true]\r\n', jsonl=True) == (
         '<div class="artifact-preview-json json-tree json-lines">'
-        '<div class="json-record"><pre class="json-line">{\n'
-        '  <span class="json-key">"a"</span>: <span class="json-number">1</span>\n}</pre></div>'
+        '<div class="json-record"><pre class="json-line"><span class="json-row">{</span>'
+        '<span class="json-row" style="--json-depth: 1;">'
+        '<span class="json-key">"a"</span>: <span class="json-number">1</span></span>'
+        '<span class="json-row">}</span></pre></div>'
         '<div class="json-record json-record-invalid"><span class="json-invalid-marker">(not valid JSON)</span>'
         '<pre class="json-raw-line">not json {</pre></div>'
-        '<div class="json-record"><pre class="json-line">[\n  <span class="json-bool">true</span>\n]</pre></div>'
+        '<div class="json-record"><pre class="json-line"><span class="json-row">[</span>'
+        '<span class="json-row" style="--json-depth: 1;"><span class="json-bool">true</span></span>'
+        '<span class="json-row">]</span></pre></div>'
         '</div>')
 
 
@@ -152,9 +163,61 @@ def test_golden_jsonl_with_nothing_in_it_and_truncated_jsonl_stay_raw(hub):
     assert render(session, '{"a": 1}\n', jsonl=True, truncated=True) is None
 
 
-def test_a_tree_too_deep_to_build_stays_raw_without_an_error(hub):
+def rows(session: Pw, text_expr: str, opts: str = "{}", pick: str = "") -> list:
+    """`[depth, textContent]` per `.json-row` of the tree `renderJsonPreview` builds for the text `text_expr`
+    evaluates to in the page; `pick` filters the row indices kept (all of them when empty)."""
+    return js(session, "(() => { const n = renderJsonPreview(%s, %s); if (!n) return null;"
+                       " const r = [...n.querySelectorAll('.json-row')].map((e) =>"
+                       " [Number(e.style.getPropertyValue('--json-depth') || 0), e.textContent]);"
+                       " return %s; })()" % (text_expr, opts, "r.filter((_, i) => %s)" % pick if pick else "r"))
+
+
+def pretty_rows(value) -> list:
+    """What `rows` must read for `value`: `json.dumps(indent=2)`'s lines as `[depth, text]`."""
+    return [[(len(ln) - len(ln.lstrip(" "))) // 2, ln.lstrip(" ")] for ln in json.dumps(value, indent=2).split("\n")]
+
+
+def test_deep_nesting_at_the_size_limit_renders_as_a_tree(hub):
+    """D.1 makes no exception for depth: a valid, untruncated document at the 256 KiB limit renders as a tree
+    however deep it nests. 131072 nested arrays are exactly 262144 bytes -- the deepest document the limit
+    admits -- and every one of their 262143 rows is there, indented by its depth."""
     session, _ = hub
-    assert not renders(session, "'['.repeat(20000) + ']'.repeat(20000)")
+    deep = "'['.repeat(131072) + ']'.repeat(131072)"
+    assert js(session, "new TextEncoder().encode(%s).length" % deep) == 256 * 1024
+    assert js(session, "renderJsonPreview(%s, {}).querySelectorAll('.json-row').length" % deep) == 262143
+    first_last = rows(session, deep, pick="i < 2 || (i > 131069 && i < 131073) || i > 262140")
+    assert first_last == [[0, "["], [1, "["], [131070, "["], [131071, "[]"], [131070, "]"], [1, "]"], [0, "]"]]
+
+
+def test_deep_objects_and_arrays_render_pretty_printed(hub):
+    session, _ = hub
+    levels = 3000
+    value = {"k": [{"v": [1, None]}]}
+    for _ in range(levels):
+        value = {"k": [value, "s"]}
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(20 * levels)  # json.dumps(indent=2) recurses per level
+    try:
+        expected = pretty_rows(value)
+    finally:
+        sys.setrecursionlimit(limit)
+    # built in the page: the text is too big for one command line
+    session.eval_js("(() => { let v = {k: [{v: [1, null]}]}; for (let i = 0; i < %d; i++) v = {k: [v, 's']};"
+                    " window.__deepText = JSON.stringify(v); return 0; })()" % levels)
+    assert rows(session, "window.__deepText") == expected
+    # the jsonl view builds each record the same way
+    assert rows(session, "window.__deepText + '\\n' + window.__deepText", "{jsonl: true}") == expected * 2
+
+
+def test_each_row_is_indented_by_its_depth_in_the_page(hub):
+    session, _ = hub
+    pads = js(session, "(() => { const n = renderJsonPreview('{\"a\": {\"b\": [1]}}', {});"
+                       " document.body.appendChild(n);"
+                       " const p = [...n.querySelectorAll('.json-row')].map((r) => parseFloat(getComputedStyle(r)"
+                       ".paddingLeft)); n.remove(); return p; })()")
+    assert pads[0] == 0 and pads[1] > 0, pads
+    assert pads[2] == 2 * pads[1] and pads[3] == 3 * pads[1], pads
+    assert pads[-1] == 0 and pads[-2] == pads[1], pads
 
 
 # ------------------------------------------------------------------ the real routes
@@ -167,8 +230,18 @@ def test_a_valid_json_artifact_opens_as_a_tree(hub):
     classes = js(session, "[...document.querySelectorAll('.artifact-preview .json-tree span')]"
                           ".map((s) => s.className)")
     assert {"json-key", "json-string", "json-number", "json-bool", "json-null"} <= set(classes)
-    assert js(session, "document.querySelector('.artifact-preview .json-tree').textContent") == (
-        json.dumps(VALID, indent=2))
+    assert js(session, "[...document.querySelectorAll('.artifact-preview .json-tree .json-row')].map((e) =>"
+                       " [Number(e.style.getPropertyValue('--json-depth') || 0), e.textContent])") == (
+        pretty_rows(VALID))
+
+
+def test_a_deeply_nested_json_artifact_opens_as_a_tree_with_no_dialog(hub):
+    session, server = hub
+    open_preview(session, server, "deep.json")
+    assert js(session, "document.querySelectorAll('.artifact-preview pre.json-tree').length") == 1
+    assert js(session, "document.querySelectorAll('.artifact-preview pre.artifact-preview-text').length") == 0
+    assert js(session, "document.querySelectorAll('.artifact-preview .json-tree .json-row').length") == 2 * 20000 + 1
+    assert js(session, "document.querySelectorAll('dialog[open]').length") == 1  # only the browse modal itself
 
 
 def test_hostile_json_text_stays_text(hub):
@@ -232,6 +305,6 @@ def test_every_token_class_is_coloured_in_the_light_and_the_dark_theme(hub):
     # in the page the five token spans really paint five distinct colours
     colours = js(session, "(() => { const n = renderJsonPreview('{\"k\": [\"s\", 1, true, null]}', {});"
                           "document.body.appendChild(n);"
-                          "const c = [...n.querySelectorAll('span')].map((s) => getComputedStyle(s).color);"
+                          "const c = [...n.querySelectorAll('.json-row > span')].map((s) => getComputedStyle(s).color);"
                           "n.remove(); return c; })()")
     assert len(colours) == 5 and len(set(colours)) == 5, colours

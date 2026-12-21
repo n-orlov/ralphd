@@ -1623,53 +1623,65 @@ function renderMarkdown(text, ctx) {
 // tree of `<span>`s whose class names the token (`json-key`, `json-string`,
 // `json-number`, `json-bool`, `json-null`); structure characters are plain text
 // nodes. Every string comes from the parsed value and is placed as a text
-// node, so agent text never reaches an HTML-injection API. `.jsonl` does the
-// same one record per line; a line that does not parse is kept raw behind a
-// `json-invalid-marker`. A preview the server truncated, one larger than
-// `JSON_VIEW_MAX_BYTES`, invalid JSON and a tree too deep to build all return
-// null: the caller then shows the raw `<pre>` and nothing else (no dialog).
+// node, so agent text never reaches an HTML-injection API. Each output line is
+// one `span.json-row`; its nesting depth is the CSS variable `--json-depth`
+// (set through the CSSOM, which `HUB_CSP`'s `style-src 'self'` allows), and
+// `style.css` turns it into the indent. The indent is therefore not text: a
+// pretty-printed document's indentation grows with depth times lines, which a
+// deeply nested file under the size limit would turn into gigabytes, while
+// rows stay linear in the input. The builder walks the value with an explicit
+// stack, so no nesting depth `JSON.parse` accepts can overflow it either.
+// `.jsonl` does the same one record per line; a line that does not parse is
+// kept raw behind a `json-invalid-marker`. A preview the server truncated, one
+// larger than `JSON_VIEW_MAX_BYTES` and invalid JSON return null: the caller
+// then shows the raw `<pre>` and nothing else (no dialog).
 const JSON_VIEW_MAX_BYTES = 256 * 1024;
 const JSON_INVALID_MARKER = "(not valid JSON)";
 
-function jsonToken(cls, text) {
-  return h("span", { class: "json-" + cls }, [text]);
-}
-
-function jsonTreeParts(value, depth, out) {
-  if (value === null) { out.push(jsonToken("null", "null")); return; }
-  if (typeof value === "string") { out.push(jsonToken("string", JSON.stringify(value))); return; }
-  if (typeof value === "number") { out.push(jsonToken("number", JSON.stringify(value))); return; }
-  if (typeof value === "boolean") { out.push(jsonToken("bool", String(value))); return; }
-  const pad = "  ".repeat(depth + 1);
-  const close = "  ".repeat(depth);
-  if (Array.isArray(value)) {
-    if (!value.length) { out.push("[]"); return; }
-    out.push("[\n");
-    value.forEach((item, i) => {
-      out.push(pad);
-      jsonTreeParts(item, depth + 1, out);
-      out.push(i < value.length - 1 ? ",\n" : "\n");
-    });
-    out.push(close + "]");
-    return;
+// value -> [{ depth, parts }], `parts` being plain strings and [cls, text]
+// tokens, in the order `JSON.stringify(value, null, 2)` writes them.
+function jsonTreeLines(root) {
+  const lines = [];
+  let line = { depth: 0, parts: [] };
+  // work items, popped from the end: [0, value, depth] a value, [1, text] a
+  // literal, [2, depth] start a new line at that depth, [3, key] a key token.
+  const work = [[0, root, 0]];
+  while (work.length) {
+    const w = work.pop();
+    if (w[0] === 1) { line.parts.push(w[1]); continue; }
+    if (w[0] === 2) { lines.push(line); line = { depth: w[1], parts: [] }; continue; }
+    if (w[0] === 3) { line.parts.push(["key", JSON.stringify(w[1])], ": "); continue; }
+    const value = w[1], depth = w[2];
+    if (value === null) { line.parts.push(["null", "null"]); continue; }
+    if (typeof value === "string") { line.parts.push(["string", JSON.stringify(value)]); continue; }
+    if (typeof value === "number") { line.parts.push(["number", JSON.stringify(value)]); continue; }
+    if (typeof value === "boolean") { line.parts.push(["bool", String(value)]); continue; }
+    const isArray = Array.isArray(value);
+    const keys = isArray ? null : Object.keys(value);
+    const n = isArray ? value.length : keys.length;
+    if (!n) { line.parts.push(isArray ? "[]" : "{}"); continue; }
+    line.parts.push(isArray ? "[" : "{");
+    // pushed in reverse so they pop in document order
+    work.push([1, isArray ? "]" : "}"], [2, depth]);
+    for (let i = n - 1; i >= 0; i--) {
+      if (i < n - 1) work.push([1, ","]);
+      work.push([0, isArray ? value[i] : value[keys[i]], depth + 1]);
+      if (!isArray) work.push([3, keys[i]]);
+      work.push([2, depth + 1]);
+    }
   }
-  const keys = Object.keys(value);
-  if (!keys.length) { out.push("{}"); return; }
-  out.push("{\n");
-  keys.forEach((k, i) => {
-    out.push(pad);
-    out.push(jsonToken("key", JSON.stringify(k)));
-    out.push(": ");
-    jsonTreeParts(value[k], depth + 1, out);
-    out.push(i < keys.length - 1 ? ",\n" : "\n");
-  });
-  out.push(close + "}");
+  lines.push(line);
+  return lines;
 }
 
 function jsonValueNode(value, cls) {
-  const parts = [];
-  jsonTreeParts(value, 0, parts);
-  return h("pre", { class: cls }, parts);
+  const rows = jsonTreeLines(value).map((ln) => {
+    const row = h("span", { class: "json-row" }, ln.parts.map((p) =>
+      typeof p === "string" ? p : h("span", { class: "json-" + p[0] }, [p[1]])));
+    if (ln.depth) row.style.setProperty("--json-depth", String(ln.depth));
+    return row;
+  });
+  return h("pre", { class: cls }, rows);
 }
 
 // `opts` = `{ jsonl, truncated, bytes }`. Returns one node, or null to stay raw.
@@ -1678,29 +1690,26 @@ function renderJsonPreview(text, opts) {
   const body = String(text == null ? "" : text);
   const size = Math.max(Number(o.bytes) || 0, new TextEncoder().encode(body).length);
   if (o.truncated || size > JSON_VIEW_MAX_BYTES) return null;
-  try {
-    if (!o.jsonl) {
-      return jsonValueNode(JSON.parse(body), "artifact-preview-json json-tree");
-    }
-    const records = [];
-    for (const line of body.split("\n")) {
-      const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
-      if (!raw.trim()) continue;
-      let value;
-      try { value = JSON.parse(raw); } catch (e) {
-        records.push(h("div", { class: "json-record json-record-invalid" }, [
-          h("span", { class: "json-invalid-marker" }, [JSON_INVALID_MARKER]),
-          h("pre", { class: "json-raw-line" }, [raw])]));
-        continue;
-      }
-      records.push(h("div", { class: "json-record" }, [jsonValueNode(value, "json-line")]));
-    }
-    if (!records.length) return null;
-    return h("div", { class: "artifact-preview-json json-tree json-lines" }, records);
-  } catch (e) {
-    // invalid JSON, or nesting deep enough to overflow the builder: stay raw
-    return null;
+  if (!o.jsonl) {
+    let value;
+    try { value = JSON.parse(body); } catch (e) { return null; }  // invalid JSON: stay raw
+    return jsonValueNode(value, "artifact-preview-json json-tree");
   }
+  const records = [];
+  for (const line of body.split("\n")) {
+    const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (!raw.trim()) continue;
+    let value;
+    try { value = JSON.parse(raw); } catch (e) {
+      records.push(h("div", { class: "json-record json-record-invalid" }, [
+        h("span", { class: "json-invalid-marker" }, [JSON_INVALID_MARKER]),
+        h("pre", { class: "json-raw-line" }, [raw])]));
+      continue;
+    }
+    records.push(h("div", { class: "json-record" }, [jsonValueNode(value, "json-line")]));
+  }
+  if (!records.length) return null;
+  return h("div", { class: "artifact-preview-json json-tree json-lines" }, records);
 }
 
 // A relative link in a previewed artifact: the target's `kind` is the
