@@ -330,6 +330,33 @@ def _dotdot_component(work, opened):
     return Path(f"{sub}/../catalogue.db")
 
 
+def _doubled_separator_before_the_name(work, opened):
+    _catalogue(work)
+    return f"{work}//catalogue.db"  # a str: Path() would quietly fold the doubled separator away
+
+
+def _doubled_separator_inside_the_directory(work, opened):
+    sub = work / "sub"
+    sub.mkdir()
+    _catalogue(sub)
+    return f"{work}//sub/catalogue.db"
+
+
+def _leading_doubled_separator(work, opened):
+    _catalogue(work)
+    return f"/{work}/catalogue.db"
+
+
+def _dot_component(work, opened):
+    _catalogue(work)
+    return f"{work}/./catalogue.db"
+
+
+def _trailing_separator(work, opened):
+    _catalogue(work)
+    return f"{work}/catalogue.db/"
+
+
 def _directory(work, opened):
     path = work / "catalogue.db"
     path.mkdir()
@@ -381,6 +408,11 @@ CASES = [
     ("row9-hard-linked", _hard_linked, cls.PATH_UNSUPPORTED),
     ("row9-symlinked-directory", _symlinked_directory, cls.PATH_UNSUPPORTED),
     ("row9-dotdot-component", _dotdot_component, cls.PATH_UNSUPPORTED),
+    ("row9-doubled-separator-before-the-name", _doubled_separator_before_the_name, cls.PATH_UNSUPPORTED),
+    ("row9-doubled-separator-inside-the-directory", _doubled_separator_inside_the_directory, cls.PATH_UNSUPPORTED),
+    ("row9-leading-doubled-separator", _leading_doubled_separator, cls.PATH_UNSUPPORTED),
+    ("row9-dot-component", _dot_component, cls.PATH_UNSUPPORTED),
+    ("row9-trailing-separator", _trailing_separator, cls.PATH_UNSUPPORTED),
     ("row9-a-directory", _directory, cls.PATH_UNSUPPORTED),
     ("row9-symlinked-wal", _symlinked_wal, cls.PATH_UNSUPPORTED),
 ]

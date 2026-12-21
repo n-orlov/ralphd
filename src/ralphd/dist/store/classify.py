@@ -104,7 +104,12 @@ def check_path(path: str | os.PathLike[str]) -> Path:
     text = os.fspath(path)
     if not isinstance(text, str) or not text or "\x00" in text or not os.path.isabs(text):
         raise _Refused(PATH_UNSUPPORTED, "the catalogue path must be absolute")
-    if os.path.realpath(os.path.dirname(text)) != os.path.dirname(text) or os.path.basename(text) in ("", ".", ".."):
+    base = os.path.basename(text)
+    if base in ("", ".", ".."):
+        raise _Refused(PATH_UNSUPPORTED, "the catalogue path does not name a file")
+    # The whole string as supplied, not a normalised piece of it: ``dirname`` and ``Path`` silently drop a
+    # doubled separator, a ``.`` component or a trailing slash, so comparing either would let an alias in.
+    if os.path.join(os.path.realpath(os.path.dirname(text)), base) != text:
         raise _Refused(PATH_UNSUPPORTED, "the catalogue path is not its own realpath")
     try:
         info = os.lstat(text)
@@ -118,6 +123,8 @@ def check_path(path: str | os.PathLike[str]) -> Path:
         raise _Refused(PATH_UNSUPPORTED, "the path is not a regular file")
     if info.st_nlink != 1:
         raise _Refused(PATH_UNSUPPORTED, f"the file has {info.st_nlink} hard links")
+    if os.path.realpath(text) != text:
+        raise _Refused(PATH_UNSUPPORTED, "the catalogue path is not its own realpath")
     return Path(text)
 
 

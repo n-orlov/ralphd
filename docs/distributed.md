@@ -156,7 +156,7 @@ matching reason wins:
 
 | Reason | Evidence |
 |---|---|
-| `catalogue_path_unsupported` | the path is relative, its final component is a symlink, the file has more than one hard link or is not a regular file, the path differs from its `realpath` (a symlinked or `..` directory), or the `-wal` is a symlink or hard-linked |
+| `catalogue_path_unsupported` | the path is relative, its final component is a symlink, the file has more than one hard link or is not a regular file, the path as supplied differs from its `realpath` (a symlinked, `.` or `..` directory, a doubled or trailing separator), or the `-wal` is a symlink or hard-linked |
 | `catalogue_missing` | nothing at the path (an orphan `-wal` alone is the same) |
 | `catalogue_unreadable` | an I/O error reading the file or its `-wal`, or an I/O-class error from the driver |
 | `catalogue_empty` | zero length, or SQLite without the `catalogue_meta` table or its row |
