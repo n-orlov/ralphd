@@ -3660,10 +3660,12 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
 
     Line ends are normalised to LF -- lossless for the `splitlines()` that
     follows -- so a value written with CRLF or bare CR matches its LF
-    spelling, and they are normalised as ONE text, never per stream: a CR
-    ending stdout and an LF opening stderr are one CRLF line break of the
-    log (a value's own CRLF the stream boundary cut in two), and normalising
-    each stream apart would read two line breaks where the value has one.
+    spelling, and each join is normalised as ONE text, never per stream: a CR
+    ending one stream and an LF opening the other are one CRLF line break of
+    the join that puts them side by side -- stdout then stderr, or stderr then
+    stdout (a value's own CRLF the stream boundary cut in two) -- and
+    normalising each stream apart would read two line breaks where the value
+    has one. (That two-break reading is scrubbed as well.)
     So `out` and `err` arrive with their line ends untranslated (`sh`'s
     `keep_line_ends`). Nothing trims an edge before the scrub has seen the
     text docker returned: a credential can open stderr (where a die-before-bind
@@ -3682,26 +3684,54 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     reading's own scrubbed text when no other reading touched them, and by a
     bare `[REDACTED...]` marker when two readings did (masking a little more
     than needed beside the boundary is the price of never choosing a join)."""
-    if out.endswith("\r") and err.startswith("\n"):
-        err = err[1:]               # the LF of the CRLF that stdout's CR opened
-    out, err = _lf_line_ends(out), _lf_line_ends(err)
-    sep = "\n" if (out and err and not out.endswith("\n")) else ""
-    base = out + sep + err
-    err_at = len(out) + len(sep)
-    # Each reading: its text, and where each stretch of it sits in `base`.
+    raw = {"out": out, "err": err}
+    norm = {name: _lf_line_ends(text) for name, text in raw.items()}
+    # A CR ending one stream and an LF opening the next one in a join are ONE
+    # line break of that join, whichever stream comes first: each join is
+    # normalised as one text, never as two (`split`).
+    def split(first: str, second: str) -> bool:
+        return raw[first].endswith("\r") and raw[second].startswith("\n")
+    out_n, err_n = norm["out"], norm["err"]
+    crlf = split("out", "err")
+    err_shown = err_n[1:] if crlf else err_n    # the LF of the CRLF stdout's CR opened
+    sep = "\n" if (out_n and err_shown and not out_n.endswith("\n")) else ""
+    base = out_n + sep + err_shown
+    err_at = len(out_n) + len(sep)
+    # Where each stretch of a stream's normalised text sits in `base`:
+    # (start, end, base offset of start). An LF opening stderr that closes
+    # stdout's CR is the line break stdout's CR already is in `base`.
+    maps = {"out": [(0, len(out_n), 0)],
+            "err": ([(0, 1, len(out_n) - 1), (1, len(err_n), err_at)] if crlf
+                    else [(0, len(err_n), err_at)])}
+
+    def joined(first: str, second: str, rsep: str, drop: int):
+        head, tail = norm[first], norm[second][drop:]
+        pieces = list(maps[first])
+        shift = len(head) + len(rsep) - drop
+        for ts, te, off in maps[second]:
+            lo = max(ts, drop)
+            if lo < te:
+                pieces.append((lo + shift, te + shift, off + lo - ts))
+        return head + rsep + tail, pieces
+
+    # Each reading: its text, where each stretch of it sits in `base`, and
+    # whether its own scrubbed text may stand in for the lines it masked.
     readings: list[tuple[str, list[tuple[int, int, int]], bool]] = [
-        (out, [(0, len(out), 0)], True),
-        (err, [(0, len(err), err_at)], True),
-        (out + err, [(0, len(out), 0), (len(out), len(out) + len(err), err_at)], True),
+        (out_n, maps["out"], True),
+        (err_n, maps["err"], not crlf),
     ]
-    if sep:
-        readings.append((base, [(0, len(base), 0)], True))
     if out and err:
-        for rsep in dict.fromkeys(["", "\n" if not err.endswith("\n") else ""]):
-            readings.append((err + rsep + out,
-                             [(0, len(err), err_at),
-                              (len(err) + len(rsep), len(err) + len(rsep) + len(out), 0)],
-                             False))
+        for first, second in (("out", "err"), ("err", "out")):
+            in_order = first == "out"
+            cut = split(first, second)
+            # the two streams as one raw text, normalised as one text
+            readings.append((*joined(first, second, "", 1 if cut else 0), in_order))
+            if cut:     # ... and normalised apart (a CR, then an LF, two breaks)
+                readings.append((*joined(first, second, "", 0), False))
+            if not norm[first].endswith("\n"):
+                readings.append((*joined(first, second, "\n", 0), in_order))
+    seen: set[str] = set()
+    readings = [r for r in readings if not (r[0] in seen or seen.add(r[0]))]
     lines = base.splitlines(keepends=True)
     starts: list[int] = []
     at = 0

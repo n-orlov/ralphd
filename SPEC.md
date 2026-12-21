@@ -7745,8 +7745,9 @@ that is not valid UTF-8 included) or any other inspect error is
 `ralphctl status` reports `startup_failed` with the exit code and the last 50
 log lines (docker is asked for the whole log, never `--tail`, with its line ends as
 docker returned them, and its two streams are scrubbed with the run's secret map,
-line ends normalised to LF on the joined text, so a CR ending stdout and an LF
-opening stderr are one line break, each stream apart and the two joined every
+line ends normalised to LF on each joined text, so a CR ending one stream and an LF
+opening the other are one line break of the join that puts them together (stdout
+then stderr, or stderr then stdout), each stream apart and the two joined every
 supported way (with and without a line break between, in either order), and a line
 is shown only when every reading leaves it intact, before any edge is trimmed, the
 log is split or the last 50 lines are selected, so a

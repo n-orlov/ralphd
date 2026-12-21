@@ -997,6 +997,23 @@ _JOIN_ROWS = {
         secrets=["W9xk2-Zt8Vq", "q7Zt4  W9xk2-Zt8Vq-Mn40"],
         out=_HEAD + "echo q7Zt4", err="  W9xk2-Zt8Vq-Mn40 end\n" + _TAIL,
         leaks=("W9xk2-Zt8Vq", "Mn40", "q7Zt4")),
+    # A CRLF the stream boundary cut in the OTHER order: a CR ending stderr and
+    # an LF opening stdout are one line break of the stderr-then-stdout join
+    # (the verify probe of db82aa3e0, an LF-registered value), and the same
+    # rule's cases it did not list: a CRLF-registered value cut that way, and
+    # both boundaries cut at once (one value each way round).
+    "split-crlf-stderr-then-stdout": dict(
+        secrets=["Px3\nRy4\nTz5"], out="\nRy4\nTz5\n" + _TAIL, err=_HEAD + "Px3\r",
+        leaks=("Px3", "Ry4", "Tz5")),
+    "split-crlf-stderr-then-stdout-crlf-registered": dict(
+        secrets=["Hb61-wq\r\nJc72-er\r\nLd83-ty"],
+        out="\nJc72-er\r\nLd83-ty\r\n" + _TAIL, err=_HEAD.replace("\n", "\r\n") + "Hb61-wq\r",
+        leaks=("Hb61-wq", "Jc72-er", "Ld83-ty")),
+    "split-crlf-at-both-boundaries": dict(
+        secrets=["Px3\nRy4\nTz5", "Kd83-Qm27\nZp51-Xw64"],
+        out="\nRy4\nTz5\n" + _TAIL + "engine: dumping Kd83-Qm27\r",
+        err="\nZp51-Xw64\n" + _HEAD + "Px3\r",
+        leaks=("Px3", "Ry4", "Tz5", "Kd83-Qm27", "Zp51-Xw64")),
     # Two masked stretches thousands of lines apart (a credential near the top
     # of stdout, another near the end of stderr): every nonsecret line between
     # them is still shown, whether the lines between are all different or all
@@ -1092,3 +1109,42 @@ def test_startup_log_masked_hunks_cover_only_the_masked_lines_of_a_long_log():
     new = ["a\n", "\n", "b\n", "[REDACTED:EXAMPLE]\n", "c\n", "\n", "d\n"]
     text = "".join(old)
     assert [text[a:b] for a, b, _ in _masked_hunks(text, "".join(new))] == ["BEGIN\n\nEND\n"]
+
+
+def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it():
+    """E.2: whatever line ends a short-lined multiline value was written with
+    (LF, CRLF, bare CR, each break its own), wherever the two streams cut it --
+    mid-token, inside a CRLF, on a line break -- and whichever stream the
+    process began it on, no line of it survives `_scrub_merged_streams`.
+    Seeded, so a failure is reproducible; each line is shorter than
+    `MIN_SECRET_LEN`, so the per-line backstop cannot hide it and only a join
+    of the two streams can."""
+    import random
+    from ralphd.cli.main import MIN_SECRET_LEN, _scrub_merged_streams
+    from ralphd.engine.redact import mask_values, scrub_text
+    rnd = random.Random(20261221)
+    for _ in range(1500):
+        toks = [f"{rnd.choice('ABCDEFGH')}{rnd.randint(10, 99)}{rnd.choice('wxyz')}"
+                for _ in range(rnd.randint(2, 4))]
+        assert all(len(tok) < MIN_SECRET_LEN for tok in toks)
+        value = rnd.choice(["\n", "\r\n"]).join(toks)
+        eols = [rnd.choice(["\n", "\r\n", "\r"]) for _ in toks]
+        body = "".join(tok + eol for tok, eol in zip(toks, eols))
+        if rnd.random() < 0.5:
+            body = body[:-len(eols[-1])] + rnd.choice(["", " then more\n"])
+        text = (rnd.choice(["", "engine: start\n", "engine: key "]) + body
+                + rnd.choice(["", "engine: fatal\n"]))
+        cut = rnd.randint(0, len(text))
+        first, second = text[:cut], text[cut:]
+        if rnd.random() < 0.3:      # the other stream says something else too
+            if rnd.random() < 0.5:
+                first = rnd.choice(["noise line\n", "noise"]) + first
+            else:
+                second += rnd.choice(["noise line\n", "noise"])
+        out, err = (first, second) if rnd.random() < 0.5 else (second, first)
+        lf_value = value.replace("\r\n", "\n")
+
+        def scrub(t: str) -> str:
+            return mask_values(scrub_text(t, extra={value: "EXAMPLE", lf_value: "EXAMPLE"}), {})
+        shown = _scrub_merged_streams(out, err, scrub=scrub)
+        assert not [tok for tok in toks if tok in shown], (value, out, err, shown)

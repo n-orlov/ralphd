@@ -576,8 +576,9 @@ error output — a refusal that merely quotes the phrase is **unknown**; **exite
 scrubbed with the run's own secret map before any line is selected or split: `status`
 asks docker for the whole log (never `docker logs --tail`, which would cut it before
 the scrub), its two streams are scrubbed as docker returned them with line ends
-normalised to LF on the joined text (never stream by stream, so a CR ending stdout
-and an LF opening stderr read as one line break), each stream alone and the two
+normalised to LF on each joined text (never stream by stream, so a CR ending one
+stream and an LF opening the other read as one line break, in whichever order the
+join puts the two streams), each stream alone and the two
 joined every supported way (stdout-then-stderr with and without a line break
 between, and the same the other way round), before any edge is trimmed. The spans
 every reading masks are combined: a line is shown only when every reading leaves it
