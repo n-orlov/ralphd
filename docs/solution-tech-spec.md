@@ -202,8 +202,12 @@ process overrides `job.yaml`'s notifier URL; the URL has a flag/template
 setting but no registry-wide default.
 
 The route check is local: it reads the placed pi `models.json` and makes no
-gateway call. A `claude-code` hat must name an `anthropic/` model. The engine
-exits before iteration 1 on an unroutable hat. `ralphctl llm test --hats`
+gateway call. A `claude-code` hat must name an `anthropic/` model, or an explicit
+ref mapped by the profile's `anthropic_compatible` `models`: a mapped ref passes
+whatever its prefix, when both the declared endpoint and token variables are set.
+A mapped ref with either variable unset fails closed
+(`claude_code_endpoint_not_configured`), and an unmapped non-`anthropic/` ref is
+refused. The engine exits before iteration 1 on an unroutable hat. `ralphctl llm test --hats`
 does the network check separately: it pings each distinct (harness, model)
 pair through the real runner in a throwaway container
 ([`engine/llm_ping.py`](../src/ralphd/engine/llm_ping.py)).
@@ -1627,7 +1631,10 @@ Route validation before iteration 1 (`check_hat_routes` in
 [`llm.py`](../src/ralphd/engine/llm.py)) checks every hat's plain ref and every
 configured tier rung against the profile's local `models.json` providers plus its
 `builtin_providers`, not a paid request. A `claude-code` hat must name an
-`anthropic/` model, and a `codex` hat an OpenAI-family route (its provider's
+`anthropic/` model or an explicit ref mapped by `anthropic_compatible` (a mapped ref
+passes whatever its prefix when both its declared endpoint and token variables are set;
+either unset fails closed, `claude_code_endpoint_not_configured`; an unmapped
+non-`anthropic/` ref is refused), and a `codex` hat an OpenAI-family route (its provider's
 declared `wire`, else `openai` in the ref) with any declared endpoint and token
 variable set. `ralphctl llm test <profile> [--hats]` runs the same check on what
 it pings, then is the explicit,

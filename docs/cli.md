@@ -3854,9 +3854,12 @@ its provisioning line (the hub shows it in the `harness` column of its
 provisioning table), for example `worker    anthropic/claude-sonnet-5  [claude-code]`;
 each tier rung line (`worker.hard`, ...) carries the same `[harness]` suffix,
 the hat's, since a tier has no harness of its own.
-A `claude-code` hat must use an `anthropic/*` model ref (or none); the engine
-refuses any other ref at start with exit `5`, naming the hat, the tier, the ref
-and the harness.
+A `claude-code` hat must use an `anthropic/*` model ref (or none), or an explicit
+ref mapped by the profile's `anthropic_compatible` `models`: a mapped ref passes
+whatever its prefix when both the declared endpoint and token variables are set,
+and fails closed (`claude_code_endpoint_not_configured`) when either is unset. The
+engine refuses any other (unmapped non-`anthropic/`) ref at start with exit `5`,
+naming the hat, the tier, the ref and the harness.
 
 #### Per-(hat, tier) override table (`model_tiers:`, task 002)
 
