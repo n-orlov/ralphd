@@ -261,6 +261,14 @@ is never replaced by a default: a torn, empty, non-canonical, too deeply nested 
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 so a test can record the order of the steps or make one fail.
 
+### The clock
+
+The controller and the worker take their clock as a constructor argument.
+`ralphd.dist.protocol.clock` defines it: monotonic seconds for every deadline and interval, wall-clock
+seconds for a time an operator reads, one-shot timers that can be cancelled and a sleep. `SystemClock`
+is the real one. The test support's `ralphd.testing.distfake.clock` stands still until a test moves it,
+by a number of seconds or to the next armed deadline, and runs timers in deadline order only then.
+
 ### The run-dir lock
 
 `ralphd.dist.lock` is the run's lock: a kernel `flock` on `<run dir>/.lock`. The kernel drops it when
