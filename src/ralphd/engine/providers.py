@@ -100,18 +100,23 @@ def resolve_declarations(name: str, pi_fragment: object) -> tuple[object, dict[s
     return {**pi_fragment, "providers": cleaned}, decls
 
 
-def resolve_profile_providers(name: str, raw: object) -> dict[str, dict]:
+def resolve_profile_providers(name: str, raw: object, resolve=None) -> dict[str, dict]:
     """The declarations in a profile's own top-level `providers:` mapping (the
     other supported spelling of `pi.providers.<name>`'s three keys), as
-    `{provider: {wire?, baseUrlEnv?, tokenEnv?}}`. A block that declares none of
-    the three keys is left alone (0.42 ignored the whole mapping), and a block
-    that does declare one carries nothing else: the rest of a provider (its
-    `baseUrl`, `models`, ...) is pi's and stays under `pi.providers`."""
-    if raw is None:
-        return {}
+    `{provider: {wire?, baseUrlEnv?, tokenEnv?}}`.
+
+    Only a block that declares one of the three keys is read at all. Anything
+    else under `providers:` -- a block with none of them, a block that is not a
+    mapping, or a `providers:` value that is not a mapping -- declares nothing
+    and is left exactly as 0.42 left it: never validated and never resolved, so
+    an unresolvable `${env:}`/`${file:}`/`${cmd:}` reference in it cannot fail
+    the profile and a `${cmd:}` in it never runs. `resolve(pname, block)`
+    resolves the references of one declaring block (the caller's resolver; the
+    identity when omitted), and is called only after that block's keys are
+    checked. A declaring block carries nothing else: the rest of a provider
+    (its `baseUrl`, `models`, ...) is pi's and stays under `pi.providers`."""
     if not isinstance(raw, dict):
-        raise ProviderDeclarationError(
-            f"llm profile '{name}': `providers:` must be a mapping")
+        return {}
     decls: dict[str, dict] = {}
     for pname, block in raw.items():
         if not isinstance(block, dict) or not any(k in block for k in DECLARATION_KEYS):
@@ -123,6 +128,8 @@ def resolve_profile_providers(name: str, raw: object) -> dict[str, dict]:
                 f"{where}: {', '.join(extra)}: not a provider declaration key "
                 f"(only {', '.join(DECLARATION_KEYS)} go here; pi's own provider "
                 f"settings belong under pi.providers.{pname})")
+        if resolve is not None:
+            block = resolve(str(pname), block)
         decl = parse_block(where, block)
         if decl:
             decls[str(pname)] = decl

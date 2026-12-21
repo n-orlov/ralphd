@@ -641,7 +641,11 @@ pi:
   validation and routing. A provider named in both has the union of its keys, and a
   key set to two different values is a `ProfileError`. A top-level block that
   declares any of the three carries nothing else (`baseUrl`, `models` and the rest
-  stay under `pi.providers`); one that declares none is ignored. `provider_decls`
+  stay under `pi.providers`). Anything else under `providers:` (a block that
+  declares none of the three, or a `providers:` value that is not a mapping) is
+  ignored unread, as in 0.42: a `${env:}`, `${file:}` or `${cmd:}` reference in it
+  is never resolved, so it cannot fail the profile, and a `${cmd:}` there never
+  runs. `provider_decls`
   is not a YAML key: it is what the resolved profile calls the validated result
   internally, `{provider: {wire, baseUrlEnv, tokenEnv}}`, and it is what lands in
   `llm-wiring.json` as `providers`.

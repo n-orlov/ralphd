@@ -394,11 +394,84 @@ def test_a_profile_level_providers_map_with_no_declaration_is_left_alone(tmp_pat
     assert _resolve(tmp_path, doc)["provider_decls"] == {}
 
 
-def test_a_profile_level_providers_that_is_not_a_mapping_is_refused(tmp_path):
-    doc = _profile({"baseUrl": "https://example.invalid/v1"})
-    doc["providers"] = ["example"]
-    with pytest.raises(llm_profiles.ProfileError, match="`providers:` must be a mapping"):
+# Everything under `providers:` that declares none of the three keys is ignored
+# UNREAD, as 0.42 ignored the whole map: its references are never resolved, so a
+# missing variable or file there cannot fail the profile, and a `${cmd:}` there
+# never runs. Each row puts one such entry beside a valid profile-level route.
+_UNREAD = [
+    ("env-ref-in-a-block", {"legacy": {"baseUrl": "${env:E3_PROBE_UNUSED_ENDPOINT}"}}),
+    ("file-ref-in-a-block", {"legacy": {"apiKey": "${file:/nonexistent/e3-unused-key}"}}),
+    ("ref-as-a-whole-block", {"legacy": "${env:E3_PROBE_UNUSED_ENDPOINT}"}),
+    ("ref-in-a-list", {"legacy": {"models": [{"id": "${env:E3_PROBE_UNUSED_MODEL}"}]}}),
+]
+
+
+def _beside_unread(entries: dict) -> dict:
+    doc = _profile_level()
+    doc["providers"].update(entries)
+    return doc
+
+
+@pytest.mark.parametrize("entries", [e for _, e in _UNREAD], ids=[i for i, _ in _UNREAD])
+def test_an_undeclaring_profile_level_block_is_never_resolved(tmp_path, monkeypatch, entries):
+    monkeypatch.delenv("E3_PROBE_UNUSED_ENDPOINT", raising=False)
+    monkeypatch.delenv("E3_PROBE_UNUSED_MODEL", raising=False)
+    resolved = _resolve(tmp_path, _beside_unread(entries))
+    assert resolved["provider_decls"] == {"example": WIRED}
+    assert resolved["pi"]["providers"] == {"example": PI_BLOCK}
+
+
+def test_a_cmd_ref_in_an_undeclaring_profile_level_block_never_runs(tmp_path):
+    marker = tmp_path / "ran"
+    doc = _beside_unread({"legacy": {"apiKey": f"${{cmd:touch {marker}; echo x}}"}})
+    assert _resolve(tmp_path, doc)["provider_decls"] == {"example": WIRED}
+    assert not marker.exists()
+
+
+def test_a_reference_in_a_declaring_profile_level_block_still_resolves(tmp_path, monkeypatch):
+    monkeypatch.setenv("E3_PROBE_TOKEN_NAME", "EXAMPLE_CRED")
+    doc = _profile_level({**DECL, "token_env": "${env:E3_PROBE_TOKEN_NAME}"})
+    assert _resolve(tmp_path, doc)["provider_decls"] == {"example": WIRED}
+    monkeypatch.delenv("E3_PROBE_TOKEN_NAME")
+    with pytest.raises(llm_profiles.ProfileError, match="E3_PROBE_TOKEN_NAME"):
         _resolve(tmp_path, doc)
+
+
+@pytest.mark.parametrize("value", [["example"], "${env:E3_PROBE_UNUSED_ENDPOINT}", 7],
+                         ids=["list", "ref", "int"])
+def test_a_profile_level_providers_that_is_not_a_mapping_declares_nothing(
+        tmp_path, monkeypatch, value):
+    # replaces test_a_profile_level_providers_that_is_not_a_mapping_is_refused:
+    # a 0.42 profile with any `providers:` value loaded, and still does
+    monkeypatch.delenv("E3_PROBE_UNUSED_ENDPOINT", raising=False)
+    doc = _profile({"baseUrl": "https://example.invalid/v1"})
+    doc["providers"] = value
+    assert _resolve(tmp_path, doc)["provider_decls"] == {}
+
+
+@pytest.mark.parametrize("hats", [False, True], ids=["plain", "hats"])
+@pytest.mark.parametrize("entries", [e for _, e in _UNREAD], ids=[i for i, _ in _UNREAD])
+def test_llm_test_routes_a_profile_level_declaration_beside_an_unread_block(
+        ctl, monkeypatch, hats, entries):
+    monkeypatch.delenv("E3_PROBE_UNUSED_ENDPOINT", raising=False)
+    monkeypatch.delenv("E3_PROBE_UNUSED_MODEL", raising=False)
+    ctl.write_profile("example", _beside_unread(entries))
+    res = ctl.run("llm", "test", "example", "--no-ping", *(["--hats"] if hats else []))
+    assert res.returncode == 0, res.stderr
+    assert "resolves OK" in res.stdout
+
+
+def test_start_and_resume_keep_a_profile_level_route_beside_an_unread_block(ctl, monkeypatch):
+    monkeypatch.delenv("E3_PROBE_UNUSED_ENDPOINT", raising=False)
+    ctl.write_profile("example", _beside_unread(_UNREAD[0][1]))
+    res = _start(ctl, "tst-unread")
+    assert res.returncode == 0, res.stderr
+    assert _wiring(ctl, "tst-unread")["providers"] == {"example": WIRED}
+    res = _resume(ctl, "tst-unread", "--llm-header", "X-Jira-ID=EST-3")
+    assert res.returncode == 0, res.stderr
+    res = _resume(ctl, "tst-unread")
+    assert res.returncode == 0, res.stderr
+    assert _wiring(ctl, "tst-unread")["providers"] == {"example": WIRED}
 
 
 @pytest.mark.parametrize("hats", [False, True], ids=["plain", "hats"])
