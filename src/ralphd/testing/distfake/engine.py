@@ -12,21 +12,31 @@ The script is one JSON object:
 * ``hold_at`` (optional): it holds once that many are emitted, until a ``release`` command;
 * ``during_hold`` (optional): how many of the remaining events it emits while holding;
 * ``hold_timeout`` (optional): whole seconds on its clock after which the hold releases itself;
+* ``note_barrier`` (optional): ``true`` holds back the reply to each applied ``note`` at a response
+  barrier.
 * ``outcome`` (optional): what its exit record says, ``succeeded`` by default.
 
 Commands come from its epoch's inbox in the run dir (`engine_records.send_command`), whether it runs in
 process or as a child. It takes them until its exit record, waiting ones before its next event and
-before its exit, and replies to each. ``release`` ends the hold. A command naming another assignment or
-epoch, or of a kind it does not know, is refused and has no effect. Commands waiting together are taken
-in no promised order.
+before its exit, and replies to each. ``release`` ends the hold. ``note`` adds one to the run dir's
+durable counter (``note_counter.json``) and replies with the new count. A command naming another
+assignment or epoch, or of a kind it does not know, is refused and has no effect. Commands waiting
+together are taken in no promised order.
+
+The response barrier stands between a ``note``'s effect and its reply. The counter and the oracle
+record are durable first, then the reached marker (`barrier_reached`), and until the scenario calls
+`release_barrier` (or puts any file at `barrier_release_path`) the engine does nothing: no reply, no
+command, no event, no exit. The release is the scenario's own channel, not a command: it needs no
+link and no inbox. A kill at the barrier leaves an applied command with no reply.
 
 A `FakeEngine` moves one unit at a time (`step`), so a schedule drives it in process.
 ``python -m ralphd.testing.distfake.engine <launch argument>`` runs one as a child process.
 
 For the oracles it keeps ``oracle.jsonl`` in the run dir, apart from the records above, which a fault
 may truncate: one line per start, lock take or refusal, event (with its epoch), applied command
-(with its id), exit and kill, in the order they happened, each with the clock's reading. A killed process cannot record its own death
-unless the signal lets it (SIGTERM does): whoever kills it calls `record_kill`.
+(with its id), exit and kill, in the order they happened, each with the clock's reading. A killed
+process cannot record its own death unless the signal lets it (SIGTERM does): whoever kills it calls
+`record_kill`.
 """
 
 from __future__ import annotations
@@ -51,12 +61,22 @@ from ralphd.dist.protocol.durable import (
 )
 
 ORACLE_FILE = "oracle.jsonl"
+COUNTER_FILE = "note_counter.json"
+BARRIER_DIR = "barrier"
+
+COUNTER_FIELDS: dict[str, codec.Field] = {"count": codec.UINT}
+MARKER_FIELDS: dict[str, codec.Field] = {  # the reached marker: whose barrier, and the note's count
+    "command": codec.STR,
+    "assignment": codec.STR,
+    "epoch": codec.POS,
+    "count": codec.POS,
+}
 
 EXIT_FINISHED = 0
 EXIT_BAD_LAUNCH = 2
 EXIT_REFUSED = 3  # the lock is held, or the source is already there
 
-INBOX_POLL = 0.05  # seconds between looks at the inbox while `run` waits in a hold
+INBOX_POLL = 0.05  # seconds between looks while `run` waits in a hold or at a barrier
 
 _SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout")
 
@@ -70,6 +90,7 @@ class Script(NamedTuple):
     hold_at: int | None = None
     during_hold: int = 0
     hold_timeout: int | None = None
+    note_barrier: bool = False
     outcome: str = "succeeded"
 
 
@@ -86,6 +107,8 @@ def parse_script(payload: str) -> Script:
         for name in _SCRIPT_NUMBERS:
             if name in value:
                 codec.UINT.check(value[name])
+        if not isinstance(value.get("note_barrier", False), bool):
+            raise ScriptError("note_barrier is true or false")
     except codec.CodecError as exc:
         raise ScriptError(str(exc)) from None
     script = Script(**value)
@@ -139,6 +162,37 @@ def record_kill(run_dir: str | os.PathLike[str], *, assignment: str, epoch: int,
     _append_oracle(os.fspath(run_dir), record)
 
 
+def read_counter(run_dir: str | os.PathLike[str], fs: Filesystem = REAL) -> int:
+    """How many ``note`` commands the run's engines have applied. `UnreadableRecord` if it cannot say."""
+    record = read_record(os.path.join(os.fspath(run_dir), COUNTER_FILE), COUNTER_FIELDS, fs)
+    return 0 if record is None else record["count"]
+
+
+def _barrier_dir(run_dir: str | os.PathLike[str], epoch: int) -> str:
+    return os.path.join(os.fspath(run_dir), BARRIER_DIR, str(epoch))
+
+
+def _barrier_path(run_dir: str | os.PathLike[str], epoch: int, command: str, suffix: str) -> str:
+    name = engine_records.command_name(command).removesuffix(".json")
+    return os.path.join(_barrier_dir(run_dir, epoch), f"{name}.{suffix}")
+
+
+def barrier_release_path(run_dir: str | os.PathLike[str], epoch: int, command: str) -> str:
+    """The file whose presence releases the barrier of `command` at epoch `epoch`'s engine."""
+    return _barrier_path(run_dir, epoch, command, "release")
+
+
+def barrier_reached(run_dir: str | os.PathLike[str], epoch: int, command: str) -> dict[str, Any] | None:
+    """The reached marker of `command`'s barrier, or ``None`` while the engine has not got there."""
+    return read_record(_barrier_path(run_dir, epoch, command, "reached"), MARKER_FIELDS)
+
+
+def release_barrier(run_dir: str | os.PathLike[str], epoch: int, command: str) -> None:
+    """Let the reply to `command` go; before the barrier is reached, it will not stop there."""
+    engine_records.make_epoch_dir(_barrier_dir(run_dir, epoch))
+    write_record(barrier_release_path(run_dir, epoch, command), {})
+
+
 class FakeEngine:
     """One engine of one assignment: `start`, then `step` until `done`.
 
@@ -181,12 +235,18 @@ class FakeEngine:
         self._holding = False
         self._timer: Timer | None = None
         self._wake: asyncio.Event | None = None
-        self._taken: set[str] = set()  # the inbox files already replied to
+        self._taken: set[str] = set()  # the inbox files already taken
+        self._barrier: tuple[str, int] | None = None  # the applied note awaiting release, its count
 
     @property
     def held(self) -> bool:
         """At its hold point with no event left to emit until it is released."""
         return self._holding and self.count >= (self.script.hold_at or 0) + self.script.during_hold
+
+    @property
+    def at_barrier(self) -> bool:
+        """A ``note`` is applied and its reply waits for the barrier's release."""
+        return self._barrier is not None and not self.done
 
     def start(self) -> bool:
         """Take the lock and write the first records.
@@ -218,10 +278,13 @@ class FakeEngine:
     def step(self) -> bool:
         """Take one waiting command, or emit the next event, or exit after the last.
 
-        False when there is nothing to do now.
+        At a response barrier, the only step is the reply once it is released. False when there is
+        nothing to do now.
         """
         if self._source is None or self.done:
             return False
+        if self._barrier is not None:
+            return self._pass_barrier()
         if self._take_command():
             return True
         if self.held:
@@ -257,7 +320,7 @@ class FakeEngine:
             self._wake.set()  # a waiting `run` ends
 
     async def run(self) -> int:
-        """Start and step to the end, waiting out a hold. The process's exit status."""
+        """Start and step to the end, waiting out holds and barriers. The process's exit status."""
         self._wake = asyncio.Event()
         if not self.start():
             return EXIT_REFUSED
@@ -343,7 +406,11 @@ class FakeEngine:
             if command is None:  # not a command: it gets no reply
                 continue
             self._taken.add(name)
-            self._reply(command["command"], *self._apply(command))
+            answer, result = self._apply(command)
+            if answer == "ok" and command["kind"] == "note" and self.script.note_barrier:
+                self._reach_barrier(command["command"], result)
+            else:
+                self._reply(command["command"], answer, result)
             return True
         return False
 
@@ -353,11 +420,31 @@ class FakeEngine:
             return "refused", "other_assignment"
         if command["epoch"] != self.epoch:
             return "refused", "other_epoch"
-        if command["kind"] != "release":
+        if command["kind"] == "release":
+            self.release()
+            result = None
+        elif command["kind"] == "note":
+            result = read_counter(self.run_dir, self.fs) + 1
+            write_record(os.path.join(self.run_dir, COUNTER_FILE), {"count": result}, self.fs)
+        else:
             return "refused", "unknown_kind"
-        self.release()
         self._record("command", command=command["command"], kind=command["kind"])
-        return "ok", None
+        return "ok", result
+
+    def _reach_barrier(self, command: str, count: int) -> None:
+        engine_records.make_epoch_dir(_barrier_dir(self.run_dir, self.epoch), self.fs)
+        marker = {"command": command, "assignment": self.assignment, "epoch": self.epoch, "count": count}
+        write_record(_barrier_path(self.run_dir, self.epoch, command, "reached"), marker, self.fs)
+        self._barrier = (command, count)
+
+    def _pass_barrier(self) -> bool:
+        assert self._barrier is not None
+        command, count = self._barrier
+        if not os.path.exists(barrier_release_path(self.run_dir, self.epoch, command)):
+            return False
+        self._barrier = None
+        self._reply(command, "ok", count)
+        return True
 
     def _reply(self, command: str, answer: str, result: Any) -> None:
         engine_records.make_epoch_dir(engine_records.replies_dir(self.run_dir, self.epoch), self.fs)
