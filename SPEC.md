@@ -1823,7 +1823,9 @@ reaches no verdict (an infrastructure fault) leaves the record pending and it is
 run again. Eligibility is checked again before the verdict is applied: a
 settlement (waiver, CONFIRMED adjudication), a `validated` task that supersedes
 the task, or an operator status ruling in between cancels the record
-(`petition.form_reverify_cancelled`) and the newer decision stands. Until the
+(`petition.form_reverify_cancelled`) and the newer decision stands; the same
+cancellation is made when a VERIFIED verdict or a phase gate asks for the
+blockers, so a stale record is never left persisted behind a success. Until the
 verdict the task satisfies no dependency, and a VERIFIED review verdict (the
 declared edge `form_reverify_pending_at_verified`) and a passing phase review
 (`_phase_pass_blockers`) are held back. The path is the same in a final review,

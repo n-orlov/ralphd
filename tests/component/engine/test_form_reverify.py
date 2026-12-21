@@ -451,6 +451,132 @@ def test_the_terminal_success_blockers_name_a_pending_reverification(tmp_path):
     assert sup._terminal_success_blockers() == []
 
 
+def _only_held(sup):
+    plan = sup.run.read_tasks()
+    plan["tasks"] = [plan["tasks"][0]]       # the held task alone
+    sup.run.write_tasks(plan)
+
+
+def _newer_waiver(sup):
+    state.write_amendment(loop_mod.CONFIG_DIR, HELD, "accepted as is",
+                          waive=True, approach=1)
+
+
+def _newer_status_ruling(sup):
+    doc = sup.run.read_tasks()
+    doc["tasks"][0]["status"] = "skipped"
+    sup.run.write_tasks(doc)
+
+
+def _newer_successor(sup):
+    doc = sup.run.read_tasks()
+    doc["tasks"].append({"id": "003", "title": "the replacement",
+                         "status": "validated", "supersedes": [HELD],
+                         "successCriteria": "it holds"})
+    sup.run.write_tasks(doc)
+
+
+@pytest.mark.parametrize("newer,reason,status", [
+    (_newer_waiver, "settled", "petitioned"),
+    (_newer_status_ruling, "status_skipped", "skipped"),
+    (_newer_successor, "status_skipped", "skipped"),   # superseded first
+], ids=["waiver", "status-ruling", "validated-successor"])
+def test_a_decision_recorded_after_the_refutation_is_cancelled_before_final_success(
+        tmp_path, newer, reason, status):
+    """A record persisted by REFUTED(form) and made ineligible by a newer
+    decision before the VERIFIED edge is removed by the engine at that edge:
+    the final review succeeds, the newer decision is preserved, exactly one
+    cancellation event names why, and no verify is dispatched and no remedy
+    debt is written for it."""
+    sup = _supervisor(tmp_path)
+    _only_held(sup)
+    newer(sup)
+    verify = _verifier([_pass()])
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [lambda s, p: _ok({"verdict": "verified",
+                                      "reason": "all good"})],
+        "verify": [verify]}))
+    _no_park(sup)
+
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+
+    assert edge == ("done", "succeeded"), edge
+    assert sup.run.read_status().get("state") == "succeeded"
+    held = _tasks(sup)[HELD]
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert held["status"] == status          # the newer decision stands
+    assert [e["reason"] for e in
+            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == [reason]
+    assert not _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)
+    assert not verify.seen and "verify" not in runner.phases_seen
+    assert sup.run.read_debt() == []
+
+
+def test_a_cancelled_record_is_cancelled_once_however_often_success_is_asked(
+        tmp_path):
+    sup = _supervisor(tmp_path)
+    _only_held(sup)
+    _newer_waiver(sup)
+
+    assert sup._terminal_success_blockers() == []
+    assert sup._terminal_success_blockers() == []
+    assert sup._pending_at_verified_guard() == "steering_pending_at_verified"
+
+    assert petitions.FORM_REVERIFY_KEY not in _tasks(sup)[HELD]
+    assert len(_events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)) == 1
+
+
+def test_only_the_ineligible_record_is_cancelled_and_the_eligible_one_still_defers_success(
+        tmp_path):
+    """Two held tasks carry a record; a waiver settles one. Final success is
+    still deferred for the other (its record is kept), and only the settled
+    one's record is cancelled."""
+    other = {"id": "004", "title": "another impossible one",
+             "status": "petitioned", "successCriteria": "it holds",
+             "validationAttempts": 3,
+             petitions.FORM_REVERIFY_KEY: {
+                 "obligation": "Task 004: another impossible one",
+                 "remedy": REMEDY}}
+    sup = _supervisor(tmp_path)
+    doc = sup.run.read_tasks()
+    doc["tasks"] = [doc["tasks"][0], other]
+    sup.run.write_tasks(doc)
+    _newer_waiver(sup)
+
+    blockers = sup._terminal_success_blockers()
+
+    assert any("form re-verification" in b and "004" in b for b in blockers)
+    assert not any(HELD in b for b in blockers)
+    tasks = _tasks(sup)
+    assert petitions.FORM_REVERIFY_KEY not in tasks[HELD]
+    assert petitions.FORM_REVERIFY_KEY in tasks["004"]
+    cancelled = _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)
+    assert [(e["taskId"], e["reason"]) for e in cancelled] == [(HELD, "settled")]
+    assert sup._pending_at_verified_guard() == "form_reverify_pending_at_verified"
+
+
+def test_a_decision_recorded_after_the_refutation_is_cancelled_at_the_phase_gate(
+        tmp_path):
+    tasks = [{"id": HELD, "title": TITLE, "status": "petitioned",
+              "phase": "one", "successCriteria": CRITERIA,
+              "validationAttempts": 3,
+              petitions.FORM_REVERIFY_KEY: _record()}]
+    sup = _supervisor(tmp_path, tasks)
+    doc = sup.run.read_tasks()
+    doc["phases"] = [{"id": "one", "title": "One", "gate": "closed"}]
+    sup.run.write_tasks(doc)
+    # eligible: the phase gate is held for it, the record stays
+    assert any("form re-verification" in b for b in sup._phase_pass_blockers("one"))
+    assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
+
+    _newer_waiver(sup)
+
+    assert not any("form re-verification" in b
+                   for b in sup._phase_pass_blockers("one"))
+    assert petitions.FORM_REVERIFY_KEY not in _tasks(sup)[HELD]
+    assert len(_events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)) == 1
+
+
 def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reverify(
         tmp_path):
     """A phase review that passes while refuting a phase task's petition with

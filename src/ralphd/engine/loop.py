@@ -22792,18 +22792,33 @@ class LoopSupervisor:
         given), in plan order. Until each one's verdict a task satisfies no
         dependency, and no phase or final success may be reached: this is
         the blocker `_terminal_success_blockers` and `_phase_pass_blockers`
-        read."""
+        read.
+
+        A record a newer decision made ineligible (a waiver or CONFIRMED
+        adjudication recorded after the REFUTED(form) landed, an operator
+        status ruling, a validated successor) is not merely left out of the
+        answer: it is cancelled here (`_cancel_form_reverify`: the record is
+        removed, the newer decision stands, exactly one
+        `petition.form_reverify_cancelled` event, no verify, no debt), so a
+        final or phase success that asks this question never leaves a
+        stale record persisted behind it."""
         data = self.run.read_tasks()
         out = []
+        stale: list[tuple[str, str]] = []
         for t in data.get("tasks") or []:
             if (not isinstance(t, dict)
                     or petitions.pending_form_reverify(t) is None
                     or t.get("id") in (None, "")):
                 continue
+            reason = self._form_reverify_cancel_reason(data, t["id"])
+            if reason is not None:
+                stale.append((str(t["id"]), reason))
+                continue
             if phase is not None and t.get("phase") != phase:
                 continue
-            if self._form_reverify_cancel_reason(data, t["id"]) is None:
-                out.append(t)
+            out.append(t)
+        for tid, reason in stale:
+            self._cancel_form_reverify(tid, reason)
         return out
 
     async def _reverify_pending_form_remedies(self) -> bool:
