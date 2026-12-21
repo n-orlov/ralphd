@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir, atomic_write_json
 
@@ -132,6 +134,38 @@ def test_a_phased_plan_with_mid_plan_review_off_still_emits_one_suppression_even
 
 def test_an_unphased_plan_with_mid_plan_review_off_emits_no_suppression_event(tmp_path):
     sup, final, review = _run(tmp_path, phased=False, mid_plan_review=False)
+    assert final == "succeeded", sup.run.read_status()
+    assert "mid-plan" not in review.kinds
+    assert _events(sup, "mid_plan_review.suppressed_phased") == []
+    assert sup.run.read_status().get("midPlanReviewSuppressedPhased") is None
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_a_non_vigilant_phased_plan_emits_one_suppression_event(tmp_path, flag):
+    # `vigilant` defaults off (JobConfig): no verify seam ever runs, yet the
+    # phased approach still says once that it has no mid-plan review.
+    sup, final, review = _run(tmp_path, phased=True, vigilant=False,
+                              mid_plan_review=flag)
+    assert final == "succeeded", sup.run.read_status()
+    assert "phase" in review.kinds and "final" in review.kinds
+    assert "mid-plan" not in review.kinds
+    assert sup.run.read_status().get("midPlanReviewEpisodes") is None
+    events = _events(sup, "mid_plan_review.suppressed_phased")
+    assert [e["approach"] for e in events] == [1]
+    assert sup.run.read_status().get("midPlanReviewSuppressedPhased") == {"1": True}
+
+
+def test_a_non_vigilant_restart_into_the_worker_state_emits_no_second_event(tmp_path):
+    sup, _final, _review = _run(tmp_path, phased=True, vigilant=False)
+    assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
+    again = LoopSupervisor(sup.cfg, sup.run, sup.workspace)
+    again._approach = 1
+    asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+    assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
+
+
+def test_a_non_vigilant_unphased_plan_emits_no_suppression_event(tmp_path):
+    sup, final, review = _run(tmp_path, phased=False, vigilant=False)
     assert final == "succeeded", sup.run.read_status()
     assert "mid-plan" not in review.kinds
     assert _events(sup, "mid_plan_review.suppressed_phased") == []

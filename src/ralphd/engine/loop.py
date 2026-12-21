@@ -13599,6 +13599,13 @@ class LoopSupervisor:
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
         self._clear_dead_end()
+        # PRD v0.43 A.5: a phased approach says once (deduped on disk, so
+        # never again after a restart) that it has no mid-plan review, on
+        # entry to the worker state -- vigilant or not, flag on or off.
+        # The vigilant verify seam's `_maybe_run_mid_plan_review_episode`
+        # makes the same deduped call; a non-vigilant run never reaches it.
+        if state.plan_phase_ids(self.run.read_tasks()):
+            self._emit_mid_plan_review_suppressed_phased(approach)
         # v0.41 A: set when the no-progress guard fires, so the `stagnation`
         # dead end is detected after the loop even when the guard fired on
         # the last iteration the budget allows.
