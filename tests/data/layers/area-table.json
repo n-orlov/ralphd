@@ -28,5 +28,7 @@
   "src/ralphd/prompts/plan_review.md": "judges",
   "src/ralphd/prompts/judge_retry.md": "judges",
   "src/ralphd/testing/": "engine",
-  "src/ralphd/testing/l2/": "distributed"
+  "src/ralphd/testing/l2/": "distributed",
+  "src/ralphd/dist/": "distributed",
+  "src/ralphd/testing/distfake/": "distributed"
 }

@@ -280,7 +280,9 @@ def _module_map(corpus: Corpus) -> list[str]:
     problems += [f"SPEC 3.5 does not list {path.relative_to(REPO_ROOT).as_posix()}"
                  for path in sorted(CODE_ROOT.rglob("*.py"))
                  if "__pycache__" not in path.parts
-                 and path.relative_to(REPO_ROOT).as_posix() not in listed]
+                 and path.relative_to(REPO_ROOT).as_posix() not in listed
+                 # v1.0's isolated packages are mapped in docs/distributed.md, not SPEC.md
+                 and not path.relative_to(CODE_ROOT).as_posix().startswith(("dist/", "testing/distfake/"))]
     return problems
 
 
