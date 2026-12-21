@@ -23,6 +23,7 @@ src/ralphd/siblings.py
 src/ralphd/testing/l2/control/**
 src/ralphd/testing/l2/docker.py
 src/ralphd/testing/l2/placement.py
+src/ralphd/dist/**
 
 # the CI and harness files
 Jenkinsfile
