@@ -5080,6 +5080,59 @@ for the commit scan's git reads and the changed-paths diff (`_workspace_diff_pat
 for the head readers (`rev-parse HEAD`), the workspace fingerprint's `ls-files` and the
 clean-tree `status --porcelain` check.
 
+## 12b. v0.43: converging cures, accurate cleanup and declared routes
+
+The v0.43 work is described where each part lives; this is the map of the engine seams, with
+the specification in SPEC.md and the operator surface in docs/cli.md.
+
+- **A.1 verify is told why it rejected.** `LoopSupervisor._verify_task_extra` adds the previous
+  rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
+  when `validationAttempts` is above zero, so a first or reopened verify carries none.
+- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start gets a
+  fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
+  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
+  keeps its original position through filtering, phase records and input parks, so a cure lists only
+  its own files (`reviewProbes`, in its description); a replacement inherits them
+  (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to
+  commit, run or re-run them. `FINDING_SCHEMA` is unchanged.
+- **A.3 the project's gate runs before the confirmation.** `pre_review_gate_cmd` (`start
+  --pre-review-gate`) runs a granted cure pass's gate once its cures settle, before any sweep, phase
+  review or confirmation dispatch (`engine/pre_review_gate.py`, `status.json`'s `preReviewGate`). A
+  first failure inserts one gate-repair task, checked by an engine rerun of the gate rather than by verify;
+  the pass is never charged as a cure round. Unset, nothing changes.
+- **A.4 a substitute carries the cure's `cured_when`.** A resolver or steer insert that supersedes a
+  review cure is normalised before the amendment check and the lint, so the effective clause (the
+  operator ruling's, or none when waived) travels down the replacement chain
+  (`cure.criteria_carried`), and the worker and verify prompts name the historical criteria apart from the
+  ruling's rule.
+- **A.5 a phased plan has no mid-plan review.** The episode is suppressed per approach
+  (`mid_plan_review.suppressed_phased`, once across restarts); phase and final reviews are untouched.
+- **A.6 a replacement takes over its predecessor's dependents.** See the third path above; the
+  remedy parser `petitions.parse_remedy_clauses` is the one reader at validation, insertion and criteria
+  repair, and a long marked list becomes a dependency-chained series of cures.
+- **A.7 a form remedy is re-verified, not failed.** A refuted petition with a `form` remedy leaves the
+  task `petitioned` with an engine-only pending re-verification (`formReverify`), which one engine-run
+  verify turns into `validated` or `failed` before holds, phase dispatch or success
+  (`transitions.ENGINE_FORM_REVERIFY_EXITS`).
+- **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
+  `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
+  shared allowance is left; a mid-plan review and a run with the operator pause disabled are never
+  intercepted.
+- **B.1, C.1-C.3 CI.** `ci/images.Jenkinsfile` cleans only its allocated workspace and `@tmp`, the CI jobs
+  keep age-bounded history, `ci/failure_class.py` reads a failed name lookup as infrastructure, a
+  target-mode shard plan may split a module by node, and the named timing tests wait on events through
+  `tests/event_wait.py` (docs/ci.md, docs/testing.md).
+- **D.1, D.2 the hub.** Markdown and JSON previews are built by DOM construction from an allowlist, never
+  by assigning untrusted text as HTML; the task table's tier pill is worded server-side
+  (`state.format_task_tier`, the `taskTierDisplay` map) and placed as text nodes.
+- **E.1-E.7 providers.** `ralphctl llm test` stages a writable pi config as a run does; `rm` and `status`
+  tell an absent, exited, running and unknown job container apart and record a scrubbed startup failure
+  tail; a provider block declares `wire`, `base_url_env` and `token_env` (`providers.
+  resolve_profile_providers`, persisted in `llm-wiring.json`); the image pins `PI_VERSION` 1.10.0; a
+  model's `effort_map` outranks the harness tables; a `claude-code` model mapped by `anthropic_compatible`
+  routes to its endpoint and is billed per hat and model (`JobConfig.billing_for(harness, model)`); a
+  subscription route does not warn about `$0` quotes (docs/llm-profiles.md).
+
 ## 12. Lexical-only pins (v0.17, G.6, #130; first cut)
 
 Most of this project's test suite is behavioral: it drives real code paths

@@ -1,6 +1,6 @@
 # ralphd solution technical specification
 
-**Implementation snapshot:** `0.32.2` (working tree on top of `34312979`), inspected 6 October 2026.
+**Implementation snapshot:** `0.43.0`.
 
 This document explains how the implemented harness turns a product requirement
 document (PRD) into a durable, supervised coding run. It is intended for engineers
@@ -894,6 +894,13 @@ only: no hat may report it and no operator may rule it.
 attempts. A task that reaches `awaiting-validation` with the budget already spent
 fails as validation-exhausted without dispatching verify.
 
+**What verify is told of a rejection (v0.43 A.1).** A verify of a task whose
+`validationAttempts` is above zero carries a "Why the previous verify rejected
+this task" section with the attempt count and the task's current
+`validationNotes`, the reason written at that rejection, cut to its last 4,000
+characters with a marker when something was cut. A first verify, and a reopened
+task whose counter was reset while its old notes remain, carry no such section.
+
 **Deferral.** Deferral uses a timestamp on a pending task, not a separate status.
 The scheduler excludes a deferred task unconditionally, even after its `until`
 has passed. The task runs again in two cases:
@@ -1088,6 +1095,13 @@ The first matching rule wins.
    status ruling `skipped` on a task others wait on) is a dead end, never judged.
 4. **Cure** otherwise: insert one cure task per blocking finding, count one round
    against the current approach and move to the `cure` state.
+   With the opt-in `confirm_last_cure_pass` (v0.43 A.8, `--confirm-last-cure-pass`),
+   a phase or final review, or a peer-gate rejection, that this step would cure
+   parks in `awaiting_input` (`trigger: last_cure_pass`) instead when exactly one
+   round is left of the approach's shared allowance. It runs after steps 1-4, so
+   no earlier priority moves; a mid-plan review and a run with
+   `operator_input_needed_pause: false` are never intercepted. An answer that
+   grants no rounds, or the input timeout, starts that last round.
 
 Nothing else archives an approach, and a gate rejection never ends the run
 `failed` on the spot. With `operator_input_needed_pause: false` a park resolves at once with
@@ -1224,7 +1238,30 @@ round and cures while rounds remain.
 
 Optionally, `--mid-plan-review` (off by default) runs one review per approach once
 a declared fraction of the plan has reached terminal success. Its blocking findings
-go through the same cure-pass admission check and the same counters.
+go through the same cure-pass admission check and the same counters. A phased plan
+has no mid-plan review (v0.43 A.5): its phase reviews already cover the same ground,
+so the episode is suppressed, `mid_plan_review.suppressed_phased` is emitted once per
+approach (across restarts), and an unphased plan behaves as before.
+
+**Reviewer probes (v0.43 A.2).** Every review dispatch whose findings can become
+cures is given a fresh probe directory under the run's artifacts and told to copy the
+test that proves blocking finding `n` (its 1-based position in the `findings` list)
+into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
+description and `reviewProbes`, and a replacement of the cure inherits them. The
+worker commits them as regression tests in the project's own layout, verify runs them
+and rejects when one fails or was never committed, and the confirmation review runs the
+previous pass's committed probes before writing any of its own. The findings schema is
+unchanged, and a peer verdict gate's cure carries no probes.
+
+**Pre-review gate (v0.43 A.3).** With `pre_review_gate_cmd` (`ralphctl start
+--pre-review-gate CMD`; unset leaves behaviour unchanged) a granted cure pass of the
+final review, a phase review or the peer gate runs the project's own strict gate once
+the pass's cure tasks have settled, before any sweep, phase review or confirmation
+review is dispatched. A first failure inserts one gate-repair task (not a review cure,
+never counted as a round) and the gate reruns once it completes; a pass, a failure,
+a timeout, an abort and a resume are recorded in `status.json`'s `preReviewGate` and
+the `pre_review_gate.*` events, and the gate's output is redacted. A failed gate is
+rendered into the next review prompt as a "Pre-review gate failed" section.
 
 ### Peer verdict gate
 
