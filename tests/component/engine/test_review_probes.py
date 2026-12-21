@@ -173,6 +173,85 @@ def test_a_crashed_review_and_the_next_in_the_same_slot_get_different_directorie
     assert "crashed_probe" not in json.dumps(cure)
 
 
+def _infra_refused() -> IterationResult:
+    """An infrastructure fault the engine retries inside the same iteration
+    (`_run_iteration_with_infra_retry`): refused connection, no tokens."""
+    r = IterationResult(exit_code=0)
+    r.error_message = "connect ECONNREFUSED 127.0.0.1:4000"
+    r.duration_s = 0.2
+    r.usage = {"input": 0, "output": 0, "totalTokens": 0, "costUSD": 0}
+    return r
+
+
+def test_an_infra_retried_review_gets_a_fresh_directory_and_only_the_accepted_probes(
+        tmp_path):
+    """The first runner start of the dispatch writes a probe and fails on a
+    refused connection; the engine retries the same iteration with the same
+    prompt context. The retry renders a directory of its own, and the cure
+    lists only the accepted attempt's probe."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    attempts: list[Path] = []
+    item = _finding("blocking", "rule A")
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        if len(attempts) == 1:
+            _drop(directory, 1, "crashed_probe.py")
+            return _infra_refused()
+        findings.write_findings_json(sup.run.findings_json_file, [item])
+        _drop(directory, 1, "accepted_probe.py")
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    first, second = attempts
+    assert _NO_DIRECTORY not in attempts
+    assert first.name != second.name
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == second.name
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(second / "1" / "accepted_probe.py")]
+    assert "crashed_probe" not in json.dumps(cure)
+
+
+def test_a_mid_plan_review_renders_a_probe_directory_and_its_cure_lists_the_probes(
+        tmp_path):
+    """An unphased plan's mid-plan review opens cures from its blocking
+    findings, so its dispatch gets a probe directory too, and the cure lists
+    the probes of its own finding."""
+    sup = _supervisor(tmp_path / "run", mid_plan_review=True, vigilant=True)
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": "1", "title": "A", "status": "validated", "successCriteria": "a"},
+        {"id": "2", "title": "B", "status": "validated", "successCriteria": "b"},
+        {"id": "3", "title": "C", "status": "awaiting-validation",
+         "successCriteria": "c"}]})
+    attempts: list[Path] = []
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+
+    async def review(prompt, transcript, **kw):
+        assert "SCOPED review episode" in prompt
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        _drop(directory, 1, "residual_probe.py")
+        _drop(directory, 2, "b_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "adjudicated"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._maybe_run_mid_plan_review_episode())
+    (directory,) = attempts
+    assert directory != _NO_DIRECTORY
+    assert directory.parent == sup.run.artifacts_dir / "review-probes"
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(directory / "2" / "b_probe.py")]
+    assert cure["reviewProbes"] == _listed(cure)
+
+
 # -- the cure description ------------------------------------------------------
 
 def test_a_cure_built_from_the_blocker_lists_the_blockers_probes_only(tmp_path):

@@ -649,9 +649,15 @@ class LoopSupervisor:
         # this process performs, atomically, rather than prompt advice the
         # hat may or may not follow.
         self._review_tool_broker: hat_tools.SteerToolBroker | None = None
-        # PRD v0.43 A.2: the probe attempt id of the review dispatch in
-        # flight (or the last one run); persisted in `<artifacts>/review-probes/latest`.
+        # PRD v0.43 A.2: the probe attempt id of the review runner start in
+        # flight; the accepted one is persisted in
+        # `<artifacts>/review-probes/latest`. `_review_probe_dispatch` is set
+        # by the review dispatches whose findings can become cures (the
+        # final/phase review and the mid-plan review): each runner start
+        # they make -- including an infrastructure retry of the same
+        # iteration -- takes a fresh attempt (`_run_iteration_once`).
         self._review_probe_attempt: str | None = None
+        self._review_probe_dispatch = False
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -4258,6 +4264,12 @@ class LoopSupervisor:
         model = bundle.model
         pending = (self.run.pending_steering()
                    if phase in STEERING_ACTIONABLE_PHASES else [])
+        if phase == "review" and self._review_probe_dispatch:
+            # PRD v0.43 A.2: a fresh probe attempt per runner start, so an
+            # infrastructure retry that reuses this iteration's prompt context
+            # never shares a directory with the attempt that crashed.
+            self._begin_review_probe_attempt()
+            extra = extra + self._review_probe_dir_context()
         prompt = self.build_prompt(phase, extra, prompt_name=prompt_name)
         (itdir / "prompt.md").write_text(prompt)
 
@@ -17128,7 +17140,6 @@ class LoopSupervisor:
         broker.place()
         self._review_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
-        self._begin_review_probe_attempt()
         extra = self._review_extra_context()
         if retry_wording:
             # #300: a judge retry appends the bounded-budget wording and runs
@@ -17141,12 +17152,14 @@ class LoopSupervisor:
             # the state this attempt saw.
             self._record_review_dispatch_key(
                 self._approach, self._review_state_key())
+        self._review_probe_dispatch = True
         try:
             return await self.run_iteration(
                 "review", extra=extra,
                 tier=state.run_level_verify_tier())
         finally:
             self._judge_retry_step_down = False
+            self._review_probe_dispatch = False
             self._review_probe_attempt = None
             serving.cancel()
             try:
@@ -17157,14 +17170,17 @@ class LoopSupervisor:
             self._review_tool_broker = None
 
     def _begin_review_probe_attempt(self) -> str:
-        """PRD v0.43 A.2: a fresh attempt id for the review dispatch about to
-        run, never reused (random, and checked against the probe directories
-        already on disk), so an interrupted iteration whose slot is reused
-        cannot leave a crashed attempt's files where the next one's verdict
-        would be read. Persisted as the one-line file
-        `<artifacts>/review-probes/latest` -- the attempt whose findings
-        sidecar the engine then reads is the latest one dispatched, and that
-        survives a restart. Neither a status key nor an event is added: the
+        """PRD v0.43 A.2: a fresh attempt id for the review runner start about
+        to run -- one per start, so an infrastructure retry of the same
+        iteration (`_run_iteration_with_infra_retry`, which reuses the
+        prompt context) and a re-dispatch after an interrupted attempt each
+        get their own -- never reused (random, and checked against the probe
+        directories already on disk), so a crashed attempt's files are never
+        where the accepted verdict's probes are read. Persisted as the
+        one-line file `<artifacts>/review-probes/latest`: the result a
+        dispatch returns is its last runner start's, so the attempt whose
+        findings sidecar the engine then acts on is the latest one started,
+        and that survives a restart. Neither a status key nor an event is added: the
         unchanged-run guards pin both for a run with no phases. Its directory
         is created here."""
         base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
@@ -24047,9 +24063,16 @@ class LoopSupervisor:
         self.run.emit("phase", phase="review", approach=approach,
                       midPlanReview=True)
         self._record_mid_plan_review_done(approach)
-        result = await self.run_iteration(
-            "review", extra=self._mid_plan_review_extra(validated_tasks),
-            tier=state.run_level_verify_tier())
+        # PRD v0.43 A.2: the mid-plan review's blocking findings become cures
+        # too, so its dispatch gets a probe directory like any other review.
+        self._review_probe_dispatch = True
+        try:
+            result = await self.run_iteration(
+                "review", extra=self._mid_plan_review_extra(validated_tasks),
+                tier=state.run_level_verify_tier())
+        finally:
+            self._review_probe_dispatch = False
+            self._review_probe_attempt = None
         if result is None:
             return
         result = await self._review_contract_ladder(result, mid_run=True)
@@ -24617,8 +24640,7 @@ class LoopSupervisor:
                 self._petition_adjudications_tamper_context() +
                 self._confirmation_review_context() +
                 self._phase_review_context() +
-                self._earlier_phase_reviews_context() +
-                self._review_probe_dir_context())
+                self._earlier_phase_reviews_context())
 
     @staticmethod
     def _verify_no_verdict(result: IterationResult) -> str:
