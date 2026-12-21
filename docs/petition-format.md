@@ -236,9 +236,13 @@ itself was already in place and did not need building.
 
 Teaching `_verify_task` to look at open petitions directly, on top of that
 seam, would either duplicate a decision it already makes correctly --
-REFUTED already routes the task straight to `failed`, bypassing verify
-entirely; CONFIRMED already persists the obligation as a settled residual
-that review, not verify, accounts for -- or it would let an open, still-
+REFUTED with a `substance` remedy already routes the task straight to
+`failed`, bypassing verify entirely, and REFUTED with a `form` remedy (PRD
+v0.43 A.7) already hands the task to exactly one engine-run verify against its
+own `successCriteria`, with the remedy shown as context and not as a criterion
+(see the refuted-petition paragraph above); CONFIRMED already persists the
+obligation as a settled residual that review, not verify, accounts for -- or
+it would let an open, still-
 unsettled filing change verify's OWN judgment of whether the criteria are
 met. The second of those is exactly what `task-verify.md`'s "trusting nothing
 the worker wrote about its own work" doctrine and the PRD's standing

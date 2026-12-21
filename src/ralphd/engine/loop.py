@@ -24180,8 +24180,10 @@ class LoopSupervisor:
         (`petitions.record_confirmed_adjudications`, surviving
         `_archive_approach` exactly as an ordinary review's CONFIRMED call
         does -- that file is never one of the three paths that method
-        copies away), REFUTED entries move any matching `petitioned` task
-        straight to `failed` carrying the remedy
+        copies away), REFUTED entries with a `substance` remedy move any
+        matching `petitioned` task straight to `failed` carrying the remedy
+        and a `form` remedy leaves it `petitioned` with a pending form
+        re-verification (PRD v0.43 A.7, `_reverify_pending_form_remedies`)
         (`petitions.apply_refuted_petition_adjudications`, via this
         class's own `_apply_refuted_petition_adjudications`), and -- since
         #209 defect 4 -- a `substance` remedy ALSO becomes one cure task on
@@ -25467,8 +25469,10 @@ class LoopSupervisor:
         adjudication it needed could never arrive -- the actual defect,
         E.1-E.5, was that the filing was silently dropped BEFORE this
         seam ever saw it). Adding petition awareness here on top of that
-        seam would either duplicate what it already decides (REFUTED ->
-        `failed`, bypassing verify; CONFIRMED -> a residual review, not
+        seam would either duplicate what it already decides (REFUTED with a
+        `substance` remedy -> `failed`, bypassing verify; REFUTED with a
+        `form` remedy -> one engine-run call here with `form_remedy=`, PRD
+        v0.43 A.7; CONFIRMED -> a residual review, not
         verify, accounts for) or let an unsettled worker claim soften
         verify's own judgment -- exactly what this method's "trusting
         nothing the worker wrote about its own work" doctrine forbids.

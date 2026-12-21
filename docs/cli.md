@@ -2417,7 +2417,9 @@ loads the run's authoritative task record and asks the engine's own legality
 check (`engine.state.task_status_change_refusal`, the same function the
 engine applies at apply time): the transition table, the operator-ruling exits
 (`petitioned -> validated` and `petitioned -> skipped`, legal in both the base
-and the vigilant table only as an operator ruling), the `failed -> skipped`
+and the vigilant table only as an operator ruling; the engine's own form
+re-verification verdict and supersession skip are not rulings and are never
+recorded through `--status`), the `failed -> skipped`
 justification rule, and the un-reopen guard, which an operator ruling on a task
 a cure pass re-opened (`preCureStatuses` in `status.json`) is exempt from
 (`pending -> validated`). An illegal ruling exits `2` with the engine's own

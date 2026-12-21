@@ -1832,8 +1832,9 @@ a phase review, the mid-run adjudication episode and the hold prompt; a
 report either move.
 
 **A petition a validated task supersedes is skipped by the engine (PRD v0.42
-requirement B.1).** The engine itself takes the one exit out of `petitioned`
-that needs no operator ruling: `petitioned -> skipped`
+requirement B.1).** The engine itself takes one of the two exits out of
+`petitioned` that need no operator ruling (the other is the verdict on a pending
+form re-verification, above): `petitioned -> skipped`
 (`transitions.ENGINE_SUPERSESSION_EXITS`, legal only for the engine's own
 `state.apply_petition_supersession`; a hat's report of the move stays refused)
 when a `validated` task names the petitioned task in its `supersedes`. The
@@ -1844,8 +1845,9 @@ successor itself just drops the edge), and the event
 `LoopSupervisor._apply_petition_supersessions` runs it at the step boundaries
 where operator rulings apply, so it is idempotent. Without a `validated`
 successor (a pending, in-progress or failed one does not count) the skip is
-refused (`state.petition_supersession_refusal`) and only the operator exits
-apply: `amend --waive`, `amend --status validated|skipped`, `amend --reopen`.
+refused (`state.petition_supersession_refusal`) and, unless a pending form
+re-verification decides the task, only the operator exits apply: `amend
+--waive`, `amend --status validated|skipped`, `amend --reopen`.
 
 **A closed gate before the last phase refuses `plan_complete` (PRD v0.37
 requirement B.6, #313).** On a plan with `phases`, `_apply_worker_plan_complete_report()`
@@ -4035,7 +4037,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].phase` (engine-inserted tasks) | string \| absent | PRD v0.37 requirement A.4: a task the engine inserts into a phased plan inherits a phase, and an unphased plan never gets the key written by any insertion path. A **cure task** lands in the phase of the gate whose findings it cures (`insert_cure_tasks(..., phase=<id>)`); the final review's and the peer verdict gate's cure tasks, which pass no phase, land in the **last** phase, and so does a fresh re-take task (it takes its cure task's phase). A **remedy task** for a refuted petition lands in the phase of the petitioned task. The children of a worker `proposed_tasks` split (`insert_worker_split_tasks`) land in the parent's phase. A steer `task-insert` with no `phase` lands in the earliest phase whose gate is not `passed` (the last phase when every earlier gate has passed); a steer may name an open phase explicitly. A steer naming a phase whose gate has `passed` is refused, with a message naming the earliest open phase, and one naming a phase the plan does not hold, or any phase on an unphased plan, is refused too. A steer-inserted task's `dependsOn` edge onto a task of a later phase is dropped with a `task.dependency_edge_rejected` event. A cure task is not spliced before, and does not become a dependency of, the plan's last-code-touching task when that task sits in an earlier phase than the cure |
 | `tasks[].id` | string | zero-padded ordinal, e.g. `"001"` |
 | `tasks[].title` | string | imperative, one deliverable |
-| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly three transitions: (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; only this one edge out of `petitioned` is the engine's own, besides (3) the PRD v0.43 A.7 verdict of a pending form re-verification (`transitions.ENGINE_FORM_REVERIFY_EXITS`, written by `LoopSupervisor._decide_form_reverify`): `petitioned -> validated` when its one engine-run verify passes, `petitioned -> failed` when it rejects |
+| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly three transitions: (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; this edge and (3) are the only moves out of `petitioned` that are the engine's own: (3) is the PRD v0.43 A.7 verdict of a pending form re-verification (`transitions.ENGINE_FORM_REVERIFY_EXITS`, written by `LoopSupervisor._decide_form_reverify`): `petitioned -> validated` when its one engine-run verify passes, `petitioned -> failed` when it rejects |
 | `tasks[].successCriteria` | string | independently checkable, in natural language |
 | `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself. The criterion is the finding's own `cured_when`, kept whole (after the lossless clause fold, never cut mid-clause); a finding with none (a pre-0.42 cure, or a direct caller) gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, never text derived from `clause`/`evidence` (v0.42 A.1) |
 | `tasks[].priority` | int | optional scheduler hint, missing means `0` |
@@ -4349,17 +4351,24 @@ and the adjudication record as well as `tasks.json`, so a waiver recorded
 after the last plan write shows on the next poll.
 
 **A `petitioned` task reaches `validated` or `skipped` only through an operator
-ruling, or through the engine's own supersession skip (v0.38, #306, #320; PRD
-v0.42 requirement B.1).** The task-status table lists no successor of
+ruling, the engine's own supersession skip, or the engine's own verdict on a
+pending form re-verification (v0.38, #306, #320; PRD v0.42 requirement B.1; PRD
+v0.43 requirement A.7).** The task-status table lists no successor of
 `petitioned`, so a worker's or verify's report of `petitioned -> validated` or
-`petitioned -> skipped` is refused in both variants. There is one exception
-that needs no operator ruling, and only the engine takes it: when a
+`petitioned -> skipped` is refused in both variants. There are two exceptions
+that need no operator ruling, and only the engine takes them. When a
 `validated` task names the petitioned task in its `supersedes`,
 `state.apply_petition_supersession` moves it `petitioned -> skipped`
 (`transitions.ENGINE_SUPERSESSION_EXITS`), records the successor as
 `supersededBy` and re-points the task's dependents at it (see "A petition a
-validated task supersedes is skipped by the engine" above). Without such a
-successor the operator exits below are the only way out. A REFUTED adjudication with a
+validated task supersedes is skipped by the engine" above). When the task
+carries a pending form re-verification (a REFUTED adjudication with a `form`
+remedy, below), `LoopSupervisor._decide_form_reverify` moves it
+`petitioned -> validated` when that one engine-run verify passes, or
+`petitioned -> failed` when it rejects (`transitions.ENGINE_FORM_REVERIFY_EXITS`;
+see "A REFUTED petition with a `form` remedy is re-verified, not failed"
+above). Without a validated successor or a pending form re-verification, the
+operator exits below are the only way out. A REFUTED adjudication with a
 `substance` remedy (the default `remedy_type`) moves the task to `failed` with the
 remedy on `validationNotes` (`petitions.apply_refuted_petition_adjudications`).
 A REFUTED adjudication with a `form` remedy does not fail it (PRD v0.43 A.7):
