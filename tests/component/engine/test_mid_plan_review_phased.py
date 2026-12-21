@@ -12,7 +12,10 @@ dispatch tests."""
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import os
+import socket
 
 import pytest
 
@@ -28,6 +31,30 @@ _supervisor = scripted_supervisor(
     iterations=40, max_approaches=1, vigilant=True, on_complete="exit",
     infra_outage_budget_s=1000.0, mid_plan_review=True,
     operator_input_needed_pause=False)
+
+_CREDENTIAL_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+@pytest.fixture(autouse=True)
+def _offline_without_provider_credentials(monkeypatch):
+    """Every case here runs with provider credentials absent and the network
+    denied: a hat that is not scripted would have to reach a provider, so it
+    fails loudly instead of passing on whatever the host happens to hold."""
+    for name in list(os.environ):
+        if any(m in name.upper() for m in _CREDENTIAL_MARKERS):
+            monkeypatch.delenv(name, raising=False)
+
+    real_connect = socket.socket.connect
+
+    def deny(self, address):
+        host = address[0] if isinstance(address, tuple) else None
+        if host is not None and not ipaddress.ip_address(
+                socket.gethostbyname(host)).is_loopback:
+            raise OSError(f"network denied in this module: {host}")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+
 
 _TASKS = [("001", "one"), ("002", "one"), ("003", "one"), ("004", "two")]
 
@@ -178,3 +205,47 @@ def test_a_non_vigilant_unphased_plan_emits_no_suppression_event(tmp_path):
     assert "mid-plan" not in review.kinds
     assert _events(sup, "mid_plan_review.suppressed_phased") == []
     assert sup.run.read_status().get("midPlanReviewSuppressedPhased") is None
+
+
+@pytest.mark.parametrize("vigilant,flag", [(False, True), (False, False),
+                                           (True, True), (True, False)])
+def test_a_restart_into_the_worker_state_over_scripted_hats_emits_no_second_event(
+        tmp_path, vigilant, flag):
+    # The restarted supervisor is a fresh object over the SAME persisted run,
+    # entered at the worker state with scripted hats only: it is never handed
+    # a real harness, and it must not say it again, for any mix of the
+    # `vigilant` and `mid_plan_review` settings.
+    sup, _final, _review = _run(tmp_path, phased=True, vigilant=vigilant,
+                                mid_plan_review=flag)
+    assert [e["approach"] for e in
+            _events(sup, "mid_plan_review.suppressed_phased")] == [1]
+    again = LoopSupervisor(sup.cfg, sup.run, sup.workspace)
+    again._approach = 1
+    scripted = attach_runner(again, ScriptedRunner({"worker": [_worker]}))
+    assert isinstance(again.runner, ScriptedRunner) and again.runner is scripted
+    again.budget_left = lambda: False
+    asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+    assert again.runner.calls == {}
+    assert [e["approach"] for e in
+            _events(sup, "mid_plan_review.suppressed_phased")] == [1]
+
+
+def test_a_restart_into_a_later_approach_emits_that_approachs_own_event_once(tmp_path):
+    sup, _final, _review = _run(tmp_path, phased=True, vigilant=False)
+    for _ in range(2):
+        again = LoopSupervisor(sup.cfg, sup.run, sup.workspace)
+        again._approach = 2
+        attach_runner(again, ScriptedRunner({"worker": [_worker]}))
+        again.budget_left = lambda: False
+        asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+        assert again.runner.calls == {}
+    assert [e["approach"] for e in
+            _events(sup, "mid_plan_review.suppressed_phased")] == [1, 2]
+
+
+def test_this_module_runs_with_the_network_denied_and_no_provider_credentials():
+    assert not [n for n in os.environ
+                if any(m in n.upper() for m in _CREDENTIAL_MARKERS)]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with pytest.raises(OSError, match="network denied"):
+            s.connect(("192.0.2.1", 9))
