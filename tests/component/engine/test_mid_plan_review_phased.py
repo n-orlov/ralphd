@@ -19,7 +19,7 @@ import pytest
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir, atomic_write_json
 
-from tests.conftest import scripted_supervisor
+from tests.conftest import ScriptedRunner, attach_runner, scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _init_workspace, _ok, _worker)
 
@@ -160,7 +160,15 @@ def test_a_non_vigilant_restart_into_the_worker_state_emits_no_second_event(tmp_
     assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
     again = LoopSupervisor(sup.cfg, sup.run, sup.workspace)
     again._approach = 1
+    # Only the entry into the worker state is under test: the restarted
+    # supervisor keeps scripted hats and has no iteration budget left, so it
+    # dispatches nothing. Left with the real harness and budget it spawned a
+    # real child per pass and spun the hat tool server beside it, which timed
+    # this test out on a loaded CI agent.
+    attach_runner(again, ScriptedRunner({"worker": [_worker]}))
+    again.budget_left = lambda: False
     asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+    assert again.runner.calls == {}
     assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
 
 
