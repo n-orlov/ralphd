@@ -39,11 +39,13 @@ ladder is exhausted the run escalates to the operator):
    One case the engine does for you: when your edit inserts exactly one task
    that names exactly one `failed` or `petitioned` task in its `supersedes`, the
    engine re-points every dependent of that task onto the inserted task before it
-   checks the edit (a dependent you already update is left as you wrote it). It
+   checks the edit (a dependent you already re-point off it is left as you wrote
+   it; a `dependsOn` update of yours that still names it gets it swapped). It
    refuses the whole edit when that would change a task that is `in-progress` or
    `validation-failed`, create a cycle, or add a dependency on a later phase. When
-   several tasks you insert supersede the same task, nothing is re-pointed for you:
-   re-point each dependent yourself.
+   several tasks you insert supersede the same `failed` or `petitioned` task,
+   nothing is re-pointed for you: re-point each dependent yourself, or the edit is
+   refused naming every dependent still left on it.
 
 Anything outside `task-insert`, `task-update` and `skip` (`task-delete`, a
 status write, a notes or standing-rules change) is outside your powers and is

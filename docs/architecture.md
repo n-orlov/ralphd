@@ -1536,7 +1536,8 @@ onto the inserted task by the engine, before the edit is checked
 whole; `SteerToolBroker.repoint_replacement` for one steer `task-insert`). The
 edit is refused as a whole when that would touch an `in-progress` or
 `validation-failed` dependent, close a cycle or add a later-phase edge; an edit
-inserting several tasks that supersede the same task is not re-pointed.
+inserting several tasks that supersede the same task is not re-pointed, and the
+lint refuses it naming every dependent it leaves on that task.
 
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 

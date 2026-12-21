@@ -509,6 +509,8 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
     phases = state.plan_phase_ids(tasks_doc)
     before = {tid: [str(d) for d in t.get("dependsOn") or []]
               for tid, t in by_id.items()}
+    before_status = {tid: t.get("status", "pending")
+                     for tid, t in by_id.items()}
 
     # inserts first, so a skip / update can name a task the same edit adds
     for index, op in enumerate(ops):
@@ -672,6 +674,29 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                     "longer names a task that supersedes it "
                     f"({', '.join(sorted(replacements))}): the obligation "
                     "would be dropped, not carried")
+    # PRD v0.43 A.6: several inserts superseding one `failed`/`petitioned`
+    # task the edit does not skip are never re-pointed automatically (there
+    # is no single successor to take its dependents), so the lint names
+    # every dependent the edit leaves on it: the resolver re-points each
+    # explicitly, onto whichever successor carries its obligation.
+    for sid, successors in superseded_by.items():
+        if (len(set(successors)) < 2 or sid in skipped
+                or before_status.get(sid) not in
+                state.REPOINTABLE_DONOR_STATUSES):
+            continue
+        left = [str(t.get("id")) for t in tasks
+                if str(t.get("id")) in original and str(t.get("id")) != sid
+                and sid in [str(d) for d in t.get("dependsOn") or []]]
+        if left:
+            errors.append(
+                f"task(s) {', '.join(left)} still depend on "
+                f"{before_status[sid]} task {sid}, which "
+                f"{len(set(successors))} tasks inserted in this edit "
+                f"supersede ({', '.join(sorted(set(successors)))}): several "
+                "successors are never re-pointed automatically; re-point "
+                "each dependent (a task-update replacing "
+                f"{sid} with the successor that carries its obligation) in "
+                "the same edit")
     errors.extend(_graph_errors(tasks, touched))
     return ({"inserted": inserted, "updated": updated, "skipped": skipped},
             errors)

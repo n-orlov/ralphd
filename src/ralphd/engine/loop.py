@@ -22178,11 +22178,15 @@ class LoopSupervisor:
         `task-update` per dependent of that task, swapping it for the
         inserted task, so the amendment-backing check, the lint and the
         application all see the normalised edit. A dependent the edit
-        already updates `dependsOn` for is left as the resolver wrote it
-        (an edit that already re-points is unchanged); a second call adds
-        nothing. A re-point the lint must refuse (a claimed dependent, a
-        cycle, a later phase) is added all the same: the lint's own error
-        names the task. Several superseding inserts re-point nothing."""
+        already re-points (its explicit `dependsOn` update no longer names
+        the superseded task) is left as the resolver wrote it; an explicit
+        `dependsOn` update that still names it (an unrelated edge added, say)
+        is swapped in place, so the update keeps its other edges and the
+        dependent still moves; a second call adds nothing. A re-point the
+        lint must refuse (a claimed dependent, a cycle, a later phase) is
+        added all the same: the lint's own error names the task. Several
+        superseding inserts re-point nothing (the lint names the dependents
+        they leave on the superseded task)."""
         ops = plan_edit.get("operations") or []
         inserts = [op["task"] for op in ops
                    if isinstance(op, dict) and op.get("op") == "task-insert"
@@ -22196,19 +22200,31 @@ class LoopSupervisor:
         if donor is None or new.get("id") in (None, ""):
             return
         successor = str(new["id"])
-        explicit = {str(op.get("taskId")) for op in ops
-                    if isinstance(op, dict) and op.get("op") == "task-update"
+        explicit: dict[str, list[dict]] = {}
+        for op in ops:
+            if (isinstance(op, dict) and op.get("op") == "task-update"
                     and isinstance(op.get("changes"), dict)
-                    and "dependsOn" in op["changes"]}
+                    and "dependsOn" in op["changes"]):
+                explicit.setdefault(str(op.get("taskId")), []).append(op)
         changed: list[tuple[str, list, list]] = []
         for dep in state.replacement_dependents(data, donor):
             tid = str(dep.get("id"))
-            if tid in explicit:
-                continue
             old = [str(d) for d in dep.get("dependsOn") or []]
-            fresh = state.repointed_depends_on(old, donor, successor)
-            ops.append({"op": "task-update", "taskId": tid,
-                        "changes": {"dependsOn": fresh}})
+            if tid in explicit:
+                # The resolver's own update wins where it already drops the
+                # donor; where it still names it, the donor edge is swapped
+                # inside that update (the last one is what lands).
+                last = explicit[tid][-1]["changes"]
+                written = last.get("dependsOn")
+                if not (isinstance(written, list)
+                        and donor in [str(d) for d in written]):
+                    continue
+                fresh = state.repointed_depends_on(written, donor, successor)
+                last["dependsOn"] = fresh
+            else:
+                fresh = state.repointed_depends_on(old, donor, successor)
+                ops.append({"op": "task-update", "taskId": tid,
+                            "changes": {"dependsOn": fresh}})
             changed.append((tid, old, fresh))
         if changed:
             plan_edit["operations"] = ops

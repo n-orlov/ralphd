@@ -5,7 +5,8 @@ A resolver plan edit that inserts exactly one task superseding exactly one
 is normalised before it is checked: every task whose `dependsOn` names the
 superseded task points at the inserted one. The refusals (a claimed dependent,
 a cycle, a later-phase edge) refuse the whole edit and leave `tasks.json`
-byte-identical; a multi-successor resolver insert is never re-pointed.
+byte-identical; a multi-successor resolver insert is never re-pointed, and the
+lint names the dependents it leaves on the superseded task.
 
 Every node drives `_run_resolver`, the steer tool broker or the live steer
 iteration with fake hats: nothing sleeps.
@@ -194,14 +195,50 @@ def test_a_multi_successor_insert_over_an_unskipped_donor_keeps_its_own_repoints
     assert _events(sup, REPOINTED) == []
 
 
-def test_a_multi_successor_insert_over_an_unskipped_donor_leaves_the_rest(
-        tmp_path):
-    sup = _supervisor(tmp_path, tasks=_plan("failed"))
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_a_multi_successor_insert_over_an_unskipped_donor_names_the_dependents(
+        tmp_path, status):
+    """No single successor takes over 001's dependents, so the lint names
+    every one the edit leaves on it (002; not 003, which the edit itself
+    re-points onto 005) and the whole edit is refused."""
+    extra = [_task("003", "pending", title="second dependent",
+                   dependsOn=["001"])]
+    sup = _supervisor(tmp_path, tasks=_plan(status, extra=extra),
+                      contract_retry_max=0)
+    before = sup.run.tasks_file.read_bytes()
 
-    assert _drive(sup, _edit(_insert(), _insert("004"))) == "edited"
+    assert _drive(sup, _edit(_insert("004"), _insert("005"),
+                             _repoint("003", ("005",)))) is None
 
-    assert _tasks(sup)["002"]["dependsOn"] == ["001", "000"]
+    assert sup.run.tasks_file.read_bytes() == before
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert (f"task(s) 002 still depend on {status} task 001, which 2 tasks "
+            "inserted in this edit supersede (004, 005)") in errors, errors
+    assert "003" not in errors.split("still depend on")[0], errors
     assert _events(sup, REPOINTED) == []
+
+
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_an_explicit_update_that_still_names_the_donor_is_repointed(
+        tmp_path, status):
+    """A dependsOn update that adds an unrelated edge but keeps 001 does not
+    already re-point 002: the donor edge is swapped inside that update, the
+    added edge stays, and the re-point is announced."""
+    extra = [_task("003", "validated", title="unrelated")]
+    sup = _supervisor(tmp_path, tasks=_plan(status, extra=extra))
+
+    assert _drive(sup, _edit(_insert("004"),
+                             _repoint("002", ("001", "000", "003")))) == "edited"
+
+    by_id = _tasks(sup)
+    assert by_id["002"]["dependsOn"] == ["000", "003", "004"]
+    assert by_id["001"]["status"] == status
+    [event] = _events(sup, REPOINTED)
+    assert (event["successor"], event["superseded"], event["taskIds"]) == (
+        "004", "001", ["002"])
+    [one] = _events(sup, "task.dependency_repointed")
+    assert one["removed"] == ["001"] and "004" in one["added"]
 
 
 # -- the steer hat's task-insert ---------------------------------------------
