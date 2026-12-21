@@ -18,6 +18,8 @@ import json
 import os
 import time
 
+import pytest
+
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
 
@@ -942,3 +944,81 @@ def test_status_redacts_a_crlf_registered_secret_split_cr_lf_across_the_streams(
 
     _assert_split_crlf_secret_masked(fake_ctl, "tst-crlf-reg", _OTHER_SHORT_LINES, "5",
                                      "engine: key follows", "engine: fatal: key rejected")
+
+
+# E.2: one table for the union rule of the startup-log scrub. A dead container's
+# two streams can hold a credential in any join -- wholly in one stream, across
+# the stdout/stderr boundary with or without a line break between, begun on
+# stderr and finished on stdout -- and the scrub must hide a line whenever ANY
+# reading of the two streams masks something on it. Each row: the registered
+# credentials, what docker returned on each stream, and every fragment of those
+# credentials (a line of a multiline value, or a half of one that crossed the
+# boundary) that must appear in none of the five outputs.
+_KEY3 = "\n".join(_SHORT_INDENTED_LINES)
+_PLAIN_ONLY = "Prefix-A1  q7Zt4  W9xk2-Tail9"        # matches the plain join alone
+_LF_ONLY = "  q7Zt4\n  W9xk2"                        # matches stdout+LF+stderr alone
+_HEAD = "engine: loading provider keys\n"
+_TAIL = "engine: fatal: provider keys rejected\n"
+_JOIN_ROWS = {
+    "wholly-in-stdout": dict(
+        secrets=[_KEY3], out=_HEAD + _KEY3 + "\n", err=_TAIL,
+        leaks=_SHORT_INDENTED_LINES),
+    "wholly-in-stderr": dict(
+        secrets=[_KEY3], out=_HEAD, err=_KEY3 + "\n" + _TAIL,
+        leaks=_SHORT_INDENTED_LINES),
+    "across-boundary-no-separator": dict(
+        secrets=["Kd83-Qm27-Zp51-Xw64"], out=_HEAD + "call with Kd83-Qm27-",
+        err="Zp51-Xw64 failed\n" + _TAIL,
+        leaks=("Kd83-Qm27-Zp51-Xw64", "Kd83-Qm27", "Zp51-Xw64")),
+    "across-boundary-inserted-lf": dict(
+        secrets=[_KEY3], out=_HEAD + _SHORT_INDENTED_LINES[0],
+        err="\n".join(_SHORT_INDENTED_LINES[1:]) + "\n" + _TAIL,
+        leaks=_SHORT_INDENTED_LINES),
+    "split-crlf": dict(
+        secrets=[_KEY3], out=_HEAD.replace("\n", "\r\n") + _SHORT_INDENTED_LINES[0] + "\r",
+        err="\n" + "\r\n".join(_SHORT_INDENTED_LINES[1:]) + "\r\n" + _TAIL,
+        leaks=_SHORT_INDENTED_LINES),
+    "plain-only-and-lf-only-credentials": dict(
+        secrets=[_PLAIN_ONLY, _LF_ONLY],
+        out=_HEAD + "Prefix-A1  q7Zt4", err="  W9xk2-Tail9\n" + _TAIL,
+        leaks=(_PLAIN_ONLY, "Prefix-A1", "Tail9", "q7Zt4", "W9xk2")),
+    # Cases of the same rule the review did not list: a credential begun on
+    # stderr and finished on stdout, a bare-CR line break at the boundary, and a
+    # credential that is a longer value overlapping a shorter one.
+    "begun-on-stderr-finished-on-stdout": dict(
+        secrets=[_KEY3], out="\n".join(_SHORT_INDENTED_LINES[1:]) + "\n" + _TAIL,
+        err=_HEAD + _SHORT_INDENTED_LINES[0],
+        leaks=_SHORT_INDENTED_LINES),
+    "bare-cr-at-the-boundary": dict(
+        secrets=[_KEY3], out=_HEAD + _SHORT_INDENTED_LINES[0] + "\r",
+        err="\r".join(_SHORT_INDENTED_LINES[1:]) + "\r" + _TAIL,
+        leaks=_SHORT_INDENTED_LINES),
+    "long-value-over-a-short-one-at-the-boundary": dict(
+        secrets=["W9xk2-Zt8Vq", "q7Zt4  W9xk2-Zt8Vq-Mn40"],
+        out=_HEAD + "echo q7Zt4", err="  W9xk2-Zt8Vq-Mn40 end\n" + _TAIL,
+        leaks=("W9xk2-Zt8Vq", "Mn40", "q7Zt4")),
+}
+
+
+@pytest.mark.parametrize("row", _JOIN_ROWS.values(), ids=_JOIN_ROWS.keys())
+def test_startup_tail_hides_every_line_any_reading_of_the_streams_masks(fake_ctl, row):
+    fake_ctl.seed("tst-union", state=None)
+    (fake_ctl.config_dir("tst-union") / "llm-wiring.json").write_text(json.dumps({"env": {
+        f"EXAMPLE_PROVIDER_KEY_{n}": value for n, value in enumerate(row["secrets"])}}))
+    fake_ctl.container("tst-union", "exited")
+    fake_ctl.fake.exit_code = "29"
+    fake_ctl.fake.logs_out = row["out"]
+    fake_ctl.fake.logs_err = row["err"]
+
+    first, cached, outputs = _status_everywhere(fake_ctl, "tst-union")
+
+    for out in outputs:
+        for fragment in row["leaks"]:
+            assert fragment.strip() not in out, f"credential fragment leaked: {fragment!r}"
+    for doc in (first, cached):
+        failure = doc["startupFailure"]
+        assert doc["state"] == "startup_failed"
+        assert failure["exitCode"] == "29"
+        assert "engine: loading provider keys" in failure["logTail"]
+        assert "engine: fatal: provider keys rejected" in failure["logTail"]
+        assert any("[REDACTED" in line for line in failure["logTail"])

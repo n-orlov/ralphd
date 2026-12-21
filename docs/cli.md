@@ -577,9 +577,11 @@ scrubbed with the run's own secret map before any line is selected or split: `st
 asks docker for the whole log (never `docker logs --tail`, which would cut it before
 the scrub), its two streams are scrubbed as docker returned them with line ends
 normalised to LF on the joined text (never stream by stream, so a CR ending stdout
-and an LF opening stderr read as one line break), each whole and also joined
-stdout-then-stderr, before any edge is trimmed, and only then are the last 50 lines
-taken (a secret that spans line breaks is masked whole, leading whitespace and all,
+and an LF opening stderr read as one line break), each stream alone and the two
+joined every supported way (stdout-then-stderr with and without a line break
+between, and the same the other way round), before any edge is trimmed. The spans
+every reading masks are combined: a line is shown only when every reading leaves it
+intact, and only then are the last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
 even when it opens the stderr stream, runs from the end of stdout into stderr, has
 its CRLF split between the two, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept

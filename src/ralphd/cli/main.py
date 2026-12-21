@@ -9,6 +9,7 @@ import argparse
 import atexit
 import contextlib
 import dataclasses
+import difflib
 import functools
 import hashlib
 import http.client
@@ -3664,29 +3665,153 @@ def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
     log (a value's own CRLF the stream boundary cut in two), and normalising
     each stream apart would read two line breaks where the value has one.
     So `out` and `err` arrive with their line ends untranslated (`sh`'s
-    `keep_line_ends`). The scrub sees the two streams JOINED, exactly as
-    docker returned them, before anything trims an edge: a credential can open
-    stderr (where a die-before-bind writes) or run from the end of stdout
-    into the start of stderr, and its leading or trailing whitespace is part
-    of the value. Stripping a stream first -- what the unscrubbed path does
-    to drop blank edges -- would leave none of such a value matchable.
+    `keep_line_ends`). Nothing trims an edge before the scrub has seen the
+    text docker returned: a credential can open stderr (where a die-before-bind
+    writes) or run from the end of stdout into the start of stderr, and its
+    leading or trailing whitespace is part of the value.
 
-    Two joins are scrubbed: the plain concatenation, and, when stdout does
-    not end on a line break, stdout + LF + stderr. When neither masks more
-    than scrubbing each stream on its own does, no secret crosses the
-    boundary, and the streams are scrubbed apart and edge-trimmed as before;
-    otherwise the join that crossed is kept whole (trimmed only at its own
-    two ends), so the crossing value stays masked."""
+    Which join of the two streams a credential was written across is not
+    knowable, so there is no join to choose: EVERY reading is scrubbed on the
+    original text -- each stream alone, stdout then stderr as docker returned
+    them, the same with a line break between them (when stdout does not end on
+    one), and both of those with the streams the other way round (a value a
+    process began on stderr and finished on stdout) -- and the spans each
+    reading masks are COMBINED on the one text that is displayed, stdout and
+    stderr one line apart. A line of that text is shown only when every
+    reading leaves it intact; the lines a reading masked are replaced by that
+    reading's own scrubbed text when no other reading touched them, and by a
+    bare `[REDACTED...]` marker when two readings did (masking a little more
+    than needed beside the boundary is the price of never choosing a join)."""
     if out.endswith("\r") and err.startswith("\n"):
         err = err[1:]               # the LF of the CRLF that stdout's CR opened
     out, err = _lf_line_ends(out), _lf_line_ends(err)
-    alone = (scrub(out), scrub(err))
-    seps = [""] if (not out or out.endswith("\n")) else ["\n", ""]
-    for sep in seps:
-        joined = scrub(out + sep + err)
-        if joined != alone[0] + sep + alone[1]:
-            return joined.strip()
-    return "\n".join(text for text in (part.strip() for part in alone) if text)
+    sep = "\n" if (out and err and not out.endswith("\n")) else ""
+    base = out + sep + err
+    err_at = len(out) + len(sep)
+    # Each reading: its text, and where each stretch of it sits in `base`.
+    readings: list[tuple[str, list[tuple[int, int, int]], bool]] = [
+        (out, [(0, len(out), 0)], True),
+        (err, [(0, len(err), err_at)], True),
+        (out + err, [(0, len(out), 0), (len(out), len(out) + len(err), err_at)], True),
+    ]
+    if sep:
+        readings.append((base, [(0, len(base), 0)], True))
+    if out and err:
+        for rsep in dict.fromkeys(["", "\n" if not err.endswith("\n") else ""]):
+            readings.append((err + rsep + out,
+                             [(0, len(err), err_at),
+                              (len(err) + len(rsep), len(err) + len(rsep) + len(out), 0)],
+                             False))
+    lines = base.splitlines(keepends=True)
+    spans: list[tuple[int, int]] = []
+    at = 0
+    for line in lines:
+        spans.append((at, at + len(line)))
+        at += len(line)
+    # hunks: (display lines touched, replacement text or None, readable)
+    hunks: list[tuple[tuple[int, ...], str, bool]] = []
+    for text, pieces, in_order in readings:
+        if not text:
+            continue
+        for start, end, repl in _masked_hunks(text, scrub(text)):
+            touched: set[int] = set()
+            for ts, te, off in pieces:
+                lo, hi = max(start, ts), min(end, te)
+                if lo < hi:
+                    a, b = lo - ts + off, hi - ts + off
+                    touched.update(i for i, (ls, le) in enumerate(spans)
+                                   if ls < b and a < le)
+            if not touched:
+                continue
+            ordered = tuple(sorted(touched))
+            contiguous = ordered[-1] - ordered[0] + 1 == len(ordered)
+            hunks.append((ordered, repl, in_order and contiguous))
+    # Hunks that share a display line are one group.
+    group_of: dict[int, int] = {}
+    groups: list[list[tuple[tuple[int, ...], str, bool]]] = []
+    for hunk in hunks:
+        hit = sorted({group_of[i] for i in hunk[0] if i in group_of})
+        if hit:
+            target = hit[0]
+            for other in hit[1:]:
+                groups[target].extend(groups[other])
+                groups[other] = []
+        else:
+            target = len(groups)
+            groups.append([])
+        groups[target].append(hunk)
+        for h in groups[target]:
+            for i in h[0]:
+                group_of[i] = target
+    emit_at: dict[int, list[str]] = {}
+    hidden: set[int] = set()
+    for group in groups:
+        if not group:
+            continue
+        lines_of_group = sorted({i for h in group for i in h[0]})
+        hidden.update(lines_of_group)
+        distinct = {(h[0], h[1]) for h in group}
+        if len(distinct) == 1 and group[0][2]:
+            emit_at[lines_of_group[0]] = group[0][1].splitlines() or ["[REDACTED]"]
+        else:
+            labels = list(dict.fromkeys(
+                m for h in group for m in _REDACTED_MARK_RE.findall(h[1])))
+            emit_at[lines_of_group[0]] = [" ".join(labels) or "[REDACTED]"]
+    result: list[str] = []
+    for i, line in enumerate(lines):
+        if i in emit_at:
+            result.extend(emit_at[i])
+        elif i not in hidden:
+            result.append(line.rstrip("\r\n") if line.endswith(("\n", "\r")) else line)
+    while result and not result[0].strip():
+        result.pop(0)
+    while result and not result[-1].strip():
+        result.pop()
+    return "\n".join(result)
+
+
+_REDACTED_MARK_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
+# Past this many line pairs the middle of a masked log is not aligned line by
+# line: the whole stretch between the first and last changed line is one hunk.
+_MASK_ALIGN_LIMIT = 4_000_000
+
+
+def _masked_hunks(text: str, scrubbed: str) -> list[tuple[int, int, str]]:
+    """The stretches of `text` that `scrubbed` (the same text, scrubbed) changed:
+    (start, end, scrubbed text), whole lines of `text` with their line ends,
+    for the lines `scrubbed` does not leave as they were."""
+    if scrubbed == text:
+        return []
+    old = text.splitlines(keepends=True)
+    new = scrubbed.splitlines(keepends=True)
+    top = 0
+    while top < len(old) and top < len(new) and old[top] == new[top]:
+        top += 1
+    bottom = 0
+    while (bottom < len(old) - top and bottom < len(new) - top
+           and old[-1 - bottom] == new[-1 - bottom]):
+        bottom += 1
+    mid_old = old[top:len(old) - bottom]
+    mid_new = new[top:len(new) - bottom]
+    offsets = [0]
+    for line in old:
+        offsets.append(offsets[-1] + len(line))
+    if len(mid_old) * len(mid_new) > _MASK_ALIGN_LIMIT:
+        ops = [("replace", 0, len(mid_old), 0, len(mid_new))]
+    else:
+        ops = [op for op in difflib.SequenceMatcher(
+            None, mid_old, mid_new, autojunk=False).get_opcodes() if op[0] != "equal"]
+    hunks = []
+    for _tag, i1, i2, j1, j2 in ops:
+        a, b = top + i1, top + i2
+        if a == b:                  # nothing of the old text: cover its neighbour
+            a, b = (a, a + 1) if a < len(old) else (a - 1, a)
+        if not 0 <= a < b <= len(old):
+            continue
+        hunks.append((offsets[a], offsets[b], "".join(new[top + j1:top + j2])))
+    if not hunks and old:           # changed, yet no line pair differs: hide it all
+        hunks.append((0, len(text), scrubbed))
+    return hunks
 
 
 def _container_running(name: str) -> bool | None:

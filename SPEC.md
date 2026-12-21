@@ -7746,8 +7746,10 @@ that is not valid UTF-8 included) or any other inspect error is
 log lines (docker is asked for the whole log, never `--tail`, with its line ends as
 docker returned them, and its two streams are scrubbed with the run's secret map,
 line ends normalised to LF on the joined text, so a CR ending stdout and an LF
-opening stderr are one line break, both apart and joined stdout-then-stderr, before
-any edge is trimmed, the log is split or the last 50 lines are selected, so a
+opening stderr are one line break, each stream apart and the two joined every
+supported way (with and without a line break between, in either order), and a line
+is shown only when every reading leaves it intact, before any edge is trimmed, the
+log is split or the last 50 lines are selected, so a
 multiline secret is masked across its line breaks, also when it runs from the end
 of stdout into stderr; recorded once in the run dir as
 `startup-failure.json` and reused), and `rm --force` removes the container and
