@@ -88,6 +88,18 @@ The frame types `log` and `service` are reserved: a frame of either type is refu
 `reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
 type sent by the wrong side as `wrong_sender`.
 
+### The transport
+
+The adapter `ralphd.dist.protocol.transport` is the only module that names the `websockets` library for
+the wire; the library comes with the `dist` extra (`pip install 'ralphd[dist]'`), and the core install
+does not carry it. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
+`bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
+never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
+application heartbeat, and a transport that must end is aborted without a close handshake. Environment
+proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. A TLS
+context is accepted only for `wss://` and only if it verifies certificate and hostname; any other is
+refused as `unverified_tls`.
+
 ## The admin interface
 
 The controller serves a local admin socket. Its verbs, their arguments and the shape of an answer
