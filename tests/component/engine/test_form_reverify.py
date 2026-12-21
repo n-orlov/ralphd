@@ -873,3 +873,146 @@ def test_only_the_engine_transition_may_leave_petitioned_for_validated_or_failed
             "failed", "validated", vigilant, form_reverify=True)
         assert transitions.task_status_report_errors(
             {"task_status": "validated"}, "petitioned", vigilant)
+
+
+# ---------------------------------------------------------------------------
+# a real hold: the record is made by the review episode `_step_worker` runs
+# ---------------------------------------------------------------------------
+
+
+def _hold_judge(remedy_type: str = "form", remedy: str = REMEDY):
+    """The mid-run adjudication episode's review hat: it REFUTES the held
+    task's petition (the real handler persists the record, or fails the task
+    for a `substance` remedy)."""
+    def step(sup, prompt):
+        return _ok({"verdict": "rejected", "reason": "adjudicating the hold",
+                    "petition_adjudications": _refute(remedy_type, remedy)})
+    return step
+
+
+def _held_plan(**held) -> list[dict]:
+    """The held task carries NO record: only `_step_worker`'s own hold
+    episode can create one. Its earlier validation attempts are spent."""
+    return _plan(pending=False, **held)
+
+
+@pytest.mark.parametrize("vigilant", [False, True],
+                         ids=["non-vigilant", "vigilant"])
+def test_a_real_hold_whose_refutation_passes_reverification_validates_without_a_park(
+        tmp_path, vigilant):
+    """PRD v0.43 A.7 through the loop: the dependent waits on a `petitioned`
+    task, `_step_worker` runs the adjudication episode, review REFUTES with a
+    `form` remedy, and the loop runs one verify before the hold check can
+    park it. The pass validates the task (exhausted attempts notwithstanding),
+    writes exactly one debt row, and only then is the dependent claimed."""
+    sup = _supervisor(tmp_path, _held_plan(), vigilant=vigilant)
+    assert petitions.FORM_REVERIFY_KEY not in _tasks(sup)[HELD]
+    verify = _verifier([_pass()])
+    seen: list = []
+    runner = _run_worker(sup, {
+        "review": [_hold_judge()], "verify": [verify],
+        "worker": [_completing_worker(seen)]})
+
+    assert runner.phases_seen[:3] == ["review", "verify", "worker"], \
+        runner.phases_seen
+    assert runner.phases_seen.count("review") == 1
+    assert len(verify.seen) == 1
+    # the verify saw the record the episode persisted, and the remedy
+    assert verify.seen[0]["held"]["status"] == "petitioned"
+    assert petitions.pending_form_reverify(verify.seen[0]["held"]) == _record()
+    assert "## Form remedy recorded by review" in verify.seen[0]["prompt"]
+    held = _tasks(sup)[HELD]
+    assert held["status"] == "validated"
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert held["validationAttempts"] == 3
+    assert [(d["taskId"], d["clause"], d["suggested"], d["status"])
+            for d in sup.run.read_debt()] == [
+        (HELD, OBLIGATION, REMEDY, "open")]
+    assert seen and seen[0]["claimed"] == [DEP] and seen[0]["held"] == "validated"
+    assert not _events(sup, "input.parked")
+    assert [e["outcome"] for e in
+            _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)] == ["validated"]
+
+
+def test_a_real_hold_whose_reverification_rejects_fails_the_task_and_is_not_retried(
+        tmp_path):
+    sup = _supervisor(tmp_path, _held_plan())
+    verify = _verifier([_reject("criterion 2 is still unmet at HEAD")])
+    runner = _run_worker(sup, {
+        "review": [_hold_judge()], "verify": [verify],
+        "worker": [_completing_worker([])],
+        "resolver": [lambda s, p: _ok({"escalate": {"question": "stuck"}})]})
+
+    held = _tasks(sup)[HELD]
+    assert held["status"] == "failed"
+    assert held["validationNotes"] == "criterion 2 is still unmet at HEAD"
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert runner.calls["verify"] == 1, "a rejection is never retried"
+    assert runner.calls["review"] == 1
+    assert sup.run.read_debt() == []
+    assert _tasks(sup)[DEP]["status"] == "pending"
+
+
+def test_a_real_hold_survives_a_verifier_fault_and_a_fresh_supervisor_retries_it(
+        tmp_path):
+    """The episode persists the record; the verifier then faults on every
+    attempt of this pass, so the task stays `petitioned` with its record
+    (no verdict, no debt). A NEW supervisor over the same run directory (the
+    resume) reads the record from `tasks.json` and the retry decides it."""
+    sup = _supervisor(tmp_path, _held_plan())
+    faults = [None] * (1 + loop_mod.LoopSupervisor.MAX_VERIFY_ERROR_RETRIES)
+    first = _verifier(faults)
+    sup.cfg.iterations = 1 + len(faults)   # review + the faulting verifies
+    runner = attach_runner(sup, ScriptedRunner({
+        "review": [_hold_judge()], "verify": [first],
+        "worker": [_completing_worker([])],
+        "resolver": [lambda s, p: _ok({"escalate": {"question": "q"}})]}))
+    _no_park(sup)
+    try:
+        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    except _Parked:
+        pass
+
+    assert runner.calls["review"] == 1 and len(first.seen) >= 1
+    held = _tasks(sup)[HELD]
+    assert held["status"] == "petitioned"
+    assert petitions.pending_form_reverify(held) == _record()
+    assert sup.run.read_debt() == []
+    assert not _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)
+
+    # the resume: a fresh supervisor, the same run directory, no new plan
+    again = make_supervisor(
+        tmp_path / "run", run_id="form-reverify", cfg_defaults=False,
+        max_approaches=1, vigilant=False, on_complete="exit", iterations=40,
+        route_task_selection=False, infra_retry_backoff_s=[0.0],
+        infra_retry_backoff_max_s=0.0, infra_outage_budget_s=0.0, approach=1)
+    again._now_epoch = lambda: FAKE_NOW
+    second = _verifier([_pass()])
+    seen: list = []
+    runner2 = _run_worker(again, {
+        "review": [lambda s, p: _ok({"verdict": "verified"})],
+        "verify": [second], "worker": [_completing_worker(seen)]})
+
+    assert runner2.phases_seen[0] == "verify", runner2.phases_seen
+    assert runner2.calls.get("review", 0) == 0, "the hold is not re-adjudicated"
+    assert len(second.seen) == 1
+    assert _tasks(again)[HELD]["status"] == "validated"
+    assert len(again.run.read_debt()) == 1
+    assert seen and seen[0]["claimed"] == [DEP]
+
+
+def test_a_real_hold_with_a_substance_remedy_still_fails_the_task_and_runs_no_verify(
+        tmp_path):
+    sup = _supervisor(tmp_path, _held_plan())
+    remedy = "write the missing migration. Done when: the migration runs"
+    verify = _verifier([_pass()])
+    runner = _run_worker(sup, {
+        "review": [_hold_judge("substance", remedy)], "verify": [verify],
+        "worker": [_completing_worker([])],
+        "resolver": [lambda s, p: _ok({"escalate": {"question": "q"}})]})
+
+    held = _tasks(sup)[HELD]
+    assert held["status"] == "failed" and held["validationNotes"] == remedy
+    assert petitions.FORM_REVERIFY_KEY not in held
+    assert not verify.seen and "verify" not in runner.phases_seen
+    assert not _events(sup, petitions.FORM_REVERIFY_RECORDED_EVENT)
