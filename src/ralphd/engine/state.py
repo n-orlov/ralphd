@@ -7677,10 +7677,27 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     # wrote, not a later engine-side repair of it.
     pass_findings: dict = {}
     lineage_phase: str | None = None
+    # PRD v0.43 A.6 requirement 3: a remedy's marked list longer than the
+    # clause bound arrives as consecutive findings carrying `chain_part`/
+    # `chain_parts` (`petitions.refuted_remedy_cure_findings`). Each part's
+    # cure task depends on the one built just before it; the lineage is
+    # recorded under every cure task's own phase.
+    previous_cure_id: str | None = None
+    cure_phases: dict = {}
     for index, finding in enumerate(blocking, start=1):
         new_task = cure_task_from_finding(approach, index, finding)
         new_task["id"] = _unique_task_id(new_task["id"], existing_ids)
         cure_task_id = new_task["id"]
+        chain_part = finding.get("chain_part")
+        chain_parts = finding.get("chain_parts")
+        in_chain = (isinstance(chain_part, int) and isinstance(chain_parts, int)
+                    and chain_parts > 1 and 1 <= chain_part <= chain_parts)
+        if in_chain:
+            new_task["title"] = (
+                f"{new_task['title']} (part {chain_part} of {chain_parts})")
+            if chain_part > 1 and previous_cure_id is not None:
+                new_task["dependsOn"] = [previous_cure_id]
+        previous_cure_id = cure_task_id
         if (probe_attempt and probe_positions is not None
                 and index <= len(probe_positions)):
             attach_review_probes(new_task, [
@@ -7705,6 +7722,7 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
             cure_phase = (_task_phase(tasks, finding.get("petitioned_task_id"))
                           or phase or phase_ids[-1])
             new_task["phase"] = cure_phase
+            cure_phases[cure_task_id] = cure_phase
             if lineage_phase is None and (
                     pass_kind != "granted" or phase is not None):
                 # PRD v0.37 D.4: the pass's lineage entry carries `planPhase`
@@ -7759,9 +7777,13 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         # obligation match that failed the task in the first place.
         scan_keys = (("evidence",) if finding.get("remedy_for")
                      else ("clause", "evidence"))
-        for failed_id in _failed_task_ids_named_in(
+        # A chain redirects ONCE, onto its last part: the first part (and
+        # any between) must not take the dependents, or they would run
+        # after part 1 alone.
+        for failed_id in ([] if in_chain and chain_part < chain_parts
+                          else _failed_task_ids_named_in(
                 " ".join(str(finding.get(key) or "")
-                         for key in scan_keys), tasks):
+                         for key in scan_keys), tasks)):
             _repoint_dependents_onto_cure_task(
                 run, tasks, failed_id, cure_task_id)
 
@@ -8007,11 +8029,24 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         # a `pre_cure_head` (a non-git workspace still gets a record, with
         # `preCureHead: null` -- the identical optionality `preCureHeads`
         # already gives that same caller-supplied value).
-        record_cure_pass_lineage(run.root, approach=approach,
-                                 pre_cure_head=pre_cure_head,
-                                 findings_by_cure_task_id=pass_findings,
-                                 kind=pass_kind, plan_phase=lineage_phase,
-                                 pre_cure_repo_heads=pre_cure_repo_heads)
+        if pass_kind == "remedy" and len(set(cure_phases.values())) > 1:
+            # PRD v0.43 A.6 requirement 3: remedies of different donor
+            # phases in one verdict each keep their own phase's lineage
+            # entry, not the first one's phase for the whole batch.
+            for entry_phase in dict.fromkeys(cure_phases.values()):
+                record_cure_pass_lineage(
+                    run.root, approach=approach, pre_cure_head=pre_cure_head,
+                    findings_by_cure_task_id={
+                        cid: found for cid, found in pass_findings.items()
+                        if cure_phases.get(cid) == entry_phase},
+                    kind=pass_kind, plan_phase=entry_phase,
+                    pre_cure_repo_heads=pre_cure_repo_heads)
+        else:
+            record_cure_pass_lineage(
+                run.root, approach=approach, pre_cure_head=pre_cure_head,
+                findings_by_cure_task_id=pass_findings,
+                kind=pass_kind, plan_phase=lineage_phase,
+                pre_cure_repo_heads=pre_cure_repo_heads)
     return inserted
 
 

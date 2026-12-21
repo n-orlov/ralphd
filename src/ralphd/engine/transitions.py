@@ -2828,9 +2828,10 @@ def review_remedy_errors(payload: Any) -> list[str]:
     """PRD v0.28 requirement C.2 (#276): errors in every REFUTED,
     `substance`-remedy entry of `payload['petition_adjudications']` whose
     `remedy` text either carries no case-insensitive `Done when:`/`Cured
-    when:` marker at all, or whose text AFTER the marker folds to more
-    than `petitions._REMEDY_MAX_CLAUSES` checkable clauses
-    (`petitions.remedy_marker_fold`) -- refused on review's own contract
+    when:` marker at all, or whose PROSE text AFTER the marker folds to
+    more than `petitions._REMEDY_MAX_CLAUSES` checkable clauses
+    (`petitions.remedy_marker_parse`; PRD v0.43 A.6: a MARKED list may
+    run longer and is inserted as chained cure tasks) -- refused on review's own contract
     ladder with a message naming the rule, the SAME ladder (and the same
     shape of message) `review_cured_when_errors` above refuses an
     overlong `cured_when` on, and -- unlike that sibling's #209 defect 1
@@ -2901,12 +2902,14 @@ def _remedy_item_errors(item: Any) -> list[str]:
             f"petition {label!r}: REFUTED remedy's done-list marker "
             "is followed by no checkable criteria at all (PRD v0.28 "
             "requirement C.1, #276)"]
-    if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
+    if len(clauses) > petitions._REMEDY_MAX_CLAUSES and not parsed.marked:
         return [
             f"petition {label!r}: REFUTED remedy's criteria after the "
             f"done-list marker carry {len(clauses)} checkable clauses, "
             f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
-            "(PRD v0.28 requirement C.2, #276)"]
+            "(PRD v0.28 requirement C.2, #276); only a marked list "
+            "(`1.`, `1)`, `-` or `*` on every line) may run longer, and it "
+            "is split into chained cure tasks (PRD v0.43 A.6)"]
     return []
 
 

@@ -123,7 +123,8 @@ marker, for one) settles nothing: the petition stays outstanding:
   the run knows exactly what to do differently — written as WORK whose
   completion is checkable (the end state that will be true once it is
   done), because a `substance` remedy (`remedy_type`, the default when the
-  field is omitted) is inserted as ONE cure task on `state.insert_cure_
+  field is omitted) is inserted as one cure task (a chain of them for a long
+  marked list, below) on `state.insert_cure_
   tasks`' own path, `origin: "review-cure"`, stamped `remedyFor` with the
   obligation. Write it in this exact shape (PRD v0.28 requirement
   C.1/C.2, #276): evidence first, then a literal, case-insensitive `Done
@@ -133,12 +134,20 @@ marker, for one) settles nothing: the petition stays outstanding:
   remedy at that marker: only the text AFTER it folds into the cure
   task's `successCriteria`; the text BEFORE it (the evidence) reaches
   only the task's `description`, never a criterion. A remedy with no
-  marker at all, or whose criteria after the marker overrun the bound, is
-  refused on review's own contract ladder — `transitions.review_remedy_
+  marker at all, or whose PROSE criteria after the marker overrun the
+  bound, is refused on review's own contract ladder — `transitions.review_remedy_
   errors`, naming the rule, the exact sibling of the ladder refusal an
   overlong `cured_when` already gets — and re-asked rather than silently
-  truncated. Every dependent of the `petitioned` task the refutation
-  just failed is re-pointed onto that task, so the refutation leaves no
+  truncated. The exception is a MARKED list (PRD v0.43 A.6, #351): when
+  every line after the marker opens with `1.`, `1)`, `-` or `*` plus its
+  text, each line is one criterion and the list may run past the bound.
+  It is inserted, in one atomic write, as consecutive cure tasks of at
+  most `_REMEDY_MAX_CLAUSES` items each, chained by `dependsOn` in the
+  list's order (the title of each reads `(part i of n)`), every one
+  keeping `remedyFor`, the petitioned task's phase and its own lineage
+  entry; a marked line with no text is refused. Every dependent of the
+  `petitioned` task the refutation
+  just failed is re-pointed onto that task (onto the LAST part of a chain), so the refutation leaves no
   doomed remainder, and the failed task is not itself a dead end while a
   live remedy cure covers it. A remedy cure that is petitioned in its turn
   is adjudicated like any petition: REFUTED with another `substance`

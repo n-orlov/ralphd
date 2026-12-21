@@ -547,6 +547,7 @@
     "tests/component/engine/test_reflect_tombstone_cleared.py": 5.75,
     "tests/component/engine/test_reflection.py": 33.48,
     "tests/component/engine/test_refused_fault.py": 30.23,
+    "tests/component/engine/test_remedy_chain.py": 1.5,
     "tests/component/engine/test_repoll_backoff.py": 1.56,
     "tests/component/engine/test_resolver_actions.py": 5.16,
     "tests/component/engine/test_resolver_hat.py": 4.34,
@@ -1632,7 +1633,7 @@
     {
      "id": "component-01",
      "class": "light",
-     "recorded_seconds": 233.2,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_config.py",
       "tests/component/cli/test_cli_resume.py",
@@ -1643,6 +1644,7 @@
       "tests/component/docs/test_wheelhouse.py",
       "tests/component/engine/test_event_wait.py",
       "tests/component/engine/test_plan_ingestion_rejection.py",
+      "tests/component/engine/test_remedy_chain.py",
       "tests/component/engine/test_review_probes.py",
       "tests/component/engine/test_self_heal_stagnation_graph.py",
       "tests/component/engine/test_terminal_sibling_reap.py",

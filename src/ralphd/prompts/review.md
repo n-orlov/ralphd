@@ -238,9 +238,11 @@ deliverable. A `form` remedy fails the affected task, with the remedy
 recorded as a debt item and no cure task built; a `substance` remedy also
 fails the affected task -- which is then dependency-dead. A REFUTED
 petition never validates a task.
-On a `substance` remedy, the engine ALSO builds ONE cure task out of your
-remedy text, on the same path a curable rejection's cure task takes,
-re-pointing every dependent of the failed task onto it -- whether this
+On a `substance` remedy, the engine ALSO builds a cure task out of your
+remedy text (one task, or a chain of them for a marked list longer than 5
+items, see below), on the same path a curable rejection's cure task takes,
+re-pointing every dependent of the failed task onto it (onto the last task
+of a chain) -- whether this
 adjudication happens during the bounded, off-budget mid-run petition
 adjudication episode (see Verdict below) or during an ordinary run-ending
 review, so your refutation leaves no doomed remainder. Classify a
@@ -256,7 +258,12 @@ becomes the cure task's `successCriteria`; the evidence before it becomes
 the task's description, never a criterion. A remedy with no marker at all,
 or whose criteria after the marker overrun that bound, is refused on this
 contract ladder -- the same ladder an overlong `cured_when` is refused on
--- rather than silently truncated.
+-- rather than silently truncated. One exception: write the criteria as a
+marked list -- every line after the marker opens with `1.`, `1)`, `-` or
+`*` plus its text -- and each line is one criterion; such a list may run
+past 5 items, and the engine inserts it as consecutive cure tasks of at most
+5 items each, chained so each starts after the one before, with the failed
+task's dependents waiting on the last. A marked line with no text is refused.
 <!-- /petition-adjudication-only -->
 Carry your
 adjudications in your verdict payload's `petition_adjudications` field (see

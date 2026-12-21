@@ -1416,9 +1416,16 @@ REMEDY_SHAPE_RULE = (
     "case-insensitive `Done when:` or `Cured when:` marker, then at most 5 "
     "checkable completion criteria. Only the text after the marker folds "
     "into the cure task's bounded success criteria; text before it never "
-    "does. A remedy with no marker at all, or whose criteria after the "
-    "marker exceed that 5-clause bound, is refused on this contract ladder "
-    "and must be rewritten, never silently truncated.")
+    "does. Prose criteria after the marker are counted by their sentences "
+    "and exceeding that 5-clause bound is refused on this contract ladder "
+    "and must be rewritten, never silently truncated; a remedy with no "
+    "marker at all is refused the same way. A MARKED list is the one "
+    "exception (PRD v0.43 A.6): when every line after the marker opens "
+    "with `1.`, `1)`, `-` or `*` followed by its text, each line is one "
+    "criterion, and a list longer than 5 is accepted -- the engine cuts it "
+    "into consecutive cure tasks of at most 5 items each, chained so each "
+    "starts after the one before, and hands the failed task's dependents "
+    "to the last of them. A marker with nothing after it is refused.")
 
 # The delimiters of a shipped template's adjudication-only block. Text
 # between them reaches a rendered prompt only when that prompt is built for
@@ -2815,8 +2822,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
        across a resume would be the one the rewording walks past.
     7. `remedy_marker_fold(remedy)` finds a case-insensitive `Done when:`/
        `Cured when:` marker (PRD v0.28 requirement C.1/C.2, #276), and the
-       text after it folds to at least one and at most `_REMEDY_MAX_
-       CLAUSES` clauses. Both failure shapes -- no marker at all, or more
+       text after it folds to at least one clause, and to at most
+       `_REMEDY_MAX_CLAUSES` unless it is a MARKED list (PRD v0.43 A.6
+       requirement 3), which may run longer: it yields one finding per
+       part of at most that many items, in list order, each carrying
+       `chain_part`/`chain_parts` so `state.insert_cure_tasks` chains
+       them. Both failure shapes -- no marker at all, or more prose
        clauses than the bound -- are `transitions.review_remedy_errors`'
        own contract-ladder refusal (the same ladder an overlong `cured_
        when` is refused on today, #171): review.md tells a judge to write
@@ -2928,8 +2939,20 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
             continue
         preamble, parsed = fold
         clauses = parsed.clauses
-        if not clauses or len(clauses) > _REMEDY_MAX_CLAUSES:
+        if not clauses or (len(clauses) > _REMEDY_MAX_CLAUSES
+                           and not parsed.marked):
             continue
+        # PRD v0.43 A.6 requirement 3: a marked list past the bound is
+        # accepted and cut into consecutive parts of at most
+        # `_REMEDY_MAX_CLAUSES` items, one finding each, in list order.
+        # `parsed.criteria` of a marked list is its own lines, so a part's
+        # `cured_when` is its lines joined -- which `parse_remedy_clauses`
+        # reads back as exactly that part's items.
+        lines = parsed.criteria.split("\n")
+        parts = [lines[i:i + _REMEDY_MAX_CLAUSES]
+                 for i in range(0, len(lines), _REMEDY_MAX_CLAUSES)]
+        if len(clauses) <= _REMEDY_MAX_CLAUSES:
+            parts = [None]
         seen.append(norm)
         # The preamble -- the text BEFORE the marker -- is the only remedy
         # text that ever reaches `evidence`, and therefore the cure task's
@@ -2949,20 +2972,28 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
                 evidence = f"{evidence} {suffix}" if evidence else suffix
                 petitioned_task_id = t.get("id")
                 break
-        finding = {
-            "severity": "blocking",
-            "curable": True,
-            "clause": obligation.strip(),
-            "evidence": evidence,
-            "cured_when": remedy_cured_when(parsed),
-            "remedy_for": obligation.strip(),
-        }
-        if petitioned_task_id is not None:
-            # PRD v0.37 requirement A.4: on a phased plan the remedy task
-            # lands in the petitioned task's phase (`state.insert_cure_
-            # tasks` reads this key; it is not part of the task).
-            finding["petitioned_task_id"] = petitioned_task_id
-        out.append(finding)
+        for part_index, part in enumerate(parts, start=1):
+            finding = {
+                "severity": "blocking",
+                "curable": True,
+                "clause": obligation.strip(),
+                "evidence": evidence,
+                "cured_when": (remedy_cured_when(parsed) if part is None
+                               else "\n".join(part)),
+                "remedy_for": obligation.strip(),
+            }
+            if petitioned_task_id is not None:
+                # PRD v0.37 requirement A.4: on a phased plan the remedy task
+                # lands in the petitioned task's phase (`state.insert_cure_
+                # tasks` reads this key; it is not part of the task).
+                finding["petitioned_task_id"] = petitioned_task_id
+            if part is not None and len(parts) > 1:
+                # PRD v0.43 A.6: `state.insert_cure_tasks` chains the parts
+                # of one remedy by `dependsOn` in this order and redirects
+                # the petitioned task's dependents onto the LAST part only.
+                finding["chain_part"] = part_index
+                finding["chain_parts"] = len(parts)
+            out.append(finding)
     return out
 
 

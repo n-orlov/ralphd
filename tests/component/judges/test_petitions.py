@@ -2672,8 +2672,29 @@ def test_a_blank_or_missing_remedy_behaves_as_before():
     assert len(errors) == 1 and "no checkable criteria" in errors[0]
 
 
-def test_a_marked_list_longer_than_the_bound_is_still_counted_by_item():
+def test_a_marked_list_longer_than_the_bound_is_accepted_and_split_by_item():
+    """Replaces `test_a_marked_list_longer_than_the_bound_is_still_counted_
+    by_item` (PRD v0.43 A.6 requirement 3 changes the behaviour it pinned:
+    a marked list past the bound was refused, now it is accepted and split
+    into parts of at most `_REMEDY_MAX_CLAUSES` items)."""
     six = _FIVE_SENTENCES + ["A sixth item lands."]
-    errors = transitions._remedy_item_errors(
-        _remedy_entry(remedy=_marked_remedy(six)))
+    assert transitions._remedy_item_errors(
+        _remedy_entry(remedy=_marked_remedy(six))) == []
+    out = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=_marked_remedy(six))], _filed(),
+        [_remedy_task()])
+    assert [f["chain_part"] for f in out] == [1, 2]
+    assert {f["chain_parts"] for f in out} == {2}
+    assert [petitions.parse_remedy_clauses(f["cured_when"]).clauses
+            for f in out] == [_FIVE_SENTENCES, ["A sixth item lands."]]
+
+
+def test_prose_longer_than_the_bound_is_still_counted_by_clause():
+    """Replaces the prose half of the pin above: past-the-bound PROSE is
+    refused by clause count and yields no finding."""
+    six = " ".join(f"Check {c} passes." for c in "ABCDEF")
+    entry = _remedy_entry(remedy=f"Evidence. Done when: {six}")
+    errors = transitions._remedy_item_errors(entry)
     assert len(errors) == 1 and "6 checkable clauses" in errors[0]
+    assert petitions.refuted_remedy_cure_findings(
+        [entry], _filed(), [_remedy_task()]) == []

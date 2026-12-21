@@ -1433,8 +1433,17 @@ and is stored as its own lines, markers as written, blank lines dropped;
 other text is split by the prose parser and stored with its clauses joined
 by `; `, or as written when that join would itself read as a marked item,
 so the stored criterion parses back to the same clauses at the cure
-criteria repair. A
-remedy with no marker, or whose criteria past the marker overrun that
+criteria repair. A marked list longer than that bound is not refused: it
+is cut into parts of at most five items (`refuted_remedy_cure_findings`
+yields one finding per part, carrying `chain_part`/`chain_parts`) and
+`state.insert_cure_tasks` inserts them in one write as consecutive cure
+tasks, each depending on the one before it, each titled `(part i of n)`
+and keeping `remedyFor`, the petitioned task's phase and a lineage entry
+under that phase (remedies of different phases in one verdict record one
+entry per phase); the petitioned task's dependents are re-pointed once,
+onto the last part, and sweep and freeze edges attach to every part as for
+any cure pass. A
+remedy with no marker, or whose PROSE criteria past the marker overrun that
 bound, is refused on the review contract ladder by name
 (`transitions.review_remedy_errors`, the exact sibling of `review_cured_
 when_errors` for an overlong `cured_when`) rather than silently truncated,
