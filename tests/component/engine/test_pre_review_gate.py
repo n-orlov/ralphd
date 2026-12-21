@@ -114,6 +114,9 @@ class World:
         RunDir(root=tmp_path / "run").update_status(state="starting")
         self.resolver_reply = None
         self.rejects: set[str] = set()
+        # per-task worker reports, one per claim (the default `complete`
+        # once a task's script is spent); the harness applies each one
+        self.worker_script: dict[str, list] = {}
         hats = {"worker": [self._worker], "verify": [self._verify],
                 "review": [self._review], "steer": [lambda s, p: _ok({})],
                 "resolver": [self._resolver]}
@@ -148,6 +151,10 @@ class World:
             return _ok({"verdict": "plan_complete"})
         tid = claimed[0]["id"]
         self.trace.append(f"work:{tid}")
+        script = getattr(self, "worker_script", {}).get(tid)
+        if script:
+            report = script.pop(0)
+            return _ok(report(sup) if callable(report) else report)
         claimed[0]["status"] = ("awaiting-validation" if sup.cfg.vigilant
                                 else "completed")
         sup.run.write_tasks(doc)
@@ -1518,3 +1525,194 @@ def test_a_survivor_behind_a_dead_root_moves_only_while_that_root_may_be_replace
     w.sup.run.write_tasks(doc)
     assert w.sup._pre_review_gate_progress() == (False, ["x"])
     assert w.sup._pre_review_gate_stuck_ids() == ["x"]
+
+
+# ---------------------------------------------------------------------------
+# a survivor deferred behind a task that then died, while the deferral still has
+# a release of its own (a time bound, or an `until.cmd` poll): the edge the
+# deferral added does not block, so the repaired pass waits for that release
+# instead of parking, and the gate runs once after the survivors settle
+# ---------------------------------------------------------------------------
+
+NOW = 1_900_000_000.0
+
+
+class _Clock:
+    def __init__(self, now: float = NOW):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _defer_behind_helper(release):
+    """A worker's deferral behind a helper `005` it proposes, released by
+    `release`: `time` (a 60 s bound), `poll` (an `until.cmd`), or `none`
+    (the helper alone)."""
+    report = {"verdict": "deferred", "untilTasks": ["005"],
+              "reason": "the helper task has to land first",
+              "proposed_tasks": [{"id": "005", "title": "the helper",
+                                  "successCriteria": "005 holds"}]}
+    if release == "time":
+        report["deferredUntil"] = state.utc_from_epoch(NOW + 60)
+    elif release == "poll":
+        report["until"] = {"cmd": "test -f build/ready", "pollEvery": "30s",
+                           "max": "5m"}
+    return report
+
+
+def _repaired_pass_deferring(tmp_path, *, via, release):
+    """The cross-blocked phase pass (`_cross_blocked_pass`), repaired while
+    parked on its second cure: 004 supersedes it. The task the survivor 003
+    waits on -- 003 itself (`via="direct"`) or the ordinary `mid`
+    (`via="mid"`) -- then defers behind a helper 005 whose worker reports it
+    unsatisfiable, so 005 ends `skipped` on an edge the deferral added. The
+    fake clock passes 61 s inside each deferred wait; the poll answers
+    exit 0."""
+    w, first, second, held = _cross_blocked_pass(tmp_path, "phase", via=via)
+    clock = _Clock()
+    w.sup._now_epoch = clock
+    w.sup._deadline_epoch = NOW + 10**9
+    polls: list[str] = []
+
+    async def poll(cmd, *, cwd, bound_s, extra_env=None):
+        polls.append(cmd)
+        return deferral_poll.PollResult(0, False, "ready")
+    w.sup._poll_runner = poll
+    waits: list[float] = []
+    real_wait = w.sup._sleep_until_earliest_deferred
+
+    async def waiting(doc):
+        waits.append(clock.now)
+        clock.now += 61
+        return await real_wait(doc)
+    w.sup._sleep_until_earliest_deferred = waiting
+    parks: list = []
+
+    async def parked():
+        parks.append(w.sup.run.read_status()["inputQuestion"]["tasks"])
+        if len(parks) == 2:
+            doc = w.sup.run.read_tasks()
+            for t in doc["tasks"]:
+                t["dependsOn"] = ["004" if d == second else d
+                                  for d in t.get("dependsOn") or []]
+                if t["id"] == second:
+                    t["status"] = "skipped"
+            doc["tasks"].append({
+                "id": "004", "title": "replacement 004", "phase": "one",
+                "status": "pending", "successCriteria": "004 holds",
+                "dependsOn": [], "supersedes": [second]})
+            w.sup.run.write_tasks(doc)
+        if len(parks) > 3:
+            raise _Parked()
+        w.sup.answer()
+        return 0.0
+    w.sup._park_until_resumed = parked
+    deferring = w.r1 if via == "direct" else "mid"
+    w.worker_script = {
+        deferring: [_defer_behind_helper(release)],
+        "005": [{"verdict": "unsatisfiable", "task_id": "005",
+                 "reason": "the helper's criteria cannot be met here"}]}
+    return w, held, deferring, parks, waits, polls
+
+
+@pytest.mark.parametrize("via", ["direct", "mid"])
+@pytest.mark.parametrize("release", ["time", "poll"])
+def test_a_repaired_pass_waits_out_a_live_deferral_behind_a_dead_helper_then_gates_once(
+        tmp_path, via, release):
+    """The verifier's case at 843999ce3 (`via="direct"`, `release="time"`)
+    and the same rule through an ordinary task and through a condition poll:
+    after the repair no second park comes -- the deferred task is released
+    by its own trigger, worked and validated, and only then does the gate
+    run, once, before the reopened sweep and the phase confirmation."""
+    w, held, deferring, parks, waits, polls = _repaired_pass_deferring(
+        tmp_path, via=via, release=release)
+
+    result = _drive(w, steps=4)
+
+    assert result != "parked", parks
+    assert len(parks) == 2, parks
+    rec = w.tasks()["005"]
+    assert rec["status"] == "skipped"
+    assert w.tasks()[deferring]["status"] == "validated"
+    assert waits, "the deferred wait was reached"
+    released = [(e["taskId"], e["releasedBy"])
+                for e in w.events("task.deferral_released")]
+    assert released == [(deferring, "timeout" if release == "time"
+                         else "condition")], released
+    assert bool(polls) == (release == "poll")
+    after = w.trace[w.trace.index("verify:004"):]
+    mid = (["work:mid", "verify:mid"] if via == "mid" else [])
+    expected = [
+        "verify:004", f"work:{deferring}", "work:005", *mid,
+        f"work:{w.r1}", f"verify:{w.r1}", "gate", f"work:{held}",
+        f"verify:{held}", "phase-review"]
+    # then phase two's own task
+    assert after == expected + ["work:002", "verify:002"], w.trace
+    assert len(w.gate.calls) == 1
+    assert w.gates()["a1-one-1"]["state"] == "passed"
+    assert [e for e in w.events("dead_end.detected")
+            if "005" in (e.get("taskIds") or [])] == []
+    assert [e for e in w.events("dead_end.detected")
+            if e.get("kind") == "stagnation"] == []
+
+
+@pytest.mark.parametrize("via", ["direct", "mid"])
+def test_a_deferral_behind_a_dead_helper_with_no_release_of_its_own_still_parks(
+        tmp_path, via):
+    """The other side of the same rule: a deferral that waits on the helper
+    alone keeps its edge, so the skipped helper dooms the survivor -- the
+    repaired pass parks again naming 005, with no gate, no held sweep and
+    no confirmation."""
+    w, held, deferring, parks, waits, polls = _repaired_pass_deferring(
+        tmp_path, via=via, release="none")
+
+    assert _drive(w, steps=6) == "parked"
+
+    assert len(parks) == 4 and all("005" in named for named in parks[2:]), parks
+    assert w.gate.calls == []
+    assert not any(s in ("gate", "phase-review", f"work:{held}")
+                   for s in w.trace), w.trace
+    assert w.gates()["a1-one-1"]["state"] == "pending"
+
+
+@pytest.mark.parametrize("trigger,can_move", [
+    ({"deferredUntil": "2999-01-01T00:00:00Z"}, True),
+    ({"deferredUntil": "2999-01-01T00:00:00Z",
+      "until": {"cmd": "true", "pollEvery": "30s", "max": "5m"}}, True),
+    ({}, False)])
+@pytest.mark.parametrize("deferring", ["002", "mid"])
+def test_a_dead_task_on_a_deferral_edge_blocks_the_gate_survivor_only_without_a_trigger(
+        tmp_path, trigger, can_move, deferring):
+    """The decision itself, over the graph dead-end detection reads: a
+    survivor that defers (or depends on an ordinary task that defers) behind
+    a skipped helper can still move while that deferral has a time bound or
+    a condition poll; with neither, the park names the helper."""
+    tasks = [_cure(status="superseded"),
+             {"id": "002", "title": "replacement", "status": "pending",
+              "successCriteria": "002 holds", "dependsOn": [],
+              "supersedes": [CURE]},
+             {"id": "mid", "title": "an ordinary task", "status": "pending",
+              "successCriteria": "mid holds", "dependsOn": []},
+             {"id": "005", "title": "helper", "status": "skipped",
+              "successCriteria": "005 holds", "dependsOn": []},
+             _sweep(after=("002",))]
+    by_id = {t["id"]: t for t in tasks}
+    if deferring == "mid":
+        by_id["002"]["dependsOn"] = ["mid"]
+    by_id[deferring].update(
+        dependsOn=by_id[deferring]["dependsOn"] + ["005"],
+        deferredReason="waits on the helper",
+        **{LoopSupervisor.DEFERRED_BEHIND_FIELD: ["005"],
+           LoopSupervisor.DEFERRED_BEHIND_ADDED_FIELD: ["005"]})
+    if "until" in trigger:
+        by_id[deferring][LoopSupervisor.DEFERRED_CONDITION_FIELD] = \
+            trigger["until"]
+    if "deferredUntil" in trigger:
+        by_id[deferring]["deferredUntil"] = trigger["deferredUntil"]
+    w = World(tmp_path, tasks, gates=_record(), vigilant=True)
+
+    expected = (True, []) if can_move else (False, ["005"])
+    assert w.sup._pre_review_gate_progress() == expected
+    assert w.sup._unreachable_task_ids(w.sup.run.read_tasks())[0] == (
+        [] if can_move else sorted({"002", deferring, "sw"}))

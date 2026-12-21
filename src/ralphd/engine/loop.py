@@ -23037,7 +23037,13 @@ class LoopSupervisor:
         (`state.task_blocked_by_chain`), can still move in the same sense.
         A replacement that depends on a different cure which ran out of
         attempts and was already handled with nothing to replace it can
-        therefore move no further, however `pending` it reads.
+        therefore move no further, however `pending` it reads. The chain is
+        read over `_deferral_graph_view`, the graph `_unreachable_task_ids`
+        reads: an edge an `untilTasks` deferral added does not block while
+        that deferral still has a release of its own (a `deferredUntil`
+        bound or an `until.cmd` poll), so a dead task on such an edge leaves
+        the survivor movable -- the deferral wait releases it -- and parks
+        nothing.
 
         While any survivor can move the result is `(True, [])`: a gate that
         cannot run yet is waiting, not stuck. Otherwise the stuck ids are
@@ -23078,8 +23084,12 @@ class LoopSupervisor:
                     stuck.add(str(t["id"]))
                     continue
                 if chain is None:
+                    # the graph as dead-end detection reads it: an edge a
+                    # deferral added does not block while that deferral
+                    # still has a release trigger of its own
                     chain = state.task_blocked_by_chain(
-                        tasks, settled=self._settled_petitioned_ids(doc))
+                        self._deferral_graph_view(doc).get("tasks") or [],
+                        settled=self._settled_petitioned_ids(doc))
                 dead = [r for r in chain.get(str(t["id"]), [])
                         if by_id.get(r, {}).get("status")
                         in state.TASK_DEPENDENCY_DEAD_STATUSES
