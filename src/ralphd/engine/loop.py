@@ -21974,9 +21974,11 @@ class LoopSupervisor:
             self._normalize_resolver_edit(edit)
             errors = resolver_mod.lint_plan_edit(
                 edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
-            if errors:
-                return errors
-            return resolver_mod.amendment_backing(
+            # Both checks report together: a lint refusal never hides the
+            # breach of an operator ruling the same edit commits (v0.43 A.6
+            # lints a dependent moved off a covered task, the same move the
+            # ruling check names).
+            return errors + resolver_mod.amendment_backing(
                 edit, self._covering_amendments(task_ids),
                 self.run.read_tasks())[1]
         filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
@@ -22179,12 +22181,16 @@ class LoopSupervisor:
         inserted task, so the amendment-backing check, the lint and the
         application all see the normalised edit. A dependent the edit
         already re-points (its explicit `dependsOn` update no longer names
-        the superseded task) is left as the resolver wrote it; an explicit
-        `dependsOn` update that still names it (an unrelated edge added, say)
-        is swapped in place, so the update keeps its other edges and the
-        dependent still moves; a second call adds nothing. A re-point the
-        lint must refuse (a claimed dependent, a cycle, a later phase) is
-        added all the same: the lint's own error names the task. Several
+        the superseded task) is left as the resolver wrote it -- and the
+        lint refuses the edit when that update names no task superseding
+        it, since the dependent would then run before any replacement
+        validates; an explicit `dependsOn` update that still names it (an
+        unrelated edge added, say) is swapped in place, so the update keeps
+        its other edges and the dependent still moves; a second call adds
+        nothing. A re-point the lint must refuse (a claimed
+        dependent, a cycle -- including the inserted task's own `dependsOn`
+        naming the task it supersedes -- or a later phase) is added all the
+        same: the lint's own error names the task. Several
         superseding inserts re-point nothing (the lint names the dependents
         they leave on the superseded task)."""
         ops = plan_edit.get("operations") or []
@@ -22200,6 +22206,13 @@ class LoopSupervisor:
         if donor is None or new.get("id") in (None, ""):
             return
         successor = str(new["id"])
+        own = new.get("dependsOn")
+        if isinstance(own, list) and donor in [str(d) for d in own]:
+            # The replacement waiting on the task it replaces is re-pointed
+            # like any dependent -- onto itself, which the lint refuses as
+            # a self-dependency, refusing the whole edit.
+            new["dependsOn"] = state.repointed_depends_on(own, donor,
+                                                          successor)
         explicit: dict[str, list[dict]] = {}
         for op in ops:
             if (isinstance(op, dict) and op.get("op") == "task-update"
@@ -22212,8 +22225,10 @@ class LoopSupervisor:
             old = [str(d) for d in dep.get("dependsOn") or []]
             if tid in explicit:
                 # The resolver's own update wins where it already drops the
-                # donor; where it still names it, the donor edge is swapped
-                # inside that update (the last one is what lands).
+                # donor (the lint refuses it unless it names a task that
+                # supersedes the donor); where it still names it, the donor
+                # edge is swapped inside that update (the last one is what
+                # lands).
                 last = explicit[tid][-1]["changes"]
                 written = last.get("dependsOn")
                 if not (isinstance(written, list)

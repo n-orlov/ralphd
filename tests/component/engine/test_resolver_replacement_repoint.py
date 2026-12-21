@@ -120,6 +120,11 @@ REFUSED = {
     "cycle": (
         lambda: _plan("failed"), [_insert(deps=("002",))],
         "task 002 is on a dependsOn cycle"),
+    # the replacement itself waits on the task it supersedes: re-pointed like
+    # any dependent, it would depend on itself.
+    "self_cycle": (
+        lambda: _plan("failed"), [_insert(deps=("001",))],
+        "task 003 depends on itself"),
 }
 
 
@@ -241,6 +246,47 @@ def test_an_explicit_update_that_still_names_the_donor_is_repointed(
     assert one["removed"] == ["001"] and "004" in one["added"]
 
 
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_an_update_dropping_the_donor_for_no_successor_refuses_the_edit(
+        tmp_path, status):
+    """An update that drops 001 but names no task superseding it is not a
+    re-point: 002 would run before the replacement 004 validates, so the lint
+    refuses the whole edit (as it does for a skipped donor) and the plan,
+    fingerprints included, is left as it was."""
+    extra = [_task("003", "validated", title="unrelated")]
+    sup = _supervisor(tmp_path, tasks=_plan(status, extra=extra),
+                      contract_retry_max=1)
+    before = sup.run.tasks_file.read_bytes()
+
+    assert _drive(sup, _edit(_insert("004"),
+                             _repoint("002", ("000", "003")))) is None
+
+    assert sup.run.tasks_file.read_bytes() == before
+    errors = "; ".join(e for v in _events(sup, "contract.violation")
+                       for e in v["errors"])
+    assert (f"task 002 depended on {status} task 001 and no longer names a "
+            "task that supersedes it (004)") in errors, errors
+    assert _events(sup, REPOINTED) == []
+    chosen = scheduler.select_next_task(sup.run.read_tasks()["tasks"])
+    assert chosen is None or chosen["id"] != "002", chosen
+
+
+@pytest.mark.parametrize("status", ["failed", "petitioned"])
+def test_an_update_moving_the_dependent_onto_the_replacement_stands(
+        tmp_path, status):
+    """Dropping 001 for the replacement itself is an explicit re-point: it is
+    applied as written and the scheduler runs the replacement first."""
+    extra = [_task("003", "validated", title="unrelated")]
+    sup = _supervisor(tmp_path, tasks=_plan(status, extra=extra))
+
+    assert _drive(sup, _edit(_insert("004"),
+                             _repoint("002", ("000", "003", "004")))) == "edited"
+
+    assert _tasks(sup)["002"]["dependsOn"] == ["000", "003", "004"]
+    chosen = scheduler.select_next_task(sup.run.read_tasks()["tasks"])
+    assert chosen is not None and chosen["id"] == "004", chosen
+
+
 # -- the steer hat's task-insert ---------------------------------------------
 
 def _broker(sup) -> hat_tools.SteerToolBroker:
@@ -278,6 +324,11 @@ STEER_REFUSED = {
         "dependsOn refused: task '002' is 'validation-failed'"),
     "cycle": (lambda: _plan("failed"), {"dependsOn": ["002"]},
               "(a dependsOn cycle)"),
+    "self_cycle": (lambda: _plan("failed"), {"dependsOn": ["001"]},
+                   "make task 003 depend on itself (a dependsOn cycle)"),
+    "self_cycle_petitioned": (
+        lambda: _plan("petitioned"), {"dependsOn": ["001"]},
+        "make task 003 depend on itself (a dependsOn cycle)"),
 }
 
 

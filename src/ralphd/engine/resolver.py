@@ -490,7 +490,10 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
     and `in-progress` by name, every other status because `skip` is the only
     status move a resolver has); a `skip` of a task no task inserted in the
     same edit names in `supersedes`; a dependent of a skipped task whose
-    `dependsOn` still names it or names no task that supersedes it; inserted
+    `dependsOn` still names it or names no task that supersedes it (and,
+    v0.43 A.6, a dependent the edit moves off an unskipped `failed` or
+    `petitioned` task a same-edit insert supersedes onto no task that
+    supersedes it); inserted
     ids that do not continue the plan's numbering; a dependency the edit
     breaks (an id the plan does not hold, a self-edge, a cycle).
     """
@@ -672,6 +675,25 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                 errors.append(
                     f"task {tid} depended on skipped task {sid} and no "
                     "longer names a task that supersedes it "
+                    f"({', '.join(sorted(replacements))}): the obligation "
+                    "would be dropped, not carried")
+    # PRD v0.43 A.6: the same rule for a `failed`/`petitioned` task a
+    # same-edit insert supersedes but the edit leaves unskipped: a dependent
+    # the edit moves off it must wait on a task that supersedes it, or it
+    # would run before any replacement validates.
+    for sid, successors in superseded_by.items():
+        if (sid in skipped or before_status.get(sid) not in
+                state.REPOINTABLE_DONOR_STATUSES):
+            continue
+        replacements = set(successors)
+        for task in tasks:
+            tid = str(task.get("id"))
+            deps = [str(d) for d in task.get("dependsOn") or []]
+            if (tid in original and sid in before.get(tid, [])
+                    and sid not in deps and not replacements & set(deps)):
+                errors.append(
+                    f"task {tid} depended on {before_status[sid]} task {sid} "
+                    "and no longer names a task that supersedes it "
                     f"({', '.join(sorted(replacements))}): the obligation "
                     "would be dropped, not carried")
     # PRD v0.43 A.6: several inserts superseding one `failed`/`petitioned`

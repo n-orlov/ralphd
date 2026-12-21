@@ -4234,6 +4234,12 @@ def replacement_repoint_errors(data: dict, task: dict, donor_id: str
     successor_id = str(task.get("id"))
     dependents = replacement_dependents(data, donor_id)
     errors: list[str] = []
+    if donor_id in [str(d) for d in task.get("dependsOn") or []]:
+        # the inserted task waits on the task it replaces: re-pointing it
+        # like every other dependent would make it depend on itself.
+        errors.append(
+            f"re-pointing {donor_id} onto {successor_id} would make task "
+            f"{successor_id} depend on itself (a dependsOn cycle)")
     for dep in dependents:
         if dep.get("status") in TASK_CLAIMED_STATUSES:
             errors.append(
@@ -4299,7 +4305,8 @@ def apply_replacement_repoints(run: "RunDir", successor_id: str,
     data = run.read_tasks()
     changed: list[tuple[str, list, list]] = []
     for t in replacement_dependents(data, donor_id):
-        if t.get("status") in TASK_CLAIMED_STATUSES:
+        if (t.get("status") in TASK_CLAIMED_STATUSES
+                or str(t.get("id")) == successor_id):
             continue
         old = [str(d) for d in t.get("dependsOn") or []]
         new = repointed_depends_on(old, donor_id, successor_id)
