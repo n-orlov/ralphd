@@ -342,6 +342,10 @@ footer.autorefresh {
   overflow: auto;
 }
 
+/* D.1: the rendered view of a dialog body is built DOM, not preformatted text. */
+.text-dialog .dialog-rendered { white-space: normal; }
+.preview-toggle { margin: 0 0 0.4rem; font-size: 0.8rem; }
+
 .text-dialog .dialog-close { margin-top: 0.6rem; }
 
 /* Task 020 (#81): the iteration dialog's three labelled regions -- outcome

@@ -4904,7 +4904,10 @@ JSON endpoints served under `/api/`:
   artifacts root show as text; see SPEC.md §12 "Markdown previews"; a
   `.json` file renders as a coloured token tree and a `.jsonl` file one tree
   per line, staying raw when truncated, over 256 KiB or invalid; see "JSON
-  previews").
+  previews"; a rendered/raw toggle, remembered in the browser's
+  `localStorage`, switches either preview, and the PRD, markdown state-document
+  and reflection-report dialogs, to the plain text; `job.yaml` is always plain
+  text; see "Rendered/raw toggle").
 - `GET /api/runs/<id>/artifacts?offset=&limit=&q=&dir=&top=` and `GET
   /api/runs/<id>/artifacts/<path>` — what the job left behind in `artifacts/`,
   for the hub's **Artifacts** panel and its dialogs (issue #18.3, #294). The

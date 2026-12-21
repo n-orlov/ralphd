@@ -380,7 +380,7 @@ def test_app_js_renders_documents_as_text_from_server_strings():
     assert "/documents" in src
     # ...and opens THE single shared dialog with the server's own `text`
     assert "openDocumentDialog" in src
-    assert "openTextDialog(documentTitle(runId, doc), text, null)" in src
+    assert "openTextDialog(documentTitle(runId, doc), text, null," in src
     # display strings come from the server, never worded here
     assert "sizeDisplay" in src
     assert RUN_DOCUMENT_ABSENT not in src

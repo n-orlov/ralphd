@@ -475,13 +475,28 @@ function showDialog(dlg) {
   return dlg;
 }
 
-function openTextDialog(title, text, note) {
+// `opts.markdown`: the text is markdown, so the dialog offers the toggle and,
+// in the rendered view, builds the DOM with `renderMarkdown` and NO artifact
+// base -- a relative link or image has nothing to resolve against here and is
+// literal text. The raw view is the 0.42 `<pre>`.
+function openTextDialog(title, text, note, opts) {
+  const markdown = !!(opts && opts.markdown);
+  const bodyBox = h("div", { class: "dialog-body-box" }, []);
+  const drawBody = () => {
+    // <pre> keeps the markdown's own line breaks/indentation readable
+    // without interpreting any of it.
+    const rendered = markdown && previewMode() === PREVIEW_MODE_RENDERED;
+    setChildren(bodyBox, [rendered
+      ? h("div", { class: "dialog-body dialog-rendered" },
+          renderMarkdown(String(text), { runId: "", base: null, open: null }))
+      : h("pre", { class: "dialog-body" }, [String(text)])]);
+  };
+  drawBody();
   const dlg = h("dialog", { id: "text-dialog", class: "text-dialog" }, [
     h("h3", { class: "dialog-title" }, [String(title)]),
     note ? h("p", { class: "muted dialog-note" }, [String(note)]) : null,
-    // <pre> keeps the markdown's own line breaks/indentation readable
-    // without interpreting any of it.
-    h("pre", { class: "dialog-body" }, [String(text)]),
+    markdown ? previewToggle(drawBody) : null,
+    bodyBox,
     h("form", { method: "dialog", class: "dialog-close" }, [
       h("button", { type: "submit" }, ["close"]),
     ]),
@@ -652,7 +667,7 @@ async function openPrdDialog(runId) {
     ? body.text : "(failed to load the PRD)";
   const note = (ok && body && body.live !== true)
     ? "(on-disk snapshot — the run's API is not reachable)" : null;
-  return openTextDialog("PRD — " + runId, text, note);
+  return openTextDialog("PRD — " + runId, text, note, { markdown: true });
 }
 
 // Task 057 (#2): a task row in the run-detail view opens the plan entry the
@@ -912,7 +927,9 @@ async function openDocumentDialog(runId, doc) {
   const text = (ok && body && typeof body.text === "string" && body.text)
     ? body.text
     : "(failed to load " + key + ")";
-  return openTextDialog(documentTitle(runId, doc), text, null);
+  // `job.yaml` (and any non-markdown document) stays raw: no toggle.
+  return openTextDialog(documentTitle(runId, doc), text, null,
+    { markdown: /\.(md|markdown)$/i.test(String(doc.name || doc.key || "")) });
 }
 
 function renderDocuments(box, ok, body, runId) {
@@ -1037,7 +1054,8 @@ async function openArtifactDialog(runId, a) {
   const text = (ok && body && typeof body.text === "string" && body.text)
     ? body.text
     : "(failed to load " + name + ")";
-  return openTextDialog(artifactTitle(runId, a), text, null);
+  return openTextDialog(artifactTitle(runId, a), text, null,
+    { markdown: /\.(md|markdown)$/i.test(name) });
 }
 
 // #294: the run page's artifacts section is a SUMMARY -- the count, quick
@@ -1136,6 +1154,53 @@ function artifactListPath(runId, st) {
   return `/api/runs/${encodeURIComponent(runId)}/artifacts?` + qs.join("&");
 }
 
+// D.1: the rendered/raw choice of every previewable surface (the artifact
+// preview and the PRD, document and reflection-report dialogs), remembered per
+// viewer in `localStorage` under ONE key. "raw" is the 0.42 view -- the text in
+// a `<pre>`, untouched; anything else (including no stored value, or no
+// `localStorage` at all, e.g. private browsing) is "rendered".
+const PREVIEW_MODE_KEY = "ralphd.preview.mode";
+const PREVIEW_MODE_RAW = "raw";
+const PREVIEW_MODE_RENDERED = "rendered";
+
+function previewMode() {
+  try {
+    return window.localStorage.getItem(PREVIEW_MODE_KEY) === PREVIEW_MODE_RAW
+      ? PREVIEW_MODE_RAW : PREVIEW_MODE_RENDERED;
+  } catch (e) {
+    return PREVIEW_MODE_RENDERED;
+  }
+}
+
+// Replace an element's children (cleared the same way the rest of this page does).
+function setChildren(el, nodes) {
+  el.innerHTML = "";
+  for (const n of nodes) el.appendChild(n);
+}
+
+function setPreviewMode(mode) {
+  try { window.localStorage.setItem(PREVIEW_MODE_KEY, mode); } catch (e) { /* unavailable: not remembered */ }
+}
+
+// The toggle button: its label names the view a click switches TO, and
+// `data-preview-toggle` carries the view being shown. `onChange` re-draws the
+// surface from the (already updated) stored mode.
+function previewToggle(onChange) {
+  const btn = h("button", { type: "button", class: "preview-toggle" }, []);
+  const label = () => {
+    const mode = previewMode();
+    btn.setAttribute("data-preview-toggle", mode);
+    btn.textContent = mode === PREVIEW_MODE_RAW ? "show rendered" : "show raw";
+  };
+  btn.addEventListener("click", () => {
+    setPreviewMode(previewMode() === PREVIEW_MODE_RAW ? PREVIEW_MODE_RENDERED : PREVIEW_MODE_RAW);
+    label();
+    onChange();
+  });
+  label();
+  return btn;
+}
+
 // Which preview a one-file view gets: `view.kind` is the server's sniff (an
 // image, plain text, or opaque binary); the listing's extension kind only
 // decides whether a text file is shown as a rendered-in-sandbox document.
@@ -1155,18 +1220,32 @@ function artifactPreviewNodes(runId, entry, view, openPath) {
       // sandbox="" : every restriction on, nothing re-enabled.
       nodes.push(h("iframe", { class: "artifact-preview-html", sandbox: "",
                                srcdoc: view.content, title: path }));
-    } else if (entry.kind === ARTIFACT_KIND_MARKDOWN) {
-      // Base = the directory holding this artifact, relative to the artifacts root.
-      const slash = path.lastIndexOf("/");
-      nodes.push(...renderMarkdown(view.content, {
-        runId, base: slash < 0 ? "" : path.slice(0, slash), open: openPath }));
-    } else {
-      const tree = entry.kind === ARTIFACT_KIND_JSON
-        ? renderJsonPreview(view.content, {
-            jsonl: /\.jsonl$/i.test(path), truncated: !!view.truncated, bytes: view.bytes })
-        : null;
-      nodes.push(tree || h("pre", { class: "artifact-preview-text" }, [view.content]));
+      return nodes;
     }
+    // Base = the directory holding this artifact, relative to the artifacts root.
+    const slash = path.lastIndexOf("/");
+    // The JSON tree is null when the preview stays raw (truncated, oversized,
+    // invalid): such a preview has nothing to toggle.
+    const tree = entry.kind === ARTIFACT_KIND_JSON
+      ? renderJsonPreview(view.content, {
+          jsonl: /\.jsonl$/i.test(path), truncated: !!view.truncated, bytes: view.bytes })
+      : null;
+    const renderable = entry.kind === ARTIFACT_KIND_MARKDOWN || tree !== null;
+    const rawNode = () => h("pre", { class: "artifact-preview-text" }, [view.content]);
+    const body = h("div", { class: "artifact-preview-content" }, []);
+    const draw = () => {
+      if (!renderable || previewMode() === PREVIEW_MODE_RAW) {
+        setChildren(body, [rawNode()]);
+      } else if (entry.kind === ARTIFACT_KIND_MARKDOWN) {
+        setChildren(body, renderMarkdown(view.content, {
+          runId, base: slash < 0 ? "" : path.slice(0, slash), open: openPath }));
+      } else {
+        setChildren(body, [tree]);
+      }
+    };
+    draw();
+    if (renderable) nodes.push(previewToggle(draw));
+    nodes.push(body);
     return nodes;
   }
   const text = (view && typeof view.text === "string" && view.text)

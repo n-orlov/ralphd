@@ -8885,6 +8885,18 @@ the file is larger than 256 KiB, and when the JSON is invalid (or a `.jsonl` is 
 prints the same capped view, naming the cap when it applied; `pull` copies
 whole files.
 
+**Rendered/raw toggle (v0.43 requirement D.1).** A markdown or parsed-JSON
+artifact preview, and the PRD, state-document and reflection-report dialogs,
+carry a toggle button (`.preview-toggle`, its `data-preview-toggle` names the
+view shown). The choice is remembered per viewer in `localStorage` under one
+key, `ralphd.preview.mode` (`raw` or `rendered`; absent, unreadable or no
+storage means `rendered`), so it survives a reload and applies to every such
+surface. The raw view is the 0.42 view: the text in a `<pre>`. A dialog
+renders only markdown documents (`.md`), with no artifact base, so a relative
+link or image there is literal text; `job.yaml`, any other non-markdown
+document and a preview that stays raw (truncated, oversized, invalid JSON, any
+other extension) have no toggle and are never rendered.
+
 **The run record (`run_record.py`, v0.18 requirement B.1, #140).** Neither
 file is agent-produced, and neither is faulted for omitting or predating
 anything a closing report claims (requirement B.2) -- it is the engine's own

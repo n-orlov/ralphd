@@ -103,6 +103,8 @@ def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw)
                           ).strip('"') == "Browse artifacts"
 
         # -- the reflect report ---------------------------------------------
+        # D.1: this asserts the raw (0.42) view, which the viewer chooses
+        pw.eval_js("(localStorage.setItem('ralphd.preview.mode', 'raw'), 'ok')")
         pw.click('button.artifact-item[data-artifact-key="report"]')
         body = _wait_for(pw, "document.querySelector('.text-dialog').textContent",
                          "artifact:  reflection/report.md")

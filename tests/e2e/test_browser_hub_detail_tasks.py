@@ -1544,6 +1544,8 @@ def test_run_detail_opens_the_state_document_dialogs(tmp_path, pw):
         assert int(pw.eval_js(_DIALOGS)) == 0
 
         # -- the worker's notes --------------------------------------------
+        # D.1: this asserts the raw (0.42) view, which the viewer chooses
+        pw.eval_js("(localStorage.setItem('ralphd.preview.mode', 'raw'), 'ok')")
         pw.click('button.document-item[data-document="notes"]')
         body = _wait_for(pw, "document.querySelector('.text-dialog').textContent",
                          "document:  notes")
