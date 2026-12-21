@@ -1425,7 +1425,15 @@ The substance remedy's own text is required to carry a case-insensitive
 v0.28 requirement C.1/C.2, #276): everything before that marker becomes
 the inserted cure task's `description` alone, and everything after it --
 bounded at `_REMEDY_MAX_CLAUSES` (5) checkable clauses, the same bound
-`cured_when` is held to -- becomes its `successCriteria` verbatim. A
+`cured_when` is held to -- becomes its `successCriteria`. Which clauses
+that text holds is decided by one parser, `petitions.parse_remedy_clauses`
+(PRD v0.43 A.6, #351): a marked list (every non-blank line opening with
+`<digits>.`, `<digits>)`, `-` or `*` plus content) is one clause per line
+and is stored as its own lines, markers as written, blank lines dropped;
+other text is split by the prose parser and stored with its clauses joined
+by `; `, or as written when that join would itself read as a marked item,
+so the stored criterion parses back to the same clauses at the cure
+criteria repair. A
 remedy with no marker, or whose criteria past the marker overrun that
 bound, is refused on the review contract ladder by name
 (`transitions.review_remedy_errors`, the exact sibling of `review_cured_

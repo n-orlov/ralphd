@@ -2588,10 +2588,31 @@ class ParsedClauses(NamedTuple):
     `marked` list, and whether the text carried an `empty_item` (a line that
     is a marker with no content, in a list or among prose lines alike --
     refused by `transitions._remedy_item_errors`; `clauses` is `[]` then, so
-    no caller can fold half a list)."""
+    no caller can fold half a list). `criteria` is the text a remedy cure
+    stores as its `successCriteria` (`remedy_cured_when`): one that
+    `parse_remedy_clauses` reads back as exactly these `clauses`, the same
+    way."""
     clauses: list
     marked: bool
     empty_item: bool
+    criteria: str = ""
+
+
+def _remedy_lines(text: str) -> "tuple[list[str], list]":
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines, [_MARKED_ITEM_RE.match(ln) for ln in lines]
+
+
+def _prose_reading(text: str) -> "list[str] | None":
+    """The prose clauses of `text` when `parse_remedy_clauses` reads it as
+    prose (some non-blank line is not a marked item, and no line is an
+    empty one), else `None`."""
+    lines, matches = _remedy_lines(text)
+    if not lines or all(matches) or any(
+            m and not (m.group("content") or "").strip() for m in matches):
+        return None
+    return [c.strip() for c in _REMEDY_CLAUSE_SPLIT_RE.split(text)
+            if c.strip()]
 
 
 def parse_remedy_clauses(text: str) -> ParsedClauses:
@@ -2609,23 +2630,30 @@ def parse_remedy_clauses(text: str) -> ParsedClauses:
     no clauses. Never bounded here: `_REMEDY_MAX_CLAUSES` is a caller's
     question.
 
+    `criteria` is what a cure built from this text stores, chosen so that
+    this parser reads it back the same way (the cure criteria repair asks
+    it again): a marked list keeps its own lines, markers as written, blank
+    lines dropped; prose clauses are joined with `; ` as before, unless
+    that join would itself read as a marked item (a first clause opening
+    on `- `, `1. `...), in which case the prose text is kept as written.
+
     Only remedy text is read this way: an ordinary review finding's
     `cured_when` and a task's own `successCriteria` keep the prose count
     `plan_ingestion.lint_proposal` holds them to."""
     if not isinstance(text, str) or not text.strip():
-        return ParsedClauses([], False, False)
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    matches = [_MARKED_ITEM_RE.match(ln) for ln in lines]
+        return ParsedClauses([], False, False, "")
+    lines, matches = _remedy_lines(text)
     contents = [(m.group("content") or "").strip() if m else None
                 for m in matches]
     marked = all(matches)
     if any(c == "" for c in contents):
-        return ParsedClauses([], marked, True)
+        return ParsedClauses([], marked, True, "")
     if marked:
-        return ParsedClauses(contents, True, False)
-    return ParsedClauses(
-        [c.strip() for c in _REMEDY_CLAUSE_SPLIT_RE.split(text) if c.strip()],
-        False, False)
+        return ParsedClauses(contents, True, False, "\n".join(lines))
+    clauses = _prose_reading(text) or []
+    joined = "; ".join(clauses)
+    criteria = joined if _prose_reading(joined) == clauses else text.strip()
+    return ParsedClauses(clauses, False, False, criteria)
 
 
 def marked_list_clauses(text: str) -> "list[str] | None":
@@ -2636,14 +2664,12 @@ def marked_list_clauses(text: str) -> "list[str] | None":
     return parsed.clauses if parsed.marked and not parsed.empty_item else None
 
 
-def remedy_cured_when(clauses: list, marked: bool) -> str:
-    """The `cured_when` a remedy's `clauses` fold to: a marked list is kept as
-    a marked list (`1. ...` per line), so every consumer that re-parses it
-    through `parse_remedy_clauses` counts the same items; prose clauses are
-    joined with `; ` as before."""
-    if marked:
-        return "\n".join(f"{i}. {c}" for i, c in enumerate(clauses, 1))
-    return "; ".join(clauses)
+def remedy_cured_when(parsed: ParsedClauses) -> str:
+    """The `cured_when` a parsed remedy folds to: `parsed.criteria`, which
+    `parse_remedy_clauses` reads back as the same clauses, marked or prose
+    alike, so the contract check, the insertion gate and the cure criteria
+    repair never disagree on what the criterion is."""
+    return parsed.criteria
 
 
 def remedy_marker_parse(remedy: str) -> "tuple[str, ParsedClauses] | None":
@@ -2928,7 +2954,7 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
             "curable": True,
             "clause": obligation.strip(),
             "evidence": evidence,
-            "cured_when": remedy_cured_when(clauses, parsed.marked),
+            "cured_when": remedy_cured_when(parsed),
             "remedy_for": obligation.strip(),
         }
         if petitioned_task_id is not None:

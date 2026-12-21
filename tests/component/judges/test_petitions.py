@@ -2518,6 +2518,66 @@ def test_mixed_prose_and_list_lines_use_the_prose_parser():
                               "passes", "2", "Then the docs"]
 
 
+@pytest.mark.parametrize("after_marker", [
+    "\n- First passes.\nPlain prose passes.\nThird passes.",
+    "\nFirst the fix lands.\n1. Then the test passes.\n2. Then the docs.",
+    "\n- First passes.\n. - Second passes.",
+])
+def test_mixed_prose_and_list_stays_prose_through_insertion_and_repair(
+        tmp_path, monkeypatch, after_marker):
+    """Verify's probe of the second attempt: a mixed text counted 3 prose
+    clauses at the contract check and the insertion gate, but its `; `-join
+    opened on `- ` and the cure criteria repair then read ONE marked item.
+    The stored criterion must parse back to the same prose clauses, and the
+    repair's own call to the shared parser must say prose."""
+    remedy = f"The evidence is in the log. Cured when:{after_marker}"
+    original = petitions.parse_remedy_clauses(after_marker)
+    assert not original.marked and not original.empty_item
+    assert transitions._remedy_item_errors(_remedy_entry(remedy=remedy)) == []
+    out = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=remedy)], _filed(), [_remedy_task()])
+    assert len(out) == 1
+    run = RunDir(root=tmp_path / "run-a6-mixed")
+    run.root.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(run.tasks_file, {"version": 1, "tasks": []})
+    seen = []
+    real = petitions.parse_remedy_clauses
+
+    def spy(text):
+        parsed = real(text)
+        seen.append(parsed)
+        return parsed
+
+    monkeypatch.setattr(petitions, "parse_remedy_clauses", spy)
+    (cure_id,) = insert_cure_tasks(run, 1, out)
+    monkeypatch.setattr(petitions, "parse_remedy_clauses", real)
+    stored = {t["id"]: t for t in run.read_tasks()["tasks"]}[cure_id][
+        "successCriteria"]
+    assert seen, "the cure criteria repair never asked the shared parser"
+    assert all(not p.marked and p.clauses == original.clauses for p in seen)
+    back = petitions.parse_remedy_clauses(stored)
+    assert not back.marked and back.clauses == original.clauses
+    assert read_events(
+        run.root, types=[plan_ingestion.CRITERIA_REPAIRED_EVENT]) == []
+
+
+@pytest.mark.parametrize("fmt", ["{n}. {c}", "{n}) {c}", "- {c}", "* {c}"])
+def test_a_marked_remedy_is_stored_with_its_own_markers(tmp_path, fmt):
+    """docs/architecture.md: a marked list is stored as its own lines,
+    markers as written -- a `*` list is not renumbered `1.`, `2.`."""
+    listed = _numbered(_FIVE_SENTENCES, fmt)
+    out = petitions.refuted_remedy_cure_findings(
+        [_remedy_entry(remedy=_marked_remedy(_FIVE_SENTENCES, fmt))],
+        _filed(), [_remedy_task()])
+    assert out[0]["cured_when"] == listed
+    run = RunDir(root=tmp_path / "run-a6-markers")
+    run.root.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(run.tasks_file, {"version": 1, "tasks": []})
+    (cure_id,) = insert_cure_tasks(run, 1, out)
+    stored = {t["id"]: t for t in run.read_tasks()["tasks"]}[cure_id]
+    assert stored["successCriteria"] == listed
+
+
 def test_an_empty_marked_item_among_prose_lines_is_refused_too():
     """Verify's probe of the first attempt: a mixed text is prose, but its
     bare `2.` line is still a marked item with no content, so the contract
