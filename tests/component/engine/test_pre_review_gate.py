@@ -640,3 +640,94 @@ def test_a_later_pass_of_the_same_scope_replaces_the_open_record():
     assert gates[second]["state"] == "pending"
     assert other[second]["state"] == "pending", "another scope is untouched"
     assert third == "a1-one-1"
+
+
+# ---------------------------------------------------------------------------
+# through the real insertion: a pass's reopened sweep and its retake are no
+# cure of it, so the gate runs between the cure and them
+# ---------------------------------------------------------------------------
+
+
+def _done(tid, **extra) -> dict:
+    return {"id": tid, "title": f"task {tid}", "status": "completed",
+            "successCriteria": f"{tid} holds", "dependsOn": [], **extra}
+
+
+def _take_pass(w, scope, finding):
+    """Take a real granted pass of `scope` over `finding` with the
+    supervisor's own pass-taking method (so `insert_cure_tasks` reopens the
+    sweep and appends the retake), and return what it inserted."""
+    from ralphd.engine import findings
+    sup = w.sup
+    if scope == "final":
+        findings.write_findings_json(sup.run.findings_json_file, [finding])
+        return sup._take_cure_pass(1)
+    if scope == "peer":
+        findings.write_findings_json(sup.run.verdict_gate_findings_json_file,
+                                     [finding])
+        before = {t["id"] for t in sup.run.read_tasks()["tasks"]}
+        sup._take_gate_cure_pass(1)
+        return [t["id"] for t in sup.run.read_tasks()["tasks"]
+                if t["id"] not in before or t.get("sweep")]
+    return sup._take_phase_cure_pass("one", "review", 1, [finding])
+
+
+@pytest.mark.parametrize("scope", ["final", "peer", "phase"])
+@pytest.mark.parametrize("reopened", ["sweep", "retake"])
+def test_a_real_pass_runs_the_gate_after_its_cure_and_before_what_it_reopened(
+        tmp_path, scope, reopened):
+    phase = {"phase": "one"} if scope == "phase" else {}
+    tasks = [_done("001", **phase)]
+    extra = {}
+    if reopened == "sweep":
+        tasks.append(_sweep(status="completed", after=("001",), **phase))
+    else:
+        extra["invalidates"] = ["docs/guide.md"]
+    if scope == "phase":
+        tasks.append({"id": "002", "title": "later", "phase": "two",
+                      "status": "pending", "successCriteria": "later holds",
+                      "dependsOn": []})
+    w = World(tmp_path, tasks, phased=scope == "phase",
+              peer_verdict_gate=scope == "peer")
+    inserted = _take_pass(w, scope, _cure_finding("requirement A", **extra))
+
+    (entry,) = w.gates().values()
+    cures = [t["id"] for t in w.sup.run.read_tasks()["tasks"]
+             if t["id"] in inserted and t.get("origin") == "review-cure"
+             and not t.get("sweep") and not t["title"].startswith("Re-take")]
+    assert len(cures) == 1 and entry["cureTaskIds"] == cures
+    (other,) = [t for t in inserted if t not in cures]
+    assert other not in entry["cureTaskIds"]
+    assert w.tasks()[other]["status"] == "pending"
+    seen = {}
+
+    async def at_gate(gate, n):
+        seen.update({k: v["status"] for k, v in w.tasks().items()})
+    w.gate.on_call = at_gate
+
+    w.run()
+
+    (cure,) = cures
+    assert w.trace[:3] == [f"work:{cure}", "gate", f"work:{other}"]
+    assert seen[cure] == "completed" and seen[other] == "pending"
+    passed = _only(w.events("pre_review_gate.passed"))
+    assert passed["judge"] == ("verdict_gate" if scope == "peer" else "review")
+    if scope == "phase":
+        assert passed["planPhase"] == "one"
+        assert w.trace[3] == "phase-review"
+
+
+def test_the_record_names_only_the_cures_the_pass_lineage_names():
+    lineage = [
+        {"approach": 1, "kind": "granted", "findings": {"cure-01-01": {}}},
+        {"approach": 1, "kind": "remedy", "findings": {"cure-01-09": {}}},
+        {"approach": 2, "kind": "granted", "findings": {"cure-02-01": {}}},
+    ]
+    inserted = ["cure-01-01", "retake-01-01-01", "sw", "cure-01-09"]
+
+    assert pre_review_gate.pass_cure_task_ids(
+        inserted, lineage, approach=1) == ["cure-01-01"]
+    assert pre_review_gate.pass_cure_task_ids(
+        ["sw"], lineage, approach=1) == []
+    assert pre_review_gate.pass_cure_task_ids(
+        inserted, [], approach=1) == []

@@ -13,6 +13,8 @@ One record per eligible pass, keyed by a pass id::
     {"approach": 2, "judge": "review" | "verdict_gate",
      "planPhase": "<phase id>" (phase passes only),
      "cureTaskIds": ["cure-01-01", ...],     # the pass's own cure tasks
+                                             # (`pass_cure_task_ids`: never
+                                             # a sweep, retake or record)
      "state": "pending" | "running" | "passed" | "failed" | "replaced",
      "exitStatus": 1, "timedOut": false, "outputTail": "..."}   # once ended
 
@@ -80,6 +82,30 @@ def register(gates: dict | None, *, approach: int, judge: str,
         entry["planPhase"] = plan_phase
     out[pass_id] = entry
     return out, pass_id
+
+
+def pass_cure_task_ids(inserted, lineage_passes, *, approach: int) -> list[str]:
+    """The pass's own cure task ids among `inserted` (what `state.insert_cure_
+    tasks` returned), in that order. That return also names every task the
+    pass put back into motion -- a reopened sweep, a retake, a reopened
+    evidence record and its verification steps -- and the gate must not wait
+    for those: they run AFTER it. The cures are exactly the keys of the
+    `findings` map of the pass's own `cure-lineage.json` entry (the newest
+    granted entry of `approach` whose keys all appear in `inserted`), so the
+    narrowing reads that entry and never guesses from a task's shape."""
+    order = [str(t) for t in inserted or []]
+    present = frozenset(order)
+    for entry in reversed(list(lineage_passes or [])):
+        if (not isinstance(entry, dict) or entry.get("approach") != approach
+                or entry.get("kind", "granted") != "granted"):
+            continue
+        keys = entry.get("findings")
+        if not isinstance(keys, dict) or not keys:
+            continue
+        cures = frozenset(str(k) for k in keys)
+        if cures <= present:
+            return [t for t in order if t in cures]
+    return []
 
 
 def surviving_tasks(tasks: list, entry: dict) -> list[dict]:

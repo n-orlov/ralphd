@@ -22915,13 +22915,24 @@ class LoopSupervisor:
         final review, a phase review or the peer verdict gate, called by the
         three places that take one (never by a mid-plan review's pass or a
         petition remedy). Nothing is recorded when `pre_review_gate_cmd` is
-        unset, so such a run's status.json is what it always was."""
+        unset, so such a run's status.json is what it always was.
+
+        `inserted` is all `state.insert_cure_tasks` returned, which also
+        names the sweeps, retakes and evidence records the pass reopened;
+        the record lists only the pass's cure tasks (`pre_review_gate.
+        pass_cure_task_ids`), so the gate runs once THEY settle and before
+        any of the reopened work is selected."""
         if not self.cfg.pre_review_gate_cmd or not inserted:
+            return
+        cures = pre_review_gate.pass_cure_task_ids(
+            inserted, state.read_cure_lineage(self.run.root)["passes"],
+            approach=approach)
+        if not cures:
             return
         gates, _ = pre_review_gate.register(
             self.run.read_status().get(pre_review_gate.STATUS_KEY),
             approach=approach, judge=judge, plan_phase=plan_phase,
-            cure_task_ids=inserted)
+            cure_task_ids=cures)
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
 
     def _pre_review_gate_due(self) -> str | None:
