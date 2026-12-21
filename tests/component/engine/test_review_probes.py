@@ -173,6 +173,85 @@ def test_a_crashed_review_and_the_next_in_the_same_slot_get_different_directorie
     assert "crashed_probe" not in json.dumps(cure)
 
 
+class _EngineKilled(SystemExit):
+    """The engine process going down mid-review: a `SystemExit` is the one
+    shape the iteration's containment boundary lets unwind uncontained, so
+    the slot's `meta.json` never gets its `endedAt` -- the unfinished slot a
+    restarted engine reuses."""
+
+
+def test_a_restart_over_an_unfinished_review_slot_reuses_it_with_a_fresh_directory(
+        tmp_path):
+    """The first engine dies inside its review after copying a probe and
+    writing a findings sidecar; iteration 0001 is left unfinished. A fresh
+    supervisor over the same run directory reuses slot 0001 (the dead
+    attempt archived to `attempts/01/`), renders a probe directory of its
+    own, and the cure lists only the accepted attempt's probe."""
+    root = tmp_path / "run"
+    item = _finding("blocking", "rule A")
+    attempts: list[Path] = []
+
+    dead = _supervisor(root)
+    dead._approach = 1
+    atomic_write_json(dead.run.tasks_file, {"version": 1, "tasks": []})
+
+    async def dying_review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        _drop(directory, 1, "crashed_probe.py")
+        findings.write_findings_json(dead.run.findings_json_file, [item])
+        raise _EngineKilled()
+
+    dead.runner.run = dying_review  # type: ignore[method-assign]
+    try:
+        _bounded(dead._step_review())
+    except _EngineKilled:
+        pass
+    else:  # pragma: no cover - the fake hat always raises
+        raise AssertionError("the dying review returned")
+    slot = dead.run.iteration_dir(1)
+    assert "endedAt" not in json.loads((slot / "meta.json").read_text())
+    assert dead.run.max_iteration_number() == 0
+    assert _cures(dead) == []
+
+    # restart: a fresh supervisor over the same run directory
+    fresh = _supervisor(root)
+    fresh._approach = 1
+    assert fresh.iterations_used == 0
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        _drop(directory, 1, "accepted_probe.py")
+        findings.write_findings_json(fresh.run.findings_json_file, [item])
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    fresh.runner.run = review  # type: ignore[method-assign]
+    _bounded(fresh._step_review())
+
+    first, second = attempts
+    assert _NO_DIRECTORY not in attempts
+    # the slot is reused: the live 0001 holds the resumed attempt's prompt,
+    # and the dead attempt's prompt is archived beside it
+    assert fresh.run.max_iteration_number() == 1
+    assert not (fresh.run.iteration_dir(2) / "prompt.md").exists()
+    assert str(second) in (slot / "prompt.md").read_text()
+    archived = slot / "attempts" / "01"
+    assert "endedAt" not in json.loads((archived / "meta.json").read_text())
+    assert str(first) in (archived / "prompt.md").read_text()
+    assert str(second) not in (archived / "prompt.md").read_text()
+    # ...but the probe directories are distinct, both still on disk
+    assert first != second and first.name != second.name
+    assert (first / "1" / "crashed_probe.py").is_file()
+    latest = fresh.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == second.name
+    # ...and the cure lists the accepted attempt's probe alone
+    (cure,) = _cures(fresh)
+    assert _listed(cure) == [str(second / "1" / "accepted_probe.py")]
+    assert cure["reviewProbes"] == _listed(cure)
+    assert "crashed_probe" not in json.dumps(cure)
+
+
 def _infra_refused() -> IterationResult:
     """An infrastructure fault the engine retries inside the same iteration
     (`_run_iteration_with_infra_retry`): refused connection, no tokens."""
