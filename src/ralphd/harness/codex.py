@@ -46,11 +46,16 @@ CODEX_EFFORT_TABLE: dict[str, str] = {
 DEFAULT_CODEX_EFFORT = "medium"
 
 
-def effort_options(thinking: str | None, effort: str | None) -> dict[str, Any]:
+def effort_options(thinking: str | None, effort: str | None,
+                   effort_map: dict[str, str] | None = None) -> dict[str, Any]:
     """The `codex` config for a bundle's level ("thinking wins", as for pi
     and claude-code): `{"model_reasoning_effort": <low|medium|high>}`. A
-    missing or unmapped level falls back to `medium`."""
+    missing or unmapped level falls back to `medium`. `effort_map` (E.5: the
+    `effort_map` of the model the hat runs on) wins for a level it maps, and
+    its string is sent as it is."""
     level = thinking or effort
+    if level and effort_map and effort_map.get(level):
+        return {"model_reasoning_effort": effort_map[level]}
     return {"model_reasoning_effort":
             CODEX_EFFORT_TABLE.get(level or "", DEFAULT_CODEX_EFFORT)}
 
@@ -191,7 +196,8 @@ def build_config(cfg: dict, base_url: str) -> str:
         "model": codex_model(cfg.get("model")),
         "model_provider": PROVIDER_ID,
         "service_tier": "auto",
-        **effort_options(cfg.get("thinking"), cfg.get("effort")),
+        **effort_options(cfg.get("thinking"), cfg.get("effort"),
+                        cfg.get("effort_map")),
         "web_search": "disabled",
         "project_doc_max_bytes": 0,
     }

@@ -16,6 +16,11 @@ resolves; `ralphctl` persists the result in the run's `llm-wiring.json` under
 the runners and `llm test` read it back through `read_declarations`, so a
 `resume` routes exactly like the `start` did. Values are names only -- never a
 secret. A run without declarations has no `providers` key and nothing changes.
+
+A profile's top-level `models.<ref>` mapping (E.5) may give a model entry an
+`effort_map`: ralphd's thinking levels (`THINKING_LEVELS`) to the strings that
+model's provider accepts. It is persisted under `models` (`{ref: {effortMap}}`)
+and `effort_map_for` reads the map of the model a dispatch actually uses.
 """
 
 from __future__ import annotations
@@ -231,3 +236,89 @@ def other_token_names(decls: dict[str, dict] | None, ref: str | None) -> set[str
     except the one its own provider declares."""
     _, own = declared_env_names(decls, ref)
     return declared_token_names(decls) - ({own} if own else set())
+
+
+# -- E.5: per-model effort maps ------------------------------------------------
+
+MODELS_KEY = "models"
+
+
+def parse_model_settings(name: str, raw: object) -> dict[str, dict]:
+    """The settings in a profile's top-level `models:` mapping, as
+    `{ref: {"effortMap": {level: provider string}}}`. Only an entry that
+    declares `effort_map` is kept; any other key of an entry is not ralphd's
+    here and is left alone. Raises `ProviderDeclarationError` for an invalid
+    map: not a mapping, a key that is not one of `THINKING_LEVELS`, or a value
+    that is not a non-empty string."""
+    from .tiers import THINKING_LEVELS
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProviderDeclarationError(
+            f"llm profile '{name}': models: must be a mapping of model ref to entry")
+    out: dict[str, dict] = {}
+    for ref, entry in raw.items():
+        if not isinstance(entry, dict) or "effort_map" not in entry:
+            continue
+        where = f"llm profile '{name}': models.{ref}.effort_map"
+        emap = entry["effort_map"]
+        if not isinstance(emap, dict) or not emap:
+            raise ProviderDeclarationError(
+                f"{where}: must be a non-empty mapping of thinking level to "
+                f"the provider's string")
+        clean: dict[str, str] = {}
+        for level, value in emap.items():
+            if level not in THINKING_LEVELS:
+                raise ProviderDeclarationError(
+                    f"{where}: {level!r} is not one of {'|'.join(THINKING_LEVELS)}")
+            if not isinstance(value, str) or not value.strip():
+                raise ProviderDeclarationError(
+                    f"{where}.{level}: {value!r} is not a non-empty string")
+            clean[level] = value.strip()
+        out[str(ref)] = {"effortMap": clean}
+    return out
+
+
+def clean_model_settings(raw: object) -> dict[str, dict]:
+    """`raw` (a persisted `models` object) as `{ref: {"effortMap": {...}}}`,
+    dropping anything malformed."""
+    out: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return out
+    for ref, entry in raw.items():
+        emap = entry.get("effortMap") if isinstance(entry, dict) else None
+        if not isinstance(ref, str) or not isinstance(emap, dict):
+            continue
+        keep = {k: v for k, v in emap.items()
+                if isinstance(k, str) and isinstance(v, str) and v}
+        if keep:
+            out[ref] = {"effortMap": keep}
+    return out
+
+
+def read_model_settings(config_dir: Path) -> dict[str, dict]:
+    """The model settings persisted in `<config_dir>/llm-wiring.json`, `{}`
+    when the file or key is absent or unreadable (read like `read_declarations`)."""
+    from . import privsep
+    try:
+        with privsep.root_for_write():
+            doc = json.loads(wiring_path(config_dir).read_text())
+    except (OSError, ValueError):
+        return {}
+    return clean_model_settings(doc.get(MODELS_KEY)) if isinstance(doc, dict) else {}
+
+
+def effort_map_for(settings: dict[str, dict] | None, ref: str | None) -> dict[str, str]:
+    """The `effort_map` of the model `ref` (the ref a dispatch actually runs
+    on), `{}` when it declares none."""
+    if not settings or not ref:
+        return {}
+    return dict((settings.get(ref) or {}).get("effortMap") or {})
+
+
+def mapped_effort(effort_map: dict[str, str] | None, thinking: str | None,
+                  effort: str | None) -> str | None:
+    """The provider string `effort_map` gives the bundle's level ("thinking
+    wins"), None when there is no map, no level or the level is unmapped."""
+    level = thinking or effort
+    return (effort_map or {}).get(level) if level else None

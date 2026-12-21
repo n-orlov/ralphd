@@ -37,7 +37,10 @@ from . import spend_caps, state
 from .config import CONTROL_PLANE_ENV_VARS
 from .pricing import OPERATOR_TABLE, PricingSource
 from .privsep import agent_child_kwargs
-from .providers import declared_env_names, declared_token_names, other_token_names, read_declarations
+from .providers import (
+    declared_env_names, declared_token_names, effort_map_for, mapped_effort,
+    other_token_names, read_declarations, read_model_settings,
+)
 from .redact import MIN_SECRET_LEN, scrub_text
 from .skills import ambient_home, link_skills, skill_description, verify_placement_and_report
 
@@ -314,6 +317,18 @@ class _ChildProcessRunner:
         # that repoints `config.CONFIG_DIR` repoints this read too.
         from . import config as engine_config
         return read_declarations(Path(cfg or engine_config.CONFIG_DIR))
+
+    def _effort_map(self, model: str | None) -> dict[str, str]:
+        """E.5: the `effort_map` the profile declares for `model`, the model
+        this dispatch actually runs on (after tier, hat and job resolution),
+        `{}` when it declares none or the runner has no config dir."""
+        if not model:
+            return {}
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        from . import config as engine_config
+        return effort_map_for(
+            read_model_settings(Path(cfg or engine_config.CONFIG_DIR)), model)
 
     @staticmethod
     def _declared_secret_map(names, env: dict) -> dict[str, str]:
@@ -782,7 +797,11 @@ class PiRunner(_ChildProcessRunner):
         # is never silently overridden by a stray Anthropic-shaped level,
         # and is never left with NO flag either: its own value still reaches
         # pi, just composed from its own field.
-        if thinking:
+        # E.5: the model's own `effort_map` wins over the level itself.
+        mapped = mapped_effort(self._effort_map(model), thinking, effort)
+        if mapped:
+            cmd += ["--thinking", mapped]
+        elif thinking:
             cmd += ["--thinking", thinking]
         elif effort:
             cmd += ["--thinking", effort]
@@ -944,6 +963,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 "model": cli_model,
                 "thinking": thinking,
                 "effort": effort,
+                **({"effort_map": emap}
+                   if (emap := self._effort_map(model)) else {}),
                 "workspace": os.path.abspath(cwd or self.workspace),
                 "no_tools": bool(no_tools),
                 "config_dir": str(config_dir),
@@ -1314,6 +1335,8 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 "model": model,
                 "thinking": thinking,
                 "effort": effort,
+                **({"effort_map": emap}
+                   if (emap := self._effort_map(model)) else {}),
                 "workspace": os.path.abspath(cwd or self.workspace),
                 "no_tools": bool(no_tools),
                 "codex_home": str(codex_home),

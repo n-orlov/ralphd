@@ -386,6 +386,12 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
     except providers_mod.ProviderDeclarationError as e:
         raise ProfileError(str(e)) from None
 
+    # E.5: `models.<ref>.effort_map` -- literal strings, validated here.
+    try:
+        model_settings = providers_mod.parse_model_settings(name, doc.get("models"))
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
     return {
         "description": doc.get("description"),
         "model": doc.get("model"),
@@ -399,6 +405,7 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         "billing": billing,
         "builtin_providers": list(builtin_providers),
         "provider_decls": provider_decls,
+        "model_settings": model_settings,
         "env": resolved_env,
         "mounts": mounts,
         "pi": pi_fragment,

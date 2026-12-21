@@ -149,12 +149,17 @@ _VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)")
 
 # -- pure helpers ------------------------------------------------------------
 
-def effort_options(thinking: str | None, effort: str | None) -> dict[str, Any]:
+def effort_options(thinking: str | None, effort: str | None,
+                   effort_map: dict[str, str] | None = None) -> dict[str, Any]:
     """The `ClaudeAgentOptions` keywords for a bundle's level ("thinking
-    wins", as for pi)."""
+    wins", as for pi). `effort_map` (E.5: the `effort_map` of the model the hat
+    runs on) wins over `EFFORT_TABLE` for a level it maps, and sends the
+    mapped string as `effort`; an unmapped level reads the table as before."""
     level = thinking or effort
     if not level:
         return {}
+    if effort_map and effort_map.get(level):
+        return {"effort": effort_map[level]}
     return dict(EFFORT_TABLE.get(level, {}))
 
 
@@ -320,7 +325,8 @@ def build_options(cfg: dict, cli: str, stderr_cb) -> ClaudeAgentOptions:
         max_turns=1 if cfg.get("no_tools") else None,
         stderr=stderr_cb,
         env={"CLAUDE_CONFIG_DIR": cfg["config_dir"]},
-        **effort_options(cfg.get("thinking"), cfg.get("effort")),
+        **effort_options(cfg.get("thinking"), cfg.get("effort"),
+                        cfg.get("effort_map")),
     )
 
 

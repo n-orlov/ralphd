@@ -2104,7 +2104,7 @@ it calls `query()` with:
 | `mcp_servers` | `{"ralphd": <in-process SDK server>}` when the hat has tools, else empty |
 | `max_turns` | unset; the iteration timeout is the only bound |
 | `system_prompt` | the hat-tool naming line and the skills index, or empty when there is neither |
-| effort | the `EFFORT_TABLE` row for `thinking or effort` |
+| effort | the model's own `effort_map` string for `thinking or effort` (E.5) when it maps that level, else the `EFFORT_TABLE` row |
 
 **Bundled skills.** The CLI ships skills of its own (`deep-research`,
 `code-review`, `schedule`, ...). With the `Skill` tool not offered they never

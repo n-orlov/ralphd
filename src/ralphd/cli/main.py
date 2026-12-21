@@ -755,7 +755,8 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
                       mounts: list[str], headers: dict[str, str] | None = None,
                       header_ref_names: set[str] | None = None,
                       builtin_providers: list[str] | None = None,
-                      provider_decls: dict | None = None) -> None:
+                      provider_decls: dict | None = None,
+                      model_settings: dict | None = None) -> None:
     """Persist the *resolved* env vars + extra mounts contributed by
     `--llm` wiring at `start` time (task 058, operator steering 018), and
     the resolved `--llm-header` pairs (task 045, #177), so `ralphctl
@@ -792,10 +793,14 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
     (`wire`, `baseUrlEnv`, `tokenEnv` -- names, never values), stored as
     `providers`; the engine, the runners and `llm test` route by it, and
     `resume` (with or without `--llm-header`) reads it back unchanged.
+
+    `model_settings` (E.5) is the profile's `models.<ref>.effort_map` entries
+    (`{ref: {"effortMap": {...}}}`), stored as `models` and read back by the
+    runners; values are provider effort strings, never secrets.
     """
     path = _llm_wiring_path(cdir)
     if (not env and not mounts and not headers and not builtin_providers
-            and not provider_decls):
+            and not provider_decls and not model_settings):
         # nothing --llm-wiring-specific to remember (e.g. `--llm none`, or
         # a profile/host env that set nothing) -- leave no file rather
         # than writing an empty one.
@@ -810,6 +815,8 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
         doc["builtinProviders"] = list(builtin_providers)
     if provider_decls:
         doc["providers"] = json.loads(json.dumps(provider_decls))
+    if model_settings:
+        doc["models"] = json.loads(json.dumps(model_settings))
     path.write_text(json.dumps(doc, indent=2))
     os.chmod(path, 0o600)
 
@@ -831,7 +838,8 @@ def _read_llm_wiring(cdir: Path) -> dict:
             "mounts": doc.get("mounts") or [], "headers": headers,
             "headerRefNames": set(headers if recorded is None else recorded),
             "builtinProviders": list(doc.get("builtinProviders") or []),
-            "providers": providers_mod.clean_declarations(doc.get("providers"))}
+            "providers": providers_mod.clean_declarations(doc.get("providers")),
+            "models": providers_mod.clean_model_settings(doc.get("models"))}
 
 
 def _extra_env_wiring_path(cdir: Path) -> Path:
@@ -2975,7 +2983,8 @@ def cmd_start(args):
         _write_llm_wiring(cdir, args.llm, llm_profile["env"], llm_profile["mounts"],
                           wiring_headers, wiring_header_ref_names,
                           llm_profile["builtin_providers"],
-                          llm_profile.get("provider_decls"))
+                          llm_profile.get("provider_decls"),
+                          llm_profile.get("model_settings"))
     else:
         _write_llm_wiring(cdir, "none", {}, [])
     # Resolved `name=value` pairs from --forward-env/--llm-env/--env, in
@@ -4247,7 +4256,8 @@ def cmd_resume(args):
         effective_ref_names = (wiring["headerRefNames"] - set(new_headers)) | new_ref_names
         _write_llm_wiring(cdir, wiring["mode"], wiring["env"], wiring["mounts"],
                           effective_headers, effective_ref_names,
-                          wiring["builtinProviders"], wiring["providers"])
+                          wiring["builtinProviders"], wiring["providers"],
+                          wiring["models"])
 
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read

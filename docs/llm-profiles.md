@@ -26,6 +26,10 @@ billing:                            # optional (#298): who pays for this profile
   basis: chargeback                 # metered|subscription|chargeback|free [default: metered]
 builtin_providers: [anthropic]      # optional: providers pi serves without a models.json
                                     # entry; the start-time route check accepts them
+models:                             # optional (E.5): per-model settings
+  provider/model-id:
+    effort_map: {max: high}         # thinking level -> the provider's string; see
+                                    # "Remapping a model's effort levels"
 
 env:                                # env vars set in the container
   SOME_API_KEY: "literal-value"     # literal … # pragma: allowlist secret
@@ -552,6 +556,43 @@ maps the level:
 An unset or unmapped level falls back to `medium`. The tier step-down of a
 codex hat's verify tier works unchanged on this table: whatever level the
 stepped-down rung carries maps to one of the three values.
+
+## Remapping a model's effort levels (`effort_map`)
+
+A provider may accept other effort strings than the harness tables send, or may
+accept a level (`max`) that a table has no row for. A profile's top-level
+`models:` mapping lets one model entry say what its provider accepts. The key is
+the model ref a hat runs on, and `effort_map` maps ralphd's thinking levels
+(`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to the provider's
+strings:
+
+```yaml
+models:
+  example/model-a:
+    effort_map:
+      max: high          # the provider has no `max`
+      xhigh: high
+```
+
+After a hat's model and level are resolved (tier, then hat, then the job default,
+including a tier's own model and the one-step-lower level `tiers.lower_bundle`
+gives a retry), the map of the model the dispatch actually runs on wins over the
+harness's own table for that level:
+
+| Harness | What the mapped string becomes |
+|---------|--------------------------------|
+| `pi` | the `--thinking` argument |
+| `claude-code` | the SDK's `effort` option |
+| `codex` | `model_reasoning_effort`, sent as written |
+
+A level the map does not name behaves as without a map (`CODEX_EFFORT_TABLE`,
+`EFFORT_TABLE`, pi's own level), and a model with no entry is unchanged. A tier
+override to another model uses that model's map, not the hat's default model's.
+A map is validated when the profile resolves: a key that is not a thinking level,
+a value that is not a non-empty string, or an `effort_map` that is not a non-empty
+mapping is a `ProfileError` at `start`. `ralphctl` persists the maps in the run's
+`llm-wiring.json` (`models`), so `resume` keeps them. An entry without
+`effort_map` declares nothing here.
 
 ## Codex through an OpenAI gateway
 
