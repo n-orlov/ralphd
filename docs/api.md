@@ -1488,7 +1488,7 @@ contents, no LLM env values):
               "infraRetryBackoffMaxS": 300.0, "infraRetryMax": null, "infraOutageBudgetS": 14400.0,
               "rateLimitMaxWaitS": 86400, "rateLimitPreemptUtilization": 0.95,
               "routerTimeoutS": 60.0, "briefTimeoutS": 300.0},
-  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "midPlanReview": false, "routeTaskSelection": true, "prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default", "deadEndResolutions": 6, "deadEndResolutionsPerTask": 2},
+  "flags": {"vigilant": false, "onComplete": "idle", "onCompleteCmd": null, "reflect": false, "peerPlanReview": false, "peerVerdictGate": false, "operatorInputNeededPause": true, "inputTimeoutMin": 60, "confirmLastCurePass": false, "midPlanReview": false, "routeTaskSelection": true, "prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default", "deadEndResolutions": 6, "deadEndResolutionsPerTask": 2},
   "contracts": {"retryMax": 2, "judgeRetryMax": 2},  // response-contract re-prompt policy, task 010; judgeRetryMax caps the judging-hat retry on a truncated or empty reply
   "model": {"model": null, "routerModel": null, "briefModel": null, "overrides": {}, "thinking": null,
              "thinkingOverrides": {}, "harnesses": {"planning": "pi", "worker": "pi"}},
@@ -1552,6 +1552,18 @@ for the same reason the two peer gates above have none.
 --input-timeout`; default 60, `0` = never) is the input timeout in minutes: how
 long an `awaiting_input` run waits for `POST /answer` before the engine takes
 the park's timeout outcome (v0.36 requirement E; `inputQuestion.onTimeout`).
+
+`flags.confirmLastCurePass` (`job.yaml` key `confirm_last_cure_pass`, `ralphctl
+start --confirm-last-cure-pass`; default `false`, v0.43 requirement A.8) asks the
+operator before the last cure round: a review or peer-gate rejection at phase or
+final scope that the rejection ladder would cure parks the run `awaiting_input`
+with `inputQuestion.trigger: "last_cure_pass"` when exactly one round is left of
+the approach's shared allowance. `POST /answer` with no `cureRounds` (and no
+`approaches`) on that question, like its input timeout (`cure_now`), starts that
+round and grants none; a `cureRounds` number keeps its ordinary meaning. When a
+budget change while parked left no round, the question is replaced by the
+`cure_rounds_spent` park and a no-number answer is refused (`409`). No `resume`
+equivalent.
 
 `flags.deadEnd` (`job.yaml` key `dead_end`, `ralphctl start --dead-end`,
 `resume --dead-end`; `resolve` by default, or `pause`) says who handles a dead

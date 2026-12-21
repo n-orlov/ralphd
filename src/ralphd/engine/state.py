@@ -967,7 +967,8 @@ INPUT_QUESTION_KINDS = ("findings", "secret", "petition_hold",
                         "verified_unchanged", "dead_end")
 INPUT_TRIGGERS = ("incurable", "reviewer_escalation", "cure_rounds_spent",
                   "commit_secret", "petition_hold", "verified_unchanged",
-                  "dead_end")
+                  "dead_end", "last_cure_pass")
+LAST_CURE_PASS_TRIGGER = "last_cure_pass"
 INPUT_JUDGES = ("review", "verdict_gate")
 # What the engine does when `expiresAt` passes with no answer (PRD E.3).
 INPUT_ON_TIMEOUT_CURE_NOW = "cure_now"
@@ -1326,15 +1327,16 @@ def input_question_findings(blocking: list[dict]) -> list[dict]:
 def input_on_timeout(trigger: str, cure_rounds_left: int, approach: int,
                      max_approaches: int, all_curable: bool = True) -> str:
     """What the engine does when the input timeout fires on a park (PRD E.3):
-    a reviewer escalation with cure rounds left on this approach cures now
-    from the remaining allowance; every other findings park moves to the next
+    a reviewer escalation, or the `last_cure_pass` confirmation (v0.43 A.8),
+    with cure rounds left on this approach cures now from the remaining
+    allowance and grants none; every other findings park moves to the next
     approach, or -- with none left -- holds `exhausted` (`approaches`). The
     timeout acts as an answer that accepts every finding, and an answer that
     cures is refused for a finding that is `curable: false` (cure rounds
     cannot fix it), so an escalation over such a finding takes the
     next-approach row instead."""
-    if (trigger == "reviewer_escalation" and cure_rounds_left > 0
-            and all_curable):
+    if (trigger in ("reviewer_escalation", LAST_CURE_PASS_TRIGGER)
+            and cure_rounds_left > 0 and all_curable):
         return INPUT_ON_TIMEOUT_CURE_NOW
     if approach < max_approaches:
         return INPUT_ON_TIMEOUT_NEXT_APPROACH

@@ -2740,6 +2740,10 @@ def cmd_start(args):
         # flag is absent, so the engine's own `JobConfig.mid_plan_review`
         # default (False) applies.
         "mid_plan_review": args.mid_plan_review,
+        # PRD v0.43 A.8: forwarded like `mid_plan_review` -- omitted from
+        # job.yaml when the flag is absent, so the engine's own
+        # `JobConfig.confirm_last_cure_pass` default (False) applies.
+        "confirm_last_cure_pass": args.confirm_last_cure_pass,
         # Task 014 (PRD requirement A.1, #224): resolved by the
         # `_TEMPLATE_SCALAR_FIELDS` loop above (explicit flag > template's
         # own key > hard default `True`), so this is never `None` by the
@@ -6986,7 +6990,9 @@ def cmd_answer(args):
     and cures now, `--cure-rounds 0` archives the approach and replans the
     next (`--approaches +N` grants N approaches when none is left), and
     `--note-file` is recorded as a ruling that reaches both judges and
-    planning. Every blocking finding waived is a verdict `verified`.
+    planning. Every blocking finding waived is a verdict `verified`. On a
+    `last_cure_pass` question (`start --confirm-last-cure-pass`) an answer
+    with no `--cure-rounds` starts the one round that is left and grants none.
     """
     _require_run(args.run_id)
     body: dict = {}
@@ -10113,6 +10119,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "one review episode scoped to those requirements, "
                         "opening cure tasks from its findings through the "
                         "existing cure machinery")
+    # PRD v0.43 A.8: opt-in, same unset-stays-out-of-job.yaml shape as the
+    # flags above; `resume` has no equivalent (a start-time choice).
+    s.add_argument("--confirm-last-cure-pass", action="store_true",
+                   default=None,
+                   help="ask the operator before the last cure round (PRD "
+                        "v0.43 A.8): a review or peer-verdict-gate rejection "
+                        "at phase or final scope that would start the last "
+                        "round of the approach's shared cure allowance parks "
+                        "in awaiting_input (trigger last_cure_pass) instead; "
+                        "an answer with no cure-round count starts that "
+                        "round and grants none, as does the input timeout")
     # Task 014 (PRD requirement A.1, #224): ON by default (unlike the two
     # peer gates above) -- this flag is the disable, not the enable. Left
     # unpassed, `args.operator_input_needed_pause` stays `None` and the

@@ -302,7 +302,7 @@ non-terminal states, each with one owner:
 No other engine path parks a run, and every stop is written to `status.json`
 before the engine waits on it. `awaiting_input` carries `inputQuestion`: its
 `kind` (`findings`, `secret`, `petition_hold`, `verified_unchanged` or `dead_end`), `trigger`
-(`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `commit_secret`,
+(`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `last_cure_pass`, `commit_secret`,
 `petition_hold`, `verified_unchanged`, `dead_end`), the
 blocking findings, this approach's cure rounds used and
 allowed, `expiresAt` and `onTimeout`. The commit-secret park (`kind: secret`) has

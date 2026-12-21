@@ -525,6 +525,15 @@ class JobConfig:
     # `0` = never. The default lives in `state.DEFAULT_INPUT_TIMEOUT_MIN`
     # alone; `60` here only mirrors it for a dataclass default.
     input_timeout_min: float = 60
+    # PRD v0.43 A.8: ask the operator before the last cure round. OFF by
+    # default (nothing changes). When True, a review or peer-gate rejection at
+    # phase or final scope whose ladder step is a cure, with exactly one round
+    # left of the approach's shared allowance, parks `awaiting_input` with the
+    # trigger `last_cure_pass` instead of starting the round on its own.
+    # `ralphctl start --confirm-last-cure-pass` writes it to job.yaml. A
+    # mid-plan review and a run with `operator_input_needed_pause: false` are
+    # never intercepted.
+    confirm_last_cure_pass: bool = False
     # Task 018 (PRD requirement K, #101): the opt-in peer plan-review gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no third
     # argument) is byte-identical to today's table whenever this stays
@@ -1131,6 +1140,7 @@ class JobConfig:
                 # without reading job.yaml.
                 "operatorInputNeededPause": self.operator_input_needed_pause,
                 "inputTimeoutMin": self.input_timeout_min,
+                "confirmLastCurePass": self.confirm_last_cure_pass,
                 # Task 022 (PRD requirement K.2, #169): surfaced the same
                 # way the two peer gates above are -- an operator can see
                 # whether this run would ever run a scoped mid-plan review

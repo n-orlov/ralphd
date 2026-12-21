@@ -2080,6 +2080,17 @@ class LoopSupervisor:
             approaches=approaches, stored_waivers=self.run.waiver_entries(),
             approach=approach, max_approaches=int(self.cfg.max_approaches))
         judge = str((question or {}).get("judge") or "review")
+        if (plan.outcome == answering.OUTCOME_CURE and plan.cure_rounds == 0
+                and self._replace_cut_last_cure_pass_question(question)):
+            # PRD v0.43 A.8 item 4: an answer that grants no round, on a
+            # last-round question whose allowance was cut while it was
+            # parked, starts nothing: the spent-rounds park replaced it.
+            raise answering.AnswerRefused(
+                "the cure allowance was cut while this last-round question "
+                "was parked, so no cure round is left to start; the "
+                "question is now the ordinary spent-rounds park (answer it "
+                "with `--cure-rounds K` to add K rounds and cure, or "
+                "`--cure-rounds 0` to replan)")
         if (plan.outcome == answering.OUTCOME_VERIFIED and judge == "review"
                 and not (isinstance(question, dict)
                          and question.get("planPhase"))):
@@ -12554,15 +12565,15 @@ class LoopSupervisor:
         entry is skipped rather than crashing the rejection site that
         consults this.
 
-        This is the quantity `self.cfg.cure_pass_ceiling` bounds. A
-        per-approach comparison could not make A.2's claim true: a run
-        that replans keeps starting approaches whose own counter reads
-        `0`, so cure -> reject -> replan -> cure could run for as many
-        approaches as the run had budget for. Bounding the RUN-WIDE total
-        means the cure channel stops granting passes once the ceiling is
-        spent, whichever approach and whichever channel the next
-        rejection arrives on, and the run then takes the ordinary
-        replan/finish edges to a terminal state.
+        The bound is per approach, not run-wide (PRD v0.43 A.8): this total
+        is a count for reporting, and nothing reads it as a ceiling.
+        `self.cfg.cure_pass_ceiling` (plus an operator's top-ups) is the
+        allowance of ONE approach, drawn on by review's and the peer gate's
+        passes together (`_cure_pass_ceiling_spent`, `_cure_rounds_allowed`).
+        A run that replans starts the next approach back at the base
+        allowance, so the run-wide total can exceed the ceiling by as many
+        approaches as the run has budget for; the approach budget
+        (`max_approaches`), not this total, ends that.
         """
         status = self.run.read_status()
         total = 0
@@ -18121,7 +18132,8 @@ class LoopSupervisor:
             reviewer_escalation=self._review_reviewer_requested_operator_gate(
                 payload),
             rounds_spent=self._cure_pass_ceiling_spent(approach))
-        return decision, blocking
+        # PRD v0.43 A.8: the phase scope asks too (`confirm_last_cure_pass`).
+        return self._confirm_last_cure_pass(decision, approach), blocking
 
     def _phase_cure_candidate(self, judge: str,
                               payload: dict | None) -> list[dict] | None:
@@ -18340,22 +18352,28 @@ class LoopSupervisor:
             # a cure goes on as the worker pass that is already running
             return None if taken[:2] == ("advance", "worker") else taken
         replan_available = approach < self.cfg.max_approaches
-        text = (
-            f"Run {self.cfg.run_id} approach {approach}: the "
-            f"{judge.replace('_', ' ')} of plan phase `{pid}` (round "
-            f"{round_}) rejected the phase, and the run is parked in "
-            "awaiting_input instead of curing it (a blocking finding is "
-            "incurable, the reviewer raised the operator gate, or this "
-            "approach's cure rounds are spent). An unanswered park would "
-            + ("replan a fresh approach" if replan_available else
-               "end the run with no approach left (held as exhausted: "
-               "approaches)")
-            + "; " + self._answer_escalation_sentences())
+        last_round = decision.trigger == ladder.TRIGGER_LAST_CURE_PASS
+        if last_round:
+            text = self._last_cure_pass_text(
+                judge, approach, blocking, plan_phase=pid)
+        else:
+            text = (
+                f"Run {self.cfg.run_id} approach {approach}: the "
+                f"{judge.replace('_', ' ')} of plan phase `{pid}` (round "
+                f"{round_}) rejected the phase, and the run is parked in "
+                "awaiting_input instead of curing it (a blocking finding is "
+                "incurable, the reviewer raised the operator gate, or this "
+                "approach's cure rounds are spent). An unanswered park would "
+                + ("replan a fresh approach" if replan_available else
+                   "end the run with no approach left (held as exhausted: "
+                   "approaches)")
+                + "; " + self._answer_escalation_sentences())
         self.run.emit(
             "operator_escalation", approach=approach,
             reason=self.PHASE_GATE_PARK_REASON, planPhase=pid, findings=blocking,
             replanAvailable=replan_available, escalation=text,
-            nextStepIfUnanswered=(state.NEXT_STEP_ARCHIVE_AND_REPLAN
+            nextStepIfUnanswered=(state.NEXT_STEP_CURE_PASS if last_round
+                                  else state.NEXT_STEP_ARCHIVE_AND_REPLAN
                                   if replan_available
                                   else state.NEXT_STEP_FINISH),
             **self._escalation_preview_fields(approach, {}))
@@ -18850,6 +18868,9 @@ class LoopSupervisor:
             budget_left=True, blocking=blocking, waivers=waivers,
             incurable=not curable, reviewer_escalation=reviewer_escalation,
             rounds_spent=rounds_spent)
+        # PRD v0.43 A.8: a cure with one round left asks the operator first
+        # (`confirm_last_cure_pass`); every other step is untouched.
+        decision = self._confirm_last_cure_pass(decision, approach)
         if not review:
             self.run.update_status(gateRejectionEnding=self._gate_rejection_ending(
                 approach, decision.step == ladder.STEP_CURE))
@@ -18859,7 +18880,10 @@ class LoopSupervisor:
                     judge, approach, decision.trigger, blocking=blocking,
                     signature=signature)
             replan_available = approach < self.cfg.max_approaches
-            if review:
+            if decision.trigger == ladder.TRIGGER_LAST_CURE_PASS:
+                self._pause_and_escalate_last_cure_pass(
+                    judge, approach, findings_list)
+            elif review:
                 self._pause_and_escalate_operator_input_needed(
                     approach, findings_list, replan_available, signature,
                     cure_preview=cure_preview, trigger=decision.trigger,
@@ -19109,6 +19133,12 @@ class LoopSupervisor:
         if (opening.get("state") == AWAITING_INPUT_STATE
                 and isinstance(opening.get("inputQuestion"), dict)):
             if await self._wait_for_answer_or_expiry():
+                if self._replace_cut_last_cure_pass_question(
+                        self.run.read_status().get("inputQuestion")):
+                    # A.8 item 4: no round is left any more, so the expiry of
+                    # the last-round question is not a cure: the spent-rounds
+                    # park that replaced it runs its own timer.
+                    return await self._step_paused()
                 if phase_park:
                     return await self._carry_out_phase_input_timeout()
                 return self._carry_out_input_timeout()
@@ -19471,6 +19501,148 @@ class LoopSupervisor:
             approach = self._current_approach()
         return (self._cure_rounds_used(approach)
                 >= self._cure_rounds_allowed(approach))
+
+    # -- PRD v0.43 A.8: ask the operator before the last cure round -----------
+
+    def _last_cure_pass_due(self, approach: int) -> bool:
+        """True when `confirm_last_cure_pass` is on, the run can park for the
+        operator (`operator_input_needed_pause`), and exactly ONE round is
+        left of `approach`'s live allowance after the shared usage (review's
+        `curePasses` plus the peer gate's `gateCurePasses`). A mid-plan review
+        never asks: it does not climb the ladder."""
+        return (bool(getattr(self.cfg, "confirm_last_cure_pass", False))
+                and bool(self.cfg.operator_input_needed_pause)
+                and self._cure_rounds_allowed(approach)
+                - self._cure_rounds_used(approach) == 1)
+
+    def _confirm_last_cure_pass(self, decision: ladder.Decision,
+                                approach: int) -> ladder.Decision:
+        """A.8 item 2: the ladder's `STEP_CURE` of a review or peer-gate
+        rejection at phase or final scope becomes a park with the trigger
+        `last_cure_pass` when `_last_cure_pass_due`. Applied AFTER
+        `ladder.decide`, so a waiver, an escalation, a park the ladder already
+        makes and an exhausted budget keep their priority."""
+        if (decision.step == ladder.STEP_CURE
+                and self._last_cure_pass_due(approach)):
+            return ladder.Decision(ladder.STEP_PARK,
+                                   ladder.TRIGGER_LAST_CURE_PASS)
+        return decision
+
+    def _last_cure_pass_text(self, judge: str, approach: int,
+                             blocking: list[dict], *,
+                             plan_phase: str | None = None) -> str:
+        """The question of a `last_cure_pass` park: it names the blocking
+        findings and says this is the last cure round."""
+        used = self._cure_rounds_used(approach)
+        allowed = self._cure_rounds_allowed(approach)
+        scope = (f" of plan phase `{plan_phase}`" if plan_phase else "")
+        lines = [
+            f"Run {self.cfg.run_id} approach {approach}: the "
+            f"{judge.replace('_', ' ')}{scope} rejected the work with "
+            f"{len(blocking)} blocking finding(s) the engine would cure now. "
+            f"This is the last cure round of this approach ({used} of "
+            f"{allowed} cure rounds used). Blocking findings:"]
+        for index, finding in enumerate(blocking, start=1):
+            evidence = " ".join(str(finding.get("evidence") or "").split())
+            if len(evidence) > 300:
+                evidence = evidence[:297] + "..."
+            lines.append(f"  F{index} [{finding.get('clause')}]: {evidence}")
+        run_id = self.cfg.run_id
+        lines.append(
+            f"Answer `ralphctl answer {run_id}` to start this last round "
+            "(it grants no further round; the input timeout does the same), "
+            f"`ralphctl answer {run_id} --cure-rounds K` to add K rounds and "
+            f"cure, `ralphctl answer {run_id} --waive <fid>` to waive a "
+            f"finding, or `ralphctl answer {run_id} --cure-rounds 0` to "
+            "archive this approach and replan.")
+        return "\n".join(lines)
+
+    def _pause_and_escalate_last_cure_pass(
+            self, judge: str, approach: int, findings_list: list[dict] | None
+    ) -> None:
+        """The final-scope park of A.8 (review or peer gate): the escalation
+        text, `operator_escalation`, the `awaiting_input` park with trigger
+        `last_cure_pass`, and the park notification. The pause reason is the
+        one the judge's ordinary findings park uses, so a restart resumes into
+        the same judge."""
+        review = judge == "review"
+        reason = ("operator_input_needed" if review
+                  else "verdict_gate_operator_input_needed")
+        blocking = [f for f in (findings_list or [])
+                    if f.get("severity") == "blocking"]
+        text = self._last_cure_pass_text(judge, approach, blocking)
+        self.run.emit(
+            "operator_escalation", approach=approach, reason=reason,
+            findings=blocking,
+            replanAvailable=approach < self.cfg.max_approaches,
+            escalation=text, nextStepIfUnanswered=state.NEXT_STEP_CURE_PASS,
+            **self._escalation_preview_fields(approach, {}))
+        self._park_for_input(
+            reason=reason, judge=judge, trigger=ladder.TRIGGER_LAST_CURE_PASS,
+            blocking=blocking, approach=approach,
+            unruled_petitions=(self._review_unruled_petitions
+                               if review else None))
+        self._notify_input_event(text)
+
+    def _replace_cut_last_cure_pass_question(
+            self, question: object) -> dict | None:
+        """A.8 item 4: the allowance is checked again at an answer and at the
+        timeout. When a budget change while parked left no round, the
+        `last_cure_pass` question is replaced by the ordinary spent-rounds
+        park (trigger `cure_rounds_spent`, a fresh `parkedAt` and expiry, so
+        its own expiry takes the next-approach or exhaustion rule). Returns
+        the replacement, or `None` when the question is not a
+        `last_cure_pass` one or a round is still left."""
+        if (not isinstance(question, dict)
+                or question.get("trigger") != ladder.TRIGGER_LAST_CURE_PASS):
+            return None
+        approach = int(question.get("approach") or self._current_approach())
+        used = self._cure_rounds_used(approach)
+        allowed = self._cure_rounds_allowed(approach)
+        if allowed - used >= 1:
+            return None
+        replacement = dict(question)
+        replacement.pop("reminderSentAt", None)
+        replacement.update(
+            trigger="cure_rounds_spent", cureRoundsUsed=used,
+            cureRoundsAllowed=allowed,
+            parkedAt=state.utc_from_epoch(self._now_epoch()))
+        replacement["expiresAt"] = state.input_expires_at(
+            replacement, getattr(self.cfg, "input_timeout_min", None))
+        findings_in = [f for f in question.get("findings") or []
+                       if isinstance(f, dict)]
+        replacement["onTimeout"] = state.input_on_timeout(
+            "cure_rounds_spent", allowed - used, approach,
+            int(self.cfg.max_approaches),
+            all(f.get("curable") is True for f in findings_in))
+        self.run.update_status(inputQuestion=replacement)
+        replan_available = approach < self.cfg.max_approaches
+        text = (
+            f"Run {self.cfg.run_id} approach {approach}: the cure allowance "
+            "changed while the last-round question was parked and no cure "
+            f"round is left ({used} of {allowed} used), so the question is "
+            "now the ordinary spent-rounds park. An unanswered park would "
+            + ("replan a fresh approach" if replan_available else
+               "end the run with no approach left (held as exhausted: "
+               "approaches)")
+            + "; " + self._answer_escalation_sentences())
+        self.run.emit(
+            "operator_escalation", approach=approach,
+            reason=self.run.read_status().get("pauseReason"),
+            findings=[{"severity": f.get("severity", "blocking"),
+                       "clause": f.get("clause"), "evidence": f.get("text"),
+                       "curable": f.get("curable")} for f in findings_in],
+            replanAvailable=replan_available, escalation=text,
+            nextStepIfUnanswered=(state.NEXT_STEP_ARCHIVE_AND_REPLAN
+                                  if replan_available
+                                  else state.NEXT_STEP_FINISH),
+            **({"planPhase": question["planPhase"]}
+               if question.get("planPhase") else {}),
+            **self._escalation_preview_fields(approach, {}))
+        self.run.emit("input.parked", **{k: v for k, v in replacement.items()
+                                         if k != "parkedAt"})
+        self._notify_input_event(text)
+        return replacement
 
     def _review_rejection_curable_findings(self, approach: int) -> bool:
         """Cure task cure-01-05 (PRD v0.27 requirement C.4, DoD 3): the

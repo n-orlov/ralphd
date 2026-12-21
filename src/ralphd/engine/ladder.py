@@ -13,7 +13,10 @@ this order and the first match wins:
    (or the rejection carries no structured findings to cure), the reviewer set
    `raise_operator_gate`, or the current approach's cure rounds are spent;
 5. otherwise a cure: insert the cure tasks, count one round against the
-   current approach, go to the worker.
+   current approach, go to the worker. With `confirm_last_cure_pass` on, a
+   cure at phase or final scope with exactly one round left of the shared
+   allowance first parks (`TRIGGER_LAST_CURE_PASS`); `decide` itself never
+   names that park.
 
 `decide` is the pure half: it takes the facts and names the step, so the two
 judges cannot disagree about the order. `LoopSupervisor._run_rejection_ladder`
@@ -37,6 +40,11 @@ JUDGES = (JUDGE_REVIEW, JUDGE_VERDICT_GATE)
 TRIGGER_INCURABLE = "incurable"
 TRIGGER_REVIEWER_ESCALATION = "reviewer_escalation"
 TRIGGER_CURE_ROUNDS_SPENT = "cure_rounds_spent"
+# PRD v0.43 A.8: the park a would-be cure takes under `confirm_last_cure_pass`
+# when exactly one round of the shared allowance is left. Never returned by
+# `decide`: `LoopSupervisor` turns a `STEP_CURE` into this park AFTER the
+# ladder's own steps have run, so every priority above stays what it was.
+TRIGGER_LAST_CURE_PASS = "last_cure_pass"
 
 
 @dataclass(frozen=True)

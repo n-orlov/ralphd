@@ -393,6 +393,7 @@
     "tests/component/engine/test_compat_038_run_dirs.py": 2.69,
     "tests/component/engine/test_config_effective.py": 8.41,
     "tests/component/engine/test_config_overlay.py": 13.23,
+    "tests/component/engine/test_confirm_last_cure_pass.py": 3.0,
     "tests/component/engine/test_contract_enforcement.py": 0.29,
     "tests/component/engine/test_contract_events.py": 3.8,
     "tests/component/engine/test_contract_ladder.py": 22.95,
@@ -1664,12 +1665,13 @@
     {
      "id": "component-02",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_exited_container_dangling.py",
       "tests/component/distributed/test_l2_images.py",
       "tests/component/docs/test_host_dependencies.py",
       "tests/component/docs/test_shard_plan.py",
+      "tests/component/engine/test_confirm_last_cure_pass.py",
       "tests/component/engine/test_creds_prompt.py",
       "tests/component/engine/test_escalation_cure_advice_matches_edge.py",
       "tests/component/engine/test_escalation_delivery.py",

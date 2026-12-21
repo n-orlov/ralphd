@@ -18,6 +18,11 @@ The outcomes, in order (C.3):
    `--cure-rounds K>=1` and `--approaches +N`;
 5. `K >= 1` with an accepted finding that is `curable: false` -> refused:
    cure rounds cannot fix it. Waive it, or take `K = 0`.
+
+On a `last_cure_pass` question (v0.43 A.8) an answer that gives no number of
+rounds and no `--approaches` is a `cure` of the one round the allowance has
+left: `cure_rounds` is 0, so it grants none. An answer that gives a number
+keeps the meanings above.
 """
 
 from __future__ import annotations
@@ -111,10 +116,14 @@ def plan_answer(
             f"finding {', '.join(both)} is named in both --waive and "
             "--accept", 422)
     granted = _count(approaches, "approaches", 0) or 0
+    # v0.43 A.8: on the last-round confirmation an answer with no number of
+    # rounds starts that one round and grants none.
+    no_number = (cure_rounds is None and not granted
+                 and question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS)
     # `--approaches +N` alone means "no more cure rounds, grant N approaches
     # and replan"; K defaults to 1 only when nothing grants an approach.
     rounds = _count(cure_rounds, "cure rounds",
-                    0 if granted else DEFAULT_CURE_ROUNDS)
+                    0 if granted or no_number else DEFAULT_CURE_ROUNDS)
 
     already = ladder.waived_clause_keys(stored_waivers or [])
     waived = [f for f in findings
@@ -132,7 +141,7 @@ def plan_answer(
             "--approaches grants approaches for `--cure-rounds 0` (the next "
             "approach); with --cure-rounds K>=1 the run cures this approach "
             "and no approach is added", 422)
-    if rounds >= 1:
+    if rounds >= 1 or no_number:
         stuck = [str(f.get("id")) for f in accepted
                  if f.get("curable") is not True]
         if stuck:

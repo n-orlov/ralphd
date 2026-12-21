@@ -3099,9 +3099,13 @@ function renderParkedPanel(box, runId, pq) {
   const noApproachLeft = Number.isFinite(approachNo) && Number.isFinite(approachMax)
     ? approachNo >= approachMax
     : pq.replanAvailable === false;
-  const cureRoundsInput = h("input", {
-    type: "number", id: "parked-cure-rounds", min: "1", value: "1", size: "3",
-  });
+  // v0.43 A.8: on a `last_cure_pass` question the cure action sends NO number
+  // of rounds (the engine then starts the one round left and grants none); a
+  // number typed here is sent and keeps its ordinary meaning (add K rounds).
+  const lastCurePass = iqNow.trigger === "last_cure_pass";
+  const cureRoundsInput = h("input", Object.assign({
+    type: "number", id: "parked-cure-rounds", min: "1", size: "3",
+  }, lastCurePass ? { value: "", placeholder: "none" } : { value: "1" }));
   const addApproachesInput = h("input", {
     type: "number", id: "parked-add-approaches", min: "1", value: "1", size: "3",
   });
@@ -3140,12 +3144,16 @@ function renderParkedPanel(box, runId, pq) {
   const roundsValue = () => {
     const el = document.getElementById("parked-cure-rounds");
     const n = el ? parseInt(el.value, 10) : 1;
-    return Number.isFinite(n) ? n : 1;
+    if (!Number.isFinite(n)) return lastCurePass ? null : 1;
+    return n;
   };
   const submitAnswerBtn = h("button", {
     type: "button", id: "parked-submit-answer",
-    onclick: () => sendAnswer({ cureRounds: roundsValue() }),
-  }, ["Answer: cure now"]);
+    onclick: () => {
+      const n = roundsValue();
+      return sendAnswer(n === null ? {} : { cureRounds: n });
+    },
+  }, [lastCurePass ? "Answer: start the last cure round" : "Answer: cure now"]);
   const nextApproachAttrs = {
     type: "button", id: "parked-next-approach",
     onclick: () => sendAnswer({ cureRounds: 0 }),
@@ -3195,10 +3203,17 @@ function renderParkedPanel(box, runId, pq) {
             h("label", {}, ["cure rounds: ", cureRoundsInput]),
             submitAnswerBtn,
             h("p", { class: "muted parked-action-effect" }, [
-              "effect: adds this many cure rounds to this approach and cures " +
-              "the accepted findings now; every finding ticked 'waive' is " +
-              "waived (stored against its clause); every other finding is " +
-              "accepted. Every finding waived passes the verdict instead.",
+              lastCurePass
+                ? "effect: starts the last cure round now from the allowance " +
+                  "that is left and grants no further round (leave cure " +
+                  "rounds empty); a number adds that many rounds first. " +
+                  "Every finding ticked 'waive' is waived (stored against " +
+                  "its clause); every other finding is accepted. Every " +
+                  "finding waived passes the verdict instead."
+                : "effect: adds this many cure rounds to this approach and cures " +
+                  "the accepted findings now; every finding ticked 'waive' is " +
+                  "waived (stored against its clause); every other finding is " +
+                  "accepted. Every finding waived passes the verdict instead.",
             ]),
           ]),
           h("div", { class: "parked-action" }, [
