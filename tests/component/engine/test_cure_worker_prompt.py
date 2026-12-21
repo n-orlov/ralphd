@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import state
 from tests.conftest import supervisor_factory
 
@@ -398,3 +400,82 @@ def test_a_replacement_of_a_later_pass_resolves_through_history_to_the_root(
         assert "pass-2 probe: 0b01 still lexes" in prompt
     assert ("- **successCriteria**: binary literals starting 0b reject"
             in worker)
+
+
+# -- v0.43 A.4: an amend ruling over a root cure's `cured_when` ---------------
+
+RULED = "every numeric literal token rejects a leading zero in decimal only"
+HISTORICAL = "(HISTORICAL, no longer the rule"
+
+
+@pytest.fixture
+def config_dir(tmp_path, monkeypatch):
+    from ralphd.engine import loop as loop_mod
+    cfg = Path(tmp_path) / "config"
+    cfg.mkdir()
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cfg)
+    return cfg
+
+
+def _ruling(config_dir, text, *, waive=False, task="cure-01-01", approach=1):
+    return state.write_amendment(config_dir, task, text, waive=waive,
+                                 approach=approach)
+
+
+def _root(sup) -> dict:
+    return next(t for t in sup.run.read_tasks()["tasks"]
+                if t["id"] == "cure-01-01")
+
+
+def test_prompts_for_an_amended_root_cure_present_the_original_as_historical(
+        tmp_path, config_dir):
+    name = _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path)
+
+    for prompt in _built(sup, _root(sup)):
+        assert HISTORICAL in prompt and name in prompt
+        original = prompt.index(f"{HISTORICAL}")
+        assert ROOT_CURED_WHEN in prompt[original:original + 400]
+        rule = prompt.index("the rule now")
+        assert RULED in prompt[rule:rule + 200]
+
+
+def test_prompts_for_a_waived_root_cure_present_the_original_and_no_rule(
+        tmp_path, config_dir):
+    name = _ruling(config_dir, "not an obligation after all", waive=True)
+    sup = _cure_run(tmp_path)
+
+    for prompt in _built(sup, _root(sup)):
+        assert HISTORICAL in prompt and name in prompt
+        assert ROOT_CURED_WHEN in prompt
+        rule = prompt.index("the rule now")
+        assert "none -- the operator waived" in prompt[rule:rule + 120]
+        assert "not an obligation after all" not in prompt
+
+
+def test_prompts_for_a_replacement_of_an_amended_cure_present_the_ruling_as_the_rule(
+        tmp_path, config_dir):
+    _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    replacement = next(t for t in sup.run.read_tasks()["tasks"]
+                       if t["id"] == "002")
+
+    for prompt in _built(sup, replacement):
+        assert HISTORICAL in prompt and "`cure-01-01`" in prompt
+        assert "the rule now" in prompt and RULED in prompt
+        # the lineage no longer offers the original as the root's rule
+        assert f"- **root `cured_when`**: {ROOT_CURED_WHEN}" not in prompt
+
+
+def test_prompts_for_a_cure_with_no_ruling_have_no_historical_marker(
+        tmp_path, config_dir):
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    replacement = next(t for t in sup.run.read_tasks()["tasks"]
+                       if t["id"] == "002")
+
+    for task in (_root(sup), replacement):
+        for prompt in _built(sup, task):
+            assert "HISTORICAL" not in prompt
+            assert "the rule now" not in prompt
+    worker, _ = _built(sup, replacement)
+    assert f"- **root `cured_when`**: {ROOT_CURED_WHEN}" in worker

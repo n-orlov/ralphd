@@ -6260,6 +6260,135 @@ def review_cure_root_id(tasks: list, task: dict,
     return root_cure_task_id(tasks, tid, current_pass_ids)
 
 
+# PRD v0.43 A.4: a task that supersedes a review cure carries that cure's
+# `cured_when`; the event names both tasks once the edit is accepted.
+CURE_CRITERIA_CARRIED_EVENT = "cure.criteria_carried"
+
+
+def cure_root_cured_when(run_root: Path, tasks: list,
+                         root_id: str) -> str | None:
+    """PRD v0.43 A.4: the `cured_when` of the root cure task `root_id` as the
+    cure pass recorded it (`cure-lineage.json`), else the root task's own
+    criteria when it carries one, else `None` (unknown). What
+    `LoopSupervisor._cure_replacement_lineage` has always rendered, shared
+    so the carry and the prompts read one value."""
+    cured_when = None
+    for p in read_cure_lineage(run_root)["passes"]:
+        payload = (p.get("findings") or {}).get(root_id) \
+            if isinstance(p, dict) else None
+        if isinstance(payload, dict):
+            cured_when = payload.get("curedWhen") or cured_when
+    if isinstance(cured_when, str) and cured_when.strip():
+        return cured_when
+    root = next((t for t in tasks if isinstance(t, dict)
+                 and t.get("id") == root_id), None)
+    crit = root.get("successCriteria") if isinstance(root, dict) else None
+    if (isinstance(crit, str) and crit.strip()
+            and crit != CURE_CRITERIA_WITHOUT_CURED_WHEN):
+        return crit
+    return None
+
+
+def cure_ruling_for(task_id: str, amendments: list | None, approach,
+                    applied_reopens=()) -> dict | None:
+    """PRD v0.43 A.4: the LATEST operator ruling that replaced or waived the
+    criteria of `task_id` -- a `replace` or `waive` entry, or a `reopen` one
+    the engine applied -- recorded in `approach` (an entry stamped with
+    another approach never counts; an unstamped one is read as this
+    approach). `None` when there is none."""
+    applied = set(applied_reopens)
+    chosen = None
+    for entry in amendments or []:
+        if str(entry.get("taskId")) != str(task_id):
+            continue
+        mode = entry.get("mode")
+        if mode == AMENDMENT_MODE_REOPEN:
+            if str(entry.get("file")) not in applied:
+                continue
+        elif mode not in (AMENDMENT_MODE_REPLACE, AMENDMENT_MODE_WAIVE):
+            continue
+        if entry.get("approach") is not None and entry["approach"] != approach:
+            continue
+        chosen = entry
+    return chosen
+
+
+def effective_cure_criteria(run_root: Path, tasks: list, task_id: str, *,
+                            amendments: list | None, approach,
+                            applied_reopens=(), current_pass_ids=None
+                            ) -> dict | None:
+    """PRD v0.43 A.4: the rule a cure (`is_review_cure`) `task_id` is held to,
+    or `None` when `task_id` is no cure. Walks the replacement chain from
+    `task_id` up to its root cure (`review_cure_lineage_ids`, so two hops are
+    followed) and takes the NEAREST operator ruling on it (`cure_ruling_for`);
+    with none, the rule is the root's own `cured_when`.
+
+    Returns `{"rootId", "original", "ruling", "rule", "waived"}`: `original`
+    is the root's `cured_when` (`None` when unknown), `ruling` the entry or
+    `None`, `rule` the text to hold the work to (`None` for a waived
+    obligation or an unknown `cured_when`), `waived` true for a `waive`
+    ruling."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    task = by_id.get(task_id)
+    if task is None or not is_review_cure(tasks, task, current_pass_ids):
+        return None
+    path = review_cure_lineage_ids(tasks, task_id, current_pass_ids)
+    root_id = path[-1]
+    original = cure_root_cured_when(run_root, tasks, root_id)
+    ruling = None
+    for tid in path:
+        ruling = cure_ruling_for(tid, amendments, approach, applied_reopens)
+        if ruling is not None:
+            break
+    if ruling is None:
+        return {"rootId": root_id, "original": original, "ruling": None,
+                "rule": original, "waived": False}
+    waived = ruling.get("mode") == AMENDMENT_MODE_WAIVE
+    text = str(ruling.get("text") or "").strip()
+    return {"rootId": root_id, "original": original, "ruling": ruling,
+            "rule": None if waived or not text else text, "waived": waived}
+
+
+def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
+                        amendments: list | None, approach,
+                        applied_reopens=(), current_pass_ids=None
+                        ) -> list[dict]:
+    """PRD v0.43 A.4: when the inserted `task` supersedes an `is_review_cure`
+    task, append the cure's effective rule (`effective_cure_criteria`: the
+    operator ruling's version along the replacement chain, the root's
+    `cured_when` otherwise, nothing for a waived cure) to its
+    `successCriteria` IN PLACE, unless that text is already verbatim in it.
+    Returns one `{"taskId", "supersedes", "rootId", "clause", "ruling"}` per
+    clause appended (the data of the `cure.criteria_carried` events the
+    caller emits once the insert is accepted), `[]` when nothing was."""
+    carried: list[dict] = []
+    superseded = task.get("supersedes")
+    criteria = task.get("successCriteria")
+    if not isinstance(superseded, list) or not isinstance(criteria, str):
+        return carried
+    for sid in superseded:
+        if not isinstance(sid, str):
+            continue
+        eff = effective_cure_criteria(
+            run_root, tasks, sid, amendments=amendments, approach=approach,
+            applied_reopens=applied_reopens, current_pass_ids=current_pass_ids)
+        if eff is None or not eff["rule"]:
+            continue
+        clause = eff["rule"].strip()
+        if clause in criteria:
+            continue
+        base = criteria.rstrip()
+        sep = " " if base[-1:] in (".", "!", "?", ";") else "; "
+        criteria = f"{base}{sep}{clause}" if base else clause
+        carried.append({
+            "taskId": task.get("id"), "supersedes": sid,
+            "rootId": eff["rootId"], "clause": clause,
+            "ruling": (eff["ruling"] or {}).get("file")})
+    if carried:
+        task["successCriteria"] = criteria
+    return carried
+
+
 # A cure task built from a finding that carries no `cured_when` (a
 # hand-built fixture, or a finding recorded before `cured_when` existed)
 # still needs a non-empty criterion. It is this fixed sentence, never text

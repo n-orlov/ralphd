@@ -564,6 +564,15 @@ class SteerToolBroker:
     # "steer" for the steer hat (unchanged default), "worker" for the
     # worker hat's own narrower broker.
     source: str = "steer"
+    # PRD v0.43 A.4: the steer hat's broker carries a superseded review
+    # cure's `cured_when` onto a `task-insert` before it is applied.
+    # `LoopSupervisor` passes a callable that normalises the task dict in
+    # place and returns one record per clause appended; the broker emits
+    # `cure.criteria_carried` for each only once the insert landed. `None`
+    # (every other broker, the resolver's staged one included -- a resolver
+    # batch is normalised once, as a whole, before it reaches the broker)
+    # carries nothing.
+    carry_cure_criteria: "Callable[[dict], list[dict]] | None" = None
 
     def wired_tools(self) -> dict[str, dict]:
         """This broker's own tool set -- `STEER_WIRED_TOOLS` unless `tools`
@@ -634,8 +643,15 @@ class SteerToolBroker:
                 if not isinstance(task, dict) or not task.get("id"):
                     return {"ok": False, "detail": None,
                             "error": 'task-insert needs {"task": {"id": ...}}'}
+                carried = (self.carry_cure_criteria(task)
+                           if self.carry_cure_criteria is not None else [])
                 result = state_module.STEER_HAT_TOOLS["task-insert"](
                     self.run, task)
+                if result.get("inserted"):
+                    for record in carried:
+                        self.run.emit(
+                            state_module.CURE_CRITERIA_CARRIED_EVENT,
+                            source=self.source, **record)
                 return {"ok": bool(result.get("inserted")), "detail": result,
                         "error": result.get("reason")}
             if tool == "task-update":

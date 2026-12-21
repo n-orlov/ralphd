@@ -543,6 +543,9 @@ class LoopSupervisor:
         # `_dispatch_dead_end_resolver`).
         self._stagnation_episode = 0
         self._stagnation_resolved_episodes: set[tuple] = set()
+        # PRD v0.43 A.4: `cure.criteria_carried` records a resolver edit's
+        # normalisation produced, with the task dict they were appended to, until accepted.
+        self._resolver_carried: list[tuple[dict, list[dict]]] = []
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -7442,7 +7445,8 @@ class LoopSupervisor:
         broker = hat_tools.SteerToolBroker(
             self.run, vigilant=bool(self.cfg.vigilant),
             steering=tuple(p.name for p in self.run.pending_steering()),
-            notifier_url=self.cfg.notifier_url)
+            notifier_url=self.cfg.notifier_url,
+            carry_cure_criteria=self._carry_cure_criteria)
         broker.place()
         self._steer_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
@@ -9908,6 +9912,13 @@ class LoopSupervisor:
                     "CAUSE `cured_when` names, not just whatever narrow "
                     "symptom the finding's own examples happened to hit."
                     "\n\n")
+                ruling = self._cure_ruling(cure_tasks, task)
+                if ruling is not None:
+                    block += (
+                        "An operator ruling bears on that `cured_when` "
+                        "(PRD v0.43 A.4); the rule is the ruling's, not "
+                        "the original:\n\n"
+                        + self._cure_ruling_text(ruling) + "\n")
             block += (
                 "Before you report complete: write and pass at least two "
                 "cases of the SAME rule that the finding did not list, "
@@ -20711,19 +20722,8 @@ class LoopSupervisor:
             str(task.get("id")), current)
         root_id = lineage[-1]
         by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
-        cured_when = None
-        for p in state.read_cure_lineage(self.run.root)["passes"]:
-            payload = (p.get("findings") or {}).get(root_id) \
-                if isinstance(p, dict) else None
-            if isinstance(payload, dict):
-                cured_when = payload.get("curedWhen") or cured_when
-        root = by_id.get(root_id)
-        if not (isinstance(cured_when, str) and cured_when.strip()):
-            crit = root.get("successCriteria") if isinstance(root, dict) else None
-            cured_when = (
-                crit if isinstance(crit, str) and crit.strip()
-                and crit != state.CURE_CRITERIA_WITHOUT_CURED_WHEN
-                else "unknown")
+        cured_when = state.cure_root_cured_when(
+            self.run.root, tasks, root_id) or "unknown"
         events = state.read_events(self.run.root,
                                    types=(resolver_mod.REJECTED_EVENT,))
         # every task on the lineage after this one -- replacements, the
@@ -20741,14 +20741,59 @@ class LoopSupervisor:
                                 "attempt": r.get("attempt"),
                                 "reason": str(r.get("reason") or "")[:800]})
         return {"rootId": root_id, "curedWhen": cured_when,
-                "history": history}
+                "history": history,
+                "ruling": self._cure_ruling(tasks, task)}
+
+    def _cure_ruling(self, tasks: list, task: dict) -> dict | None:
+        """PRD v0.43 A.4: the operator ruling that replaced or waived the
+        `cured_when` of the cure `task` descends from, as `{"file", "mode",
+        "original", "rule", "waived"}` -- `original` the root's `cured_when`
+        (now historical), `rule` the ruling's text (`None` when waived) --
+        or `None` when no ruling bears on it (or `task` is no cure)."""
+        tasks = (tasks if any(isinstance(t, dict)
+                              and t.get("id") == task.get("id")
+                              for t in tasks) else [*tasks, task])
+        eff = state.effective_cure_criteria(
+            self.run.root, tasks, str(task.get("id")),
+            **self._cure_criteria_kwargs())
+        if eff is None or eff["ruling"] is None:
+            return None
+        return {"file": eff["ruling"].get("file"),
+                "mode": eff["ruling"].get("mode"),
+                "original": eff["original"] or "unknown",
+                "rule": eff["rule"], "waived": eff["waived"]}
+
+    @staticmethod
+    def _cure_ruling_text(ruling: dict) -> str:
+        """The lines that present a root cure's original `cured_when` as
+        HISTORICAL and the operator ruling's version (or none, when waived)
+        as the rule, for a worker or verify prompt."""
+        lines = [
+            f"- **original root `cured_when` (HISTORICAL, no longer the "
+            f"rule -- operator ruling `{ruling['file']}` "
+            f"(mode {ruling['mode']}) replaced it)**: "
+            f"{ruling['original']}\n"]
+        if ruling["waived"]:
+            lines.append(
+                "- **the rule now**: none -- the operator waived this "
+                "cure's `cured_when`; hold the work to the criteria above "
+                "and to nothing the historical text adds\n")
+        else:
+            lines.append(
+                f"- **the rule now** (the ruling's version): "
+                f"{ruling['rule']}\n")
+        return "".join(lines)
 
     @staticmethod
     def _cure_replacement_lineage_text(lineage: dict) -> str:
         """The lines `_cure_replacement_lineage` renders into a worker or
         verify prompt: root id, `cured_when`, probe history."""
-        lines = [f"- **root cure task**: `{lineage['rootId']}`\n",
-                 f"- **root `cured_when`**: {lineage['curedWhen']}\n"]
+        ruling = lineage.get("ruling")
+        lines = [f"- **root cure task**: `{lineage['rootId']}`\n"]
+        if ruling is None:
+            lines.append(f"- **root `cured_when`**: {lineage['curedWhen']}\n")
+        else:
+            lines.append(LoopSupervisor._cure_ruling_text(ruling))
         if lineage["history"]:
             lines.append("- **probe history** (recorded verify rejections):\n")
             for h in lineage["history"]:
@@ -21387,6 +21432,10 @@ class LoopSupervisor:
             return shape
         edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
         if isinstance(edit, dict):
+            # PRD v0.43 A.4: normalise first, in place, so the lint and the
+            # amendment-backing check below (and the application later) all
+            # see the same edit.
+            self._normalize_resolver_edit(edit)
             errors = resolver_mod.lint_plan_edit(
                 edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
             if errors:
@@ -21456,6 +21505,7 @@ class LoopSupervisor:
         dead end follows its fallback. A spent budget escalates without
         dispatching the hat."""
         ids = sorted(str(t) for t in task_ids)
+        self._resolver_carried = []
         if self._resolver_budget_spent(ids):
             await self._escalate_dead_end(kind, ids, "budget")
             return None
@@ -21509,6 +21559,9 @@ class LoopSupervisor:
         the usual `task` events and `dead_end.resolved`. The edit is linted
         again against the plan as it stands now; a refusal at this point is
         a contract break and writes nothing."""
+        # PRD v0.43 A.4: idempotent -- the contract check already normalised
+        # this edit; what it carried is read from `_resolver_carried`.
+        self._normalize_resolver_edit(plan_edit)
         doc, summary, events, errors = resolver_mod.apply_through_steer(
             self.run, plan_edit, vigilant=bool(self.cfg.vigilant))
         if errors:
@@ -21527,6 +21580,9 @@ class LoopSupervisor:
         for event_type, fields in events:
             self.run.emit(event_type, **fields)
         self._emit_task_changes()
+        for record in self._take_resolver_carried(plan_edit, summary["inserted"]):
+            self.run.emit(state.CURE_CRITERIA_CARRIED_EVENT,
+                          source=resolver_mod.ORIGIN, **record)
         self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
                       action=transitions.RESOLVER_ACTION_PLAN_EDIT,
                       taskIds=list(ids), approach=self._approach,
@@ -21536,6 +21592,56 @@ class LoopSupervisor:
                          if plan_edit.get("reason") else {}),
                       **({"amendments": backed} if backed else {}))
         return "edited"
+
+    def _cure_criteria_kwargs(self) -> dict:
+        """What `state.carry_cure_criteria` reads beside the plan: the
+        operator's rulings (`CONFIG_DIR`'s amendments), this approach, the
+        `--reopen` rulings the engine applied and the current cure pass."""
+        return {"amendments": state.amendment_entries(CONFIG_DIR),
+                "approach": self._approach,
+                "applied_reopens": state.reopen_applied_files(self.run.root),
+                "current_pass_ids": self._current_pass_cure_ids()}
+
+    def _carry_cure_criteria(self, task: dict) -> list[dict]:
+        """PRD v0.43 A.4: append the effective `cured_when` of every review
+        cure `task` supersedes to its `successCriteria`, in place
+        (`state.carry_cure_criteria`); returns the records the caller emits
+        as `cure.criteria_carried` once the insert is accepted. Writes
+        nothing itself."""
+        tasks = self.run.read_tasks().get("tasks") or []
+        return state.carry_cure_criteria(
+            self.run.root, tasks, task, **self._cure_criteria_kwargs())
+
+    def _normalize_resolver_edit(self, plan_edit: dict) -> None:
+        """PRD v0.43 A.4: `_carry_cure_criteria` for every `task-insert` of a
+        resolver `plan_edit`, in place. What it appended is remembered with
+        the very task dict it was appended to (`_resolver_carried`), so a
+        second, idempotent call over the same edit appends nothing and
+        forgets nothing, and a refused attempt's records never reach a later
+        payload (`_take_resolver_carried`)."""
+        for op in plan_edit.get("operations") or []:
+            if not (isinstance(op, dict) and op.get("op") == "task-insert"
+                    and isinstance(op.get("task"), dict)):
+                continue
+            records = self._carry_cure_criteria(op["task"])
+            if records:
+                self._resolver_carried.append((op["task"], records))
+
+    def _take_resolver_carried(self, plan_edit: dict,
+                               inserted: list[str]) -> list[dict]:
+        """The records `_normalize_resolver_edit` kept for the inserts of
+        the accepted `plan_edit`; the whole memory is dropped either way (a
+        refused edit emits nothing)."""
+        carried, self._resolver_carried = self._resolver_carried, []
+        tasks = [op["task"] for op in plan_edit.get("operations") or []
+                 if isinstance(op, dict) and op.get("op") == "task-insert"
+                 and isinstance(op.get("task"), dict)
+                 and str(op["task"].get("id")) in set(map(str, inserted))]
+        out: list[dict] = []
+        for task, records in carried:
+            if any(task is t for t in tasks):
+                out.extend(records)
+        return out
 
     async def _resolver_petition(self, kind: str, ids: list[str],
                                  body: dict) -> str | None:
@@ -24560,6 +24666,13 @@ class LoopSupervisor:
                     "**successCriteria** above IS the finding's own "
                     "`cured_when` -- the broken RULE review named, not a "
                     "checklist of the finding's own probe cases.\n\n")
+                ruling = self._cure_ruling(cure_tasks, task)
+                if ruling is not None:
+                    extra += (
+                        "An operator ruling bears on that `cured_when` "
+                        "(PRD v0.43 A.4); the rule is the ruling's, not "
+                        "the original:\n\n"
+                        + self._cure_ruling_text(ruling) + "\n")
             extra += (
                 "Before you validate: try at least one case of the SAME "
                 "rule that is NOT taken from the finding's own evidence and "
