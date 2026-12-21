@@ -23674,8 +23674,11 @@ class LoopSupervisor:
         state -- `transitions.TABLE`/`table_for` are untouched by this
         method, exactly as they are by the petition-adjudication episode.
         `self.cfg.mid_plan_review` is OFF by default (PRD's own "no
-        existing job's cost changes"), so this is a no-op the moment it is
-        called on a run that never opted in -- the FIRST line below.
+        existing job's cost changes"), so on a run that never opted in this
+        dispatches nothing -- the flag check below. Only the PRD v0.43 A.5
+        phased-plan check runs ahead of it, and it dispatches nothing
+        either: it emits `mid_plan_review.suppressed_phased` once per
+        approach, flag on or off.
 
         Deduped per approach via `_mid_plan_review_done_for_approach`/
         `_record_mid_plan_review_done`, disk-backed so a resumed process
@@ -23689,6 +23692,14 @@ class LoopSupervisor:
         that the marker lands at dispatch) false across exactly that
         interruption.
         """
+        # PRD v0.43 A.5: a phased plan has no mid-plan review whatever
+        # `mid_plan_review` says, and the engine says so once per approach
+        # (once across a restart) -- checked before the opt-in flag, so a
+        # phased approach emits its one `mid_plan_review.suppressed_phased`
+        # with the flag on or off. Emitting dispatches no iteration.
+        if state.plan_phase_ids(self.run.read_tasks()):
+            self._emit_mid_plan_review_suppressed_phased(self._approach)
+            return
         if not self.cfg.mid_plan_review:
             return
         if not self.budget_left():
@@ -23712,9 +23723,6 @@ class LoopSupervisor:
         if self._mid_plan_review_done_for_approach(approach):
             return
         tasks_doc = self.run.read_tasks()
-        if state.plan_phase_ids(tasks_doc):
-            self._emit_mid_plan_review_suppressed_phased(approach)
-            return
         if not self._mid_plan_review_due(tasks_doc):
             return
         validated_tasks = self._mid_plan_review_validated_tasks(tasks_doc)

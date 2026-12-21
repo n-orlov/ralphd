@@ -117,3 +117,22 @@ def test_a_restart_emits_no_second_suppression_event(tmp_path):
     asyncio.run(again._maybe_run_mid_plan_review_episode())
     events = _events(sup, "mid_plan_review.suppressed_phased")
     assert [e["approach"] for e in events] == [1, 2]
+
+
+def test_a_phased_plan_with_mid_plan_review_off_still_emits_one_suppression_event(tmp_path):
+    sup, final, review = _run(tmp_path, phased=True, mid_plan_review=False)
+    assert final == "succeeded", sup.run.read_status()
+    assert "phase" in review.kinds
+    assert "mid-plan" not in review.kinds
+    assert sup.run.read_status().get("midPlanReviewEpisodes") is None
+    events = _events(sup, "mid_plan_review.suppressed_phased")
+    assert [e["approach"] for e in events] == [1]
+    assert sup.run.read_status().get("midPlanReviewSuppressedPhased") == {"1": True}
+
+
+def test_an_unphased_plan_with_mid_plan_review_off_emits_no_suppression_event(tmp_path):
+    sup, final, review = _run(tmp_path, phased=False, mid_plan_review=False)
+    assert final == "succeeded", sup.run.read_status()
+    assert "mid-plan" not in review.kinds
+    assert _events(sup, "mid_plan_review.suppressed_phased") == []
+    assert sup.run.read_status().get("midPlanReviewSuppressedPhased") is None
