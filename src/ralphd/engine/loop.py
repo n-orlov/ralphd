@@ -13791,7 +13791,19 @@ class LoopSupervisor:
                 continue
             # PRD v0.37 requirement B.5: a due phase before the last is
             # reviewed at the top of the pass, before a task is selected.
+            # PRD v0.43 A.3: never past a pre-review gate record that has
+            # not ended -- the phase review is that pass's confirmation. A
+            # due phase whose pass still has a cure that can move (a fresh
+            # validation-exhausted one waits for the dead-end handling
+            # below: a replacement is a surviving task the gate waits for)
+            # is held; otherwise nothing of the pass can move any more and
+            # the gate runs now (forced), then the phase review.
             due_phase = self._due_phase_for_review()
+            if due_phase is not None and self._pre_review_gate_holding():
+                if self._pre_review_gate_cures_can_move():
+                    due_phase = None
+                elif await self._run_pre_review_gate_if_due(force=True):
+                    continue
             if due_phase is not None:
                 outcome = await self._run_phase_review(due_phase)
                 if outcome is not None:
@@ -13822,10 +13834,32 @@ class LoopSupervisor:
             # read as "progress" for the stagnation counter just because
             # the claim moved.
             settled_petitioned = self._settled_petitioned_ids(tasks_before)
+            # PRD v0.43 A.3: an open pre-review gate record keeps what its
+            # pass reopened (a sweep, a retake, an evidence record) and
+            # every sweep out of selection until the episode ends. The
+            # scheduler sees a held task under a status no step selects and
+            # no dependency accepts, so the rest of the plan reads as before.
+            gate_held = self._pre_review_gate_held(
+                tasks_before.get("tasks", []))
+            sched_tasks = [
+                ({**t, "status": "held-by-pre-review-gate"}
+                 if isinstance(t, dict) and str(t.get("id")) in gate_held
+                 else t)
+                for t in tasks_before.get("tasks", [])]
             selected = scheduler.select_next_task(
-                tasks_before.get("tasks", []),
+                sched_tasks,
                 phases=tasks_before.get("phases"),
                 settled=settled_petitioned)
+            if (selected is None and gate_held
+                    and not self._pre_review_gate_cures_can_move()
+                    and scheduler.select_next_task(
+                        tasks_before.get("tasks", []),
+                        phases=tasks_before.get("phases"),
+                        settled=settled_petitioned) is not None
+                    and await self._run_pre_review_gate_if_due(force=True)):
+                # only held work is left to select and the pass's cures
+                # can move no further, so the gate runs now and releases it.
+                continue
             # Task 002 (#278 B.1/B.4/B.7): the router is asked for the
             # pending-step pick, and ONLY the pending-step pick -- never
             # the validation-failed or in-progress steps just above
@@ -13844,7 +13878,7 @@ class LoopSupervisor:
                     and selected.get("status", "pending") == "pending"
                     and self.cfg.route_task_selection):
                 pending_candidates = scheduler.pending_candidates(
-                    tasks_before.get("tasks", []),
+                    sched_tasks,
                     phases=tasks_before.get("phases"),
                     settled=settled_petitioned)
                 if len(pending_candidates) >= 2:
@@ -15890,8 +15924,10 @@ class LoopSupervisor:
         if await self._leave_for_unreachable(self.run.read_tasks()):
             return ("advance", "worker", "no_verdict_yet")
         # PRD v0.43 A.3: no exit reaches a confirmation review (or a phase
-        # review) past a gate that is due and has not run.
-        if await self._run_pre_review_gate_if_due():
+        # review) past a gate record that has not ended. Nothing the worker
+        # could still do is left, so an open record runs now even when a
+        # cure of its pass ended unsettled (failed, with no replacement).
+        if await self._run_pre_review_gate_if_due(force=True):
             return ("advance", "worker", "no_verdict_yet")
         open_gate = self._open_gate_before_last()
         if open_gate is not None:
@@ -22932,26 +22968,79 @@ class LoopSupervisor:
         gates, _ = pre_review_gate.register(
             self.run.read_status().get(pre_review_gate.STATUS_KEY),
             approach=approach, judge=judge, plan_phase=plan_phase,
-            cure_task_ids=cures)
+            cure_task_ids=cures, held_task_ids=inserted)
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
 
-    def _pre_review_gate_due(self) -> str | None:
+    def _pre_review_gate_due(self, *, force: bool = False) -> str | None:
         """The pass id of the first gate record of this approach that has not
         ended (`pending`, or `running` in a run that stopped inside it) whose
-        surviving cure tasks and replacements have settled, else `None`."""
+        surviving cure tasks and replacements have settled, else `None`.
+        `force` takes the first open record whether or not it has settled:
+        the worker has nothing left to do but what the hold keeps back."""
         gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
         if not isinstance(gates, dict) or not gates:
             return None
-        approach = self._current_approach()
         tasks = self.run.read_tasks().get("tasks") or []
-        for pass_id, entry in gates.items():
-            if (isinstance(entry, dict)
-                    and entry.get("approach") == approach
-                    and entry.get("state") in pre_review_gate.OPEN_STATES
-                    and pre_review_gate.settled(
-                        tasks, entry, vigilant=self.cfg.vigilant)):
-                return str(pass_id)
+        for pass_id in pre_review_gate.open_records(
+                gates, approach=self._current_approach()):
+            if force or pre_review_gate.settled(
+                    tasks, gates[pass_id], vigilant=self.cfg.vigilant):
+                return pass_id
         return None
+
+    def _pre_review_gate_holding(self) -> bool:
+        """PRD v0.43 A.3: True while a gate record of this approach has not
+        ended. Until its episode ends no phase review and no confirmation
+        review is dispatched, and `_pre_review_gate_held` keeps the pass's
+        reopened work out of selection. Always False with no
+        `pre_review_gate_cmd`."""
+        if not self.cfg.pre_review_gate_cmd:
+            return False
+        return bool(pre_review_gate.open_records(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach()))
+
+    # A cure task in one of these statuses can still move on its own: the
+    # worker or its verifier is still to act on it (a deferred `pending`
+    # task included, which the deferral wait picks up again).
+    _GATE_CURE_MOVING_STATUSES = ("pending", "in-progress", "validation-failed",
+                                  "awaiting-validation")
+
+    def _pre_review_gate_cures_can_move(self) -> bool:
+        """PRD v0.43 A.3: True while a surviving cure task (or replacement)
+        of an open gate record can still move: it is in one of
+        `_GATE_CURE_MOVING_STATUSES`, or it is `failed` with `failureKind:
+        validation-exhausted` and that dead end has not been detected on
+        this approach yet -- its handling (`_detect_validation_exhausted`)
+        may still replace it, and the gate waits for a replacement like any
+        surviving task. False means the pass's cures will move no further
+        (a cure left `failed` with nothing to replace it), so the hold may
+        not wait for them any longer."""
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        tasks = self.run.read_tasks().get("tasks") or []
+        seen = self._dead_end_seen_exhausted()
+        for pass_id in pre_review_gate.open_records(
+                gates, approach=self._current_approach()):
+            for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
+                status = t.get("status", "pending")
+                if status in self._GATE_CURE_MOVING_STATUSES:
+                    return True
+                if (status == "failed"
+                        and t.get("failureKind")
+                        == TASK_FAILURE_VALIDATION_EXHAUSTED
+                        and (self._approach, str(t["id"])) not in seen):
+                    return True
+        return False
+
+    def _pre_review_gate_held(self, tasks: list) -> frozenset:
+        """The pending task ids an open gate record keeps out of selection
+        (`pre_review_gate.held_task_ids`); empty with no
+        `pre_review_gate_cmd`."""
+        if not self.cfg.pre_review_gate_cmd:
+            return frozenset()
+        return pre_review_gate.held_task_ids(
+            tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach())
 
     def _set_pre_review_gate(self, pass_id: str, **fields) -> dict:
         status = self.run.read_status()
@@ -22962,7 +23051,7 @@ class LoopSupervisor:
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
         return gates[pass_id]
 
-    async def _run_pre_review_gate_if_due(self) -> bool:
+    async def _run_pre_review_gate_if_due(self, *, force: bool = False) -> bool:
         """PRD v0.43 A.3: run the project's gate (`pre_review_gate_cmd`) for
         the first eligible pass whose cure tasks have settled, and end its
         episode. Called at the top of every `_step_worker` pass, ahead of the
@@ -22981,10 +23070,17 @@ class LoopSupervisor:
         with the matching event. An abort ends it like an iteration: the
         command is killed, nothing is recorded as an outcome and the record
         stays `running`, so the resumed run runs the gate again. It is no
-        iteration and no cure pass: no counter moves."""
+        iteration and no cure pass: no counter moves.
+
+        `force` runs the first open record even though its cure tasks have
+        not settled -- a cure left `failed` with no replacement never will
+        -- and is passed where the hold is all that stands between the
+        worker and its next step: nothing but held work is selectable, or
+        the worker loop is leaving for a phase or confirmation review. So
+        the hold never outlives the work it waits for."""
         if not self.cfg.pre_review_gate_cmd:
             return False
-        pass_id = self._pre_review_gate_due()
+        pass_id = self._pre_review_gate_due(force=force)
         if pass_id is None:
             return False
         entry = self._set_pre_review_gate(

@@ -7,8 +7,11 @@ of the final review, a phase review or the peer verdict gate, and runs the
 command once the pass's surviving cure tasks and their replacements have
 settled (validated when vigilant, completed otherwise; a reopened sweep and a
 retake are not waited for). The episode runs at the top of a `_step_worker`
-pass, ahead of the phase dispatch and of task selection, so a reopened sweep
-and a phase review that would be dispatched first wait for it. It is no
+pass, ahead of the phase dispatch and of task selection. While its record is
+open, what the pass reopened (a sweep, a retake), every sweep task, a phase
+review and the confirmation review are held -- also while the gate is still
+not due; a cure left `failed` with nothing to replace it makes the gate run
+once only held work is left or the worker loop leaves for review. It is no
 iteration and no cure pass.
 
 Everything runs through the real `LoopSupervisor` with fake hats, an injected
@@ -108,8 +111,10 @@ class World:
         ws = tmp_path / "workspace"
         _init_workspace(ws)
         RunDir(root=tmp_path / "run").update_status(state="starting")
+        self.resolver_reply = None
         hats = {"worker": [self._worker], "verify": [self._verify],
-                "review": [self._review], "steer": [lambda s, p: _ok({})]}
+                "review": [self._review], "steer": [lambda s, p: _ok({})],
+                "resolver": [self._resolver]}
         extra = {"pre_review_gate_cmd": cmd} if cmd else {}
         self.sup = _supervisor(tmp_path, hats, vigilant=vigilant, **extra,
                                **cfg)
@@ -153,6 +158,10 @@ class World:
         tid = waiting[0]["id"]
         self.trace.append(f"verify:{tid}")
         return _ok({"task_id": tid, "verdict": "verified"})
+
+    def _resolver(self, sup, prompt=""):
+        self.trace.append("resolver")
+        return _ok(self.resolver_reply)
 
     def _review(self, sup, prompt=""):
         self.trace.append("phase-review" if "## Phase review" in prompt
@@ -731,3 +740,204 @@ def test_the_record_names_only_the_cures_the_pass_lineage_names():
         ["sw"], lineage, approach=1) == []
     assert pre_review_gate.pass_cure_task_ids(
         inserted, [], approach=1) == []
+
+
+
+# ---------------------------------------------------------------------------
+# the hold while the gate is pending but not due: no phase review and no
+# reopened retake runs ahead of an episode that has not ended
+# ---------------------------------------------------------------------------
+
+
+def _phase_two_task() -> dict:
+    return {"id": "002", "title": "later", "phase": "two", "status": "pending",
+            "successCriteria": "later holds", "dependsOn": []}
+
+
+def _set_status(w, tid, **fields):
+    doc = w.sup.run.read_tasks()
+    for t in doc["tasks"]:
+        if t["id"] == tid:
+            t.update(fields)
+    w.sup.run.write_tasks(doc)
+
+
+def test_a_phase_review_waits_while_an_exhausted_cure_is_replaced_and_settles(
+        tmp_path):
+    """A real phase pass's cure ran out of validation attempts and a resumed
+    worker pass finds it `failed`: the phase is due, but its review is the
+    pass's confirmation and waits -- through the resolver's replacement and
+    that replacement's validation -- until the gate has run."""
+    w = World(tmp_path, [_done("001", phase="one", status="validated"),
+                         _phase_two_task()], phased=True, vigilant=True)
+    _take_pass(w, "phase", _cure_finding("requirement A"))
+    (cure,) = w.gates()["a1-one-1"]["cureTaskIds"]
+    _set_status(w, cure, status="failed", validationAttempts=3,
+                failureKind="validation-exhausted")
+    w.resolver_reply = {"plan_edit": {"reason": "replace the cure", "operations": [
+        {"op": "task-insert", "task": {
+            "id": "003", "title": "replacement", "phase": "one",
+            "successCriteria": "the replacement delivers the cure",
+            "dependsOn": [], "supersedes": [cure]}},
+        {"op": "skip", "taskId": cure,
+         "justification": "replaced by 003"}]}}
+
+    w.run()
+
+    assert w.trace[:5] == ["resolver", "work:003", "verify:003", "gate",
+                           "phase-review"], w.trace
+    assert w.gates()["a1-one-1"]["state"] == "passed"
+
+
+@pytest.mark.parametrize("scope", ["final", "phase"])
+@pytest.mark.parametrize("failure", ["requirement-unmet",
+                                     "validation-exhausted-already-handled"])
+def test_a_cure_left_failed_still_runs_the_gate_before_the_confirmation(
+        tmp_path, scope, failure):
+    """A cure that ends `failed` with nothing left to replace it never
+    settles, so nothing would ever make the gate due: the confirmation (the
+    phase review, or the final review the worker loop leaves for) is held
+    until the gate has run, and the gate then runs (forced) -- before the
+    review, never skipped and never waited for forever."""
+    phase = {"phase": "one"} if scope == "phase" else {}
+    tasks = [_done("001", **phase)]
+    if scope == "phase":
+        tasks.append(_phase_two_task())
+    w = World(tmp_path, tasks, phased=scope == "phase")
+    _take_pass(w, scope, _cure_finding("requirement A"))
+    (entry,) = w.gates().values()
+    (cure,) = entry["cureTaskIds"]
+    if failure == "requirement-unmet":
+        _set_status(w, cure, status="failed", failureKind=failure)
+    else:
+        # resumed after its dead end was detected and handled (a resolver
+        # that offered nothing): the persisted detection is not repeated
+        _set_status(w, cure, status="failed", validationAttempts=3,
+                    failureKind="validation-exhausted")
+        w.sup.run.emit("dead_end.detected", kind="validation_exhausted",
+                       taskIds=[cure], approach=1)
+
+    outcome = w.run()
+
+    if scope == "phase":
+        assert w.trace[:3] == ["gate", "phase-review", "work:002"], w.trace
+    else:
+        # the worker exit runs the gate and re-reads the plan; the next
+        # pass, with the episode ended, leaves for the confirmation review
+        assert w.trace == ["gate"]
+        assert outcome == ("advance", "worker", "no_verdict_yet")
+        assert w.run()[:2] == ("advance", "review")
+        assert w.trace == ["gate"], "one episode, not two"
+    (entry,) = w.gates().values()
+    assert entry["state"] == "passed"
+    assert _only(w.events("pre_review_gate.passed"))["exitStatus"] == 0
+
+
+@pytest.mark.parametrize("scope", ["final", "peer", "phase"])
+def test_a_retake_the_pass_reopened_waits_for_the_gate_after_every_cure(
+        tmp_path, scope):
+    """A real pass with two cures, the first of which reopens a retake: the
+    retake becomes selectable once the FIRST cure is done, but the gate has
+    not run yet, so it waits -- the second cure, the gate, then the retake."""
+    phase = {"phase": "one"} if scope == "phase" else {}
+    tasks = [_done("001", **phase)]
+    if scope == "phase":
+        tasks.append(_phase_two_task())
+    w = World(tmp_path, tasks, phased=scope == "phase",
+              peer_verdict_gate=scope == "peer")
+    from ralphd.engine import findings
+    two = [_cure_finding("requirement A", invalidates=["docs/guide.md"]),
+           _cure_finding("requirement B")]
+    if scope == "final":
+        findings.write_findings_json(w.sup.run.findings_json_file, two)
+        w.sup._take_cure_pass(1)
+    elif scope == "peer":
+        findings.write_findings_json(
+            w.sup.run.verdict_gate_findings_json_file, two)
+        w.sup._take_gate_cure_pass(1)
+    else:
+        w.sup._take_phase_cure_pass("one", "review", 1, two)
+    (entry,) = w.gates().values()
+    first, second = entry["cureTaskIds"]
+    (retake,) = entry["heldTaskIds"]
+    assert w.tasks()[retake]["dependsOn"] == [first]
+    assert w.tasks()[retake]["status"] == "pending"
+
+    w.run()
+
+    assert w.trace[:4] == [f"work:{first}", f"work:{second}", "gate",
+                           f"work:{retake}"], w.trace
+    if scope == "phase":
+        assert w.trace[4] == "phase-review"
+
+
+def test_the_held_set_is_the_records_reopened_work_and_every_sweep():
+    tasks = [_cure(), _cure("retake", dependsOn=[CURE]), _sweep(),
+             _cure("done-retake", status="completed"),
+             {"id": "plain", "title": "t", "status": "pending",
+              "successCriteria": "x", "dependsOn": []}]
+    gates = _record(heldTaskIds=["retake", "done-retake"])
+
+    held = pre_review_gate.held_task_ids(tasks, gates, approach=1)
+
+    assert held == {"retake", "sw"}
+    gates["a1-final-1"]["state"] = "passed"
+    assert pre_review_gate.held_task_ids(tasks, gates, approach=1) == set()
+    assert pre_review_gate.held_task_ids(tasks, _record(), approach=2) == set()
+
+
+def test_a_failed_cure_a_replacement_names_is_not_waited_for_but_a_bare_one_is():
+    repl = {"id": "repl", "status": "validated", "supersedes": [CURE]}
+    entry = {"cureTaskIds": [CURE]}
+
+    assert pre_review_gate.settled([_cure(status="failed"), repl], entry,
+                                   vigilant=True)
+    assert not pre_review_gate.settled([_cure(status="failed")], entry,
+                                       vigilant=True)
+    assert pre_review_gate.settled([_cure(status="skipped")], entry,
+                                   vigilant=True)
+    assert not pre_review_gate.settled(
+        [_cure(status="failed"), {**repl, "status": "pending"}], entry,
+        vigilant=True)
+
+
+def _two_cure_final_pass(w):
+    from ralphd.engine import findings
+    findings.write_findings_json(w.sup.run.findings_json_file, [
+        _cure_finding("requirement A", invalidates=["docs/guide.md"]),
+        _cure_finding("requirement B")])
+    w.sup._take_cure_pass(1)
+    (entry,) = w.gates().values()
+    first, second = entry["cureTaskIds"]
+    (retake,) = entry["heldTaskIds"]
+    return first, second, retake
+
+
+def test_when_only_held_work_is_left_and_no_cure_can_move_the_gate_runs(
+        tmp_path):
+    """The first cure is done, the second ended `failed` with nothing to
+    replace it, and the retake the first one reopened is the only task left:
+    the hold may not starve it, so the gate runs and then the retake."""
+    w = World(tmp_path, [_done("001")])
+    first, second, retake = _two_cure_final_pass(w)
+    _set_status(w, first, status="completed")
+    _set_status(w, second, status="failed", failureKind="requirement-unmet")
+
+    w.run()
+
+    assert w.trace[:2] == ["gate", f"work:{retake}"], w.trace
+    assert _only(w.events("pre_review_gate.passed"))["passId"] == "a1-final-1"
+
+
+def test_a_deferred_cure_can_still_move_so_the_hold_does_not_force_the_gate(
+        tmp_path):
+    w = World(tmp_path, [_done("001")])
+    first, second, retake = _two_cure_final_pass(w)
+    _set_status(w, first, status="completed")
+    _set_status(w, second, deferredUntil="2999-01-01T00:00:00Z")
+
+    assert w.sup._pre_review_gate_cures_can_move()
+    assert w.sup._pre_review_gate_held(
+        w.sup.run.read_tasks()["tasks"]) == {retake}
+    _set_status(w, second, status="failed", failureKind="requirement-unmet")
+    assert not w.sup._pre_review_gate_cures_can_move()
