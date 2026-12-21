@@ -1,0 +1,119 @@
+"""PRD v0.43 requirement A.5: a phased plan has no mid-plan review.
+
+`_mid_plan_review_due` is false and the episode never runs when the
+approach's plan declares phases, whatever `mid_plan_review` says; the phase
+review that follows is untouched; an unphased plan keeps the episode; the
+engine says so once per approach (`mid_plan_review.suppressed_phased`),
+once across a restart.
+
+The loop is driven with fake hats and no sleeps, like the phase review
+dispatch tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.state import RunDir, atomic_write_json
+
+from tests.conftest import scripted_supervisor
+from tests.component.judges.test_phase_review_dispatch import (
+    _events, _init_workspace, _ok, _worker)
+
+_supervisor = scripted_supervisor(
+    run_id="mid-plan-review-phased", run_root="run", workspace="workspace",
+    iterations=40, max_approaches=1, vigilant=True, on_complete="exit",
+    infra_outage_budget_s=1000.0, mid_plan_review=True,
+    operator_input_needed_pause=False)
+
+_TASKS = [("001", "one"), ("002", "one"), ("003", "one"), ("004", "two")]
+
+
+def _plan(phased: bool):
+    def plan(sup, prompt=""):
+        proposal = {"version": 1, "tasks": [
+            {"id": tid, "title": f"t{tid}", "successCriteria": f"criterion {tid}",
+             **({"phase": ph} if phased else {})} for tid, ph in _TASKS]}
+        if phased:
+            proposal["phases"] = [
+                {"id": "one", "title": "Phase one", "reviewFocus": "f1"},
+                {"id": "two", "title": "Phase two", "reviewFocus": "f2"}]
+        atomic_write_json(sup.run.root / "plan-proposal.json", proposal)
+        return _ok(json.dumps({"proposal_path": "plan-proposal.json",
+                               "summary": "planned"}))
+    return plan
+
+
+def _verify(sup, prompt=""):
+    claimed = [t for t in sup.run.read_tasks()["tasks"]
+               if t["status"] == "awaiting-validation"]
+    return _ok(json.dumps({"task_id": claimed[0]["id"], "verdict": "verified"}))
+
+
+class _Review:
+    def __init__(self):
+        self.kinds: list[str] = []
+
+    def __call__(self, sup, prompt=""):
+        if "SCOPED review episode" in prompt:
+            self.kinds.append("mid-plan")
+            return _ok(json.dumps({"verdict": "adjudicated"}))
+        self.kinds.append("phase" if "## Phase review" in prompt else "final")
+        return _ok(json.dumps({"verdict": "verified", "reason": "fine"}))
+
+
+def _run(tmp_path, *, phased: bool, **cfg):
+    root = tmp_path / "run"
+    _init_workspace(tmp_path / "workspace")
+    RunDir(root=root).update_status(state="starting")
+    review = _Review()
+    sup = _supervisor(
+        tmp_path, {"planning": [_plan(phased)], "worker": [_worker],
+                   "verify": [_verify], "review": [review]}, **cfg)
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    return sup, final, review
+
+
+def test_a_phased_plan_past_the_fraction_runs_its_phase_review_and_no_mid_plan_review(tmp_path):
+    sup, final, review = _run(tmp_path, phased=True)
+    assert final == "succeeded", sup.run.read_status()
+    assert "phase" in review.kinds
+    assert "mid-plan" not in review.kinds
+    assert sup.run.read_status().get("midPlanReviewEpisodes") is None
+    assert not [e for e in _events(sup, "phase")
+                if e.get("midPlanReview")]
+    assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
+
+
+def test_an_unphased_plan_still_runs_the_mid_plan_review(tmp_path):
+    sup, final, review = _run(tmp_path, phased=False)
+    assert final == "succeeded", sup.run.read_status()
+    assert review.kinds.count("mid-plan") == 1
+    assert sup.run.read_status().get("midPlanReviewEpisodes") == {"1": True}
+    assert _events(sup, "mid_plan_review.suppressed_phased") == []
+
+
+def test_mid_plan_review_due_is_false_on_a_phased_plan_whatever_the_fraction(tmp_path):
+    sup = _supervisor(tmp_path, {})
+    tasks = [{"id": str(i), "title": "t", "status": "validated",
+              "successCriteria": "c"} for i in range(4)]
+    assert sup._mid_plan_review_due({"tasks": tasks}) is True
+    phased = {"tasks": [dict(t, phase="one") for t in tasks],
+              "phases": [{"id": "one", "title": "P", "reviewFocus": "f"}]}
+    assert sup._mid_plan_review_due(phased) is False
+
+
+def test_a_restart_emits_no_second_suppression_event(tmp_path):
+    sup, _final, _review = _run(tmp_path, phased=True)
+    assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
+    # a fresh supervisor over the same run dir, same phased plan
+    again = LoopSupervisor(sup.cfg, sup.run, sup.workspace)
+    again._approach = 1
+    asyncio.run(again._maybe_run_mid_plan_review_episode())
+    assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
+    # a different approach is its own once
+    again._approach = 2
+    asyncio.run(again._maybe_run_mid_plan_review_episode())
+    events = _events(sup, "mid_plan_review.suppressed_phased")
+    assert [e["approach"] for e in events] == [1, 2]

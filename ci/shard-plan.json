@@ -492,6 +492,7 @@
     "tests/component/engine/test_llm_test_real_path.py": 52.67,
     "tests/component/engine/test_llm_test_v031.py": 30.06,
     "tests/component/engine/test_lock_acquire_retry.py": 0.76,
+    "tests/component/engine/test_mid_plan_review_phased.py": 3.0,
     "tests/component/engine/test_mockagent_dsl.py": 10.23,
     "tests/component/engine/test_mockagent_hats.py": 167.07,
     "tests/component/engine/test_mockmodel_client_required.py": 1.2,
@@ -2814,7 +2815,7 @@
     {
      "id": "component-27",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 234.7,
      "modules": [
       "tests/component/cli/test_cli_logs.py",
       "tests/component/cli/test_cli_logs_resumed_run.py",
@@ -2827,6 +2828,7 @@
       "tests/component/engine/test_deferred_pin_task024.py",
       "tests/component/engine/test_end_write_preserves_dispatch_task029.py",
       "tests/component/engine/test_hat_extensibility.py",
+      "tests/component/engine/test_mid_plan_review_phased.py",
       "tests/component/engine/test_refused_fault.py",
       "tests/component/hub/test_cli_ui.py",
       "tests/component/hub/test_hub_steer_textarea_and_rule_rows.py",

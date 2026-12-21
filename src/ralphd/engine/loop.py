@@ -23566,6 +23566,20 @@ class LoopSupervisor:
         episodes[str(approach)] = True
         self.run.update_status(midPlanReviewEpisodes=episodes)
 
+    def _emit_mid_plan_review_suppressed_phased(self, approach: int) -> None:
+        """PRD v0.43 A.5: say once per approach, across restarts, that the
+        opted-in mid-plan review is suppressed because the plan declares
+        phases. The marker is `status.json`'s
+        `midPlanReviewSuppressedPhased[str(approach)]`, written before the
+        event so a crash between the two never repeats it on resume."""
+        status = self.run.read_status()
+        marked = dict(status.get("midPlanReviewSuppressedPhased") or {})
+        if marked.get(str(approach)):
+            return
+        marked[str(approach)] = True
+        self.run.update_status(midPlanReviewSuppressedPhased=marked)
+        self.run.emit("mid_plan_review.suppressed_phased", approach=approach)
+
     def _mid_plan_review_validated_tasks(self, tasks_doc: dict) -> list[dict]:
         """Task 022 (PRD requirement K.2, #169): the requirements this
         approach's mid-plan review episode is scoped to -- every task that
@@ -23588,6 +23602,12 @@ class LoopSupervisor:
         has already reached terminal-success -- `False` for an empty plan
         (nothing to scope a review to).
         """
+        if state.plan_phase_ids(tasks_doc):
+            # PRD v0.43 A.5: a phased plan has no mid-plan review -- the
+            # phase review that follows judges the same work, and both
+            # could charge a cure round. `mid_plan_review` never changes
+            # this.
+            return False
         tasks = [t for t in tasks_doc.get("tasks", []) if isinstance(t, dict)]
         if not tasks:
             return False
@@ -23692,6 +23712,9 @@ class LoopSupervisor:
         if self._mid_plan_review_done_for_approach(approach):
             return
         tasks_doc = self.run.read_tasks()
+        if state.plan_phase_ids(tasks_doc):
+            self._emit_mid_plan_review_suppressed_phased(approach)
+            return
         if not self._mid_plan_review_due(tasks_doc):
             return
         validated_tasks = self._mid_plan_review_validated_tasks(tasks_doc)
