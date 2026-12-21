@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""The recording stub `docker`, answering a name it does not hold as Docker does.
+
+`tests/stub-docker/docker` is pinned to its launch-sha bytes and exits 1 with an
+EMPTY stderr from `inspect` for a name it does not hold. A real daemon says so
+in words: `Error response from daemon: No such object: <name>`. The CLI's
+strict container reading (v0.43 E.2: `container_state`, behind `ralphctl rm`,
+`status` and the hub's delete endpoint) calls a container absent only on that
+answer and reads any other failed inspect as undecided, so a test that wants an
+absent container must run against a docker that answers like one.
+
+This wrapper runs the stub with the very same argv, stdin and environment (the
+STUB_DOCKER_* knobs of the stub apply unchanged), relays its stdout, stderr and
+exit status, and adds Docker's missing-object line for a failed `inspect` whose
+stderr is empty. Everything else passes through untouched.
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+STUB = Path(__file__).resolve().parent / "docker"
+
+res = subprocess.run([sys.executable, str(STUB), *sys.argv[1:]],
+                     stdin=sys.stdin, capture_output=True)
+sys.stdout.buffer.write(res.stdout)
+sys.stdout.flush()
+stderr = res.stderr
+if (res.returncode != 0 and sys.argv[1:2] == ["inspect"] and len(sys.argv) > 2
+        and not stderr.strip()):
+    stderr = f"Error response from daemon: No such object: {sys.argv[-1]}\n".encode()
+sys.stderr.buffer.write(stderr)
+sys.stderr.flush()
+sys.exit(res.returncode)

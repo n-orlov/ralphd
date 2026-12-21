@@ -640,6 +640,22 @@ def test_rm_json_reports_whether_a_container_was_stopped(ctl):
                                       "stoppedContainer": False}
 
 
+def test_the_strict_stub_docker_answers_an_absent_container_as_docker_does(monkeypatch):
+    """E.2's strict reading calls a container absent only on Docker's own
+    missing-object answer. The browser lane's hub deletes a run through a
+    recording stub docker, and the launch stub's empty-stderr failure reads as
+    undecided there (extended build 43, browser-ext-01: the hub answered 409
+    DELETE_REFUSED_CONTAINER_UNKNOWN and the row stayed). `docker_strict` is
+    that stub answering a name it does not hold in Docker's words, so the same
+    question through `container_state` is ABSENT; the launch stub, byte-pinned,
+    stays undecided -- the strict rule itself is unchanged."""
+    stubs = REPO / "tests" / "stub-docker"
+    monkeypatch.setattr(cli_main, "DOCKER", str(stubs / "docker_strict"))
+    assert cli_main.container_state("gone-run") == cli_main.CONTAINER_ABSENT
+    monkeypatch.setattr(cli_main, "DOCKER", str(stubs / "docker"))
+    assert cli_main.container_state("gone-run") == cli_main.CONTAINER_LIVENESS_UNKNOWN
+
+
 def test_rm_force_is_advertised_in_help(ctl):
     res = ctl.run("rm", "--help")
     assert "--force" in res.stdout
