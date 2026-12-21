@@ -263,7 +263,9 @@ so a test can record the order of the steps or make one fail.
 
 ### The clock
 
-The controller and the worker take their clock as a constructor argument.
+The controller (`ralphd.dist.controller.controller.Controller`) and the worker
+(`ralphd.dist.worker.worker.Worker`) take their clock as a constructor argument, by name and with no
+default, so a composition that leaves it out fails instead of running on real time.
 `ralphd.dist.protocol.clock` defines it: monotonic seconds for every deadline and interval, wall-clock
 seconds for a time an operator reads, one-shot timers that can be cancelled and a sleep. `SystemClock`
 is the real one. The test support's `ralphd.testing.distfake.clock` stands still until a test moves it,

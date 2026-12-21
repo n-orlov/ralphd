@@ -8,7 +8,9 @@ import types
 
 import pytest
 
+from ralphd.dist.controller.controller import Controller
 from ralphd.dist.protocol import clock as real_clock
+from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import clock as fake_clock
 from ralphd.testing.distfake.clock import FakeClock
 from tests.below_e2e_ratchets import fake_clock_offences
@@ -156,6 +158,32 @@ def test_a_nan_delay_is_refused():
     with pytest.raises(ValueError):
         clock.call_later(float("nan"), lambda: None)
     assert clock.next_deadline() is None
+
+
+@pytest.mark.parametrize("component", [Controller, Worker])
+async def test_the_controller_and_the_worker_run_on_the_clock_they_are_constructed_with(component):
+    clock, other = FakeClock(start=100.0), FakeClock()
+    built, bystander = component(clock=clock), component(clock=other)
+    fired: list = []
+    built.clock.call_later(2.0, _recorder(clock, fired, "timer"))
+    sleeper = asyncio.ensure_future(built.clock.sleep(6.0))
+    await _turn_the_loop()
+    other.advance_to_next_deadline()
+    other.advance(3600.0)
+    await _turn_the_loop()
+    assert (fired, sleeper.done(), built.clock.monotonic()) == ([], False, 100.0)
+    assert clock.advance_to_next_deadline() is True
+    assert (fired, built.clock.monotonic()) == ([("timer", 102.0)], 102.0)
+    clock.advance_to_next_deadline()
+    await _turn_the_loop()
+    assert (sleeper.done(), built.clock.monotonic()) == (True, 106.0)
+    assert bystander.clock.monotonic() == 3600.0
+
+
+@pytest.mark.parametrize("component", [Controller, Worker])
+def test_a_controller_or_worker_built_without_a_clock_is_an_error(component):
+    with pytest.raises(TypeError, match="clock"):
+        component()
 
 
 def test_the_fake_clock_module_reads_no_real_clock_and_never_sleeps():
