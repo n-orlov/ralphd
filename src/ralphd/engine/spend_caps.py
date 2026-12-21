@@ -635,11 +635,12 @@ def counted_spend(usage: object, model: str | None,
 def running_spend(usage: object, model: str | None, pricing: object) -> float:
     """What a live iteration has spent so far, from the usage a runner folded
     after its latest message. A priced iteration is exactly
-    `state.iteration_spend` (pi and codex fold a quoted or derived price per
-    message). An unpriced one -- which is every claude-code iteration until
-    the final SDK result arrives with the list price -- is its tokens so far
-    at the rate the chain holds for `model` (the highest rate of its family
-    when the chain holds none for that very id), never $0. The boundary
+    `state.iteration_spend` (pi, codex and an opted-in claude-code endpoint
+    call fold a quoted or derived price per message; a subscription
+    claude-code call in a run is watched without a table, E.6). An unpriced
+    one is its tokens so far at the rate the chain holds for `model` (the
+    highest rate of its family when the chain holds none for that very id),
+    never $0. The boundary
     count of an unpriced iteration uses the family's highest rate, so a cap
     this figure crosses is a cap the boundary sees crossed as well."""
     base = state.iteration_spend(usage)

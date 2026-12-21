@@ -624,6 +624,9 @@ has no rate of its own) and is recorded as unknown, never as free, when the map
 has none; a route declared `free:` is a priced `$0`. Provider spend caps and the
 per-provider counters use the ralphd ref's provider, and the provider the wrapper
 stamps on the call's messages is that provider too, not a fixed `anthropic`.
+A spend cap holds an opted-in call to that derived cost message by message and
+can stop it mid-stream; a subscription call is watched exactly as without the
+block, on its folded `$0` until the SDK's list price arrives in the final result.
 An opted-in call reports no subscription rate-limit window: it neither feeds nor
 is held by the subscription's pre-start preempt report.
 

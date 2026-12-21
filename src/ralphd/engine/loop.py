@@ -406,12 +406,13 @@ class LoopSupervisor:
         self._runners: dict[str, AgentRunner] = {
             "pi": self.runner,
             # E.6: a claude-code call on the profile's Anthropic-compatible
-            # endpoint is metered from the same resolved source, by the rate
-            # the operator quotes for its ralphd ref; a subscription call
-            # never consults it.
+            # endpoint is metered and capped from the same resolved source, by
+            # the rate the operator quotes for its ralphd ref; a subscription
+            # call never consults it (no `pricing=`: unchanged without the
+            # opt-in, mid-stream cap watch included).
             "claude-code": ClaudeCodeRunner(
                 workspace, run=run, config_dir=lambda: CONFIG_DIR,
-                home_fn=ambient_home, pricing=pricing),
+                home_fn=ambient_home, endpoint_pricing=pricing),
             # Codex quotes no price: it is metered from the same resolved
             # source pi's unpriced calls use.
             "codex": CodexRunner(

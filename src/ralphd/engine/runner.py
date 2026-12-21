@@ -903,9 +903,15 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
     def __init__(self, workspace: Path, python_bin: str = sys.executable, *,
                  run=None, config_dir=None,
                  home_fn: Callable[[], Path] | None = None,
-                 pricing: PricingSource | None = None):
+                 pricing: PricingSource | None = None,
+                 endpoint_pricing: PricingSource | None = None):
         super().__init__(workspace, pricing=pricing)
         self.python_bin = python_bin
+        # E.6: the rate source an opted-in endpoint call is metered and capped
+        # by. The loop passes the run's own source here and never as `pricing`,
+        # so a subscription call in a run is watched as it was without the
+        # block (no rate table mid-stream).
+        self._endpoint_pricing = endpoint_pricing
         self._run_dir = run
         self._config_dir = config_dir
         self._home_fn = home_fn
@@ -1135,6 +1141,17 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             return
         self._mark_subscription(result)
         result.usage["costUSD"] = round(result.usage.get("costUSD", 0.0) + 0.0, 6)
+
+    def _scan_message_end(self, msg: dict, result: IterationResult,
+                          pricing: PricingSource | None,
+                          model: str | None) -> None:
+        """E.6: a call on the Anthropic-compatible endpoint is accounted and
+        held to its caps through `endpoint_pricing` (the run's resolved source,
+        which the loop hands only for that route); every other call goes
+        through `pricing` exactly as before the opt-in existed."""
+        if self._endpoint_route and self._endpoint_pricing is not None:
+            pricing = self._endpoint_pricing
+        super()._scan_message_end(msg, result, pricing, model)
 
     def _absorb_raw(self, payload: dict, result: IterationResult) -> None:
         kind = payload.get("kind")

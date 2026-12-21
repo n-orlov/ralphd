@@ -438,3 +438,26 @@ def test_a_run_without_the_block_is_a_subscription_run_even_on_the_mapped_ref(
     assert usage["listEquivalentUSD"] == pytest.approx(SUBSCRIPTION_LIST)
     assert rig.spawn.configs[0]["model"] == MAPPED     # no endpoint name without the block
     assert "ANTHROPIC_BASE_URL" not in rig.spawn.envs[0]
+
+
+@pytest.mark.parametrize("block,model", [(None, MAPPED), (BLOCK, ORDINARY)],
+                         ids=["no-block", "block-but-unmapped-ref"])
+def test_a_capped_subscription_hat_is_watched_as_before_the_opt_in(
+        tmp_path, monkeypatch, block, model):
+    # E.6 section 5: a call off the endpoint is unchanged. The run's rate prices the
+    # hat's ref at $3 for these tokens, its cap is $1, and the SDK's final figure
+    # is $0.50: the subscription call is not cut off on the table's estimate
+    # mid-stream, it runs to its result, and the cap counts the SDK's $0.50.
+    rate = {"models": {model: {"input": 2.0, "output": 10.0}}}
+    rig = _Rig(tmp_path, monkeypatch, [_subscription_call(0.5)], block=block,
+               pricing=rate, model=model, spend_caps=_caps(overall={"worker": 1.0}))
+    rig.iterate()
+    assert rig.events("spend.interrupted") == []
+    meta = json.loads((rig.sup.run.root / "iterations" / "0001"
+                       / "meta.json").read_text())
+    assert meta.get("spendInterrupted", False) is False
+    usage = rig.meta_usage()
+    assert usage["basis"] == "subscription"
+    assert usage["listEquivalentUSD"] == pytest.approx(0.5)
+    assert rig.runner.sdk_total_cost_usd == pytest.approx(0.5)   # the result was read
+    assert rig.sup.run.read_spend()["overall"]["worker"] == pytest.approx(0.5)
