@@ -18,6 +18,8 @@ One record per eligible pass, keyed by a pass id::
      "state": "pending" | "running" | "repair" | "passed" | "failed"
               | "replaced",
      "repairTaskId": "gate-repair-<pass id>",   # once the first run failed
+     "rerunResult": {"exitStatus": .., "timedOut": .., "outputTail": ..},
+                                    # a rerun that ended, until applied
      "exitStatus": 1, "timedOut": false, "outputTail": "..."}   # once ended
 
 `pending` waits for the pass's surviving cure tasks and their replacements to
@@ -26,8 +28,12 @@ settle; `running` is the episode (a run stopped inside it finds it still
 the engine inserted ONE repair task (`repair_task`, no review cure), the
 record names it as `repairTaskId` and stays open until the worker completes
 it, when the engine reruns the gate in place of verify (`running` again, now
-carrying `repairTaskId`, so a stopped run reruns). `passed`/`failed` end the
-episode; `replaced` is a record a later pass of the same scope took over
+carrying `repairTaskId`, so a stopped run reruns). Each step writes the
+record before the plan: the first failure names `repairTaskId` before the
+task lands (a resumed run inserts a task the plan lacks), and a rerun records
+its `rerunResult` before the task's verdict and the end state are applied (a
+resumed run applies that result and never runs the gate again).
+`passed`/`failed` end the episode; `replaced` is a record a later pass of the same scope took over
 before it ended.
 
 A record also names, as `heldTaskIds` (only when there are any), the tasks the
@@ -56,6 +62,9 @@ OPEN_STATES = (STATE_PENDING, STATE_RUNNING, STATE_REPAIR)
 # repairs for. The engine's own marker -- nothing a hat can set.
 REPAIR_KEY = "gateRepairFor"
 REPAIR_ID_PREFIX = "gate-repair-"
+# The record's key for a rerun's result between the rerun's end and the
+# verdict it decides (`LoopSupervisor._finish_gate_rerun`).
+RERUN_RESULT_KEY = "rerunResult"
 
 EVENT_PASSED = "pre_review_gate.passed"
 EVENT_FAILED = "pre_review_gate.failed"
@@ -222,6 +231,8 @@ def is_repair_task(task) -> bool:
 def _failure_line(exit_status, timed_out: bool) -> str:
     if timed_out:
         return "timed out (no exit status)"
+    if exit_status is None:
+        return "failed (no exit status recorded)"
     return f"exit status {exit_status}"
 
 
