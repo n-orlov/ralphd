@@ -35,6 +35,10 @@ def _tuple(assignment: str, epoch: int, outcome: str, evidence: str | None, fina
     return codec.canonical_dumps(value).decode()
 
 
+# canonical, but no completion tuple; the pending row and the verdict that carry it are compared with each other
+DEEP_TUPLE = _tuple("a-1-2", 2, "succeeded", "DEEP", 1).replace('"DEEP"', "[" * 20_000 + "]" * 20_000)
+
+
 def _relaxed_migrations() -> tuple[store.Migration, ...]:
     """Version 1 without the keys a fixture needs to break (duplicates the schema itself would refuse)."""
     statements = []
@@ -190,6 +194,7 @@ FIXTURES: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
     ("verdict_tuple", "outcome_differs_from_tuple", False, _sql("UPDATE verdicts SET outcome = 'aborted' WHERE run_id = 'run-1'")),
     ("verdict_tuple", "assignment_of_another_epoch", False, _sql("UPDATE verdicts SET assignment_id = 'a-1-2' WHERE run_id = 'run-1'")),
     ("verdict_tuple", "differs_from_pending_tuple", False, _sql("INSERT INTO verdicts VALUES ('run-1', 2, 'a-1-2', 'failed', '" + _tuple("a-1-2", 2, "failed", "child", 1) + "', 1, 15)")),
+    ("verdict_tuple", "deeply_nested_evidence", False, _sql("UPDATE completion_pending SET tuple_json = '" + DEEP_TUPLE + "'", "INSERT INTO verdicts VALUES ('run-1', 2, 'a-1-2', 'succeeded', '" + DEEP_TUPLE + "', 1, 15)")),
     ("verdict_tuple", "committed_before_issue", False, _sql("UPDATE verdicts SET committed_generation = 5 WHERE run_id = 'run-2'")),
     ("verdict_history_final", "history_short_of_final", False, _sql("DELETE FROM events WHERE run_id = 'run-1' AND epoch = 1 AND seq = 2", "UPDATE event_cursors SET cursor = 1 WHERE run_id = 'run-1' AND epoch = 1")),
     ("verdict_history_final", "event_above_final", False, _sql("INSERT INTO events VALUES ('run-1', 1, 3, '{}')", "UPDATE event_cursors SET cursor = 3 WHERE run_id = 'run-1' AND epoch = 1")),

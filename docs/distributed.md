@@ -35,9 +35,9 @@ required, a negative value, 2^53 or more, `NaN` and the infinities are refused. 
 keys, invalid UTF-8 (a lone surrogate escape too), unknown fields and missing fields. Epoch, seq,
 generation, link number and attempt must be at least 1; positions, offsets and counts at least 0, with
 `0` meaning no event. A numeric `null` is allowed only where a schema declares the field nullable (an
-unbound worker's hello). Arrays and objects may nest at most 100 deep, and a deeper value is refused
-when encoding and when decoding, whatever the interpreter's recursion limit. The same refusals apply
-inside canonical command arguments.
+unbound worker's hello). Nesting is never a refusal: a value of any depth decodes and encodes, whatever
+the interpreter's recursion limit, so a judged field reaches its own rule however deep it is. The same
+refusals apply inside canonical command arguments.
 
 ### Frame types
 
@@ -253,7 +253,9 @@ holds, and process start. Each is described here as the code implements it.
 record's directory, fsyncs it, renames it over the old one and fsyncs the directory, and returns only
 after all four. A failure before the rename leaves the old record and removes the temporary file; a
 failed directory fsync is raised to the caller. A crash can leave a temporary file behind, named
-`.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object. A
+`.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object whose
+arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
+a deeper value is refused before any file is touched, and a deeper file is unreadable. A
 missing path reads as no record. Anything else that cannot be read as that record is unreadable and
 is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,

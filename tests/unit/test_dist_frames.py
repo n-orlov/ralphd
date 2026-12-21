@@ -203,6 +203,30 @@ def test_a_tuples_bad_evidence_decodes_and_is_judged_completion_unproven(evidenc
     assert frames.tuple_form_cause(frame["tuple"]) == "completion_unproven"
 
 
+def _nested(depth: int, closed: str = "[]") -> object:
+    value: object = 0
+    for _ in range(depth):
+        value = [value] if closed == "[]" else {"k": value}
+    return value
+
+
+@pytest.mark.parametrize("depth", [98, 99, 1000, 20_000])
+@pytest.mark.parametrize("closed", ["[]", "{}"])
+def test_no_nesting_in_a_judged_field_is_a_codec_failure(depth: int, closed: str) -> None:
+    # P.3: however deep, the field reaches its own rule and never ends the link (two objects enclose it)
+    deep = _nested(depth, closed)
+    data = frame_bytes("finished", tuple={**TUPLE, "evidence": deep})
+    assert frames.peek_envelope(data) == (7, 2)
+    frame = frames.decode_frame(data, sender=frames.WORKER)
+    assert frame.type == "finished"
+    assert frames.tuple_form_cause(frame["tuple"]) == "completion_unproven"
+    assert codec.canonical_dumps(frame["tuple"]["evidence"]) == codec.canonical_dumps(deep)
+    for name in ("outcome", "evidence", "mark"):
+        data = frame_bytes("finished", launcher={**LAUNCHER, name: deep})
+        assert frames.peek_envelope(data) == (7, 2)
+        assert type(frames.decode_frame(data)["launcher"][name]) is type(deep)
+
+
 def test_a_tuples_missing_evidence_is_a_codec_failure() -> None:
     with pytest.raises(CodecError) as info:
         frames.decode_frame(frame_bytes("finished", tuple={k: v for k, v in TUPLE.items() if k != "evidence"}))

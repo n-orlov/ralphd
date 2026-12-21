@@ -100,43 +100,108 @@ def test_byte_order_mark_and_trailing_content_refused() -> None:
             codec.decode(data)
 
 
-def test_deep_nesting_is_a_codec_error() -> None:
-    with pytest.raises(CodecError):
-        codec.decode(b"[" * 100000 + b"]" * 100000)
+# around the default recursion limit, and beyond what the C JSON scanner itself can nest
+DEPTHS = (99, 100, 101, 400, 900, 990, 1000, 1100, 20_000)
 
 
-def _nested(depth: int, inner: object = 0) -> object:
-    value = inner
-    for level in range(depth):
-        value = [value] if level % 2 else {"k": value}
-    return value
+def _wrapped(depth: int, inner: str) -> str:
+    """`inner` inside `depth` arrays and objects, alternating."""
+    pairs = depth // 2
+    odd = depth % 2
+    return "[" * odd + '{"k":[' * pairs + inner + "]}" * pairs + "]" * odd
 
 
-def test_nesting_is_bounded_the_same_way_in_both_directions() -> None:
-    deepest = _nested(codec.MAX_NESTING)
-    data = codec.canonical_dumps(deepest)
-    assert codec.decode_canonical(data) == deepest
-    # one level more, around the interpreter's default recursion limit, and far beyond it
-    for depth in (codec.MAX_NESTING + 1, 400, 900, 990, 1000, 1100, 5000):
-        text = b'{"k":' * depth + b"0" + b"}" * depth
-        for refuse in (codec.decode, codec.decode_canonical, codec.decode_arguments):
-            with pytest.raises(CodecError) as info:
-                refuse(text)
-            assert info.value.reason == "invalid_json"
+def _depth_and_core(value: object) -> tuple[int, object]:
+    # without recursion, which `==` and `repr` of a deep value would use
+    depth = 0
+    while isinstance(value, (dict, list)) and len(value) == 1:
+        value = value["k"] if isinstance(value, dict) else value[0]
+        depth += 1
+    return depth, value
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_nesting_is_never_a_refusal_in_either_direction(depth: int) -> None:
+    core = r'[null,true,false,0,17,"q\"b\\é",{},[],{"a":1,"b":{"c":[2]}}]'
+    data = _wrapped(depth, core).encode()
+    value = codec.decode_canonical(data)
+    assert _depth_and_core(value) == (
+        depth,
+        [None, True, False, 0, 17, 'q"b\\é', {}, [], {"a": 1, "b": {"c": [2]}}],
+    )
+    assert codec.canonical_dumps(value) == data
+    assert _depth_and_core(codec.decode(_wrapped(depth, f" \t\r\n{core} ")))[0] == depth
+    arguments = b'{"n":' + data + b"}"
+    assert _depth_and_core(codec.decode_arguments(arguments)["n"])[0] == depth
+
+
+@pytest.mark.parametrize(
+    ("inner", "reason"),
+    [
+        ("2.0", "number_not_integer"),
+        ("1e2", "number_not_integer"),
+        ("NaN", "number_not_finite"),
+        ("-Infinity", "number_not_finite"),
+        ("-1", "number_out_of_range"),
+        (str(TWO53), "number_out_of_range"),
+        ('{"a":1,"a":2}', "duplicate_key"),
+        ('"\\ud800"', "invalid_utf8"),
+        ('{"\\udc00":1}', "invalid_utf8"),
+        ("", "invalid_json"),
+        ("1,", "invalid_json"),
+        ("1 2", "invalid_json"),
+        ("01", "invalid_json"),
+        ("1.", "invalid_json"),
+        ("-", "invalid_json"),
+        ("nul", "invalid_json"),
+        ("[1,]", "invalid_json"),
+        ("[1}", "invalid_json"),
+        ("[,1]", "invalid_json"),
+        ("{1:2}", "invalid_json"),
+        ('{"a"}', "invalid_json"),
+        ('{"a":}', "invalid_json"),
+        ('{"a":1,}', "invalid_json"),
+        ('{"a":1]', "invalid_json"),
+        ('{"a" 1}', "invalid_json"),
+        ('"open', "invalid_json"),
+        ('"\t"', "invalid_json"),
+        ('"\\x"', "invalid_json"),
+        ("\u00a01", "invalid_json"),
+        ("\u0661", "invalid_json"),
+    ],
+)
+def test_every_other_refusal_is_the_same_at_any_depth(inner: str, reason: str) -> None:
+    # an object holds the value, so that an empty one is refused too
+    for depth in (0, 2, 20_000):
         with pytest.raises(CodecError) as info:
-            codec.canonical_dumps(_nested(depth))
+            codec.decode(_wrapped(depth, '{"v":' + inner + "}"))
+        assert info.value.reason == reason, depth
+
+
+def test_an_unfinished_or_overlong_deep_document_is_refused() -> None:
+    whole = _wrapped(20_000, "1")
+    for text in ("[" * 20_000, '{"k":' * 20_000, whole[:-1], whole + "]", whole + " 1", "[" + whole):
+        with pytest.raises(CodecError) as info:
+            codec.decode(text)
         assert info.value.reason == "invalid_json"
-    loop: list[object] = []
-    loop.append(loop)
-    with pytest.raises(CodecError):
+
+
+def test_a_value_that_contains_itself_is_refused_and_a_repeated_one_is_not() -> None:
+    loop: list[object] = [1]
+    loop.append({"k": loop})
+    with pytest.raises(CodecError) as info:
         codec.canonical_dumps(loop)
+    assert info.value.reason == "invalid_json"
+    shared = {"a": [1]}
+    assert codec.canonical_dumps([shared, shared]) == b'[{"a":[1]},{"a":[1]}]'
 
 
 def test_a_deeply_nested_value_in_a_typed_field_is_a_codec_error() -> None:
-    for depth in (codec.MAX_NESTING - 1, 1000):
+    for depth in DEPTHS:
         for field in (codec.POS, codec.STR, codec.nullable(codec.UINT)):
-            with pytest.raises(CodecError):
+            with pytest.raises(CodecError) as info:
                 codec.decode_object(b'{"n":' + b"[" * depth + b"]" * depth + b"}", {"n": field})
+            assert info.value.reason in ("not_integer", "not_string")
 
 
 def test_unknown_and_missing_fields_refused() -> None:

@@ -534,11 +534,11 @@ def _check_completions(
     counts: Mapping[tuple[str, int], int],
     out: _Findings,
 ) -> None:
-    pending: dict[str, dict[str, Any]] = {}
+    pending: dict[str, str] = {}  # each valid pending tuple's canonical text, equal when the tuples are
     for row in data["completion_pending"]:
         tup = _tuple_of("completion_pending", row, out)
         if tup is not None:
-            pending[row["assignment_id"]] = tup
+            pending[row["assignment_id"]] = row["tuple_json"]
             _check_tuple(
                 "completion_pending", "completion_pending_tuple", row, tup,
                 by_id.get(row["assignment_id"]), counts.get((row["run_id"], row["epoch"]), 0), out,
@@ -558,7 +558,7 @@ def _check_completions(
                 f" and cursor {cursors.get(key, 0)}",
             )
         other = pending.get(row["assignment_id"])
-        if other is not None and other != tup:
+        if other is not None and other != row["tuple_json"]:
             out.add("verdict_tuple", f"{_ident('verdicts', row)} tuple differs from the assignment's pending tuple")
         assignment = by_id.get(row["assignment_id"])
         if assignment is not None and row["committed_generation"] <= assignment["issue_generation"]:

@@ -20,7 +20,7 @@ through `codec.decode_arguments`: a float form, a duplicate key, a non-finite nu
 are not their own canonical form are codec failures, in the frame as in the store.
 
 Judged fields. A field a schema types as judged (`JUDGED`: a tuple's `evidence`, the launcher's
-outcome, evidence and mark) decodes whatever its value and is judged by its own rule (P.9,
+outcome, evidence and mark) decodes whatever its value and its depth and is judged by its own rule (P.9,
 `tuple_form_cause`), never as a codec failure; a missing one is a codec failure. A numeric `null`
 appears only in an unbound worker's `hello`, the catalogue id and the generation, together
 (`decode_frame` refuses one without the other).

@@ -6,6 +6,9 @@ fsync'd. It returns only after all of that, so the caller's next step never runs
 A crash leaves the old record or the new one, and possibly a temporary file (`is_temporary`) that no
 reader takes for a record.
 
+A record nests at most `MAX_NESTING` deep. `write_record` refuses a deeper value and `read_record`
+finds one unreadable. The bound is a record's alone: a frame carries any nesting the codec decodes.
+
 `read_record` returns the record, ``None`` when nothing is at the path, or raises
 `UnreadableRecord`. It never fills in a default: what an unreadable record means is its caller's rule
 (P.2: a held run, or a failed scan).
@@ -24,6 +27,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from ralphd.dist.protocol import codec
+
+MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
 
 _TEMP_SUFFIX = ".tmp"
 
@@ -106,9 +111,30 @@ def replace(path: str | os.PathLike[str], data: bytes, fs: Filesystem = REAL) ->
     fs.fsync_dir(directory)
 
 
+def _check_nesting(record: Any) -> None:
+    # level by level, never recursively
+    level = [record]
+    for _ in range(MAX_NESTING + 1):
+        containers = [item for item in level if isinstance(item, (Mapping, list, tuple))]
+        if not containers:
+            return
+        level = [
+            child
+            for item in containers
+            for child in (item.values() if isinstance(item, Mapping) else item)
+        ]
+    raise codec.CodecError("nested_too_deep", f"a record nests at most {MAX_NESTING} deep")
+
+
 def write_record(path: str | os.PathLike[str], record: Mapping[str, Any], fs: Filesystem = REAL) -> None:
-    """Replace the record at `path`; a value the codec refuses raises before any file is touched."""
-    replace(path, codec.canonical_dumps(dict(record)), fs)
+    """Replace the record at `path`.
+
+    A value the codec refuses, or one nested too deep for a record, raises `CodecError` before any
+    file is touched.
+    """
+    data = codec.canonical_dumps(dict(record))
+    _check_nesting(record)
+    replace(path, data, fs)
 
 
 def read_record(
@@ -134,6 +160,7 @@ def read_record(
         record = codec.decode_canonical(data)
         if not isinstance(record, dict):
             raise codec.CodecError("not_object", type(record).__name__)
+        _check_nesting(record)
         return codec.decode_object(record, fields) if fields is not None else record
     except codec.CodecError as exc:
         raise UnreadableRecord(name, exc.reason, exc.detail) from None
