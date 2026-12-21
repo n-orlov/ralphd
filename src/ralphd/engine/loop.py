@@ -180,6 +180,8 @@ WAIVER_PROMPT_PHASES = frozenset({"review", "verdict_gate", "planning"})
 STEERING_ECHO_HEADING = "## Recent operator messages (read-only context)"
 STEERING_ECHO_MAX_MESSAGES = 5
 STEERING_ECHO_MAX_BODY_CHARS = 2000
+# PRD v0.43 A.1: the most of a prior rejection's notes a verify prompt carries.
+VERIFY_PRIOR_NOTES_LIMIT = 4000
 
 # Task 034 (operator-inserted): the STEERING LEDGER's own prompt section --
 # carried in EVERY hat's prompt by `build_prompt`, exactly like the
@@ -24461,6 +24463,26 @@ class LoopSupervisor:
         ))
         # PRD v0.42 A.4: what the worker said last, carried as text only.
         extra += self._worker_final_message_context(tid)
+        # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
+        # the previous verify rejected the task (the notes the engine wrote
+        # at that rejection), so it re-checks that ground first. Absent at
+        # `validationAttempts == 0` -- a first verify, or a reopened task
+        # whose counter was reset while its old notes remain -- so the
+        # heading's presence is the signal. The notes are capped at their
+        # last VERIFY_PRIOR_NOTES_LIMIT characters (the tail holds the
+        # verdict's reasons), with a marker when something was cut.
+        if attempts:
+            notes = str(task.get("validationNotes") or "")
+            cut = len(notes) > VERIFY_PRIOR_NOTES_LIMIT
+            if cut:
+                notes = notes[-VERIFY_PRIOR_NOTES_LIMIT:]
+            extra += (
+                "\n## Why the previous verify rejected this task\n\n"
+                f"- **validationAttempts**: {attempts}\n"
+                "- **validationNotes**: "
+                + ("[earlier text cut: showing the last "
+                   f"{VERIFY_PRIOR_NOTES_LIMIT} characters] " if cut else "")
+                + notes + "\n")
         # Task 003 (PRD requirement A.3): a `review-cure`-origin task
         # (`state.is_review_cure_origin`) has a `successCriteria` that IS a
         # review finding's own `cured_when` verbatim -- the broken RULE

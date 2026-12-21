@@ -256,3 +256,63 @@ def test_a_long_worker_message_is_carried_as_a_bounded_tail(tmp_path):
     assert section.count("x") <= WORKER_FINAL_EXCERPT_MAX_CHARS
     # a task whose completion was never recorded carries no section
     assert sup._worker_final_message_context("002") == ""
+
+
+# --- PRD v0.43 A.1: verify is told why the previous verify rejected ---------
+
+PRIOR_HEADING = "## Why the previous verify rejected this task"
+
+
+def _verify_prompt(sup, task) -> str:
+    return sup.build_prompt("verify", extra=sup._verify_task_extra(task),
+                            prompt_name="task-verify")
+
+
+def test_second_verify_prompt_carries_the_previous_rejection_notes(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    task = _planner_task(validationAttempts=1, status="awaiting-validation",
+                         validationNotes="the export drops the trailing newline")
+    prompt = _verify_prompt(sup, task)
+
+    assert PRIOR_HEADING in prompt
+    section = prompt.split(PRIOR_HEADING, 1)[1]
+    assert "**validationAttempts**: 1" in section
+    assert "the export drops the trailing newline" in section
+
+
+def test_first_verify_prompt_has_no_previous_rejection_section(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _verify_prompt(sup, _planner_task(validationAttempts=0))
+    assert PRIOR_HEADING not in prompt
+
+
+def test_reopened_task_with_reset_attempts_and_stale_notes_gets_no_section(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    task = _planner_task(validationAttempts=0,
+                         validationNotes="STALE-NOTE from before the reopen")
+    prompt = _verify_prompt(sup, task)
+    assert PRIOR_HEADING not in prompt
+    assert "STALE-NOTE" not in prompt
+
+
+def test_long_previous_rejection_notes_are_cut_to_the_last_4000_characters(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    notes = "H" * 6000 + "T" * 4000      # 10,000 characters
+    prompt = _verify_prompt(
+        sup, _planner_task(validationAttempts=2, validationNotes=notes))
+
+    section = prompt.split(PRIOR_HEADING, 1)[1]
+    assert "T" * 4000 in section
+    assert "T" * 4001 not in section
+    assert "H" not in section.split("**validationNotes**:", 1)[1].split(
+        "T" * 4000, 1)[0].replace("[earlier text cut: showing the last 4000 characters] ", "")
+    assert "[earlier text cut: showing the last 4000 characters]" in section
+
+
+def test_notes_of_exactly_4000_characters_carry_no_cut_marker(tmp_path):
+    sup = _supervisor(Path(tmp_path))
+    prompt = _verify_prompt(
+        sup, _planner_task(validationAttempts=1, validationNotes="x" * 4000))
+    section = prompt.split(PRIOR_HEADING, 1)[1]
+    assert "x" * 4000 in section
+    assert "earlier text cut" not in section
