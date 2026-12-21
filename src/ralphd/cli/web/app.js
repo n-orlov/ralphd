@@ -1699,10 +1699,14 @@ function renderJsonPreview(text, opts) {
     try { value = JSON.parse(body); } catch (e) { return null; }  // invalid JSON: stay raw
     return jsonValueNode(value, "artifact-preview-json json-tree");
   }
+  // Every line is a record, a blank or whitespace-only one included: it does
+  // not parse, so it stays raw behind the marker like any other. Only the
+  // empty segment after a final newline is no line at all.
+  const lines = body.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
   const records = [];
-  for (const line of body.split("\n")) {
+  for (const line of lines) {
     const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (!raw.trim()) continue;
     let value;
     try { value = JSON.parse(raw); } catch (e) {
       records.push(h("div", { class: "json-record json-record-invalid" }, [

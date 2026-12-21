@@ -8876,11 +8876,11 @@ variable, set through the CSSOM, which `style-src 'self'` allows); the indent
 is not text, so a deeply nested file under the limit stays linear in size, and
 the tree is built with an explicit stack, so no depth `JSON.parse` accepts is
 too deep to show. A `.jsonl` preview does the same
-one record per line; a line that does not parse is kept raw behind a
-`(not valid JSON)` marker. The preview stays the raw `<pre>` text, with no
+one record per line; a line that does not parse -- a blank or whitespace-only
+line included -- is kept raw behind a `(not valid JSON)` marker (only the empty
+segment after a final newline is not a line). The preview stays the raw `<pre>` text, with no
 error dialog, when the server truncated it (the `truncationNotice` stays), when
-the file is larger than 256 KiB, and when the JSON is invalid (or a `.jsonl` has no
-record); nesting depth never sends it raw. No agent text reaches
+the file is larger than 256 KiB, and when the JSON is invalid (or a `.jsonl` is empty); nesting depth never sends it raw. No agent text reaches
 `innerHTML` here either. `ralphctl artifacts <id> show`
 prints the same capped view, naming the cap when it applied; `pull` copies
 whole files.

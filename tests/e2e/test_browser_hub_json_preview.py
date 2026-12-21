@@ -156,15 +156,33 @@ def test_golden_jsonl_renders_line_by_line_with_an_unparsable_line_raw_and_marke
         '<span class="json-row">}</span></pre></div>'
         '<div class="json-record json-record-invalid"><span class="json-invalid-marker">(not valid JSON)</span>'
         '<pre class="json-raw-line">not json {</pre></div>'
+        # the interior blank CRLF line does not parse either: kept raw (empty) behind the marker, never dropped
+        '<div class="json-record json-record-invalid"><span class="json-invalid-marker">(not valid JSON)</span>'
+        '<pre class="json-raw-line"></pre></div>'
         '<div class="json-record"><pre class="json-line"><span class="json-row">[</span>'
         '<span class="json-row" style="--json-depth: 1;"><span class="json-bool">true</span></span>'
         '<span class="json-row">]</span></pre></div>'
         '</div>')
 
 
-def test_golden_jsonl_with_nothing_in_it_and_truncated_jsonl_stay_raw(hub):
+def test_golden_jsonl_keeps_every_blank_or_whitespace_line_raw_and_marked(hub):
     session, _ = hub
-    assert render(session, "\n\n", jsonl=True) is None
+    marked = ('<div class="json-record json-record-invalid"><span class="json-invalid-marker">(not valid JSON)</span>'
+              '<pre class="json-raw-line">%s</pre></div>')
+    one = ('<div class="json-record"><pre class="json-line"><span class="json-row">'
+           '<span class="json-number">1</span></span></pre></div>')
+    wrap = '<div class="artifact-preview-json json-tree json-lines">%s</div>'
+    # four lines in, four records out: blank, whitespace-only (kept as written) and a last line with no newline
+    assert render(session, "1\n\n \t \n1", jsonl=True) == wrap % (one + marked % "" + marked % " \t " + one)
+    # a file of blank lines is still rendered line by line, each one marked
+    assert render(session, "\n\n", jsonl=True) == wrap % (marked % "" + marked % "")
+    # only the empty segment after the final newline is not a line
+    assert render(session, "1\n", jsonl=True) == wrap % one
+
+
+def test_golden_empty_jsonl_and_truncated_jsonl_stay_raw(hub):
+    session, _ = hub
+    assert render(session, "", jsonl=True) is None
     assert render(session, '{"a": 1}\n', jsonl=True, truncated=True) is None
 
 
@@ -270,9 +288,9 @@ def test_an_invalid_json_artifact_opens_raw_with_no_dialog(hub):
 def test_a_jsonl_artifact_opens_line_by_line(hub):
     session, server = hub
     open_preview(session, server, "records.jsonl")
-    assert js(session, "document.querySelectorAll('.artifact-preview .json-record').length") == 3
+    assert js(session, "document.querySelectorAll('.artifact-preview .json-record').length") == 4
     assert js(session, "[...document.querySelectorAll('.artifact-preview .json-invalid-marker')]"
-                       ".map((m) => m.nextSibling.textContent)") == ["not json at all"]
+                       ".map((m) => m.nextSibling.textContent)") == ["not json at all", ""]
 
 
 def test_an_oversized_json_artifact_opens_raw(hub):
