@@ -771,26 +771,36 @@ def test_a_bound_worker_starts_with_its_records_and_an_unbound_one_with_none(tmp
     assert node.passes(capsys) == worker_start.Installation(identity, "c-1", 7)
 
 
-def test_a_worker_start_that_passes_keeps_running_and_opens_no_socket(tmp_path, capsys):
+def test_a_worker_start_that_passes_keeps_running_and_only_dials_its_controller(tmp_path, capsys):
     node = Node(tmp_path)
     identity = node.init(capsys)
     before = _tree(node.root)
-    process = subprocess.Popen(
-        node.child_argv(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),  # noqa: PLW1509
-    )
-    try:
-        assert select.select([process.stdout], [], [], wait_bound())[0], "the worker said nothing"
-        assert process.stdout.readline() == f"worker: installation {identity} checked\n"
-        assert process.poll() is None
-    finally:
-        process.kill()
-        process.communicate(timeout=wait_bound())
-    assert _tree(node.root) == before
-    assert not node.log.exists()
+    with socket.create_server(("127.0.0.1", 0)) as controller:  # accepts, and never answers
+        port = controller.getsockname()[1]
+        node.configure(controller_url=f"ws://127.0.0.1:{port}")
+        controller.settimeout(wait_bound())
+        process = subprocess.Popen(
+            node.child_argv(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),  # noqa: PLW1509
+        )
+        try:
+            assert select.select([process.stdout], [], [], wait_bound())[0], "the worker said nothing"
+            assert process.stdout.readline() == f"worker: installation {identity} checked\n"
+            link, _ = controller.accept()  # the dial, after which nothing is written until a welcome
+            with link:  # left open: the worker waits for its handshake to be answered
+                assert process.poll() is None
+                process.kill()
+        finally:
+            process.kill()
+            process.communicate(timeout=wait_bound())
+    after = _tree(node.root)
+    assert after.pop("state/attempt.json")[2] == b'{"attempt":1}'  # durable before the dial (P.2)
+    assert after.pop("state")[0] == before.pop("state")[0]  # its time moved with that one file
+    assert after == before
+    assert node.log.read_text().splitlines() == [f"socket.connect ('127.0.0.1', {port})"]
 
 
 @pytest.mark.parametrize(
