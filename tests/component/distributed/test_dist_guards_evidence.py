@@ -7,6 +7,9 @@ launcher, and every holder of one another process; where the launcher's state is
 launcher answers the worker too and its engines are fake ones behind stand-in processes. Every
 scenario ends with the catalogue passing the
 start-up consistency check.
+
+The rows of ownership run two such workers, node-a's and node-b's, on the one controller, each
+installation healthy with a run of its own.
 """
 
 from __future__ import annotations
@@ -22,11 +25,19 @@ needs.require_websockets()
 
 from ralphd.dist.controller import links
 from ralphd.dist.launcher.launcher import state_path
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.manifest import OBSERVATION_KIND
 from ralphd.dist.store import consistency
 from ralphd.dist.worker.records import WorkerRecords
-from tests.component.distributed.test_dist_links import Answering, Connection, Wire, decoded
+from ralphd.testing.distfake import manifests
+from tests.component.distributed.test_dist_links import (
+    ANSWERS,
+    Answering,
+    Connection,
+    Wire,
+    changed,
+    decoded,
+)
 from tests.component.distributed.test_dist_refusal_matrix_holds import (
     HOLDS,
     PENDING,
@@ -44,6 +55,12 @@ from tests.component.distributed.test_dist_refusal_matrix_holds import (
     settled_record_lost,
 )
 from tests.component.distributed.test_dist_refusal_matrix_stop import orphan_of_an_unbound_id
+from tests.component.distributed.test_dist_two_installations import (
+    assigned_to_each,
+    installations,
+    positions,
+    running_on_each,
+)
 
 pytestmark = pytest.mark.component
 
@@ -236,3 +253,84 @@ async def test_guard_orphan_command_entries(answering, variant: str) -> None:
 
     assert answering.rows(STOP) == [("unknown_binding",)], "J5: a binding without its record is never reported"
     assert seam.hits()["orphan_command_entries"] > 0
+
+
+FOREIGN_COPY = [("run-1", "conflicting_copy")]
+
+
+@pytest.fixture
+def pair(tmp_path):
+    with installations(tmp_path) as two:
+        yield two
+
+
+def from_node_b(b: Answering, message: str) -> None:
+    """node-a's worker's frame `message`, as the next one of node-b's link."""
+    link = b.controller.links["node-b"]
+    b.give_up(changed(message, link=link.link, attempt=link.attempt, number=link.inbound.applied + 1))
+
+
+@pytest.mark.parametrize("variant", ["own_runs_only"])
+async def test_guard_welcome_names_own_only(pair, variant: str) -> None:
+    """J5: node-b joins again while node-a's run has committed events. A position of a run it never
+    held would be one it refuses, and its refusal holds that run."""
+    a, b = pair
+    await assigned_to_each(a, b)
+    await running_on_each(a, b)
+
+    welcomed = []
+    for _ in range(2):  # the second hello carries what the first welcome had node-b report
+        await b.connect()
+        welcomed.append(b.down[0])
+        await b.pump()
+
+    assert b.rows(HOLDS) == [], "J5: a welcome names another installation's run"
+    assert [positions(welcome) for welcome in welcomed] == [["run-2"], ["run-2"]]
+    assert seam.hits()["welcome_names_own_only"] > 0
+
+
+@pytest.mark.parametrize("variant", ["crossed_result", "foreign_assignment_entry", "foreign_completion"])
+async def test_guard_owned_by_reporter(pair, variant: str) -> None:
+    """J5: node-b's link carries what only node-a's worker can say of node-a's run: a command's result,
+    an assignment entry of its hello or a completion."""
+    a, b = pair
+    a.reads_launcher = True
+    await assigned_to_each(a, b)
+    if variant == "crossed_result":
+        a.bind_command("c-1", "run-1")
+        [command] = a.take_down()
+        await a.give_down(command)
+        [result] = [frame for frame in a.take_up() if decoded(frame)["type"] == "result"]
+        from_node_b(b, result)
+    elif variant == "foreign_assignment_entry":
+        [entry] = decoded(await a.hello())["entries"]
+        hello = decoded(await b.hello())
+        hello["entries"].append(entry)
+        hello["digest"] = manifests.manifest_digest(hello)
+        admit(b, codec.canonical_dumps(hello).decode())
+    else:
+        await running_on_each(a, b)
+        a.end("run-1")
+        await a.ingest()
+        [finished] = [frame for frame in a.take_up() if decoded(frame)["type"] == "finished"]
+        from_node_b(b, finished)
+
+    assert b.rows(HOLDS) == FOREIGN_COPY, "J5: what another installation says of a run is taken as its own"
+    assert b.rows(PENDING) == [] and b.rows(VERDICTS) == []
+    assert all(answer is None for _, answer in b.rows(ANSWERS))
+    assert seam.hits()["owned_by_reporter"] > 0
+
+
+@pytest.mark.parametrize("variant", ["cross_counted"])
+async def test_guard_missing_check_own_only(pair, variant: str) -> None:
+    """J5: node-b's hello lists its own run and not node-a's, which node-a is running."""
+    a, b = pair
+    await assigned_to_each(a, b)
+    await running_on_each(a, b)
+
+    for wire in (b, a):
+        await wire.connect()
+        await wire.pump()
+
+    assert b.rows(HOLDS) == [], "J5: another installation's assignment is counted as missing"
+    assert seam.hits()["missing_check_own_only"] > 0

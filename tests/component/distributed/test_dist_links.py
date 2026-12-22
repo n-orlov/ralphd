@@ -72,11 +72,26 @@ def of_type(messages, kind: str) -> list[dict]:
 
 
 class Wire:
-    """node-a's worker and a controller with node-a and node-b registered. `up` holds what the worker
-    sent and was not delivered yet, `down` what the controller did."""
+    """A node's worker, node-a's unless named, and a controller with node-a and node-b registered.
+    `up` holds what the worker sent and was not delivered yet, `down` what the controller did.
+    `controlling` is another wire's controller, for the second node's worker beside it."""
 
-    def __init__(self, path: Path, *, window: int = EVENT_WINDOW) -> None:
-        self.controlling = Controlling(path)
+    def __init__(
+        self,
+        path: Path,
+        *,
+        window: int = EVENT_WINDOW,
+        node: str = "node-a",
+        identity: str = "inst-a",
+        controlling: Controlling | None = None,
+    ) -> None:
+        self.node, self.identity = node, identity
+        self._owns_catalogue = controlling is None
+        if controlling is None:
+            controlling = Controlling(path)
+        else:
+            path.mkdir()
+        self.controlling = controlling
         self.controller, self.ledger = self.controlling.controller, self.controlling.ledger
         (path / "state").mkdir()
         self.run_root = path / "runs"
@@ -96,7 +111,8 @@ class Wire:
     def close(self) -> None:
         if self.session is not None:
             self.session.close()
-        self.controlling.conn.close()
+        if self._owns_catalogue:
+            self.controlling.conn.close()
 
     # ---- the worker's parts ------------------------------------------------------------------------
 
@@ -111,7 +127,7 @@ class Wire:
             return reply("none")
         ended = identity["exit"]
         if ended is None:
-            return live(assignment)
+            return live(assignment, marker=self.identity)
         return reply("exited", outcome=ended["outcome"], evidence="record", mark=ended["mark"])
 
     async def bind(self) -> None:
@@ -134,8 +150,8 @@ class Wire:
             sent.append(message)
 
         scanner = Scanner(
-            store=self.records, bind=self.bind, query=self.query, run_root=self.run_root, node="node-a",
-            identity="inst-a", clock=FakeClock(),
+            store=self.records, bind=self.bind, query=self.query, run_root=self.run_root, node=self.node,
+            identity=self.identity, clock=FakeClock(),
         )
         assert (await scanner.hello(self.attempt, keep)).failed is None
         [message] = sent
@@ -154,8 +170,8 @@ class Wire:
             store=self.records,
             launches=Launches(store=self.records, request=self.request, clock=FakeClock(), delay=lambda n: 1),
             send=self._send,
-            node="node-a",
-            identity="inst-a",
+            node=self.node,
+            identity=self.identity,
             clock=self.clock,
             retransmit_interval=INTERVAL,
             read_event=self._read,
@@ -167,19 +183,19 @@ class Wire:
 
     @property
     def linked(self) -> bool:
-        return "node-a" in self.controller.links
+        return self.node in self.controller.links
 
     def collect(self) -> None:
         """Move what the controller queued onto the wire."""
-        link = self.controller.links.get("node-a")
+        link = self.controller.links.get(self.node)
         while link is not None and not link.outbox.empty():
             self.down.append(link.outbox.get_nowait())
 
     def give_up(self, message: str) -> bool:
         """Deliver one frame to the controller; false when that ended the link."""
-        if links.receive(self.controller, self.ledger, "node-a", "inst-a", message):
+        if links.receive(self.controller, self.ledger, self.node, self.identity, message):
             return True
-        delivery.end_link(self.controller, self.ledger, "node-a", decoded(message)["link"], "error")
+        delivery.end_link(self.controller, self.ledger, self.node, decoded(message)["link"], "error")
         self.connection.abort()
         return False
 
@@ -241,7 +257,7 @@ class Wire:
             self.run_root / run,
             assignment=assignment,
             epoch=1,
-            marker="inst-a",
+            marker=self.identity,
             payload=codec.canonical_dumps(
                 {"events": events, "hold_at": events, "hold_timeout": 120, "outcome": outcome}
             ).decode(),
@@ -495,8 +511,8 @@ class Answering(Wire):
     """A `Wire` whose worker handles commands, its answers going out on the newest link. An
     assignment's record stays ``pending``, so a command for it is answered `superseded` at once."""
 
-    def __init__(self, path: Path) -> None:
-        super().__init__(path)
+    def __init__(self, path: Path, **kwargs) -> None:
+        super().__init__(path, **kwargs)
 
         async def answered(command, binding, reply) -> None:
             await self.session.result(command, binding, reply)

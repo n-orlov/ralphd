@@ -15,7 +15,7 @@ The run dir of a run is ``<run root>/<run id>``.
 
 A launcher starts before it answers anything (`open`): the generation goes up by one, its queue of
 requests and children is empty, and it reconciles what the launchers before it left
-[`launcher_start_reconcile`]. A ``starting`` or ``live`` assignment is ``live`` when the process of its
+[`launcher_start_reconcile`], under its own run root alone [`launcher_scoped`]. A ``starting`` or ``live`` assignment is ``live`` when the process of its
 own identity record holds the run's lock (`process_holds_lock`: that it runs is not enough),
 ``exited`` (``record``) when the launcher can take the lock and the id's exit record is there, and
 otherwise ``ambiguous``. A ``begin`` alone at ``none``, which acted on nothing, has its never-started
@@ -425,6 +425,25 @@ class Launcher:
         write_record(path, {"generation": self.generation}, self.fs)
 
     def _reconcile(self) -> None:
+        """Settle what the launchers before this one left under its run root, and nothing else: what a
+        launcher of another node keeps is that launcher's alone [``launcher_scoped``]."""
+        self._reconcile_run_root()
+        if seam.enabled("launcher_scoped"):
+            return
+        # disabled, a start settles what every launcher beside this run root keeps too
+        with os.scandir(os.path.dirname(self.run_root)) as entries:
+            beside = [one.path for one in entries if os.path.isdir(os.path.join(one.path, STATE_DIR))]
+        for run_root in beside:
+            if run_root != self.run_root:
+                Launcher(
+                    run_root=run_root,
+                    engine_command=self.engine_command,
+                    launch_timeout=self.launch_timeout,
+                    clock=self.clock,
+                    fs=self.fs,
+                )._reconcile_run_root()
+
+    def _reconcile_run_root(self) -> None:
         """Settle every `starting` and `live` row, and finish every `begin` alone at `none`."""
         for path in _records_of(os.path.join(self.run_root, STATE_DIR)):
             self._settle_row(path)

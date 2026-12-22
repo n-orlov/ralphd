@@ -627,6 +627,11 @@ A record that cannot be read is left as it is, and nothing is decided beside it.
 generation refuses the start (`generation_unreadable`), and a write or a lock that fails during it
 stops the launcher before it serves.
 
+A start settles only what is under its own run root (`launcher_scoped`). Each node's launcher keeps its
+records, engines and requests to itself, so one node's launcher dying or restarting changes nothing on
+another node: the other's engines keep their child status, its records and open requests stay as they
+were, and no run of it is held.
+
 A recorded state is not decided again, and nothing spawns twice. What a request does at each state:
 
 | State | `start` | `cancel` or `stop` |
