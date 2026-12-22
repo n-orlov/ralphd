@@ -7,6 +7,7 @@ asked to start; the last test runs it as a child process with the fake engine as
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import socket
@@ -28,7 +29,7 @@ from ralphd.dist.launcher.launcher import (
 from ralphd.dist.launcher.server import BadConfig, load_config, serve
 from ralphd.dist.lock import LockState, read_lock, try_lock
 from ralphd.dist.protocol import codec, engine_records
-from ralphd.dist.protocol.durable import Filesystem, write_record
+from ralphd.dist.protocol.durable import write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import read_oracle
 from tests.event_wait import wait_bound, wait_for_event
@@ -284,37 +285,116 @@ def test_an_end_at_starting_is_not_acted_on(root, verb: str) -> None:
     assert Path(state_path(root, "a-1")).read_bytes() == before
 
 
-class LockAtWrite(Filesystem):
-    """Reads the run's lock at the moment each state record is renamed into place."""
+# ---- the durable write of a state -----------------------------------------------------------------
 
-    def __init__(self, run_dir: Path) -> None:
-        self.run_dir = run_dir
-        self.writes: list[tuple[str, LockState]] = []
+
+class Disk:
+    """What reaches the kernel for the state records, in order, and the run's lock after each step.
+
+    It watches the real `os` calls, so a sync or a rename left out anywhere above them is missing.
+    """
+
+    def __init__(self, root: Path, monkeypatch) -> None:
+        self.states = os.path.dirname(state_path(root, "a-1"))
+        self.run_dir = root / "run-1"
+        self.steps: list[tuple[str, str | None, LockState]] = []
+        self.synced: list[tuple[str, list[str]]] = []  # each directory synced, and its entries then
+        self.failing: str | None = None  # the step that fails instead of happening
+        self._fsync, self._rename = os.fsync, os.rename
+        monkeypatch.setattr(os, "fsync", self.fsync)
+        monkeypatch.setattr(os, "rename", self.rename)
+
+    def note(self, step: str, state: str | None = None) -> None:
+        self.steps.append((step, state, read_lock(self.run_dir)))
+
+    def _fail(self, step: str) -> None:
+        if step == self.failing:
+            raise OSError(errno.EIO, step)
+
+    def fsync(self, fd: int) -> None:
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        if path == self.states:
+            self._fail("sync directory")
+            self._fsync(fd)
+            self.note("sync directory")
+        elif os.path.dirname(path) == self.states:
+            self._fail("sync record")
+            state = json.loads(Path(path).read_bytes())["state"]  # whole when it is synced
+            self._fsync(fd)
+            self.note("sync record", state)
+        else:
+            self._fsync(fd)
+        if os.path.isdir(path):
+            self.synced.append((path, os.listdir(path)))
 
     def rename(self, source: str, target: str) -> None:
-        state = json.loads(Path(source).read_bytes())["state"]
-        self.writes.append((state, read_lock(self.run_dir)))
-        super().rename(source, target)
+        self._rename(source, target)
+        if target == state_path(self.run_dir.parent, "a-1"):
+            self.note("rename", json.loads(Path(target).read_bytes())["state"])
+
+
+def durable_write(state: str, lock: LockState) -> list[tuple[str, str | None, LockState]]:
+    return [("sync record", state, lock), ("rename", state, lock), ("sync directory", None, lock)]
 
 
 @pytest.mark.parametrize(
     "request_, state",
-    [
-        (end("cancel"), "cancelled"),
-        (end("stop"), "cancelled"),
-        (start(payload="x"), "refused"),
-        (start(), "starting"),
-    ],
-    ids=["cancel", "stop", "invalid", "start"],
+    [(end("cancel"), "cancelled"), (end("stop"), "cancelled"), (start(payload="x"), "refused")],
+    ids=["cancel", "stop", "invalid"],
 )
-def test_a_decision_holds_the_run_lock_while_it_is_written(root, request_: dict, state: str) -> None:
-    fs = LockAtWrite(root / "run-1")
-    launcher = open_launcher(root, fs=fs)
+def test_a_never_started_decision_holds_the_run_lock_until_it_is_durable(
+    root, monkeypatch, request_: dict, state: str
+) -> None:
+    launcher = open_launcher(root)
+    disk = Disk(root, monkeypatch)
 
-    launcher.handle(request_)
+    assert launcher.handle(request_)["state"] == state
 
-    assert fs.writes == [(state, LockState.HELD)]
+    # both syncs happen, and the lock is still held when the last of them has returned
+    assert disk.steps == durable_write(state, LockState.HELD)
     assert read_lock(root / "run-1") is LockState.FREE
+
+
+def test_starting_is_durable_before_the_lock_is_released_and_the_engine_spawned(root, monkeypatch) -> None:
+    disk = Disk(root, monkeypatch)
+    launcher = open_launcher(root, spawn=lambda argv: disk.note("spawn"))
+    disk.steps.clear()
+
+    assert launcher.handle(start()) == reply("starting")
+
+    assert disk.steps == [*durable_write("starting", LockState.HELD), ("spawn", None, LockState.FREE)]
+
+
+@pytest.mark.parametrize("request_", [start(), end("cancel"), end("stop")], ids=["start", "cancel", "stop"])
+def test_ambiguous_is_durable_when_it_is_answered(root, monkeypatch, request_: dict) -> None:
+    launcher = open_launcher(root)
+    with try_lock(root / "run-1"):
+        disk = Disk(root, monkeypatch)
+        assert launcher.handle(request_) == reply("ambiguous", "lock_held")
+        assert disk.steps == durable_write("ambiguous", LockState.HELD)
+
+
+@pytest.mark.parametrize("step", ["sync record", "sync directory"])
+@pytest.mark.parametrize("request_", [start(), start(payload="x"), end()], ids=["start", "invalid", "cancel"])
+def test_a_state_that_could_not_be_synced_is_no_answer_and_spawns_nothing(
+    root, monkeypatch, request_: dict, step: str
+) -> None:
+    spawns = Spawns(root)
+    launcher = open_launcher(root, spawn=spawns)
+    disk = Disk(root, monkeypatch)
+    disk.failing = step
+
+    assert launcher.handle(request_) == refused("io_error")
+
+    assert spawns.argvs == [] and read_lock(root / "run-1") is LockState.FREE
+
+
+def test_the_directories_of_the_records_are_durable_once_the_launcher_is_open(root, monkeypatch) -> None:
+    disk = Disk(root, monkeypatch)
+    open_launcher(root)
+    synced = dict(disk.synced)
+    for directory in (root / ".launcher" / "state", root / ".launcher", root):
+        assert directory.name in synced[str(directory.parent)]
 
 
 # ---- the configuration, the socket and the process ------------------------------------------------
