@@ -1,16 +1,18 @@
-"""D.3's refusal matrix, the rows about what a frame or its absence may cause (PRD D.3 rows 34, 35 and
-38).
+"""D.3's refusal matrix, the rows about what a frame or its absence may cause (PRD D.3 rows 32 to 36
+and 38).
 
-The controller is the real link handling on a real catalogue behind a loopback websocket (the harness
-of ``test_dist_worker_start``), and time is the fake clock. For row 38 the worker is the real start
-sequence on real records with the real launcher on a socket; row 34's reports, which a healthy worker
-does not make, are written by the test. Row 35's outage is made on a hand-moved link
-(``test_dist_links.Wire``).
+For rows 33, 34 and 38 the controller is the real link handling on a real catalogue behind a loopback
+websocket (the harness of ``test_dist_worker_start``), and time is the fake clock. For row 38 the
+worker is the real start sequence on real records with the real launcher on a socket; the hellos and
+reports of rows 33 and 34, which a healthy worker does not make, are written by the test. Rows 32, 35
+and 36 are made on a hand-moved link (``test_dist_links.Wire``) between the real controller and the
+real worker, a late or altered frame being the real one delivered again.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 
 import pytest
@@ -21,14 +23,38 @@ needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import admin_server, delivery
+from ralphd.dist.controller import admin_server, assignments, commands, delivery, links
+from ralphd.dist.controller.classification import CLASSES
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_writes
 from ralphd.dist.launcher.launcher import state_path
 from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests
 from tests.component.distributed.test_dist_completion import restart_controller
-from tests.component.distributed.test_dist_links import Wire, assigned
+from tests.component.distributed.test_dist_links import (
+    Connection,
+    Wire,
+    assigned,
+    changed,
+    decoded,
+    of_type,
+)
+from tests.component.distributed.test_dist_refusal_matrix_holds import completed
+from tests.component.distributed.test_dist_resume_history import (
+    DIFFERS,
+    EQUAL,
+    HOLDS,
+    History,
+    Resumable,
+    answer_first,
+    answer_of,
+    catalogue,
+    delivered,
+    nothing_applied,
+    of_this_link,
+    resumed_history,
+)
 from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401  (a fixture)
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -118,6 +144,206 @@ async def test_pending_record_needs_fresh_authority(node, controller, situation)
     assert {r["assignment"]: r["state"] for r in node.records.assignments()} == {
         f"a-{n}": "pending" for n in (1, 2, 3)
     }
+
+
+# ---- row 32: what comes late, twice or from a settled epoch ---------------------------------------
+
+
+@pytest.fixture
+def resumable(tmp_path):
+    seam.reset_hits()
+    one = Resumable(tmp_path)
+    one.reads_launcher = True
+    yield one
+    one.close()
+
+
+async def superseded_link_frame_of_the_worker(wire: Resumable) -> None:
+    await assigned(wire, "run-1")
+    wire.engine("run-1", 2, emitted=1)
+    await wire.ingest()
+    await wire.pump()
+    wire.emit("run-1", 1)
+    await wire.ingest()
+    [late] = wire.take_up()
+    await wire.connect()
+    wire.take_up()  # the new link's own copy is not delivered
+    wire.take_down()
+    before = catalogue(wire)
+    unequal = {"seq": 1, "content": {"other": True}}  # not what is committed at 1
+
+    # the event it would commit, and one that would hold the run
+    for frame in (late, changed(late, events=[unequal])):
+        assert wire.give_up(frame)
+
+    assert catalogue(wire) == before and wire.take_down() == [] and wire.linked
+    assert delivered(wire, of_this_link(wire, late)) == "applied"  # the link alone made the difference
+    assert wire.committed() == [1, 2]
+
+
+async def superseded_link_frame_of_the_controller(wire: Resumable) -> None:
+    await assigned(wire, "run-1")
+    wire.bind_command("c-1")
+    [late] = wire.take_down()
+    await wire.connect()
+    welcome, *rest = wire.take_down()
+    await wire.give_down(welcome)
+    records = wire.records.assignments()
+
+    await wire.give_down(late)
+
+    assert wire.records.command("c-1") is None and wire.records.assignments() == records
+    assert wire.take_up() == []
+    for message in rest:
+        await wire.give_down(message)
+    assert wire.records.command("c-1") is not None  # as the current link's it is handled
+
+
+async def older_attempts_hello(wire: Resumable) -> None:
+    await assigned(wire, "run-1")
+    old = decoded(await wire.hello())
+    await wire.connect()
+    live_link, before = wire.controller.links["node-a"], catalogue(wire)
+    attempts = wire.rows("SELECT * FROM connection_attempts")
+
+    def late(**changes) -> str:
+        """The old dial's hello, naming a generation the catalogue never reached."""
+        fields = {**old, "generation": 10**6, **changes}
+        fields["digest"] = manifests.manifest_digest(fields)
+        return codec.canonical_dumps(fields).decode()
+
+    admission, link = links.accept_hello(wire.controller, wire.ledger, late(), Connection())
+
+    assert (admission.outcome, link) == ("dropped", None)
+    assert wire.controller.links["node-a"] is live_link and catalogue(wire) == before
+    assert wire.rows("SELECT * FROM connection_attempts") == attempts
+    # the attempt alone made the difference
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, late(attempt=wire.attempt + 1), Connection())
+    assert admission.outcome == "stopped"
+
+
+async def exact_duplicate_of_an_applied_frame(wire: Resumable) -> None:
+    await assigned(wire, "run-1")
+    wire.engine("run-1", 1)
+    await wire.ingest()
+    [sent] = wire.take_up()
+    assert wire.give_up(sent)
+    [ack] = of_type(wire.take_down(), "link_ack")
+    before = catalogue(wire)
+
+    assert wire.give_up(sent)
+
+    assert of_type(wire.take_down(), "link_ack") == [ack] and catalogue(wire) == before and wire.linked
+
+
+async def history_of_a_settled_epoch(wire: Resumable, *, resumed: bool) -> tuple[History, str]:
+    """run-1's first epoch has two events, a `failed` verdict and `c-1` answered, the run resumed or
+    not: its frames and the `result` frame, all delivered once."""
+    if resumed:
+        history = await resumed_history(wire)
+        return history, await answer_first(wire, history)
+    await assigned(wire, "run-1")
+    wire.engine("run-1", 2, outcome="failed")
+    await wire.ingest()
+    events = [message for message in wire.up if decoded(message)["type"] == "events"]
+    await wire.pump()
+    commands.request(wire.controller, wire.ledger, "c-1", "run-1", "note", "{}")
+    [command] = wire.take_down()
+    wire.end("run-1")
+    await wire.ingest()
+    [finished] = [message for message in wire.up if decoded(message)["type"] == "finished"]
+    await wire.pump()
+    await wire.give_down(command)
+    [result] = [message for message in wire.up if decoded(message)["type"] == "result"]
+    await wire.pump()
+    assert wire.rows("SELECT outcome FROM verdicts") == [("failed",)]
+    return History(events, finished, command, ""), result
+
+
+# the frame of the settled epoch: as it was, then unequal to what is committed
+SETTLED = {
+    "event": ("the_first_event", "an_event_of_other_content"),
+    "tuple": ("the_tuple", "a_tuple_of_another_outcome"),
+    "result": ("the_result", "another_answer"),
+}
+
+
+def settled_frame(kind: str, *, resumed: bool, equal: bool):
+    async def case(wire: Resumable) -> None:
+        history, result = await history_of_a_settled_epoch(wire, resumed=resumed)
+        before = catalogue(wire)
+        same, other = SETTLED[kind]
+        build = EQUAL[same] if equal else DIFFERS[other].frame
+
+        disposition = delivered(wire, of_this_link(wire, build(history, result)))
+
+        if equal:
+            assert disposition == "applied" and catalogue(wire) == before
+            return
+        assert disposition == "refused" and wire.rows(HOLDS) == [("run-1", DIFFERS[other].cause)]
+        assert {name: rows for name, rows in catalogue(wire)[1].items() if name != "holds"} == {
+            name: rows for name, rows in before[1].items() if name != "holds"
+        }
+
+    return case
+
+
+def older_epochs_command(kind: str, answer: str):
+    async def case(wire: Resumable) -> None:
+        history = await resumed_history(wire, kind)
+        before = catalogue(wire)[1]
+
+        result = await answer_first(wire, history)
+
+        assert (decoded(result)["answer"], decoded(result)["epoch"]) == (answer, 1)
+        assert wire.records.command("c-1")["reply"]["answer"] == answer  # durable
+        assert answer_of(wire) == (1, answer) and wire.rows(HOLDS) == []
+        after = catalogue(wire)[1]
+        for name in ("events", "event_cursors", "completion_pending", "verdicts"):
+            assert after[name] == before[name]
+        nothing_applied(wire)
+
+    return case
+
+
+async def older_epochs_assignment(wire: Resumable) -> None:
+    history = await resumed_history(wire)
+    await answer_first(wire, history)
+    [(first,)] = wire.rows("SELECT assignment_id FROM assignments WHERE epoch = 1")
+    number = decoded(history.resumed)["number"] + 1
+    frame = changed(history.resumed, type="resend", epoch=1, assignment=first, number=number)
+    before, records = catalogue(wire), wire.records.assignments()
+
+    with pytest.raises(Unacceptable, match="older epoch"):
+        await wire.give_down(frame)
+
+    assert wire.records.assignments() == records and catalogue(wire) == before
+    assert of_type(wire.up, "accepted") == []
+    nothing_applied(wire)
+
+
+ROW_32 = {
+    "superseded_link_frame_of_the_worker": superseded_link_frame_of_the_worker,
+    "superseded_link_frame_of_the_controller": superseded_link_frame_of_the_controller,
+    "older_attempts_hello": older_attempts_hello,
+    "exact_duplicate_of_an_applied_frame": exact_duplicate_of_an_applied_frame,
+    **{
+        f"{'equal' if equal else 'unequal'}_{kind}_of_a_{'resumed' if resumed else 'settled'}_epoch": settled_frame(
+            kind, resumed=resumed, equal=equal
+        )
+        for kind in SETTLED
+        for resumed in (False, True)
+        for equal in (True, False)
+    },
+    "older_epochs_command": older_epochs_command("note", "engine_gone"),
+    "older_epochs_abort": older_epochs_command(commands.ABORT, "already_exited"),
+    "older_epochs_assignment": older_epochs_assignment,
+}
+
+
+@pytest.mark.parametrize("name", ROW_32)
+async def test_stale_and_historical_frames(resumable, name: str) -> None:
+    await ROW_32[name](resumable)
 
 
 # ---- row 34: a report with no authority -----------------------------------------------------------
@@ -219,6 +445,66 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
             assert (assignment.type, assignment["run"]) == ("assignment", "run-9")
 
 
+# ---- row 33: a hello P.7 step 1 refuses -----------------------------------------------------------
+
+# Each hello would also be refused or dropped by every later check of step 1 that it could reach, and
+# would stop the controller or hold the runs if it were applied: its first failing check is reported.
+# name -> (the hello's arguments, the reason it is closed with, the disconnects it adds)
+UNBOUND = {"catalogue": None, "generation": None}
+IMPOSTORS = {
+    "other_identity": (
+        {"identity": "inst-z", "attempt": 9, "catalogue": "cat-other"}, "identity_mismatch", []
+    ),
+    "other_identity_at_a_low_attempt": (
+        {"identity": "inst-z", "attempt": 1, "catalogue": "cat-other"}, "identity_mismatch", []
+    ),
+    "other_identity_unbound_with_entries": (
+        {"identity": "inst-z", "attempt": 1, "entries": HEALTHY, **UNBOUND}, "identity_mismatch", []
+    ),
+    "unregistered_name": (
+        {"name": "node-z", "identity": "inst-z", "attempt": 1, "entries": HEALTHY, **UNBOUND},
+        "node_unknown",
+        [("node-z", "closed")],
+    ),
+    "unbound_with_entries": ({"attempt": 9, "entries": HEALTHY, **UNBOUND}, "unbound_manifest", []),
+    "unbound_with_entries_at_a_low_attempt": (
+        {"attempt": 1, "entries": HEALTHY, **UNBOUND}, "unbound_manifest", []
+    ),
+}
+
+
+@pytest.mark.parametrize("name", IMPOSTORS)
+async def test_refuse_impostor_hello(controller, name: str) -> None:
+    fields, reason, added = IMPOSTORS[name]
+    disconnects = "SELECT node, cause FROM node_disconnects"
+
+    def kept() -> list:
+        return run_state(controller) + controller.ledger.read(
+            lambda view: [view.rows("SELECT * FROM nodes"), view.rows("SELECT * FROM connection_attempts")]
+        )
+
+    async with controller.listening() as url, asyncio.timeout(wait_bound()), transport.dial(url) as link:
+        welcome = await welcomed(link, controller, attempt=5)
+        live_link = controller.controller.links["node-a"]
+        before = kept()
+
+        async with transport.dial(url) as other:
+            await transport.send_text(other, manifests.hello(**fields))
+            assert await closed_with(other) == reason
+
+        last = controller.admissions[-1]
+        assert (last.outcome, last.reason, last.supersedes) == ("refused", reason, False)
+        assert kept() == before
+        assert controller.ledger.read(lambda view: view.rows(disconnects)) == added
+        assert controller.controller.links == {"node-a": live_link} and controller.eligible()
+        # and the live link still carries its frames
+        of_run_1 = {"run": "run-1", "epoch": 1, "assignment": "a-1", "number": 1}
+        accepted = frames.encode_frame("accepted", link=welcome.link, attempt=welcome.attempt, **of_run_1)
+        await transport.send_text(link, accepted.decode())
+        ack = await received(link)
+        assert (ack.type, ack["dispositions"]) == ("link_ack", [{"number": 1, "disposition": "applied"}])
+
+
 # ---- row 35: silence is no verdict ----------------------------------------------------------------
 
 # a month of the controller's clock: no deadline of the package is near it
@@ -268,3 +554,116 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
     assert wire.rows("SELECT epoch, outcome FROM verdicts") == [(1, "succeeded")]
     assert wire.rows("SELECT epoch, node FROM assignments") == [(1, "node-a")]
     assert wire.rows("SELECT * FROM holds") == [] and wire.rows("SELECT * FROM stop") == []
+
+
+# ---- row 36: the first matching class wins --------------------------------------------------------
+
+# Each case delivers, to the real controller's classification with its real judges, a frame that is
+# of two adjacent classes, and shows it to be of the later one too with the earlier's condition gone.
+# run-1's engine has emitted three events and exited, and none of its frames is delivered.
+
+
+def classified(wire: Wire, message: str | bytes) -> str:
+    return assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", message).kind
+
+
+def superseded(frame: str) -> str:
+    return changed(frame, link=decoded(frame)["link"] + 1)
+
+
+def unreadable(frame: str, **fields) -> str:
+    """A frame the codec refuses, its envelope untouched: a field its type does not have."""
+    return changed(frame, unknown=1, **fields)
+
+
+def stop_rows(wire: Wire) -> list:
+    return wire.rows("SELECT cause FROM stop")
+
+
+def stand_the_stop(wire: Wire) -> None:
+    wire.controlling.stop()
+    assert stop_rows(wire) == [("gen_ahead",)]
+
+
+async def framing_and_stale(wire: Wire, events: list[str], finished: str) -> None:
+    late = superseded(events[0])
+    assert classified(wire, late.encode()) == "framing"  # not a text frame
+    assert classified(wire, late) == "stale"
+
+
+async def stale_and_stop(wire: Wire, events: list[str], finished: str) -> None:
+    stand_the_stop(wire)
+    further = changed(events[0], epoch=2)  # proves a further stop cause
+    assert classified(wire, superseded(further)) == "stale"
+    assert stop_rows(wire) == [("gen_ahead",)]  # its contents unread
+    assert classified(wire, further) == "stop"
+    assert stop_rows(wire) == [("gen_ahead,unknown_assignment",)]
+
+
+async def stop_and_codec(wire: Wire, events: list[str], finished: str) -> None:
+    assert classified(wire, unreadable(events[0])) == "codec"
+    stand_the_stop(wire)
+    frame = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", unreadable(events[0]))
+    assert (frame.kind, frame.ends_link) == ("stop", False)
+
+
+async def codec_and_stop_evidence(wire: Wire, events: list[str], finished: str) -> None:
+    assert classified(wire, unreadable(events[0], epoch=2)) == "codec"
+    assert stop_rows(wire) == []
+    assert classified(wire, changed(events[0], epoch=2)) == "stop_evidence"
+    assert stop_rows(wire) == [("unknown_assignment",)]
+
+
+async def stop_evidence_and_contradiction(wire: Wire, events: list[str], finished: str) -> None:
+    fields = decoded(finished)
+    disagreeing = changed(finished, launcher={**fields["launcher"], "outcome": "failed"})
+    both = changed(disagreeing, tuple={**fields["tuple"], "epoch": 2})  # an epoch never issued
+    assert classified(wire, both) == "stop_evidence"
+    assert stop_rows(wire) == [("unknown_assignment",)] and wire.rows(HOLDS) == []
+    with seam.disabled("stop_admission"):  # without the stop's say the rest is a contradiction
+        assert classified(wire, disagreeing) == "contradiction"
+    assert wire.rows(HOLDS) == [("run-1", "completion_unproven")]
+
+
+async def contradiction_and_duplicate(wire: Wire, events: list[str], finished: str) -> None:
+    for frame in (*events, finished):
+        assert wire.give_up(frame)
+    assert classified(wire, finished) == "duplicate" and wire.rows(HOLDS) == []
+    disagreeing = {**decoded(finished)["launcher"], "outcome": "failed"}
+    assert classified(wire, changed(finished, launcher=disagreeing)) == "contradiction"
+    assert wire.rows(HOLDS) == [("run-1", "completion_unproven")]
+
+
+async def duplicate_and_held(wire: Wire, events: list[str], finished: str) -> None:
+    assert wire.give_up(events[0])
+    wire.controlling.hold("run-1")
+    assert classified(wire, events[0]) == "duplicate"
+    assert classified(wire, events[1]) == "held" and wire.committed() == [1]
+
+
+async def held_and_ordinary(wire: Wire, events: list[str], finished: str) -> None:
+    wire.controlling.hold("run-1")
+    assert classified(wire, events[0]) == "held" and wire.committed() == []
+    with seam.disabled("hold_admission"):  # without the hold's say it is an ordinary frame
+        assert classified(wire, events[0]) == "ordinary"
+    assert wire.committed() == [1]
+
+
+ADJACENT = {
+    ("framing", "stale"): framing_and_stale,
+    ("stale", "stop"): stale_and_stop,
+    ("stop", "codec"): stop_and_codec,
+    ("codec", "stop_evidence"): codec_and_stop_evidence,
+    ("stop_evidence", "contradiction"): stop_evidence_and_contradiction,
+    ("contradiction", "duplicate"): contradiction_and_duplicate,
+    ("duplicate", "held"): duplicate_and_held,
+    ("held", "ordinary"): held_and_ordinary,
+}
+
+
+@pytest.mark.parametrize("pair", ADJACENT, ids="-".join)
+async def test_classification_order(wire, pair: tuple[str, str]) -> None:
+    assert list(ADJACENT) == list(itertools.pairwise(CLASSES))
+    events, finished = await completed(wire)
+
+    await ADJACENT[pair](wire, events, finished)
