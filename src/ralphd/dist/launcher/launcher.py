@@ -5,7 +5,7 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 * ``.launcher.lock``: held for the launcher's life, so a second launcher of the run root is refused
   ``launcher_locked``;
 * ``.launcher/state/<sha256 of the assignment id>.json``: one durable record per assignment id
-  (assignment, run, epoch, state, reason). No record is the state ``none``.
+  (assignment, run, epoch, state, reason, confirmed). No record is the state ``none``.
 
 The run dir of a run is ``<run root>/<run id>``.
 
@@ -19,11 +19,16 @@ recorded state is not decided again. From ``none``:
   ``cancelled``; not taken, ``ambiguous``.
 
 A never-started decision (``cancelled``, ``refused``) holds the run's lock until its record is
-durable [`lock_held_across_decision`].
+durable [`lock_held_across_decision`]. It is written twice: unconfirmed, and, only once that write
+is durable, confirmed. An unconfirmed record is no state, whichever launcher finds it: it reads as
+``none``, and the next request decides again, taking the lock first. So what a write that failed or
+was cut short leaves on disk never becomes a decision without the lock.
 
 A state whose write fails is not the assignment's state, even when its file can be read: the request
 is refused ``io_error``, the state before it stands, and the next request decides from there. A
-launcher syncs the records it finds when it opens, before it answers with one.
+launcher syncs the records it finds when it opens, before it answers with one. It can find, and
+answers with, a record whose write failed: ``starting`` or ``ambiguous``, neither of which says the
+run never starts, or a confirmed decision, whose unconfirmed write was durable under the lock.
 
 A payload is one JSON object the codec decodes, whose launch argument fits in one argument of a
 process.
@@ -56,6 +61,9 @@ from ralphd.dist.protocol.frames import one_of
 LOCK_FILE = ".launcher.lock"
 STATE_DIR = os.path.join(".launcher", "state")
 
+# the states that say no engine of the assignment will ever start
+NEVER_STARTED: tuple[str, ...] = ("cancelled", "refused")
+
 # Linux's bound on one argument of a process, its final NUL included
 MAX_ARGUMENT_BYTES = 128 * 1024
 
@@ -69,12 +77,20 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "io_error",
 )
 
+
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_allowed_value", type(value).__name__)
+    return value
+
+
 RECORD_FIELDS: dict[str, codec.Field] = {
     "assignment": codec.STR,
     "run": codec.STR,
     "epoch": codec.POS,
     "state": one_of(launcher_wire.RECORDED_STATES),
     "reason": codec.nullable(codec.STR),
+    "confirmed": codec.Field("bool", _bool),  # false only for a never-started decision not yet known to be durable
 }
 
 
@@ -204,6 +220,10 @@ class Launcher:
         record = read_record(path, RECORD_FIELDS, self.fs)
         if record is not None and record["assignment"] != assignment:
             raise UnreadableRecord(path, "other_assignment")
+        if record is not None and not record["confirmed"]:
+            if record["state"] not in NEVER_STARTED:
+                raise UnreadableRecord(path, "unconfirmed_state", record["state"])
+            return None
         return record
 
     def _write(
@@ -213,11 +233,12 @@ class Launcher:
         reason: str | None = None,
         *,
         former: dict[str, Any] | None = None,
+        confirmed: bool = True,
     ) -> dict[str, Any]:
         """Record a new state in place of `former`, which stands when the write fails."""
         assignment = about["assignment"]
         path = state_path(self.run_root, assignment)
-        record = {**about, "state": state, "reason": reason}
+        record = {**about, "state": state, "reason": reason, "confirmed": confirmed}
         try:
             write_record(path, record, self.fs)
         except OSError:
@@ -298,4 +319,5 @@ class Launcher:
         """Record that no engine of the assignment will ever start, under the run's lock."""
         if not seam.enabled("lock_held_across_decision"):
             self.fs.unlock(lock)
+        self._write(about, state, reason, confirmed=False)  # durable before it can be taken for one
         return self._write(about, state, reason)

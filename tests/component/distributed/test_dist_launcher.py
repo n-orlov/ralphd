@@ -124,13 +124,19 @@ def test_each_assignment_has_one_durable_state_that_survives_a_restart(root) -> 
     assert len(list((root / ".launcher" / "state").iterdir())) == 2
 
 
-@pytest.mark.parametrize("content", [b"", b"{", b'{"state":"cancelled"}', b"other"])
+@pytest.mark.parametrize("content", [b"", b"{", b'{"state":"cancelled"}', b"other", b"unconfirmed"])
 def test_an_unreadable_state_is_reported_and_never_written_over(root, content: bytes) -> None:
     spawns = Spawns(root)
     launcher = open_launcher(root, spawn=spawns)
     if content == b"other":  # a sound record of another assignment
         content = codec.canonical_dumps(
-            {"assignment": "a-9", "run": "run-1", "epoch": 1, "state": "cancelled", "reason": None}
+            {"assignment": "a-9", "run": "run-1", "epoch": 1, "state": "cancelled", "reason": None,
+             "confirmed": True}
+        )
+    if content == b"unconfirmed":  # only a never-started decision is ever written unconfirmed
+        content = codec.canonical_dumps(
+            {"assignment": "a-1", "run": "run-1", "epoch": 1, "state": "starting", "reason": None,
+             "confirmed": False}
         )
     Path(state_path(root, "a-1")).write_bytes(content)
 
@@ -288,6 +294,16 @@ def test_an_end_at_starting_is_not_acted_on(root, verb: str) -> None:
 # ---- the durable write of a state -----------------------------------------------------------------
 
 
+class Died(BaseException):
+    """The launcher process ends here; nothing in it handles this."""
+
+
+def written(path: str) -> str:
+    """The state a record file holds, told apart while it is not confirmed."""
+    record = json.loads(Path(path).read_bytes())
+    return record["state"] if record["confirmed"] else f"unconfirmed {record['state']}"
+
+
 class Disk:
     """What reaches the kernel for the state records, in order, and the run's lock after each step.
 
@@ -300,6 +316,8 @@ class Disk:
         self.steps: list[tuple[str, str | None, LockState]] = []
         self.synced: list[tuple[str, list[str]]] = []  # each directory synced, and its entries then
         self.failing: str | None = None  # the step that fails instead of happening
+        self.passes = 0  # how often that step still happens before it starts to fail
+        self.dying: str | None = None  # the step at which the launcher's process ends
         self.kept = False  # whether a file that is to be unlinked stays, the unlink failing
         self._fsync, self._rename, self._unlink = os.fsync, os.rename, os.unlink
         monkeypatch.setattr(os, "fsync", self.fsync)
@@ -310,7 +328,13 @@ class Disk:
         self.steps.append((step, state, read_lock(self.run_dir)))
 
     def _fail(self, step: str) -> None:
-        if step == self.failing:
+        if step not in (self.failing, self.dying):
+            return
+        if self.passes:
+            self.passes -= 1
+        elif step == self.dying:
+            raise Died(step)
+        else:
             raise OSError(errno.EIO, step)
 
     def fsync(self, fd: int) -> None:
@@ -321,7 +345,7 @@ class Disk:
             self.note("sync directory")
         elif os.path.dirname(path) == self.states:
             self._fail("sync record")
-            state = json.loads(Path(path).read_bytes())["state"]  # whole when it is synced
+            state = written(path)  # whole when it is synced
             self._fsync(fd)
             self.note("sync record", state)
         else:
@@ -337,11 +361,17 @@ class Disk:
     def rename(self, source: str, target: str) -> None:
         self._rename(source, target)
         if target == state_path(self.run_dir.parent, "a-1"):
-            self.note("rename", json.loads(Path(target).read_bytes())["state"])
+            self.note("rename", written(target))
 
 
 def durable_write(state: str, lock: LockState) -> list[tuple[str, str | None, LockState]]:
     return [("sync record", state, lock), ("rename", state, lock), ("sync directory", None, lock)]
+
+
+def writes(state: str, lock: LockState) -> list[tuple[str, str | None, LockState]]:
+    """Every write of a state: a never-started decision is first written unconfirmed."""
+    first = durable_write(f"unconfirmed {state}", lock) if state in ("cancelled", "refused") else []
+    return [*first, *durable_write(state, lock)]
 
 
 @pytest.mark.parametrize(
@@ -357,8 +387,8 @@ def test_a_never_started_decision_holds_the_run_lock_until_it_is_durable(
 
     assert launcher.handle(request_)["state"] == state
 
-    # both syncs happen, and the lock is still held when the last of them has returned
-    assert disk.steps == durable_write(state, LockState.HELD)
+    # every sync happens, and the lock is still held when the last of them has returned
+    assert disk.steps == writes(state, LockState.HELD)
     assert read_lock(root / "run-1") is LockState.FREE
 
 
@@ -414,7 +444,7 @@ def test_a_state_that_could_not_be_synced_is_never_answered(
     disk.failing = None
     disk.steps.clear()
     assert launcher.handle(request_)["state"] == state
-    assert disk.steps == durable_write(state, LockState.HELD)
+    assert disk.steps == writes(state, LockState.HELD)
     assert launcher.handle(query())["state"] == state
     assert len(spawns.argvs) == (state == "starting")
     if holder is not None:
@@ -437,20 +467,82 @@ def test_another_request_decides_after_a_state_that_could_not_be_synced(root, mo
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["taken-back", "left-in-place"])
-def test_a_later_launcher_answers_only_with_a_record_it_synced(root, monkeypatch, kept: bool) -> None:
+@pytest.mark.parametrize(
+    "request_, passes, left",
+    [
+        (end("cancel"), 0, "none"),  # the unconfirmed write failed: no decision
+        (start(payload="x"), 0, "none"),
+        (end("cancel"), 1, "cancelled"),  # the confirming one did, after a durable unconfirmed one
+        (start(payload="x"), 1, "refused"),
+        (start(), 0, "starting"),
+    ],
+    ids=["cancel", "invalid", "cancel-confirming", "invalid-confirming", "start"],
+)
+def test_a_later_launcher_answers_only_with_a_record_it_synced(
+    root, monkeypatch, request_: dict, passes: int, left: str, kept: bool
+) -> None:
     launcher = open_launcher(root)
     disk = Disk(root, monkeypatch)
-    disk.failing, disk.kept = "sync directory", kept
-    assert launcher.handle(end()) == refused("io_error")
+    disk.failing, disk.passes, disk.kept = "sync directory", passes, kept
+    assert launcher.handle(request_) == refused("io_error")
     launcher.close()
 
     with pytest.raises(OSError):
         open_launcher(root)
-    assert disk.steps[-1][0] == "rename"  # no sync of the directory has succeeded
+    assert disk.steps[-1][0] == "rename"  # the last record's directory was never synced
 
     disk.failing = None  # and the failed open left the run root to be taken
-    assert open_launcher(root).handle(query()) == reply("cancelled" if kept else "none")
+    with try_lock(root / "run-1"):  # no decision is made now: what answers is what was left
+        assert open_launcher(root).handle(query())["state"] == (left if kept else "none")
     assert disk.steps[-1][0] == "sync directory"
+
+
+@pytest.mark.parametrize(
+    "request_, state",
+    [(end("cancel"), "cancelled"), (start(payload="x"), "refused")],
+    ids=["cancel", "invalid"],
+)
+@pytest.mark.parametrize(
+    "how, step, passes",
+    [
+        ("dying", "sync directory", 0),  # the unconfirmed record renamed, never synced
+        ("dying", "sync record", 1),  # it is durable, the confirming write never happened
+        ("failing", "sync record", 1),  # the same, the confirming write failing and no rollback
+    ],
+    ids=["died-unsynced", "died-unconfirmed", "confirm-failed"],
+)
+@pytest.mark.parametrize("held", [False, True], ids=["lock-free", "lock-held"])
+def test_an_unconfirmed_decision_is_decided_again_under_the_lock(
+    root, monkeypatch, request_: dict, state: str, how: str, step: str, passes: int, held: bool
+) -> None:
+    spawns = Spawns(root)
+    launcher = open_launcher(root, spawn=spawns)
+    disk = Disk(root, monkeypatch)
+    setattr(disk, how, step)
+    disk.passes, disk.kept = passes, True
+    if how == "dying":
+        with pytest.raises(Died):
+            launcher.handle(request_)
+    else:
+        assert launcher.handle(request_) == refused("io_error")
+    launcher.close()
+    assert written(state_path(root, "a-1")) == f"unconfirmed {state}"
+
+    disk.failing = disk.dying = None
+    holder = try_lock(root / "run-1") if held else None
+    again = open_launcher(root, spawn=spawns)
+    disk.steps.clear()
+    assert again.handle(query()) == reply("none")
+    assert disk.steps == []  # the restart and the query decide nothing
+
+    if holder is not None:
+        assert again.handle(request_) == reply("ambiguous", "lock_held")
+        holder.release()
+        assert again.handle(request_) == reply("ambiguous", "lock_held")
+    else:
+        assert again.handle(request_)["state"] == state
+        assert disk.steps == writes(state, LockState.HELD)
+    assert spawns.argvs == []
 
 
 def test_a_failed_spawn_whose_record_could_not_be_synced_stays_starting(root, monkeypatch) -> None:
@@ -556,6 +648,63 @@ async def test_the_socket_serves_idempotent_requests(short_dir) -> None:
         assert await asyncio.wait_for(reader.read(), wait_bound()) == b""
         writer.close()
         assert await ask(short_dir / "s", query(run="run-3", assignment="a-3")) == [reply("none")]
+    finally:
+        server.close()
+        launcher.close()
+
+
+@pytest.mark.parametrize(
+    "request_, state",
+    [(end("cancel"), "cancelled"), (end("stop"), "cancelled"), (start(payload="x"), "refused")],
+    ids=["cancel", "stop", "invalid"],
+)
+async def test_the_socket_after_a_restart_promotes_no_decision_that_was_never_synced(
+    short_dir, monkeypatch, request_: dict, state: str
+) -> None:
+    root, path = short_dir / "runs", short_dir / "s"
+    provision(root)
+    spawns = Spawns(root)
+    launcher = open_launcher(root, spawn=spawns)
+    server = await serve(launcher, str(path))
+    # the control: states committed before the disk fails
+    committed = {
+        "cancelled": {"run": "run-2", "assignment": "a-2"},
+        "refused": {"run": "run-3", "assignment": "a-3"},
+        "starting": {"run": "run-4", "assignment": "a-4"},
+    }
+    try:
+        answers = await ask(
+            path,
+            end(**committed["cancelled"]),
+            start(payload="x", **committed["refused"]),
+            start(**committed["starting"]),
+        )
+        assert [a["state"] for a in answers] == list(committed)
+
+        disk = Disk(root, monkeypatch)
+        disk.failing, disk.kept = "sync directory", True  # the write, and its rollback
+        assert await ask(path, request_, query(), request_) == [
+            refused("io_error"), reply("none"), refused("io_error")
+        ]
+        assert written(state_path(root, "a-1")) == f"unconfirmed {state}"  # left in place
+    finally:
+        server.close()
+        launcher.close()
+
+    disk.failing, disk.kept = None, False
+    holders = [try_lock(root / run) for run in ("run-1", "run-2", "run-3", "run-4")]
+    launcher = open_launcher(root, spawn=spawns)
+    server = await serve(launcher, str(path))
+    try:
+        queries = [query(**about) for about in committed.values()]
+        assert [a["state"] for a in await ask(path, *queries)] == list(committed)
+        assert await ask(path, query(), request_, query()) == [
+            reply("none"), reply("ambiguous", "lock_held"), reply("ambiguous", "lock_held")
+        ]
+        for holder in holders:
+            holder.release()
+        assert await ask(path, request_) == [reply("ambiguous", "lock_held")]
+        assert len(spawns.argvs) == 1  # the control's
     finally:
         server.close()
         launcher.close()

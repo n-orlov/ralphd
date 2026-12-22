@@ -328,8 +328,8 @@ worker's child. `python -m ralphd.dist.launcher <config>` reads one JSON object:
 
 The launcher holds a `flock` on `<run root>/.launcher.lock` for its life; a second launcher of the
 run root exits `launcher_locked`. It keeps one durable record per assignment id under
-`<run root>/.launcher/state/` (assignment, run, epoch, state, reason), and the run dir of a run is
-`<run root>/<run id>`. It reads the installation's identity from the run-root marker,
+`<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed), and the run dir of
+a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,
 `<run root>/.installation`, and hands it to each engine it starts.
 
 The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
@@ -347,17 +347,23 @@ A recorded state is not decided again, and nothing spawns twice. From `none`:
 | `cancel`, `stop` | `cancelled` | `ambiguous` (`lock_held`) |
 
 A never-started decision (`cancelled`, `refused`) holds the run's lock until its record is durable,
-so no engine can appear while it is being made. A payload is usable when it is one JSON object the
+so no engine can appear while it is being made. Its record is written twice under that lock: first
+unconfirmed, then, only once that write is durable, confirmed. An unconfirmed record is no state: it
+reads as `none`, also to a launcher that starts later and finds it, and the next request decides
+again, taking the lock first (`ambiguous`, `lock_held`, when another holds it). A payload is usable when it is one JSON object the
 codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
 `ambiguous` (`spawn_failed`).
 
 A request that is refused changes no state: `bad_request` (not a request of the wire), `bad_run` (a
 run id that is not one directory name, or starts with a dot), `assignment_mismatch` (the id's record
 names another run or epoch), `marker_missing` (no readable run-root marker, so nothing can start) and
-`io_error` (the disk failed). A state whose write or sync failed is never answered, even when its file
-can be read: the state before it stands, `query` reports that one, and a retry decides again. A spawn
-that failed with its `ambiguous` unwritten therefore stays `starting`. A launcher that opens a run root
-syncs the records it finds before it answers with one.
+`io_error` (the disk failed). A launcher never answers with a state whose write or sync it saw fail,
+even when its file can be read: the state before it stands, `query` reports that one, and a retry
+decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting`. A
+launcher that opens a run root syncs the records it finds before it answers with one. It can find a
+record whose write failed under an earlier launcher and answers with it: `starting` or `ambiguous`,
+neither of which says the run never starts, or a confirmed `cancelled` or `refused`, whose
+unconfirmed write was durable while the run's lock was held.
 
 ## The refusal and hold matrix (D.3)
 
