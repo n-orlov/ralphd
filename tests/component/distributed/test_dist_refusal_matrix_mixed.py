@@ -460,7 +460,10 @@ def test_the_applied_tuple_and_result_are_the_reported_ones(world):
         ("a-1", "run-1", 1, "succeeded", "child", 0, codec.canonical_dumps(completion(1)).decode())
     ]
     assert world.rows("SELECT answer FROM command_bindings WHERE command_id = 'c-1'") == [('{"answer":"ok","result":1}',)]
-    assert world.rows("SELECT * FROM verdicts") == []
+    # a final of 0 is a whole history: the tuple settles as it commits
+    assert world.rows("SELECT run_id, epoch, assignment_id, outcome, final_position FROM verdicts") == [
+        (f"run-{n}", 1, f"a-{n}", "succeeded", 0) for n in (1, 2, 3)
+    ]
 
 
 # --- step 12: the welcome ---------------------------------------------------------------------------------

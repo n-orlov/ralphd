@@ -15,7 +15,7 @@ Relations (:data:`RELATIONS`):
     decodes TEXT itself, so bad bytes are this finding, never a driver error); stored JSON (events,
     tuples, command arguments) decodes through the codec, canonical byte for byte.
 ``references``
-    every foreign key resolves; an event or cursor names an assignment's (run, epoch).
+    every foreign key resolves; an event, cursor or advertised seq names an assignment's (run, epoch).
 ``generations``
     no row carries a generation above the catalogue's own; a run is created no earlier than its owner
     job's submission, an assignment is issued no earlier than its run's creation, its job's submission
@@ -182,6 +182,7 @@ _TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     },
     "events": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "seq": (_I, False, 1), "content": (_S, False, 0)},
     "event_cursors": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "cursor": (_I, False, 0)},
+    "advertised_seqs": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "seq": (_I, False, 1)},
     "completion_pending": {
         "assignment_id": (_S, False, 0),
         "run_id": (_S, False, 0),
@@ -406,7 +407,7 @@ def _check_references(conn: sqlite3.Connection, data: Mapping[str, list[dict[str
     for table, rowid, parent, _fk in violations:
         out.add("references", f"{table} row {rowid} names a missing {parent}")
     keys = {(a["run_id"], a["epoch"]) for a in data["assignments"]}
-    for table in ("events", "event_cursors"):
+    for table in ("events", "event_cursors", "advertised_seqs"):
         for key in sorted({(r["run_id"], r["epoch"]) for r in data[table]} - keys):
             out.add("references", f"{table} for run {key[0]} epoch {key[1]} has no assignment")
     ids = {a["assignment_id"] for a in data["assignments"]}

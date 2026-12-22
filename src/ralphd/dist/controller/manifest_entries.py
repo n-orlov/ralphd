@@ -17,7 +17,8 @@
    unequal to the committed one.
 
 Steps 10 and 11 then write the holds and apply the ordinary entries, those of runs without a hold:
-deliveries accepted, completion tuples and command results. Every cause of every run is found before
+deliveries accepted, buffered seqs, completion tuples (and the verdicts they make due,
+``ralphd.dist.controller.completion``) and command results. Every cause of every run is found before
 any of them applies [``causes_before_apply``].
 
 Everything here only reads the transition's view; the writes are the caller's to commit.
@@ -29,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.controller import compat
+from ralphd.dist.controller import compat, completion
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
@@ -72,9 +73,8 @@ def _has_verdict(view: View, assignment: str) -> bool:
     return view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)) is not None
 
 
-def _committed_tuple(view: View, assignment: str, table: str) -> Mapping[str, Any] | None:
-    row = view.one(f"SELECT tuple_json FROM {table} WHERE assignment_id = ?", (assignment,))  # noqa: S608
-    return None if row is None else codec.decode_canonical(row[0].encode("utf-8"))
+def _has_pending(view: View, assignment: str) -> bool:
+    return view.one("SELECT 1 FROM completion_pending WHERE assignment_id = ?", (assignment,)) is not None
 
 
 def history_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
@@ -178,12 +178,11 @@ class _Entries:
         )
         if known is None:  # the catalogue holds nothing of this assignment
             return compat.Standing(later, verdict=False, completion_pending=False, completion=None, history=False)
-        pending = _committed_tuple(view, known.assignment, "completion_pending")
         return compat.Standing(
             later_epoch=later,
             verdict=_has_verdict(view, known.assignment),
-            completion_pending=pending is not None,
-            completion=pending or _committed_tuple(view, known.assignment, "verdicts"),
+            completion_pending=_has_pending(view, known.assignment),
+            completion=completion.committed_tuple(view, known.assignment),
             history=committed_position(view, known.run, known.epoch) > 0,
         )
 
@@ -274,7 +273,7 @@ class _Entries:
             known = _Known(*row)
             if known.assignment in recorded or (own and known.installation != self.installation):
                 continue
-            pending = _committed_tuple(self.view, known.assignment, "completion_pending") is not None
+            pending = _has_pending(self.view, known.assignment)
             if seam.enabled("missing_record_after_tuple" if pending else "missing_record_holds"):
                 self.hold(known.run, "holder_record_missing", assignment=known.assignment)
 
@@ -294,23 +293,10 @@ class _Entries:
                 self.judge_result(command, judged)
 
     def judge_tuple(self, record: Mapping[str, Any]) -> None:
-        completion, run, epoch = record["completion"], record["run"], record["epoch"]
+        tup, run, epoch = record["completion"], record["run"], record["epoch"]
         # the events of an assignment the catalogue lacks are none of its own
         committed = 0 if self.named(record) is None else committed_position(self.view, run, epoch)
-
-        def hold(cause: str, check: str) -> None:
-            self.hold(run, cause, assignment=record["assignment"], check=check)
-
-        unproven = (
-            (completion["assignment"], completion["epoch"]) != (record["assignment"], epoch)
-            or frames.tuple_form_cause(completion) is not None
-            or (completion["evidence"] in tuple(frames.NEVER_STARTED_OUTCOME) and committed > 0)
-        )
-        if unproven and seam.enabled("tuple_validated"):
-            hold(frames.COMPLETION_UNPROVEN, "tuple")
-        if completion["final"] < committed and seam.enabled("tuple_validated"):
-            hold("completion_conflict", "final_below_committed")
-        advertised = max(
+        buffered = max(
             (
                 other["buffered"]["last"]
                 for other in self.records
@@ -318,10 +304,14 @@ class _Entries:
             ),
             default=0,
         )
-        if completion["final"] < advertised and seam.enabled("final_not_below_buffered"):
-            hold("completion_conflict", "final_below_buffered")
-        if not compat.tuple_agrees(completion, record["launcher"]) and seam.enabled("entry_agrees_with_launcher"):
-            hold(frames.COMPLETION_UNPROVEN, "launcher")
+        causes = completion.tuple_causes(
+            self.view, tup, assignment=record["assignment"], run=run, epoch=epoch,
+            committed=committed, buffered=buffered,
+        )
+        for cause, check in causes:
+            self.hold(run, cause, assignment=record["assignment"], check=check)
+        if not compat.tuple_agrees(tup, record["launcher"]) and seam.enabled("entry_agrees_with_launcher"):
+            self.hold(run, frames.COMPLETION_UNPROVEN, assignment=record["assignment"], check="launcher")
 
     def judge_result(self, command: Mapping[str, Any], judged: Any) -> None:
         if command["reply"] is None:
@@ -339,24 +329,17 @@ class _Entries:
             self.applied.append(
                 Write("UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ?", (known.assignment,))
             )
-        completion = record["completion"]
-        if completion is not None and not _has_verdict(self.view, known.assignment):
-            evidence = completion["evidence"]
-            self.applied.append(
-                Write(
-                    # the first tuple is fixed: a later one never replaces it
-                    "INSERT OR IGNORE INTO completion_pending (assignment_id, run_id, epoch, outcome, evidence,"
-                    " final_position, tuple_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        known.assignment,
-                        known.run,
-                        known.epoch,
-                        completion["outcome"],
-                        evidence if isinstance(evidence, str) else None,
-                        completion["final"],
-                        codec.canonical_dumps(completion).decode(),
-                    ),
-                )
+        if record["buffered"] is not None:
+            last = record["buffered"]["last"]
+            self.applied += completion.advertise_writes(self.view, known.run, known.epoch, last)
+        if record["completion"] is not None:
+            self.applied += completion.commit_writes(
+                self.view,
+                record["completion"],
+                assignment=known.assignment,
+                run=known.run,
+                epoch=known.epoch,
+                position=committed_position(self.view, known.run, known.epoch),
             )
         for command in record["commands"]:
             if command["reply"] is None:

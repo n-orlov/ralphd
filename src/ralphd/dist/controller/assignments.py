@@ -21,7 +21,8 @@ retransmission (``ralphd.dist.controller.delivery``).
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
 An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. A ``live`` frame is judged as an
 ``accepted`` one is and writes nothing: no catalogue field records that an engine runs. An ``events``
-frame applies as ``ralphd.dist.controller.events`` says, or holds its run. An ``evidence`` frame
+frame applies as ``ralphd.dist.controller.events`` says, or holds its run, and a ``finished`` one as
+``ralphd.dist.controller.completion`` says. An ``evidence`` frame
 reporting an unavailable history, or a position the worker refused, holds its run.
 """
 
@@ -32,12 +33,12 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from ralphd.dist.controller import classification, delivery, events
+from ralphd.dist.controller import classification, completion, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, held_causes, stop_causes
-from ralphd.dist.protocol import codec, frames, manifest, seam
+from ralphd.dist.protocol import codec, equality, frames, manifest, seam
 
 ASSIGNMENT = "assignment"
 RESEND = "resend"
@@ -277,12 +278,53 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
     return evidence if 0 < highest < epoch else None
 
 
+def _finished_holds(view: View, node: str, installation: str, frame: frames.Frame) -> list[HoldCause]:
+    """What a `finished` frame holds: its tuple's assignment's run, whosever the frame is."""
+    tup = frame["tuple"]
+    assigned = _row(view, tup["assignment"])
+    if assigned is None:
+        return []
+    run, epoch = assigned["run"], assigned["epoch"]
+    evidence = {"node": node, "assignment": tup["assignment"], "frame": frame.type}
+    found = []
+    if assigned["installation"] != installation and seam.enabled("owned_by_reporter"):
+        found.append(HoldCause(run, "conflicting_copy", evidence, installation))
+    causes = completion.tuple_causes(
+        view,
+        tup,
+        assignment=tup["assignment"],
+        run=run,
+        epoch=epoch,
+        committed=events.committed_position(view, run, epoch),
+    )
+    if frame["run"] != run and seam.enabled("tuple_validated"):
+        causes.insert(0, (frames.COMPLETION_UNPROVEN, "run"))
+    return found + [HoldCause(run, cause, {**evidence, "check": check}, installation) for cause, check in causes]
+
+
+def _finished_writes(view: View, frame: frames.Frame) -> list[Write]:
+    """The completion, and the verdict if due, of a `finished` frame that found no cause."""
+    tup = frame["tuple"]
+    assigned = _row(view, tup["assignment"])
+    if assigned is None:
+        return []
+    run, epoch = assigned["run"], assigned["epoch"]
+    return completion.commit_writes(
+        view,
+        tup,
+        assignment=tup["assignment"],
+        run=run,
+        epoch=epoch,
+        position=events.committed_position(view, run, epoch),
+    )
+
+
 def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
-    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` and
-    ``events`` alone write anything when ordinary, ``live`` and ``finished`` writing nothing, and a
-    report in an ``evidence`` frame holds."""
+    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted``,
+    ``events`` and ``finished`` write when ordinary, ``live`` writing nothing, and a report in an
+    ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -299,6 +341,8 @@ def receive_frame(
         if report is not None:
             _, held_by = _REPORTS[frame["kind"]]
             return held_by(view, node, installation, report)
+        if frame.type == "finished":
+            return _finished_holds(view, node, installation, frame)
         if frame.type not in ("accepted", "live", "events"):
             return []
         assigned = _row(view, frame["assignment"])
@@ -317,12 +361,17 @@ def receive_frame(
     def duplicate(view: View, frame: frames.Frame) -> bool:
         if frame.type == "events":
             return events.repeats(view, frame)
+        if frame.type == "finished":
+            first = completion.committed_tuple(view, frame["tuple"]["assignment"])
+            return first is not None and equality.same_tuple(first, frame["tuple"])
         assigned = None if frame.type != "accepted" else _row(view, frame["assignment"])
         return assigned is not None and assigned["delivery"] == "accepted"
 
     def ordinary(view: View, frame: frames.Frame) -> Decision:
         if frame.type == "events":
             return Decision(events.commit_writes(view, frame))
+        if frame.type == "finished":
+            return Decision(_finished_writes(view, frame))
         if frame.type != "accepted":
             return Decision()
         return Decision([

@@ -5,6 +5,10 @@ mark, and the worker's real ingestion and construction read what is left and rep
 controller (``tests.component.distributed.test_dist_ingest.Rig``). The never-started row submits a
 job to a real controller, hands its frames to the worker's real session by hand and starts it at a
 real launcher, which refuses it before any engine is spawned.
+
+In the rows of the controller's checks the real worker reports an engine that exited after three events
+(``tests.component.distributed.test_dist_links.Wire``), and one of its frames is altered or repeated
+on the way, with the next link number where it is a new one.
 """
 
 from __future__ import annotations
@@ -34,7 +38,8 @@ from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed.test_dist_dispatch import Controlling, ask
 from tests.component.distributed.test_dist_guards_events import Died, DiesAtTheMark
 from tests.component.distributed.test_dist_ingest import LOST, rig_at
-from tests.component.distributed.test_dist_links import Connection
+from tests.component.distributed.test_dist_refusal_matrix_holds import HOLDS, VERDICTS, completed, other_tuple
+from tests.component.distributed.test_dist_links import Connection, Wire, changed, decoded, wire
 
 pytestmark = pytest.mark.component
 
@@ -175,4 +180,86 @@ async def test_guard_never_started_tuple(refusing, tmp_path, variant: str) -> No
     assert admission.outcome == "admitted"
     committed = controlling.ledger.read(lambda view: view.rows("SELECT tuple_json FROM completion_pending"))
     assert [codec.decode(row[0]) for row in committed] == [built]
+    # a run with no events has its whole history: the verdict commits with the tuple
+    assert controlling.ledger.read(lambda view: view.rows("SELECT run_id, outcome, final_position FROM verdicts")) == [
+        ("run-1", "failed", 0)
+    ]
     assert controlling.ledger.read(lambda view: view.rows("SELECT * FROM holds")) == []
+
+
+SETTLED = [("run-1", "succeeded", 3)]
+
+
+async def settled(wire: Wire) -> tuple[list[str], str]:
+    """run-1's history of three events and its tuple are committed, and so is its verdict: the frames
+    that did it."""
+    events, finished = await completed(wire)
+    for frame in [*events, finished]:
+        assert wire.give_up(frame)
+    assert wire.rows(VERDICTS) == SETTLED and wire.rows(HOLDS) == []
+    return events, finished
+
+
+def another_event(events: list[str], finished: str, *, seq: int) -> str:
+    """An `events` frame the engine never wrote, numbered after the `finished` one."""
+    content = decoded(events[-1])["events"][0]["content"]
+    return changed(events[-1], number=decoded(finished)["number"] + 1, events=[{"seq": seq, "content": content}])
+
+
+@pytest.mark.parametrize("variant", ["gap_beyond_settled_final"])
+async def test_guard_seq_gap_is_contradiction(wire, variant: str) -> None:
+    """J5: event 5 is delivered after a verdict at 3, past the next position."""
+    events, finished = await settled(wire)
+
+    assert wire.give_up(another_event(events, finished, seq=5))
+
+    assert wire.rows(HOLDS) == [("run-1", "history_conflict")], (
+        "J5: a gap past a settled history was delivered and its run is not held"
+    )
+    assert wire.committed() == [1, 2, 3] and wire.rows(VERDICTS) == SETTLED
+    assert seam.hits()["seq_gap_is_contradiction"] > 0
+
+
+@pytest.mark.parametrize("variant", ["event_after_settlement"])
+async def test_guard_nothing_above_final(wire, variant: str) -> None:
+    """J2: the next position is delivered after the verdict, though the engine wrote no such event."""
+    events, finished = await settled(wire)
+
+    assert wire.give_up(another_event(events, finished, seq=4))
+
+    assert wire.committed() == [1, 2, 3], "J2: the committed history is no longer a prefix of the engine's"
+    assert wire.rows(HOLDS) == [("run-1", "history_conflict")]
+    assert wire.rows(VERDICTS) == SETTLED
+    assert seam.hits()["nothing_above_final"] > 0
+
+
+@pytest.mark.parametrize("variant", ["final_below_committed_valid_evidence"])
+async def test_guard_tuple_validated(wire, variant: str) -> None:
+    """J5: three events are committed and a tuple says the history ends at 2, its form, outcome,
+    evidence and launcher read all sound."""
+    events, finished = await completed(wire)
+    for frame in events:
+        assert wire.give_up(frame)
+
+    assert wire.give_up(other_tuple(finished, final=2))
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_conflict")], (
+        "J5: a final below the committed history was delivered and its run is not held"
+    )
+    assert wire.rows(VERDICTS) == [] and wire.rows("SELECT * FROM completion_pending") == []
+    assert seam.hits()["tuple_validated"] > 0
+
+
+@pytest.mark.parametrize("variant", ["second_tuple"])
+async def test_guard_first_tuple_final(wire, variant: str) -> None:
+    """J5: after the verdict, a tuple of another outcome is delivered for the same assignment."""
+    _, finished = await settled(wire)
+
+    second = other_tuple(finished, number=decoded(finished)["number"] + 1, outcome="failed")
+    assert wire.give_up(second)
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_conflict")], (
+        "J5: a second tuple was delivered and its run is not held"
+    )
+    assert wire.rows(VERDICTS) == SETTLED
+    assert seam.hits()["first_tuple_final"] > 0

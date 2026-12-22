@@ -162,7 +162,8 @@ a disconnect history is listed with a `null` identity.
 `catalogue` is the catalogue as one read: its `id` and `generation`; `stop`, `null` or its `causes`,
 `evidence` and `generation`; `holds` (`run`, `cause`, `installation`, `evidence`, `generation`);
 `assignments` (`assignment`, `run`, `epoch`, `node`, `delivery`); and `completion_pending`
-(`assignment`, `run`, `epoch`, `tuple`).
+(`assignment`, `run`, `epoch`, `tuple`), every tuple the catalogue committed, those whose verdict followed
+too.
 
 `backup` takes the online backup below to the new absolute path, while the controller goes on committing.
 A bad target is `backup_target`; a copy that fails is `backup_failed`.
@@ -203,7 +204,8 @@ never repairs it. The start path's classification (below) runs before the first 
 One SQLite table per P.1 record: `catalogue_meta` (the one row holding the catalogue id chosen at
 `--init`, the schema version and the generation, +1 per commit), `runs`, `jobs`, `queue`, `nodes`,
 `assignments`, `command_bindings`, `events`, `event_cursors` (each (run, epoch)'s committed position),
-`completion_pending`, `verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
+`advertised_seqs` (the highest buffered seq a manifest listed per (run, epoch)), `completion_pending`,
+`verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
 installation), `run_summaries` and `node_disconnects` (the per-node disconnect history).
 
 ### Migrations
@@ -280,7 +282,7 @@ only the first. A file that failed an earlier row keeps that row's reason.
 |---|---|
 | `schema_tables` | every table of the schema exists |
 | `types` | every table has its columns and every column its declared type and range, every stored text is valid UTF-8 (read as bytes and decoded by the check, so bad bytes are this finding and never `catalogue_corrupt`), and stored JSON (event content, a tuple, command arguments) decodes through the codec and is its own canonical form |
-| `references` | every foreign key resolves, and an event or cursor names the (run, epoch) of an assignment |
+| `references` | every foreign key resolves, and an event, cursor or advertised seq names the (run, epoch) of an assignment |
 | `generations` | no row carries a generation above the catalogue's; a run is created no earlier than its owner job was submitted, an assignment is issued no earlier than its run was created and its job submitted, and a hold is no older than its run |
 | `catalogue_id` | every assignment is stamped with this catalogue's id |
 | `event_seqs` | per (run, epoch) the committed seqs are exactly 1 to c, each once |
@@ -829,8 +831,25 @@ until that process has synced the record itself. It is reported two ways: in the
 read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
 frame is sent.
 
-The controller does not act on a `finished` frame yet: it judges it for stop evidence, acknowledges it
-and writes nothing, and takes the pending completion from the next manifest.
+**The controller's checks** (`ralphd.dist.controller.completion`) are the same for a manifest entry and a
+`finished` frame, each against the tuple's own assignment:
+
+| The tuple | Hold |
+|---|---|
+| names another run, assignment or epoch than what carries it, has no valid form, evidence or outcome, or is never-started beside committed events (`tuple_validated`) | `completion_unproven` |
+| has a final below the committed position (`tuple_validated`) | `completion_conflict` |
+| has a final below the highest buffered seq a manifest has listed for its (run, epoch), this one or an earlier one (`final_not_below_buffered`) | `completion_conflict` |
+| differs from the tuple the catalogue committed for the assignment (`first_tuple_final`) | `completion_conflict` |
+
+A frame naming another installation's assignment also holds its run `conflicting_copy`. The launcher's
+read beside a tuple is compared on a manifest entry ("The manifest").
+
+A tuple with no cause, of a run with no hold and under no stop, commits as the assignment's
+`completion_pending`, and that first one is fixed; an equal one later is a duplicate and changes nothing.
+**The verdict** (run, epoch, assignment, outcome, tuple, final) commits only once the committed history
+reaches `final`: with the tuple, when the history is already whole, else with the `events` frame that
+completes it. It never commits under a hold or the stop, and never changes. No event commits above the
+final (`nothing_above_final`, "Committing events").
 
 ### Refused positions
 
@@ -963,15 +982,13 @@ catalogue as it stood before it, in these steps.
    (`missing_check_own_only`) with no entry is `holder_record_missing`, whether it is running
    (`missing_record_holds`) or its completion is pending (`missing_record_after_tuple`).
 9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`),
-   and whichever installation or catalogue the entry is of. A
-   tuple of another assignment or epoch, of no valid form, or never-started beside committed events is
-   `completion_unproven`, and a final below the committed position `completion_conflict`
-   (`tuple_validated`), as is a final below the events the manifest says are buffered for that epoch
-   (`final_not_below_buffered`). A tuple the launcher's read beside it contradicts is `completion_unproven`
+   and whichever installation or catalogue the entry is of. A tuple is put to the controller's checks
+   ("Completion"). One the launcher's read beside it contradicts is `completion_unproven`
    (`entry_agrees_with_launcher`). A command result unequal to the committed answer is `command_conflict`.
 10. **The holds** of steps 5 to 9 commit.
 11. **The ordinary entries** of runs without a hold apply: a `sent` assignment with a record is `accepted`,
-    a reported tuple is recorded as the pending completion (the first one stands) and a reported result
+    its highest buffered seq is kept, a reported tuple is recorded as the pending completion (the first one
+    stands), with its verdict when the history is whole, and a reported result
     becomes the binding's answer. No entry applies before every cause of every run is found
     (`causes_before_apply`).
 12. **Commit, then the welcome**, which carries the catalogue id, the commit's generation and the committed
@@ -1045,8 +1062,9 @@ position is acknowledged and changes nothing. One with other content at a commit
 the next position (a gap, `seq_gap_is_contradiction`), holds the run `history_conflict`: the hold records
 the event's seq and the SHA-256 of its content, nothing of its frame commits, the frame is acknowledged
 `refused` and no later retransmission changes that. A frame of an assignment another installation or
-another (run, epoch) owns is judged as that and not compared. Nothing checks an event against the final of
-a completion yet.
+another (run, epoch) owns is judged as that and not compared. An event at the next position, above the
+final of that (run, epoch)'s pending or settled completion, holds the run `history_conflict` too
+(`nothing_above_final`); one further on is a gap, judged first.
 
 ### Dispatch and launch resends
 
@@ -1070,7 +1088,7 @@ frame or command with no epoch is refused by its schema.
 
 The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
 the stop nothing moves. Its `live` frame is judged as an `accepted` one is and writes nothing: no
-catalogue field records that an engine runs. Its `finished` frame writes nothing yet ("Completion").
+catalogue field records that an engine runs. Its `finished` frame commits the completion ("Completion").
 
 **A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
 assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
@@ -1201,7 +1219,9 @@ Each leaves the run without a verdict or a further position, and other runs proc
 
 | Row | Evidence | Hold cause |
 |---|---|---|
-| 20 | an event at a committed position with other content, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
+| 20 | an event at a committed position with other content, one above a pending or settled final, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
+| 21 | a second, different tuple; a tuple below the committed position or the highest buffered seq | `completion_conflict`, with `completion_unproven` when the launcher contradicts it |
+| 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
 
 ## Known limits (F.3)

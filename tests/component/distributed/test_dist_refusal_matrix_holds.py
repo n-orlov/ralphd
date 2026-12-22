@@ -4,6 +4,10 @@ unchanged.
 Row 20: an event that contradicts the committed history (PRD P.10). The worker's frame is altered on
 the way, keeping its link number, so the controller takes it in valid link order.
 
+Rows 21 and 24: a completion that contradicts what the catalogue holds (PRD P.9, P.8). A second or
+short tuple is the worker's own `finished` frame or `hello` altered on the way; a rolled back record is
+the worker's own earlier one put back, and reported by its next scan.
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -15,19 +19,23 @@ import errno
 import functools
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
-from ralphd.testing.distfake import needs
+from ralphd.testing.distfake import manifests, needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.controller import completion, links
+from ralphd.dist.controller.ledger import Decision
+from ralphd.dist.protocol import codec, engine_records, frames
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.worker.ingest import CASES
+from ralphd.dist.worker.records import WorkerRecords
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
-from tests.component.distributed.test_dist_links import Wire, changed, decoded, emitted, of_type, wire
+from tests.component.distributed.test_dist_links import Connection, Wire, changed, decoded, emitted, of_type, wire
 
 pytestmark = pytest.mark.component
 
@@ -237,6 +245,8 @@ class Conflict(NamedTuple):
     events: Callable[[list[dict]], list[dict]]  # what the third frame carries, of the three events sent
     check: str
     seq: int
+    final: int | None = None  # of the completion the catalogue holds as the frames arrive
+    later: tuple[str, ...] = ()  # what the worker's next hello adds, its record still `live`
 
 
 # run-1's events 1 and 2 are committed when its third frame arrives
@@ -246,6 +256,10 @@ CONFLICTS = {
     ),
     "one_past_the_next_seq": Conflict(lambda sent: [event(4, sent[2])], "gap", 4),
     "a_gap_behind_a_next_event_in_one_frame": Conflict(lambda sent: [sent[2], event(5, sent[2])], "gap", 5),
+    # event 2 makes the history whole, so the verdict commits with it and event 3 is above its final
+    "one_above_the_final": Conflict(
+        lambda sent: [sent[2]], "above_final", 3, final=2, later=("live_after_verdict",)
+    ),
 }
 HISTORY = "SELECT seq, content FROM events WHERE run_id = 'run-1' ORDER BY seq"
 CONFLICT = [("run-1", "history_conflict")]
@@ -265,6 +279,8 @@ async def test_hold_history_conflict(wire, name: str) -> None:
     one = CONFLICTS[name]
     frames, third, sent = await third_frames(wire)
     forged = changed(third, events=one.events(sent))
+    if one.final is not None:
+        pend(wire, decoded(third)["assignment"], final=one.final)
 
     for frame in frames:
         assert wire.give_up(forged if frame == third else frame)
@@ -290,11 +306,13 @@ async def test_hold_history_conflict(wire, name: str) -> None:
     await wire.interval()
     await wire.pump()
 
-    assert wire.rows(HOLDS) == CONFLICT and wire.rows(HISTORY) == history
+    assert sorted(wire.rows(HOLDS)) == sorted([*CONFLICT, *(("run-1", cause) for cause in one.later)])
+    assert wire.rows(HISTORY) == history
     assert (wire.watermark(), wire.buffered()) == (2, [2, 3])
+    assert wire.rows(VERDICTS) == ([] if one.final is None else [("run-1", "succeeded", one.final)])
 
 
-@pytest.mark.parametrize("name", CONFLICTS)
+@pytest.mark.parametrize("name", [name for name, one in CONFLICTS.items() if one.final is None])
 async def test_a_forged_event_lost_with_its_link_holds_nothing(wire, name: str) -> None:
     frames, third, sent = await third_frames(wire)
     lost = changed(third, events=CONFLICTS[name].events(sent))
@@ -308,3 +326,195 @@ async def test_a_forged_event_lost_with_its_link_holds_nothing(wire, name: str) 
 
     assert wire.rows(HOLDS) == []
     assert (wire.committed("run-1"), wire.committed("run-2")) == ([1, 2, 3], [1, 2, 3])
+
+
+VERDICTS = "SELECT run_id, outcome, final_position FROM verdicts"
+PENDING = "SELECT run_id, outcome, final_position FROM completion_pending"
+
+
+def pend(wire: Wire, assignment: str, *, final: int) -> None:
+    """Commit a completion of run-1 as the controller does, no event of it committed yet."""
+    tup = {"assignment": assignment, "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": final}
+    wire.ledger.transition(
+        lambda view: Decision(
+            completion.commit_writes(view, tup, assignment=assignment, run="run-1", epoch=1, position=0)
+        )
+    )
+
+
+async def completed(wire: Wire) -> tuple[list[str], str]:
+    """run-1's engine has emitted three events and exited: the three event frames and the `finished`
+    frame, none delivered."""
+    wire.reads_launcher = True
+    await emitted(wire)
+    wire.end()
+    await wire.ingest()
+    sent = wire.take_up()
+    assert [decoded(frame)["type"] for frame in sent] == ["events"] * 3 + ["finished"]
+    return sent[:3], sent[3]
+
+
+def other_tuple(finished: str, *, number: int | None = None, **changes) -> str:
+    """The `finished` frame with its tuple changed, the launcher's read beside it saying the same."""
+    fields = decoded(finished)
+    tup = {**fields["tuple"], **changes}
+    launcher = {
+        **fields["launcher"],
+        "outcome": tup["outcome"],
+        "mark": {**fields["launcher"]["mark"], "count": tup["final"]},
+    }
+    return changed(finished, tuple=tup, launcher=launcher, number=number or fields["number"])
+
+
+def redigested(hello: str, change: Callable[[dict], None]) -> str:
+    """The `hello` with its one entry changed, its digest recomputed."""
+    fields = decoded(hello)
+    [entry] = fields["entries"]
+    change(entry)
+    fields["digest"] = manifests.manifest_digest(fields)
+    return codec.canonical_dumps(fields).decode()
+
+
+def admit(wire: Wire, hello: str) -> None:
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, hello, Connection())
+    assert admission.outcome == "admitted", admission
+
+
+async def second_tuple_frame(wire: Wire) -> None:
+    events, finished = await completed(wire)
+    for frame in [*events, finished]:
+        assert wire.give_up(frame)
+    assert wire.rows(VERDICTS) == [("run-1", "succeeded", 3)]
+    assert wire.give_up(other_tuple(finished, number=decoded(finished)["number"] + 1, outcome="failed"))
+
+
+async def second_tuple_manifest(wire: Wire) -> None:
+    await completed(wire)
+    admit(wire, await wire.hello())  # the tuple, its events uncommitted: pending
+
+    def fail(entry: dict) -> None:
+        entry["completion"]["outcome"] = entry["launcher"]["outcome"] = "failed"
+
+    admit(wire, redigested(await wire.hello(), fail))
+
+
+async def second_tuple_beside_a_live_launcher(wire: Wire) -> None:
+    await completed(wire)
+    admit(wire, await wire.hello())
+
+    def contradict(entry: dict) -> None:
+        entry["completion"]["outcome"] = "failed"
+        entry["launcher"] = manifests.launcher("live")
+
+    admit(wire, redigested(await wire.hello(), contradict))
+
+
+async def final_below_committed(wire: Wire) -> None:
+    events, finished = await completed(wire)
+    for frame in events:
+        assert wire.give_up(frame)
+    assert wire.give_up(other_tuple(finished, final=2))
+
+
+async def final_below_advertised(wire: Wire) -> None:
+    """A new link's `hello` lists events 1 to 3 as buffered; a `finished` frame on it, the events not
+    there yet, says the history ends at 2."""
+    wire.reads_launcher = True
+    await emitted(wire)
+    wire.take_up()  # the three events are lost with their link
+    await wire.connect()
+    assert wire.buffered() == [1, 2, 3]
+    link = wire.controller.links["node-a"]
+    [record] = wire.records.assignments()
+    short = {"assignment": record["assignment"], "epoch": 1, "outcome": "succeeded", "evidence": "record", "final": 2}
+    frame = frames.encode_frame(
+        "finished", link=link.link, attempt=link.attempt, number=1, run="run-1", tuple=short,
+        launcher=manifests.launcher("exited", outcome="succeeded", evidence="record", mark={"count": 2}),
+    )
+    assert wire.give_up(frame.decode())
+
+
+class Completion(NamedTuple):
+    deliver: Callable
+    causes: tuple[str, ...]  # the whole set
+    pending: tuple[tuple[str, int], ...]  # (outcome, final) as committed
+    verdict: bool = False
+    cursor: int = 0
+
+
+SUCCEEDED = (("succeeded", 3),)
+COMPLETIONS = {
+    "a_second_tuple_on_a_finished_frame": Completion(
+        second_tuple_frame, ("completion_conflict",), SUCCEEDED, verdict=True, cursor=3
+    ),
+    "a_second_tuple_in_a_manifest": Completion(second_tuple_manifest, ("completion_conflict",), SUCCEEDED),
+    "a_second_tuple_beside_a_contradicting_record": Completion(
+        second_tuple_beside_a_live_launcher,
+        ("completion_conflict", "completion_unproven"),
+        SUCCEEDED,
+    ),
+    "a_final_below_the_committed_position": Completion(
+        final_below_committed, ("completion_conflict",), (), cursor=3
+    ),
+    "a_final_below_the_highest_buffered_seq": Completion(final_below_advertised, ("completion_conflict",), ()),
+}
+
+
+@pytest.mark.parametrize("name", COMPLETIONS)
+async def test_hold_completion_conflict(wire, name: str) -> None:
+    one = COMPLETIONS[name]
+
+    await one.deliver(wire)
+
+    assert wire.rows(HOLDS) == [("run-1", cause) for cause in one.causes]
+    assert wire.rows(PENDING) == [("run-1", *found) for found in one.pending]
+    assert wire.rows(VERDICTS) == ([("run-1", "succeeded", 3)] if one.verdict else [])
+    assert wire.committed() == list(range(1, one.cursor + 1))
+
+    await wire.connect()  # every event the worker still buffers arrives: nothing of the run moves
+    await wire.pump()
+
+    assert wire.rows(VERDICTS) == ([("run-1", "succeeded", 3)] if one.verdict else [])
+    assert wire.committed() == list(range(1, one.cursor + 1))
+    assert set(wire.rows(HOLDS)) >= {("run-1", cause) for cause in one.causes}
+
+
+class Rolled(NamedTuple):
+    cause: str
+    verdicts: list
+
+
+# how far the completion got before the record reads `live` again (P.8 rows 3 and 4)
+ROLLED_BACK = {
+    "completion_pending": Rolled("completion_conflict", []),
+    "settled": Rolled("live_after_verdict", [("run-1", "succeeded", 3)]),
+}
+
+
+@pytest.mark.parametrize("name", ROLLED_BACK)
+async def test_hold_rolled_back_record(wire, name: str) -> None:
+    one = ROLLED_BACK[name]
+    wire.reads_launcher = True
+    await emitted(wire)
+    [record] = Path(wire.records.state_dir, "assignments").glob("*.json")
+    earlier = record.read_bytes()
+    assert wire.records.assignments()[0]["state"] == "live"
+    wire.end()
+    await wire.ingest()
+    if name == "settled":
+        await wire.pump()
+    else:
+        wire.take_up()
+        admit(wire, await wire.hello())  # the tuple, its events uncommitted
+    assert wire.rows(PENDING) == [("run-1", "succeeded", 3)]
+    assert wire.rows(VERDICTS) == one.verdicts and wire.rows(HOLDS) == []
+    before = wire.committed()
+
+    record.write_bytes(earlier)
+    wire.records = WorkerRecords(wire.records.state_dir)
+    assert wire.records.assignments()[0]["state"] == "live"
+    admit(wire, await wire.hello())
+
+    assert wire.rows(HOLDS) == [("run-1", one.cause)]
+    assert wire.rows(PENDING) == [("run-1", "succeeded", 3)]
+    assert wire.rows(VERDICTS) == one.verdicts and wire.committed() == before

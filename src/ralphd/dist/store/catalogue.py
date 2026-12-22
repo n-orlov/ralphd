@@ -32,6 +32,7 @@ CATALOGUE_TABLES: tuple[str, ...] = (
     "command_bindings",
     "events",
     "event_cursors",
+    "advertised_seqs",
     "completion_pending",
     "verdicts",
     "holds",
@@ -221,6 +222,13 @@ _SCHEMA_V1: tuple[str, ...] = (
         run_id TEXT NOT NULL REFERENCES runs (run_id),
         epoch INTEGER NOT NULL CHECK (epoch >= 1),
         cursor INTEGER NOT NULL CHECK (cursor >= 0),
+        PRIMARY KEY (run_id, epoch)
+    ) STRICT""",
+    # the highest buffered seq a manifest listed per (run, epoch), which no final may be below
+    """CREATE TABLE advertised_seqs (
+        run_id TEXT NOT NULL REFERENCES runs (run_id),
+        epoch INTEGER NOT NULL CHECK (epoch >= 1),
+        seq INTEGER NOT NULL CHECK (seq >= 1),
         PRIMARY KEY (run_id, epoch)
     ) STRICT""",
     """CREATE TABLE completion_pending (

@@ -122,7 +122,8 @@ async def test_pending_record_needs_fresh_authority(node, controller, situation)
 HEALTHY = [manifests.assignment_entry(n) for n in (1, 2, 3)]
 # what a run is: nothing of it moves for a report with no authority
 RUN_TABLES = (
-    "jobs", "queue", "runs", "assignments", "events", "event_cursors", "completion_pending", "verdicts",
+    "jobs", "queue", "runs", "assignments", "events", "event_cursors", "advertised_seqs",
+    "completion_pending", "verdicts",
     "command_bindings", "holds", "stop",
 )
 # hellos that would hold all three runs if their empty manifest were applied

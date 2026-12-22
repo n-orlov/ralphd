@@ -85,6 +85,8 @@ class Wire:
         self.connection = Connection()
         self.session: Session | None = None
         self.attempt = 0
+        self.reads_launcher = False  # whether a link's session reports completion tuples
+        self.engines: dict[str, FakeEngine] = {}
 
     def close(self) -> None:
         if self.session is not None:
@@ -152,6 +154,7 @@ class Wire:
             clock=self.clock,
             retransmit_interval=INTERVAL,
             read_event=self._read,
+            read_launcher=self.query if self.reads_launcher else None,
             window=self.window,
         )
         self.up, self.down = deque(), deque(self.connection.sent)
@@ -238,6 +241,12 @@ class Wire:
         assert engine.start()
         for _ in range(events):
             assert engine.step()
+        self.engines[run] = engine
+
+    def end(self, run: str = "run-1") -> None:
+        """Let `run`'s engine, holding after its last event, exit."""
+        self.engines[run].release()
+        assert self.engines[run].step() and self.engines[run].done
 
     async def ingest(self) -> None:
         ingestor = Ingestor(
