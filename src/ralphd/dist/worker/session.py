@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable
 from ralphd.dist.protocol import codec, frames, manifest, seam
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.launch import Launches
-from ralphd.dist.worker.records import RecordConflict, WorkerRecords
+from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
 
 
 class Unacceptable(Exception):
@@ -56,7 +56,7 @@ class Session:
                 return  # of another link: dropped
             if frame.type in ("assignment", "resend"):
                 await self._assigned(frame)
-        except (codec.CodecError, frames.FrameRefusal, RecordConflict, UnreadableRecord) as exc:
+        except (codec.CodecError, frames.FrameRefusal, RecordConflict, ScanFailed, UnreadableRecord) as exc:
             # an unreadable record is left as it is: the next scan meets it and fails
             raise Unacceptable(str(exc)) from None
 

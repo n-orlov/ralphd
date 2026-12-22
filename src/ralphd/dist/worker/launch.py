@@ -4,7 +4,8 @@ Authority comes from one source, an `assignment` or `resend` frame of the curren
 is kept in memory only: a restarted worker has none, and starts no ``pending`` record by itself
 [``no_start_without_frame``]. `Launches.grant` records it, and `Launches.run` asks the launcher to
 start each granted ``pending`` record, again after a backoff for as long as the launcher has not
-taken the request. A start is idempotent, so a lost reply is asked again.
+taken the request. A start is idempotent, so a lost reply is asked again. A record of an older epoch
+than another of its run is never started [``epoch_check``].
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.launcher_client import LauncherMismatch
-from ralphd.dist.worker.records import ScanFailed, WorkerRecords
+from ralphd.dist.worker.records import ScanFailed, WorkerRecords, superseded
 
 # `request(message)`: the launcher's reply to that request (``launcher_wire``)
 Request = Callable[[Mapping[str, Any]], Awaitable[Any]]
@@ -73,6 +74,8 @@ class Launches:
             if record["state"] != "pending" or assignment in self._taken:
                 continue
             if assignment not in self._authority and seam.enabled("no_start_without_frame"):
+                continue
+            if superseded(record, records):
                 continue
             message = {
                 "verb": "start",

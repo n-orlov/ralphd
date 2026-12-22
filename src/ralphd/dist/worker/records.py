@@ -28,7 +28,7 @@ import contextlib
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -175,6 +175,13 @@ class Snapshot:
     assignments: list[Mapping[str, Any]]
     commands: list[LoggedCommand]
     buffered: Mapping[tuple[str, int], list[Mapping[str, Any]]]  # by (run, epoch), in seq order
+
+
+def superseded(record: Mapping[str, Any], records: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether `records` hold a later epoch of `record`'s run, which ends its authority
+    [``epoch_check``]."""
+    later = any(one["run"] == record["run"] and one["epoch"] > record["epoch"] for one in records)
+    return later and seam.enabled("epoch_check")
 
 
 def _digest(text: str) -> str:
@@ -346,6 +353,8 @@ class WorkerRecords:
 
     def _accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         assigned = codec.decode_object({name: frame[name] for name in ASSIGNED_FIELDS}, ASSIGNED_FIELDS)
+        if superseded(assigned, self.assignments()):
+            raise RecordConflict(f"assignment {assigned['assignment']} is of an older epoch of its run")
         self._see_generation(assigned["generation"])
         path = self._assignment_path(assigned["assignment"])
         held = self._assignment_at(path)
@@ -361,7 +370,8 @@ class WorkerRecords:
     async def accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         """The ``pending`` record of an `assignment` or `resend` frame, durable before ``accepted``.
 
-        The same assignment again returns the record as it stands.
+        The same assignment again returns the record as it stands. One of an older epoch than a
+        recorded one of its run is a `RecordConflict` [``epoch_check``].
         """
         return await self.serializer.write(lambda: self._accept(frame))
 

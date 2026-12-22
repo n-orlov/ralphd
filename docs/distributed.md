@@ -445,7 +445,7 @@ before it releases the lock. An engine is never restarted: one that finds its ep
 there stops without writing a mark or an identity record.
 
 An engine takes commands only from its epoch's inbox and only until its exit record. It refuses one
-bound to another assignment or epoch, and one of a kind it does not know. A command with no reply may
+bound to another assignment or epoch (`epoch_check` for the epoch), and one of a kind it does not know. A command with no reply may
 or may not have been applied.
 
 The engine of this package is the test support's `ralphd.testing.distfake.engine`, driven by a JSON
@@ -883,11 +883,17 @@ submission and after each welcome, in one ledger transition that creates the run
 `assignment` frame follows it, never the other way round. A job goes to the node it named, or to the
 first eligible node by name. It stays queued while that node has no welcomed link, while its run is held
 (`hold_admission`) or belongs to another job (`owner_check`), and while the stop stands. A run is
-dispatched once: a later assignment is a resume.
+dispatched once: a later assignment is a resume. Its owner, node and installation never change.
+
+**Execution authority** belongs to the run's current epoch (`epoch_check`). The controller neither sends
+nor resends an assignment of an older one. The worker records no assignment older than one it holds for
+the run, the link ending as for any frame it cannot record, and starts no record a later epoch has
+superseded. The engine refuses a command bound to another epoch (`other_epoch`) and applies nothing. A
+frame or command with no epoch is refused by its schema.
 
 The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
-the stop nothing moves, and one naming an assignment the catalogue lacks is stop evidence
-(`unknown_assignment`).
+the stop nothing moves, and one naming an assignment the catalogue lacks, or an epoch it never issued
+for that assignment's run, is stop evidence (`unknown_assignment`).
 
 **Resends.** A frame is the only source of launch authority, and a welcome reissues what may have been
 lost: a `resend` for each of the installation's assignments that its manifest reports `pending`, and for

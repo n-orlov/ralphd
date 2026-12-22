@@ -9,13 +9,15 @@ has a welcomed link. A run that is held, has an assignment already or belongs to
 An assignment frame is the only source of a worker's launch authority. After a welcome, `resends_for`
 chooses the assignments of the answered installation whose authority may be lost (a ``pending``
 record in the manifest, or one still ``sent`` that the manifest lacks) and that are assignable now:
-current, unheld, no stop, no verdict [``resend_only_if_assignable``] and no abort bound
-[``abort_bars_launch``].
+unheld, no stop, no verdict [``resend_only_if_assignable``] and no abort bound
+[``abort_bars_launch``]. Authority belongs to the run's current epoch: an assignment of an older one
+is neither sent nor resent [``epoch_check``].
 
 `hand_out` checks a frame against the live catalogue and queues it on the node's link under the
 ledger lock, with no commit between [``send_revalidates``].
 
-`receive_frame` applies a worker's ``accepted``: delivery moves from ``sent`` to ``accepted``.
+`receive_frame` applies a worker's ``accepted``: delivery moves from ``sent`` to ``accepted``. One at
+an epoch the catalogue never issued for the run is stop evidence (``unknown_assignment``).
 """
 
 from __future__ import annotations
@@ -111,14 +113,20 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
 # ---- launch authority ---------------------------------------------------------------------------
 
 
+def _superseded(view: View, assigned: Mapping[str, Any]) -> bool:
+    """Whether the run has an assignment of a later epoch, which ends this one's authority
+    [``epoch_check``]."""
+    later = view.one(
+        "SELECT 1 FROM assignments WHERE run_id = ? AND epoch > ?", (assigned["run"], assigned["epoch"])
+    )
+    return later is not None and seam.enabled("epoch_check")
+
+
 def _barred(view: View, assigned: Mapping[str, Any]) -> bool:
-    """Whether the assignment is no longer one to start: the stop, a hold, a later epoch or a
-    verdict."""
-    run = assigned["run"]
+    """Whether the assignment is no longer one to start: the stop, a hold or a verdict."""
     return bool(
         stop_causes(view)
-        or held_causes(view, run)
-        or view.one("SELECT 1 FROM assignments WHERE run_id = ? AND epoch > ?", (run, assigned["epoch"]))
+        or held_causes(view, assigned["run"])
         or view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assigned["assignment"],))
     )
 
@@ -128,6 +136,8 @@ def _may_resend(view: View, assigned: Mapping[str, Any]) -> bool:
         "SELECT 1 FROM command_bindings WHERE assignment_id = ? AND kind = 'abort'", (assigned["assignment"],)
     )
     if abort is not None and seam.enabled("abort_bars_launch"):
+        return False
+    if _superseded(view, assigned):
         return False
     return not (_barred(view, assigned) and seam.enabled("resend_only_if_assignable"))
 
@@ -161,7 +171,9 @@ def _sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> 
     row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
     if row is None or (assigned["node"], assigned["installation"]) != (node, row[0]):
         return False
-    return _may_resend(view, assigned) if kind == RESEND else not _barred(view, assigned)
+    if kind == RESEND:
+        return _may_resend(view, assigned)
+    return not (_superseded(view, assigned) or _barred(view, assigned))
 
 
 def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str, kind: str) -> None:
@@ -198,9 +210,19 @@ def receive_frame(
         return found is not None and (found.link, found.attempt) == (link, attempt)
 
     def stops(view: View, frame: frames.Frame) -> list[StopCause]:
-        if frame.type != "accepted" or _row(view, frame["assignment"]) is not None:
+        if frame.type != "accepted":
             return []
-        evidence = {"node": node, "installation": installation, "assignment": frame["assignment"]}
+        assigned = _row(view, frame["assignment"])
+        if assigned is not None:
+            [highest] = view.one("SELECT MAX(epoch) FROM assignments WHERE run_id = ?", (assigned["run"],))
+            if frame["epoch"] <= highest:
+                return []
+        evidence = {
+            "node": node,
+            "installation": installation,
+            "assignment": frame["assignment"],
+            "epoch": frame["epoch"],
+        }
         return [StopCause("unknown_assignment", evidence)]
 
     def holds(view: View, frame: frames.Frame) -> list[HoldCause]:

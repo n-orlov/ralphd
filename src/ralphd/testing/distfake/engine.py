@@ -430,7 +430,7 @@ class FakeEngine:
         """The answer to a command and its result, once it is applied and recorded with its id."""
         if command["assignment"] != self.assignment:
             return "refused", "other_assignment"
-        if command["epoch"] != self.epoch:
+        if command["epoch"] != self.epoch and seam.enabled("epoch_check"):
             return "refused", "other_epoch"
         applied = {"command": command["command"], "kind": command["kind"]}
         if command["kind"] == "release":
