@@ -684,6 +684,13 @@ class LoopSupervisor:
         # accepted findings (None: the sidecar as it stands; bytes by file
         # name; a reason string: none can be trusted).
         self._review_ladder_accepted: dict[str, bytes] | str | None = None
+        # PRD v0.43 A.2.1: the review findings files as they stood when the
+        # latest review runner start began (`_review_channel_fingerprint`;
+        # a reason string when they could not be read), and the files the
+        # latest finding-producing dispatch itself supplied
+        # (`_settle_review_dispatch_channel`; None outside one).
+        self._review_channel_at_start: dict | str | None = None
+        self._review_dispatch_supplied: dict[str, bytes] | str | None = None
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -4315,11 +4322,21 @@ class LoopSupervisor:
         pending = (self.run.pending_steering()
                    if phase in STEERING_ACTIONABLE_PHASES else [])
         if phase == "review" and self._review_probe_dispatch:
+            # PRD v0.43 A.2.1: what the findings files hold before this start
+            # runs, so its dispatch is credited only with the files it wrote
+            # -- except in a run directory no review dispatch of this engine
+            # has run in (a 0.42 one), whose files are its last review's.
+            legacy = self._no_review_dispatch_of_this_engine_yet()
+            fingerprint = self._review_channel_fingerprint()
             # PRD v0.43 A.2: a fresh probe attempt per runner start, so an
             # infrastructure retry that reuses this iteration's prompt context
             # never shares a directory with the attempt that crashed.
             self._begin_review_probe_attempt()
             extra = extra + self._review_probe_dir_context()
+            self._review_channel_at_start = (
+                {} if legacy and not isinstance(fingerprint, str)
+                else fingerprint)
+            self._review_dispatch_supplied = None
         elif phase == "review":
             self._review_probe_last = None
         prompt = self.build_prompt(phase, extra, prompt_name=prompt_name)
@@ -17023,12 +17040,18 @@ class LoopSupervisor:
         # mid-ladder, put back at the next engine start.
         origin_channel = self.REVIEW_REASK_ORIGIN_DIRNAME
         self._snapshot_review_channel(origin_channel)
-        try:
-            origin_bytes: dict[str, bytes] | str = (
-                self._read_review_channel_bytes())
-        except OSError as exc:
-            origin_bytes = ("the original review reply's findings files could "
-                            f"not be read: {exc}")
+        origin_bytes: dict[str, bytes] | str
+        if self._review_dispatch_supplied is not None:
+            # A finding-producing dispatch's reply: its origin is the files
+            # that dispatch itself supplied (`_settle_review_dispatch_
+            # channel`), never a leftover it did not write.
+            origin_bytes = self._review_dispatch_supplied
+        else:
+            try:
+                origin_bytes = self._read_review_channel_bytes()
+            except OSError as exc:
+                origin_bytes = ("the original review reply's findings files "
+                                f"could not be read: {exc}")
         answered_by_reask = [False]
         last_restore_ok = [True]
 
@@ -17439,7 +17462,7 @@ class LoopSupervisor:
                 "review", extra=extra,
                 tier=state.run_level_verify_tier())
             if result is not None and not self._review_interrupted(result):
-                self._record_accepted_review_findings()
+                self._settle_review_dispatch_channel()
             return result
         finally:
             self._judge_retry_step_down = False
@@ -17516,6 +17539,13 @@ class LoopSupervisor:
     # exhausted ladder, so a discarded re-ask's findings list never reaches
     # the next re-ask's validation or a finding-derived cure.
     REVIEW_REASK_ORIGIN_DIRNAME = "review-reask-origin"
+    # PRD v0.43 A.2.1: what a finding-producing review dispatch's prompt
+    # says of the findings files (`_review_probe_dir_context`).
+    REVIEW_OWN_FINDINGS_LINE = (
+        "Only the findings files this attempt writes are its findings: write "
+        "`review-findings.md` and `review-findings.json` in this attempt even "
+        "when an earlier attempt left them, because a file this attempt "
+        "leaves untouched is removed before the engine acts on its verdict.")
 
     def _review_channel_hold_files(self) -> dict[str, Path]:
         return {"findings.md": self.run.findings_file,
@@ -17677,6 +17707,80 @@ class LoopSupervisor:
             except FileNotFoundError:
                 continue
         return out
+
+    def _review_channel_fingerprint(self) -> dict | str:
+        """PRD v0.43 A.2.1: the review findings files as they stand, as
+        `{name: (identity, bytes)}` -- identity being the device, inode,
+        modification and change times and size -- a file that does not exist
+        left out; a reason string when one cannot be read. Taken as each
+        review runner start begins, so `_settle_review_dispatch_channel` can
+        tell the files that start wrote from those it left untouched."""
+        out: dict[str, tuple] = {}
+        for name, path in self._review_channel_hold_files().items():
+            try:
+                with open(path, "rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    data = fh.read()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return f"the review findings files could not be read: {exc}"
+            out[name] = ((st.st_dev, st.st_ino, st.st_mtime_ns,
+                          st.st_ctime_ns, st.st_size), data)
+        return out
+
+    def _no_review_dispatch_of_this_engine_yet(self) -> bool:
+        """PRD v0.43 A.2.1: whether no review dispatch of this engine has
+        ever run in this run directory -- no `review-probes/` (every review
+        runner start creates it) and no record of accepted findings: one a
+        0.42 engine wrote, whose findings files are the ones its last review
+        wrote. A record marked cleared is not this: findings files present
+        after a clear were written since by a dispatch of this engine."""
+        return not (
+            (self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME).exists()
+            or (self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
+                / self.REVIEW_CHANNEL_HOLD_MANIFEST).exists())
+
+    def _settle_review_dispatch_channel(self) -> None:
+        """PRD v0.43 A.2.1: a finding-producing review dispatch has returned
+        a reply the engine acts on. Its findings are the files its own last
+        runner start wrote -- one whose bytes or identity changed since that
+        start began (`_review_channel_at_start`) -- and nothing else: a file
+        it left untouched is a leftover of an earlier attempt (an interrupted
+        or infrastructure-retried start, a cancelled petition runner that
+        wrote while unwinding, a killed process), so it is removed from the
+        sidecar and is never recorded as the accepted findings. A dispatch
+        that wrote none has supplied no findings, and no finding-derived cure
+        follows from it. When the files cannot be read, before or after, the
+        engine holds no verified findings for it: none are accepted."""
+        before = self._review_channel_at_start
+        after = self._review_channel_fingerprint()
+        if isinstance(before, str) or before is None or isinstance(after, str):
+            reason = (after if isinstance(after, str) else
+                      before if isinstance(before, str) else
+                      "the review findings files were not read when the "
+                      "accepted dispatch started")
+            self._review_dispatch_supplied = reason
+            self._record_accepted_review_findings(unavailable=reason)
+            return
+        supplied: dict[str, bytes] = {}
+        live = self._review_channel_hold_files()
+        for name, path in live.items():
+            if name not in after:
+                continue
+            if before.get(name) != after[name]:
+                supplied[name] = after[name][1]
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # Still never recorded or put back as this dispatch's: the
+                # record and every re-ask's origin are `supplied`.
+                pass
+        self._review_dispatch_supplied = supplied
+        self._record_accepted_review_findings(supplied)
 
     def _record_accepted_review_findings(
             self, source: dict[str, bytes] | None = None, *,
@@ -17877,6 +17981,11 @@ class LoopSupervisor:
                 "position, rewrite `review-findings.json` and move its probe "
                 "to the matching `<n>/`; writing here is not workspace "
                 "work.\n")
+        else:
+            # A.2.1: a dispatch is credited only with the findings files its
+            # own start writes (`_settle_review_dispatch_channel`).
+            text += (
+                "- " + self.REVIEW_OWN_FINDINGS_LINE + "\n")
         return text
 
     def _review_unjudged_at_budget_end(self, approach: int) -> tuple:
@@ -25884,7 +25993,7 @@ class LoopSupervisor:
                 "review", extra=self._mid_plan_review_extra(validated_tasks),
                 tier=state.run_level_verify_tier())
             if result is not None and not self._review_interrupted(result):
-                self._record_accepted_review_findings()
+                self._settle_review_dispatch_channel()
         finally:
             self._review_probe_dispatch = False
             self._review_probe_attempt = None

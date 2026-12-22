@@ -5097,7 +5097,10 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
   put the review findings files back when it ends (and at the next start after a kill). A finding-derived cure does
   not depend on that put-back: `_record_accepted_review_findings` writes a manifest of each findings file's digest, then a copy
-  of the bytes, into `review-accepted/` when a finding-producing review's reply is settled, and
+  of the bytes, into `review-accepted/` when a finding-producing review's reply is settled -- only
+  the files that dispatch's own last runner start wrote (`_settle_review_dispatch_channel` compares
+  each file's bytes and identity with `_review_channel_fingerprint`'s, taken as the start began, and
+  removes a file left untouched, so a rejection that writes no findings supplies none) -- and
   `_review_findings(accepted=True)` reads only bytes matching that digest (the copy, else the unchanged live file) for the cure pass,
   curability, the phase ladder, the phase record and the mid-plan cure; with none it derives no cure. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only

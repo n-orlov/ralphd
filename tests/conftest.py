@@ -1874,6 +1874,42 @@ def supervisor_with_runner(build_runner, **defaults):
     return build
 
 
+def review_rewrites_its_findings(sup):
+    """PRD v0.43 A.2.1: a review dispatch is credited only with the findings
+    files its own runner start writes, so a fake review hat whose findings a
+    test seeds on disk before the dispatch has to write them itself. Call
+    this after seeding: every later runner start first writes the findings
+    files back as they stand now (a file absent now is removed), by an atomic
+    replace -- the identity a real write changes -- then runs as before.
+    Calling it again after re-seeding replaces what is written. Returns
+    `sup`."""
+    import os as _os
+    files = {"findings.md": sup.run.findings_file,
+             "findings.json": sup.run.findings_json_file}
+    seeded = {name: path.read_bytes() for name, path in files.items()
+              if path.is_file()}
+    current = sup.runner.run
+    if getattr(current, "rewrites_findings", None) is not None:
+        current.rewrites_findings.clear()
+        current.rewrites_findings.update(seeded)
+        return sup
+    real_run = current
+
+    async def run(*args, **kwargs):
+        for name, path in files.items():
+            if name in seeded:
+                tmp = path.with_name(path.name + ".seed.tmp")
+                tmp.write_bytes(seeded[name])
+                _os.replace(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        return await real_run(*args, **kwargs)
+
+    run.rewrites_findings = seeded
+    sup.runner.run = run
+    return sup
+
+
 def answer_dead_end_parks(sup):
     """A fake operator for an in-process supervisor: whenever the run waits
     at a boundary on a `dead_end` park (`inputQuestion.kind: dead_end`,

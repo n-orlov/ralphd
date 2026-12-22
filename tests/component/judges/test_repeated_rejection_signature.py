@@ -23,7 +23,8 @@ from ralphd.engine import findings, transitions
 from ralphd.engine.api import create_app
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import ruling_entries
-from tests.conftest import make_supervisor, supervisor_factory
+from tests.conftest import (
+    make_supervisor, review_rewrites_its_findings, supervisor_factory)
 
 
 def _finding(severity: str, curable: bool, clause: str, evidence: str,
@@ -402,6 +403,7 @@ def test_an_unreadable_channel_rejection_pauses_on_findings_unusable(tmp_path):
                           "reason": "still cannot read the channel"}), {}
 
     sup.runner.run = _review_rejects  # type: ignore[method-assign]
+    review_rewrites_its_findings(sup)
     sup._ask_contract_fix = _stub_contract_fix  # type: ignore[method-assign]
 
     outcome = _step_review_spent(sup)
@@ -451,6 +453,7 @@ def test_a_different_channel_error_still_pauses_on_findings_unusable(tmp_path):
                           "reason": "still cannot read the channel"}), {}
 
     sup.runner.run = _review_rejects  # type: ignore[method-assign]
+    review_rewrites_its_findings(sup)
     sup.cfg.contract_retry_max = 1
     sup._ask_contract_fix = _stub_contract_fix  # type: ignore[method-assign]
 
@@ -585,6 +588,7 @@ def test_two_real_review_cycles_persist_findings_unusable_pause_and_keep_first_u
         status={"state": "running"}, approach=1)
     wire(sup)
     sup.run.findings_json_file.write_text(payload, encoding="utf-8")
+    review_rewrites_its_findings(sup)
 
     outcome = _step_review_spent(sup)
     assert outcome == ("tail",)
@@ -600,6 +604,7 @@ def test_two_real_review_cycles_persist_findings_unusable_pause_and_keep_first_u
     sup = _second_cycle_supervisor(root, max_approaches)
     wire(sup)
     sup.run.findings_json_file.write_text(payload, encoding="utf-8")
+    review_rewrites_its_findings(sup)
 
     outcome = _step_review_spent(sup)
     assert outcome == ("tail",)

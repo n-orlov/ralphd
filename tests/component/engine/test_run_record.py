@@ -37,7 +37,7 @@ from ralphd.engine.state import (
     atomic_write_json,
     write_amendment,
 )
-from tests.conftest import make_supervisor
+from tests.conftest import make_supervisor, review_rewrites_its_findings
 
 
 def _run(tmp_path: Path) -> RunDir:
@@ -520,6 +520,7 @@ def test_review_verdict_now_pauses_when_the_sidecar_does_not_validate(
     sup.cfg.infra_outage_budget_s = 0
     sup.run.findings_json_file.write_text('[{"severity": "blocking"}]')
     _stub_runner(sup, {"verdict": "verified", "reason": "all good"})
+    review_rewrites_its_findings(sup)
 
     outcome = asyncio.run(sup._step_review())
 

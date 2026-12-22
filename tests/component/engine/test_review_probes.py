@@ -18,6 +18,8 @@ import re
 import shutil
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import findings, petitions, state
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
@@ -2136,3 +2138,280 @@ def test_a_petition_draft_after_a_phase_review_cleared_the_record_derives_no_cur
         assert each._review_findings(accepted=True) is None
         each._take_cure_pass(1)
         assert "petition draft" not in json.dumps(each.run.read_tasks())
+
+
+# -- a dispatch is credited only with the findings it wrote itself -------------
+# PRD v0.43 A.2.1 (operator steer 009): a finding-derived cure is built only
+# from findings the accepted ordinary review dispatch itself supplied. A
+# rejection that writes no findings files inherits none -- not an interrupted
+# attempt's, not a cancelled petition runner's unwind write, not a leftover a
+# killed process left -- in the same supervisor or after a restart.
+
+def _untouched_rejection(starts):
+    """A fake review hat that rejects without writing any findings file."""
+    async def review(prompt, transcript, **kw):
+        starts.append(_probe_dir(prompt))
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+    return review
+
+
+@pytest.mark.parametrize("restart", [False, True],
+                         ids=["in-process", "restart"])
+def test_an_interrupted_review_cannot_supply_findings_to_the_next_rejection(
+        tmp_path, restart):
+    """The first ordinary review writes a blocker and a probe, then is cut
+    short (or the engine dies under it). The review that answers next
+    rejects without writing findings: no cure is built, and the leftover
+    sidecar is gone."""
+    root = tmp_path / "run"
+    first = _supervisor(root)
+    first._approach = 1
+    atomic_write_json(first.run.tasks_file, {"version": 1, "tasks": []})
+    attempts: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        attempts.append(directory)
+        if len(attempts) == 1:
+            findings.write_findings_json(first.run.findings_json_file, [
+                _finding("blocking", "unaccepted interrupted blocker")])
+            _drop(directory, 1, "interrupted_probe.py")
+            if restart:
+                raise _EngineKilled()
+            return _crashed()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    first.runner.run = review  # type: ignore[method-assign]
+    if restart:
+        with pytest.raises(_EngineKilled):
+            _bounded(first._step_review())
+        sup = _supervisor(root)
+        sup._approach = 1
+        sup.runner.run = review  # type: ignore[method-assign]
+    else:
+        sup = first
+    _bounded(sup._step_review())
+    interrupted, accepted = attempts
+    assert interrupted != accepted
+    assert (interrupted / "1" / "interrupted_probe.py").is_file()
+    assert _cures(sup) == []
+    assert not sup.run.findings_json_file.exists()
+    assert sup._review_findings(accepted=True) is None
+    assert "interrupted" not in json.dumps(sup.run.read_tasks())
+
+
+@pytest.mark.parametrize("restart", [False, True],
+                         ids=["in-process", "restart"])
+def test_a_cancelled_petition_reask_cannot_supply_findings_to_the_next_rejection(
+        tmp_path, monkeypatch, restart):
+    """A petition re-ask is cancelled and its runner writes a draft while it
+    unwinds, after the hold was put back. The next ordinary review rejects
+    without writing findings: neither the draft nor the earlier review's
+    blocker is a finding this dispatch supplied, so no finding-derived cure
+    is built and no draft probe is listed."""
+    adjudication, holder = _unwinding_reask(_write_the_draft)
+    sup, accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    _cancel_the_episode(sup, holder)
+    assert "petition draft" in sup.run.findings_json_file.read_text()
+    if restart:
+        sup = _fresh_started(tmp_path, monkeypatch)
+    sup._approach = 1
+    starts: list[Path] = []
+    sup.runner.run = _untouched_rejection(starts)  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (directory,) = starts
+    assert directory.is_dir() and directory != accepted_dir
+    assert [t for t in _cures(sup) if not t.get("remedyFor")] == []
+    dumped = json.dumps(sup.run.read_tasks())
+    assert "petition draft" not in dumped and "draft_probe" not in dumped
+    assert sup._review_findings(accepted=True) is None
+
+
+def test_an_infra_retried_start_cannot_supply_findings_to_the_retry(tmp_path):
+    """The same rule inside one dispatch: its first runner start writes a
+    blocker and fails on a refused connection; the retry rejects without
+    writing findings. The crashed start's findings derive no cure."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    attempts: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        attempts.append(_probe_dir(prompt))
+        if len(attempts) == 1:
+            findings.write_findings_json(sup.run.findings_json_file, [
+                _finding("blocking", "crashed start blocker")])
+            _drop(attempts[-1], 1, "crashed_probe.py")
+            return _infra_refused()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert len(attempts) == 2
+    assert _cures(sup) == []
+    assert "crashed" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_contract_reask_never_starts_from_findings_the_original_did_not_write(
+        tmp_path):
+    """A leftover blocker sits in the sidecar when an ordinary review
+    replies in prose without writing findings; its contract re-ask answers a
+    valid rejection, also writing nothing. The re-ask starts from what the
+    original reply supplied -- no findings files -- and no cure is built
+    from the leftover."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    (sup.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME).mkdir(parents=True)
+    findings.write_findings_json(sup.run.findings_json_file, [
+        _finding("blocking", "leftover blocker")])
+    seen_at_reask: list[bool] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            seen_at_reask.append(sup.run.findings_json_file.exists())
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        return _result("rejected, in prose only")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert seen_at_reask == [False]
+    assert _cures(sup) == []
+    assert "leftover" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_review_that_rewrites_only_its_markdown_supplies_no_stale_json(
+        tmp_path):
+    """An interrupted attempt wrote both findings files; the accepted review
+    rewrites only the markdown. The structured sidecar it left untouched is
+    not its findings, so no cure is built from it -- the markdown it wrote is
+    kept."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    calls: list[int] = []
+
+    async def review(prompt, transcript, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            findings.write_findings_json(sup.run.findings_json_file, [
+                _finding("blocking", "stale structured blocker")])
+            sup.run.findings_file.write_text("# stale\n")
+            return _crashed()
+        sup.run.findings_file.write_text("# accepted markdown\n")
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert _cures(sup) == []
+    assert not sup.run.findings_json_file.exists()
+    assert sup.run.findings_file.read_text() == "# accepted markdown\n"
+
+
+def test_a_review_that_rewrites_the_same_findings_is_still_credited_with_them(
+        tmp_path):
+    """The rule never drops what the accepted dispatch did write: an
+    interrupted attempt and the accepted one write byte-identical findings,
+    and the cure is built from the accepted one's, with its probe."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    attempts: list[Path] = []
+    item = _finding("blocking", "rule A")
+
+    async def review(prompt, transcript, **kw):
+        attempts.append(_probe_dir(prompt))
+        findings.write_findings_json(sup.run.findings_json_file, [item])
+        if len(attempts) == 1:
+            _drop(attempts[-1], 1, "interrupted_probe.py")
+            return _crashed()
+        _drop(attempts[-1], 1, "accepted_probe.py")
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule A"
+    assert _listed(cure) == [str(attempts[1] / "1" / "accepted_probe.py")]
+
+
+def test_a_finding_producing_prompt_says_only_its_own_findings_files_count(
+        tmp_path):
+    """The rule as the built prompts state it: an ordinary review dispatch
+    is told that only the findings files it writes count; a contract re-ask
+    of it and a petition-only adjudication are not (their own lines say
+    what happens to their files)."""
+    line = "Only the findings files this attempt writes are its findings"
+    prompts: list[str] = []
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+
+    async def review(prompt, transcript, **kw):
+        prompts.append(prompt)
+        if REASK in prompt:
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        return _result("rejected, in prose only")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    original, reask = prompts
+    assert line in original and REASK not in original
+    assert REASK in reask and line not in reask
+
+    obligation = "Task 1: thing 1"
+    adjudicating = _adjudicating_run(tmp_path / "adj", obligation)
+    seen: list[str] = []
+
+    async def adjudication(prompt, transcript, **kw):
+        seen.append(prompt)
+        return _confirming(obligation)
+
+    adjudicating.runner.run = adjudication  # type: ignore[method-assign]
+    _bounded(adjudicating._maybe_run_midrun_adjudication_episode())
+    assert seen and PETITION_ONLY_LINE in seen[0] and line not in seen[0]
+
+
+def test_a_042_run_directorys_findings_are_read_as_they_stand_by_its_first_review(
+        tmp_path):
+    """A run directory no review dispatch of this engine has run in (no
+    `review-probes/`, no record: one a 0.42 engine wrote) holds its last
+    review's findings, and they are read as they stand -- the 0.42 run
+    directory stays loadable as before."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    findings.write_findings_json(sup.run.findings_json_file, [
+        _finding("blocking", "rule from 0.42")])
+    starts: list[Path] = []
+    sup.runner.run = _untouched_rejection(starts)  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert [t["title"] for t in _cures(sup)] == ["rule from 0.42"]
+
+
+def test_after_a_phase_review_cleared_the_findings_an_interrupted_draft_supplies_none(
+        tmp_path):
+    """The same rule after a phase review cleared the findings files and
+    the record: an ordinary review is cut short after writing a draft, and
+    the review that answers next writes nothing. The draft is no finding the
+    accepted dispatch supplied, so no cure is built from it."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    (sup.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME).mkdir(parents=True)
+    sup._clear_review_channel_files()
+    calls: list[int] = []
+
+    async def review(prompt, transcript, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            findings.write_findings_json(sup.run.findings_json_file, [
+                _finding("blocking", "draft after a clear")])
+            return _crashed()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert len(calls) == 2
+    assert _cures(sup) == []
+    assert "draft after a clear" not in json.dumps(sup.run.read_tasks())
