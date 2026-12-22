@@ -810,7 +810,7 @@ envelope failure.
 `ralphd.dist.protocol.equality` holds the one comparison of each record kind (`record_equality`), made on
 canonical bytes: an assignment on its id, run, job, epoch, node, installation, catalogue id, issue
 generation and payload digest; a command binding on run, epoch, assignment, kind and canonical arguments;
-a completion tuple on every field. A command's committed answer is the canonical JSON of its answer and
+an event on its canonical content; a completion tuple on every field. A command's committed answer is the canonical JSON of its answer and
 result, so where a worker read them does not make two answers differ.
 
 ### The manifest transition
@@ -942,8 +942,17 @@ covered has left the window, and the worker asks after it with a `position_query
 (`event_ack_recovery`); a refused one stays buffered, is not asked after, and is sent again only on a
 later link, from the welcome's position. The controller sends the committed position in an `event_ack`
 after applying events, and in answer to a `position_query` of the installation's own assignment. A query
-changes nothing, so it is answered under a hold and under the stop too. The controller does not commit
-events yet: an applied `events` frame is acknowledged and the position it reports stays as it was.
+changes nothing, so it is answered under a hold and under the stop too.
+
+**Committing events** (`ralphd.dist.controller.events`). The committed history of a (run, epoch) is its
+events 1 to the cursor, with no gap, and an applied `events` frame adds the next ones and moves the cursor
+in one ledger transition; its `event_ack` follows that commit. An event equal to the committed one at its
+position is acknowledged and changes nothing. One with other content at a committed position, or one past
+the next position (a gap, `seq_gap_is_contradiction`), holds the run `history_conflict`: the hold records
+the event's seq and the SHA-256 of its content, nothing of its frame commits, the frame is acknowledged
+`refused` and no later retransmission changes that. A frame of an assignment another installation or
+another (run, epoch) owns is judged as that and not compared. Nothing checks an event against the final of
+a completion yet.
 
 ### Dispatch and launch resends
 
@@ -1087,6 +1096,7 @@ Each leaves the run without a verdict or a further position, and other runs proc
 
 | Row | Evidence | Hold cause |
 |---|---|---|
+| 20 | an event at a committed position with other content, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
 
 ## Known limits (F.3)

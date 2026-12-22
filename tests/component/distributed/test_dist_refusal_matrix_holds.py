@@ -1,6 +1,9 @@
 """D.3's hold rows: each hold raised by its evidence, through the real worker, with what it leaves
 unchanged.
 
+Row 20: an event that contradicts the committed history (PRD P.10). The worker's frame is altered on
+the way, keeping its link number, so the controller takes it in valid link order.
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -23,6 +26,7 @@ from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.worker.ingest import CASES
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
+from tests.component.distributed.test_dist_links import Wire, changed, decoded, emitted, of_type, wire
 
 pytestmark = pytest.mark.component
 
@@ -176,3 +180,85 @@ async def test_hold_history_unavailable(tmp_path, name: str) -> None:
         assert (frame.type, frame["body"]["case"], kind) == ("evidence", one.case, "contradiction")
         assert rig.holds() == LOST
         assert rig.buffered() == verified and rig.cursors() == cursors
+
+
+def event(seq: int, sent: dict) -> dict:
+    """The sent event, numbered `seq`."""
+    return {"seq": seq, "content": sent["content"]}
+
+
+class Conflict(NamedTuple):
+    events: Callable[[list[dict]], list[dict]]  # what the third frame carries, of the three events sent
+    check: str
+    seq: int
+
+
+# run-1's events 1 and 2 are committed when its third frame arrives
+CONFLICTS = {
+    "a_committed_seq_with_other_content": Conflict(
+        lambda sent: [{"seq": 1, "content": sent[1]["content"]}], "other_content", 1
+    ),
+    "one_past_the_next_seq": Conflict(lambda sent: [event(4, sent[2])], "gap", 4),
+    "a_gap_behind_a_next_event_in_one_frame": Conflict(lambda sent: [sent[2], event(5, sent[2])], "gap", 5),
+}
+HISTORY = "SELECT seq, content FROM events WHERE run_id = 'run-1' ORDER BY seq"
+CONFLICT = [("run-1", "history_conflict")]
+HOLDS = "SELECT run_id, cause FROM holds"
+
+
+async def third_frames(wire: Wire) -> tuple[list[str], str, list[dict]]:
+    """run-1 and run-2 have each sent three events: every frame, run-1's third and run-1's events."""
+    await emitted(wire, 3, ("run-1", "run-2"))
+    frames = wire.take_up()
+    mine = [frame for frame in frames if decoded(frame)["run"] == "run-1"]
+    return frames, mine[2], [decoded(frame)["events"][0] for frame in mine]
+
+
+@pytest.mark.parametrize("name", CONFLICTS)
+async def test_hold_history_conflict(wire, name: str) -> None:
+    one = CONFLICTS[name]
+    frames, third, sent = await third_frames(wire)
+    forged = changed(third, events=one.events(sent))
+
+    for frame in frames:
+        assert wire.give_up(forged if frame == third else frame)
+
+    down = wire.take_down()
+    dispositions = {
+        done["number"]: done["disposition"] for ack in of_type(down, "link_ack") for done in ack["dispositions"]
+    }
+    assert dispositions[decoded(third)["number"]] == "refused"
+    assert [ack["position"] for ack in of_type(down, "event_ack") if ack["run"] == "run-1"] == [1, 2]
+    assert wire.rows(HOLDS) == CONFLICT
+    [(evidence,)] = wire.rows("SELECT evidence FROM holds")
+    recorded = codec.decode(evidence)
+    assert (recorded["check"], recorded["seq"]) == (one.check, one.seq)
+    history = [(n["seq"], codec.canonical_dumps(n["content"]).decode()) for n in sent[:2]]
+    assert wire.rows(HISTORY) == history
+    assert wire.committed("run-2") == [1, 2, 3]  # the other run goes on
+
+    for message in down:
+        await wire.give_down(message)
+    await wire.connect()  # the worker resends event 3 as it is: no retransmission repairs the history
+    await wire.pump()
+    await wire.interval()
+    await wire.pump()
+
+    assert wire.rows(HOLDS) == CONFLICT and wire.rows(HISTORY) == history
+    assert (wire.watermark(), wire.buffered()) == (2, [2, 3])
+
+
+@pytest.mark.parametrize("name", CONFLICTS)
+async def test_a_forged_event_lost_with_its_link_holds_nothing(wire, name: str) -> None:
+    frames, third, sent = await third_frames(wire)
+    lost = changed(third, events=CONFLICTS[name].events(sent))
+    for frame in frames[: frames.index(third)]:
+        wire.give_up(frame)
+    wire.take_down()
+
+    await wire.connect()
+    assert wire.give_up(lost)  # of the superseded link: dropped unread
+    await wire.pump()
+
+    assert wire.rows(HOLDS) == []
+    assert (wire.committed("run-1"), wire.committed("run-2")) == ([1, 2, 3], [1, 2, 3])

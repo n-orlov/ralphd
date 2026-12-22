@@ -7,6 +7,9 @@ the file through a read-only observer connection.
 The submission is the ``submit`` verb over the admin socket. No verb takes a job off the queue, so the
 queue change is one transition of the child's own ledger, run on ``SIGUSR1``, doing to the queue what
 a dispatch does: one queued job leaves it.
+
+The event commit is that of an `events` frame the test sends on a link of its own, as node-a's worker
+would: the catalogue is one with run-1 assigned to it and accepted.
 """
 
 from __future__ import annotations
@@ -27,7 +30,10 @@ needs.require_websockets()
 
 from ralphd.dist.controller import start
 from ralphd.dist.controller.ledger import Decision, Write
+from ralphd.dist.protocol import codec, frames, transport
+from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import children as fake
+from ralphd.testing.distfake import manifests
 from tests.component.distributed import test_dist_admin as admin_tests
 from tests.component.distributed.test_dist_admin import (
     AFTER_COMMIT,
@@ -36,7 +42,7 @@ from tests.component.distributed.test_dist_admin import (
     Served,
     _configure,
 )
-from tests.event_wait import wait_bound, wait_for_event
+from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -126,17 +132,94 @@ def test_a_queue_change_commit_survives_a_controller_kill(barrier, short, childr
     assert observe(seeded.path) == expected
 
 
+def history(catalogue: str) -> tuple[list, list]:
+    """The committed events and cursors, as a read-only connection sees them."""
+    observer = sqlite3.connect(f"file:{catalogue}?mode=ro", uri=True, isolation_level=None)
+    try:
+        observer.execute("BEGIN")
+        return (
+            observer.execute("SELECT run_id, epoch, seq, content FROM events").fetchall(),
+            observer.execute("SELECT run_id, epoch, cursor FROM event_cursors").fetchall(),
+        )
+    finally:
+        observer.close()
+
+
+async def send_event(port: int, attempt: int):
+    """node-a's hello, then run-1's first event on the welcomed link; the connection."""
+    connection = await transport.dial(f"ws://127.0.0.1:{port}")
+    entries = [manifests.assignment_entry(n) for n in (1, 2, 3)]
+    await transport.send_text(connection, manifests.hello(entries, attempt=attempt))
+    welcome = codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
+    assert welcome["type"] == "welcome"
+    message = frames.encode_frame(
+        "events", link=welcome["link"], attempt=attempt, number=1, run="run-1", epoch=1, assignment="a-1",
+        events=[{"seq": 1, "content": {"n": 1}}],
+    )
+    await transport.send_text(connection, message.decode())
+    return connection
+
+
+@pytest.mark.parametrize("barrier", [BEFORE_COMMIT, AFTER_COMMIT])
+async def test_an_event_commit_survives_a_controller_kill(barrier, short, children):
+    catalogue = str(short / "catalogue.db")
+    (short / "catalogue.db").touch()
+    store.create_catalogue(catalogue, manifests.CATALOGUE).close()
+    conn = sqlite3.connect(catalogue, isolation_level=None)
+    manifests.seed_catalogue(conn)
+    conn.close()
+    config = _configure(short)
+    os.mkfifo(short / fake.RELEASE_FIFO)
+    trapped: Child = children(short, [*SELF, str(short), barrier, "event", str(config)])
+    assert history(catalogue) == ([], [])
+
+    connection = await send_event(trapped.port, 1)
+    try:
+        await wait_for_event_async(
+            lambda: (short / fake.REACHED_FILE).exists() or trapped.process.poll() is not None or None,
+            what=f"the {barrier} barrier",
+        )
+        assert trapped.process.poll() is None, trapped.log.read_text()
+        trapped.kill()
+        assert trapped.process.returncode == -signal.SIGKILL
+    finally:
+        transport.abort(connection)
+
+    committed = ([("run-1", 1, 1, '{"n":1}')], [("run-1", 1, 1)])
+    assert history(catalogue) == (([], []) if barrier == BEFORE_COMMIT else committed)
+
+    # an ordinary start accepts what the kill left, and the event sent again is there once
+    restarted: Child = children(short)
+    connection = await send_event(restarted.port, 2)
+    try:
+        replies = []
+        while not replies or replies[-1]["type"] != "event_ack":
+            replies.append(codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound())))
+        assert replies[-1]["position"] == 1
+    finally:
+        transport.abort(connection)
+    assert history(catalogue) == committed
+
+
 def _leave_queue(view) -> Decision:
     return Decision([Write("DELETE FROM queue WHERE job_id = (SELECT job_id FROM jobs WHERE run_id = ?)", (LEAVING,))])
 
 
 def _trapped_controller(directory: str, barrier_name: str, operation: str, config: str) -> int:
-    """A controller that stops for good at `barrier_name` of its first commit."""
+    """A controller that stops for good at `barrier_name` of its first commit, or of its first event
+    commit for the `event` operation."""
     barrier = fake.Barrier(directory, barrier_name)
 
     class Trapped(sqlite3.Connection):
+        events = False  # whether the running transaction writes an event
+
         def execute(self, sql, *parameters):
-            if sql != "COMMIT":
+            if sql.startswith("BEGIN"):
+                self.events = False
+            elif sql.startswith("INSERT INTO events"):
+                self.events = True
+            # the hello that precedes an event commits too, and is not the commit to stop at
+            if sql != "COMMIT" or (operation == "event" and not self.events):
                 return super().execute(sql, *parameters)
             barrier.reach(BEFORE_COMMIT)
             done = super().execute(sql, *parameters)

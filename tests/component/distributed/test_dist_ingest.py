@@ -443,8 +443,8 @@ async def test_the_loop_sleeps_with_no_timer_when_nothing_can_come_until_it_is_w
             await task
 
 
-async def test_a_started_worker_buffers_its_engines_events(tmp_path, monkeypatch) -> None:
-    """The real worker, launcher and engine child: the worker's own loop ingests them."""
+async def test_a_started_worker_delivers_its_engines_events(tmp_path, monkeypatch) -> None:
+    """The real worker, launcher and engine child: the worker's own loop ingests them and sends them."""
     monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
     controller = starting.Admitting(tmp_path, monkeypatch)
     with tempfile.TemporaryDirectory(prefix="ws-") as short:
@@ -452,14 +452,14 @@ async def test_a_started_worker_buffers_its_engines_events(tmp_path, monkeypatch
             tmp_path, Path(short), engine_command=(sys.executable, "-m", "ralphd.testing.distfake.engine")
         )
         try:
-            await buffers_both_events(node, controller)
+            await delivers_both_events(node, controller)
         finally:
             for launcher in node.launchers:
                 launcher.close()
             controller.conn.close()
 
 
-async def buffers_both_events(node, controller) -> None:
+async def delivers_both_events(node, controller) -> None:
     await node.take_assignments()
     node.launcher.handle(
         {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": '{"events":2}'}
@@ -468,9 +468,10 @@ async def buffers_both_events(node, controller) -> None:
     def both() -> bool | None:
         node.clock.advance(INGEST_PAUSE)
         node.launcher.poll()
-        return [record["seq"] for record in node.records.buffer("run-1", 1)] == [1, 2] or None
+        sql = "SELECT seq FROM events WHERE run_id = 'run-1' ORDER BY seq"
+        return controller.ledger.read(lambda view: view.rows(sql)) == [(1,), (2,)] or None
 
     async with node.launching(), controller.listening() as url, node.running(url):
-        await wait_for_event_async(both, what="both events to be buffered")
+        await wait_for_event_async(both, what="both events to be committed")
 
     assert controller.holds() == [] and node.records.evidence() == []

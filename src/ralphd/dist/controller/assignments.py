@@ -19,8 +19,9 @@ retransmission (``ralphd.dist.controller.delivery``).
 
 `receive_frame` classifies a worker's frame. A frame of any type that names an assignment the
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
-An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. An ``evidence`` frame
-reporting an unavailable history holds its run.
+An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. An ``events`` frame applies as
+``ralphd.dist.controller.events`` says, or holds its run. An ``evidence`` frame reporting an
+unavailable history holds its run.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from ralphd.dist.controller import classification, delivery
+from ralphd.dist.controller import classification, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import history_holds
@@ -269,8 +270,8 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
 def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
-    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` alone
-    writes anything when ordinary, and a report of unavailable history holds."""
+    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` and
+    ``events`` alone write anything when ordinary, and a report of unavailable history holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -296,13 +297,20 @@ def receive_frame(
             return [HoldCause(assigned["run"], "conflicting_copy", evidence, installation)]
         if (assigned["run"], assigned["epoch"]) != (frame["run"], frame["epoch"]):
             return [HoldCause(assigned["run"], "execution_mismatch", evidence, installation)]
-        return []
+        conflict = events.contradiction(view, frame) if frame.type == "events" else None
+        if conflict is None:
+            return []
+        return [HoldCause(assigned["run"], "history_conflict", {**evidence, **conflict}, installation)]
 
     def duplicate(view: View, frame: frames.Frame) -> bool:
+        if frame.type == "events":
+            return events.repeats(view, frame)
         assigned = None if frame.type != "accepted" else _row(view, frame["assignment"])
         return assigned is not None and assigned["delivery"] == "accepted"
 
     def ordinary(view: View, frame: frames.Frame) -> Decision:
+        if frame.type == "events":
+            return Decision(events.commit_writes(view, frame))
         if frame.type != "accepted":
             return Decision()
         return Decision([

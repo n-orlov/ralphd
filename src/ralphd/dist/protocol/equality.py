@@ -2,8 +2,8 @@
 
 Every comparison of two readings of a record goes through here: an assignment on its tuple and the
 SHA-256 of its payload bytes (``ralphd.dist.protocol.manifest.record_digest``), a command binding
-byte for byte in canonical JSON, a completion tuple on every field. Values are compared as canonical
-bytes, so a judged field of any depth compares without recursion.
+byte for byte in canonical JSON, an event on its canonical content, a completion tuple on every field.
+Values are compared as canonical bytes, so a judged field of any depth compares without recursion.
 """
 
 from __future__ import annotations
@@ -43,6 +43,11 @@ def same_assignment(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
 def same_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     """Two bindings of one command id."""
     return _same(one, other, BINDING_FIELDS, ())
+
+
+def same_event(committed: str, content: Any) -> bool:
+    """The canonical content committed at a position and another reading of that position's content."""
+    return not seam.enabled("record_equality") or committed == codec.canonical_dumps(content).decode()
 
 
 def answer_record(reply: Mapping[str, Any]) -> str:

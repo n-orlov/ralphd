@@ -19,6 +19,7 @@ from ralphd.dist.controller import assignments, delivery, manifest_transition
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.delivery import end_link, record_disconnect
+from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.controller.manifest_transition import Admission
 from ralphd.dist.protocol import codec, frames, seam, transport
@@ -149,8 +150,7 @@ def _event_ack(ledger: Ledger, link: NodeLink, installation: str, run: str, epoc
             (run, epoch, installation),
         ) is None:
             return
-        row = view.one("SELECT cursor FROM event_cursors WHERE run_id = ? AND epoch = ?", (run, epoch))
-        position = 0 if row is None else row[0]
+        position = committed_position(view, run, epoch)
         delivery.send(link, "event_ack", run=run, epoch=epoch, position=position, generation=view.generation)
 
     ledger.read(look)

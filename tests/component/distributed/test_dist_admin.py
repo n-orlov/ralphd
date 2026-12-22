@@ -190,6 +190,7 @@ class Child:
         assert select.select([self.process.stdout], [], [], wait_bound())[0], "the controller said nothing"
         said = self.process.stdout.readline()
         assert said.startswith(b"controller: listening on "), (said, self.log.read_text())
+        self.port = int(said.rsplit(b":", 1)[1])
 
     def kill(self) -> None:
         self.process.kill()

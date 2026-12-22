@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ralphd.dist.controller import compat
+from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
 from ralphd.dist.protocol import codec, equality, frames, seam
@@ -68,11 +69,6 @@ def _current(view: View, run: str) -> _Known | None:
 
 def _has_verdict(view: View, assignment: str) -> bool:
     return view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)) is not None
-
-
-def _position(view: View, run: str, epoch: int) -> int:
-    row = view.one("SELECT cursor FROM event_cursors WHERE run_id = ? AND epoch = ?", (run, epoch))
-    return 0 if row is None else row[0]
 
 
 def _committed_tuple(view: View, assignment: str, table: str) -> Mapping[str, Any] | None:
@@ -171,7 +167,7 @@ class _Entries:
             verdict=_has_verdict(view, known.assignment),
             completion_pending=pending is not None,
             completion=pending or _committed_tuple(view, known.assignment, "verdicts"),
-            history=_position(view, known.run, known.epoch) > 0,
+            history=committed_position(view, known.run, known.epoch) > 0,
         )
 
     def judge_owners(self) -> None:
@@ -281,7 +277,7 @@ class _Entries:
     def judge_tuple(self, record: Mapping[str, Any]) -> None:
         completion, run, epoch = record["completion"], record["run"], record["epoch"]
         # the events of an assignment the catalogue lacks are none of its own
-        committed = 0 if self.named(record) is None else _position(self.view, run, epoch)
+        committed = 0 if self.named(record) is None else committed_position(self.view, run, epoch)
 
         def hold(cause: str, check: str) -> None:
             self.hold(run, cause, assignment=record["assignment"], check=check)
@@ -393,4 +389,4 @@ def welcome_positions(view: View, manifest: Mapping[str, Any]) -> list[dict[str,
         listed = [(run, epoch) for assignment, run, epoch in rows if assignment in named]
     else:
         listed = view.rows("SELECT run_id, epoch FROM assignments ORDER BY run_id, epoch")
-    return [{"run": run, "epoch": epoch, "position": _position(view, run, epoch)} for run, epoch in listed]
+    return [{"run": run, "epoch": epoch, "position": committed_position(view, run, epoch)} for run, epoch in listed]

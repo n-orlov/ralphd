@@ -19,7 +19,6 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import delivery, links
-from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.durable import read_record
 from ralphd.dist.protocol.manifest import HISTORY_KIND
@@ -177,12 +176,15 @@ class Wire:
     async def give_down(self, message: str) -> None:
         await self.session.handle(message)
 
-    async def pump(self) -> None:
-        """Deliver everything, both ways, until nothing is in flight."""
+    async def pump(self, lose: tuple[str, ...] = ()) -> None:
+        """Deliver everything, both ways, until nothing is in flight. The controller's frames of the
+        types in `lose` are lost."""
         for _ in range(1000):
             self.collect()
             if self.down:
-                await self.give_down(self.down.popleft())
+                message = self.down.popleft()
+                if decoded(message)["type"] not in lose:
+                    await self.give_down(message)
             elif self.up:
                 self.give_up(self.up.popleft())
             else:
@@ -215,12 +217,9 @@ class Wire:
         for run in runs:
             await self.controlling.submit(run)
 
-    def commit(self, run: str, upto: int) -> None:
-        """The controller's commit of the run's events up to `upto`."""
-        have = self.rows(f"SELECT COUNT(*) FROM events WHERE run_id = '{run}'")[0][0]
-        writes = [Write("INSERT INTO events VALUES (?, 1, ?, '{}')", (run, seq)) for seq in range(have + 1, upto + 1)]
-        writes.append(Write("INSERT OR REPLACE INTO event_cursors (run_id, epoch, cursor) VALUES (?, 1, ?)", (run, upto)))
-        self.ledger.transition(lambda view: Decision(writes))
+    def committed(self, run: str = "run-1") -> list[int]:
+        """The seqs of the run's events in the catalogue."""
+        return [seq for (seq,) in self.rows(f"SELECT seq FROM events WHERE run_id = '{run}' ORDER BY seq")]
 
     # ---- the engine and the buffer -----------------------------------------------------------------
 
@@ -484,28 +483,36 @@ async def test_events_are_sent_from_the_buffer_and_stay_until_an_event_ack(wire)
     assert [(one["number"], one["events"]) for one in sent] == [
         (n + 1, [{"seq": n, "content": {"assignment": sent[0]["assignment"], "epoch": 1, "n": n}}]) for n in (1, 2, 3)
     ]
-    await wire.pump()  # link acks and event acks of position 0: nothing is committed
+    await wire.pump(lose=("event_ack",))  # committed, and no event ack arrives
 
+    assert wire.committed() == [1, 2, 3]
     assert (wire.watermark(), wire.buffered()) == (0, [1, 2, 3])
 
 
 async def test_applied_events_are_asked_after_until_an_event_ack_covers_them(wire) -> None:
     await emitted(wire)
-    await wire.pump()
+    for message in wire.take_up():
+        wire.give_up(message)
+    acks = []
+    for message in wire.take_down():
+        if decoded(message)["type"] == "event_ack":
+            acks.append(message)  # held back
+        else:
+            await wire.give_down(message)
+    assert [decoded(message)["position"] for message in acks] == [1, 2, 3]
 
-    for committed, watermark, kept in ((0, 0, [1, 2, 3]), (2, 2, [2, 3])):
-        if committed:
-            wire.commit("run-1", committed)
+    for covering, watermark, kept in ((None, 0, [1, 2, 3]), (acks[1], 2, [2, 3])):
+        if covering is not None:
+            await wire.give_down(covering)
         for _ in range(2):
             await wire.interval()
             sent = wire.take_up()
             assert [(one["run"], one["epoch"]) for one in of_type(sent, "position_query")] == [("run-1", 1)]
             assert kinds(sent) == ["position_query"]  # no numbered frame is sent again
             wire.give_up(sent[0])
-            await wire.pump()
+            assert [one["position"] for one in of_type(wire.take_down(), "event_ack")] == [3]  # lost
         assert (wire.watermark(), wire.buffered()) == (watermark, kept)
 
-    wire.commit("run-1", 3)
     await wire.interval()
     await wire.pump()
     await wire.interval()
@@ -517,19 +524,30 @@ async def test_applied_events_are_asked_after_until_an_event_ack_covers_them(wir
 
 async def test_a_lost_event_ack_is_recovered_by_a_position_query(wire) -> None:
     await emitted(wire)
-    sent = wire.take_up()
-    wire.commit("run-1", 3)
-    for message in sent:
-        wire.give_up(message)
-    for message in wire.take_down():
-        if decoded(message)["type"] != "event_ack":
-            await wire.give_down(message)
+    await wire.pump(lose=("event_ack",))
     assert wire.watermark() == 0
 
     await wire.interval()
     await wire.pump()
 
     assert wire.watermark() == 3
+
+
+async def test_an_event_equal_to_the_committed_one_is_acked_and_changes_nothing(wire) -> None:
+    await emitted(wire)
+    first, second, third = wire.take_up()
+    wire.give_up(first)
+    wire.give_up(second)
+    wire.take_down()
+    before = wire.rows("SELECT * FROM events"), wire.rows("SELECT * FROM event_cursors")
+
+    assert wire.give_up(changed(third, events=decoded(first)["events"]))  # event 1 again, a new number
+
+    down = wire.take_down()
+    assert [one["disposition"] for ack in of_type(down, "link_ack") for one in ack["dispositions"]] == ["applied"]
+    assert [one["position"] for one in of_type(down, "event_ack")] == [2]
+    assert (wire.rows("SELECT * FROM events"), wire.rows("SELECT * FROM event_cursors")) == before
+    assert wire.rows("SELECT * FROM holds") == []
 
 
 async def test_a_refused_event_stays_buffered_and_is_not_asked_after(wire) -> None:
@@ -547,9 +565,11 @@ async def test_a_refused_event_stays_buffered_and_is_not_asked_after(wire) -> No
             for ack in of_type([message], "link_ack"):
                 for one in ack["dispositions"]:
                     (held if one["number"] in refused else others).append(one["disposition"])
-            await wire.give_down(message)
+            if decoded(message)["type"] != "event_ack":  # run-2's are lost: it is asked after
+                await wire.give_down(message)
 
     assert held == ["refused", "refused"] and others == ["applied", "applied"]  # run-2 goes on behind them
+    assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1, 2])
     for _ in range(2):
         await wire.interval()
         sent = wire.take_up()
@@ -579,8 +599,9 @@ async def test_at_most_a_window_of_event_frames_is_unacknowledged(tmp_path) -> N
 
 async def test_a_reconnect_resends_from_the_position_the_welcome_carries(wire) -> None:
     await emitted(wire)
-    wire.commit("run-1", 2)
-    wire.take_up()  # the events never arrive
+    for message in wire.take_up()[:2]:  # the third never arrives
+        wire.give_up(message)
+    wire.take_down()  # and no ack comes back
 
     await wire.connect()
     welcome = wire.down.popleft()

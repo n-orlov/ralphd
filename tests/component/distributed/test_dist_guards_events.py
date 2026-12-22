@@ -19,7 +19,14 @@ from ralphd.dist.controller import links
 from ralphd.dist.protocol import engine_records, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from tests.component.distributed.test_dist_ingest import WatchedReads, rig_at
-from tests.component.distributed.test_dist_links import DELIVERY, Connection, Wire
+from tests.component.distributed.test_dist_links import (
+    DELIVERY,
+    Connection,
+    Wire,
+    changed,
+    decoded,
+    emitted,
+)
 
 pytestmark = pytest.mark.component
 
@@ -118,6 +125,22 @@ async def test_guard_drop_superseded_hello(wire, variant: str) -> None:
     assert admission.outcome == "dropped"
     assert wire.controller.links["node-a"] is newest and not wire.connection.cut
     assert seam.hits()["drop_superseded_hello"] > 0
+
+
+@pytest.mark.parametrize("variant", ["gap"])
+async def test_guard_seq_gap_is_contradiction(wire, variant: str) -> None:
+    """J5: event 3 is delivered where event 2 is the next one, in valid link order."""
+    await emitted(wire)
+    first, second, third = wire.take_up()
+    assert wire.give_up(first)
+
+    assert wire.give_up(changed(second, events=decoded(third)["events"]))
+
+    assert wire.rows("SELECT run_id, cause FROM holds") == [("run-1", "history_conflict")], (
+        "J5: a gap in the history was delivered and its run is not held"
+    )
+    assert wire.committed() == [1], "J5: the gap was adopted"
+    assert seam.hits()["seq_gap_is_contradiction"] > 0
 
 
 @pytest.mark.parametrize("variant", ["invalid_frame"])
