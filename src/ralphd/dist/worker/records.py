@@ -672,7 +672,8 @@ class WorkerRecords:
         records, _, data = self._read_buffer(path)
         if not records:
             return
-        kept = [record for record in records if record["seq"] > watermark] or records[-1:]
+        # the event at the watermark stays: only those below it go, and never the last
+        kept = [record for record in records if record["seq"] >= watermark] or records[-1:]
         lines = b"".join(codec.canonical_dumps(record) + b"\n" for record in kept)
         if lines != data:
             self._tails.pop(path, None)
@@ -680,7 +681,7 @@ class WorkerRecords:
 
     async def move_watermark(self, run: str, epoch: int, position: int, generation: int | None = None) -> None:
         """Take a position the controller committed (an event ack or `welcome`): the watermark never
-        moves down, and the buffer is trimmed up to it, its last record always kept."""
+        moves down. Buffered events strictly below it are trimmed, never the last record."""
         await self.serializer.write(lambda: self._move_watermark(run, epoch, position, generation))
 
     # ---- the scan -------------------------------------------------------------------------------

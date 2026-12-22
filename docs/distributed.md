@@ -513,8 +513,9 @@ record otherwise is refused and leaves it as it stands.
 
 Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event. A torn
 last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
-offset. A position the controller committed moves the watermark, never down, and trims the buffer up to
-it, its last record always kept.
+offset. A position the controller committed moves the watermark, never down, and trims the buffered
+events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
+below the watermark.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other

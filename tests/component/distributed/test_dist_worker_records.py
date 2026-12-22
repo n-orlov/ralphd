@@ -223,7 +223,7 @@ async def test_evidence_stays_until_its_ack_and_no_id_comes_twice(records) -> No
         await records.ack_evidence(9)
 
 
-async def test_the_buffer_is_trimmed_up_to_the_watermark_and_keeps_its_last_record(records) -> None:
+async def test_the_buffer_is_trimmed_only_below_the_watermark_and_never_its_last_record(records) -> None:
     for seq in (1, 2, 3):
         await records.buffer_event(event(seq))
     await records.buffer_event(event(3))  # the same record again is one record
@@ -233,15 +233,20 @@ async def test_the_buffer_is_trimmed_up_to_the_watermark_and_keeps_its_last_reco
             await records.buffer_event(wrong)
     assert [r["seq"] for r in reopen(records).buffer("run-1", 1)] == [1, 2, 3]
 
+    await records.move_watermark("run-1", 1, 0)
+    await records.move_watermark("run-1", 1, 1)
+    assert reopen(records).buffer("run-1", 1) == [event(1), event(2), event(3)]  # none is below 1
     await records.move_watermark("run-1", 1, 2)
-    assert records.buffer("run-1", 1) == [event(3)]
+    assert reopen(records).buffer("run-1", 1) == [event(2), event(3)]  # the event at it stays
     await records.move_watermark("run-1", 1, 1)  # never down
     assert records.watermark("run-1", 1) == 2
     await records.move_watermark("run-1", 1, 3)
-    assert reopen(records).buffer("run-1", 1) == [event(3)]  # never its last record
-    assert records.watermarks() == [{"run": "run-1", "epoch": 1, "position": 3}]
+    assert reopen(records).buffer("run-1", 1) == [event(3)]
     await records.buffer_event(event(4))
     assert [r["seq"] for r in records.buffer("run-1", 1)] == [3, 4]
+    await records.move_watermark("run-1", 1, 9)
+    assert reopen(records).buffer("run-1", 1) == [event(4)]  # never its last record
+    assert records.watermarks() == [{"run": "run-1", "epoch": 1, "position": 9}]
     assert [r["seq"] for r in records.buffer("run-2", 1)] == [1]
 
 
