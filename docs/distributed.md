@@ -489,6 +489,18 @@ One worker runs per state directory (`worker_locked`): before it reads anything 
 exclusive `flock` on the state directory itself and holds it for the life of the process, so the kernel
 frees it when the process dies. A second start is refused `worker_locked`.
 
+**First binding.** An installation is bound by its first welcome. Until then its `hello` names no
+catalogue and is admitted only from a registered name and identity with an empty manifest. A worker
+that dies, or loses its link, before the binding is durable is still unbound: its next `hello` is
+admitted the same way, and what was handed to it in between is resent. One that dies after it says
+hello as a bound worker.
+
+**Another identity under a name.** A registered name keeps its identity. A `hello` that names it with
+another one is refused `identity_mismatch` whatever its attempt, its manifest is not read as evidence
+and the node's live link stays (`impostor_refused`). So a replacement provisioned by `--init` under an
+old name is refused both at `register` (`node_registered`) and at its hello, and takes over none of the
+old installation's assignments, positions, bindings or evidence.
+
 ### The worker's records
 
 `ralphd.dist.worker.records.WorkerRecords` is the only writer of what a worker records about work. A
@@ -670,8 +682,9 @@ link that ends are followed by another dial after a backoff that doubles from `b
 `backoff_ceiling` seconds, and starts over once a link has carried a frame.
 
 The controller's frames are handled one at a time (`ralphd.dist.worker.session`). On the `welcome` the
-worker binds the catalogue id and keeps the generation; a `welcome` naming another catalogue than the
-bound one ends the link. An `assignment` or `resend` is handled in this order: the `pending` record,
+worker writes the catalogue id and the generation to its binding, durably, before it applies or
+answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming another catalogue,
+`catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,
 durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
 installation or catalogue, with a payload that does not match its digest or that contradicts the record,
 changes no record and ends the link, as does a frame before the welcome. The other frame types are not

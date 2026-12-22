@@ -1,8 +1,10 @@
-"""F.2 rows of launch authority: each scenario passes on the real code and reaches its guard.
+"""F.2 rows of launch authority and installation identity: each scenario passes on the real code and
+reaches its guard.
 
-A restarted worker holds a ``pending`` record from before it exited. The controller's admission,
-resends and sends are the real ones on a real catalogue, the worker's records, session and starts
-too; the link between them is carried by hand, and the launcher only notes what it is asked.
+A restarted worker holds a ``pending`` record from before it exited, or an impostor takes its node's
+name. The controller's admission, resends and sends are the real ones on a real catalogue, the
+worker's records, session and starts too; the link between them is carried by hand, and the launcher
+only notes what it is asked.
 """
 
 from __future__ import annotations
@@ -134,3 +136,33 @@ async def test_guard_no_start_without_frame_restart(worker, variant: str) -> Non
     await worker.launches.start_pending()
 
     assert worker.starts() == ["a-1"]
+
+
+class Carried:
+    """A connection the controller can write to and cut."""
+
+    def __init__(self) -> None:
+        self.transport = self
+        self.cut = False
+
+    def abort(self) -> None:
+        self.cut = True
+
+
+@pytest.mark.parametrize("variant", ["impostor_hello"])
+def test_guard_impostor_refused(worker, variant: str) -> None:
+    """J5: another installation under node-a's name, reporting node-a's runs, says hello while the real
+    one is linked."""
+    genuine = Carried()
+    healthy = [manifests.assignment_entry(n) for n in (1, 2, 3)]
+    admission, link = links.accept_hello(worker.controller, worker.ledger, manifests.hello(healthy), genuine)
+    assert admission.outcome == "admitted"
+    impostor = manifests.hello(healthy, attempt=2, identity="inst-b")  # node-b's own
+
+    admission, taken = links.accept_hello(worker.controller, worker.ledger, impostor, Carried())
+
+    holds = worker.ledger.read(lambda view: view.rows("SELECT run_id, cause FROM holds"))
+    assert holds == [], "J5: an impostor's manifest raised holds its delivery permits no cause for"
+    assert (admission.outcome, admission.reason, taken) == ("refused", "identity_mismatch", None)
+    assert worker.controller.links["node-a"].link == link and not genuine.cut
+    assert seam.hits()["impostor_refused"] > 0

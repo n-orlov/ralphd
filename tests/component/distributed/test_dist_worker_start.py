@@ -49,19 +49,33 @@ ANSWER = {"answer": "ok", "result": None, "source": "engine"}
 
 class Node:
     """node-a's installation, provisioned, bound and handed the three seeded assignments, and its
-    launcher behind a socket that keeps what it was asked."""
+    launcher behind a socket that keeps what it was asked.
 
-    def __init__(self, path: Path, short: Path, *, engine_command: tuple[str, ...] = ("/bin/true",)) -> None:
+    With no `identity` it is a fresh one, made by ``--init``'s own code.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        short: Path,
+        *,
+        engine_command: tuple[str, ...] = ("/bin/true",),
+        identity: str | None = "inst-a",
+    ) -> None:
         self.engine_command = list(engine_command)
         self.path = path
         self.state = path / "state"
         self.run_root = path / "runs"
         self.socket = short / "launcher.sock"
         self.config_file = path / "worker.json"
-        self.state.mkdir()
-        self.run_root.mkdir()
-        write_record(self.state / worker_start.IDENTITY_FILE, {"identity": "inst-a"})
-        write_record(engine_records.run_root_marker_path(self.run_root), {"identity": "inst-a"})
+        if identity is None:
+            identity = worker_start.init_installation(str(self.state), str(self.run_root))
+        else:
+            self.state.mkdir()
+            self.run_root.mkdir()
+            write_record(self.state / worker_start.IDENTITY_FILE, {"identity": identity})
+            write_record(engine_records.run_root_marker_path(self.run_root), {"identity": identity})
+        self.identity = identity
         self.records = WorkerRecords(self.state)
         self.clock = FakeClock()
         self.asked: list[dict] = []

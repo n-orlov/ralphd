@@ -1,7 +1,8 @@
 """The frames of one link from the controller (PRD P.2 line 2, P.4).
 
-The first is the `welcome`: the worker binds its catalogue id and keeps its generation before it
-answers anything. An `assignment` or `resend` is then handled in this order: the ``pending`` record,
+The first is the `welcome`: the worker writes its catalogue id and generation durably before it
+applies or answers anything [``welcome_binding``], and one bound to another catalogue ends the link
+[``welcome_catalogue_check``]. An `assignment` or `resend` is then handled in this order: the ``pending`` record,
 durable; ``accepted``; launch authority, and with it the launcher's start
 (``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are read and let go.
 
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from ralphd.dist.protocol import codec, frames, manifest
+from ralphd.dist.protocol import codec, frames, manifest, seam
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import RecordConflict, WorkerRecords
@@ -40,6 +41,7 @@ class Session:
         self.node = node
         self.identity = identity
         self._link: tuple[int, int] | None = None  # link id and attempt, of the welcome
+        self._catalogue: str | None = None  # the welcome's
         self._number = 0  # of the last numbered frame sent
 
     async def handle(self, message: str) -> None:
@@ -61,13 +63,20 @@ class Session:
     async def _welcome(self, frame: frames.Frame) -> None:
         if self._link is not None:
             raise Unacceptable("a second welcome")
-        await self.store.bind(frame["catalogue"], frame["generation"])
+        catalogue = frame["catalogue"]
+        bound = self.store.binding()["catalogue"]
+        if bound not in (None, catalogue):
+            if seam.enabled("welcome_catalogue_check"):
+                raise Unacceptable(f"catalogue_mismatch: bound to {bound}, welcomed by {catalogue}")
+        elif seam.enabled("welcome_binding"):
+            await self.store.bind(catalogue, frame["generation"])
+        self._catalogue = catalogue
         self._link = (frame.link, frame.attempt)
 
     async def _assigned(self, frame: frames.Frame) -> None:
         if (frame["node"], frame["installation"]) != (self.node, self.identity):
             raise Unacceptable(f"assignment {frame['assignment']} is another installation's")
-        if frame["catalogue"] != self.store.binding()["catalogue"]:
+        if frame["catalogue"] != self._catalogue:  # the bound one, since the welcome
             raise Unacceptable(f"assignment {frame['assignment']} is of another catalogue")
         if manifest.record_digest(frame["payload"].encode("utf-8"), frame["sha256"]) != frame["sha256"]:
             raise Unacceptable(f"the payload of assignment {frame['assignment']} does not match its digest")
