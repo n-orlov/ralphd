@@ -333,6 +333,28 @@ def test_an_ending_before_the_position_is_due_until_it_is_covered(record):
     assert record.read(reading.position).events == []
 
 
+@pytest.mark.parametrize("ending", [
+    r'{"id": 3, "type": "st\u0061te", "st\u0061te": "succeeded"}',
+    r'{"id": 3, "type": "\u0073\u0074\u0061\u0074\u0065", "state": "succ\u0065eded"}',
+    r'{"id": 3, "type": "state", "\u0073tate": "succeeded"}',
+    '{"state":"succeeded","type":"state","id":3}',
+    '{ "id" : 3 , "type" : "task" , "type" : "state" , "state" : "succeeded" }',
+], ids=["escaped", "all escaped", "escaped key", "compact", "spaced, key twice"])
+def test_an_ending_is_the_same_however_its_json_is_written(record, ending):
+    """Both when it is read as new and when it lies before the position."""
+    record.write(line(1), "not json", ending, line(4))
+    whole = record.read()
+    assert reasons(whole) == ["001", "succeeded", "004"]
+
+    end = whole.position
+    start = Position(end.offset, end.line, end.first, endings=0)
+    before = record.read(start)
+    assert [event.id for event in before.events] == [whole.events[1].id]
+    assert before.latest_ended is True
+    assert before.skipped == 0  # counted when it was new
+    assert before.position == end
+
+
 def test_a_stored_ending_follows_its_launch_and_wins_over_a_later_line(record):
     record.write(line(1), state(2, "failed"), line(3))
     two = launches(record, 0, 2)

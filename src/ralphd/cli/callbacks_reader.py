@@ -430,11 +430,10 @@ def _read(run: Run, handle: BinaryIO | None, size: int, first: str | None,
 
     lines = () if handle is None else _lines(handle, endings.scan_from(position.offset))
     for begin, end, digest, content in lines:
+        # of a line covered before, only an ending can still be due
         new = begin >= position.offset
         if new:
             offset, last = end, digest
-        elif content is None or b'"state"' not in content:
-            continue  # covered before: only an ending can still be due
         add_stored(begin)
         event = _event(content)
         if event is None:
