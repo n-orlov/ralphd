@@ -31,6 +31,7 @@ from ralphd.engine.runner import CodexRunner, IterationResult
 from ralphd.harness import codex as codex_mod
 from ralphd.harness.codex import CODEX_EFFORT_TABLE
 from tests.conftest import sigint_default_for_children
+from tests.event_wait import wait_for_event_async
 
 REPO = Path(__file__).resolve().parents[3]
 STUB = REPO / "tests" / "stub-codex" / "codex"
@@ -1489,6 +1490,28 @@ def test_a_cap_kill_keeps_the_workspace_edit_and_discards_the_completion_claim(
                      STUB_CODEX_WRITE_FILE="edit.txt",
                      STUB_CODEX_CHILD_PIDFILE=str(pidfile))
     monkeypatch.setattr(runner_mod, "SHUTDOWN_GRACE_S", 0.5)
+    # The cap's 4 s count from the moment the claim is really in the raw
+    # log, not from the spawn: on a loaded agent the stub can take longer
+    # than the cap to start and stream it (gate build 6 of
+    # v043-cures-converge-1 on bravo), so the cap fired first and the claim
+    # this test is about never reached the engine. The runner's own cap wait
+    # is held until that event, then runs unchanged.
+    raw_log = tmp_path / "it" / "output.codex.jsonl"
+    real_wait = asyncio.wait
+
+    def claim_streamed():
+        try:
+            return True if "<promise>COMPLETE</promise>" in raw_log.read_text() else None
+        except FileNotFoundError:
+            return None
+
+    async def cap_after_the_claim(fs, *args, timeout=None, **kw):
+        if timeout == 4:
+            await wait_for_event_async(
+                claim_streamed, what="the stub's completion claim in the raw log")
+        return await real_wait(fs, *args, timeout=timeout, **kw)
+
+    monkeypatch.setattr(runner_mod.asyncio, "wait", cap_after_the_claim)
     t0 = time.monotonic()
     result, _, itdir = _run(tmp_path, timeout_s=4)
     assert result.timed_out
