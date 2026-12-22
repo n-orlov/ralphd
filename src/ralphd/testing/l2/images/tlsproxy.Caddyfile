@@ -1,0 +1,12 @@
+# l2/tlsproxy: wss://tlsproxy:8443, TLS ended here with a certificate of Caddy's own local CA
+# (made in the container at start, never committed), websocket upgrades passed to the upstream.
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+https://tlsproxy:8443 {
+	tls internal
+	reverse_proxy {$TLSPROXY_UPSTREAM}
+}
