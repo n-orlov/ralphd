@@ -100,6 +100,8 @@ class Ends:
         self.links: list[worker_link.SocketLink] = []
         self.sessions: list = []
         self.connections: list = []
+        self.handling = asyncio.Event()  # cleared, the worker's handler is stuck in its next frame
+        self.handling.set()
         ends = self
 
         class Link(worker_link.SocketLink):
@@ -111,6 +113,10 @@ class Ends:
             def __init__(self, **kwargs) -> None:
                 super().__init__(**kwargs)
                 ends.sessions.append(self)
+
+            async def handle(self, message: str) -> None:
+                await ends.handling.wait()
+                await super().handle(message)
 
         accept = links.accept_hello
 
@@ -273,6 +279,48 @@ async def test_a_half_open_link_is_detected_by_both_sides_and_ends_no_run(
         assert cluster.runs() == before  # a link ended, and nothing else
 
         cluster.proxy.set_mode("pass")
+
+        def again():
+            cluster.clock.advance(0.25)
+            link = cluster.link
+            return True if link is not None and link.eligible and link.link > number else None
+
+        await wait_for_event_async(again, what="the worker to be linked again")
+        assert cluster.runs() == before
+
+
+@pytest.mark.parametrize("mode", ["stall", "blackhole"])
+async def test_a_half_open_link_is_detected_by_both_sides_behind_a_stuck_handler(
+    node, controller, monkeypatch, capsys, mode
+) -> None:
+    """However many frames wait for the worker's handler, it hears the controller and its silence."""
+    await node.take_assignments()
+    async with clustered(node, controller, monkeypatch, capsys) as cluster, node.running(cluster.url):
+        await cluster.welcomed()
+        await cluster.beat()
+        before = cluster.runs()
+        number = cluster.link.link
+        [mine] = cluster.ends.links
+        cluster.ends.handling.clear()
+        # past the frames it holds and the library's own buffer, and for many deadlines: a live link
+        for _ in range(2 * worker_link.INBOX + 4):
+            await cluster.beat()
+        assert mine.cause is None and cluster.link.link == number and cluster.disconnects() == []
+        silent = cluster.clock.monotonic()
+        cluster.proxy.set_mode(mode)
+
+        cluster.clock.advance(DEADLINE - SHORT)
+        assert mine.cause is None and cluster.disconnects() == []
+        cluster.clock.advance(silent + DEADLINE + INTERVAL - cluster.clock.monotonic())
+        assert mine.cause == "heartbeat_timeout"
+        await wait_for_event_async(lambda: mine.connection.transport.is_closing() or None, what="the abort")
+        await wait_for_event_async(lambda: cluster.disconnects() or None, what="the controller's detection")
+        assert cluster.disconnects() == [("node-a", number, "heartbeat_timeout")]
+        assert no_close_frame(mine.connection)
+        assert cluster.runs() == before
+
+        cluster.proxy.set_mode("pass")
+        cluster.ends.handling.set()
 
         def again():
             cluster.clock.advance(0.25)
@@ -522,6 +570,55 @@ async def test_a_slow_handler_is_no_silence_and_a_silent_peer_cuts_a_stuck_one()
         finally:
             stuck.set()
             serving.cancel()
+
+
+async def test_a_backlog_keeps_every_frame_in_order_but_no_repeat_of_one_that_waits(monkeypatch) -> None:
+    peers: list = []
+    read: list[str] = []
+    receive = transport.recv_text
+
+    async def recorded(connection) -> str:
+        read.append(await receive(connection))
+        return read[-1]
+
+    monkeypatch.setattr(transport, "recv_text", recorded)
+
+    async def peer(connection) -> None:
+        peers.append(connection)
+        await connection.wait_closed()
+
+    clock = Watched()
+    handled: list[str] = []
+    stuck = asyncio.Event()
+
+    async def handle(message: str) -> None:
+        handled.append(message)
+        await stuck.wait()
+
+    async with transport.listen(peer, "127.0.0.1", 0) as server:
+        link = worker_link.SocketLink(clock=clock, deadline=DEADLINE)
+        await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        serving = asyncio.ensure_future(link.serve(handle))
+        try:
+            await wait_for_event_async(lambda: peers or None, what="the peer")
+            distinct = [f"frame {n}" for n in range(4 * worker_link.INBOX)]
+            for message in distinct:
+                await peers[0].send(message)
+            for _ in range(5):  # what a controller retransmits
+                for message in distinct[1:]:
+                    await peers[0].send(message)
+            await peers[0].send("last")
+            await wait_for_event_async(lambda: read[-1:] == ["last"] or None, what="the last frame")
+            assert handled == ["frame 0"]
+            stuck.set()
+            await wait_for_event_async(lambda: handled[-1] == "last" or None, what="the backlog")
+            assert handled == [*distinct, "last"]
+            await peers[0].send(distinct[1])  # a repeat of one that waits no more is a frame like any other
+            await wait_for_event_async(lambda: handled[-1] == distinct[1] or None, what="the repeat")
+        finally:
+            stuck.set()
+            link.abort()
+            await serving
 
 
 # ---- versioning ---------------------------------------------------------------------------------

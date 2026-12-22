@@ -6,9 +6,10 @@ frames are then handled one at a time, in the order received (``ralphd.dist.work
 One handshake timeout, the heartbeat deadline in length, runs from the dial until the `welcome` is
 received: TCP, TLS, the upgrade, the scan, the `hello` and the `welcome` (``handshake_timeout``).
 From then on the controller has the heartbeat deadline to be heard from, by any frame
-(``heartbeat_timeout``). Frames are read apart from their handling, so a handler that is slow is no
-silence of the controller's and one stuck in a send to a dead peer is cut. A link that misses either
-is aborted, without a close handshake. It ends the link and nothing else.
+(``heartbeat_timeout``). Frames are read apart from their handling and reading never waits for it,
+however far it is behind, so a handler that is slow is no silence of the controller's and one stuck
+in a send to a dead peer is cut. A link that misses either is aborted, without a close handshake. It
+ends the link and nothing else.
 
 A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
 `base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
@@ -28,7 +29,8 @@ from ralphd.dist.worker.scan import Scanner, greet
 from ralphd.dist.worker.session import Unacceptable
 
 _ENDED = (*transport.LINK_ERRORS, transport.TransportRefusal, Unacceptable)
-# the frames read and not yet handled; past them nothing more is read
+# the frames read and not yet handled; past them a repeat of one still waiting is not kept, so what the
+# controller retransmits, and its heartbeats, do not pile up behind a handler that is stuck
 INBOX = 16
 
 # `handle(message)`: one frame of the link
@@ -127,14 +129,16 @@ class SocketLink:
 
     async def serve(self, handle: Handle) -> bool:
         """Hand every frame to `handle` until the link ends; whether any frame came."""
-        inbox: asyncio.Queue[str | Exception] = asyncio.Queue(INBOX)
-        reading = asyncio.ensure_future(self._read(inbox))
+        inbox: asyncio.Queue[str | Exception] = asyncio.Queue()
+        waiting: set[str] = set()  # what is in it
+        reading = asyncio.ensure_future(self._read(inbox, waiting))
         heard = False
         try:
             while True:
                 message = await inbox.get()
                 if isinstance(message, Exception):
                     raise message
+                waiting.discard(message)
                 heard = True
                 await handle(message)
         except _ENDED as exc:
@@ -149,20 +153,24 @@ class SocketLink:
             reading.cancel()
             self.watch.cancel()
 
-    async def _read(self, inbox: asyncio.Queue[str | Exception]) -> None:
-        """Read the link's frames into `inbox`, then what ended it. The deadline runs while a frame
-        is waited for: the handshake's until the first, a heartbeat's after it."""
+    async def _read(self, inbox: asyncio.Queue[str | Exception], waiting: set[str]) -> None:
+        """Read the link's frames into `inbox`, then what ended it. The deadline runs from each frame
+        to the next, whatever the handler does: the handshake's until the first, a heartbeat's after
+        it. So nothing here may wait but the reading."""
         try:
             while True:
                 message = await transport.recv_text(self.connection)
-                self.watch.cancel()
+                self.watch.arm()
                 self.heard = self.clock.monotonic()
                 if not self.welcomed:
                     self._welcome(message)
-                await inbox.put(message)
-                self.watch.arm()
+                if inbox.qsize() >= INBOX and message in waiting:
+                    continue
+                waiting.add(message)
+                inbox.put_nowait(message)
         except Exception as exc:  # the handler raises it, after the frames already read
-            await inbox.put(exc)
+            self.watch.cancel()  # the connection is over: no silence is left to find
+            inbox.put_nowait(exc)
 
     def _welcome(self, message: str) -> None:
         """The first frame ends the handshake; one that is no welcome ends the link when handled."""

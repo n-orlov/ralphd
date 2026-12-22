@@ -956,7 +956,10 @@ frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `he
 `heartbeat_deadline` seconds to be heard from, by a frame of any type; a link that is not is aborted
 without a close handshake and ends `heartbeat_timeout`, so a half-open link is found by each end within
 one deadline plus one interval, whatever the other learns. The worker reads frames apart from handling
-them: a slow handler is not the controller's silence, and a handler stuck sending to a dead peer is cut.
+them and never stops reading, however many wait for the handler: a slow handler is not the controller's
+silence, a controller that falls silent is found while the handler is behind, and a handler stuck sending
+to a dead peer is cut. Past 16 waiting frames it does not keep a byte-for-byte repeat of one that still
+waits; the first copy is handled, and answered, in its turn.
 
 One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
 welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
