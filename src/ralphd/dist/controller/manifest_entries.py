@@ -109,6 +109,21 @@ def ack_refusal_holds(view: View, node: str, installation: str, body: Mapping[st
     return [HoldCause(body["run"], cause, evidence, installation)]
 
 
+def _settling_tuple(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The tuple an ordinary entry settles with: its record's."""
+    state = record["launcher"]["state"]
+    if (
+        record["state"] == "live"
+        and state in frames.NEVER_STARTED_OUTCOME
+        and not seam.enabled("live_vs_never_started")
+    ):
+        # disabled, the launcher's never-started disposition ends a running record too
+        outcome = frames.NEVER_STARTED_OUTCOME[state]
+        return {"assignment": record["assignment"], "epoch": record["epoch"], "outcome": outcome,
+                "evidence": state, "final": 0}
+    return record["completion"]
+
+
 class _Entries:
     def __init__(self, view: View, manifest: Mapping[str, Any], conflicts: list[HoldCause]) -> None:
         self.view = view
@@ -332,10 +347,11 @@ class _Entries:
         if record["buffered"] is not None:
             last = record["buffered"]["last"]
             self.applied += completion.advertise_writes(self.view, known.run, known.epoch, last)
-        if record["completion"] is not None:
+        tup = _settling_tuple(record)
+        if tup is not None:
             self.applied += completion.commit_writes(
                 self.view,
-                record["completion"],
+                tup,
                 assignment=known.assignment,
                 run=known.run,
                 epoch=known.epoch,

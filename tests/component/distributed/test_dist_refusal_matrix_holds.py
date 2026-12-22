@@ -23,6 +23,11 @@ Row 23: an accepted assignment's record removed from the worker's state director
 its completion pending, and a settled one's record removed with its answered command log kept (PRD
 P.7 steps 7 and 8). Each run has no lock holder, so only its own step can speak for it.
 
+Rows 26 and 27: what a run's launcher says (PRD P.5, P.8). For row 26 a real launcher on the worker's
+run root answers it, brought into each case it calls ambiguous or cannot read, its engines fake ones
+behind stand-in processes. For row 27 the worker's record is its own and the launcher's reading of it
+is written by the test.
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -49,14 +54,16 @@ needs.require_websockets()
 
 from ralphd.dist.controller import completion, links
 from ralphd.dist.controller.ledger import Decision
-from ralphd.dist.launcher.launcher import Launcher, spawn_engine
+from ralphd.dist.launcher.launcher import Launcher, effect_path, spawn_engine, state_path
+from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.launcher_answers import reply
+from ralphd.testing.distfake.launcher_answers import holder, reply
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
+from tests.component.distributed.test_dist_launcher_evidence import TIMEOUT, Node, Spawned, write_identity
 from tests.component.distributed.test_dist_links import (
     ANSWERS,
     DELIVERY,
@@ -1113,3 +1120,362 @@ async def test_hold_holder_record_missing(answering, guard: str) -> None:
     assert answering.committed("run-2") == [1, 2, 3]
     assert ("run-2", "succeeded", 3) in answering.rows(VERDICTS)
     assert answering.rows(HOLDS) == [("run-1", "holder_record_missing")]
+
+
+class Launching:
+    """A real launcher on the run root of a wire's node, answering the node's worker. Its engines are
+    fake ones behind stand-in processes, driven by the test."""
+
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+        self.node = Node(wire.run_root)
+        write_record(engine_records.run_root_marker_path(wire.run_root), {"identity": "inst-a"})
+        self.open()
+        wire.query, wire.request = self.query, self.request
+
+    def open(self, **kwargs) -> None:
+        """The next launcher of the run root, the one before it closed."""
+        self.launcher = self.node.open(**kwargs)
+
+    def close(self) -> None:
+        self.node.close()
+
+    async def query(self, run: str, assignment: str) -> dict:
+        return self.launcher.handle(codec.canonical_dumps({"verb": "query", "run": run, "assignment": assignment}))
+
+    async def request(self, message: dict) -> dict:
+        return self.launcher.handle(dict(message))
+
+    def read(self) -> dict:
+        """The launcher's reading of run-1's assignment."""
+        assignment = assignment_of(self.wire, "run-1")
+        return self.launcher.handle({"verb": "query", "run": "run-1", "assignment": assignment})
+
+    def end(self, verb: str) -> dict:
+        about = {"run": "run-1", "assignment": assignment_of(self.wire, "run-1"), "epoch": 1}
+        return self.launcher.handle({"verb": verb, **about, "command": "c-end"})
+
+    async def ask_to_start(self) -> None:
+        """The worker asks for every start it has authority for."""
+        assert await self.wire.session.launches.start_pending()
+
+    async def start(self) -> Spawned:
+        """run-1 assigned, and its engine spawned at the worker's request but not yet run."""
+        await assigned(self.wire, "run-1")
+        await self.ask_to_start()
+        return self.node.spawned[-1]
+
+    async def live(self) -> Spawned:
+        """run-1's engine running, and its worker's record `live`."""
+        child = await self.start()
+        assert child.engine.start()
+        await self.wire.ingest()
+        await self.wire.pump()
+        assert [record["state"] for record in self.wire.records.assignments()] == ["live"]
+        return child
+
+    @contextlib.contextmanager
+    def lock_held(self):
+        """Another holder has run-1's lock."""
+        self.node.run_dir.mkdir(exist_ok=True)
+        with try_lock(self.node.run_dir):
+            yield
+
+    def torn_identity(self) -> None:
+        Path(engine_records.identity_path(self.node.run_dir)).write_bytes(b"{")
+
+
+@pytest.fixture
+def launching(wire):
+    one = Launching(wire)
+    yield one
+    one.close()
+
+
+async def start_under_a_held_lock(rig: Launching) -> None:
+    await assigned(rig.wire, "run-1")
+    with rig.lock_held():
+        await rig.ask_to_start()
+
+
+async def cancel_under_a_held_lock(rig: Launching, verb: str = "cancel") -> None:
+    await assigned(rig.wire, "run-1")
+    with rig.lock_held():
+        rig.end(verb)
+
+
+async def stop_under_a_held_lock(rig: Launching) -> None:
+    await cancel_under_a_held_lock(rig, "stop")
+
+
+async def begin_alone_under_a_held_lock(rig: Launching) -> None:
+    """A `cancel` cut off after its `begin`, finished by the next launcher while the lock is held."""
+    await assigned(rig.wire, "run-1")
+    assignment = assignment_of(rig.wire, "run-1")
+    path = Path(effect_path(rig.wire.run_root, assignment, "c-end"))
+    path.parent.mkdir(parents=True)
+    begin = {"assignment": assignment, "run": "run-1", "epoch": 1, "command": "c-end"}
+    write_record(path, {**begin, "effect": "begin", "acting": None})
+    with rig.lock_held():
+        rig.open()
+
+
+async def spawn_fails(rig: Launching) -> None:
+    def fail(argv):
+        raise OSError(errno.ENOMEM, "no process")
+
+    rig.open(spawn=fail)
+    await assigned(rig.wire, "run-1")
+    await rig.ask_to_start()
+
+
+async def child_ends_unmatched(rig: Launching) -> None:
+    (await rig.start()).die()
+
+
+async def not_matched_in_time(rig: Launching) -> None:
+    """The engine comes up only once the launcher has given up on it, and runs on."""
+    child = await rig.start()
+    rig.node.clock.advance(TIMEOUT + 1)
+    rig.read()
+    assert child.engine.start()
+
+
+async def childs_end_under_a_held_lock(rig: Launching) -> None:
+    child = await rig.live()
+    child.run()
+    with rig.lock_held():
+        child.end(0)
+        rig.read()
+
+
+async def childs_end_with_a_torn_identity(rig: Launching) -> None:
+    child = await rig.live()
+    child.run()
+    rig.torn_identity()
+    child.end(0)
+
+
+async def childs_end_with_another_identity(rig: Launching) -> None:
+    child = await rig.live()
+    child.run()
+    write_identity(rig.node, child, assignment="a-9", marker="inst-a")
+    child.end(0)
+
+
+async def childs_death_with_a_torn_effect(rig: Launching) -> None:
+    child = await rig.live()
+    path = Path(effect_path(rig.wire.run_root, assignment_of(rig.wire, "run-1"), "c-end"))
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{")
+    child.die()
+
+
+async def adopted_ends_without_an_exit_record(rig: Launching) -> None:
+    child = await rig.live()
+    rig.open()
+    child.die()
+
+
+async def adopted_lock_held_by_another(rig: Launching) -> None:
+    child = await rig.live()
+    rig.open()
+    child.die()
+    with rig.lock_held():
+        rig.read()
+
+
+async def adopted_with_a_torn_identity(rig: Launching) -> None:
+    child = await rig.live()
+    rig.open()
+    child.die()
+    rig.torn_identity()
+
+
+async def starting_at_a_launcher_start(rig: Launching) -> None:
+    await rig.start()
+    rig.open()
+
+
+async def state_record(rig: Launching, change: Callable[[dict], bytes]) -> None:
+    """The launcher's record of a running assignment, spoiled."""
+    await rig.live()
+    path = Path(state_path(rig.wire.run_root, assignment_of(rig.wire, "run-1")))
+    path.write_bytes(change(codec.decode(path.read_text())))
+
+
+def spoiled(**changes) -> Callable[[dict], bytes]:
+    return lambda record: codec.canonical_dumps({**record, **changes})
+
+
+class Doubted(NamedTuple):
+    bring: Callable
+    reason: str | None  # the launcher's, of `ambiguous`; none of `unreadable`
+
+
+AMBIGUOUS = {
+    "a_start_under_a_held_lock": Doubted(start_under_a_held_lock, "lock_held"),
+    "a_cancel_under_a_held_lock": Doubted(cancel_under_a_held_lock, "lock_held"),
+    "a_stop_under_a_held_lock": Doubted(stop_under_a_held_lock, "lock_held"),
+    "a_begin_alone_under_a_held_lock": Doubted(begin_alone_under_a_held_lock, "lock_held"),
+    "a_spawn_that_fails": Doubted(spawn_fails, "spawn_failed"),
+    "a_child_that_ends_unmatched": Doubted(child_ends_unmatched, "identity_unmatched"),
+    "no_match_within_the_launch_timeout": Doubted(not_matched_in_time, "launch_timeout"),
+    "a_childs_end_under_a_held_lock": Doubted(childs_end_under_a_held_lock, "lock_held"),
+    "a_childs_end_with_a_torn_identity": Doubted(childs_end_with_a_torn_identity, "identity_unreadable"),
+    "a_childs_end_with_another_identity": Doubted(childs_end_with_another_identity, "identity_replaced"),
+    "a_childs_death_with_a_torn_effect": Doubted(childs_death_with_a_torn_effect, "effect_unreadable"),
+    "an_adopted_engine_without_an_exit_record": Doubted(adopted_ends_without_an_exit_record, "no_exit_record"),
+    "an_adopted_lock_held_by_another": Doubted(adopted_lock_held_by_another, "lock_held"),
+    "an_adopted_engine_with_a_torn_identity": Doubted(adopted_with_a_torn_identity, "identity_unreadable"),
+    "a_starting_record_at_a_launcher_start": Doubted(starting_at_a_launcher_start, "no_exit_record"),
+}
+UNREADABLE = {
+    "a_torn_record": lambda record: b"{",
+    "an_unconfirmed_running_state": spoiled(confirmed=False),
+    "an_exit_without_its_evidence": spoiled(state="exited"),
+    "another_assignments_record": spoiled(assignment="a-9"),
+}
+AMBIGUOUS |= {name: Doubted(functools.partial(state_record, change=one), None) for name, one in UNREADABLE.items()}
+
+
+@pytest.mark.parametrize("name", AMBIGUOUS)
+async def test_hold_launch_ambiguous(wire, launching, name: str) -> None:
+    one = AMBIGUOUS[name]
+    state = "unreadable" if one.reason is None else "ambiguous"
+
+    await one.bring(launching)
+
+    read = launching.read()
+    assert (read["state"], read["reason"]) == (state, one.reason)
+    assert wire.rows(HOLDS) == []
+    [entry] = decoded(await wire.hello())["entries"]
+    assert entry["launcher"]["state"] == state
+    spawned = len(launching.node.spawned)
+
+    for _ in range(2):  # a new link, then the restarted worker's: all it has is delivered and asked
+        await wire.connect()
+        await wire.pump()
+        await launching.ask_to_start()
+        await wire.ingest()
+        await wire.pump()
+
+        assert wire.rows(HOLDS) == [("run-1", "launch_ambiguous")] and wire.rows(STOP) == []
+        assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
+        wire.records = WorkerRecords(wire.records.state_dir)
+
+    about = {"run": "run-1", "assignment": assignment_of(wire, "run-1"), "epoch": 1}
+    [record] = wire.records.assignments()
+    again = await launching.request({"verb": "start", **about, "payload": record["payload"]})
+    assert again["state"] == state
+    assert len(launching.node.spawned) == spawned
+
+
+async def held_pending(wire: Wire) -> None:
+    await assigned(wire, "run-1")
+
+
+async def held_live(wire: Wire) -> None:
+    await emitted(wire)
+    await wire.pump()
+
+
+async def held_behind(wire: Wire) -> None:
+    """A record still `pending`, as it was before the events the catalogue holds."""
+    await assigned(wire, "run-1")
+    [record] = Path(wire.records.state_dir, "assignments").glob("*.json")
+    earlier = record.read_bytes()
+    wire.engine("run-1", 3)
+    await wire.ingest()
+    await wire.pump()
+    assert wire.committed() == [1, 2, 3]
+    record.write_bytes(earlier)
+    wire.records = WorkerRecords(wire.records.state_dir)
+
+
+async def held_finished(wire: Wire) -> None:
+    """Its completion not yet delivered: the catalogue holds none of it, and no verdict."""
+    await completed(wire)
+
+
+async def held_never_started(wire: Wire) -> None:
+    """A refused start, its completion not yet delivered."""
+    await refused_start(wire)
+
+
+class Pair(NamedTuple):
+    prepare: Callable
+    record: str  # the state the worker's record is in
+
+
+RECORDS = {
+    "pending": Pair(held_pending, "pending"),
+    "pending_behind_history": Pair(held_behind, "pending"),
+    "live": Pair(held_live, "live"),
+    "finished": Pair(held_finished, "finished"),
+    "never_started": Pair(held_never_started, "never_started"),
+}
+LAUNCHER_STATES = ("none", "starting", "live", "exited", "cancelled", "refused")
+LOCKS = ("free", "own", "unidentified")
+# what the worker's scan never reports: it reads again until these have gone (P.6)
+UNSETTLED = {("live", "free"), ("starting", "unidentified")}
+# the pairs of rows 6-13, and of row 11 the two that row 27 names first
+ORDINARY = {
+    "pending": {("none", "free"), ("none", "own"), ("starting", "free"), ("starting", "own"), ("live", "own"),
+                ("exited", "free"), ("cancelled", "free"), ("refused", "free")},
+    # behind the committed history, no engine of the assignment can be shown not to have run
+    "pending_behind_history": {("live", "own"), ("exited", "free")},
+    "live": {("live", "own"), ("exited", "free")},
+    "finished": {("exited", "free")},
+    "never_started": {("cancelled", "free"), ("refused", "free")},
+}
+NEVER_STARTED_LIVE = [("live", "cancelled", "free"), ("live", "refused", "free")]
+# `pending_behind_history` differs from `pending` only where `pending` would be ordinary
+UNLISTED = [
+    (record, state, lock)
+    for record in RECORDS
+    for state in LAUNCHER_STATES
+    for lock in LOCKS
+    if (state, lock) not in ORDINARY[record] | UNSETTLED
+    and (record, state, lock) not in NEVER_STARTED_LIVE
+    and (record != "pending_behind_history" or (state, lock) in ORDINARY["pending"])
+]
+
+
+def launcher_says(state: str, lock: str, assignment: str) -> dict:
+    exit_ = {"outcome": "succeeded", "evidence": "record"} if state == "exited" else {}
+    by = holder(assignment) if lock == "own" else None
+    return reply(state, held=lock == "unidentified", by=by, **exit_)
+
+
+@pytest.mark.parametrize(
+    "record,state,lock",
+    [*NEVER_STARTED_LIVE, *UNLISTED],
+    ids=["-".join(one) for one in [*NEVER_STARTED_LIVE, *UNLISTED]],
+)
+async def test_hold_execution_mismatch(wire, record: str, state: str, lock: str) -> None:
+    one = RECORDS[record]
+    await one.prepare(wire)
+    assert [found["state"] for found in wire.records.assignments()] == [one.record]
+    assert wire.rows(HOLDS) == []
+    completed_before = wire.rows(PENDING), wire.rows(VERDICTS), wire.committed()
+
+    async def said(run: str, assignment: str) -> dict:
+        return launcher_says(state, lock, assignment)
+
+    wire.query, wire.reads_launcher = said, False
+    [entry] = decoded(await wire.hello())["entries"]
+    assert (entry["state"], entry["launcher"]["state"], entry["lock"]["reading"]) == (one.record, state, lock)
+
+    await wire.connect()
+
+    causes = {"execution_mismatch"}
+    # a tuple is still checked (P.7 step 9): only the reading it was built from agrees with it
+    if one.record == "finished" and state != "exited" or one.record == "never_started" and state != "refused":
+        causes.add("completion_unproven")
+    assert sorted(wire.rows(HOLDS)) == [("run-1", cause) for cause in sorted(causes)]
+    assert wire.rows(STOP) == []
+    found = dict(wire.rows("SELECT cause, evidence FROM holds"))
+    row = 11 if (record, state, lock) in NEVER_STARTED_LIVE else 14
+    assert codec.decode(found["execution_mismatch"])["row"] == row
+    assert (wire.rows(PENDING), wire.rows(VERDICTS), wire.committed()) == completed_before

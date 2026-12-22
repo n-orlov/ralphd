@@ -3,11 +3,16 @@ and reaches its guard.
 
 The real controller and the real worker run on one hand-moved link
 (``tests.component.distributed.test_dist_links.Wire``), the worker reading each lock from a real
-launcher, and every holder of one another process. Every scenario ends with the catalogue passing the
+launcher, and every holder of one another process; where the launcher's state is the point, that real
+launcher answers the worker too and its engines are fake ones behind stand-in processes. Every
+scenario ends with the catalogue passing the
 start-up consistency check.
 """
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
 
 import pytest
 
@@ -15,18 +20,26 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import seam
 from ralphd.dist.controller import links
+from ralphd.dist.launcher.launcher import state_path
+from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.manifest import OBSERVATION_KIND
 from ralphd.dist.store import consistency
+from ralphd.dist.worker.records import WorkerRecords
 from tests.component.distributed.test_dist_links import Answering, Connection, Wire, decoded
 from tests.component.distributed.test_dist_refusal_matrix_holds import (
     HOLDS,
+    PENDING,
     STOP,
+    VERDICTS,
+    Launching,
     Locks,
     admit,
+    assignment_of,
+    completed,
     pending_record_lost,
     record_finished,
+    redigested,
     running_record_lost,
     settled_record_lost,
 )
@@ -58,6 +71,95 @@ def locks(wire):
     one = Locks(wire)
     yield one
     one.close()
+
+
+@pytest.fixture
+def launching(wire):
+    one = Launching(wire)
+    yield one
+    one.close()
+
+
+@pytest.mark.parametrize("variant", ["wrong_outcome_and_intruder"])
+async def test_guard_every_entry_cause(wire, locks, variant: str) -> None:
+    """J5: a completion that says other than the launcher, another process on its run's lock."""
+    await completed(wire)
+    locks.read_real()
+    locks.foreign("run-1")
+
+    def wrong(entry: dict) -> None:
+        entry["completion"]["outcome"] = "failed"
+        assert (entry["launcher"]["outcome"], entry["lock"]["reading"]) == ("succeeded", "unidentified")
+
+    admit(wire, redigested(await wire.hello(), wrong))
+
+    assert sorted(wire.rows(HOLDS)) == [("run-1", "completion_unproven"), ("run-1", "execution_mismatch")], (
+        "J5: a run held by an earlier step has its tuple unjudged"
+    )
+    assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
+    assert seam.hits()["every_entry_cause"] > 0
+
+
+@pytest.mark.parametrize("variant", ["own_engine_lock"])
+async def test_guard_unlisted_pair_holds(wire, launching, variant: str) -> None:
+    """J5: the launcher's record of a running engine is gone, so it reads `none`, and the engine still
+    holds its run's lock."""
+    await launching.live()
+    os.unlink(state_path(wire.run_root, assignment_of(wire, "run-1")))
+    launching.open()
+    hello = await wire.hello()
+    [entry] = decoded(hello)["entries"]
+    assert (entry["state"], entry["launcher"]["state"], entry["lock"]["reading"]) == ("live", "none", "own")
+
+    admit(wire, hello)
+
+    assert wire.rows(HOLDS) == [("run-1", "execution_mismatch")], "J5: an unlisted pair passes for ordinary"
+    assert seam.hits()["unlisted_pair_holds"] > 0
+
+
+@pytest.mark.parametrize("variant", ["live_record"])
+async def test_guard_live_vs_completion_pending(wire, launching, variant: str) -> None:
+    """J5: the catalogue holds a completion and the worker's record reads `live` again."""
+    child = await launching.live()
+    [record] = Path(wire.records.state_dir, "assignments").glob("*.json")
+    earlier = record.read_bytes()
+    assert child.engine.step()  # an event nothing delivers before the completion
+    child.run()
+    child.end(0)
+    await wire.ingest()
+    wire.take_up()  # the events and the `finished` frame are lost with their link
+    admit(wire, await wire.hello())
+    assert wire.rows(PENDING) == [("run-1", "succeeded", 1)] and wire.rows(HOLDS) == []
+    record.write_bytes(earlier)
+    wire.records = WorkerRecords(wire.records.state_dir)
+
+    admit(wire, await wire.hello())
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_conflict")], (
+        "J5: a record running again after its completion is never judged"
+    )
+    assert seam.hits()["live_vs_completion_pending"] > 0
+
+
+@pytest.mark.parametrize("variant", ["live_then_cancelled"])
+async def test_guard_live_vs_never_started(wire, launching, variant: str) -> None:
+    """J6: an engine ran and died, the launcher's record of it is gone, and a `cancel` then finds
+    nothing to end: it says no engine ever ran, of an assignment the worker saw running."""
+    child = await launching.live()
+    assert child.engine.step()  # it ran: an event, never ingested
+    child.die()
+    os.unlink(state_path(wire.run_root, assignment_of(wire, "run-1")))
+    launching.open()
+    assert launching.end("cancel")["state"] == "cancelled"
+    hello = await wire.hello()
+    [entry] = decoded(hello)["entries"]
+    assert (entry["state"], entry["launcher"]["state"], entry["lock"]["reading"]) == ("live", "cancelled", "free")
+
+    admit(wire, hello)
+
+    assert wire.rows(VERDICTS) == [], "J6: an engine that ran has the verdict of one that never started"
+    assert wire.rows(HOLDS) == [("run-1", "execution_mismatch")]
+    assert seam.hits()["live_vs_never_started"] > 0
 
 
 @pytest.mark.parametrize("variant", ["intruder_after_finished"])
