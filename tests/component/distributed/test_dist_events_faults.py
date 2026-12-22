@@ -3,8 +3,8 @@
 A `Rig` joins node-a's real worker records, ingestion and session to the controller's real link
 handling through the frame fault proxy, so every frame of a link can be cut, dropped, held, doubled or
 reordered. The controller, the session and the proxy share one fake clock, so a retransmit interval or
-a six-hour cut passes when the test says so. Engines are fake engines that a test steps one event at a
-time.
+a six-hour cut passes when the test says so. Engines are fake engines that a test steps one event or
+one command at a time. The worker's looks for what became of a command run on a second fake clock.
 
 Every test draws its sizes, its fault probabilities and the order in which it serves the two
 directions from a seed, which it logs; ``RALPHD_DIST_EVENTS_SEED`` replays one.
@@ -31,13 +31,14 @@ needs.require_websockets()
 from ralphd.dist.controller import assignments, delivery, links
 from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
+from ralphd.dist.worker.commands import REPLY_PAUSE, Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import EVENT_WINDOW, Session, Unacceptable
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.engine import FakeEngine, read_counter, read_oracle
 from ralphd.testing.distfake.launcher_answers import live, reply
 from ralphd.testing.distfake.proxy import FrameProxy, LinkRefused, of_type
 from tests.component.distributed.test_dist_dispatch import Controlling
@@ -150,8 +151,14 @@ class Rig:
         self.sent: list[tuple[int, str, str]] = []  # proxy link number, sender, frame
         self.broken: list[str] = []  # why an end ended its link for a frame it was given
         self.engines: dict[str, FakeEngine] = {}
+        self.pauses = FakeClock()  # between the worker's looks for what became of a command
+        self.commands = Commands(  # one per worker process, whatever link it has
+            store=self.records, run_root=self.run_root, query=lambda run, assignment: self._query(run, assignment),
+            request=self._request, clock=self.pauses, answered=self._answered,
+        )
 
     def close(self) -> None:
+        self.commands.close()
         if self.session is not None:
             self.session.close()
         for engine in self.engines.values():
@@ -176,6 +183,9 @@ class Rig:
 
     async def _bind(self) -> None:
         return None
+
+    async def _answered(self, command: str, binding, found) -> None:
+        await self.session.result(command, binding, found)
 
     def _read(self, event):
         return read_event(str(self.run_root / event["run"]), event)
@@ -227,6 +237,7 @@ class Rig:
             window=self.window,
             read_launcher=self._query,
             attempt=self.attempt,
+            commands=self.commands,
         )
         await links.admit(self.controller, self.ledger, admission, number, controller_end)
 
@@ -299,14 +310,17 @@ class Rig:
     def assignment(self, run: str) -> dict:
         return next(dict(one) for one in self.records.assignments() if one["run"] == run)
 
-    def start_engine(self, run: str, events: int) -> None:
-        """An engine that holds after `events` events, started and emitting none yet."""
+    def start_engine(self, run: str, events: int, **script) -> None:
+        """An engine that holds after `events` events, started and emitting none yet; `script` adds
+        to what it is told."""
         engine = FakeEngine(
             self.run_root / run,
             assignment=self.assignment(run)["assignment"],
             epoch=1,
             marker="inst-a",
-            payload=codec.canonical_dumps({"events": events, "hold_at": events, "hold_timeout": 120}).decode(),
+            payload=codec.canonical_dumps(
+                {"events": events, "hold_at": events, "hold_timeout": 120, **script}
+            ).decode(),
             clock=FakeClock(),
         )
         assert engine.start()
@@ -331,6 +345,39 @@ class Rig:
         self.engines[run].release()
         assert self.engines[run].step() and self.engines[run].done
         await self.ingest()
+
+    # ---- the commands ------------------------------------------------------------------------------
+
+    async def ask(
+        self, command: str = "c-1", *, run: str = "run-1", kind: str = "note", arguments=None
+    ) -> asyncio.Task[dict]:
+        """A client's `command` request, run as far as it goes without an answer or the timeout."""
+        line = codec.canonical_dumps({
+            "verb": "command", "id": command, "run": run, "kind": kind,
+            "arguments": {} if arguments is None else arguments,
+        })
+        request = asyncio.create_task(self.controlling.admin.handle(line))
+        await turns()
+        return request
+
+    async def serve(self, run: str | None = "run-1", *, looks: int = 3) -> None:
+        """Deliver what is in flight and let the worker look `looks` times for what became of its
+        commands, the engine of `run`, unless None, stepping before each look."""
+        for _ in range(looks):
+            await self.pump()
+            await turns()
+            if run is not None:
+                self.engines[run].step()
+            self.pauses.advance(REPLY_PAUSE)
+            await turns()
+        await self.pump()
+        await turns()
+
+    def counted(self, run: str = "run-1") -> list[tuple[str, int]]:
+        """The note counter's durable records: each id it counted and the count that made."""
+        notes = [one for one in read_oracle(self.run_root / run) if one.get("kind") == "note"]
+        assert read_counter(self.run_root / run) == len(notes)
+        return [(one["command"], one["count"]) for one in notes]
 
     # ---- what there is -----------------------------------------------------------------------------
 
@@ -366,6 +413,11 @@ class Rig:
     def frames_sent(self, sender: str, *types: str) -> list[dict]:
         found = (codec.decode(message) for _, by, message in self.sent if by == sender)
         return [frame for frame in found if frame["type"] in types]
+
+
+async def turns() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 @pytest.fixture
@@ -1196,3 +1248,105 @@ async def test_stale_frames_both_ways_after_settlement_change_no_byte(make, welc
     await rig.settle(within=DRAIN + 1)  # the current link goes on
 
     assert rig.catalogue() == before[0] and rig.holds() == [] and rig.broken == []
+
+
+# ---- (5) command frames ----------------------------------------------------------------------------
+
+LINK_COMMANDED = ("command-c-1", "command-c-2", "live", "events")
+COMMAND_ORDERS = list(itertools.permutations(range(len(LINK_COMMANDED))))
+
+
+def answered(command: str, result: int) -> dict:
+    return {"ok": True, "id": command, "state": "answered", "answer": "ok", "result": result}
+
+
+async def commandable(rig: Rig, run: str = "run-1", **script) -> None:
+    """A link on which `run` is assigned and live, its engine, told `script` too, holding with no
+    event to emit."""
+    await rig.controlling.submit(run)
+    await rig.connect()
+    await rig.settle()
+    rig.start_engine(run, 0, **script)
+    await rig.ingest()
+    await rig.settle()
+    assert rig.assignment(run)["state"] == "live"
+
+
+async def intervals_until(rig: Rig, request: asyncio.Task) -> int:
+    """Retransmit intervals, at most `DRAIN`, until the client has its reply; how many it took."""
+    for taken in range(1, DRAIN + 1):
+        await rig.interval()
+        await rig.serve()
+        if request.done():
+            return taken
+    raise AssertionError(f"no reply after {DRAIN} intervals")
+
+
+@pytest.mark.parametrize(
+    ("lost", "sender"), [("command", frames.CONTROLLER), ("result", frames.WORKER)], ids=["command", "result"]
+)
+async def test_a_dropped_command_frame_or_result_is_sent_again(make, lost: str, sender: str) -> None:
+    rig = make()
+    await commandable(rig)
+    rule = lose(rig, lost, sender=sender, count=1)
+
+    request = await rig.ask()
+    await rig.serve()
+
+    assert rule.applied == 1 and not request.done()  # and no later frame shows the loss
+    assert rig.counted() == ([] if lost == "command" else [("c-1", 1)])
+    assert await intervals_until(rig, request) == 1
+    assert await request == answered("c-1", 1)
+    await rig.settle()
+    assert rig.counted() == [("c-1", 1)]
+    assert len(rig.proxy.links) == 1 and rig.broken == [] and rig.holds() == []
+
+
+@pytest.mark.parametrize(
+    "order", COMMAND_ORDERS, ids=["-".join(LINK_COMMANDED[n] for n in order) for order in COMMAND_ORDERS]
+)
+async def test_command_frames_reordered_with_live_and_events_apply_in_link_order(make, monkeypatch, order) -> None:
+    """Both directions of one link: two `command` frames on their way down while the run's `live` and
+    `events` frames are on their way up, released in every order."""
+    rig = make()
+    up: list[tuple[str, int]] = []  # the worker's numbered frames, as the controller applies them
+    down: list[str] = []  # the command ids, as the worker takes them
+    receive, take = assignments.receive_frame, rig.commands.receive
+
+    def receiving(*arguments):
+        classified = receive(*arguments)
+        if classified.frame is not None and classified.frame.numbered:
+            up.append((classified.frame.type, classified.frame["number"]))
+        return classified
+
+    async def taking(frame_type, command, *rest):
+        down.append(command)
+        return await take(frame_type, command, *rest)
+
+    monkeypatch.setattr(assignments, "receive_frame", receiving)
+    monkeypatch.setattr(rig.commands, "receive", taking)
+    await running(rig, "run-1", events=1)
+    # the first sending of the four is held; a nack is lost, so only the releases deliver them
+    rig.proxy.set_mode("delay", match=of_type("command", "live", "events"), count=len(LINK_COMMANDED))
+    lose(rig, "nack")
+    requests = [await rig.ask("c-1"), await rig.ask("c-2")]
+    rig.collect()
+    await rig.emit("run-1", 1)
+    held = rig.proxy.held()
+    assert [codec.decode(one.data)["type"] for one in held] == ["command", "command", "live", "events"]
+    assert [codec.decode(one.data).get("command") for one in held[:2]] == ["c-1", "c-2"]
+
+    for index in order:
+        rig.proxy.release(held[index])
+        await rig.pump()
+    await rig.serve(looks=5)
+
+    assert down == ["c-1", "c-2"]
+    assert up == [(kind, number) for number, kind in enumerate(("accepted", "live", "events", "result", "result"), 1)]
+    replies = [await request for request in requests]
+    assert sorted(one["result"] for one in replies) == [1, 2]
+    assert replies == [answered(one["id"], one["result"]) for one in replies]
+    assert sorted(rig.counted()) == sorted((one["id"], one["result"]) for one in replies)
+    await rig.settle()
+    rig.assert_history("run-1", 1)
+    assert len(rig.proxy.links) == 1 and rig.broken == [] and rig.holds() == []
