@@ -19,6 +19,10 @@ readings are a real launcher's on the worker's run root, and every holder is ano
 Row 22: a tuple that proves nothing: by itself, or against the launcher's read beside it. The worker's
 own `finished` frame or `hello` is altered on the way (PRD P.9).
 
+Row 23: an accepted assignment's record removed from the worker's state directory, running or with
+its completion pending, and a settled one's record removed with its answered command log kept (PRD
+P.7 steps 7 and 8). Each run has no lock holder, so only its own step can speak for it.
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -914,11 +918,17 @@ async def sent_only(wire: Wire) -> None:
     await never_accepted(wire, "run-1")
 
 
-async def record_lost(wire: Wire) -> None:
-    await assigned(wire, "run-1")
-    [record] = Path(wire.records.state_dir, "assignments").glob("*.json")
+def lose_record(wire: Wire, run: str) -> None:
+    """`run`'s assignment record removed from the worker's state directory, the worker restarted."""
+    records = Path(wire.records.state_dir, "assignments").glob("*.json")
+    [record] = [path for path in records if codec.decode(path.read_text())["run"] == run]
     record.unlink()
     wire.records = WorkerRecords(wire.records.state_dir)
+
+
+async def record_lost(wire: Wire) -> None:
+    await assigned(wire, "run-1")
+    lose_record(wire, "run-1")
 
 
 async def record_pending(wire: Wire) -> None:
@@ -1018,3 +1028,88 @@ async def test_second_root_engine_is_conflicting_copy(wire, locks, tmp_path) -> 
 
     assert wire.rows(HOLDS) == [("run-1", "conflicting_copy")] and wire.rows(STOP) == []
     assert seam.hits()["other_root_is_copy"] > 0
+
+
+async def running_record_lost(wire: Wire) -> None:
+    """run-1's engine ran three events and ended, nothing of its completion reported."""
+    await emitted(wire, 3, ("run-1", "run-2"))
+    await wire.pump()
+    wire.end("run-1")
+    lose_record(wire, "run-1")
+
+
+async def pending_record_lost(wire: Wire) -> None:
+    """run-1's completion reported in a manifest, none of its events committed."""
+    wire.reads_launcher = True
+    await emitted(wire, 3, ("run-1", "run-2"))
+    wire.end("run-1")
+    await wire.ingest()
+    wire.take_up()  # the events and the `finished` frame are lost with their link
+    admit(wire, await wire.hello())
+    assert wire.rows(PENDING) == [("run-1", "succeeded", 3)]
+    lose_record(wire, "run-1")
+
+
+async def settled_record_lost(wire: Answering) -> None:
+    """c-1 answered at the worker and run-1 then settled: the record goes, the command log stays."""
+    wire.reads_launcher = True
+    await wire.submit("run-2")
+    [frame] = await wire.told(("c-1", "run-1"))
+    await wire.give_down(frame)
+    await wire.pump()
+    wire.engine("run-1", 3)
+    wire.engine("run-2", 3)
+    await wire.ingest()
+    wire.end("run-1")
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows(VERDICTS) == [("run-1", "succeeded", 3)]
+    assert wire.rows(ANSWERS)[0][1] is not None
+    lose_record(wire, "run-1")
+
+
+class Lost(NamedTuple):
+    lose: Callable
+    entries: list[tuple[str, str]]  # what the next hello says of run-1
+    named: str  # what the hold's evidence names: the assignment missed, or the orphan's command
+
+
+LOST_RECORDS = {
+    "missing_record_holds": Lost(running_record_lost, [], "assignment"),
+    "missing_record_after_tuple": Lost(pending_record_lost, [], "assignment"),
+    "settled_orphan_record_missing": Lost(settled_record_lost, [("orphan_command", "c-1")], "command"),
+}
+
+
+@pytest.mark.parametrize("guard", LOST_RECORDS)
+async def test_hold_holder_record_missing(answering, guard: str) -> None:
+    one = LOST_RECORDS[guard]
+    await one.lose(answering)
+    assert answering.rows(HOLDS) == []
+    completed_before = answering.rows(PENDING), answering.rows(VERDICTS), answering.committed()
+
+    seam.reset_hits()
+
+    for _ in range(2):  # the record stays gone, and another report changes nothing
+        entries = decoded(await answering.hello())["entries"]
+        assert [
+            (entry["entry"], entry["command"]["command"]) for entry in entries if entry["run"] == "run-1"
+        ] == one.entries
+        await answering.connect()
+        await answering.pump()
+
+        assert answering.rows(HOLDS) == [("run-1", "holder_record_missing")] and answering.rows(STOP) == []
+        [(evidence,)] = answering.rows("SELECT evidence FROM holds")
+        assert one.named in codec.decode(evidence)
+        assert (answering.rows(PENDING), answering.rows(VERDICTS), answering.committed()) == completed_before
+    assert seam.hits()[guard] > 0
+
+    answering.reads_launcher = True  # the other run goes on to its verdict
+    await answering.connect()
+    answering.end("run-2")
+    await answering.ingest()
+    await answering.pump()
+
+    assert answering.committed("run-2") == [1, 2, 3]
+    assert ("run-2", "succeeded", 3) in answering.rows(VERDICTS)
+    assert answering.rows(HOLDS) == [("run-1", "holder_record_missing")]

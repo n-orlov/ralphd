@@ -16,15 +16,21 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import seam
+from ralphd.dist.controller import links
 from ralphd.dist.protocol.manifest import OBSERVATION_KIND
 from ralphd.dist.store import consistency
-from tests.component.distributed.test_dist_links import Wire, decoded
+from tests.component.distributed.test_dist_links import Answering, Connection, Wire, decoded
 from tests.component.distributed.test_dist_refusal_matrix_holds import (
     HOLDS,
+    STOP,
     Locks,
     admit,
+    pending_record_lost,
     record_finished,
+    running_record_lost,
+    settled_record_lost,
 )
+from tests.component.distributed.test_dist_refusal_matrix_stop import orphan_of_an_unbound_id
 
 pytestmark = pytest.mark.component
 
@@ -33,6 +39,15 @@ pytestmark = pytest.mark.component
 def wire(tmp_path):
     seam.reset_hits()
     one = Wire(tmp_path)
+    yield one
+    one.close()
+    assert consistency.classify_with_consistency(tmp_path / "catalogue.db").ok
+
+
+@pytest.fixture
+def answering(tmp_path):
+    seam.reset_hits()
+    one = Answering(tmp_path)
     yield one
     one.close()
     assert consistency.classify_with_consistency(tmp_path / "catalogue.db").ok
@@ -64,3 +79,58 @@ async def test_guard_observation_beside_any_record(wire, locks, variant: str) ->
         "J5: the holder seen beside a completed record is never judged"
     )
     assert seam.hits()["observation_beside_any_record"] > 0
+
+
+HOLDER_MISSING = [("run-1", "holder_record_missing")]
+
+
+@pytest.mark.parametrize("variant", ["running"])
+async def test_guard_missing_record_holds(wire, variant: str) -> None:
+    """Drain: a running assignment whose record is lost and whose lock is free reports nothing ever
+    again."""
+    await running_record_lost(wire)
+
+    for _ in range(3):  # the drain: new links, everything delivered, a retransmit interval each
+        await wire.connect()
+        await wire.pump()
+        await wire.interval()
+        await wire.pump()
+
+    assert wire.rows(HOLDS) == HOLDER_MISSING, "drain: a running run with no record is never settled or held"
+    assert seam.hits()["missing_record_holds"] > 0
+
+
+@pytest.mark.parametrize("variant", ["completion_pending"])
+async def test_guard_missing_record_after_tuple(wire, variant: str) -> None:
+    """J5: the hold is due at the manifest that lacks the record."""
+    await pending_record_lost(wire)
+
+    admit(wire, await wire.hello())
+
+    assert wire.rows(HOLDS) == HOLDER_MISSING, "J5: a pending completion's lost record is never judged"
+    assert seam.hits()["missing_record_after_tuple"] > 0
+
+
+@pytest.mark.parametrize("variant", ["identical_orphan"])
+async def test_guard_settled_orphan_record_missing(answering, variant: str) -> None:
+    """J5: a settled run's record is lost and its answered command log stays, known and identical."""
+    await settled_record_lost(answering)
+    hello = await answering.hello()
+    assert [entry["entry"] for entry in decoded(hello)["entries"] if entry["run"] == "run-1"] == ["orphan_command"]
+
+    admit(answering, hello)
+
+    assert answering.rows(HOLDS) == HOLDER_MISSING, "J5: a settled assignment's orphan is never judged"
+    assert seam.hits()["settled_orphan_record_missing"] > 0
+
+
+@pytest.mark.parametrize("variant", ["orphan_entry"])
+async def test_guard_orphan_command_entries(answering, variant: str) -> None:
+    """J5: the command log of a lost record holds a binding the catalogue lacks."""
+    [frame] = await answering.told(("c-1", "run-1"))
+    await orphan_of_an_unbound_id(answering, frame)
+
+    links.accept_hello(answering.controller, answering.ledger, await answering.hello(), Connection())
+
+    assert answering.rows(STOP) == [("unknown_binding",)], "J5: a binding without its record is never reported"
+    assert seam.hits()["orphan_command_entries"] > 0
