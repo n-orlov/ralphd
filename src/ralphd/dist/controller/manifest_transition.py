@@ -16,8 +16,9 @@
 3. **a failed scan** (any scan result but ``ok``), after step 2 [``header_before_withdrawal``]: nothing more applies and the node
    is not eligible [``withdraw_on_failed_scan``].
 4. **entry stop evidence**: an assignment stamped with this catalogue's id, or a command binding,
-   that the catalogue lacks or has differently. Every stop cause of steps 2 and 4 commits together
-   [``stop_records_every_cause``], and nothing else.
+   that the catalogue lacks or has differently. A completion tuple (here) or a watermark (step 2) at
+   an epoch the catalogue never issued for its run is that evidence too. Every stop cause of steps 2
+   and 4 commits together [``stop_records_every_cause``], and nothing else.
 5. **the manifest against itself** [``manifest_self_consistent``]: a conflict holds the run.
 
 Steps 6-11, the entries against the catalogue, are ``ralphd.dist.controller.manifest_entries``. An
@@ -31,6 +32,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from ralphd.dist.controller.assignments import highest_epoch
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import judge_entries, welcome_positions
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, stop_causes, stop_writes
@@ -162,6 +164,8 @@ def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCaus
         committed = 0 if row is None else row[0]
         if mark["position"] > committed:
             stop("watermark_ahead", **mark, committed=committed)
+        elif manifest["catalogue"] == view.catalogue_id and 0 < highest_epoch(view, mark["run"]) < mark["epoch"]:
+            stop("unknown_assignment", **mark)
     for logged in manifest["evidence"]:
         if logged["kind"] in STOP_CAUSES:
             stop(logged["kind"], logged=logged["id"], body=logged["body"])
@@ -182,8 +186,11 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
         if entry["entry"] == "assignment":
             if entry["catalogue"] == ours:
                 known = _assignment(view, entry["assignment"])
+                completion = entry["completion"]
                 if known is None or not equality.same_assignment(entry, known):
                     stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"], epoch=entry["epoch"])
+                elif completion is not None and completion["epoch"] > highest_epoch(view, entry["run"]):
+                    stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"], epoch=completion["epoch"])
         elif entry["entry"] == "orphan_command":
             if manifest["catalogue"] == ours and _assignment(view, entry["assignment"]) is None:
                 stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"])

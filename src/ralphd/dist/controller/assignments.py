@@ -16,8 +16,9 @@ is neither sent nor resent [``epoch_check``].
 `hand_out` checks a frame against the live catalogue and queues it on the node's link under the
 ledger lock, with no commit between [``send_revalidates``].
 
-`receive_frame` applies a worker's ``accepted``: delivery moves from ``sent`` to ``accepted``. One at
-an epoch the catalogue never issued for the run is stop evidence (``unknown_assignment``).
+`receive_frame` classifies a worker's frame. A frame of any type that names an assignment the
+catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
+An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``.
 """
 
 from __future__ import annotations
@@ -197,33 +198,49 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
     ledger.read(queue)
 
 
-# ---- accepted -----------------------------------------------------------------------------------
+# ---- a worker's frames ----------------------------------------------------------------------------
+
+
+def highest_epoch(view: View, run: str) -> int:
+    """The latest epoch the catalogue issued for `run`, 0 when it issued none."""
+    [highest] = view.one("SELECT MAX(epoch) FROM assignments WHERE run_id = ?", (run,))
+    return highest or 0
+
+
+def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
+    """What a frame of any type names that this catalogue never issued: an assignment it lacks, or an
+    epoch past the latest of the assignment's run or of the run the frame names. None when the
+    catalogue knows it all, or the frame names no epoch."""
+    named = frame.fields.get("tuple", frame.fields)
+    if "epoch" not in named:
+        return None
+    run, epoch, assignment = frame["run"], named["epoch"], named.get("assignment")
+    evidence = {"frame": frame.type, "run": run, "epoch": epoch, "assignment": assignment}
+    highest = highest_epoch(view, run)
+    if assignment is None:  # a position query: the run and the epoch are all it names
+        return evidence if epoch > highest else None
+    assigned = _row(view, assignment)
+    if assigned is None or epoch > highest_epoch(view, assigned["run"]):
+        return evidence
+    # a run with no assignment beside a known one is that assignment's contradiction, not an epoch's
+    return evidence if 0 < highest < epoch else None
 
 
 def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
-    """Classify one frame of `node`'s link, of which ``accepted`` alone applies."""
+    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` alone
+    applies."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
         return found is not None and (found.link, found.attempt) == (link, attempt)
 
     def stops(view: View, frame: frames.Frame) -> list[StopCause]:
-        if frame.type != "accepted":
+        named = _never_issued(view, frame)
+        if named is None:
             return []
-        assigned = _row(view, frame["assignment"])
-        if assigned is not None:
-            [highest] = view.one("SELECT MAX(epoch) FROM assignments WHERE run_id = ?", (assigned["run"],))
-            if frame["epoch"] <= highest:
-                return []
-        evidence = {
-            "node": node,
-            "installation": installation,
-            "assignment": frame["assignment"],
-            "epoch": frame["epoch"],
-        }
-        return [StopCause("unknown_assignment", evidence)]
+        return [StopCause("unknown_assignment", {"node": node, "installation": installation, **named})]
 
     def holds(view: View, frame: frames.Frame) -> list[HoldCause]:
         if frame.type != "accepted":

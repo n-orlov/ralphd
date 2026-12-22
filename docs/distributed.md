@@ -797,13 +797,15 @@ catalogue as it stood before it, in these steps.
    the link ends and no cause is read from the manifest (`manifest_digest_check`).
 2. **Header stop evidence**: another catalogue id is `catalogue_mismatch`; a generation above the
    catalogue's is `gen_ahead`; a watermark above the committed position (0 for a run and epoch with none)
-   is `watermark_ahead`; a logged evidence entry whose kind is a stop cause is that cause.
+   is `watermark_ahead`; a watermark at 0 for an epoch past the latest the catalogue issued for that run
+   is `unknown_assignment`, from a worker bound to this catalogue; a logged evidence entry whose kind is a
+   stop cause is that cause.
 3. **A failed scan**, after step 2 (`header_before_withdrawal`): the link ends, no entry is read and the
    node is not eligible (`withdraw_on_failed_scan`).
 4. **Entry stop evidence**. An assignment entry stamped with this catalogue's id that the catalogue lacks
    or has differently, a future epoch included, is `unknown_assignment`, whichever catalogue the worker is
-   bound to. An entry stamped with another catalogue's id never is. An orphan command entry has no stamp:
-   from a worker bound to this catalogue, one whose assignment the catalogue lacks is
+   bound to, and so is one whose completion tuple names a future epoch. An entry stamped with another
+   catalogue's id never is. An orphan command entry has no stamp: from a worker bound to this catalogue, one whose assignment the catalogue lacks is
    `unknown_assignment` too. A command binding, an orphan entry's included, that the catalogue lacks or has
    differently is `unknown_binding`. Every cause of steps 2 and 4 commits in the one stop
    (`stop_records_every_cause`), and nothing else of the manifest does.
@@ -892,8 +894,13 @@ superseded. The engine refuses a command bound to another epoch (`other_epoch`) 
 frame or command with no epoch is refused by its schema.
 
 The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
-the stop nothing moves, and one naming an assignment the catalogue lacks, or an epoch it never issued
-for that assignment's run, is stop evidence (`unknown_assignment`).
+the stop nothing moves.
+
+**A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
+assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
+run the frame names, is stop evidence (`unknown_assignment`). This covers `accepted`, `live`, `events`,
+`result`, the tuple of `finished`, and `position_query`, which names only a run and an epoch. A lock
+holder names no catalogue, so one at an epoch the catalogue never issued is judged as a held lock.
 
 **Resends.** A frame is the only source of launch authority, and a welcome reissues what may have been
 lost: a `resend` for each of the installation's assignments that its manifest reports `pending`, and for
@@ -997,7 +1004,7 @@ Each ends the hello's link before any welcome.
 | Row | Evidence | Stop cause |
 |---|---|---|
 | 11 | a worker generation above the catalogue's | `gen_ahead` |
-| 12 | an assignment of this catalogue unknown, different or at a future epoch | `unknown_assignment` |
+| 12 | an assignment of this catalogue unknown, different or at a future epoch, or a tuple or watermark at one | `unknown_assignment` |
 | 13 | a watermark beyond what is committed | `watermark_ahead` |
 | 14 | a command binding, an orphan entry's included, unknown or different | `unknown_binding` |
 | 15 | another catalogue id | `catalogue_mismatch` |

@@ -188,13 +188,118 @@ async def test_the_controller_takes_no_older_epoch_for_the_current_assignment(co
     assert rows(controlling.ledger, "SELECT delivery FROM assignments ORDER BY epoch") == [("sent",), ("sent",)]
 
 
-async def test_an_accepted_at_a_future_epoch_stops_the_controller(controlling) -> None:
-    assignment = await one_assignment(controlling)
+# what each worker frame that names an epoch carries besides its link's envelope
+NAMING_AN_EPOCH = {
+    "accepted": {},
+    "live": {},
+    "events": {"events": [{"seq": 1, "content": {}}]},
+    "finished": {"launcher": manifests.launcher("exited", outcome="succeeded", evidence="child")},
+    "result": {"command": "c-1", "answer": "ok", "result": 1, "source": "engine"},
+    "position_query": {},
+}
+STATE = ("assignments", "events", "event_cursors", "completion_pending", "verdicts", "command_bindings")
 
-    assert received(controlling, accepted_message(assignment, epoch=2)) == "stop_evidence"
+
+def naming(kind: str, assignment: str, epoch: int, run: str = "run-1") -> str:
+    fields = {"link": 1, "attempt": 1, "run": run, **NAMING_AN_EPOCH[kind]}
+    if frames.is_numbered(kind):
+        fields["number"] = 1
+    if kind == "finished":
+        fields["tuple"] = {**manifests.completion(), "assignment": assignment, "epoch": epoch}
+    else:
+        fields["epoch"] = epoch
+        if kind != "position_query":
+            fields["assignment"] = assignment
+    return frames.encode_frame(kind, **fields).decode()
+
+
+def state(ledger: Ledger) -> list:
+    return [rows(ledger, f"SELECT * FROM {table}") for table in STATE]
+
+
+def test_every_worker_frame_that_names_an_epoch_is_listed() -> None:
+    """A frame type added to the protocol with an epoch of its own joins the cases below."""
+    naming_one = {
+        name
+        for name, spec in frames.SPECS.items()
+        if spec.sender != frames.CONTROLLER and name != "hello" and {"epoch", "tuple"} & set(spec.fields)
+    }
+    assert naming_one == set(NAMING_AN_EPOCH)
+
+
+@pytest.mark.parametrize("kind", NAMING_AN_EPOCH)
+async def test_a_frame_at_a_future_epoch_stops_the_controller(controlling, kind: str) -> None:
+    assignment = await one_assignment(controlling)
+    before = state(controlling.ledger)
+
+    assert received(controlling, naming(kind, assignment, epoch=2)) == "stop_evidence"
 
     assert rows(controlling.ledger, "SELECT cause FROM stop") == [("unknown_assignment",)]
-    assert rows(controlling.ledger, "SELECT delivery FROM assignments") == [("sent",)]
+    assert rows(controlling.ledger, "SELECT * FROM holds") == []
+    assert state(controlling.ledger) == before
+
+
+@pytest.mark.parametrize("kind", NAMING_AN_EPOCH)
+async def test_a_future_epoch_is_one_past_the_latest_issued(controlling, kind: str) -> None:
+    older = await one_assignment(controlling)
+    newer = later_epoch(controlling, older)
+
+    for assignment, epoch in ((older, 1), (newer, 2)):  # each at its own
+        assert received(controlling, naming(kind, assignment, epoch)) != "stop_evidence"
+    assert rows(controlling.ledger, "SELECT cause FROM stop") == []
+
+    assert received(controlling, naming(kind, newer, epoch=3)) == "stop_evidence"
+
+
+@pytest.mark.parametrize("kind", NAMING_AN_EPOCH)
+async def test_a_frame_at_a_future_epoch_of_a_held_run_still_stops(controlling, kind: str) -> None:
+    assignment = await one_assignment(controlling)
+    controlling.hold("run-1")
+
+    assert received(controlling, naming(kind, assignment, epoch=2)) == "stop_evidence"
+
+
+async def test_a_future_epoch_of_the_run_a_frame_names_stops_beside_anothers_assignment(controlling) -> None:
+    """run-1 is at epoch 2 and run-2 at 1: a frame that joins run-1's assignment to run-2's epoch 2."""
+    older = await one_assignment(controlling)
+    await controlling.submit("run-2")
+    newer = later_epoch(controlling, older)
+
+    assert received(controlling, naming("live", newer, 2, run="run-2")) == "stop_evidence"
+
+
+@pytest.mark.parametrize("kind", NAMING_AN_EPOCH)
+async def test_a_future_epoch_over_a_real_link_stops_the_controller(world, kind: str) -> None:
+    """Over the real link, from the welcome of a worker the test plays."""
+    _, controller, admin = world
+    await ask(admin, "register", node="node-a", identity="inst-a")
+    await ask(admin, "submit", run="run-1", payload=SCRIPT)
+    async with controller.listening() as url, transport.dial(url) as connection:
+        await transport.send_text(connection, manifests.hello(catalogue=None, generation=None))
+        welcome = codec.decode(await transport.recv_text(connection))
+        assigned = codec.decode(await transport.recv_text(connection))
+        assert (welcome["type"], assigned["type"], assigned["epoch"]) == ("welcome", "assignment", 1)
+
+        message = codec.decode(naming(kind, assigned["assignment"], epoch=2)) | {"link": welcome["link"]}
+        await transport.send_text(connection, codec.canonical_dumps(message).decode())
+        await wait_for_event_async(lambda: stops(controller) or None, what="the stop")
+
+    assert stops(controller) == [("unknown_assignment",)]
+    assert rows(controller.ledger, ASSIGNMENTS) == [(assigned["assignment"], "run-1", 1, "node-a", "sent")]
+
+
+@pytest.mark.parametrize("kind", NAMING_AN_EPOCH)
+async def test_a_frame_that_joins_the_current_assignment_to_an_older_epoch_changes_nothing(
+    controlling, kind: str
+) -> None:
+    older = await one_assignment(controlling)
+    newer = later_epoch(controlling, older)
+    before = state(controlling.ledger)
+
+    received(controlling, naming(kind, newer, epoch=1))
+
+    assert state(controlling.ledger) == before
+    assert rows(controlling.ledger, "SELECT cause FROM stop") == []
 
 
 @pytest.fixture
@@ -226,6 +331,24 @@ def test_a_manifest_entry_at_a_future_epoch_stops_the_controller(seeded) -> None
     manifest_transition.apply_hello(seeded, manifests.hello(entries(2)))
 
     assert rows(seeded, "SELECT cause FROM stop") == [("unknown_assignment",)]
+
+
+def test_a_manifests_tuple_at_a_future_epoch_stops_the_controller(seeded) -> None:
+    ahead = manifests.finished_entry(1, completion={**manifests.completion(1), "epoch": 2})
+
+    manifest_transition.apply_hello(seeded, manifests.hello([ahead, *entries(1)[1:]]))
+
+    assert rows(seeded, "SELECT cause FROM stop") == [("unknown_assignment",)]
+    assert rows(seeded, "SELECT * FROM completion_pending") == rows(seeded, "SELECT * FROM holds") == []
+
+
+@pytest.mark.parametrize(("position", "cause"), [(0, "unknown_assignment"), (1, "watermark_ahead")])
+def test_a_watermark_at_a_future_epoch_stops_the_controller(seeded, position: int, cause: str) -> None:
+    ahead = {"run": "run-1", "epoch": 2, "position": position}
+
+    manifest_transition.apply_hello(seeded, manifests.hello(entries(1), watermarks=[ahead]))
+
+    assert rows(seeded, "SELECT cause FROM stop") == [(cause,)]
 
 
 def test_a_manifest_entry_with_no_epoch_is_refused(seeded) -> None:
@@ -281,7 +404,7 @@ async def test_the_worker_refuses_a_frame_with_no_epoch(working, epoch: object) 
 # ---- epochs: the engine ----------------------------------------------------------------------------
 
 
-def test_the_engine_applies_no_command_of_an_older_or_missing_epoch(tmp_path) -> None:
+def test_the_engine_applies_a_command_of_its_own_epoch_alone(tmp_path) -> None:
     engine = make_engine(tmp_path, epoch=2, assignment="a-2")
     drive(engine)
 
@@ -291,6 +414,7 @@ def test_the_engine_applies_no_command_of_an_older_or_missing_epoch(tmp_path) ->
         return answer(tmp_path, name, epoch=2)
 
     assert command("c-old", 1) == ("refused", "other_epoch")
+    assert command("c-ahead", 3) == ("refused", "other_epoch")
     unnumbered = {"command": "c-none", "assignment": "a-2", "kind": "note", "arguments": "{}"}
     write_record(
         os.path.join(engine_records.inbox_dir(tmp_path, 2), engine_records.command_name("c-none")), unnumbered
