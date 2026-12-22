@@ -923,8 +923,9 @@ and each unacked evidence entry as its id, kind and body) and the entries. `dige
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
 an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
 entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
-lock entry can have. One of kind `history_unavailable` is a report of unavailable history, and one of kind
-`ack_refusal` a refused position.
+lock entry can have. One of kind `history_unavailable` is a report of unavailable history, one of kind
+`ack_refusal` a refused position, and one of kind `stale_epoch_live` a resumed assignment the worker
+refused ("Dispatch and launch resends").
 
 | `entry` | Fields beside it |
 |---|---|
@@ -1008,7 +1009,8 @@ catalogue as it stood before it, in these steps.
    compatibility table, by run and assignment. An entry stamped with another catalogue's id is compared
    with this catalogue's assignment of the same id, run and epoch, if there is one.
 7. **Locks without a record, reports, and command entries.** Each logged `history_unavailable` report
-   holds as "Ingesting events" says, and each logged `ack_refusal` as "Refused positions" says, one naming
+   holds as "Ingesting events" says, each logged `ack_refusal` as "Refused positions" says and each logged
+   `stale_epoch_live` as "Dispatch and launch resends" says, one naming
    an unknown assignment or a future epoch having stopped the controller at step 4. Each lock-only entry and each logged lock observation
    (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
    these that fits:
@@ -1158,6 +1160,27 @@ lost: a `resend` for each of the installation's assignments that its manifest re
 each one still `sent` that the manifest lacks, provided it is assignable now: its run's latest epoch, not
 held, no stop and no verdict (`resend_only_if_assignable`), and no abort bound (`abort_bars_launch`).
 Authority already delivered is not recalled.
+
+**Renewal check.** The controller's proof that the earlier epoch ended is not enough for the next one:
+another process may take the run's lock after the send. So on the first delivery and on every resend of a
+resumed assignment (an epoch past the first) that the worker has not recorded, or has `pending`, and of
+which the launcher holds nothing (`none`), the worker checks the predecessor before it writes or keeps any
+authority (`worker_refuses_live_predecessor`). Authority it held for the assignment is dropped first. Then
+all of these must hold:
+
+| `case` when it does not | What must hold |
+|---|---|
+| `record` | the worker's record of the epoch before is `finished` or `never_started` |
+| `launcher` | the launcher reads that assignment `exited`, `cancelled` or `refused` |
+| `lock` | the run's lock is free |
+
+If one does not, nothing is written, no `accepted` is sent and nothing is started. The worker logs one
+`stale_epoch_live` evidence entry, its body the run, epoch, assignment and case, and sends it as an
+`evidence` frame; every `hello` carries it until it is acknowledged. The controller holds the run
+`stale_epoch_live`, from the frame or from the manifest; a report that does not fit its assignment holds or
+stops as a `history_unavailable` one does ("Ingesting events"). A launcher that cannot be read gives no
+authority either: the link ends, and the next welcome resends. An assignment the launcher already has is
+not checked and is granted nothing.
 
 ### Commands
 
@@ -1390,6 +1413,7 @@ Each leaves the run without a verdict or a further position, and other runs proc
 | 21 | a second, different tuple; a tuple below the committed position or the highest buffered seq | `completion_conflict`, with `completion_unproven` when the launcher contradicts it |
 | 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause | `completion_unproven`; nothing settles |
 | 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
+| 25 | a previous epoch's record reading `live`, or a worker refusing a resumed assignment whose predecessor it cannot show over | `stale_epoch_live` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
 
 ### Resume refusals

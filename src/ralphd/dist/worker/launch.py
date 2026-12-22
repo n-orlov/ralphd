@@ -5,7 +5,8 @@ is kept in memory only: a restarted worker has none, and starts no ``pending`` r
 [``no_start_without_frame``]. `Launches.grant` records it, and `Launches.run` asks the launcher to
 start each granted ``pending`` record, again after a backoff for as long as the launcher has not
 taken the request. A start is idempotent, so a lost reply is asked again. A record of an older epoch
-than another of its run is never started [``epoch_check``].
+than another of its run is never started [``epoch_check``]. A frame of a resumed assignment
+takes the authority back until its predecessor is checked (``ralphd.dist.worker.session``).
 """
 
 from __future__ import annotations
@@ -51,6 +52,10 @@ class Launches:
         self._authority.add(assignment)
         self._taken.discard(assignment)
         self._wake.set()
+
+    def revoke(self, assignment: str) -> None:
+        """Give up launch authority for `assignment`, until a frame grants it again."""
+        self._authority.discard(assignment)
 
     async def run(self) -> None:
         """Start what there is authority to start, at once and at each grant, until cancelled."""

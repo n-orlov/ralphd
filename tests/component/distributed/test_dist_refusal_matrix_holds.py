@@ -28,6 +28,11 @@ run root answers it, brought into each case it calls ambiguous or cannot read, i
 behind stand-in processes. For row 27 the worker's record is its own and the launcher's reading of it
 is written by the test.
 
+Row 25: a previous epoch's record reading `live` again in a `hello`, and a worker refusing a resumed
+assignment whose predecessor it cannot show over (PRD P.4 renewal check): its own record of it, the
+launcher's reading of it, or a process that took the run's lock after the frame was sent. The worker's
+launcher is a real one.
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -1479,3 +1484,101 @@ async def test_hold_execution_mismatch(wire, record: str, state: str, lock: str)
     row = 11 if (record, state, lock) in NEVER_STARTED_LIVE else 14
     assert codec.decode(found["execution_mismatch"])["row"] == row
     assert (wire.rows(PENDING), wire.rows(VERDICTS), wire.committed()) == completed_before
+
+
+async def resumed(rig: Launching) -> tuple[str, str]:
+    """run-1's first engine dead and its `failed` verdict committed, then the run resumed: the second
+    epoch's assignment id, and its frame taken off the wire before the worker has it."""
+    wire = rig.wire
+    wire.reads_launcher = True
+    child = await rig.live()
+    child.die()
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
+    reply_ = await wire.controlling.admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+    assert reply_["epoch"] == 2
+    [frame] = wire.take_down()
+    return reply_["assignment"], frame
+
+
+def asked_to_start(wire: Wire) -> list[str]:
+    """The assignments this link's worker asks its launcher to start, from now on."""
+    made: list[str] = []
+    launches = wire.session.launches
+    real = launches.request
+
+    async def request(message: dict) -> dict:
+        if message["verb"] == "start":
+            made.append(message["assignment"])
+        return await real(message)
+
+    launches.request = request
+    return made
+
+
+async def refuses_the_resume(
+    rig: Launching, assignment: str, frame: str, case: str, *, accepted: bool = False
+) -> None:
+    """Give the worker the second epoch's `frame`: no `accepted`, no start, and the run held
+    `stale_epoch_live` alone on the worker's report. The delivery stays `sent`, unless an earlier
+    link's `hello` showed it `accepted`."""
+    wire = rig.wire
+    started = asked_to_start(wire)
+
+    await wire.give_down(frame)
+    sent = [decoded(message) for message in wire.up]
+    assert await wire.session.launches.start_pending()
+    await wire.pump()
+
+    assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == []
+    [report] = [one for one in sent if "number" in one]  # no `accepted`
+    assert (report["type"], report["kind"]) == ("evidence", "stale_epoch_live")
+    assert report["body"] == {"run": "run-1", "epoch": 2, "assignment": assignment, "case": case}
+    assert started == [] and len(rig.node.spawned) == 1
+    assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
+    assert wire.rows(f"SELECT delivery FROM assignments WHERE assignment_id = '{assignment}'") == [("accepted" if accepted else "sent",)]
+    assert seam.hits()["worker_refuses_live_predecessor"] > 0
+
+
+def records_dir(wire: Wire) -> Path:
+    return Path(wire.records.state_dir, "assignments")
+
+
+@pytest.mark.parametrize("name", ["record_reading_live", "record", "launcher", "lock"])
+async def test_hold_stale_epoch_live(wire, launching, locks, name: str) -> None:
+    await launching.live()
+    [first] = records_dir(wire).glob("*.json")
+    running = first.read_bytes()
+    launching.node.spawned[-1].die()
+    wire.reads_launcher = True
+    wire.session.read_launcher = launching.query
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows(VERDICTS) == [("run-1", "failed", 0)] and wire.rows(HOLDS) == []
+    resumed_ = await wire.controlling.admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+    second, [frame] = resumed_["assignment"], wire.take_down()
+
+    if name == "record_reading_live":  # the worker's side is not asked: its next `hello` says it
+        first.write_bytes(running)
+        wire.records = WorkerRecords(wire.records.state_dir)
+        await wire.connect()
+        await wire.pump()
+        assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == []
+        assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
+        return
+    if name == "record":
+        first.write_bytes(running)
+        await refuses_the_resume(launching, second, frame, "record")
+    elif name == "launcher":
+        read = wire.session.read_launcher
+
+        async def unended(run: str, assignment: str) -> dict:
+            return reply("ambiguous") if assignment != second else await read(run, assignment)
+
+        wire.session.read_launcher = unended
+        await refuses_the_resume(launching, second, frame, "launcher")
+    else:
+        locks.foreign("run-1")
+        await refuses_the_resume(launching, second, frame, "lock")
+    assert wire.records.assignment(second) is None

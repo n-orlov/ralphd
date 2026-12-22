@@ -121,6 +121,10 @@ _OBSERVATION: dict[str, Field] = {"run": STR, "lock": LOCK}
 # assignment and the case the worker met
 HISTORY_KIND = "history_unavailable"
 _HISTORY: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR, "case": STR}
+# the evidence kind of a resumed assignment refused for its predecessor (P.4 renewal check), the hold
+# cause it raises: its body names the refused assignment and what the worker found
+PREDECESSOR_KIND = "stale_epoch_live"
+_PREDECESSOR: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR, "case": STR}
 # the evidence kind of a position the worker refused (P.10): its body names the run, the epoch, the
 # position it was given and why it could not be one of the worker's
 ACK_REFUSAL_KIND = "ack_refusal"
@@ -156,6 +160,11 @@ def decode_history(body: Any) -> dict[str, Any]:
     return object_of(_HISTORY).check(body)
 
 
+def decode_predecessor(body: Any) -> dict[str, Any]:
+    """The body of a `PREDECESSOR_KIND` evidence entry, a manifest's or an `evidence` frame's."""
+    return object_of(_PREDECESSOR).check(body)
+
+
 def decode_ack_refusal(body: Any) -> dict[str, Any]:
     """The body of an `ACK_REFUSAL_KIND` evidence entry, a manifest's or an `evidence` frame's."""
     return object_of(_ACK_REFUSAL).check(body)
@@ -170,6 +179,8 @@ def _evidence(value: Any) -> dict[str, Any]:
         logged = {**logged, "body": body}
     elif logged["kind"] == HISTORY_KIND:
         logged = {**logged, "body": decode_history(logged["body"])}
+    elif logged["kind"] == PREDECESSOR_KIND:
+        logged = {**logged, "body": decode_predecessor(logged["body"])}
     elif logged["kind"] == ACK_REFUSAL_KIND:
         logged = {**logged, "body": decode_ack_refusal(logged["body"])}
     elif logged["kind"] == BINDING_REFUSAL_KIND:

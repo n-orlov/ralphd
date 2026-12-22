@@ -43,6 +43,7 @@ from ralphd.dist.protocol.manifest import (
     ACK_REFUSAL_KIND,
     BINDING_REFUSAL_KIND,
     HISTORY_KIND,
+    PREDECESSOR_KIND,
     decode_manifest,
     digest_verifies,
     entry_commands,
@@ -218,7 +219,7 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
             body = logged["body"]
             if body["epoch"] > highest_epoch(view, body["run"]):
                 stop("unknown_assignment", run=body["run"], epoch=body["epoch"])
-        elif logged["kind"] == HISTORY_KIND and manifest["catalogue"] == ours:
+        elif logged["kind"] in (HISTORY_KIND, PREDECESSOR_KIND) and manifest["catalogue"] == ours:
             body = logged["body"]
             known = _assignment(view, body["assignment"])
             if (

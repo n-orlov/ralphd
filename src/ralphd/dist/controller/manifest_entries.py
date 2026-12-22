@@ -8,7 +8,7 @@
    entry, whoever's it is, goes through P.8's table (``ralphd.dist.controller.compat``), by run and
    assignment.
 7. **lock-only entries and logged lock observations**, logged reports of unavailable history
-   (`history_holds`), and what the command entries say of
+   (`history_holds`) and of a refused resume (`predecessor_holds`), and what the command entries say of
    themselves: an orphan of a known binding, an unreadable entry.
 8. **missing records**: an accepted, unsettled assignment of the reporting installation
    [``missing_check_own_only``] with no entry.
@@ -40,6 +40,7 @@ from ralphd.dist.protocol.manifest import (
     COMPLETE_STATES,
     HISTORY_KIND,
     OBSERVATION_KIND,
+    PREDECESSOR_KIND,
     entry_commands,
 )
 
@@ -77,20 +78,32 @@ def _has_pending(view: View, assignment: str) -> bool:
     return view.one("SELECT 1 FROM completion_pending WHERE assignment_id = ?", (assignment,)) is not None
 
 
-def history_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
-    """What a report of unavailable history (P.10), decoded, holds: its assignment's run
-    `history_unavailable`, unless the report does not fit the assignment. One naming an assignment
-    the catalogue lacks is stop evidence, judged apart."""
+def _report_holds(
+    view: View, node: str, installation: str, body: Mapping[str, Any], cause: str
+) -> list[HoldCause]:
+    """What a report about one assignment holds: its run `cause`, unless the report does not fit the
+    assignment. One naming an assignment the catalogue lacks is stop evidence, judged apart."""
     known = _assignment(view, body["assignment"])
     if known is None:
         return []
-    cause = "history_unavailable"
     if known.installation != installation and seam.enabled("owned_by_reporter"):
         cause = "conflicting_copy"
     elif (known.run, known.epoch) != (body["run"], body["epoch"]):
         cause = "execution_mismatch"
     evidence = {"node": node, "assignment": body["assignment"], "case": body["case"]}
     return [HoldCause(known.run, cause, evidence, installation)]
+
+
+def history_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
+    """What a report of unavailable history (P.10), decoded, holds: its assignment's run
+    `history_unavailable`."""
+    return _report_holds(view, node, installation, body, "history_unavailable")
+
+
+def predecessor_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
+    """What a worker's refusal of a resumed assignment (P.4), decoded, holds: its run
+    `stale_epoch_live`."""
+    return _report_holds(view, node, installation, body, "stale_epoch_live")
 
 
 def ack_refusal_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
@@ -250,7 +263,11 @@ class _Entries:
                 self.judge_holder(logged["body"]["run"], logged["body"]["lock"])
 
     def judge_reports(self) -> None:
-        judges = {HISTORY_KIND: history_holds, ACK_REFUSAL_KIND: ack_refusal_holds}
+        judges = {
+            HISTORY_KIND: history_holds,
+            PREDECESSOR_KIND: predecessor_holds,
+            ACK_REFUSAL_KIND: ack_refusal_holds,
+        }
         for logged in self.manifest["evidence"]:
             if logged["kind"] in judges:
                 judge = judges[logged["kind"]]

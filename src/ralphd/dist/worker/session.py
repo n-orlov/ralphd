@@ -11,7 +11,17 @@ buffered past them are sent.
 The controller's numbered frames are applied in number order (``ralphd.dist.protocol.ordering``) and
 each is acknowledged by a link ack. An `assignment` or `resend` is handled in this order: the
 ``pending`` record, durable; ``accepted``; launch authority, and with it the launcher's start
-(``ralphd.dist.worker.launch``). A `command` or `lookup` goes to the process's
+(``ralphd.dist.worker.launch``).
+
+One of a resumed assignment (an epoch past the first) that is ``pending`` or not yet recorded, and of
+which the launcher holds nothing, is checked before any of that, on its first delivery and on every
+resend [``worker_refuses_live_predecessor``]: the record of the epoch before is ``finished`` or
+``never_started``, the launcher reads that one ended and the run's lock is free. If not, nothing is
+written, accepted or granted, and authority this process held for it is gone; the refusal is logged as
+evidence of kind ``stale_epoch_live``, which holds the run. One the launcher already has is not
+checked, and is granted nothing. A launcher that cannot be read ends the link.
+
+A `command` or `lookup` goes to the process's
 ``ralphd.dist.worker.commands``: what it can answer at once is sent as a `result` before the frame's
 link ack, and an execution's answer is sent by `Session.result` when it comes. An `evidence_ack` is
 acknowledged and let go.
@@ -63,10 +73,12 @@ from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import HistoryUnavailable
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherMismatch
-from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
+from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords, superseded
 
 # W: the most event frames a link carries unacknowledged
 EVENT_WINDOW = 32
+# the launcher states under which an assignment's engine is over for good
+_ENDED: tuple[str, ...] = ("exited", "cancelled", "refused")
 
 # `read_event(record)`: the content of one buffered event, or `HistoryUnavailable`
 ReadEvent = Callable[[Mapping[str, Any]], Any]
@@ -441,14 +453,17 @@ class Session:
         await self.store.see_generation(generation)
         if not seam.enabled("ack_refusal_reported"):
             return
-        kind = manifest.ACK_REFUSAL_KIND
         body = {"run": run, "epoch": epoch, "position": position, "case": case}
-        # the same position may be given again, by every position query or welcome: one entry for it
+        self._refused.append(await self._log_once(manifest.ACK_REFUSAL_KIND, body))
+
+    async def _log_once(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """The durable evidence entry of a refusal. The same one may come again, by every position
+        query, welcome or resend: one entry for it."""
         logged = [one["id"] for one in self.store.evidence() if one["kind"] == kind and one["body"] == body]
         if logged and self.store.evidence_owed():
             await self.store.settle_evidence()
         found = logged[0] if logged else await self.store.log_evidence(kind, body)
-        self._refused.append({"id": found, "kind": kind, "body": body})
+        return {"id": found, "kind": kind, "body": body}
 
     async def _report_refused(self) -> None:
         while self._refused:
@@ -461,6 +476,49 @@ class Session:
             raise Unacceptable(f"assignment {frame['assignment']} is of another catalogue")
         if manifest.record_digest(frame["payload"].encode("utf-8"), frame["sha256"]) != frame["sha256"]:
             raise Unacceptable(f"the payload of assignment {frame['assignment']} does not match its digest")
+        launchable = True
+        if frame["epoch"] > 1 and seam.enabled("worker_refuses_live_predecessor"):
+            self.launches.revoke(frame["assignment"])  # none is kept that this frame does not give
+            launchable, unproven = await self._predecessor(frame)
+            if unproven is not None:
+                await self.store.see_generation(frame["generation"])
+                body = {name: frame[name] for name in ("run", "epoch", "assignment")}
+                await self.report(await self._log_once(manifest.PREDECESSOR_KIND, {**body, "case": unproven}))
+                return
         await self.store.accept(frame.fields)
         await self._send_numbered("accepted", **{name: frame[name] for name in ("run", "epoch", "assignment")})
-        self.launches.grant(frame["assignment"])
+        if launchable:
+            self.launches.grant(frame["assignment"])
+
+    async def _predecessor(self, frame: frames.Frame) -> tuple[bool, str | None]:
+        """Whether a resumed assignment is still to be launched and, when it is, what does not show
+        its predecessor over: its `record`, its `launcher` state or the run's `lock` (P.4)."""
+        run, epoch, assignment = frame["run"], frame["epoch"], frame["assignment"]
+        held = self.store.assignment(assignment)
+        if held is not None and held["state"] != "pending":
+            return False, None
+        records = self.store.assignments()
+        if superseded(frame.fields, records):
+            return False, None  # which `accept` refuses
+        before = next((one for one in records if (one["run"], one["epoch"]) == (run, epoch - 1)), None)
+        # read first: were this assignment's engine the holder seen here, the next reading would say so
+        theirs = None if before is None else await self._reading(run, before["assignment"])
+        mine = await self._reading(run, assignment)
+        if mine["state"] != "none":
+            return False, None
+        if theirs is None or before["state"] not in manifest.COMPLETE_STATES:
+            return True, "record"
+        if theirs["state"] not in _ENDED:
+            return True, "launcher"
+        if "held" in (theirs["lock"], mine["lock"]):
+            return True, "lock"
+        return True, None
+
+    async def _reading(self, run: str, assignment: str) -> Mapping[str, Any]:
+        """The launcher's reading of one assignment; what cannot be read gives no authority."""
+        if self.read_launcher is None:
+            raise Unacceptable(f"no launcher to check the predecessor of run {run!r} with")
+        try:
+            return launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
+        except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
+            raise Unacceptable(f"the predecessor of run {run!r} cannot be checked: {exc}") from None

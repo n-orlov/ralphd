@@ -46,7 +46,7 @@ from ralphd.dist import admin
 from ralphd.dist.controller import classification, compat, completion, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
-from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds
+from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds, predecessor_holds
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, held_causes, stop_causes
 from ralphd.dist.protocol import codec, equality, frames, manifest, seam
 
@@ -299,6 +299,7 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
 # the reports an `evidence` frame may carry: how each body is read and what it holds
 _REPORTS = {
     manifest.HISTORY_KIND: (manifest.decode_history, history_holds),
+    manifest.PREDECESSOR_KIND: (manifest.decode_predecessor, predecessor_holds),
     manifest.ACK_REFUSAL_KIND: (manifest.decode_ack_refusal, ack_refusal_holds),
 }
 

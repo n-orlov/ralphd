@@ -4,6 +4,11 @@ A resume needs the current epoch's committed ``failed`` or ``aborted`` verdict, 
 run's pinned node connected with its pinned installation, and neither a hold nor the stop. The
 controller and the worker are the real ones on a hand-moved link (``test_dist_links.Wire``), and each
 verdict is the one a fake engine's own exit brings. A refused resume commits nothing.
+
+A resume the controller admitted is checked again by the worker (the renewal check), on each delivery
+of the next epoch's assignment. Those cases run a real launcher on the worker's run root
+(``test_dist_refusal_matrix_holds.Launching``), and the run's lock is taken by another process after the
+controller sent the frame.
 """
 
 from __future__ import annotations
@@ -14,9 +19,21 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import delivery
-from ralphd.dist.protocol import codec, seam
-from tests.component.distributed.test_dist_links import Wire, assigned
+from ralphd.dist.controller import delivery, links
+from ralphd.dist.protocol import codec, manifest, seam
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.session import Unacceptable
+from tests.component.distributed.test_dist_links import Connection, Wire, assigned, decoded
+from tests.component.distributed.test_dist_refusal_matrix_holds import (  # noqa: F401  (fixtures too)
+    HOLDS,
+    Launching,
+    Locks,
+    asked_to_start,
+    launching,
+    locks,
+    refuses_the_resume,
+    resumed,
+)
 
 pytestmark = pytest.mark.component
 
@@ -162,3 +179,113 @@ async def test_resume_of_another_jobs_run_is_refused(wire, planted: str) -> None
     assert seam.hits()["owner_check"] > 0
     with seam.disabled("owner_check"):
         assert (await resume(wire))["ok"]
+
+
+# ---- the renewal check ------------------------------------------------------------------------------
+
+# the deliveries of a resumed assignment the worker checks
+DELIVERIES = ("first_delivery", "after_a_cut", "to_a_restarted_worker")
+
+
+async def resent(rig: Launching, frame: str, *, restarted: bool) -> str:
+    """`frame` delivered and its link cut before anything was started, then the next link's welcome:
+    its `resend`, not yet delivered. The same worker keeps the authority it had; a `restarted` one has
+    none."""
+    wire = rig.wire
+    await wire.give_down(frame)
+    wire.take_up()  # `accepted` goes with the link
+    kept = wire.session.launches
+    if restarted:
+        wire.records = WorkerRecords(wire.records.state_dir)
+    await wire.connect()
+    if not restarted:
+        wire.session.launches = kept
+    welcome, resend = wire.take_down()
+    await wire.give_down(welcome)
+    for message in wire.take_up():
+        wire.give_up(message)
+    assert decoded(resend)["type"] == "resend" and wire.rows(HOLDS) == []
+    return resend
+
+
+async def lock_taken_after_send(rig: Launching, held: Locks, delivery: str) -> None:
+    """A resumed run whose lock another process takes once the frame of `delivery` is sent: the worker
+    grants nothing, asks for no start and reports the run `stale_epoch_live`."""
+    wire = rig.wire
+    second, frame = await resumed(rig)
+    if delivery != "first_delivery":
+        frame = await resent(rig, frame, restarted=delivery == "to_a_restarted_worker")
+
+    held.foreign("run-1")
+    await refuses_the_resume(rig, second, frame, "lock", accepted=delivery != "first_delivery")
+
+    record = wire.records.assignment(second)
+    assert record is None if delivery == "first_delivery" else record["state"] == "pending"
+
+
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_resume_refused_when_lock_taken_after_send(wire, launching, locks, delivery: str) -> None:
+    await lock_taken_after_send(launching, locks, delivery)
+
+
+async def test_a_refusal_lost_with_its_link_is_said_again_by_the_next_hello(wire, launching, locks) -> None:
+    second, frame = await resumed(launching)
+    locks.foreign("run-1")
+    await wire.give_down(frame)
+    wire.take_up()  # the report goes with the link
+    assert wire.rows(HOLDS) == []
+
+    await wire.connect()
+
+    # the holder the scan now sees beside the settled record may hold the run besides
+    assert ("run-1", "stale_epoch_live") in wire.rows(HOLDS)
+    assert [message for message in wire.take_down() if decoded(message)["type"] != "welcome"] == []
+
+
+async def test_a_launcher_that_cannot_be_read_ends_the_link_and_gives_nothing(wire, launching) -> None:
+    second, frame = await resumed(launching)
+
+    async def gone(run: str, assignment: str) -> dict:
+        raise OSError("the launcher is gone")
+
+    wire.session.read_launcher = gone
+    started = asked_to_start(wire)
+
+    with pytest.raises(Unacceptable, match="cannot be checked"):
+        await wire.give_down(frame)
+
+    assert wire.take_up() == [] and wire.records.assignment(second) is None
+    assert await wire.session.launches.start_pending() and started == []
+    assert wire.records.evidence() == [] and wire.rows(HOLDS) == []
+
+
+async def test_a_refusal_of_an_assignment_the_catalogue_lacks_stops_the_controller(wire) -> None:
+    await settled(wire)
+    body = {"run": "run-1", "epoch": 2, "assignment": "as-9", "case": "lock"}
+    await wire.records.log_evidence(manifest.PREDECESSOR_KIND, body)
+
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, await wire.hello(), Connection())
+
+    assert admission.outcome == "stopped"
+    assert wire.rows("SELECT cause FROM stop") == [("unknown_assignment",)]
+
+
+async def test_a_resend_about_a_running_engine_is_not_checked(wire, launching) -> None:
+    second, frame = await resumed(launching)
+    await wire.give_down(frame)
+    wire.take_up()  # `accepted` is lost, and the record stays `pending` while its engine runs
+    await launching.ask_to_start()
+    assert launching.node.spawned[-1].engine.start()
+    await wire.connect()
+    started = asked_to_start(wire)
+    down = wire.take_down()
+    assert [decoded(message)["type"] for message in down] == ["welcome", "resend"]
+
+    for message in down:
+        await wire.give_down(message)
+
+    assert "accepted" in [decoded(message)["type"] for message in wire.up]
+    assert await wire.session.launches.start_pending() and started == []  # nothing is granted either
+    await wire.pump()
+    assert wire.rows(HOLDS) == [] and wire.records.evidence() == []
+    assert wire.records.assignment(second)["state"] == "pending" and len(launching.node.spawned) == 2

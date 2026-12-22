@@ -396,7 +396,8 @@ def test_a_manifest_entry_with_no_epoch_is_refused(seeded) -> None:
 
 async def test_the_worker_refuses_an_assignment_of_an_older_epoch(working) -> None:
     await working.welcomed()
-    await working.session.handle(working.frame(epoch=2, assignment="a-2"))
+    with seam.disabled("worker_refuses_live_predecessor"):  # no epoch before it, and no launcher
+        await working.session.handle(working.frame(epoch=2, assignment="a-2"))
     older = working.frame(number=2)
 
     with pytest.raises(Unacceptable, match="older epoch"):
@@ -413,7 +414,8 @@ async def test_the_worker_refuses_an_assignment_of_an_older_epoch(working) -> No
 async def test_the_worker_starts_no_assignment_a_later_epoch_has_superseded(working) -> None:
     await working.welcomed()
     await working.session.handle(working.frame())
-    await working.session.handle(working.frame(number=2, epoch=2, assignment="a-2"))
+    with seam.disabled("worker_refuses_live_predecessor"):  # epoch 1 is not over, and no launcher
+        await working.session.handle(working.frame(number=2, epoch=2, assignment="a-2"))
 
     assert await working.launches.start_pending()
 

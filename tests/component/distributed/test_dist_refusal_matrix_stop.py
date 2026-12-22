@@ -25,7 +25,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import links
-from ralphd.dist.protocol import codec, equality, manifest
+from ralphd.dist.protocol import codec, equality, manifest, seam
 from ralphd.dist.worker.records import WorkerRecords
 from tests.component.distributed.test_dist_links import (
     Answering,
@@ -142,7 +142,8 @@ def differences(wire: Wire, entry: dict) -> list[str]:
 async def test_stop_on_unknown_assignment(wire, name: str) -> None:
     altered, field = UNKNOWN_ASSIGNMENTS[name]
     await wire.submit("run-1")
-    await given(wire, {"assignment": altered})
+    with seam.disabled("worker_refuses_live_predecessor"):  # a worker that records a resume it cannot check
+        await given(wire, {"assignment": altered})
     hello = await wire.hello()
     [entry] = decoded(hello)["entries"]
     assert entry[field] == altered[field]
