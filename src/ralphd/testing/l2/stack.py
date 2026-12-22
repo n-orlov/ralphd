@@ -590,7 +590,7 @@ DIST_MEM = {"dist-controller": "1g", "dist-worker": "1g", "cli": "512m"}
 DEFAULT_MEM = "512m"
 SCENARIO_DEADLINE_S = 100.0      # inside the suite's per-test timeout
 TEARDOWN_RESERVE_S = 30.0
-TEARDOWN_FLOOR_S = 10.0          # a teardown command still gets this once the deadline has passed
+TEARDOWN_FLOOR_S = 10.0          # the least a whole teardown gets, after a body that overran
 
 
 class _Bounded(Docker):
@@ -620,9 +620,12 @@ class DistStack(Stack):
     Every container, network and volume carries ``Stack.labels``' full set and is recorded. Every
     mount is a volume made here, the ones an image declares included. ``deadline`` bounds the whole
     scenario and its last ``reserve`` seconds are kept for teardown: each docker command in the body
-    is cut to what is left before the reserve. Teardown removes by recorded id, then by label, and an
-    object it cannot remove (or cannot prove gone) raises ``CleanupError``, chained onto the failure
-    that was already under way.
+    is cut to what is left before the reserve. Teardown as a whole ends by the deadline, however slow
+    the daemon is: each of its commands may use at most half of the time teardown has left, so a hung
+    one leaves the later ones theirs. (A body that ran on past its own bound without docker leaves
+    teardown ``TEARDOWN_FLOOR_S`` in all, not per command.) Teardown removes by recorded id, then by
+    label, and an object it cannot remove (or cannot prove gone) in that time raises ``CleanupError``,
+    chained onto the failure that was already under way.
     """
 
     roles: dict[str, str] = field(default_factory=lambda: dict(DIST_ROLES))
@@ -640,7 +643,7 @@ class DistStack(Stack):
                              f"the scenario deadline ({self.deadline:g}s)")
         self.endpoint = self.placement.endpoint_name("controller")
         self._ends = self.clock() + self.deadline
-        self._closing = False
+        self._teardown_ends: float | None = None       # set once teardown begins
         self._helpers = 0
 
     # ---- the deadline -------------------------------------------------------------------
@@ -649,8 +652,11 @@ class DistStack(Stack):
         return max(0.0, self._ends - self.reserve - self.clock())
 
     def _cap(self, timeout: float) -> float:
-        if self._closing:
-            return min(timeout, max(TEARDOWN_FLOOR_S, self._ends - self.clock()))
+        if self._teardown_ends is not None:
+            left = self._teardown_ends - self.clock()
+            if left <= 0:
+                raise DockerTimeout("not run: the time for teardown has passed")
+            return min(timeout, left / 2)
         left = self.remaining()
         if left <= 0:
             raise StackTimeout(f"the scenario deadline ({self.deadline:g}s, {self.reserve:g}s of "
@@ -782,11 +788,11 @@ class DistStack(Stack):
                     f"list: {down['unverified']}; errors: {down['errors']}") from failure
 
     def down(self) -> dict:
-        """Remove by recorded id, then by label, one object at a time so that one command that
-        fails or times out does not keep the rest. ``left`` is what still carries the label,
-        ``unverified`` the endpoints that would not say."""
-        self._closing = True
+        """Remove by recorded id, then by label, one command per kind (docker goes on past an id it
+        cannot remove). A command that fails or times out does not keep the later ones from running.
+        ``left`` is what still carries the label, ``unverified`` the endpoints that would not say."""
         t0 = self.clock()
+        self._teardown_ends = max(self._ends, t0 + TEARDOWN_FLOOR_S)
         errors: list[str] = []
 
         def attempted(call: Callable, *args):
@@ -797,9 +803,9 @@ class DistStack(Stack):
                 return None
 
         for kind in KINDS:              # containers first: what they use cannot go before them
-            for ep, made, oid in self.objects:
-                if f"{made}s" == kind:
-                    attempted(remove_ids, self.d(ep), kind, [oid])
+            for ep in dict.fromkeys(ep for ep, _, _ in self.objects):
+                attempted(remove_ids, self.d(ep), kind, [
+                    oid for at, made, oid in self.objects if (at, f"{made}s") == (ep, kind)])
         self.objects.clear()
         left: dict[str, dict] = {}
         unverified: list[str] = []
@@ -807,8 +813,8 @@ class DistStack(Stack):
             d = self.d(ep)
             found = attempted(list_labelled, d, self.attempt)
             if found != []:             # something is left, or the listing failed: ask again
-                for f in found or []:
-                    attempted(remove_ids, d, f.kind, [f.id])
+                for kind in KINDS:
+                    attempted(remove_ids, d, kind, [f.id for f in found or [] if f.kind == kind])
                 found = attempted(list_labelled, d, self.attempt)
             if found is None:
                 unverified.append(f"endpoint:{ep}")

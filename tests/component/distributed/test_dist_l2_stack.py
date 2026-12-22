@@ -170,7 +170,7 @@ def test_teardown_removes_by_recorded_id_first_and_then_what_only_the_label_find
         mark = len(rig.daemon.log)
     after = [a for _, a in rig.daemon.log[mark:]]
     listing = next(i for i, a in enumerate(after) if "--filter" in a)
-    assert [a[-1] for a in after[:listing] if a[0] == "rm"] == recorded
+    assert [a[3:] for a in after[:listing] if a[0] == "rm"] == [recorded]
     assert ["rm", "-f", "-v", "unrecorded"] in after[listing:]
     assert rig.daemon.objects() == []
     for args in after:
@@ -191,6 +191,69 @@ def test_one_removal_that_times_out_does_not_keep_the_rest(rig):
 
         rig.daemon.fail.append(hang_once)
     assert rig.daemon.objects() == []          # the label sweep took what the id pass could not
+
+
+def _takes(rig, seconds: float):
+    """From now on every docker command needs ``seconds``: one bounded below that is killed at its
+    bound and does nothing."""
+    def slow(host, args):
+        bound = rig.daemon.timeouts[-1][1]
+        rig.clock.now += min(seconds, bound)
+        if seconds > bound:
+            raise DockerTimeout(f"timed out after {bound:g}s")
+
+    rig.daemon.fail.append(slow)
+
+
+@pytest.mark.parametrize(("seconds", "clean"), [(4, True), (9.5, False), (600, False)],
+                         ids=["slow", "too-slow", "hung"])
+def test_the_whole_teardown_ends_by_the_scenario_deadline_however_slow_docker_is(
+        rig, seconds, clean):
+    began = rig.clock.now
+    timeout = l2.StackTimeout("the body ran into its bound")
+    with pytest.raises(l2.StackTimeout if clean else l2.CleanupError) as err, \
+            rig.up(deadline=100, reserve=30) as stack:
+        run_all(stack)
+        rig.clock.now = began + 70              # all the body may use
+        _takes(rig, seconds)
+        raise timeout
+    assert rig.clock.now <= began + 100
+    if clean:
+        assert err.value is timeout
+        assert rig.daemon.objects() == []
+    else:
+        assert err.value.__cause__ is timeout
+        assert "endpoint:local" in str(err.value), "what could not be listed is not named"
+
+
+def test_a_hung_removal_leaves_the_rest_of_teardown_its_time(rig):
+    """The hung command ran to its bound, and every later one still ran, inside the deadline."""
+    began = rig.clock.now
+    with rig.up(deadline=100, reserve=30) as stack:
+        run_all(stack)
+        rig.clock.now = began + 70
+
+        def hang_once(host, args):
+            if args[0] == "rm":
+                rig.daemon.fail.remove(hang_once)
+                rig.clock.now += rig.daemon.timeouts[-1][1]
+                raise DockerTimeout("took too long")
+
+        rig.daemon.fail.append(hang_once)
+    assert began + 70 < rig.clock.now <= began + 100
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize(("seconds", "clean"), [(0, True), (600, False)], ids=["quick", "hung"])
+def test_a_body_that_overran_the_deadline_leaves_teardown_one_short_bound_in_all(
+        rig, seconds, clean):
+    with contextlib.nullcontext() if clean else pytest.raises(l2.CleanupError), rig.up() as stack:
+        run_all(stack)
+        rig.clock.now += 105                    # python's own time: no docker command was cut
+        closing = rig.clock.now
+        _takes(rig, seconds)
+    assert rig.clock.now <= closing + 10
+    assert (rig.daemon.objects() == []) is clean
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["after-success", "beside-a-failure"])
@@ -224,7 +287,7 @@ def test_the_body_is_cut_to_the_deadline_and_teardown_keeps_its_reserve(rig):
         assert "unavailable" in stack.log_tail("controller")
         mark = len(rig.daemon.timeouts)
     bounds = [t for _, t in rig.daemon.timeouts[mark:]]
-    assert bounds and set(bounds) == {25}       # what is left of the reserve
+    assert bounds and set(bounds) == {12.5}     # half of what is left of the reserve
     assert rig.daemon.objects() == []
     with pytest.raises(ValueError), rig.up(deadline=30, reserve=30):
         pass
