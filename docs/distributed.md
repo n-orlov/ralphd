@@ -491,6 +491,27 @@ reply included, until the scenario releases it through a file in the run dir. It
 time in process or as a child process, and keeps a separate append-only record for test oracles: each
 event per epoch, each command it applied with its id, and its start, lock, exit and kill times.
 
+### The observation tap and the oracles
+
+The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:
+each start request, grant, command admission, spawn, send, retransmission, delivery, disposition, link
+acceptance, evidence-log write, run-lock take and release, and each process start and death, every one
+with the stop and holds committed as it was written. The package never imports it and never reads it.
+`ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
+controller death, and gathers the engines' records and marks and the launcher's state and effect
+records. `ralphd.testing.distfake.oracles` judges those and the tap alone, never a worker's buffer or
+memory:
+
+- **J1, one launch.** No assignment is spawned twice and no two engines of a run are on its lock at once;
+  no worker asks for a start without authority delivered since it started; no new assignment or resend is
+  sent for a held run or under the stop. The spawn of an injected copy is counted apart.
+- **J2, one stream.** Each committed history is a prefix of the engine's events, in content and order,
+  within its mark, and all of them where there is a verdict.
+- **J3, commands once.** One answer per command id, admitted only while its assignment may run, a
+  non-abort applied at most once, and each answer one the evidence gives.
+- **J4, epochs.** Epochs run 1, 2, …, each after a `failed` or `aborted` verdict of the one before, and
+  no issued assignment or command binding changes.
+
 ### Installations and provisioning
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
