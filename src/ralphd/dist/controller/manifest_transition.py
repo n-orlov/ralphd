@@ -15,8 +15,8 @@
    catalogue's, logged evidence of a stop cause.
 3. **a failed scan**, after step 2 [``header_before_withdrawal``]: nothing more applies and the node
    is not eligible [``withdraw_on_failed_scan``].
-4. **entry stop evidence**: an assignment or a command binding the catalogue lacks or has
-   differently. Every stop cause of steps 2 and 4 commits together
+4. **entry stop evidence**: an assignment stamped with this catalogue's id, or a command binding,
+   that the catalogue lacks or has differently. Every stop cause of steps 2 and 4 commits together
    [``stop_records_every_cause``], and nothing else.
 5. **the manifest against itself** [``manifest_self_consistent``]: a conflict holds the run.
 
@@ -157,8 +157,9 @@ def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCaus
 
 
 def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause]:
-    """P.7 step 4. An entry is of this catalogue when it is stamped with it, or when the worker that
-    reports it is bound to it; a worker bound to another is `catalogue_mismatch`'s."""
+    """P.7 step 4. An assignment entry is of the catalogue it is stamped with, whichever one the worker
+    is bound to: one stamped with another catalogue's id is no `unknown_assignment` of this one. An
+    orphan command entry has no stamp and is of the worker's bound catalogue."""
     found: list[StopCause] = []
     ours = view.catalogue_id
 
@@ -167,7 +168,7 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
 
     for entry in manifest["entries"]:
         if entry["entry"] == "assignment":
-            if ours in (entry["catalogue"], manifest["catalogue"]):
+            if entry["catalogue"] == ours:
                 known = _assignment(view, entry["assignment"])
                 if known is None or not equality.same_assignment(entry, known):
                     stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"], epoch=entry["epoch"])

@@ -22,8 +22,8 @@ In an assignment entry, `sha256` is the digest recomputed from the record's payl
 assignment), `other` (another identified engine of the run), `other_root` (an engine of another run
 root) or `unidentified`. The three identified readings name their `holder`.
 
-A manifest says each thing once: an entry repeated byte for byte, or a command entry that two
-entries of different assignments (or one entry twice) carry byte for byte, is an envelope failure.
+A manifest says each thing once: an entry, or a command entry anywhere in the manifest, repeated byte
+for byte is an envelope failure, whichever entries carry it and whatever else they differ in.
 A repeat that differs is the manifest contradicting itself, which the controller judges (P.7 step 5).
 """
 
@@ -144,20 +144,17 @@ def entry_commands(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 def _check_repeats(entries: list[Mapping[str, Any]]) -> None:
     seen: set[bytes] = set()
-    carried: dict[bytes, object] = {}  # each command entry's bytes -> the assignment that carried it
+    commands: set[bytes] = set()
     for index, entry in enumerate(entries):
         data = codec.canonical_dumps(entry)
         if data in seen:
             raise CodecError("repeated_entry", f"entry {index}")
         seen.add(data)
-        # duplicate entries of one assignment may carry one command entry: they conflict themselves
-        owner = entry["assignment"] if entry["entry"] == "assignment" else index
-        within: set[bytes] = set()
         for command in entry_commands(entry):
             data = codec.canonical_dumps(command)
-            if data in within or carried.setdefault(data, owner) != owner:
+            if data in commands:
                 raise CodecError("repeated_entry", f"a command entry of entry {index}")
-            within.add(data)
+            commands.add(data)
 
 
 def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:

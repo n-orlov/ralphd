@@ -142,3 +142,25 @@ def test_an_entry_that_does_not_fit_its_kind_is_refused(entry: Any) -> None:
 def test_a_header_that_does_not_fit_is_refused(change: dict[str, Any]) -> None:
     with pytest.raises(CodecError):
         manifest.decode_manifest(hello(**change))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [LOCK, LOCK],
+        [{**ASSIGNMENT, "commands": [COMMAND, COMMAND]}],
+        [ASSIGNMENT, {**ASSIGNMENT, "state": "live", "completion": None}],  # one assignment, two states
+        [ASSIGNMENT, {**ORPHAN, "command": COMMAND}],
+        [ORPHAN, {**ORPHAN, "run": "run-4"}],
+    ],
+)
+def test_a_byte_equal_repeat_is_refused_wherever_it_stands(entries: list[Any]) -> None:
+    for ordered in (entries, entries[::-1]):
+        with pytest.raises(CodecError, match="repeated_entry"):
+            manifest.decode_manifest(hello(entries=ordered))
+
+
+def test_a_command_entry_repeated_with_other_content_is_the_controllers_to_judge() -> None:
+    other = {**COMMAND, "reply": {**COMMAND["reply"], "result": 2}}
+    typed = manifest.decode_manifest(hello(entries=[{**ASSIGNMENT, "commands": [COMMAND, other]}]))
+    assert typed["entries"][0]["commands"] == [COMMAND, other]

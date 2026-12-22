@@ -631,8 +631,8 @@ evidence source; of `done` alone).
 
 An assignment entry's `sha256` is that of the payload bytes the record holds when the manifest is built,
 never the digest the record stores (`payload_digest_check`). A manifest says each thing once: an entry
-repeated byte for byte, or a command entry carried byte for byte twice by one entry or by two entries of
-different assignments, is an envelope failure.
+repeated byte for byte, or a command entry carried twice byte for byte, by one entry or by any two, is an
+envelope failure.
 
 ### Record equality
 
@@ -668,10 +668,11 @@ catalogue as it stood before it, in these steps.
    is `watermark_ahead`; a logged evidence entry whose kind is a stop cause is that cause.
 3. **A failed scan**, after step 2 (`header_before_withdrawal`): the link ends, no entry is read and the
    node is not eligible (`withdraw_on_failed_scan`).
-4. **Entry stop evidence**. An assignment entry that the catalogue lacks or has differently, a future
-   epoch included, is `unknown_assignment`. This covers every entry stamped with this catalogue's id and
-   every entry of a worker bound to it; so does an orphan command entry of such a worker whose assignment
-   the catalogue lacks. A command binding, an orphan entry's included, that the catalogue lacks or has
+4. **Entry stop evidence**. An assignment entry stamped with this catalogue's id that the catalogue lacks
+   or has differently, a future epoch included, is `unknown_assignment`, whichever catalogue the worker is
+   bound to. An entry stamped with another catalogue's id never is. An orphan command entry has no stamp:
+   from a worker bound to this catalogue, one whose assignment the catalogue lacks is
+   `unknown_assignment` too. A command binding, an orphan entry's included, that the catalogue lacks or has
    differently is `unknown_binding`. Every cause of steps 2 and 4 commits in the one stop
    (`stop_records_every_cause`), and nothing else of the manifest does.
 5. **The manifest against itself** (`manifest_self_consistent`), in any entry order. A conflict holds the

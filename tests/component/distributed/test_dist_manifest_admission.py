@@ -125,9 +125,27 @@ def repeated_entry(world) -> str:
     return hello([assignment_entry(1), assignment_entry(1)], attempt=6)
 
 
-def repeated_command(world) -> str:
-    command = command_entry(result=1)
-    return hello([assignment_entry(1, commands=[command]), assignment_entry(2, commands=[command])], attempt=6)
+# who carries one command entry twice, byte for byte: everything else in the manifest differs
+REPEATED = command_entry(result=1)
+COMMAND_REPEATS = {
+    "within_one_entry": [assignment_entry(1, commands=[REPEATED, REPEATED])],
+    "pending_and_finished_entries": [
+        assignment_entry(1, state="pending", commands=[REPEATED]),
+        finished_entry(1, commands=[REPEATED]),
+    ],
+    "two_assignments": [assignment_entry(1, commands=[REPEATED]), assignment_entry(2, commands=[REPEATED])],
+    "record_and_orphan": [
+        assignment_entry(1, commands=[REPEATED]),
+        {"entry": "orphan_command", "run": "run-1", "assignment": "a-1", "command": REPEATED},
+    ],
+    "two_orphans": [
+        {"entry": "orphan_command", "run": run, "assignment": "a-1", "command": REPEATED} for run in ("run-1", "run-2")
+    ],
+}
+
+
+def repeated_command(entries):
+    return lambda world: hello(entries, attempt=6)
 
 
 def stopped(world) -> str:
@@ -147,7 +165,10 @@ REFUSALS = {
     ),
     "untyped_entry": (lambda world: hello([{"entry": "nothing"}], attempt=6), "unreadable", ""),
     "repeated_entry": (repeated_entry, "unreadable", ""),
-    "repeated_command": (repeated_command, "unreadable", ""),
+    **{
+        f"repeated_command_{case}": (repeated_command(entries), "unreadable", "")
+        for case, entries in COMMAND_REPEATS.items()
+    },
     "version": (
         lambda world: hello(attempt=6).replace('"version":1', '"version":9'),
         "refused",
@@ -343,7 +364,6 @@ DIFFERENT = {
     "future_epoch": {"epoch": 2},
     "node": {"node": "node-b"},
     "installation": {"installation": "inst-b"},
-    "catalogue_stamp": {"catalogue": "cat-other"},
     "generation": {"generation": 3},
     "digest": {"sha256": "0" * 64},
 }
@@ -353,6 +373,21 @@ DIFFERENT = {
 def test_an_assignment_the_catalogue_lacks_or_has_differently_stops(world, case):
     assert world.send(hello([assignment_entry(1, **DIFFERENT[case])])).outcome == "stopped"
     assert world.stop == {"unknown_assignment"}
+
+
+@pytest.mark.parametrize("assignment", ["a-1", "a-nowhere"])
+def test_an_entry_stamped_with_another_catalogue_is_no_stop_evidence(world, assignment):
+    foreign = assignment_entry(1, assignment=assignment, catalogue="cat-other")
+    unknown = assignment_entry(2, assignment="a-elsewhere")
+
+    assert world.send(hello([foreign])).outcome == "admitted"
+    assert world.stop == set()
+
+    # beside it, an unknown one with this catalogue's stamp still stops, and is all the stop names
+    assert world.send(hello([foreign, unknown], attempt=2)).outcome == "stopped"
+    assert world.stop == {"unknown_assignment"}
+    [(evidence,)] = world.rows("SELECT evidence FROM stop")
+    assert "a-elsewhere" in evidence and f'"{assignment}"' not in evidence
 
 
 def test_another_catalogues_entries_add_nothing_to_the_mismatch(world):
