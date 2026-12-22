@@ -5,8 +5,12 @@ the kind and the canonical arguments [``id_bound_once``]. A request with a bound
 retry first: with the same run, kind and arguments it reads that binding, whatever has happened to the
 run since, and with anything else it is refused ``command_id_reused``. A new id is refused under the
 stop (``stopped``), under its run's hold (``held``), for a run with no assignment (``not_assigned``)
-and, for a command that is no abort, while its node has no welcomed link
-[``command_refused_offline``]: nothing is bound and no worker is contacted.
+and while its node has no welcomed link (``node_unreachable``) [``command_refused_offline``]: nothing is
+bound and no worker is contacted. An abort is bound only to a run's current assignment that has no
+verdict, is accepted and is on a node with a welcomed link, else ``already_finished``,
+``abort_not_accepted`` (a run with no assignment too) or ``abort_unavailable_offline``
+[``abort_needs_live_link``]. Once it is bound
+that assignment's launch authority is never sent again (``ralphd.dist.controller.assignments``).
 
 What a binding's installation is sent is chosen as it is sent, under the ledger lock
 [``command_state_at_send``]: nothing when it is answered, or its run is held, or the stop stands;
@@ -57,6 +61,15 @@ def binding(view: View, command: str) -> dict[str, Any] | None:
 # ---- binding ------------------------------------------------------------------------------------
 
 
+def _abort_refusal(view: View, assignment: str, delivered: str, offline: bool) -> str | None:
+    """Why no abort of the run's current assignment is bound, ``None`` when one may be."""
+    if view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)):
+        return "already_finished"
+    if delivered != "accepted":
+        return "abort_not_accepted"
+    return "abort_unavailable_offline" if offline else None
+
+
 def _bind(view: View, controller: Controller, command: str, run: str, kind: str, arguments: str) -> Decision:
     """The binding of a new id, its one effect being the id; nothing for a retry of a bound one."""
     bound = binding(view, command)
@@ -70,13 +83,19 @@ def _bind(view: View, controller: Controller, command: str, run: str, kind: str,
     if held_causes(view, run) and seam.enabled("hold_admission"):
         raise admin.Refused("held")
     current = view.one(
-        "SELECT assignment_id, epoch, node FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1", (run,)
+        "SELECT assignment_id, epoch, node, delivery FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1",
+        (run,),
     )
     if current is None:
-        raise admin.Refused("not_assigned")
-    assignment, epoch, node = current
+        raise admin.Refused("abort_not_accepted" if kind == ABORT else "not_assigned")
+    assignment, epoch, node, delivered = current
     link = controller.links.get(node)
-    if (link is None or not link.eligible) and seam.enabled("command_refused_offline"):
+    offline = link is None or not link.eligible
+    if kind == ABORT:
+        refusal = _abort_refusal(view, assignment, delivered, offline)
+        if refusal and seam.enabled("abort_needs_live_link"):
+            raise admin.Refused(refusal)
+    elif offline and seam.enabled("command_refused_offline"):
         raise admin.Refused("node_unreachable")
     # a bound id reaches this write only with its guard off, which then binds it anew
     return Decision(

@@ -313,7 +313,8 @@ def test_a_request_too_long_to_store_is_refused_and_the_connection_ends(served, 
 
 def test_the_verbs_are_exactly_those_of_this_interface(served):
     assert set(admin.ADMIN_VERBS) == {
-        "register", "submit", "command", "runs", "jobs", "assignments", "events", "nodes", "catalogue", "backup"
+        "register", "submit", "command", "abort", "runs", "jobs", "assignments", "events", "nodes", "catalogue",
+        "backup",
     }
     assert set(served.admin._verbs) == set(admin.ADMIN_VERBS)
 
@@ -575,6 +576,7 @@ _EVERY_VERB = {
     "register": {"node": "node-z", "identity": "inst-z"},
     "submit": {"run": "run-new", "payload": {}},
     "command": {"id": "c-1", "run": "run-1", "kind": "note", "arguments": {}},
+    "abort": {"id": "c-2", "run": "run-1"},
     "runs": {},
     "jobs": {},
     "assignments": {},
@@ -592,7 +594,7 @@ def test_under_the_stop_mutating_verbs_are_refused_and_reads_answer(served):
     assert set(_EVERY_VERB) | {"backup"} == set(admin.ADMIN_VERBS)
     for verb, arguments in _EVERY_VERB.items():
         reply = served.ask(verb, **arguments)
-        if verb in ("register", "submit", "command"):
+        if verb in ("register", "submit", "command", "abort"):
             assert reply == refused("stopped", 503), verb
         else:
             assert reply["ok"], verb

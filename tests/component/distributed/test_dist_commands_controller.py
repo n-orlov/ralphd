@@ -114,17 +114,21 @@ class Commanding:
 
     async def asking(self, command: str = "c-1", *, run: str = "run-1", kind: str = "note", arguments=None):
         """A `command` request, run as far as it goes without an answer or the timeout."""
-        line = codec.canonical_dumps({
+        return await self._asked({
             "verb": "command", "id": command, "run": run, "kind": kind,
             "arguments": {} if arguments is None else arguments,
         })
-        task = asyncio.create_task(self.admin.handle(line))
+
+    async def _asked(self, request: dict):
+        task = asyncio.create_task(self.admin.handle(codec.canonical_dumps(request)))
         await asyncio.sleep(0)
         return task
 
     async def ask(self, command: str = "c-1", **request) -> dict:
         """The reply of one `command` request, its timeout passing if nothing answers it."""
-        task = await self.asking(command, **request)
+        return await self._finished(await self.asking(command, **request))
+
+    async def _finished(self, task) -> dict:
         if not task.done():
             self.controller.clock.advance(self.controller.request_timeout)
         return await task

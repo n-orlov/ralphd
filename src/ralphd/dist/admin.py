@@ -29,6 +29,7 @@ VERB_FIELDS: dict[str, tuple[dict[str, codec.Field], dict[str, codec.Field]]] = 
     "register": ({"node": codec.STR, "identity": codec.STR}, {}),
     "submit": ({"run": codec.STR, "payload": codec.ANY}, {"node": codec.nullable(codec.STR)}),
     "command": ({"id": codec.STR, "run": codec.STR, "kind": codec.STR, "arguments": codec.ANY}, {}),
+    "abort": ({"id": codec.STR, "run": codec.STR}, {}),
     "runs": ({}, {"limit": codec.ANY, "cursor": codec.ANY}),
     "jobs": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
     "assignments": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
@@ -56,6 +57,9 @@ STATUS: dict[str, int] = {
     "command_id_reused": 409,
     "not_assigned": 409,
     "node_unreachable": 503,
+    "abort_not_accepted": 409,
+    "already_finished": 409,
+    "abort_unavailable_offline": 503,
     "backup_failed": 500,
     "stopped": 503,
 }

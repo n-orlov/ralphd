@@ -48,6 +48,7 @@ class Admin:
             "register": self._register,
             "submit": self._submit,
             "command": self._command,
+            "abort": self._abort,
             "runs": functools.partial(self._list, "runs"),
             "jobs": functools.partial(self._list, "jobs"),
             "assignments": functools.partial(self._list, "assignments"),
@@ -130,7 +131,18 @@ class Admin:
             raise admin.Refused("bad_run")
         if not isinstance(arguments["arguments"], dict):
             raise admin.Refused("bad_request", "arguments is an object")
-        data = codec.canonical_arguments(arguments["arguments"])
+        return await self._bound(command, run, kind, codec.canonical_arguments(arguments["arguments"]))
+
+    async def _abort(self, arguments: Arguments) -> Arguments:
+        command, run = arguments["id"], arguments["run"]
+        if not command:
+            raise admin.Refused("bad_request", "id is non-empty")
+        if not engine_records.is_run_id(run):
+            raise admin.Refused("bad_run")
+        return await self._bound(command, run, commands.ABORT, codec.canonical_arguments({}))
+
+    async def _bound(self, command: str, run: str, kind: str, data: bytes) -> Arguments:
+        """Bind the id, or find it bound, send it, and answer with what it gets in time."""
         if len(data) + len(command.encode()) + len(kind.encode()) > commands.MAX_COMMAND_BYTES:
             raise admin.Refused("bad_request", "id, kind and arguments are too long for a frame")
         commands.request(self.controller, self.ledger, command, run, kind, data.decode())

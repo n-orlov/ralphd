@@ -17,7 +17,9 @@ record, or for an ``abort`` a ``pending`` one, that no later epoch of its run su
 is sent the abort, and ``done`` is written only from the evidence [``answer_from_evidence``]: the
 engine's reply, or the launcher's reading that the engine is gone or cannot be told; of an abort, the
 effect the launcher recorded for this id and what became of the assignment. Every other case has its
-negative answer, durable before it is sent [``durable_negative_answer``].
+negative answer, durable before it is sent [``durable_negative_answer``]. A `command` frame for a
+``finished`` record is answered ``engine_gone``, an abort ``already_exited``, never ``superseded``: its
+engine ran [``finished_record_answer``].
 
 An ``abort`` is a ``cancel`` of a ``pending`` assignment and a ``stop`` of a ``live`` one, sent under its
 command id again and again until the launcher's reply answers it: an id acts once, however often it is
@@ -83,11 +85,13 @@ def _negative(frame_type: str, kind: str, record: Mapping[str, Any] | None) -> d
     """The answer of a command that is not executed (P.12's table)."""
     if record is None:
         return _reply(SUPERSEDED, LOG)
-    if frame_type == "command" and record["state"] in manifest.COMPLETE_STATES:
-        if kind == frames.ABORT_KIND:
+    abort = kind == frames.ABORT_KIND
+    if frame_type == "command":
+        # the engine of a finished record ran, so its command is not `superseded`
+        if record["state"] == "finished" and seam.enabled("finished_record_answer"):
+            return _reply(ALREADY_EXITED if abort else ENGINE_GONE, RECORD)
+        if record["state"] == "never_started" and abort:
             return _reply(ALREADY_EXITED, RECORD)
-        if record["state"] == "finished":
-            return _reply(ENGINE_GONE, RECORD)
     return _reply(SUPERSEDED, RECORD)
 
 

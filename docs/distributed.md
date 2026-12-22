@@ -132,6 +132,7 @@ lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to
 | `register` | `node`, `identity` | `node` |
 | `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
 | `command` | `id`, `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
+| `abort` | `id`, `run` | as `command` |
 | `runs` | `limit?`, `cursor?` | `items`, `cursor` |
 | `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
@@ -176,15 +177,20 @@ arguments of over 256 KiB together are `bad_request`. A new id of a run with no 
 anything else `command_id_reused`. The reply waits for the answer up to the controller's request timeout,
 30 seconds; other connections are served meanwhile.
 
-While the stop stands the verbs that mutate, `register`, `submit` and a `command` with a new id, are refused `stopped`
-(`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
+`abort` ends a run's current assignment, under an id of the same kind ("Commands" below), and answers as
+`command` does. An empty `id` is `bad_request`. A new id is refused `already_finished` when that
+assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
+assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
+
+While the stop stands the verbs that mutate, `register`, `submit`, and a `command` or `abort` with a new
+id, are refused `stopped` (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
 
 | Status | Reasons |
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
-| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_unreachable` |
+| 503 | `stopped`, `node_unreachable`, `abort_unavailable_offline` |
 
 ## The catalogue schema and migrations
 
@@ -654,7 +660,7 @@ An end is proven by one of two kinds of evidence, each with the run's lock taken
 
 | Evidence | The engine | Proven by | Outcome |
 |---|---|---|---|
-| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when an effect record shows this launcher `signalled` the assignment |
+| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when an effect record shows this launcher `signalled` the assignment (`signal_proves_abort`) |
 | `record` | adopted: `live`, spawned by an earlier launcher | its exit record | the exit record's |
 
 Otherwise the assignment is `ambiguous`: `lock_held` (another holds the lock), `no_exit_record` (an
@@ -1143,6 +1149,13 @@ with anything else it is refused `command_id_reused`, no worker being contacted.
 the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
 and welcomed (`command_refused_offline`): nothing is bound.
 
+An abort is a command of kind `abort` with no arguments, bound only to a current assignment that has no
+verdict, that its worker has accepted and whose node has a welcomed link (`abort_needs_live_link`): else
+`already_finished`, `abort_not_accepted` or `abort_unavailable_offline`, the first that applies, and a
+run with no assignment `abort_not_accepted`. Once it is bound it is delivered and answered like any
+command, and that assignment's launch authority is never sent again, whatever is restarted
+(`abort_bars_launch`).
+
 The frame is chosen as it is sent, under the ledger lock (`command_state_at_send`), and goes to the
 binding's installation alone. Either type carries the generation of the commit that made the binding,
 whatever has been committed since:
@@ -1192,6 +1205,9 @@ answered at once, `done` without a `begin`, durable before it is sent (`durable_
 | `live`, of the run's latest epoch | executed; an `abort` as `stop` | `superseded` | `record` |
 | `finished` | `engine_gone`; an `abort` `already_exited` | `superseded` | `record` |
 | `never_started` | `superseded`; an `abort` `already_exited` | `superseded` | `record` |
+
+A `command` for a `finished` record is not answered `superseded`, since its engine ran
+(`finished_record_answer`).
 
 An execution writes `begin`, durably, before the engine is given anything or the launcher is sent an
 abort. For a command that is no abort it then asks the launcher: a

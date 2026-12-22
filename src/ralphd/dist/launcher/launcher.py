@@ -558,7 +558,7 @@ class Launcher:
             outcome = "failed"
             if status < 0:  # death by signal
                 try:
-                    if not seam.enabled("signal_proves_abort") or self._signalled(record["assignment"]):
+                    if self._signalled(record["assignment"]) and seam.enabled("signal_proves_abort"):
                         outcome = "aborted"
                 except UnreadableRecord:
                     return self._write(record, "ambiguous", "effect_unreadable", former=record)
