@@ -27,9 +27,8 @@ import pytest
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
-from ralphd.engine.state import RunDir
+from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import ScriptedRunner, make_supervisor, supervisor_factory
-from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
 
@@ -343,38 +342,73 @@ async def test_a_reached_model_between_instant_faults_resets_the_streak(
 # -- black box: through the real engine ------------------------------------
 
 
-def test_instant_refused_connection_recovers_and_the_job_completes(engine_factory):
+def test_instant_refused_connection_recovers_and_the_job_completes(tmp_path):
     # Two instant, exit-0, zero-token "connection refused" worker attempts
-    # (STUB_INBAND_ERROR_DELAY_S unset == 0, well inside the 5s instant
-    # window) then a healthy one. Charged budget is exactly the happy path
+    # (each reporting a 0.2 s duration, well inside the 5 s instant window)
+    # then a healthy one. Charged budget is exactly the happy path
     # (planning + worker + review == 3) plus the one spare iteration v0.36
     # requirement B needs past a verdict (a verdict on the last charged
     # iteration holds `exhausted`), so the run can only reach a verified
     # terminal state if both instant attempts were retried in place AND
     # refunded.
-    e = engine_factory(
-        job={"on_complete": "exit", "iterations": 4, "max_approaches": 1},
-        stub_env={
-            "STUB_TASKS": "1",
-            "STUB_INBAND_ERROR_SKIP": "1",   # invocation 1 (planning) is healthy
-            "STUB_INBAND_ERROR_COUNT": "2",
-            "STUB_INBAND_ERROR_MESSAGE": REFUSED,
-            "RALPHD_INFRA_OUTAGE_BUDGET_S": "60",
-        })
-    assert wait_engine_exit(e, timeout=60) == 0
+    #
+    # Driven through the whole job loop (run_job) on scripted attempts, not
+    # through a spawned engine and stub: the engine decides "instant" from
+    # the attempt's own measured wall time (< INSTANT_FAILURE_MAX_DURATION_S),
+    # so a loaded agent that took longer than 5 s to start the stub turned
+    # the refused attempts into ordinary ones. The scripted attempt makes the
+    # duration the test's input (see the broken-credentials test below).
+    def plan(sup, _prompt):
+        atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
+            {"id": "001", "title": "do the one thing",
+             "successCriteria": "the one thing named by `docs/the-one-thing.md` is done"},
+        ]})
+        r = _ok_result()
+        r.final_text = "planned\n" + json.dumps(
+            {"proposal_path": "plan-proposal.json", "summary": "planned"})
+        return r
 
-    status = json.loads((e.run_dir / "status.json").read_text())
+    def finish(sup, _prompt):
+        task_id = sup.run.read_tasks()["tasks"][0]["id"]
+        r = _ok_result()
+        r.final_text = "done\n" + json.dumps({"verdict": "complete", "task_id": task_id})
+        return r
+
+    def verified(_sup, _prompt):
+        r = _ok_result()
+        r.final_text = "looks good\n" + json.dumps({"verdict": "verified"})
+        return r
+
+    sup = make_supervisor(
+        tmp_path,
+        ScriptedRunner({
+            "planning": [plan],
+            "worker": [lambda _sup, _prompt: _instant_infra(),
+                       lambda _sup, _prompt: _instant_infra(),
+                       finish],
+            "review": [verified],
+        }),
+        run_id="refused-recovers", on_complete="exit", max_approaches=1,
+        iterations=4, vigilant=False, contract_retry_max=0,
+        infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=60.0)
+    sup.runner.sup = sup
+
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+
+    assert state == "succeeded"
+    status = sup.run.read_status()
     assert status["state"] == "succeeded"
     assert status["verdict"] == "verified"
     assert status["iterationsUsed"] == 3, "instant infra attempts are refunded"
     assert status["approach"] == 1
 
-    infra = _events(RunDir(root=e.run_dir), "infra_retry")
+    infra = _events(sup.run, "infra_retry")
     assert [ev["attempt"] for ev in infra] == [1, 2]
     assert all(ev["instantFailure"] is True for ev in infra), infra
     assert all(REFUSED in ev["error"] for ev in infra)
     metas = [json.loads((d / "meta.json").read_text())
-             for d in sorted((e.run_dir / "iterations").iterdir())]
+             for d in sorted((sup.run.root / "iterations").iterdir())]
     assert [m["faultClass"] for m in metas] == [None, "infra", "infra", None, None]
 
 
