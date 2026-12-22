@@ -16,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-from ralphd.engine import findings, state
+from ralphd.engine import findings, petitions, state
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.component.judges.test_phase_gate_cure import (
@@ -536,3 +536,146 @@ def test_the_findings_schema_is_unchanged_by_probe_positions():
     assert "reviewProbes" not in findings.FINDING_SCHEMA["properties"]
     assert not any("probe" in key.lower()
                    for key in findings.FINDING_SCHEMA["properties"])
+
+
+# -- a petition-only adjudication dispatch (A.2.1) -------------------------------
+
+def _adjudicating_run(tmp_path, *obligations):
+    """A supervisor whose plan names one task per obligation, each with an
+    open worker petition, plus the review replies the fake hat has seen."""
+    from tests.conftest import make_supervisor
+    sup = make_supervisor(
+        tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
+        run_root="run", workspace="workspace", status={"state": "running"},
+        prd="# fixture PRD\n\nDo the thing.\n", max_approaches=3,
+        iterations=10, vigilant=True, dead_end_resolutions=0,
+        infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=1000.0)
+    sup._approach = 1
+    (sup.workspace).mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": str(i), "title": f"thing {i}", "status": "petitioned",
+         "successCriteria": f"thing {i} is done", "origin": "planner",
+         "dependsOn": [], "tier": "normal"}
+        for i, _ in enumerate(obligations, 1)]})
+    for obligation in obligations:
+        assert petitions.file_worker_petition(
+            sup.workspace, obligation, "environmental",
+            "measured in the sandbox", run=sup.run) == []
+    return sup
+
+
+def _confirming(obligation: str) -> IterationResult:
+    return _result(json.dumps({
+        "verdict": "adjudicated",
+        "petition_adjudications": [
+            {"obligation": obligation, "adjudication": "CONFIRMED"}]}))
+
+
+def test_a_midrun_adjudication_dispatch_gets_its_own_probe_directory(tmp_path):
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    prompts: list[str] = []
+
+    async def review(prompt, transcript, **kw):
+        prompts.append(prompt)
+        return _confirming(obligation)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    assert _bounded(sup._maybe_run_midrun_adjudication_episode()) is True
+    (prompt,) = prompts
+    assert "Mid-run petition adjudication episode" in prompt
+    directory = _probe_dir(prompt)
+    assert directory != _NO_DIRECTORY
+    assert directory.parent == sup.run.artifacts_dir / "review-probes"
+    assert directory.is_dir()
+    assert str(directory) in prompt
+    assert "1-based position" in prompt
+    # the reply stays petition-only: the ruling was applied, no cure inserted
+    assert _cures(sup) == []
+    assert "1" in {t["id"] for t in sup.run.read_tasks()["tasks"]}
+
+
+def test_an_infra_retried_adjudication_gets_a_fresh_directory_per_start(
+        tmp_path):
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    directories: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        directories.append(_probe_dir(prompt))
+        return _infra_refused() if len(directories) == 1 else _confirming(
+            obligation)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    first, second = directories
+    assert _NO_DIRECTORY not in directories
+    assert first.name != second.name
+    assert first.is_dir() and second.is_dir()
+
+
+def test_each_adjudication_episode_gets_a_new_directory(tmp_path):
+    first_ob, second_ob = "Task 1: thing 1", "Task 2: thing 2"
+    sup = _adjudicating_run(tmp_path, first_ob, second_ob)
+    seen: list[tuple[Path, str]] = []
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        # the episode is scoped to every open petition: confirm the first
+        # one now and the other on the next episode, so a second dispatch
+        # is made
+        target = first_ob if not seen else second_ob
+        seen.append((directory, target))
+        return _confirming(target)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    sup._petition_adjudication_seen = set()
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    (a, _), (b, _) = seen
+    assert _NO_DIRECTORY not in (a, b)
+    assert a.name != b.name
+
+
+def test_an_adjudication_attempt_does_not_disturb_the_accepted_review_attempt(
+        tmp_path):
+    """A finding-producing review is accepted with its probe at position 2;
+    a petition-only adjudication that runs before the cure is taken drops a
+    file at the same positions of ITS directory. The cure still lists only
+    the accepted attempt's probe at the finding's original position."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        directory = _probe_dir(prompt)
+        if "Mid-run petition adjudication episode" in prompt:
+            _drop(directory, 1, "petition_probe.py")
+            _drop(directory, 2, "petition_probe.py")
+            return _confirming(obligation)
+        accepted.append(directory)
+        _drop(directory, 2, "b_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    (accepted_dir,) = accepted
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == accepted_dir.name
+
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    probe_dirs = sorted(p.name for p in
+                        (sup.run.artifacts_dir / "review-probes").iterdir()
+                        if p.is_dir())
+    assert len(probe_dirs) == 2 and accepted_dir.name in probe_dirs
+    assert latest.read_text().strip() == accepted_dir.name
+    assert sup._accepted_review_probe_attempt() == accepted_dir.name
+
+    sup._take_cure_pass(1)
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(accepted_dir / "2" / "b_probe.py")]
+    assert "petition_probe" not in json.dumps(cure)

@@ -1249,14 +1249,15 @@ has no mid-plan review (v0.43 A.5): its phase reviews already cover the same gro
 so the episode is suppressed, `mid_plan_review.suppressed_phased` is emitted once per
 approach (across restarts), and an unphased plan behaves as before.
 
-**Reviewer probes (v0.43 A.2).** Every review dispatch whose findings can become
-cures is given a fresh probe directory under the run's artifacts and told to copy the
-test that proves blocking finding `n` (its 1-based position in the `findings` list)
+**Reviewer probes (v0.43 A.2).** Every review-hat dispatch, including a bounded
+mid-run petition adjudication and its retries, is given a fresh probe directory under the
+run's artifacts and told to copy the test that proves blocking finding `n` (its 1-based position in the `findings` list)
 into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
 description and `reviewProbes`, and a replacement of the cure inherits them. The
 worker commits them as regression tests in the project's own layout, verify runs them
 and rejects when one fails or was never committed, and the confirmation review runs the
-previous pass's committed probes before writing any of its own. The findings schema is
+previous pass's committed probes before writing any of its own. A petition-only adjudication reply derives no cure, so its attempts never replace the
+accepted attempt or the original finding positions a cure reads. The findings schema is
 unchanged, and a peer verdict gate's cure carries no probes.
 
 **Pre-review gate (v0.43 A.3).** With `pre_review_gate_cmd` (`ralphctl start

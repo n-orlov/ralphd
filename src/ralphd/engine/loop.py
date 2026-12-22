@@ -668,11 +668,14 @@ class LoopSupervisor:
         # flight; the accepted one is persisted in
         # `<artifacts>/review-probes/latest`. `_review_probe_dispatch` is set
         # by the review dispatches whose findings can become cures (the
-        # final/phase review and the mid-plan review): each runner start
-        # they make -- including an infrastructure retry of the same
-        # iteration -- takes a fresh attempt (`_run_iteration_once`).
+        # final/phase review and the mid-plan review) and by the petition-only
+        # mid-run adjudication episode (`_review_probe_petition_only`, whose
+        # attempts never become the accepted one): each runner start they
+        # make -- including an infrastructure retry of the same iteration --
+        # takes a fresh attempt (`_run_iteration_once`).
         self._review_probe_attempt: str | None = None
         self._review_probe_dispatch = False
+        self._review_probe_petition_only = False
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -17333,6 +17336,12 @@ class LoopSupervisor:
         except OSError:
             pass
         self._review_probe_attempt = attempt
+        if self._review_probe_petition_only:
+            # A petition-only dispatch (the mid-run adjudication episode) has
+            # a directory of its own but is never the accepted attempt: the
+            # `latest` pointer a finding-derived cure reads stays where the
+            # last finding-producing review left it.
+            return attempt
         try:
             state.atomic_write(base / state.REVIEW_PROBES_LATEST_FILE,
                                attempt + "\n")
@@ -25062,9 +25071,23 @@ class LoopSupervisor:
         await self._gate()
         self.run.emit("phase", phase="review", approach=self._approach,
                       midRunAdjudication=True)
-        result = await self.run_iteration(
-            "review", extra=self._midrun_adjudication_extra(open_petitions),
-            tier=state.run_level_verify_tier())
+        # PRD v0.43 A.2.1: this dispatch is a review-hat dispatch like any
+        # other, so each of its runner starts (an infrastructure retry
+        # included) gets a fresh probe directory and its prompt renders the
+        # path and the 1-based position rule. Its reply is petition-only: it
+        # derives no cure, so its attempts are never recorded as the accepted
+        # one (`latest`) a finding-derived cure reads its probes from.
+        self._review_probe_dispatch = True
+        self._review_probe_petition_only = True
+        try:
+            result = await self.run_iteration(
+                "review",
+                extra=self._midrun_adjudication_extra(open_petitions),
+                tier=state.run_level_verify_tier())
+        finally:
+            self._review_probe_dispatch = False
+            self._review_probe_petition_only = False
+            self._review_probe_attempt = None
         self._refund_iteration("adjudication")
         self._petition_adjudication_seen |= obligations_now
         if result is None:
