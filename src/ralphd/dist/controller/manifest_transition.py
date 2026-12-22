@@ -41,6 +41,7 @@ from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import (
     COMPLETE_STATES,
     ACK_REFUSAL_KIND,
+    BINDING_REFUSAL_KIND,
     HISTORY_KIND,
     decode_manifest,
     digest_verifies,
@@ -176,6 +177,11 @@ def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCaus
     for logged in manifest["evidence"]:
         if logged["kind"] in STOP_CAUSES:
             stop(logged["kind"], logged=logged["id"], body=logged["body"])
+        elif logged["kind"] == BINDING_REFUSAL_KIND:
+            # the worker was given one binding of an id and has another logged: one is not ours
+            body = logged["body"]
+            if not all(_bound_as(view, body["command"], body[one]) for one in ("logged", "received")):
+                stop("unknown_binding", logged=logged["id"], body=body)
     return found
 
 
@@ -205,11 +211,7 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
             binding = command["binding"]
             if binding is None:  # unreadable: nothing to compare (command_unproven is step 7's)
                 continue
-            row = view.one(
-                "SELECT run_id, epoch, assignment_id, kind, arguments FROM command_bindings WHERE command_id = ?",
-                (command["command"],),
-            )
-            if row is None or not equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True))):
+            if not _bound_as(view, command["command"], binding):
                 stop("unknown_binding", command=command["command"], binding=binding)
     for logged in manifest["evidence"]:  # a report names an assignment, or a run's epoch, too
         if logged["kind"] == ACK_REFUSAL_KIND and manifest["catalogue"] == ours:
@@ -226,6 +228,15 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
             ):
                 stop("unknown_assignment", assignment=body["assignment"], run=body["run"], epoch=body["epoch"])
     return found
+
+
+def _bound_as(view: View, command: str, binding: Mapping[str, Any]) -> bool:
+    """Whether the catalogue binds the id `command`, and binds it as `binding` says."""
+    row = view.one(
+        "SELECT run_id, epoch, assignment_id, kind, arguments FROM command_bindings WHERE command_id = ?",
+        (command,),
+    )
+    return row is not None and equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True)))
 
 
 def _assignment(view: View, assignment: str) -> dict[str, Any] | None:

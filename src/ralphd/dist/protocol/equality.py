@@ -26,6 +26,8 @@ ASSIGNMENT_FIELDS: tuple[str, ...] = (
     "sha256",
 )
 BINDING_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment", "kind", "arguments")
+# the part of a binding a `result` names: what the command was bound to
+TARGET_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment")
 
 
 def _same(one: Mapping[str, Any], other: Mapping[str, Any], fields: tuple[str, ...], identity: tuple[str, ...]) -> bool:
@@ -43,6 +45,11 @@ def same_assignment(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
 def same_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     """Two bindings of one command id."""
     return _same(one, other, BINDING_FIELDS, ())
+
+
+def same_target(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """The run, epoch and assignment two readings of one command id name."""
+    return _same(one, other, TARGET_FIELDS, ())
 
 
 def same_event(committed: str, content: Any) -> bool:

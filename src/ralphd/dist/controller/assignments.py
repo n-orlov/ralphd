@@ -23,7 +23,9 @@ An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. A ``live`
 ``accepted`` one is and writes nothing: no catalogue field records that an engine runs. An ``events``
 frame applies as ``ralphd.dist.controller.events`` says, or holds its run, and a ``finished`` one as
 ``ralphd.dist.controller.completion`` says. A ``result`` gives the binding it answers its answer
-(``ralphd.dist.controller.commands``), if it has none yet. An ``evidence`` frame
+(``ralphd.dist.controller.commands``), if it has none yet. One naming an id the catalogue does not
+bind, or bound to another run, epoch or assignment, is stop evidence (``unknown_binding``); one
+unequal to the committed answer holds its run (``command_conflict``). An ``evidence`` frame
 reporting an unavailable history, or a position the worker refused, holds its run.
 """
 
@@ -328,20 +330,32 @@ def _finished_writes(view: View, frame: frames.Frame) -> list[Write]:
     )
 
 
-def _result_binding(view: View, frame: frames.Frame) -> tuple[Any, ...] | None:
-    """The answer the catalogue keeps of the binding a `result` frame answers, as a row of one column,
-    ``None`` when the frame's id is not bound to its run, epoch and assignment."""
-    return view.one(
-        "SELECT answer FROM command_bindings"
-        " WHERE command_id = ? AND run_id = ? AND epoch = ? AND assignment_id = ?",
-        (frame["command"], frame["run"], frame["epoch"], frame["assignment"]),
+def _result_binding(view: View, frame: frames.Frame) -> dict[str, Any] | None:
+    """The binding of the id a `result` frame answers, with its answer record; ``None`` when the id is
+    unbound."""
+    row = view.one(
+        "SELECT run_id, epoch, assignment_id, answer FROM command_bindings WHERE command_id = ?",
+        (frame["command"],),
     )
+    return None if row is None else dict(zip((*equality.TARGET_FIELDS, "answer"), row, strict=True))
+
+
+def _answers_binding(view: View, frame: frames.Frame) -> bool:
+    """Whether a `result` frame names a binding the catalogue has, as it has it."""
+    bound = _result_binding(view, frame)
+    return bound is not None and equality.same_target(bound, frame.fields)
+
+
+def _result_conflicts(view: View, frame: frames.Frame) -> bool:
+    """Whether a `result` frame's answer is unequal to the one committed for its binding."""
+    bound = _result_binding(view, frame)
+    return bound is not None and bound["answer"] not in (None, equality.answer_record(frame.fields))
 
 
 def _result_writes(view: View, frame: frames.Frame) -> list[Write]:
     """The answer of a `result` frame whose binding has none."""
     bound = _result_binding(view, frame)
-    if bound is None or bound[0] is not None:
+    if bound is None or bound["answer"] is not None:
         return []
     return [
         Write(
@@ -363,10 +377,15 @@ def receive_frame(
         return found is not None and (found.link, found.attempt) == (link, attempt)
 
     def stops(view: View, frame: frames.Frame) -> list[StopCause]:
+        reporter = {"node": node, "installation": installation}
+        found = []
         named = _never_issued(view, frame)
-        if named is None:
-            return []
-        return [StopCause("unknown_assignment", {"node": node, "installation": installation, **named})]
+        if named is not None:
+            found.append(StopCause("unknown_assignment", {**reporter, **named}))
+        if frame.type == "result" and not _answers_binding(view, frame):
+            binding = {name: frame[name] for name in ("command", *equality.TARGET_FIELDS)}
+            found.append(StopCause("unknown_binding", {**reporter, "frame": frame.type, **binding}))
+        return found
 
     def holds(view: View, frame: frames.Frame) -> list[HoldCause]:
         report = _report(frame)
@@ -381,14 +400,18 @@ def receive_frame(
         if assigned is None:
             return []
         evidence = {"node": node, "assignment": frame["assignment"], "frame": frame.type}
+        found = []
+        if frame.type == "result" and _result_conflicts(view, frame):
+            conflicting = {**evidence, "command": frame["command"]}
+            found.append(HoldCause(assigned["run"], "command_conflict", conflicting, installation))
         if assigned["installation"] != installation and seam.enabled("owned_by_reporter"):
-            return [HoldCause(assigned["run"], "conflicting_copy", evidence, installation)]
+            return [HoldCause(assigned["run"], "conflicting_copy", evidence, installation), *found]
         if (assigned["run"], assigned["epoch"]) != (frame["run"], frame["epoch"]):
-            return [HoldCause(assigned["run"], "execution_mismatch", evidence, installation)]
+            return [HoldCause(assigned["run"], "execution_mismatch", evidence, installation), *found]
         conflict = events.contradiction(view, frame) if frame.type == "events" else None
-        if conflict is None:
-            return []
-        return [HoldCause(assigned["run"], "history_conflict", {**evidence, **conflict}, installation)]
+        if conflict is not None:
+            found.append(HoldCause(assigned["run"], "history_conflict", {**evidence, **conflict}, installation))
+        return found
 
     def duplicate(view: View, frame: frames.Frame) -> bool:
         if frame.type == "events":
@@ -398,7 +421,7 @@ def receive_frame(
             return first is not None and equality.same_tuple(first, frame["tuple"])
         if frame.type == "result":
             bound = _result_binding(view, frame)
-            return bound is not None and bound[0] == equality.answer_record(frame.fields)
+            return bound is not None and bound["answer"] == equality.answer_record(frame.fields)
         assigned = None if frame.type != "accepted" else assignment_row(view, frame["assignment"])
         return assigned is not None and assigned["delivery"] == "accepted"
 

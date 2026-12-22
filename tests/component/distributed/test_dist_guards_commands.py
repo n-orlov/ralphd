@@ -1,6 +1,7 @@
 """F.2 rows of commands: each scenario passes on the real code and reaches its guard.
 
-In the controller's rows the admin verb, ledger, welcome and frame handling are the real ones on a
+The rows of manifests and links run the real controller and the real worker on one hand-moved link
+(``tests.component.distributed.test_dist_links.Answering``). In the controller's rows the admin verb, ledger, welcome and frame handling are the real ones on a
 real catalogue, and the worker is the hellos and frames a scenario writes. In the worker's rows the
 session, command handling and records are the real ones, with a launcher whose answers the scenario
 writes, the fake engine, and the frames a scenario writes.
@@ -20,6 +21,8 @@ from ralphd.testing.distfake.engine import read_counter
 from ralphd.testing.distfake.launcher_answers import reply as read_as
 from tests.component.distributed.test_dist_commands_controller import Commanding, answer, refused
 from tests.component.distributed.test_dist_commands_worker import Commanded
+from tests.component.distributed.test_dist_links import ANSWERS, Answering, changed, decoded
+from tests.component.distributed.test_dist_refusal_matrix_holds import HOLDS, admit
 
 pytestmark = pytest.mark.component
 
@@ -42,6 +45,72 @@ async def worker(tmp_path):
     one.session.close()
     if one.engine is not None:
         one.engine.kill()
+
+
+@pytest.fixture
+def answering(tmp_path):
+    seam.reset_hits()
+    one = Answering(tmp_path)
+    yield one
+    one.close()
+
+
+def answered(one: Answering) -> dict[str, bool]:
+    """Whether each bound command has its answer."""
+    return {command: answer is not None for command, answer in one.rows(ANSWERS)}
+
+
+async def drain(one: Answering) -> None:
+    """A few retransmit intervals with everything delivered, a link that ended dialled again."""
+    for _ in range(5):
+        await one.pump()
+        if not one.linked:
+            await one.connect()
+        await one.interval()
+
+
+@pytest.mark.parametrize("variant", ["held_frame"])
+async def test_guard_dispose_refused_frames(answering, variant: str) -> None:
+    """Drain: run-1 is held with its `result` on the way, and run-2's `result` is behind it."""
+    for frame in await answering.told(("c-1", "run-1"), ("c-2", "run-2")):
+        await answering.give_down(frame)
+    answering.controlling.hold("run-1")
+
+    await drain(answering)
+
+    assert answered(answering) == {"c-1": False, "c-2": True}, "drain: run-2's answer never applied"
+    assert seam.hits()["dispose_refused_frames"] > 0
+
+
+@pytest.mark.parametrize("variant", ["invalid_frame"])
+async def test_guard_end_link_on_dead_frame(answering, variant: str) -> None:
+    """Drain: run-1's command frame is lost and its run is held, so that number can never be sent
+    again; run-2's command is behind it on the same link."""
+    _, second = await answering.told(("c-1", "run-1"), ("c-2", "run-2"))
+    await answering.give_down(second)
+    answering.controlling.hold("run-1")
+
+    await drain(answering)
+
+    assert answered(answering) == {"c-1": False, "c-2": True}, "drain: run-2's command never reached its worker"
+    assert seam.hits()["end_link_on_dead_frame"] > 0
+
+
+@pytest.mark.parametrize("variant", ["result_conflict"])
+async def test_guard_causes_before_apply(answering, variant: str) -> None:
+    """J7: a manifest carries a result unequal to the committed one and, of the same run, the result of
+    a command the catalogue has no answer for: nothing ordinary of the run may apply."""
+    for frame in await answering.told(("c-1", "run-1"), ("c-2", "run-1")):
+        await answering.give_down(frame)
+    first, _ = [message for message in answering.take_up() if decoded(message)["type"] == "result"]
+    assert answering.give_up(changed(first, answer="ok", result=1))  # c-2's is lost
+    assert answered(answering) == {"c-1": True, "c-2": False}
+
+    admit(answering, await answering.hello())
+
+    assert answering.rows(HOLDS) == [("run-1", "command_conflict")]
+    assert answered(answering) == {"c-1": True, "c-2": False}, "J7: a held run's command was answered"
+    assert seam.hits()["causes_before_apply"] > 0
 
 
 @pytest.mark.parametrize("variant", ["premature_ok_at_forward"])

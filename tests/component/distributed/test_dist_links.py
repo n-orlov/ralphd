@@ -19,10 +19,11 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import delivery, links
+from ralphd.dist.controller import commands, delivery, links
 from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND
+from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import HistoryUnavailable, Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
@@ -53,6 +54,9 @@ class Connection:
 
     def abort(self) -> None:
         self.cut = True
+
+
+ANSWERS = "SELECT command_id, answer FROM command_bindings ORDER BY rowid"
 
 
 def decoded(message: str) -> dict:
@@ -86,6 +90,7 @@ class Wire:
         self.session: Session | None = None
         self.attempt = 0
         self.reads_launcher = False  # whether a link's session reports completion tuples
+        self.commands: Commands | None = None  # the worker process's command handling, if a test gives it one
         self.engines: dict[str, FakeEngine] = {}
 
     def close(self) -> None:
@@ -156,6 +161,7 @@ class Wire:
             read_event=self._read,
             read_launcher=self.query if self.reads_launcher else None,
             window=self.window,
+            commands=self.commands,
         )
         self.up, self.down = deque(), deque(self.connection.sent)
 
@@ -483,6 +489,34 @@ async def test_a_superseded_link_retransmits_nothing(wire) -> None:
 
 
 # ---- (3) events -----------------------------------------------------------------------------------
+
+
+class Answering(Wire):
+    """A `Wire` whose worker handles commands, its answers going out on the newest link. An
+    assignment's record stays ``pending``, so a command for it is answered `superseded` at once."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+
+        async def answered(command, binding, reply) -> None:
+            await self.session.result(command, binding, reply)
+
+        self.commands = Commands(
+            store=self.records, run_root=self.run_root, query=self.query, request=self.request,
+            clock=FakeClock(), answered=answered,
+        )
+
+    def bind_command(self, command: str, run: str = "run-1") -> None:
+        """The client's command, bound and queued for the worker."""
+        commands.request(self.controller, self.ledger, command, run, "note", "{}")
+
+    async def told(self, *bindings: tuple[str, str]) -> list[str]:
+        """The runs of `bindings` assigned and accepted, and each (id, run) bound: the command frames,
+        taken off the wire."""
+        await assigned(self, *dict.fromkeys(run for _, run in bindings))
+        for command, run in bindings:
+            self.bind_command(command, run)
+        return self.take_down()
 
 
 async def emitted(wire: Wire, events: int = 3, runs: tuple[str, ...] = ("run-1",)) -> None:

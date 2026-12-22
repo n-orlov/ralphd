@@ -461,16 +461,16 @@ async def test_the_first_result_is_the_answer_and_an_equal_one_changes_nothing(c
 
 
 @pytest.mark.parametrize(
-    ("changes", "held"),
+    ("changes", "held", "stopped"),
     [
-        ({"node": "node-b"}, [("run-1", "conflicting_copy")]),
-        ({"run": "run-2"}, [("run-1", "execution_mismatch")]),
-        ({"assignment": "a-2", "run": "run-2"}, []),  # its id is bound to another assignment
-        ({"command": "c-9"}, []),  # an id the catalogue does not bind
+        ({"node": "node-b"}, [("run-1", "conflicting_copy")], []),
+        ({"run": "run-2"}, [], [("unknown_binding",)]),
+        ({"assignment": "a-2", "run": "run-2"}, [], [("unknown_binding",)]),
+        ({"command": "c-9"}, [], [("unknown_binding",)]),
     ],
     ids=["another-installation", "another-run", "another-binding", "unbound"],
 )
-async def test_a_result_that_is_not_its_bindings_answers_nothing(commanding, changes, held) -> None:
+async def test_a_result_that_is_not_its_bindings_answers_nothing(commanding, changes, held, stopped) -> None:
     await commanding.connect()
     await commanding.connect("node-b")
     await commanding.ask()
@@ -479,6 +479,7 @@ async def test_a_result_that_is_not_its_bindings_answers_nothing(commanding, cha
 
     assert [row[-1] for row in commanding.rows()] == [None]
     assert commanding.rows("SELECT run_id, cause FROM holds") == held
+    assert commanding.rows("SELECT cause FROM stop") == stopped
 
 
 async def test_a_result_of_a_held_run_is_not_committed(commanding) -> None:

@@ -223,7 +223,23 @@ def naming(kind: str, assignment: str, epoch: int, run: str = "run-1") -> str:
         fields["epoch"] = epoch
         if kind != "position_query":
             fields["assignment"] = assignment
+    if kind == "result":
+        fields["command"] = f"c-{epoch}"  # one id to an epoch: `bind` binds it
     return frames.encode_frame(kind, **fields).decode()
+
+
+def bind(controlling: Controlling, assignment: str, epoch: int) -> None:
+    """The binding of the id a `result` of this assignment and epoch names."""
+    controlling.write(
+        "INSERT INTO command_bindings VALUES (?, 'run-1', ?, ?, 'note', '{}', 3, NULL)",
+        (f"c-{epoch}", epoch, assignment),
+    )
+
+
+def future_causes(kind: str) -> str:
+    """The stop a frame of `kind` at a never issued epoch raises: a result also names a binding, and
+    the catalogue has none there."""
+    return "unknown_assignment,unknown_binding" if kind == "result" else "unknown_assignment"
 
 
 def state(ledger: Ledger) -> list:
@@ -247,7 +263,7 @@ async def test_a_frame_at_a_future_epoch_stops_the_controller(controlling, kind:
 
     assert received(controlling, naming(kind, assignment, epoch=2)) == "stop_evidence"
 
-    assert rows(controlling.ledger, "SELECT cause FROM stop") == [("unknown_assignment",)]
+    assert rows(controlling.ledger, "SELECT cause FROM stop") == [(future_causes(kind),)]
     assert rows(controlling.ledger, "SELECT * FROM holds") == []
     assert state(controlling.ledger) == before
 
@@ -256,6 +272,8 @@ async def test_a_frame_at_a_future_epoch_stops_the_controller(controlling, kind:
 async def test_a_future_epoch_is_one_past_the_latest_issued(controlling, kind: str) -> None:
     older = await one_assignment(controlling)
     newer = later_epoch(controlling, older)
+    bind(controlling, older, 1)
+    bind(controlling, newer, 2)
 
     for assignment, epoch in ((older, 1), (newer, 2)):  # each at its own
         assert received(controlling, naming(kind, assignment, epoch)) != "stop_evidence"
@@ -297,7 +315,7 @@ async def test_a_future_epoch_over_a_real_link_stops_the_controller(world, kind:
         await transport.send_text(connection, codec.canonical_dumps(message).decode())
         await wait_for_event_async(lambda: stops(controller) or None, what="the stop")
 
-    assert stops(controller) == [("unknown_assignment",)]
+    assert stops(controller) == [(future_causes(kind),)]
     assert rows(controller.ledger, ASSIGNMENTS) == [(assigned["assignment"], "run-1", 1, "node-a", "sent")]
 
 
@@ -312,7 +330,9 @@ async def test_a_frame_that_joins_the_current_assignment_to_an_older_epoch_chang
     received(controlling, naming(kind, newer, epoch=1))
 
     assert state(controlling.ledger) == before
-    assert rows(controlling.ledger, "SELECT cause FROM stop") == []
+    # a result names a binding too, and one the catalogue lacks stops it
+    stopped = [("unknown_binding",)] if kind == "result" else []
+    assert rows(controlling.ledger, "SELECT cause FROM stop") == stopped
 
 
 @pytest.fixture

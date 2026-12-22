@@ -961,7 +961,8 @@ catalogue as it stood before it, in these steps.
    catalogue's is `gen_ahead`; a watermark above the committed position (0 for a run and epoch with none)
    is `watermark_ahead`; a watermark at 0 for an epoch past the latest the catalogue issued for that run
    is `unknown_assignment`, from a worker bound to this catalogue; a logged evidence entry whose kind is a
-   stop cause is that cause.
+   stop cause is that cause, and a logged `binding_refusal` is `unknown_binding` unless both the bindings
+   it names are the one the catalogue has for its id.
 3. **A failed scan**, after step 2 (`header_before_withdrawal`): the link ends, no entry is read and the
    node is not eligible (`withdraw_on_failed_scan`).
 4. **Entry stop evidence**. An assignment entry stamped with this catalogue's id that the catalogue lacks
@@ -1157,6 +1158,10 @@ A binding is sent when it is made, and every unanswered one of an installation a
 it, in the order they were bound and after that welcome's resends. An unacknowledged frame is repeated only
 while it would still be chosen; otherwise the link ends, and the next welcome chooses again.
 
+A `result` naming an id the catalogue does not bind, or binds to another run, epoch or assignment, stops
+the catalogue (`unknown_binding`) and answers nothing. One whose answer or result is unequal to the
+committed one holds the run (`command_conflict`), and the committed answer stands.
+
 The first `result` naming a binding's id, run, epoch and assignment, or the reply a manifest carries,
 becomes its answer, for good, and releases the requests waiting for it. A request that no answer reaches
 within the request timeout is told `pending`; the binding stands, and a later request with the id reads it.
@@ -1173,7 +1178,7 @@ the process holds is written `unfinished` (`unfinished_is_final`), at the worker
 is met later: it answers `indeterminate` for good and is not forwarded again. A log that cannot be read
 answers nothing. A logged id with another binding is refused: nothing is answered or changed, and the
 refusal is logged once as evidence of kind `binding_refusal` (the id, the binding logged and the one
-received), which the next `hello` carries.
+received), which the next `hello` carries and which stops the catalogue there.
 
 An id with no log is executed only for a `command` whose binding's assignment has a `live` record of that
 run and epoch, or for an `abort` a `pending` one, with no record of a later epoch of the run
@@ -1315,7 +1320,7 @@ Each ends the hello's link before any welcome.
 | 11 | a worker generation above the catalogue's | `gen_ahead` |
 | 12 | an assignment of this catalogue unknown, different or at a future epoch, or a tuple or watermark at one | `unknown_assignment` |
 | 13 | a watermark beyond what is committed | `watermark_ahead` |
-| 14 | a command binding, an orphan entry's included, unknown or different | `unknown_binding` |
+| 14 | a command binding, an orphan entry's or a logged `binding_refusal`'s included, unknown or different; a `result` frame naming one stops the catalogue too | `unknown_binding` |
 | 15 | another catalogue id | `catalogue_mismatch` |
 
 ### Reports with no authority

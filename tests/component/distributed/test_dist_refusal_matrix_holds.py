@@ -8,6 +8,10 @@ Rows 21 and 24: a completion that contradicts what the catalogue holds (PRD P.9,
 short tuple is the worker's own `finished` frame or `hello` altered on the way; a rolled back record is
 the worker's own earlier one put back, and reported by its next scan.
 
+Row 29: a command log the worker cannot read, as its next scan reports it. Row 30: a result unequal
+to the committed one, the worker's own `result` altered on its way, which the worker's log then
+contradicts in a `hello`, or delivered a second time altered.
+
 Row 22: a tuple that proves nothing: by itself, or against the launcher's read beside it. The worker's
 own `finished` frame or `hello` is altered on the way (PRD P.9).
 
@@ -18,6 +22,7 @@ worker's buffer nor the controller's cursors moving.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import functools
 import os
@@ -40,6 +45,8 @@ from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
 from tests.component.distributed.test_dist_links import (
+    ANSWERS,
+    Answering,
     Connection,
     Wire,
     assigned,
@@ -607,3 +614,71 @@ async def test_hold_rolled_back_record(wire, name: str) -> None:
     assert wire.rows(HOLDS) == [("run-1", one.cause)]
     assert wire.rows(PENDING) == [("run-1", "succeeded", 3)]
     assert wire.rows(VERDICTS) == one.verdicts and wire.committed() == before
+
+
+@pytest.fixture
+def answering(tmp_path):
+    one = Answering(tmp_path)
+    yield one
+    one.close()
+
+
+async def answer_sent(wire: Answering) -> str:
+    """c-1 bound and logged answered at the worker: its `result`, not yet delivered."""
+    [frame] = await wire.told(("c-1", "run-1"))
+    await wire.give_down(frame)
+    [result] = [message for message in wire.take_up() if decoded(message)["type"] == "result"]
+    return result
+
+
+def cut_short(path: Path) -> None:
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+
+
+def of_another_command(path: Path) -> None:
+    path.write_bytes(path.read_bytes().replace(b'"c-1"', b'"c-2"'))
+
+
+@pytest.mark.parametrize("damage", [cut_short, of_another_command], ids=["torn", "unreadable"])
+async def test_hold_command_unproven(answering, damage: Callable[[Path], None]) -> None:
+    await answer_sent(answering)  # and lost
+    [log] = Path(answering.records.state_dir, "commands").glob("*.json")
+    damage(log)
+    [entry] = decoded(await answering.hello())["entries"]
+    assert [one["state"] for one in entry["commands"]] == ["unreadable"]
+
+    await answering.connect()
+    sent = list(answering.down)
+    await answering.pump()
+    await answering.interval()
+    await answering.pump()
+
+    assert answering.rows(HOLDS) == [("run-1", "command_unproven")]
+    assert [decoded(message)["type"] for message in sent] == ["welcome"]
+    assert answering.rows(ANSWERS) == [("c-1", None)] and answering.rows("SELECT * FROM stop") == []
+    line = codec.canonical_dumps({"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}})
+    asked = asyncio.create_task(answering.controlling.admin.handle(line))
+    await asyncio.sleep(0)
+    answering.controller.clock.advance(answering.controller.request_timeout)
+    assert await asked == {"ok": True, "id": "c-1", "state": "pending"}
+
+
+@pytest.mark.parametrize("delivery", ["manifest", "frame"])
+async def test_hold_command_conflict(answering, delivery: str) -> None:
+    result = await answer_sent(answering)
+    other = {"answer": "ok", "result": 1}
+    # the answer committed: the worker's own, or with a `hello` to bring the worker's, another
+    assert answering.give_up(changed(result, **other) if delivery == "manifest" else result)
+    committed = answering.rows(ANSWERS)
+    assert committed[0][1] is not None and answering.rows(HOLDS) == []
+
+    if delivery == "manifest":
+        admit(answering, await answering.hello())
+    else:
+        answering.take_down()
+        assert answering.give_up(changed(result, number=decoded(result)["number"] + 1, **other))
+        [ack] = of_type(answering.take_down(), "link_ack")
+        assert [done["disposition"] for done in ack["dispositions"]] == ["refused"]
+
+    assert answering.rows(HOLDS) == [("run-1", "command_conflict")]
+    assert answering.rows(ANSWERS) == committed and answering.rows("SELECT * FROM stop") == []
