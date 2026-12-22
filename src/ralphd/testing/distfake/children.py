@@ -17,18 +17,28 @@ own.
 
 ``... hold <run dir>`` competes for a run's lock: it takes it without waiting and prints ``held``, or
 prints ``busy``; either way it then echoes each line it is given until its input ends, so a test can
-see that nothing signalled it.
+see that nothing signalled it. ``... wait <run dir>`` competes by waiting: it prints ``waiting``, then
+``held`` once it has the lock, and echoes the same way.
+
+``... detach <dir> <when> <launch argument>`` is an engine that detaches: it forks twice, with a new
+session between, and ends, leaving the run's lock with a process that is nobody's child and that no
+identity record names. ``when`` is ``unidentified``, to do so holding the lock with no record
+written, or ``identified``, to start as the fake engine does and detach once ``<dir>/gate`` is opened.
+The process left behind adds its pid and start time to ``<dir>/detached-engines`` and ends when the
+test opens the FIFO ``<dir>/detached``.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import sys
 from collections.abc import Collection
 
-from ralphd.dist.lock import RunLock, try_lock
+from ralphd.dist.lock import RunLock, lock_path, try_lock
 from ralphd.dist.protocol import engine_records
+from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.testing.distfake import engine
 
@@ -36,6 +46,8 @@ REACHED_FILE = "reached"
 RELEASE_FIFO = "release"
 GATE_FIFO = "gate"
 ENGINES_FILE = "engines"
+DETACHED_FIFO = "detached"
+DETACHED_FILE = "detached-engines"
 
 
 class Barrier:
@@ -90,10 +102,14 @@ class BarrierFilesystem(Filesystem):
         return data
 
 
-def gated_engine(directory: str, argument: str) -> int:
+def _note_process(directory: str, name: str) -> None:
     pid = os.getpid()
-    with open(os.path.join(directory, ENGINES_FILE), "a", encoding="ascii") as engines:
-        engines.write(f"{pid} {engine_records.proc_start_time(pid)}\n")
+    with open(os.path.join(directory, name), "a", encoding="ascii") as handle:
+        handle.write(f"{pid} {engine_records.proc_start_time(pid)}\n")
+
+
+def gated_engine(directory: str, argument: str) -> int:
+    _note_process(directory, ENGINES_FILE)
     gate = os.path.join(directory, GATE_FIFO)
     if os.path.exists(gate):
         with open(gate, "rb") as handle:
@@ -102,10 +118,35 @@ def gated_engine(directory: str, argument: str) -> int:
     return engine.main([argument])
 
 
-def engines_of(directory: str | os.PathLike[str]) -> list[tuple[int, int]]:
-    """The pid and start time of each engine process the gate directory has seen."""
+def detaching_engine(directory: str, when: str, argument: str) -> int:
+    """The ``detach`` engine: the process its spawner sees ends, and another keeps the run's lock."""
+    launch = engine_records.read_launch_argument(argument)
+    run_dir = launch.pop("run_dir")
+    if when == "identified":
+        if not engine.FakeEngine(run_dir, clock=SystemClock(), **launch).start():
+            return engine.EXIT_REFUSED
+        with open(os.path.join(directory, GATE_FIFO), "rb") as gate:
+            gate.read()
+    elif try_lock(run_dir) is None:  # held by its descriptor, which the forks take with them
+        return engine.EXIT_REFUSED
+    middle = os.fork()
+    if middle:
+        os.waitpid(middle, 0)
+        return 0
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    _note_process(directory, DETACHED_FILE)
+    with open(os.path.join(directory, DETACHED_FIFO), "rb") as release:
+        release.read()
+    os._exit(0)
+
+
+def engines_of(directory: str | os.PathLike[str], name: str = ENGINES_FILE) -> list[tuple[int, int]]:
+    """The pid and start time of each engine process the gate directory has seen; with
+    `DETACHED_FILE`, of each process a ``detach`` engine left behind."""
     try:
-        with open(os.path.join(directory, ENGINES_FILE), encoding="ascii") as handle:
+        with open(os.path.join(directory, name), encoding="ascii") as handle:
             lines = handle.read().splitlines()
     except FileNotFoundError:
         return []
@@ -125,19 +166,32 @@ def open_fifo(path: str | os.PathLike[str], data: bytes = b"") -> bool | None:
     return True
 
 
-def hold(run_dir: str) -> int:
-    lock: RunLock | None = try_lock(run_dir)
-    print("busy" if lock is None else "held", flush=True)
+def _echo() -> int:
     for line in sys.stdin:
         print(line, end="", flush=True)
     return 0
 
 
+def hold(run_dir: str) -> int:
+    lock: RunLock | None = try_lock(run_dir)
+    print("busy" if lock is None else "held", flush=True)
+    return _echo()
+
+
+def wait(run_dir: str) -> int:
+    os.makedirs(run_dir, exist_ok=True)
+    lock = os.open(lock_path(run_dir), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    print("waiting", flush=True)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("held", flush=True)
+    return _echo()
+
+
 def main(argv: list[str]) -> int:
-    commands = {"engine": (gated_engine, 2), "hold": (hold, 1)}
+    commands = {"engine": (gated_engine, 2), "hold": (hold, 1), "wait": (wait, 1), "detach": (detaching_engine, 3)}
     name, arguments = (argv[0], argv[1:]) if argv else ("", [])
     if name not in commands or len(arguments) != commands[name][1]:
-        print("usage: python -m ralphd.testing.distfake.children engine|hold ...", file=sys.stderr)
+        print("usage: python -m ralphd.testing.distfake.children engine|hold|wait|detach ...", file=sys.stderr)
         return 2
     return commands[name][0](*arguments)
 
