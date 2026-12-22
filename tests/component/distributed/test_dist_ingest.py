@@ -166,6 +166,17 @@ class Rig:
             handle.write(data)
 
 
+class WatchedReads(Filesystem):
+    """How far into a source any read got."""
+
+    furthest = 0
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        data = super().read_range(fd, start, stop)
+        self.furthest = max(self.furthest, start + len(data))
+        return data
+
+
 @contextlib.contextmanager
 def rig_at(path):
     database = path / "catalogue.db"
@@ -231,6 +242,34 @@ async def test_bytes_past_the_mark_are_left_for_a_later_read(rig) -> None:
     await rig.ingestor.ingest()
 
     assert rig.buffered() == [1] and rig.reports() == []
+
+
+def bytes_read() -> int:
+    """How many bytes this process has asked the kernel for and got, by any call."""
+    with open("/proc/self/io", encoding="ascii") as handle:
+        return int(dict(line.split(": ") for line in handle)["rchar"])
+
+
+@pytest.mark.parametrize("ingested", [0, 1], ids=["the_first_read", "a_later_read"])
+async def test_no_byte_past_the_mark_is_read(rig, ingested: int) -> None:
+    await rig.prepare()
+    fs = WatchedReads()
+    rig.ingestor = rig._ingestor(fs)
+    engine = rig.engine()
+    assert engine.start()
+    run_events(engine, ingested)
+    await rig.ingestor.ingest()
+    run_events(engine, 1)
+    marked = os.path.getsize(rig.source())
+    tail = b"x" * (8 << 20)
+    rig.append(tail)
+
+    before = bytes_read()
+    await rig.ingestor.ingest()
+
+    assert bytes_read() - before < len(tail)
+    assert fs.furthest == marked
+    assert rig.buffered() == list(range(1, ingested + 2)) and rig.reports() == []
 
 
 async def test_a_starting_engine_is_waited_for(rig) -> None:

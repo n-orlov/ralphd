@@ -32,6 +32,7 @@ from ralphd.dist.protocol import codec
 MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
 
 _TEMP_SUFFIX = ".tmp"
+_READ_SIZE = 1 << 20  # the most bytes `read_range` asks for at once
 
 
 class UnreadableRecord(Exception):
@@ -99,23 +100,32 @@ class Filesystem:
 
     def read(self, path: str) -> bytes:
         """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
-        # O_NONBLOCK: a FIFO at the path is refused, not waited on
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        fd, _ = self.open_read(path)
         with os.fdopen(fd, "rb", closefd=True) as handle:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise UnreadableRecord(path, "not_a_file")
             return handle.read()
 
-    def read_from(self, path: str, offset: int) -> tuple[os.stat_result, bytes]:
-        """The status of the regular file at `path` and its bytes from `offset` on, both of the one
-        file opened; `OSError` or `UnreadableRecord` otherwise."""
+    def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        """The regular file at `path`, open for reading, and its status; `OSError` or
+        `UnreadableRecord` otherwise."""
+        # O_NONBLOCK: a FIFO at the path is refused, not waited on
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb", closefd=True) as handle:
+        try:
             status = os.fstat(fd)
             if not stat.S_ISREG(status.st_mode):
                 raise UnreadableRecord(path, "not_a_file")
-            handle.seek(offset)
-            return status, handle.read()
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, status
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        """The file's bytes from `start` up to `stop`, fewer where it ends before; none at or past
+        `stop` is read."""
+        pieces = []
+        while start < stop and (piece := os.pread(fd, min(stop - start, _READ_SIZE), start)):
+            pieces.append(piece)
+            start += len(piece)
+        return b"".join(pieces)
 
 
 REAL = Filesystem()

@@ -15,7 +15,7 @@ needs.require_websockets()
 
 from ralphd.dist.protocol import engine_records, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
-from tests.component.distributed.test_dist_ingest import rig_at
+from tests.component.distributed.test_dist_ingest import WatchedReads, rig_at
 
 pytestmark = pytest.mark.component
 
@@ -64,10 +64,12 @@ async def test_guard_ingest_within_mark(rig, variant: str) -> None:
         engine.step()
     assert len(rig.lines()) == 2
 
+    rig.ingestor.fs = reads = WatchedReads()
     await rig.ingestor.ingest()
 
     mark = read_record(engine_records.mark_path(rig.run_dir, 1), engine_records.MARK_FIELDS)
     assert rig.buffered() == list(range(1, mark["count"] + 1)), "J2: an event past the durable mark was taken"
+    assert reads.furthest == mark["length"], "J2: bytes past the durable mark were read"
     assert rig.holds() == []
     assert seam.hits()["ingest_within_mark"] > 0
 

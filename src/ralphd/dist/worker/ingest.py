@@ -6,7 +6,8 @@ source's new complete lines up to the engine's durable mark [``ingest_within_mar
 the chained hash from the last buffered event to that mark, which it must equal
 [``prefix_verified_before_send``]. Only then is each line buffered, one record per event, so a
 restart or a trim resumes from verified state. Bytes past the mark, a partial last line among them,
-are left for a later read.
+are never read, but left for a later look; after the engine's exit nothing more can cover them
+[``final_mark_equals_source``].
 
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
 or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
@@ -44,7 +45,7 @@ CASES: tuple[str, ...] = (
     "shorter_than_mark",
     "hash_differs",
     "unreadable",
-    "partial_after_exit",
+    "longer_after_exit",
     "mark_missing",
     "mark_other_source",
     "final_mark_differs",
@@ -94,33 +95,41 @@ def read_history(
     except UnreadableRecord:
         mark_case = "unreadable"
     try:
-        status, data = fs.read_from(engine_records.source_path(run_dir, epoch), start)
+        fd, status = fs.open_read(engine_records.source_path(run_dir, epoch))
     except FileNotFoundError:
         raise HistoryUnavailable("source_missing") from None
     except (OSError, UnreadableRecord):
         raise HistoryUnavailable("unreadable") from None
-    found = (str(status.st_dev), str(status.st_ino))
-    if identity is not None and found != identity:
-        raise HistoryUnavailable("source_replaced")
-    if mark is None:
-        raise HistoryUnavailable(mark_case)
-    if (mark["device"], mark["inode"]) != found:
-        raise HistoryUnavailable("mark_other_source")
-    if status.st_size < offset:
-        raise HistoryUnavailable("shorter_than_offset")
-    if status.st_size < mark["length"]:
-        raise HistoryUnavailable("shorter_than_mark")
-    if exited and data and not data.endswith(b"\n"):
-        raise HistoryUnavailable("partial_after_exit")
+    try:
+        found = (str(status.st_dev), str(status.st_ino))
+        if identity is not None and found != identity:
+            raise HistoryUnavailable("source_replaced")
+        if mark is None:
+            raise HistoryUnavailable(mark_case)
+        if (mark["device"], mark["inode"]) != found:
+            raise HistoryUnavailable("mark_other_source")
+        if status.st_size < offset:
+            raise HistoryUnavailable("shorter_than_offset")
+        if status.st_size < mark["length"]:
+            raise HistoryUnavailable("shorter_than_mark")
+        # a partial last line, or a whole one no mark says is durable
+        if exited and status.st_size > mark["length"] and seam.enabled("final_mark_equals_source"):
+            raise HistoryUnavailable("longer_after_exit")
+        stop = mark["length"] if seam.enabled("ingest_within_mark") else status.st_size
+        try:
+            data = fs.read_range(fd, start, stop)
+        except OSError:
+            raise HistoryUnavailable("unreadable") from None
+    finally:
+        os.close(fd)
     if last is not None and hashlib.sha256(data[: offset - start]).hexdigest() != last["sha256"]:
         raise HistoryUnavailable("hash_differs")
 
-    stop = mark["length"] if seam.enabled("ingest_within_mark") else start + len(data)
     reached = (count, chain) if offset == mark["length"] else None
     records: list[dict[str, Any]] = []
     end = offset
     # the last piece has no newline: a partial line, left until it is complete
-    for piece in data[offset - start : max(stop - start, offset - start)].split(b"\n")[:-1]:
+    for piece in data[offset - start :].split(b"\n")[:-1]:
         line = piece + b"\n"
         count += 1
         chain = engine_records.chain_hash(chain, line)

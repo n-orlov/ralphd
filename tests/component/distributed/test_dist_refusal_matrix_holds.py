@@ -8,6 +8,7 @@ worker's buffer nor the controller's cursors moving.
 
 from __future__ import annotations
 
+import errno
 import os
 from collections.abc import Callable
 from typing import NamedTuple
@@ -70,12 +71,23 @@ def shorter_than_mark(rig: Rig) -> None:
 
 
 class DeniedSource(Filesystem):
-    def read_from(self, path: str, offset: int):
-        raise PermissionError(path)
+    def open_read(self, path: str):
+        if path.endswith(".jsonl"):
+            raise PermissionError(path)
+        return super().open_read(path)
+
+
+class FailingSource(Filesystem):
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        raise OSError(errno.EIO, "the disk fails")
 
 
 def unreadable_source(rig: Rig) -> None:
     rig.ingestor.fs = DeniedSource()
+
+
+def failing_source(rig: Rig) -> None:
+    rig.ingestor.fs = FailingSource()
 
 
 def unreadable_mark(rig: Rig) -> None:
@@ -84,6 +96,10 @@ def unreadable_mark(rig: Rig) -> None:
 
 def partial_line(rig: Rig) -> None:
     rig.append(b'{"assignment"')
+
+
+def unmarked_line(rig: Rig) -> None:
+    rig.append(b'{"n":4}\n')
 
 
 def no_mark(rig: Rig) -> None:
@@ -121,9 +137,11 @@ UNAVAILABLE = {
     "a_line_altered_before_the_first_read": Case(
         "hash_differs", lambda rig: alter_line(rig, 1), emitted=0, then=2, before_any_read=True
     ),
-    "the_source_cannot_be_read": Case("unreadable", unreadable_source),
+    "the_source_cannot_be_opened": Case("unreadable", unreadable_source),
+    "the_source_cannot_be_read": Case("unreadable", failing_source),
     "the_mark_cannot_be_read": Case("unreadable", unreadable_mark),
-    "a_partial_line_after_the_exit": Case("partial_after_exit", partial_line, then=2),
+    "a_partial_line_after_the_exit": Case("longer_after_exit", partial_line, then=2),
+    "a_line_no_mark_covers_after_the_exit": Case("longer_after_exit", unmarked_line, then=2),
     "the_mark_is_missing": Case("mark_missing", no_mark),
     "the_mark_names_another_source": Case("mark_other_source", mark_of_another_source),
     "the_final_mark_differs": Case("final_mark_differs", other_final_mark, then=2),

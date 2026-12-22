@@ -743,7 +743,9 @@ commands logged for it, one `lock` entry per run directory with a held lock and 
 The worker (`ralphd.dist.worker.ingest`) reads an engine's source for each `pending` or `live` record
 whose engine the launcher identifies: `live`, or `exited` even where the worker never read it `live`. A
 `starting` one is waited for. It reads only up to the engine's durable mark (`ingest_within_mark`), so
-bytes past it, a partial last line among them, wait for a later read. It checks that the source is the
+bytes past it, a partial last line among them, stay unread until a later mark covers them. After the
+engine's exit no later mark comes, so a source longer than its mark is unavailable history, whatever the
+bytes past it are (`final_mark_equals_source`). It checks that the source is the
 file the mark names, and the one it read first, which it records, and recomputes the chained hash from the last buffered
 event up to the mark, which it must equal, before it buffers any of the new lines
 (`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
@@ -762,7 +764,7 @@ one `history_unavailable` evidence entry, its body the run, epoch, assignment an
 | `shorter_than_mark` | a source shorter than the mark |
 | `hash_differs` | the last buffered line changed, or lines that do not give the mark's count and chain |
 | `unreadable` | a source or a mark that cannot be read |
-| `partial_after_exit` | a partial last line after the engine's exit |
+| `longer_after_exit` | after the engine's exit, a source longer than the mark: a partial last line, or a whole one no mark covers |
 | `mark_missing` | no mark |
 | `mark_other_source` | a mark naming another source |
 | `final_mark_differs` | after the exit, verified lines that are not the exit record's final mark |
