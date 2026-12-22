@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from types import FrameType
 
 from .docker import (
     CREATED_LABEL,
@@ -590,7 +592,7 @@ DIST_MEM = {"dist-controller": "1g", "dist-worker": "1g", "cli": "512m"}
 DEFAULT_MEM = "512m"
 SCENARIO_DEADLINE_S = 100.0      # inside the suite's per-test timeout
 TEARDOWN_RESERVE_S = 30.0
-TEARDOWN_FLOOR_S = 10.0          # the least a whole teardown gets, after a body that overran
+INTERRUPT_AGAIN_S = 0.5          # until a body that caught the interrupt has ended
 
 
 class _Bounded(Docker):
@@ -620,12 +622,15 @@ class DistStack(Stack):
     Every container, network and volume carries ``Stack.labels``' full set and is recorded. Every
     mount is a volume made here, the ones an image declares included. ``deadline`` bounds the whole
     scenario and its last ``reserve`` seconds are kept for teardown: each docker command in the body
-    is cut to what is left before the reserve. Teardown as a whole ends by the deadline, however slow
-    the daemon is: each of its commands may use at most half of the time teardown has left, so a hung
-    one leaves the later ones theirs. (A body that ran on past its own bound without docker leaves
-    teardown ``TEARDOWN_FLOOR_S`` in all, not per command.) Teardown removes by recorded id, then by
-    label, and an object it cannot remove (or cannot prove gone) in that time raises ``CleanupError``,
-    chained onto the failure that was already under way.
+    is cut to what is left before the reserve, and when the reserve begins an interval timer raises
+    ``StackTimeout`` in the body, whatever it is doing (a wait or a loop without docker included).
+    Teardown as a whole ends by the deadline, however slow the daemon is: each of its commands may use
+    at most half of the time teardown has left, so a hung one leaves the later ones theirs. Teardown
+    removes by recorded id, then by label, and an object it cannot remove (or cannot prove gone) in
+    that time raises ``CleanupError``, chained onto the failure that was already under way.
+
+    The timer is ``SIGALRM``'s, so ``up`` runs on the main thread, as a ``with`` statement of the
+    test itself, and refuses when something else already uses that timer.
     """
 
     roles: dict[str, str] = field(default_factory=lambda: dict(DIST_ROLES))
@@ -645,6 +650,8 @@ class DistStack(Stack):
         self._ends = self.clock() + self.deadline
         self._teardown_ends: float | None = None       # set once teardown begins
         self._helpers = 0
+        self._handler_before: object = None            # SIGALRM's, while the timer is ours
+        self._armed = False
 
     # ---- the deadline -------------------------------------------------------------------
     def remaining(self) -> float:
@@ -659,9 +666,37 @@ class DistStack(Stack):
             return min(timeout, left / 2)
         left = self.remaining()
         if left <= 0:
-            raise StackTimeout(f"the scenario deadline ({self.deadline:g}s, {self.reserve:g}s of "
-                               f"it reserved for teardown) has passed")
+            raise self._body_is_over()
         return min(timeout, left)
+
+    def _body_is_over(self) -> StackTimeout:
+        return StackTimeout(f"the scenario deadline ({self.deadline:g}s, {self.reserve:g}s of it "
+                            f"reserved for teardown) has passed")
+
+    def _arm(self) -> None:
+        """Have the body interrupted when the reserve begins, and again until it has ended."""
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("a distributed scenario's stack runs on the main thread: its deadline "
+                               "interrupts the body by a signal")
+        if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+            raise RuntimeError("SIGALRM's timer is already in use: the scenario deadline needs it")
+        self._handler_before = signal.signal(signal.SIGALRM, self._interrupt)
+        self._armed = True
+        signal.setitimer(signal.ITIMER_REAL, max(self.remaining(), 0.001), INTERRUPT_AGAIN_S)
+
+    def _disarm(self) -> None:
+        if self._armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self._handler_before)
+            self._armed = False
+
+    def _interrupt(self, _signum: int, frame: FrameType) -> None:
+        # An exception raised in contextlib's own frames, or in ``up``'s, could leave the ``with``
+        # statement without its teardown. Control is there only in passing: the next tick raises.
+        passing = (frame.f_globals.get("__name__") == contextlib.__name__
+                   or frame.f_code is DistStack.up.__wrapped__.__code__)
+        if self._teardown_ends is None and not passing:
+            raise self._body_is_over()
 
     # ---- docker -------------------------------------------------------------------------
     def d(self, endpoint: str) -> Docker:
@@ -766,6 +801,7 @@ class DistStack(Stack):
            reserve: float = TEARDOWN_RESERVE_S, cpusets: dict[str, str] | None = None,
            docker: DockerFactory | None = None, records: Records | None = None,
            clock: Callable[[], float] = time.monotonic) -> Iterator[DistStack]:
+        """``Stack.up`` for one scenario: reap, bring up, hand over, tear down by the deadline."""
         stack = cls(placement, images, attempt or attempt_id(),
                     roles=dict(DIST_ROLES if roles is None else roles), deadline=deadline,
                     reserve=reserve, clock=clock, docker=docker, records=records or images.records,
@@ -774,12 +810,15 @@ class DistStack(Stack):
                                   records=stack.records)
         failure: BaseException | None = None
         try:
+            stack._arm()
             stack.start()
             yield stack
         except BaseException as exc:
             failure = exc
             raise
         finally:
+            stack._teardown_ends = stack._ends      # from here on no interrupt is raised
+            stack._disarm()
             down = stack.down()
             if down["unverified"] or any(ids for kinds in down["left"].values()
                                          for ids in kinds.values()):
@@ -792,7 +831,7 @@ class DistStack(Stack):
         cannot remove). A command that fails or times out does not keep the later ones from running.
         ``left`` is what still carries the label, ``unverified`` the endpoints that would not say."""
         t0 = self.clock()
-        self._teardown_ends = max(self._ends, t0 + TEARDOWN_FLOOR_S)
+        self._teardown_ends = self._ends
         errors: list[str] = []
 
         def attempted(call: Callable, *args):

@@ -7,7 +7,10 @@ left. A fake daemon answers and a hand-set clock stands for time."""
 from __future__ import annotations
 
 import contextlib
+import signal
 import socket
+import sys
+import threading
 
 import pytest
 
@@ -244,16 +247,93 @@ def test_a_hung_removal_leaves_the_rest_of_teardown_its_time(rig):
     assert rig.daemon.objects() == []
 
 
-@pytest.mark.parametrize(("seconds", "clean"), [(0, True), (600, False)], ids=["quick", "hung"])
-def test_a_body_that_overran_the_deadline_leaves_teardown_one_short_bound_in_all(
-        rig, seconds, clean):
-    with contextlib.nullcontext() if clean else pytest.raises(l2.CleanupError), rig.up() as stack:
+def _spins(rig):
+    while True:
+        rig.clock.now += 1                      # python's own time: no docker command to cut
+        if rig.clock.now >= 1000 + 70:
+            signal.raise_signal(signal.SIGALRM)
+
+
+def _waits(rig):
+    rig.clock.now = 1000 + 70
+    signal.setitimer(signal.ITIMER_REAL, 0.001, 0.5)      # the armed timer, its first delay over
+    threading.Event().wait(60)
+
+
+def _swallows_the_first(rig):
+    with contextlib.suppress(Exception):
+        _spins(rig)
+    signal.raise_signal(signal.SIGALRM)
+
+
+@pytest.mark.parametrize("body", [_spins, _waits, _swallows_the_first])
+def test_a_body_that_runs_no_docker_command_is_interrupted_when_the_reserve_begins(rig, body):
+    before = signal.getsignal(signal.SIGALRM)
+    with pytest.raises(l2.StackTimeout, match="deadline"), \
+            rig.up(deadline=100, reserve=30) as stack:
         run_all(stack)
-        rig.clock.now += 105                    # python's own time: no docker command was cut
-        closing = rig.clock.now
-        _takes(rig, seconds)
-    assert rig.clock.now <= closing + 10
-    assert (rig.daemon.objects() == []) is clean
+        first, again = signal.getitimer(signal.ITIMER_REAL)
+        assert 0 < first <= 70, "the body is not interrupted before the reserve"
+        assert again > 0, "a body that catches the interrupt runs on"
+        _takes(rig, 4)
+        body(rig)
+        pytest.fail("the body outlived its bound")
+    assert rig.clock.now <= 1000 + 100
+    assert rig.daemon.objects() == []
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    assert signal.getsignal(signal.SIGALRM) is before
+
+
+@pytest.mark.parametrize("code", [
+    pytest.param(contextlib._GeneratorContextManager.__exit__.__code__, id="contextlib"),
+    pytest.param(l2.DistStack.up.__wrapped__.__code__, id="up"),
+])
+def test_an_interrupt_between_the_body_and_teardown_does_not_skip_teardown(rig, code):
+    hit = []
+
+    def on_call(frame, event, arg):
+        if event == "call" and frame.f_code is code and not hit:
+            hit.append(frame)
+            signal.getsignal(signal.SIGALRM)(signal.SIGALRM, frame)
+
+    try:
+        with rig.up() as stack:
+            run_all(stack)
+            sys.setprofile(on_call)
+    finally:
+        sys.setprofile(None)
+    assert hit
+    assert rig.daemon.objects() == []
+
+
+def test_teardown_never_starts_a_command_past_the_deadline(rig):
+    """The whole process was stalled, so no interrupt could come: what is left is said, not
+    silently left, and the next session's reap has it."""
+    with pytest.raises(l2.CleanupError, match="endpoint:local"), rig.up(deadline=100) as stack:
+        run_all(stack)
+        rig.clock.now += 100
+        mark = len(rig.daemon.log)
+    assert rig.daemon.log[mark:] == []
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_the_stack_refuses_where_its_deadline_could_not_interrupt_the_body(rig):
+    raised = []
+
+    def elsewhere():
+        try:
+            with rig.up():
+                pass
+        except RuntimeError as exc:
+            raised.append(str(exc))
+
+    thread = threading.Thread(target=elsewhere)
+    thread.start()
+    thread.join()
+    assert len(raised) == 1 and "main thread" in raised[0]
+    with rig.up(), pytest.raises(RuntimeError, match="already in use"), rig.up(attempt="att-2"):
+        pytest.fail("never up")
+    assert rig.daemon.objects() == []
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["after-success", "beside-a-failure"])
