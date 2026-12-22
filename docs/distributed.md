@@ -1198,7 +1198,8 @@ leaves the command `indeterminate`. `done` is written only from that evidence (`
 with its `source` `engine` or `launcher`, and the answer is then sent on the newest welcomed link. An
 answer that finds no link is not lost: the next welcome delivers the binding again, and the log answers.
 A negative answer or a `begin` that cannot be written ends the link, so the next welcome delivers it
-again.
+again. An id that got no log is then handled as new. A `begin` that reached the log but whose write failed
+has no execution: it is `unfinished` when it is met, though nothing was forwarded.
 
 An `abort` sends the launcher `cancel` while the record is `pending` and `stop` once it is `live`, under
 its own command id, and the same request again every 0.1 s until the reply answers it: a request or a

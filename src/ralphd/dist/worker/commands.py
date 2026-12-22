@@ -6,7 +6,8 @@ registration of the execution and ``begin``.
 
 A logged id answers from its log: ``done`` its answer, ``unfinished`` `indeterminate`, and ``begin``
 of this process joins the execution in flight. A ``begin`` that no execution of this process holds is
-``unfinished`` for good [``unfinished_is_final``]. A log that cannot be read answers nothing. A logged
+``unfinished`` for good [``unfinished_is_final``], one whose write failed too, though nothing was
+forwarded: no frame starts a logged id. A log that cannot be read answers nothing. A logged
 id with another binding is refused here: nothing is answered and the refusal is logged as evidence
 (``manifest.BINDING_REFUSAL_KIND``).
 
@@ -134,7 +135,6 @@ class Commands:
         self.fs = fs
         self._locks: dict[str, asyncio.Lock] = {}  # by command id
         self._running: dict[str, asyncio.Task[None] | None] = {}  # the executions in flight
-        self._unbegun: set[str] = set()  # ids whose `begin` write failed: nothing was forwarded
 
     def close(self) -> None:
         """The process is stopping: the executions in flight stay ``begin`` in the log."""
@@ -164,7 +164,7 @@ class Commands:
                 # before any await: an execution leaves `_running` only once ``done`` is written
                 if command in self._running:
                     return None
-                if command in self._unbegun or not seam.enabled("unfinished_is_final"):
+                if not seam.enabled("unfinished_is_final"):
                     await self._start(command, held["binding"], generation)
                     return None
             await self.store.mark_unfinished(command)
@@ -215,9 +215,7 @@ class Commands:
             await self.store.begin_command(command, binding, generation)
         except BaseException:
             del self._running[command]
-            self._unbegun.add(command)
             raise
-        self._unbegun.discard(command)
         self._running[command] = asyncio.ensure_future(self._execute(command, dict(binding)))
 
     async def _execute(self, command: str, binding: Mapping[str, Any]) -> None:

@@ -43,11 +43,14 @@ HOLDING = '{"events":0,"hold_at":0}'
 
 
 class Failing(Filesystem):
-    """A disk whose next directory sync fails once `armed`."""
+    """A disk whose next directory sync fails once `armed`, or the first one with `behind` there."""
 
     armed = False
+    behind: Path | None = None
 
     def fsync_dir(self, path: str) -> None:
+        if self.behind is not None and self.behind.exists():
+            self.armed, self.behind = True, None
         if self.armed:
             self.armed = False
             raise OSError(errno.EIO, "no sync")
@@ -179,6 +182,9 @@ class Commanded:
     def log(self, command: str = "c-1") -> str | None:
         found = self.records.command(command)
         return None if found is None else found["state"]
+
+    def log_path(self, command: str = "c-1") -> Path:
+        return self.state / "commands" / f"{hashlib.sha256(command.encode()).hexdigest()}.json"
 
     def forwarded(self) -> bool:
         return Path(engine_records.inbox_dir(self.run_dir, 1)).exists()
@@ -413,7 +419,9 @@ async def test_a_negative_answer_that_cannot_be_written_ends_the_link_and_is_not
     assert worker.answers() == [("c-1", "superseded", None)]
 
 
-async def test_a_begin_that_cannot_be_written_forwards_nothing_and_the_next_delivery_executes(worker, sends) -> None:
+async def test_a_begin_that_never_reached_the_log_forwards_nothing_and_the_next_delivery_executes(
+    worker, sends
+) -> None:
     await worker.take("live")
     worker.spawn()
     worker.fs.armed = True
@@ -421,7 +429,7 @@ async def test_a_begin_that_cannot_be_written_forwards_nothing_and_the_next_deli
     with pytest.raises(Unacceptable, match="no sync"):
         await worker.deliver()
     await worker.run()
-    assert sends == [] and worker.answers() == []
+    assert sends == [] and worker.answers() == [] and worker.log() is None
 
     await worker.connect()
     await worker.deliver()
@@ -480,7 +488,7 @@ async def test_a_log_that_cannot_be_read_answers_nothing(worker) -> None:
     await worker.take("live")
     worker.spawn()
     await worker.records.begin_command("c-1", BINDING)
-    log = worker.state / "commands" / f"{hashlib.sha256(b'c-1').hexdigest()}.json"
+    log = worker.log_path()
     log.write_bytes(b'{"command":')
 
     await worker.deliver()
@@ -522,6 +530,25 @@ async def test_a_begin_that_no_execution_holds_is_unfinished_when_it_is_met(work
 
     assert worker.answers() == [("c-1", "indeterminate", None)]
     assert worker.log() == "unfinished" and not worker.forwarded()
+
+
+@pytest.mark.parametrize("frame_type", ["command", "lookup"])
+async def test_a_begin_whose_sync_failed_is_unfinished_and_never_forwarded(worker, frame_type: str) -> None:
+    await worker.take("live")
+    worker.spawn()
+    worker.fs.behind = worker.log_path()
+    with pytest.raises(Unacceptable, match="no sync"):
+        await worker.deliver()
+    assert worker.log() == "begin"
+
+    await worker.connect()
+    await worker.deliver(frame_type)
+    await worker.run()
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "indeterminate", None)] * 2 and worker.log() == "unfinished"
+    assert not worker.forwarded() and read_counter(worker.run_dir) == 0
 
 
 # ---- aborts, with the real launcher -----------------------------------------------------------------
@@ -746,6 +773,30 @@ async def test_an_abort_whose_begin_cannot_be_written_asks_the_launcher_nothing(
     await aborting.connect()
     await aborting.abort()
     assert aborting.answers() == [("c-1", "cancelled", None)]
+
+
+@pytest.mark.parametrize("frame_type", ["command", "lookup"])
+@pytest.mark.parametrize("ended", [False, True])
+async def test_an_abort_whose_begin_sync_failed_is_unfinished_and_asks_the_launcher_nothing(
+    aborting, frame_type: str, ended: bool
+) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    aborting.fs.behind = aborting.log_path()
+    with pytest.raises(Unacceptable, match="no sync"):
+        await aborting.deliver(kind="abort")
+    assert aborting.log() == "begin"
+    if ended:
+        completed(child)
+        await aborting.records.finish("a-1", manifests.completion(1))
+
+    await aborting.connect()
+    await aborting.deliver(frame_type, kind="abort")
+    await aborting.run()
+
+    assert (aborting.answers(), aborting.log()) == ([("c-1", "indeterminate", None)], "unfinished")
+    assert aborting.launcher.requests == []
+    assert not Path(effect_path(aborting.run_root, "a-1", "c-1")).exists()
 
 
 async def test_an_abort_in_flight_is_joined_and_its_answer_stays(aborting) -> None:
