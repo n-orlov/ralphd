@@ -10,8 +10,9 @@ One more lock lives here: a worker holds `try_lock_directory` on its state direc
   across a never-started decision.
 * `read_lock` says whether it is free or held and never takes it that way. It asks with a momentary
   *shared* lock, so two readings never read each other as a holder and a reading never creates
-  anything. An exclusive take that races a reading can still find the lock busy, which is why the
-  launcher reads under the same per-run serialization as its decisions (P.5).
+  anything. An exclusive take that meets only readings tries again, so a reading does not turn an
+  engine away from a free lock: an engine takes its lock from its own process, outside the launcher's
+  per-run serialization, under which the launcher reads and decides (P.5).
 * `process_holds_lock` says whether one process is the holder: whether `/proc` shows the exclusive
   lock on a descriptor of its own. That the process runs says nothing: an engine gives the lock up
   before it ends, and another may have taken it since.
@@ -29,6 +30,8 @@ import os
 import stat
 
 LOCK_FILE = ".lock"
+# tries of an exclusive take that meets only shared holders, the processor given up between them
+_PAST_READERS = 10_000
 
 
 class LockState(enum.Enum):
@@ -95,11 +98,26 @@ def try_lock_file(path: str) -> RunLock | None:
     fd = _open(path, os.O_RDWR | os.O_CREAT)
     taken = False
     try:
-        taken = _flock(fd, fcntl.LOCK_EX)
+        taken = _take_past_readers(fd)
     finally:
         if not taken:
             os.close(fd)
     return RunLock(path, fd) if taken else None
+
+
+def _take_past_readers(fd: int) -> bool:
+    """Take the exclusive lock unless another holds it exclusively.
+
+    A shared lock that can be had shows that only readings were in the way, each gone in a moment.
+    """
+    for _ in range(_PAST_READERS):
+        if _flock(fd, fcntl.LOCK_EX):
+            return True
+        if not _flock(fd, fcntl.LOCK_SH):
+            return False  # held exclusively
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.sched_yield()
+    return False
 
 
 def try_lock_directory(path: str | os.PathLike[str]) -> RunLock | None:

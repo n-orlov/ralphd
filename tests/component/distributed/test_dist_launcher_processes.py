@@ -199,8 +199,12 @@ class Node:
 
     def ask(self, request: dict) -> dict:
         connection = self.connect()
-        connection.send(request)
-        return connection.reply()
+        try:
+            connection.send(request)
+            return connection.reply()
+        finally:  # a wait asks many times over: each question's socket goes with its answer
+            self.connections.remove(connection)
+            connection.close()
 
     def answered(self, state: str) -> dict:
         def check() -> dict | None:

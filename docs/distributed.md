@@ -412,9 +412,10 @@ by a number of seconds or to the next armed deadline, and runs timers in deadlin
 its holder dies, so the file's existence means nothing. Taking it is exclusive and never waits; it
 creates the run directory and the file when absent. Reading whether it is free or held takes only a
 momentary shared lock, never the exclusive one a decision holds, so two readings never see each other
-as a holder and a reading creates nothing. An exclusive take that races a reading can still find the
-lock busy, so the launcher reads under the same per-run serialization as its decisions. An error other
-than "another holder has it" is raised: it reads as neither free nor held.
+as a holder and a reading creates nothing. An exclusive take that meets only readings tries again, so
+a reading does not turn an engine away from a free lock; it gives up only on a shared holder that
+stays. The launcher reads under the same per-run serialization as its decisions. An error other than
+"another holder has it" is raised: it reads as neither free nor held.
 
 Whose lock it is, `/proc` shows: a process holds it when one of its own descriptors carries the
 exclusive lock on that file. The launcher and its engines run as the same user. A process whose

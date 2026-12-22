@@ -70,6 +70,31 @@ def test_a_reading_takes_no_exclusive_lock(tmp_path) -> None:
         os.close(other)
 
 
+@pytest.mark.parametrize("reading", ["ends", "stays"])
+def test_a_take_is_not_turned_away_by_a_reading(tmp_path, monkeypatch, reading: str) -> None:
+    try_lock(tmp_path).release()
+    other = os.open(lock_path(tmp_path), os.O_RDONLY)
+    between: list[None] = []
+
+    def give_up_the_processor() -> None:
+        between.append(None)
+        if reading == "ends":
+            fcntl.flock(other, fcntl.LOCK_UN)
+
+    monkeypatch.setattr(os, "sched_yield", give_up_the_processor)
+    try:
+        fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        taken = try_lock(tmp_path)
+    finally:
+        os.close(other)
+
+    if reading == "ends":
+        assert taken is not None and len(between) == 1
+        taken.release()
+    else:  # no reading lasts so long: the take gives up and does not wait
+        assert taken is None and len(between) > 1
+
+
 def test_a_reading_creates_nothing(tmp_path) -> None:
     assert read_lock(tmp_path / "absent") is LockState.FREE
     assert read_lock(tmp_path) is LockState.FREE
