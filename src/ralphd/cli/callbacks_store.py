@@ -1,0 +1,396 @@
+"""The files and locks of run callbacks, all under one per-user directory.
+
+`~/.local/state/ralphd/callbacks/`, or `RALPHD_CALLBACKS_DIR`, mode 0700,
+every file 0600:
+
+    registry.lock             held for every write or removal of the two below
+    registrations/<id>.json   one per registration (`cb-` + 8 hex)
+    runs/<run key>.json       one per run that has registrations
+    runs/<run key>.lock       the run's launch lock
+    inboxes/<inbox key>.json  one per inbox, written only under its lock
+    inboxes/<inbox key>.lock  the inbox lock
+    inboxes/<inbox key>.sh    the script an inbox's calls run
+    log, log.1                the log (`log.lock` serialises it)
+
+A run is its resolved state directory plus its run id; an inbox is a command,
+compared byte for byte. Both keys are SHA-256 digests, so no file name holds
+command text.
+
+JSON files are replaced atomically and carry `"schema": 1`. One with a higher
+number is left alone: not read, not overwritten, not removed, and named in the
+log. Lock files are never replaced or removed.
+
+Nothing is created until something is written or locked, so a user with no
+callback has no directory. Nothing here is ever written into a run or config
+directory, and no error or log line quotes a file's content.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA = 1
+ENV_DIR = "RALPHD_CALLBACKS_DIR"
+LOG_MAX_BYTES = 1024 * 1024
+_LOG_LINE_MAX_CHARS = 4096
+_REGISTRATION_ID = re.compile(r"cb-[0-9a-f]{8}")
+
+
+class StoreError(Exception):
+    """A file of the callbacks directory cannot be written."""
+
+
+class NewerSchema(StoreError):
+    """The file to write carries a higher schema and is left alone."""
+
+
+def default_root() -> Path:
+    """The callbacks directory, absolute: the process runs in `/`."""
+    override = os.environ.get(ENV_DIR)
+    if override:
+        return Path(os.path.abspath(override))
+    return Path.home() / ".local" / "state" / "ralphd" / "callbacks"
+
+
+@dataclass(frozen=True)
+class Run:
+    """One run: the resolved state directory and the run id."""
+
+    state_dir: str
+    run_id: str
+
+    @classmethod
+    def at(cls, state_dir: str | os.PathLike[str], run_id: str) -> Run:
+        return cls(os.path.realpath(state_dir), run_id)
+
+    @property
+    def key(self) -> str:
+        identity = os.fsencode(self.state_dir) + b"\0" + os.fsencode(self.run_id)
+        return hashlib.sha256(identity).hexdigest()
+
+
+def inbox_key(command: str) -> str:
+    """The inbox of `command`: its bytes as given, nothing normalised."""
+    return hashlib.sha256(os.fsencode(command)).hexdigest()
+
+
+class FileLock:
+    """A held `flock`. The descriptor is not inherited by a child unless it is
+    passed on explicitly (`pass_fds`)."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def fileno(self) -> int:
+        if self._fd is None:
+            raise StoreError("the lock was released")
+        return self._fd
+
+    def release(self) -> None:
+        """Unlock explicitly, also for any child that still has the file open.
+        Safe to call twice."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+class InboxLock(FileLock):
+    """The held lock of one inbox, and the only way to write its file."""
+
+    def __init__(self, fd: int, store: Store, command: str) -> None:
+        super().__init__(fd)
+        self._store = store
+        self._command = command
+
+    def read(self) -> dict[str, Any] | None:
+        return self._store.inbox(self._command)
+
+    def write(self, record: dict[str, Any]) -> None:
+        self.fileno()
+        self._store._write_json(self._store._inbox_path(self._command, "json"), record)
+
+
+class Registry:
+    """Writes and removals of registration and run files, under the registry
+    lock. `Store.registry()` hands it out and it stops working on exit."""
+
+    def __init__(self, store: Store, lock: FileLock) -> None:
+        self._store = store
+        self._lock = lock
+
+    def write_registration(self, record: dict[str, Any]) -> None:
+        self._lock.fileno()
+        path = self._store._registration_path(record["id"])
+        if path is None:
+            raise StoreError("not a registration id")
+        self._store._write_json(path, record)
+
+    def remove_registration(self, registration_id: str) -> bool:
+        self._lock.fileno()
+        path = self._store._registration_path(registration_id)
+        return path is not None and self._store._remove(path)
+
+    def write_run(self, run: Run, record: dict[str, Any]) -> None:
+        self._lock.fileno()
+        self._store._write_json(self._store._run_path(run, "json"),
+                                {**record, "stateDir": run.state_dir, "run": run.run_id})
+
+    def remove_run(self, run: Run) -> bool:
+        self._lock.fileno()
+        return self._store._remove(self._store._run_path(run, "json"))
+
+
+class Store:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = default_root() if root is None else Path(root)
+        self._named: set[tuple[str, str]] = set()
+
+    # -- reading: no lock, since every file is replaced atomically ----------
+
+    def any_registrations(self) -> bool:
+        """One directory check, for the look every command takes."""
+        try:
+            with os.scandir(self.root / "registrations") as entries:
+                return any(e.name.endswith(".json") and not e.name.startswith(".")
+                           for e in entries)
+        except OSError:
+            return False
+
+    def registrations(self, run: Run | None = None) -> list[dict[str, Any]]:
+        """The readable registrations, of one run or of all, ordered by id."""
+        try:
+            names = sorted(os.listdir(self.root / "registrations"))
+        except FileNotFoundError:
+            return []
+        records = []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            record = self.registration(name[:-len(".json")])
+            if record is None:
+                continue
+            if run is None or (record.get("stateDir"), record.get("run")) == (
+                    run.state_dir, run.run_id):
+                records.append(record)
+        return records
+
+    def registration(self, registration_id: str) -> dict[str, Any] | None:
+        path = self._registration_path(registration_id)
+        return None if path is None else self._read_json(path)
+
+    def run_file(self, run: Run) -> dict[str, Any] | None:
+        return self._read_json(self._run_path(run, "json"))
+
+    def inbox(self, command: str) -> dict[str, Any] | None:
+        return self._read_json(self._inbox_path(command, "json"))
+
+    def script_path(self, command: str) -> Path:
+        return self._inbox_path(command, "sh")
+
+    # -- locks --------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def registry(self) -> Iterator[Registry]:
+        """Wait for the registry lock and hold it for the block. Not
+        re-entrant: a nested call waits for itself."""
+        with self._lock(self.root / "registry.lock") as lock:
+            yield Registry(self, lock)
+
+    def launch_lock(self, run: Run) -> FileLock:
+        """Wait for the run's launch lock."""
+        return self._lock(self._run_path(run, "lock"))
+
+    def launch_lock_held(self, run: Run) -> bool:
+        """Whether a `start` or `resume` holds the run's launch lock. Shared,
+        so that two who look do not see each other."""
+        try:
+            fd = os.open(self._run_path(run, "lock"), os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def try_lock_inbox(self, command: str) -> InboxLock | None:
+        """The inbox lock, or None when another holder has it."""
+        fd = self._open_lock(self._inbox_path(command, "lock"))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return InboxLock(fd, self, command)
+
+    # -- the log ------------------------------------------------------------
+
+    def log(self, message: str) -> None:
+        """Append one timed line: at most `LOG_MAX_BYTES` in `log`, plus one
+        older `log.1`. The caller keeps commands and event text out. A log that
+        cannot be written fails nothing."""
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        text = f"{stamp} {message[:_LOG_LINE_MAX_CHARS]}".replace("\n", " ")
+        line = (text + "\n").encode("utf-8", "backslashreplace")
+        path = self.root / "log"
+        with contextlib.suppress(OSError), self._lock(self.root / "log.lock"):
+            with contextlib.suppress(FileNotFoundError):
+                if path.stat().st_size + len(line) > LOG_MAX_BYTES:
+                    os.replace(path, self.root / "log.1")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+
+    # -- paths and files ----------------------------------------------------
+
+    def _registration_path(self, registration_id: str) -> Path | None:
+        # the id can come from a command line, so it never forms another path
+        if not _REGISTRATION_ID.fullmatch(registration_id):
+            return None
+        return self.root / "registrations" / f"{registration_id}.json"
+
+    def _run_path(self, run: Run, suffix: str) -> Path:
+        return self.root / "runs" / f"{run.key}.{suffix}"
+
+    def _inbox_path(self, command: str, suffix: str) -> Path:
+        return self.root / "inboxes" / f"{inbox_key(command)}.{suffix}"
+
+    def _ensure_dir(self, directory: Path) -> None:
+        """`directory` (the root or one inside it) at mode 0700, whatever the
+        umask."""
+        os.makedirs(self.root.parent, exist_ok=True)
+        for path in dict.fromkeys((self.root, directory)):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+
+    def _open_lock(self, path: Path) -> int:
+        self._ensure_dir(path.parent)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        return fd
+
+    def _lock(self, path: Path) -> FileLock:
+        fd = self._open_lock(path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        return FileLock(fd)
+
+    def _read_json(self, path: Path) -> dict[str, Any] | None:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._name(path, f"cannot be read ({exc.strerror})")
+            return None
+        record = _parse(data)
+        schema = _schema(record)
+        if schema is None:
+            self._name(path, "is not a JSON object with a schema, skipped")
+            return None
+        if schema > SCHEMA:
+            self._name(path, f"has schema {schema}, newer than {SCHEMA}, left alone")
+            return None
+        return record
+
+    def _newer(self, path: Path) -> bool:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return False
+        schema = _schema(_parse(data))
+        if schema is None or schema <= SCHEMA:
+            return False
+        self._name(path, f"has schema {schema}, newer than {SCHEMA}, left alone")
+        return True
+
+    def _name(self, path: Path, what: str) -> None:
+        """Log a problem with a file once per store, not at every look."""
+        name = str(path.relative_to(self.root))
+        if (name, what) in self._named:
+            return
+        self._named.add((name, what))
+        self.log(f"{name} {what}")
+
+    def _write_json(self, path: Path, record: dict[str, Any]) -> None:
+        if self._newer(path):
+            raise NewerSchema(f"{path} is of a newer ralphctl and is left alone")
+        data = (json.dumps({**record, "schema": SCHEMA}) + "\n").encode("ascii")
+        self._ensure_dir(path.parent)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                rest = memoryview(data)
+                while rest:
+                    rest = rest[os.write(fd, rest):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def _remove(self, path: Path) -> bool:
+        if self._newer(path):
+            return False
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return False
+        return True
+
+
+def _parse(data: bytes) -> Any:
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _schema(record: Any) -> int | None:
+    if not isinstance(record, dict):
+        return None
+    schema = record.get("schema")
+    if type(schema) is not int or schema < 1:
+        return None
+    return schema

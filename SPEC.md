@@ -415,8 +415,9 @@ must not confuse them:
 
 ### 3.3 Host layout
 
-Everything host-side lives under one directory, `~/.ralphd/`, overridable in full via
-`RALPHD_REGISTRY` (which is how the test suite gets a throwaway registry):
+Everything host-side about runs lives under one directory, `~/.ralphd/`, overridable in
+full via `RALPHD_REGISTRY` (which is how the test suite gets a throwaway registry). Run
+callbacks keep their own per-user directory outside it (below).
 
 ```
 ~/.ralphd/                       # the "registry" — RALPHD_REGISTRY overrides
@@ -476,6 +477,34 @@ byte-for-byte from files instead of from whatever the resuming shell happens to 
 in its environment — replaying `llm-wiring.json`'s `env`/`mounts` first, then
 `env-wiring.json`'s pairs in their original order, so a later duplicate name still
 wins exactly as the original `-e` flags did.
+
+**The callbacks directory** holds what a client machine knows about run callbacks. It is
+one per user, across all registries: `~/.local/state/ralphd/callbacks/`, or
+`RALPHD_CALLBACKS_DIR`. It has mode `0700` and every file in it `0600`, whatever the
+umask. Nothing creates it before something is written or locked there.
+
+```
+~/.local/state/ralphd/callbacks/     # RALPHD_CALLBACKS_DIR overrides
+├── registry.lock                    # held for every write or removal of the next two
+├── registrations/cb-<8 hex>.json    # one registration: one command for one run
+├── runs/<run key>.json              # one run file per run that has registrations
+├── runs/<run key>.lock              # that run's launch lock
+├── inboxes/<inbox key>.json         # one inbox, written only under its lock
+├── inboxes/<inbox key>.lock         # the inbox lock
+├── inboxes/<inbox key>.sh           # the script of that inbox
+├── log · log.1                      # the log, each at most 1 MiB
+└── log.lock
+```
+
+A **run** there is its state directory, resolved to a real path, plus its run id, so one
+run id in two registries is two runs. An **inbox** is a command string, compared byte for
+byte, across runs and registries. Both keys are SHA-256 digests. JSON files are replaced
+atomically, so a reader sees a whole file, and carry `"schema": 1`; a file with a higher
+number is neither read, overwritten nor removed, and is named in the log. The locks are
+`flock`s, which the kernel frees when their holder dies, and a lock file is never replaced
+or removed. No command and no trace of a callback is written into a run directory, a
+config directory, `job.yaml` or a container. A workspace that contains the user's home
+shows these files to the job, as it does every other file there.
 
 Run ids are `adjective-animal-HHMM` by default (`gen_run_id()`) or supplied with
 `--run-id`. `ralphctl runs` is a scan of `runs/*/status.json`, newest first, with live
@@ -638,6 +667,7 @@ out of scope (#319 item 2).
 | `src/ralphd/engine/skills.py` | `place_skills()`: rebuild `~/.pi/agent/skills/` from scratch (symlinks) out of mounted skills, API-origin overlay skills that win over same-named mounted ones, and tombstones — cheap enough to re-run after every mutation, so skill CRUD needs no restart. `link_skills()` links the same sources into a `claude-code` iteration's config dir, and `verify_placement()` checks both roots. |
 | `src/ralphd/engine/llm.py` | The mid-run LLM path: `PUT /config/llm` writes the env-override set to the overlay (read fresh each iteration) and deep-merges a `models.json` fragment into the file `pi` itself reads, so a rotated key applies to the next invocation. `provider_keys()`/`check_hat_routes()` (§3.1) take `home` as a required keyword-only argument — no ambient `$HOME` fallback — so a caller that omits it gets a `TypeError` before either ever reads a filesystem path. |
 | `src/ralphd/cli/main.py` | `ralphctl`: every subcommand, the `docker run` assembly for `start`/`resume`, the registry and its defaults, templates, run-id generation, the API client, `--json` output and exit codes, `logs`/`watch` streaming and `tail`-style argv preprocessing, `doctor`/`doctor --fix`/`repair`, the auto-resume opt-in and its crash-loop guard, and `AUTO_RESUME_DEFAULT` as the single default literal. |
+| `src/ralphd/cli/callbacks_store.py` | The callbacks directory (§3.3): its registration, run and inbox files with their schema and atomic replacement, the registry lock (the only way to write a registration or run file), the launch lock per run, the inbox lock and the bounded log. |
 | `src/ralphd/cli/log_render.py` | The shared NDJSON→lines pretty renderer: iteration/phase headers, streamed assistant text, tool calls as one-liners, thinking collapsed to a single marker per block, per-iteration usage/cost footers, errors highlighted. `tty=False` yields plain text with no ANSI and no `\r`. Lives here, not in `main.py`, because the hub must import it without a cycle. |
 | `src/ralphd/cli/image.py` | The job image, declaratively and docker-free: which files are inputs (`IMAGE_INPUTS`), how they hash to a tag, the packaged-inputs fallback for an install with no checkout (`PACKAGED_FILES`), and the text of the generated derived recipe (§3.2). Runs no builds — `cli/main.py` does that. |
 | `src/ralphd/cli/patch.py` | Reading a reflect phase's `suggestions.diff` (§16): parse a unified diff, select a subset of its files up front (`select_patches`, §17 entry 2), plan it against a target tree (which paths it would touch, the new content, one structured rejection per hunk that does not fit — naming the file and the `@@` header), and write only under a separate `apply_plan()` call, all-or-nothing. No `git`/`patch` subprocess, no fuzzy matching, no renames: a diff this cannot apply is refused, never guessed at. Prints nothing and reads no run directory — `cli/main.py` owns the verb. |
@@ -7243,7 +7273,8 @@ containers, follows them, steers them, and reads their run dirs. It lives in
 `src/ralphd/cli/` — `main.py` (the parser and every command), plus
 `log_render.py` for the transcript, `ui_server.py` for the hub (§11),
 `image.py` for the job-image hash, `patch.py` for reading a reflect phase's
-proposed diff, `versions.py` for the one dotted-version comparison, and
+proposed diff, `versions.py` for the one dotted-version comparison,
+`callbacks_store.py` for the callbacks directory (§3.3), and
 `llm_profiles.py` for the profiles — on
 the standard library alone
 (`argparse`, `urllib.request`, `json`, `subprocess`, plus `yaml` for the

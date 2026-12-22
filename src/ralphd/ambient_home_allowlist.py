@@ -40,6 +40,14 @@ AMBIENT_HOME_ALLOWLIST: list[dict[str, str]] = [
     # (`RALPHD_REGISTRY`, `--llm host`'s own trust boundary) before falling
     # back to the invoking user's real `$HOME`.
     {
+        "path": "cli/callbacks_store.py",
+        "line": "63",
+        "code": "return Path.home() / \".local\" / \"state\" / \"ralphd\" / \"callbacks\"",
+        "reason": ("The callbacks directory of the operator's own user account: "
+                   "overridable via RALPHD_CALLBACKS_DIR; the ambient fallback is "
+                   "where the user's own registrations live."),
+    },
+    {
         "path": "cli/main.py",
         # Task 028 (#157, requirement D.4) added the `est` column's
         # `task_progress_budget_estimate` import above this read, shifting

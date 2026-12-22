@@ -2000,6 +2000,28 @@ listing. `host.json` records the mapping as `workspaces` (name→host path)
 instead of the single-mode `workspace` key, and `ralphctl resume` remounts
 every named workspace the same way on the fresh container.
 
+### Run callbacks: the client's own directory
+
+What a client machine knows about run callbacks is not run state and is not in the run
+directory, which the agent can write. It lives in
+`~/.local/state/ralphd/callbacks/` (`RALPHD_CALLBACKS_DIR` overrides it), one per user,
+mode 0700 with every file 0600, and `cli/callbacks_store.py` is the one module that
+reads and writes its JSON files:
+
+| file | one per | written under |
+|---|---|---|
+| `registrations/cb-<8 hex>.json` | command registered for a run | the registry lock (`registry.lock`) |
+| `runs/<run key>.json` | run with registrations | the registry lock |
+| `inboxes/<inbox key>.json` | command, across runs and registries | that inbox's lock (`inboxes/<inbox key>.lock`) |
+
+Beside them are a launch lock per run (`runs/<run key>.lock`), the script of each inbox
+(`inboxes/<inbox key>.sh`) and the log (`log`, at most 1 MiB, plus one older `log.1`). A
+run is its resolved state directory plus its run id; an inbox is the command, compared
+byte for byte. Every file is replaced atomically and carries `"schema": 1`, and one with a
+higher number is left alone and named in the log. All locks are `flock`s, so a killed
+holder frees them, and their files stay. Nothing about a callback reaches a run directory,
+a config directory or a container. The layout is in SPEC.md 3.3.
+
 ## 4. Container engine
 
 Single Python process (`ralphd.engine`), PID 1 in the container, two concerns:
