@@ -41,7 +41,8 @@ child's pid and start time, the assignment id, epoch and marker it was handed an
 argument. A child that ends before that is ``ambiguous`` (``identity_unmatched``)
 [`unmatched_exit_ambiguous`] unless it exited with status 0, the id's exit record is there and the
 launcher can take the run's lock. No match within the launch timeout is ``ambiguous``
-(``launch_timeout``). The launcher kills nothing.
+(``launch_timeout``): what the launcher first sees once the timeout has passed, a match or an end,
+is too late, since nothing shows it was there in time. The launcher kills nothing.
 
 An end is ``exited`` with its evidence kind, and needs the run's lock taken by the launcher. Of a
 ``child`` of this launcher it needs the ``waitpid`` status: the outcome is the exit record's, or
@@ -159,7 +160,8 @@ class Child(NamedTuple):
     start_time: int | None
     marker: str
     argument: str
-    deadline: float  # by which its identity record matches, on the launcher's clock
+    deadline: float  # by which the launcher sees its match or its end, on the launcher's clock
+    in_time: bool = False  # it did: a state whose write failed is still written after the deadline
 
 
 def _digest(text: str) -> str:
@@ -348,12 +350,26 @@ class Launcher:
         status = child.process.poll()
         if status is None:
             return self._match(record, child) if state == "starting" else record
-        if state == "starting" and seam.enabled("unmatched_exit_ambiguous"):
+        if state == "starting" and not self._in_time(assignment, child):
+            record = self._write(record, "ambiguous", "launch_timeout", former=record)
+        elif state == "starting" and seam.enabled("unmatched_exit_ambiguous"):
             record = self._unmatched_exit(record, child, status)
         else:
             record = self._child_exit(record, child, status)
         del self.children[assignment]
         return record
+
+    def _in_time(self, assignment: str, child: Child) -> bool:
+        """Whether the match or end just seen is within the launch timeout, or was at an earlier look.
+
+        Asked after the look, so what it saw was there before the clock was read.
+        """
+        if child.in_time:
+            return True
+        if self.clock.monotonic() >= child.deadline:
+            return False
+        self.children[assignment] = child._replace(in_time=True)
+        return True
 
     def _match(self, record: dict[str, Any], child: Child) -> dict[str, Any]:
         try:
@@ -365,6 +381,7 @@ class Launcher:
             and _is_of(identity, record, child.marker)
             and (identity["pid"], identity["start_time"]) == (child.process.pid, child.start_time)
             and identity["argv"][-1:] == [child.argument]
+            and self._in_time(record["assignment"], child)
         ):
             return self._write(record, "live", former=record)
         if self.clock.monotonic() >= child.deadline:

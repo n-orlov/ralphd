@@ -265,6 +265,83 @@ def test_no_match_within_the_launch_timeout_is_ambiguous_and_nothing_is_killed(n
     assert about(ask(launcher)) == ("ambiguous", "launch_timeout")
 
 
+@pytest.mark.parametrize("late", [0, 1], ids=["at-the-deadline", "after-it"])
+@pytest.mark.parametrize("looks", ["query", "poll"])
+def test_an_engine_identified_after_the_launch_timeout_is_ambiguous(node, late: int, looks: str) -> None:
+    launcher, child = node.start()
+
+    node.clock.advance(TIMEOUT + late)  # no look since the spawn
+    assert child.engine.start()
+    if looks == "poll":
+        launcher.poll()
+        assert (node.record()["state"], node.record()["reason"]) == ("ambiguous", "launch_timeout")
+
+    assert ask(launcher) == ambiguous("launch_timeout", **held())
+    assert node.record()["state"] == "ambiguous"
+    assert child.process.poll() is None
+
+
+def test_a_match_just_within_the_launch_timeout_is_live(node) -> None:
+    launcher, child = node.start()
+    node.clock.advance(TIMEOUT - 0.001)
+    assert child.engine.start()
+
+    assert about(ask(launcher)) == ("live", None)
+    node.clock.advance(TIMEOUT)
+    assert about(ask(launcher)) == ("live", None)
+
+
+def test_an_identity_written_while_the_timeout_passes_is_too_late(node, monkeypatch) -> None:
+    launcher, child = node.start()
+    assert child.engine.start()
+    read = launcher._identity
+
+    def slow(run_dir):
+        node.clock.advance(TIMEOUT)  # the timeout passes during the look
+        return read(run_dir)
+
+    monkeypatch.setattr(launcher, "_identity", slow)
+    launcher.poll()
+
+    assert (node.record()["state"], node.record()["reason"]) == ("ambiguous", "launch_timeout")
+
+
+@pytest.mark.parametrize("completed", [True, False], ids=["completed", "killed"])
+def test_an_end_first_seen_after_the_launch_timeout_is_ambiguous(node, completed: bool) -> None:
+    launcher, child = node.start()
+    node.clock.advance(TIMEOUT)
+    if completed:
+        child.run()
+        child.end(0)
+    else:
+        child.die()
+
+    assert ask(launcher) == ambiguous("launch_timeout")
+    assert launcher.children == {}, "the child is reaped"
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["match", "completed-end"])
+def test_what_was_seen_in_time_and_not_written_is_written_after_the_timeout(
+    node, monkeypatch, ended: bool
+) -> None:
+    launcher, child = node.start()
+    if ended:
+        child.run()
+        child.end(0)
+    else:
+        assert child.engine.start()
+
+    def fail(self, directory):
+        raise OSError(errno.EIO, "sync")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Filesystem, "fsync_dir", fail)
+        assert ask(launcher) == {"ok": False, "reason": "io_error"}
+    node.clock.advance(TIMEOUT + 1)
+
+    assert about(ask(launcher)) == ("exited" if ended else "live", None)
+
+
 @pytest.mark.parametrize("status", [0, 1, -signal.SIGKILL])
 @pytest.mark.parametrize("identified", [False, True], ids=["no-identity", "no-exit-record"])
 def test_a_child_that_ends_before_it_is_matched_is_ambiguous(node, status: int, identified: bool) -> None:

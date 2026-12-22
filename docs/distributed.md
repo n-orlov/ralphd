@@ -367,7 +367,9 @@ pid and start time, the assignment id, epoch and run-root marker it was handed, 
 argument. A child that ends before that is `ambiguous` (`identity_unmatched`), unless its `waitpid`
 status is a clean exit, the id's exit record is there and the launcher can take the run's lock: the
 run completed, and the assignment is `exited`. Without a match within `launch_timeout` it is
-`ambiguous` (`launch_timeout`). The launcher kills nothing.
+`ambiguous` (`launch_timeout`). A match or an end that the launcher first sees once the timeout has
+passed is too late, a completed run's too: nothing shows it was there in time. The launcher kills
+nothing.
 
 An end is proven by one of two kinds of evidence, each with the run's lock taken by the launcher:
 
