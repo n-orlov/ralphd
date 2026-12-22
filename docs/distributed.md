@@ -1179,8 +1179,10 @@ If one does not, nothing is written, no `accepted` is sent and nothing is starte
 `evidence` frame; every `hello` carries it until it is acknowledged. The controller holds the run
 `stale_epoch_live`, from the frame or from the manifest; a report that does not fit its assignment holds or
 stops as a `history_unavailable` one does ("Ingesting events"). A launcher that cannot be read gives no
-authority either: the link ends, and the next welcome resends. An assignment the launcher already has is
-not checked and is granted nothing.
+authority either: the link ends, and the next welcome resends. The launcher is asked for the assignment
+itself first. One it already has is not checked and is granted nothing: nothing is asked about its
+predecessor, so a predecessor that cannot be read does not end the link. One the launcher took while the
+check was being made counts as one it already has.
 
 ### Commands
 

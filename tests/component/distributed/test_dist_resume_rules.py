@@ -29,6 +29,7 @@ from tests.component.distributed.test_dist_refusal_matrix_holds import (  # noqa
     Launching,
     Locks,
     asked_to_start,
+    launcher_says,
     launching,
     locks,
     refuses_the_resume,
@@ -270,22 +271,69 @@ async def test_a_refusal_of_an_assignment_the_catalogue_lacks_stops_the_controll
     assert wire.rows("SELECT cause FROM stop") == [("unknown_assignment",)]
 
 
-async def test_a_resend_about_a_running_engine_is_not_checked(wire, launching) -> None:
-    second, frame = await resumed(launching)
+async def about_a_running_engine(rig: Launching) -> tuple[str, list[str]]:
+    """The second epoch's engine running while its record is still `pending` and its `accepted` was
+    lost: its assignment id, and the next link's frames, not yet delivered."""
+    wire = rig.wire
+    second, frame = await resumed(rig)
     await wire.give_down(frame)
-    wire.take_up()  # `accepted` is lost, and the record stays `pending` while its engine runs
-    await launching.ask_to_start()
-    assert launching.node.spawned[-1].engine.start()
+    wire.take_up()
+    await rig.ask_to_start()
+    assert rig.node.spawned[-1].engine.start()
     await wire.connect()
-    started = asked_to_start(wire)
     down = wire.take_down()
     assert [decoded(message)["type"] for message in down] == ["welcome", "resend"]
+    return second, down
 
-    for message in down:
-        await wire.give_down(message)
 
+async def raises(run: str, assignment: str) -> dict:
+    raise OSError("the reply is lost")
+
+
+async def another_lock(run: str, assignment: str) -> dict:
+    return launcher_says("none", "unidentified", assignment)
+
+
+@pytest.mark.parametrize("predecessor", ["readable", "lost_reply", "contradicting_reply"])
+async def test_a_resend_about_a_running_engine_is_not_checked(wire, launching, predecessor: str) -> None:
+    second, (welcome, resend) = await about_a_running_engine(launching)
+    await wire.give_down(welcome)  # which reports the first epoch's `finished`, and reads it for that
+    started, asked, read = asked_to_start(wire), [], wire.session.read_launcher
+    of_the_first = {"readable": read, "lost_reply": raises, "contradicting_reply": another_lock}[predecessor]
+
+    async def reading(run: str, assignment: str) -> dict:
+        asked.append(assignment)
+        return await (read if assignment == second else of_the_first)(run, assignment)
+
+    wire.session.read_launcher = reading
+
+    await wire.give_down(resend)
+
+    assert set(asked) == {second}  # the predecessor is not asked after
     assert "accepted" in [decoded(message)["type"] for message in wire.up]
     assert await wire.session.launches.start_pending() and started == []  # nothing is granted either
     await wire.pump()
     assert wire.rows(HOLDS) == [] and wire.records.evidence() == []
     assert wire.records.assignment(second)["state"] == "pending" and len(launching.node.spawned) == 2
+
+
+async def test_a_start_taken_while_the_predecessor_is_checked_holds_nothing(wire, launching) -> None:
+    second, frame = await resumed(launching)
+    resend = await resent(launching, frame, restarted=False)
+    about = {"run": "run-1", "assignment": second, "epoch": 2}
+    payload = wire.records.assignment(second)["payload"]
+    read = wire.session.read_launcher
+
+    async def reading(run: str, assignment: str) -> dict:
+        if assignment != second and len(launching.node.spawned) == 1:  # asked for before the link was cut
+            await launching.request({"verb": "start", **about, "payload": payload})
+            assert launching.node.spawned[-1].engine.start()
+        return await read(run, assignment)
+
+    wire.session.read_launcher = reading
+
+    await wire.give_down(resend)
+
+    assert len(launching.node.spawned) == 2 and "accepted" in [decoded(one)["type"] for one in wire.up]
+    await wire.pump()
+    assert wire.rows(HOLDS) == [] and wire.records.evidence() == []

@@ -18,8 +18,9 @@ which the launcher holds nothing, is checked before any of that, on its first de
 resend [``worker_refuses_live_predecessor``]: the record of the epoch before is ``finished`` or
 ``never_started``, the launcher reads that one ended and the run's lock is free. If not, nothing is
 written, accepted or granted, and authority this process held for it is gone; the refusal is logged as
-evidence of kind ``stale_epoch_live``, which holds the run. One the launcher already has is not
-checked, and is granted nothing. A launcher that cannot be read ends the link.
+evidence of kind ``stale_epoch_live``, which holds the run. The launcher is asked for the assignment
+itself first: one it already has is not checked, nothing is asked about its predecessor, and it is
+granted nothing. A launcher that cannot be read ends the link.
 
 A `command` or `lookup` goes to the process's
 ``ralphd.dist.worker.commands``: what it can answer at once is sent as a `result` before the frame's
@@ -500,19 +501,23 @@ class Session:
         records = self.store.assignments()
         if superseded(frame.fields, records):
             return False, None  # which `accept` refuses
-        before = next((one for one in records if (one["run"], one["epoch"]) == (run, epoch - 1)), None)
-        # read first: were this assignment's engine the holder seen here, the next reading would say so
-        theirs = None if before is None else await self._reading(run, before["assignment"])
         mine = await self._reading(run, assignment)
         if mine["state"] != "none":
             return False, None
-        if theirs is None or before["state"] not in manifest.COMPLETE_STATES:
-            return True, "record"
+        before = next((one for one in records if (one["run"], one["epoch"]) == (run, epoch - 1)), None)
+        unproven = await self._unproven(run, before, mine["lock"])
+        # a start asked for before this frame may have been taken since: then the holder is its engine
+        if unproven is not None and (await self._reading(run, assignment))["state"] != "none":
+            return False, None
+        return True, unproven
+
+    async def _unproven(self, run: str, before: Mapping[str, Any] | None, lock: str) -> str | None:
+        if before is None or before["state"] not in manifest.COMPLETE_STATES:
+            return "record"
+        theirs = await self._reading(run, before["assignment"])
         if theirs["state"] not in _ENDED:
-            return True, "launcher"
-        if "held" in (theirs["lock"], mine["lock"]):
-            return True, "lock"
-        return True, None
+            return "launcher"
+        return "lock" if "held" in (lock, theirs["lock"]) else None
 
     async def _reading(self, run: str, assignment: str) -> Mapping[str, Any]:
         """The launcher's reading of one assignment; what cannot be read gives no authority."""
