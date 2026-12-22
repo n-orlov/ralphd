@@ -157,6 +157,15 @@ class LoggedCommand:
 
 
 @dataclass(frozen=True)
+class Header:
+    """The worker's own part of a `hello`'s header."""
+
+    binding: Mapping[str, Any]
+    watermarks: list[Mapping[str, Any]]
+    evidence: list[Mapping[str, Any]]  # unacked, oldest first
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """Everything a manifest is built from that is the worker's own."""
 
@@ -686,6 +695,17 @@ class WorkerRecords:
 
     # ---- the scan -------------------------------------------------------------------------------
 
+    def _header(self) -> Header:
+        """A watermark or evidence list that cannot all be read is left empty: the snapshot that
+        meets it fails its scan, and a failed scan's header applies nothing."""
+        watermarks: list[Mapping[str, Any]] = []
+        evidence: list[Mapping[str, Any]] = []
+        with contextlib.suppress(ScanFailed, UnreadableRecord):
+            watermarks = self.watermarks()
+        with contextlib.suppress(ScanFailed, UnreadableRecord):
+            evidence = self.evidence()
+        return Header(self.binding(), watermarks, evidence)
+
     def _snapshot(self) -> Snapshot:
         try:
             buffered = {}
@@ -727,6 +747,10 @@ class Scan:
     def snapshot(self) -> Snapshot:
         """`ScanFailed` when any of it cannot be read, a command's log excepted."""
         return self._records._snapshot()
+
+    def header(self) -> Header:
+        """What a `hello`'s header takes from the state directory, a failed scan's too."""
+        return self._records._header()
 
     def log_evidence(self, kind: str, body: Any) -> int:
         return self._turn.write(lambda: self._records._log_evidence(kind, body))

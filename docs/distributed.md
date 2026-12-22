@@ -650,6 +650,33 @@ earlier launcher: `starting`, which it then settles, `ambiguous`, which does not
 starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
 lock was held.
 
+### The scan and the hello
+
+Before each `hello` the worker scans (`ralphd.dist.worker.scan`). The scan holds the worker's serializer
+from its first query until the hello is sent. It reads the launcher's answer to `query` for every
+assignment record, and for every directory of the run root that it has no record of, so it reads locks
+only through the launcher. Then it reads again, until two successive reads agree. It also reads again,
+however well they agree, while a `live` state meets a free lock or a `starting` state a holder nothing
+identifies (`scan_until_stable`).
+
+A scan fails when ten reads have not settled, and when a record of the worker or an answer of the
+launcher cannot be read, the run root cannot be listed or the launcher refuses the query. A failed
+scan's hello is its header only, with no entry (`failed_scan_header_only`): the controller holds nothing
+for it and does not count the node eligible. The worker closes that link and dials again, with the next
+attempt number, after a backoff.
+
+Every held lock that is not the worker's own identified engine (an engine of this installation and of
+an assignment it has a record of for that run) is appended to the evidence log as it is read, whatever
+the record's state (`log_every_foreign_lock`). The one exception is an unidentified holder of a run
+whose state is `starting`: that is a start in progress. The log keeps an observation until its
+`evidence_ack`, across a worker's death and after the holder has gone, and only the installation that
+saw it reports it. The entries of a later scan say what that scan read.
+
+The entries come from the records and the last read alone: one `assignment` entry per record with the
+commands logged for it, one `lock` entry per run directory with a held lock and no record, and one
+`orphan_command` entry per logged command whose assignment record is missing
+(`orphan_command_entries`).
+
 ### The manifest
 
 The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node

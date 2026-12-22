@@ -43,6 +43,22 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), de
     conn.execute("UPDATE catalogue_meta SET generation = 5")
 
 
+def assignment_frame(n: int = 1, *, epoch: int = 1, assignment: str | None = None) -> dict[str, Any]:
+    """The `assignment` frame's fields that handed seeded assignment `n` to node-a."""
+    return {
+        "run": f"run-{n}",
+        "assignment": assignment or f"a-{n}",
+        "job": f"job-{n}",
+        "epoch": epoch,
+        "node": "node-a",
+        "installation": "inst-a",
+        "catalogue": CATALOGUE,
+        "generation": 2,
+        "payload": PAYLOAD.decode(),
+        "sha256": SHA,
+    }
+
+
 def completion(n: int = 1, *, outcome: str = "succeeded", evidence: Any = "child", final: int = 0) -> dict[str, Any]:
     return {"assignment": f"a-{n}", "epoch": 1, "outcome": outcome, "evidence": evidence, "final": final}
 

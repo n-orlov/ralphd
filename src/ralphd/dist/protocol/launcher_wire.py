@@ -34,6 +34,7 @@ from __future__ import annotations
 from typing import Any
 
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.frames import JUDGED, object_of, one_of
 
 # the states a launcher records for an assignment
 RECORDED_STATES: tuple[str, ...] = ("starting", "live", "exited", "cancelled", "refused", "ambiguous")
@@ -51,6 +52,36 @@ REQUEST_FIELDS: dict[str, dict[str, codec.Field]] = {
     "stop": _EFFECT,
     "query": _ABOUT,
 }
+
+
+def _accepted(value: Any) -> bool:
+    if value is not True:
+        raise codec.CodecError("not_allowed_value", "ok")
+    return value
+
+
+_HOLDER: dict[str, codec.Field] = {"assignment": codec.STR, "epoch": codec.POS, "marker": codec.STR}
+_QUERY_REPLY: dict[str, codec.Field] = {
+    "ok": codec.Field("true", _accepted),
+    "state": one_of(STATES),
+    "reason": codec.nullable(codec.STR),
+    # judged by the controller's launcher-agreement rule (P.9), never here
+    "outcome": JUDGED,
+    "evidence": JUDGED,
+    "mark": JUDGED,
+    "lock": one_of(LOCK_READINGS),
+    "holder": codec.nullable(object_of(_HOLDER)),
+}
+
+
+def decode_query_reply(value: Any) -> dict[str, Any]:
+    """The reply to a `query`: `CodecError` for a refused request and for anything else."""
+    if not isinstance(value, dict):
+        raise codec.CodecError("not_object", type(value).__name__)
+    reply = codec.decode_object(value, _QUERY_REPLY)
+    if reply["lock"] == "free" and reply["holder"] is not None:
+        raise codec.CodecError("lock_holder", "a free lock has no holder")
+    return reply
 
 
 def decode_request(data: Any) -> dict[str, Any]:
