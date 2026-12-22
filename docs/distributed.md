@@ -369,13 +369,17 @@ A record that cannot be read is left as it is, and nothing is decided beside it.
 generation refuses the start (`generation_unreadable`), and a write or a lock that fails during it
 stops the launcher before it serves.
 
-A recorded state is not decided again, and nothing spawns twice. From `none`:
+A recorded state is not decided again, and nothing spawns twice. What a request does at each state:
 
-| Request | The run's lock is free | Another holds it |
+| State | `start` | `cancel` or `stop` |
 |---|---|---|
-| `start` | `starting` is durable, the lock is released, the engine is spawned | `ambiguous` (`lock_held`) |
-| `start`, unusable payload | `refused` (`invalid_payload`) | `ambiguous` (`lock_held`) |
-| `cancel`, `stop` | `cancelled` | `ambiguous` (`lock_held`) |
+| `none` | lock taken → `starting`, lock released, engine spawned; unusable payload → `refused` (`invalid_payload`); not taken → `ambiguous` (`lock_held`) | lock taken → `cancelled`; not taken → `ambiguous` (`lock_held`) |
+| `starting` | no second spawn | not acted on: `not_acted`, with no `begin` |
+| `live` | the state; nothing spawns | the engine is signalled |
+| `exited` | its outcome | its outcome |
+| `cancelled` | the state; nothing spawns | the state |
+| `refused` | the state; nothing spawns | the state |
+| `ambiguous` | the state; nothing spawns | the state |
 
 A never-started decision (`cancelled`, `refused`) holds the run's lock until its record is durable,
 so no engine can appear while it is being made. Its record is written twice under that lock: first
