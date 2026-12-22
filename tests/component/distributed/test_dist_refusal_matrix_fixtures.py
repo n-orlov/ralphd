@@ -4,19 +4,29 @@
 tests here hold each row's test to naming its evidence (`ralphd.testing.distfake.arrivals`) before it
 asserts the refusal, by reading the matrix modules' source.
 
-In that reading, a refusal assertion is an ``assert`` that names a hold, a stop or a refusal (an
-absence compared with ``[]`` is a precondition). A test passes when every path through it, the module's
-own helpers and dispatched cases included, has called `assert_delivered` before any refusal assertion
-and asserts after the call. No path may use ``pytest.raises``: its block delivers what is refused and
-asserts the refusal at once, so a test catches the exception, names the evidence and then asserts what
-it caught.
+That reading follows every path through a test, its helpers and dispatched cases included, from one
+delivery to the next. Each path calls `assert_delivered` and asserts after it, and what was delivered
+last is named before
+
+- any assertion between that delivery and its naming, whatever it says: a precondition is asserted
+  before the delivery it is one of. Only that the delivery was taken may be asserted at once (`taken`);
+- any assertion of what a receiver returned for it;
+- any assertion that names a hold, a stop, a class or a refusal, also when another delivery or no
+  naming follows it (an absence compared with ``[]`` is then a precondition).
+
+No path may use ``pytest.raises``: its block delivers what is refused and asserts the refusal at once,
+so a test catches the exception, names the evidence and then asserts what it caught.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import json
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -25,7 +35,13 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist import admin
-from ralphd.dist.controller import admin_server, assignments, links, manifest_transition
+from ralphd.dist.controller import (
+    admin_server,
+    assignments,
+    classification,
+    links,
+    manifest_transition,
+)
 from ralphd.dist.protocol import causes, codec, frames
 from ralphd.dist.worker import session
 from ralphd.testing.distfake import arrivals
@@ -84,17 +100,23 @@ ROWS = {
 NAMED = tuple(name for names in ROWS.values() for name in names)
 
 CALL = "assert_delivered"
-# what a refusal assertion names: the holds' and the stop's tables and readers, what a close or an
-# exception said, and the refusals' words, every cause and reason the package gives among them
+# what delivers a message: the receivers above, and the harnesses' ways to them
+# by their methods' names. A function that calls one of these is found by reading it
+DELIVERS = frozenset({name for _, name, _ in RECEIVERS}) | {
+    "give_up", "give_down", "pump", "connect", "send", "send_text", "running", "ask", "ingestor.ingest",
+}
+# what a refusal assertion names: the holds' and the stop's tables and readers, what a close, an
+# exception or a classification said, and the refusals' words, every class, cause and reason the
+# package gives among them
 REFUSAL_NAMES = frozenset({
     "HOLDS", "HOLD_ROWS", "STOP", "HELD", "STOPPED", "CONFLICT", "LOST", "holds", "stop",
-    "closed", "refused", "refusal", "Unacceptable",
+    "closed", "refused", "refusal", "Unacceptable", "ends_link",
 })
 REFUSAL_WORDS = frozenset({
     "refused", "stopped", "held", "dropped", "withdrawn",
-    *causes.STOP_CAUSES, *causes.HOLD_CAUSES,
+    *causes.STOP_CAUSES, *causes.HOLD_CAUSES, *classification.CLASSES,
     *admin.REFUSAL_REASONS, *frames.REFUSAL_REASONS, *manifest_transition.REFUSAL_REASONS,
-}) - {"succeeded"}  # why a resume is refused, and an outcome
+}) - {"succeeded", "ordinary"}  # an outcome too, and the class of what is not refused
 
 # how far a path has come: nothing named, the evidence named, an assertion made after that
 UNNAMED, NAMED_EVIDENCE, ASSERTED = 0, 1, 2
@@ -102,12 +124,66 @@ UNNAMED, NAMED_EVIDENCE, ASSERTED = 0, 1, 2
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-def raises(call: ast.Call) -> bool:
-    """`call` is ``pytest.raises``, by either of its names."""
+Line = tuple[str, int]  # of a module, by its file's name
+
+
+class Passage(NamedTuple):
+    """Where one path through a test stands."""
+
+    level: int = UNNAMED
+    unnamed: bool = True  # nothing is named of what was delivered last
+    asserted: frozenset[Line] = frozenset()  # the assertions made since that delivery
+    results: frozenset[tuple[str, str]] = frozenset()  # (function, name) given what an unnamed delivery returned
+
+
+Passages = frozenset[Passage]
+
+
+class Callee(NamedTuple):
+    """A function a call may run, and the module that defines it."""
+
+    module: Module
+    function: Function
+
+
+@dataclass
+class Scope:
+    """One function being walked."""
+
+    name: str
+    stack: tuple[Function, ...]
+    local: dict[str, list[Callee]] = field(default_factory=dict)  # what a local name may call
+    exits: set[Passage] = field(default_factory=set)
+
+
+def called(call: ast.Call) -> str:
     match call.func:
-        case ast.Attribute(attr="raises") | ast.Name(id="raises"):
+        case ast.Attribute(attr=name) | ast.Name(id=name):
+            return name
+    return ""
+
+
+def delivers(call: ast.Call) -> bool:
+    match call.func:
+        case ast.Attribute(attr=name, value=ast.Attribute(attr=owner)):
+            return name in DELIVERS or f"{owner}.{name}" in DELIVERS
+    return called(call) in DELIVERS
+
+
+def delivery(expression: ast.expr | None) -> bool:
+    """`expression` is itself a call that delivers, awaited or not."""
+    if isinstance(expression, ast.Await):
+        expression = expression.value
+    return isinstance(expression, ast.Call) and delivers(expression)
+
+
+def taken(test: ast.expr) -> bool:
+    """`test` says that the delivery was taken, not what was refused of it: ``wire.give_up(frame)`` is
+    true on a link that stands, and a `hello` is ``admitted``."""
+    match test:
+        case ast.Compare(ops=[ast.Eq()], left=ast.Attribute(attr="outcome"), comparators=[ast.Constant("admitted")]):
             return True
-    return False
+    return delivery(test)
 
 
 def refuses(expression: ast.expr) -> bool:
@@ -124,12 +200,38 @@ def refuses(expression: ast.expr) -> bool:
     return any(refuses(one) for one in ast.iter_child_nodes(expression) if isinstance(one, ast.expr))
 
 
+SIBLINGS = "tests.component.distributed."
+
+
+class Library:
+    """The modules a walk reads: the `sources` given, and the test modules they import helpers from."""
+
+    def __init__(self, sources: dict[str, str]) -> None:
+        self.sources = dict(sources)
+        self.modules: dict[str, Module] = {}
+        self.early: set[Line] = set()  # refusal assertions made with their evidence not named
+
+    def module(self, path: str) -> Module:
+        if path not in self.modules:
+            if path not in self.sources:
+                self.sources[path] = (Path(__file__).parent / path).read_text(encoding="utf-8")
+            self.modules[path] = Module(path, self)
+        return self.modules[path]
+
+
 class Module:
     """One module's functions and tables, and the paths through a test of it."""
 
-    def __init__(self, source: str) -> None:
-        tree = ast.parse(source)
+    def __init__(self, path: str, library: Library) -> None:
+        tree = ast.parse(library.sources[path])
+        self.path, self.library = path, library
         self.functions: dict[str, Function] = {one.name: one for one in tree.body if isinstance(one, Function)}
+        self.imports: dict[str, tuple[str, str]] = {
+            name.asname or name.name: (f"{one.module.removeprefix(SIBLINGS)}.py", name.name)
+            for one in tree.body
+            if isinstance(one, ast.ImportFrom) and (one.module or "").startswith(SIBLINGS)
+            for name in one.names
+        }
         self.tables: dict[str, list[ast.expr]] = {}
         for one in tree.body:
             if isinstance(one, ast.Assign):
@@ -141,142 +243,161 @@ class Module:
             for target in targets:
                 if isinstance(target, ast.Name) and one.value is not None:
                     self.tables.setdefault(target.id, []).append(one.value)
-        self.early: list[int] = []  # the lines of refusal assertions made with their evidence not named
 
-    def referenced(self, expression: ast.expr, seen: frozenset[str] = frozenset()) -> list[str]:
-        """The module's functions `expression` names, through its tables."""
-        found: list[str] = []
+    def named(self, name: str) -> list[Callee]:
+        """The function this module calls `name`: its own, or one of another test module."""
+        if name in self.functions:
+            return [Callee(self, self.functions[name])]
+        if name in self.imports:
+            path, original = self.imports[name]
+            return self.library.module(path).named(original)
+        return []
+
+    def referenced(self, expression: ast.expr, seen: frozenset[str] = frozenset()) -> list[Callee]:
+        """The functions `expression` names, through the module's tables."""
+        found: list[Callee] = []
         for node in ast.walk(expression):
             if not isinstance(node, ast.Name):
                 continue
-            if node.id in self.functions:
-                found.append(node.id)
-            elif node.id in self.tables and node.id not in seen:
+            found += self.named(node.id)
+            if node.id in self.tables and node.id not in seen:
                 for value in self.tables[node.id]:
                     found += self.referenced(value, seen | {node.id})
         return found
 
-    def callees(self, func: ast.expr, local: dict[str, list[str]]) -> list[str]:
+    def callees(self, func: ast.expr, scope: Scope) -> list[Callee]:
         """The functions a call of `func` may run."""
         if isinstance(func, ast.Name):
-            return local.get(func.id, [func.id] if func.id in self.functions else [])
+            return scope.local[func.id] if func.id in scope.local else self.named(func.id)
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            return local.get(func.value.id, [])  # a case's own function, as in `one.deliver`
+            return scope.local.get(func.value.id, [])  # a case's own function, as in `one.deliver`
         if isinstance(func, ast.Subscript | ast.IfExp):
             return self.referenced(func)
         return []
 
-    def run(self, function: Function, state: int, stack: frozenset[str]) -> int:
-        """The least any path through `function`, entered at `state`, leaves with."""
+    def run(self, function: Function, paths: Passages, stack: tuple[Function, ...] = ()) -> Passages:
+        """Every way out of `function`, entered on `paths`."""
         nested = {one.name: one for one in function.body if isinstance(one, Function)}
         last = function.body[-1]
         if isinstance(last, ast.Return) and isinstance(last.value, ast.Name) and last.value.id in nested:
-            return self.run(nested[last.value.id], state, stack)  # a factory of cases
-        local: dict[str, list[str]] = {}
+            return self.run(nested[last.value.id], paths, stack)  # a factory of cases
+        scope = Scope(function.name, (*stack, function))
         for decorator in function.decorator_list:
             match decorator:
                 case ast.Call(func=ast.Attribute(attr="parametrize"), args=[ast.Constant(value=str(names)), values, *_]):
                     for name in names.split(","):
                         if found := self.referenced(values) if isinstance(values, ast.List) else []:
-                            local[name.strip()] = found
-        exits: list[int] = []
-        end = self.block(function.body, state, local, exits, stack | {function.name})
-        if end is not None:
-            exits.append(end)
-        return min(exits, default=state)
+                            scope.local[name.strip()] = found
+        end = self.block(function.body, paths, scope)
+        return end | scope.exits
 
-    def block(self, body, state: int, local, exits: list[int], stack) -> int | None:
-        """The state after `body`, None when every path through it has left the function."""
+    def block(self, body: list[ast.stmt], paths: Passages, scope: Scope) -> Passages:
+        """The paths that come out below `body`: none when each has left the function."""
         for statement in body:
-            state = self.statement(statement, state, local, exits, stack)
-            if state is None:
-                return None
-        return state
+            if not paths:
+                break
+            paths = self.statement(statement, paths, scope)
+        return paths
 
-    def statement(self, node: ast.stmt, state: int, local, exits: list[int], stack) -> int | None:
+    def statement(self, node: ast.stmt, paths: Passages, scope: Scope) -> Passages:
         if isinstance(node, Function):
-            return state
+            scope.local[node.name] = [Callee(self, node)]
+            return paths
         if isinstance(node, ast.If):
-            state = self.calls(node.test, state, local, stack)
-            branches = [self.block(one, state, local, exits, stack) for one in (node.body, node.orelse)]
-            return min((one for one in branches if one is not None), default=None)
+            paths = self.calls(node.test, paths, scope)
+            return self.block(node.body, paths, scope) | self.block(node.orelse, paths, scope)
         if isinstance(node, ast.For | ast.AsyncFor | ast.While):
-            state = self.calls(node.test if isinstance(node, ast.While) else node.iter, state, local, stack)
-            return self.block([*node.body, *node.orelse], state, local, exits, stack)  # a body runs at least once
+            paths = self.calls(node.test if isinstance(node, ast.While) else node.iter, paths, scope)
+            once = self.block(node.body, paths, scope)  # a body runs at least once, or again after itself
+            return self.block(node.orelse, once | self.block(node.body, once, scope), scope)
         if isinstance(node, ast.With | ast.AsyncWith):
             for item in node.items:
-                state = self.calls(item.context_expr, state, local, stack)
-            return self.block(node.body, state, local, exits, stack)
+                paths = self.calls(item.context_expr, paths, scope)
+            return self.block(node.body, paths, scope)
         if isinstance(node, ast.Try):
-            for handler in node.handlers:
-                self.block(handler.body, state, local, exits, stack)
-            return self.block([*node.body, *node.orelse, *node.finalbody], state, local, exits, stack)
+            done = self.block(node.body, paths, scope)
+            for handler in node.handlers:  # entered from the body's start or its end
+                done |= self.block(handler.body, paths | done, scope)
+            return self.block([*node.orelse, *node.finalbody], done, scope)
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.expr):
-                state = self.calls(child, state, local, stack)
+                paths = self.calls(child, paths, scope)
         if isinstance(node, ast.Return):
-            exits.append(state)
-            return None
+            scope.exits |= paths
+            return frozenset()
         if isinstance(node, ast.Raise):
-            return None
+            return frozenset()
         if isinstance(node, ast.Assert):
-            if state == UNNAMED and refuses(node.test):
-                self.early.append(node.lineno)
-            return state if state == UNNAMED else ASSERTED
+            return frozenset(self.asserts(node, path, scope) for path in paths)
         if isinstance(node, ast.Assign):
-            self.bind(node, local)
-        return state
+            return self.bind(node, paths, scope)
+        return paths
 
-    def bind(self, node: ast.Assign, local: dict[str, list[str]]) -> None:
-        """A local name given a table's case, or one function or another."""
-        if not isinstance(node.value, ast.Subscript | ast.IfExp):
-            return
-        if found := self.referenced(node.value):
-            for target in node.targets:
-                for name in ast.walk(target):
-                    if isinstance(name, ast.Name):
-                        local[name.id] = found
+    def asserts(self, node: ast.Assert, path: Passage, scope: Scope) -> Passage:
+        if not path.unnamed:
+            return path._replace(level=ASSERTED)
+        if taken(node.test):
+            return path
+        names = {(scope.name, one.id) for one in ast.walk(node.test) if isinstance(one, ast.Name)}
+        if refuses(node.test) or names & path.results:
+            self.library.early.add((self.path, node.lineno))
+        return path._replace(asserted=path.asserted | {(self.path, node.lineno)})
 
-    def calls(self, expression: ast.expr, state: int, local, stack) -> int:
-        """The state after the calls of `expression`, each after its arguments."""
+    def bind(self, node: ast.Assign, paths: Passages, scope: Scope) -> Passages:
+        """Local names given a table's case, one function or another, or what a delivery returned."""
+        names = [one.id for target in node.targets for one in ast.walk(target) if isinstance(one, ast.Name)]
+        if isinstance(node.value, ast.Subscript | ast.IfExp) and (found := self.referenced(node.value)):
+            scope.local.update(dict.fromkeys(names, found))
+        value = node.value
+        while isinstance(value, ast.Attribute):
+            value = value.value  # `receive_frame(...).kind`
+        given = frozenset((scope.name, name) for name in names)
+        if delivery(value):
+            return frozenset(one._replace(results=one.results | given) for one in paths)
+        return frozenset(one._replace(results=one.results - given) for one in paths)
+
+    def calls(self, expression: ast.AST, paths: Passages, scope: Scope) -> Passages:
+        """The paths after the calls of `expression`, each after its arguments."""
         if isinstance(expression, ast.Lambda):
-            return state
+            return paths
         for child in ast.iter_child_nodes(expression):
-            if isinstance(child, ast.expr):
-                state = self.calls(child, state, local, stack)
-            elif isinstance(child, ast.keyword | ast.comprehension):
-                for inner in ast.iter_child_nodes(child):
-                    state = self.calls(inner, state, local, stack)
+            paths = self.calls(child, paths, scope)
         if not isinstance(expression, ast.Call):
-            return state
-        if isinstance(expression.func, ast.Name) and expression.func.id == CALL:
-            return max(state, NAMED_EVIDENCE)
-        if raises(expression):
+            return paths
+        name = called(expression)
+        if name == CALL and isinstance(expression.func, ast.Name):
+            for path in paths:
+                self.library.early |= path.asserted  # each came between the delivery and its name
+            return frozenset(Passage(max(path.level, NAMED_EVIDENCE), unnamed=False) for path in paths)
+        if name == "raises":
             # whatever was named before: what it refuses is delivered in its own block
-            self.early.append(expression.lineno)
-            return state if state == UNNAMED else ASSERTED
-        ran = [
-            self.run(self.functions[name], state, stack)
-            for name in self.callees(expression.func, local)
-            if name not in stack
-        ]
-        return min(ran, default=state)
+            self.library.early.add((self.path, expression.lineno))
+            return paths
+        if delivers(expression):
+            return frozenset(Passage(path.level, results=path.results) for path in paths)
+        ran = [one for one in self.callees(expression.func, scope) if one.function not in scope.stack]
+        if not ran:
+            return paths
+        return frozenset().union(*(one.module.run(one.function, paths, scope.stack) for one in ran))
 
 
 def problems(sources: dict[str, str], names: tuple[str, ...] = NAMED) -> list[str]:
     """What is wrong with the tests `names` in `sources`, module name to source."""
     found: list[str] = []
     for name in names:
-        homes = [(path, module) for path, source in sources.items() if name in (module := Module(source)).functions]
+        library = Library(sources)
+        homes = [module for path in sources if name in (module := library.module(path)).functions]
         if not homes:
             found.append(f"{name}: no such test")
-        for path, module in homes:
-            end = module.run(module.functions[name], UNNAMED, frozenset())
-            found += [
-                f"{name}: {path}:{line} asserts a refusal before {CALL}" for line in sorted(set(module.early))
-            ]
-            if end != ASSERTED:
-                found.append(f"{name}: a path of {path} does not call {CALL} and then assert")
+        for home in homes:
+            ends = home.run(home.functions[name], frozenset({Passage()}))
+            if any(end.level != ASSERTED for end in ends):
+                found.append(f"{name}: a path of {home.path} does not call {CALL} and then assert")
+        found += [
+            f"{name}: {path}:{line} asserts a refusal before {CALL}"
+            for path, line in sorted(library.early)
+            if path in sources  # another module's helper judges no evidence of these tests
+        ]
     return found
 
 
@@ -285,9 +406,23 @@ def matrix_sources() -> dict[str, str]:
     return {path.name: path.read_text(encoding="utf-8") for path in modules if path != Path(__file__)}
 
 
+def of_the_rows(sources: dict[str, str]) -> tuple[str, ...]:
+    """The rows' tests, and every other test of the modules that names evidence itself."""
+    library = Library(sources)
+    others = {
+        name
+        for path in sources
+        for name, function in library.module(path).functions.items()
+        if name.startswith("test_") and name not in NAMED
+        and any(isinstance(one, ast.Call) and called(one) == CALL for one in ast.walk(function))
+    }
+    return (*NAMED, *sorted(others))
+
+
 def test_every_row_from_11_to_38_names_its_evidence_before_its_refusal() -> None:
     assert list(ROWS) == list(range(11, 39))
-    assert problems(matrix_sources()) == []
+    sources = matrix_sources()
+    assert problems(sources, of_the_rows(sources)) == []
 
 
 def test_a_row_test_that_names_no_evidence_is_found() -> None:
@@ -297,6 +432,39 @@ def test_a_row_test_that_names_no_evidence_is_found() -> None:
     found = problems(stripped)
 
     assert {line.partition(":")[0] for line in found} == set(NAMED)
+
+
+def test_an_assertion_before_any_of_the_modules_calls_is_found() -> None:
+    """One that says nothing the walk knows, planted before every `assert_delivered`."""
+    call = re.compile(rf"^( *)(?:\w+ = )?{CALL}\(", re.MULTILINE)
+    planted = {path: call.sub(r"\1assert planted\n\g<0>", source) for path, source in matrix_sources().items()}
+
+    found = "\n".join(problems(planted, of_the_rows(planted)))
+
+    missed = [
+        f"{path}:{line}"
+        for path, source in planted.items()
+        for line, text in enumerate(source.splitlines(), 1)
+        if text.strip() == "assert planted" and f"{path}:{line} " not in found
+    ]
+    assert missed == []
+
+
+def test_the_first_class_asserted_before_its_frame_is_named_is_found() -> None:
+    """Row 36's first case with its order broken."""
+    path, first = "test_dist_refusal_matrix_frames.py", '    assert classified(wire, late.encode()) == "framing"'
+    sources = matrix_sources()
+    broken = """
+    framed = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", late.encode())
+    assert framed.kind == "framing"
+    assert_delivered(late.encode())
+"""
+    assert sources[path].count(first) == 1
+
+    sources[path] = sources[path].replace(first, broken.strip("\n"))
+    [found] = problems(sources, ("test_classification_order",))
+
+    assert found.startswith(f"test_classification_order: {path}:")
 
 
 PLANTED = """
@@ -332,7 +500,9 @@ A_FACTORY_UNNAMED = {"one": named_case, "two": factory("events")}
 
 async def test_named(wire):
     await sends(wire)
+    wire.pump()
     assert wire.rows(HOLDS) == []
+    assert wire.give_up(FRAME)
     assert_delivered(FRAME)
     assert wire.rows(HOLDS) == [("run-1", "history_conflict")]
 
@@ -357,6 +527,62 @@ async def test_called_last(wire):
     await sends(wire)
     assert wire.closed == "identity_mismatch"
     assert_delivered(FRAME)
+
+
+async def test_an_absence_between(wire):
+    await sends(wire)
+    assert wire.rows(HOLDS) == []
+    assert_delivered(FRAME)
+    assert wire.linked
+
+
+async def test_an_unworded_assertion_between(wire):
+    said = wire.receive_frame(FRAME)
+    assert said.number == 1
+    assert_delivered(FRAME)
+    assert wire.linked
+
+
+async def test_a_class_asserted_before_the_call(wire):
+    framed = wire.give(FRAME)
+    assert framed.kind == "framing"
+    wire.send(OTHER)
+    assert_delivered(OTHER)
+    assert wire.linked
+
+
+async def test_a_reply_asserted_before_another_delivery(wire):
+    said = wire.receive_frame(FRAME)
+    assert said.number == 1
+    wire.send(OTHER)
+    assert_delivered(OTHER)
+    assert wire.linked
+
+
+async def test_a_second_evidence_not_named(wire):
+    wire.send(FRAME)
+    assert_delivered(FRAME)
+    assert wire.rows(HOLDS) == [("run-1", "history_conflict")]
+    wire.send(OTHER)
+    assert wire.rows(HOLDS) == [("run-1", "history_conflict")]
+
+
+async def test_a_nested_function_asserts(wire):
+    def look():
+        assert wire.closed == "identity_mismatch"
+
+    wire.send(FRAME)
+    look()
+    assert_delivered(FRAME)
+    assert wire.linked
+
+
+async def test_a_second_pass_asserts(wire):
+    for frame in FRAMES:
+        assert wire.closed == ""
+        wire.send(frame)
+    assert_delivered(frame)
+    assert wire.linked
 
 
 async def test_caught_before_the_assertion(wire):
@@ -444,6 +670,13 @@ def test_a_planted_test_that_names_its_evidence_passes(name: str) -> None:
         "test_called_on_one_branch",
         "test_one_case_lacks_the_call",
         "test_one_factory_case_lacks_the_call",
+        "test_an_absence_between",
+        "test_an_unworded_assertion_between",
+        "test_a_class_asserted_before_the_call",
+        "test_a_reply_asserted_before_another_delivery",
+        "test_a_second_evidence_not_named",
+        "test_a_nested_function_asserts",
+        "test_a_second_pass_asserts",
         "test_that_is_not_there",
     ],
 )
@@ -503,6 +736,40 @@ async def test_evidence_is_delivered_only_once_its_receiver_has_it(monkeypatch) 
         for unnamed in ({}, {"link": 3}, {"link": 3, "number": 4, "correlation": ("x",)}):
             with pytest.raises(TypeError):
                 arrivals.assert_delivered(**unnamed)
+
+
+async def test_a_message_is_named_as_it_was_handed_over(monkeypatch) -> None:
+    """Binary bytes are not the text frame they spell, and true is not the number 1."""
+    text = codec.canonical_dumps(FINISHED).decode()
+    one = {**FINISHED, "number": 1}
+    unreadable = text + "}"
+    receiver = Receiver()
+    with arrivals.recording(monkeypatch, [(Receiver, "take", 1)]):
+        receiver.take(text.encode())
+        receiver.take(text.encode())
+        arrivals.assert_delivered(text.encode(), times=2)
+        for named in ({"message": text, "times": 2}, {"link": 3, "number": 4, "times": 2}):
+            with pytest.raises(AssertionError, match="arrived 0 times, not 2"):
+                arrivals.assert_delivered(**named)
+        receiver.take(text)
+        assert arrivals.assert_delivered(link=3, number=4) == FINISHED
+        assert (arrivals.times_arrived(text), arrivals.times_arrived(text.encode())) == (1, 2)
+
+        for other in (True, 1.0):
+            receiver.take(json.dumps({**one, "number": other}))
+        with pytest.raises(AssertionError, match="arrived 0 times"):
+            arrivals.assert_delivered(link=3, number=1)
+        receiver.take(codec.canonical_dumps(one).decode())
+        assert arrivals.assert_delivered(link=3, number=1, attempt=2) == one
+        with pytest.raises(AssertionError, match="arrived 0 times"):
+            arrivals.assert_delivered(link=3, number=1, attempt=True)
+
+        receiver.take(codec.canonical_dumps({**HELLO, "attempt": True}).decode())
+        with pytest.raises(AssertionError, match="arrived 0 times"):
+            arrivals.assert_delivered(correlation=arrivals.hello_id("node-a", 1))
+
+        receiver.take(unreadable)  # no JSON: named as it is
+        assert arrivals.assert_delivered(unreadable) == {}
 
 
 async def test_a_message_handed_on_inside_a_receiver_arrives_once(monkeypatch) -> None:

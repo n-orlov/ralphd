@@ -32,7 +32,7 @@ from ralphd.dist.controller import admin_server, links
 from ralphd.dist.protocol import codec, equality, manifest, seam
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.worker.records import WorkerRecords
-from ralphd.testing.distfake.arrivals import assert_delivered
+from ralphd.testing.distfake.arrivals import assert_delivered, times_arrived
 from tests.component.distributed.test_dist_completion import restart_controller
 from tests.component.distributed.test_dist_links import (
     Answering,
@@ -66,12 +66,15 @@ def catalogue(wire: Wire) -> list:
 
 
 async def dial(wire: Wire, hello: str | None = None) -> tuple[str, Connection]:
-    """The worker's `hello`, or its next one, delivered: what became of it, and its connection."""
+    """The worker's `hello`, or its next one, shown to be delivered: what became of it, and its
+    connection."""
     connection = Connection()
     hello = await wire.hello() if hello is None else hello
+    before = times_arrived(hello)
     admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
     if link is not None:
         await links.admit(wire.controller, wire.ledger, admission, link, connection)
+    assert_delivered(hello, times=before + 1)
     return admission.reason or admission.outcome, connection
 
 
@@ -83,7 +86,6 @@ async def stops(wire: Wire, hello: str, cause: str) -> dict:
 
     _, connection = await dial(wire, hello)
 
-    assert_delivered(hello)
     [(causes, evidence)] = wire.rows("SELECT cause, evidence FROM stop")
     assert causes == cause
     assert connection.sent == [] and not wire.linked  # no welcome
@@ -252,7 +254,6 @@ async def test_stop_on_unknown_command_binding(answering, name: str) -> None:
 
     _, connection = await dial(answering, hello)
 
-    assert_delivered(hello)
     [(cause, evidence)] = answering.rows("SELECT cause, evidence FROM stop")
     assert cause == "unknown_binding"
     recorded = codec.decode(evidence)["unknown_binding"]
@@ -300,7 +301,6 @@ async def test_stop_on_watermark_ahead(wire) -> None:
     hello = await wire.hello()
     _, connection = await dial(wire, hello)
 
-    assert_delivered(hello)
     [(cause, evidence)] = wire.rows("SELECT cause, evidence FROM stop")
     assert cause == "watermark_ahead"
     recorded = codec.decode(evidence)["watermark_ahead"]
@@ -440,13 +440,13 @@ async def test_stop_is_terminal(answering, tmp_path, cause: str) -> None:
     try:
         await working(other)
         await dial(answering, hello)
-        assert_delivered(hello)
         assert answering.rows("SELECT cause FROM stop") == [(cause,)]
         seam.reset_hits()
 
         # node-b's link outlives the stop: its events are disposed of, and no event ack comes
         for message in other.take_up():
             assert other.give_up(message)
+            assert_delivered(message)
         down = other.take_down()
         acks = of_type(down, "link_ack")
         assert of_type(down, "event_ack") == []

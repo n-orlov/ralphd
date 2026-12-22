@@ -10,6 +10,10 @@ A message arrives once however many watched functions it is handed through: one 
 is passing on what that one received. The arrivals are counted exactly, so evidence that repeats a
 message delivered earlier is shown only by its second arrival (``times=2``), never by the first.
 
+A message is what was handed over, not what it decodes to: a binary message is not the text frame of
+the same bytes, and has no link and number. Field values are equal only with their JSON type, so
+``true`` is not the number 1.
+
 The receivers are the caller's: this package imports nothing of the controller or the worker.
 """
 
@@ -20,12 +24,18 @@ import contextvars
 import functools
 import inspect
 from collections.abc import Iterable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec
 
-# the messages that reached a watched receiver, decoded; None while nothing is watched
-_arrived: list[dict[str, Any]] | None = None
+
+class Arrival(NamedTuple):
+    message: str | bytes  # as its receiver was handed it
+    fields: dict[str, Any]  # what it says: empty when the codec cannot read it
+
+
+# the messages that reached a watched receiver; None while nothing is watched
+_arrived: list[Arrival] | None = None
 
 
 class _Call:
@@ -53,21 +63,36 @@ def hello_id(node: str, attempt: int) -> tuple:
     return ("hello", node, attempt)
 
 
-def _decoded(message: str | bytes) -> dict[str, Any] | None:
+def _decoded(message: str | bytes) -> dict[str, Any]:
     try:
         fields = codec.decode(message)
     except codec.CodecError:
-        return None
-    return fields if isinstance(fields, dict) else None
+        return {}
+    return fields if isinstance(fields, dict) else {}
+
+
+def _same(one: Any, other: Any) -> bool:
+    """Equal as JSON, where true is not 1."""
+    return codec.canonical_dumps(one) == codec.canonical_dumps(other)
+
+
+def _is(arrival: Arrival, message: str | bytes) -> bool:
+    return type(arrival.message) is type(message) and arrival.message == message
+
+
+def _has_identity(arrival: Arrival, name: tuple) -> bool:
+    """`name` is this arrival's: a frame's when it came as text, an admin request's either way."""
+    own = identity(arrival.fields)
+    if not isinstance(arrival.message, str) and own[0] != arrival.fields.get("verb", ""):
+        return False
+    return _same(list(own), list(name))
 
 
 def note(message: str | bytes) -> None:
     """`message` reached its receiver: for a receiver a test writes itself."""
     if _arrived is None:
         raise AssertionError("no delivery is being recorded")
-    fields = _decoded(message)
-    if fields is not None:
-        _arrived.append(fields)
+    _arrived.append(Arrival(message, _decoded(message)))
 
 
 @contextlib.contextmanager
@@ -118,6 +143,13 @@ def recording(patch: Any, receivers: Iterable[tuple[object, str, int]]) -> Itera
         _arrived = before
 
 
+def times_arrived(message: str | bytes) -> int:
+    """How often `message` has reached a receiver: for evidence that may repeat an earlier message."""
+    if _arrived is None:
+        raise AssertionError("no delivery is being recorded")
+    return sum(_is(one, message) for one in _arrived)
+
+
 def assert_delivered(
     message: str | bytes | None = None,
     *,
@@ -129,24 +161,25 @@ def assert_delivered(
 ) -> dict[str, Any]:
     """Assert that the named evidence reached a receiver exactly `times` times, and return it.
 
-    It is named by exactly one of: the `message` itself, which must have arrived equal; a `link` and
-    `number`; or a `correlation` id. `fields` are what that message must also say."""
+    It is named by exactly one of: the `message` itself, which must have arrived as it is, text or
+    binary; a `link` and `number`; or a `correlation` id. `fields` are what that message must also say."""
     by_frame = link is not None and number is not None
     if (message is not None) + by_frame + (correlation is not None) != 1 or (link is None) != (number is None):
         raise TypeError("name the evidence by its message, its link and number, or its correlation id")
     if _arrived is None:
         raise AssertionError("no delivery is being recorded")
     if message is not None:
-        wanted = _decoded(message)
-        assert wanted is not None, f"not a message: {message!r}"
-        name = identity(wanted)
-        found = [one for one in _arrived if one == wanted]
+        name = (type(message).__name__, *identity(_decoded(message)))
+        found = [one for one in _arrived if _is(one, message)]
     else:
         name = ("link", link, number) if by_frame else correlation
-        found = [one for one in _arrived if identity(one) == name]
-    found = [one for one in found if all(key in one and one[key] == value for key, value in fields.items())]
+        found = [one for one in _arrived if _has_identity(one, name)]
+    found = [
+        one for one in found
+        if all(key in one.fields and _same(one.fields[key], value) for key, value in fields.items())
+    ]
     assert len(found) == times, (
         f"{name} {fields or ''} arrived {len(found)} times, not {times}; what arrived: "
-        f"{[(one.get('type', one.get('verb')), identity(one)) for one in _arrived]}"
+        f"{[(type(one.message).__name__, *identity(one.fields)) for one in _arrived]}"
     )
-    return found[-1]
+    return found[-1].fields

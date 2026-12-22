@@ -234,7 +234,9 @@ async def older_attempts_hello(wire: Resumable) -> None:
     assert wire.controller.links["node-a"] is live_link and catalogue(wire) == before
     assert wire.rows("SELECT * FROM connection_attempts") == attempts
     # the attempt alone made the difference
-    admission, _ = links.accept_hello(wire.controller, wire.ledger, late(attempt=wire.attempt + 1), Connection())
+    next_dial = late(attempt=wire.attempt + 1)
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, next_dial, Connection())
+    assert_delivered(next_dial)
     assert admission.outcome == "stopped"
 
 
@@ -463,7 +465,9 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
 
         # until an accepted hello the node takes no work
         job = {"verb": "submit", "run": "run-9", "payload": {"events": 1}, "node": "node-a"}
-        reply = await admin.handle(codec.canonical_dumps(job))
+        request = codec.canonical_dumps(job)
+        reply = await admin.handle(request)
+        assert_delivered(request)
         assert reply["ok"], reply
         queued = "SELECT run_id FROM jobs JOIN queue USING (job_id)"
         assert controller.ledger.read(lambda view: view.rows(queued)) == [("run-9",)]
@@ -626,7 +630,7 @@ def stand_the_stop(wire: Wire) -> None:
 async def framing_and_stale(wire: Wire, events: list[str], finished: str) -> None:
     late = superseded(events[0])
     assert classified(wire, late.encode()) == "framing"  # not a text frame
-    assert classified(wire, late, times=2) == "stale"
+    assert classified(wire, late) == "stale"
 
 
 async def stale_and_stop(wire: Wire, events: list[str], finished: str) -> None:

@@ -74,7 +74,7 @@ from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
 from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND, PREDECESSOR_KIND
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
-from ralphd.testing.distfake.arrivals import assert_delivered, hello_id
+from ralphd.testing.distfake.arrivals import assert_delivered, hello_id, times_arrived
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.launcher_answers import holder, reply
 from tests.component.distributed.test_dist_commands_controller import Commanding, commanding  # noqa: F401  (a fixture)
@@ -290,9 +290,9 @@ async def test_hold_history_unavailable(tmp_path, name: str) -> None:
         await rig.ingestor.ingest()
         await rig.ingestor.ingest()
 
-        assert [body["case"] for body in rig.reports()] == [one.case]
         [(frame, kind)] = rig.sent
         assert_delivered(link=frame.link, number=frame.number, type="evidence")
+        assert [body["case"] for body in rig.reports()] == [one.case]
         assert (frame.type, frame["body"]["case"], kind) == ("evidence", one.case, "contradiction")
         assert rig.holds() == LOST
         assert rig.buffered() == verified and rig.cursors() == cursors
@@ -369,6 +369,7 @@ async def test_hold_history_conflict(wire, name: str) -> None:
     await wire.interval()
     await wire.pump()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     assert sorted(wire.rows(HOLDS)) == sorted([*CONFLICT, *(("run-1", cause) for cause in one.later)])
     assert wire.rows(HISTORY) == history
     assert (wire.watermark(), wire.buffered()) == (2, [2, 3])
@@ -545,6 +546,7 @@ async def test_hold_completion_conflict(wire, name: str) -> None:
     await wire.connect()  # every event the worker still buffers arrives: nothing of the run moves
     await wire.pump()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     assert wire.rows(VERDICTS) == ([("run-1", "succeeded", 3)] if one.verdict else [])
     assert wire.committed() == list(range(1, one.cursor + 1))
     assert set(wire.rows(HOLDS)) >= {("run-1", cause) for cause in one.causes}
@@ -727,7 +729,8 @@ async def test_hold_command_conflict(answering, delivery: str) -> None:
     assert committed[0][1] is not None and answering.rows(HOLDS) == []
 
     if delivery == "manifest":
-        assert_delivered(admit(answering, await answering.hello()))
+        reported = admit(answering, await answering.hello())
+        assert_delivered(reported)
     else:
         answering.take_down()
         again = changed(result, number=decoded(result)["number"] + 1, **other)
@@ -876,7 +879,9 @@ async def test_hold_unknown_run(wire, locks) -> None:
     assert wire.rows(HOLDS) == [("run-9", "unknown_run")] and wire.rows(STOP) == []
     jobs = wire.rows("SELECT * FROM jobs")
     line = codec.canonical_dumps({"verb": "submit", "run": "run-9", "payload": {}, "node": None})
-    assert await wire.controlling.admin.handle(line) == {"ok": False, "status": 409, "reason": "held"}
+    answer = await wire.controlling.admin.handle(line)
+    assert_delivered(line)
+    assert answer == {"ok": False, "status": 409, "reason": "held"}
     assert wire.rows("SELECT * FROM jobs") == jobs and wire.rows("SELECT * FROM queue") == []
     await wire.submit("run-1")  # another run goes on
     await wire.pump()
@@ -1061,10 +1066,8 @@ async def test_second_root_engine_is_conflicting_copy(wire, locks, tmp_path) -> 
         engine_command=[sys.executable, "-m", "ralphd.testing.distfake.engine"],
         spawn=lambda argv: locks.keep(spawn_engine(argv)),
     )
-    started = second.handle(codec.canonical_dumps(
-        {"verb": "start", "run": "run-1", "assignment": "a-other-root", "epoch": 1, "payload": HOLDING}
-    ))
-    assert started["state"] == "starting", started
+    start = {"verb": "start", "run": "run-1", "assignment": "a-other-root", "epoch": 1, "payload": HOLDING}
+    assert second.handle(codec.canonical_dumps(start))["state"] == "starting"
     locks.started(wire.run_root / "run-1")
     locks.read_real()
 
@@ -1159,6 +1162,7 @@ async def test_hold_holder_record_missing(answering, guard: str) -> None:
     await answering.ingest()
     await answering.pump()
 
+    assert_delivered(correlation=hello_id("node-a", answering.attempt))
     assert answering.committed("run-2") == [1, 2, 3]
     assert ("run-2", "succeeded", 3) in answering.rows(VERDICTS)
     assert answering.rows(HOLDS) == [("run-1", "holder_record_missing")]
@@ -1752,21 +1756,28 @@ async def test_hold_persists(commanding, cause: str) -> None:
     seam.reset_hits()  # from here, what judging later reports reaches
 
     await commanding.connect("node-a", later)  # a manifest
+    assert_delivered(correlation=hello_id("node-a", commanding.attempt))
     assert commanding.rows(HOLD_ROWS) == held
     commanding.disconnect()  # a disconnect
     assert commanding.rows(HOLD_ROWS) == held
     restart(commanding)  # a restart
     assert commanding.rows(HOLD_ROWS) == held
     await commanding.connect("node-a", later)
+    assert_delivered(correlation=hello_id("node-a", commanding.attempt))
     await commanding.connect(one.node, later if one.node == "node-a" else [])  # the reporter again
 
+    assert_delivered(correlation=hello_id(one.node, commanding.attempt))
     assert commanding.rows(HOLD_ROWS) == held and commanding.rows(STOP) == []
     # the later manifests judged the run again, and took nothing away. No healthy report names a run
     # the catalogue never gave out
     assert (seam.hits().get("holds_never_lift", 0) > 0) == (one.run != "run-9")
-    shown = await commanding.admin.handle(codec.canonical_dumps({"verb": "catalogue"}))
+    request = codec.canonical_dumps({"verb": "catalogue"})
+    shown = await commanding.admin.handle(request)
+    assert_delivered(request)
     assert [(hold["run"], hold["cause"]) for hold in shown["holds"]] == [(one.run, cause)]
-    assert await commanding.ask("c-held", run=one.run) == HELD
+    answer = await commanding.ask("c-held", run=one.run)
+    assert_delivered(correlation=("command", "c-held"))
+    assert answer == HELD
     assert await commanding.ask("c-other", run="run-2") == {"ok": True, "id": "c-other", "state": "pending"}
 
 
@@ -1794,7 +1805,12 @@ async def hold_run_1(wire: Wire) -> None:
 
 
 async def admin_says(wire: Wire, **request) -> dict:
-    return await wire.controlling.admin.handle(codec.canonical_dumps(request))
+    """The reply to `request`, which reached the controller, asked before or not."""
+    line = codec.canonical_dumps(request)
+    before = times_arrived(line)
+    said = await wire.controlling.admin.handle(line)
+    assert_delivered(line, times=before + 1)
+    return said
 
 
 def dispositions(wire: Wire) -> list[str]:
@@ -1807,6 +1823,17 @@ def dispositions(wire: Wire) -> list[str]:
 def give_all_up(wire: Wire) -> None:
     for message in wire.take_up():
         assert wire.give_up(message)
+        assert_delivered(message)
+
+
+async def pump_up(wire: Wire) -> None:
+    """Deliver everything, both ways, with the worker's numbered frames in flight."""
+    wire.collect()
+    sent = [message for message in wire.up if "number" in decoded(message)]
+    assert sent
+    await wire.pump()
+    for message in sent:
+        assert_delivered(message)
 
 
 async def submitting(wire: Wire) -> None:
@@ -1827,6 +1854,7 @@ async def assigning(wire: Wire) -> None:
     await wire.connect()
     await wire.pump()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     assert wire.rows(ASSIGNED_RUNS) == [("run-2", 1)]
     assert wire.rows(QUEUED) == [("run-1",)]
 
@@ -1839,11 +1867,12 @@ async def resending(wire: Wire) -> None:
 
     await wire.connect()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     down = [decoded(message) for message in wire.take_down()]
     assert [(one["type"], one.get("run")) for one in down] == [("welcome", None), ("resend", "run-2")]
     for message in down:
         await wire.give_down(codec.canonical_dumps(message).decode())
-    await wire.pump()
+    await pump_up(wire)
     assert wire.rows(DELIVERY) == [("run-1", "sent"), ("run-2", "accepted")]
 
 
@@ -1864,7 +1893,7 @@ async def advancing(wire: Wire) -> None:
     await emitted(wire, 3, BOTH)
     await hold_run_1(wire)
 
-    await wire.pump()
+    await pump_up(wire)
 
     assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1, 2, 3])
     assert (wire.watermark("run-1"), wire.watermark("run-2")) == (0, 3)
@@ -1887,7 +1916,7 @@ async def completing(wire: Wire) -> None:
     assert sorted(one["run"] for one in of_type(wire.up, "finished")) == list(BOTH)
     await hold_run_1(wire)
 
-    await wire.pump()
+    await pump_up(wire)
 
     assert wire.rows(PENDING_RUNS) == [("run-2",)]
     assert wire.rows(VERDICT_RUNS) == [("run-2", "succeeded")]
@@ -1901,6 +1930,10 @@ async def giving_a_verdict(wire: Wire) -> None:
 
     await wire.pump()  # the events
 
+    link = wire.controller.links["node-a"].link
+    # each run's one event, then its `finished`, the runs in either order
+    named = [assert_delivered(link=link, number=number, type="events") for number in (1, 3)]
+    assert sorted(one["run"] for one in named) == list(BOTH)
     assert wire.rows(VERDICT_RUNS) == [("run-2", "succeeded")]
     assert wire.rows(PENDING_RUNS) == [("run-1",), ("run-2",)]  # run-1's tuple still waits
     assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1])
@@ -1955,6 +1988,7 @@ async def forwarding(wire: Answering) -> None:
 
     await wire.connect()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     sent = [decoded(message) for message in wire.take_down()]
     # run-2's record is still `pending`, so its launch authority goes out again too, and run-1's does not
     assert [(one["type"], one.get("run"), one.get("command")) for one in sent] == [
@@ -1968,7 +2002,7 @@ async def answering_a_command(wire: Answering) -> None:
     assert [one["command"] for one in of_type(wire.up, "result")] == ["c-1", "c-2"]
     await hold_run_1(wire)
 
-    await wire.pump()
+    await pump_up(wire)
 
     [(first, unanswered), (second, answer)] = wire.rows(ANSWERS)
     assert (first, second) == ("c-1", "c-2") and unanswered is None and answer is not None
