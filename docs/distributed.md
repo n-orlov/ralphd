@@ -1207,7 +1207,9 @@ answered at once, `done` without a `begin`, durable before it is sent (`durable_
 | `never_started` | `superseded`; an `abort` `already_exited` | `superseded` | `record` |
 
 A `command` for a `finished` record is not answered `superseded`, since its engine ran
-(`finished_record_answer`).
+(`finished_record_answer`). An abort's answer says what its own id did, not how the assignment ended: one
+that is first met at the `finished` record of an engine another abort stopped is `already_exited`, and
+only the abort whose signal ended the engine is `stopped`.
 
 An execution writes `begin`, durably, before the engine is given anything or the launcher is sent an
 abort. For a command that is no abort it then asks the launcher: a

@@ -666,6 +666,28 @@ async def test_two_aborts_of_one_assignment_have_one_effect_and_each_its_answer(
     assert sorted(aborting.answers()) == [("c-1", "stopped", None), ("c-2", "already_exited", None)]
 
 
+async def test_an_abort_that_comes_after_another_ones_stop_says_what_it_did_itself(aborting) -> None:
+    """c-2 is first met at the ``finished`` record of an engine c-1 stopped: it sent the launcher
+    nothing, so its answer is not `stopped`, though the assignment ended ``aborted``."""
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    await aborting.abort("c-1")
+    terminated(child)
+    await aborting.run()
+    await aborting.records.finish("a-1", manifests.completion(1, outcome="aborted"))
+    assert (aborting.node.record()["state"], aborting.node.record()["outcome"]) == ("exited", "aborted")
+
+    await aborting.abort("c-2")
+    await aborting.abort("c-1")
+
+    stopped, later, again = aborting.results
+    assert later == {"command": "c-2", "answer": "already_exited", "result": None, "source": "record"}
+    assert stopped == again == {"command": "c-1", "answer": "stopped", "result": None, "source": "effect"}
+    assert ("stop", "c-2") not in aborting.launcher.requests
+    assert not Path(effect_path(aborting.run_root, "a-1", "c-2")).exists()
+    assert aborting.log("c-2") == "done"
+
+
 @pytest.mark.parametrize("ended", [False, True])
 async def test_an_abort_whose_acting_id_is_uncertain_is_indeterminate(aborting, ended: bool) -> None:
     await aborting.take("live")
