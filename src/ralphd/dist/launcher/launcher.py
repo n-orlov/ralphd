@@ -15,12 +15,12 @@ The run dir of a run is ``<run root>/<run id>``.
 
 A launcher starts before it answers anything (`open`): the generation goes up by one, its queue of
 requests and children is empty, and it reconciles what the launchers before it left
-[`launcher_start_reconcile`]. A ``starting`` or ``live`` assignment is ``live`` when its own
-identified engine is running and holds the run's lock, ``exited`` (``record``) when the launcher can
-take the lock and the id's exit record is there, and otherwise ``ambiguous``. A ``begin`` alone at
-``none``, which acted on nothing, has its never-started decision made under the lock: taken,
-``cancelled``; not taken, ``ambiguous``. A record that cannot be read is left as it is. A write or a
-lock that fails stops the start.
+[`launcher_start_reconcile`]. A ``starting`` or ``live`` assignment is ``live`` when the process of its
+own identity record holds the run's lock (`process_holds_lock`: that it runs is not enough),
+``exited`` (``record``) when the launcher can take the lock and the id's exit record is there, and
+otherwise ``ambiguous``. A ``begin`` alone at ``none``, which acted on nothing, has its never-started
+decision made under the lock: taken, ``cancelled``; not taken, ``ambiguous``. A record that cannot be
+read is left as it is. A write or a lock that fails stops the start.
 
 A request for an assignment that already has a record answers with it: nothing spawns twice and a
 recorded state is not decided again. From ``none``:
@@ -94,7 +94,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
-from ralphd.dist.lock import LockState, RunLock, read_lock, try_lock_file
+from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
 from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
@@ -383,16 +383,26 @@ class Launcher:
         return reply
 
     def _read_run_lock(self, run_dir: str) -> dict[str, Any]:
-        holder = None
         reading = read_lock(run_dir)
         if reading is LockState.HELD:
-            try:
-                identity = self._identity(run_dir)
-            except UnreadableRecord:
-                identity = None
-            if identity is not None and engine_records.proc_running(identity["pid"], identity["start_time"]):
+            identity = self._engine_on_lock(run_dir)
+            if identity is not None:
                 holder = {name: identity[name] for name in ("assignment", "epoch", "marker")}
-        return {"lock": reading.value, "holder": holder}
+                return {"lock": reading.value, "holder": holder}
+            # its engine may have given it up between the two looks: a free lock, no foreign holder
+            reading = read_lock(run_dir)
+        return {"lock": reading.value, "holder": None}
+
+    def _engine_on_lock(self, run_dir: str) -> dict[str, Any] | None:
+        """The run dir's identity record, when the process it names holds the run's lock now."""
+        try:
+            identity = self._identity(run_dir)
+        except UnreadableRecord:
+            return None
+        if identity is None or not process_holds_lock(identity["pid"], run_dir):
+            return None
+        # asked last: with the identity's start time still, the pid was that process's all along
+        return identity if engine_records.proc_running(identity["pid"], identity["start_time"]) else None
 
     # ---- launcher start ------------------------------------------------------------------------
 
@@ -554,32 +564,29 @@ class Launcher:
         except LauncherRefused:
             marker = None  # no identity record is known to be of this run root
         lock = self.fs.lock(run_dir)
+        if lock is None:
+            holder = self._engine_on_lock(run_dir)
+            if holder is not None and marker is not None and _is_of(holder, record, marker):
+                # its own engine holds the lock: it runs on, `live`
+                if record["state"] == "live":
+                    return record
+                return self._write(record, "live", former=record)
+            # it may have ended between the two looks, its exit record written: only a lock that is
+            # still not to be had is another's
+            lock = self.fs.lock(run_dir)
+            if lock is None:
+                return self._write(record, "ambiguous", "lock_held", former=record)
         try:
             try:
                 identity = self._identity(run_dir)
             except UnreadableRecord:
-                if lock is None:
-                    return self._write(record, "ambiguous", "lock_held", former=record)
                 return self._write(record, "ambiguous", "identity_unreadable", former=record)
-            if lock is None:
-                if (
-                    identity is not None
-                    and marker is not None
-                    and _is_of(identity, record, marker)
-                    and engine_records.proc_running(identity["pid"], identity["start_time"])
-                ):
-                    # its engine holds the lock: it runs on, `live`
-                    if record["state"] == "live":
-                        return record
-                    return self._write(record, "live", former=record)
-                return self._write(record, "ambiguous", "lock_held", former=record)
             ended = None if marker is None else _exit_record(identity, record, marker)
             if ended is None:
                 return self._write(record, "ambiguous", "no_exit_record", former=record)
             return self._write_exit(record, ended["outcome"], "record", ended["mark"])
         finally:
-            if lock is not None:
-                self.fs.unlock(lock)
+            self.fs.unlock(lock)
 
     def _signalled(self, assignment: str) -> bool:
         """Whether an effect record shows the launcher signalled the assignment's engine."""

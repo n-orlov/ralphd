@@ -10,6 +10,9 @@ file.
   *shared* lock, so two readings never read each other as a holder and a reading never creates
   anything. An exclusive take that races a reading can still find the lock busy, which is why the
   launcher reads under the same per-run serialization as its decisions (P.5).
+* `process_holds_lock` says whether one process is the holder: whether `/proc` shows the exclusive
+  lock on a descriptor of its own. That the process runs says nothing: an engine gives the lock up
+  before it ends, and another may have taken it since.
 
 Only "another descriptor holds it" reads as held. Any other failure raises `OSError`: an error is
 neither a free lock nor a held one.
@@ -107,3 +110,33 @@ def read_lock(run_dir: str | os.PathLike[str]) -> LockState:
         return LockState.FREE if _flock(fd, fcntl.LOCK_SH) else LockState.HELD
     finally:
         os.close(fd)
+
+
+def process_holds_lock(pid: int, run_dir: str | os.PathLike[str]) -> bool:
+    """Whether the process of that pid now holds the run's exclusive lock.
+
+    A process that is gone, or whose descriptors may not be looked at, is not shown to hold it.
+    """
+    unshown = (FileNotFoundError, ProcessLookupError, PermissionError)
+    try:
+        lock = os.stat(lock_path(run_dir), follow_symlinks=False)
+        descriptors = os.listdir(f"/proc/{pid}/fd")
+    except unshown:
+        return False
+    for descriptor in descriptors:
+        try:
+            with open(f"/proc/{pid}/fdinfo/{descriptor}", encoding="ascii", errors="replace") as info:
+                if not any(_is_exclusive_flock(line) for line in info):
+                    continue
+            held = os.stat(f"/proc/{pid}/fd/{descriptor}")
+        except unshown:  # closed since it was listed
+            continue
+        if os.path.samestat(held, lock):
+            return True
+    return False
+
+
+def _is_exclusive_flock(line: str) -> bool:
+    # "lock:  1: FLOCK  ADVISORY  WRITE <pid> <device>:<inode> 0 EOF", of the open file itself
+    fields = line.split()
+    return fields[:1] == ["lock:"] and fields[2:5] == ["FLOCK", "ADVISORY", "WRITE"]

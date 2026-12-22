@@ -7,11 +7,12 @@ import os
 import stat
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
 from tests.event_wait import wait_bound
-from ralphd.dist.lock import LockState, lock_path, read_lock, try_lock
+from ralphd.dist.lock import LockState, lock_path, process_holds_lock, read_lock, try_lock
 from ralphd.dist.protocol import codec, durable
 from ralphd.dist.protocol.durable import UnreadableRecord, read_record, replace, write_record
 from ralphd.testing.distfake.fs import Op, RecordingFilesystem
@@ -105,6 +106,22 @@ def test_an_error_from_flock_is_not_a_held_lock(tmp_path, monkeypatch) -> None:
         try_lock(tmp_path)
 
 
+def test_a_process_holds_only_the_lock_it_took_and_has_not_given_up(tmp_path, monkeypatch) -> None:
+    run, other = tmp_path / "run-1", tmp_path / "run-2"
+    assert not process_holds_lock(os.getpid(), run)  # no lock file
+    with try_lock(run):
+        assert process_holds_lock(os.getpid(), run)
+        try_lock(other).release()
+        assert not process_holds_lock(os.getpid(), other)
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "listdir", Mock(side_effect=PermissionError))
+            assert not process_holds_lock(os.getpid(), run)  # not shown
+    assert not process_holds_lock(os.getpid(), run)
+    with open(lock_path(run), "rb") as reader:
+        fcntl.flock(reader, fcntl.LOCK_SH)  # as a reading does
+        assert not process_holds_lock(os.getpid(), run)
+
+
 def test_a_dead_holders_lock_is_free(tmp_path) -> None:
     script = (
         "import sys\n"
@@ -123,8 +140,12 @@ def test_a_dead_holders_lock_is_free(tmp_path) -> None:
         assert child.stdout.readline() == "held\n"
         assert read_lock(tmp_path) is LockState.HELD
         assert try_lock(tmp_path) is None
+        assert process_holds_lock(child.pid, tmp_path)
+        with open(lock_path(tmp_path), "rb"):  # the file open, the lock another's
+            assert not process_holds_lock(os.getpid(), tmp_path)
         child.kill()
         child.wait(timeout=wait_bound())
+        assert not process_holds_lock(child.pid, tmp_path)
         assert os.path.exists(lock_path(tmp_path))  # the file stays, the lock does not
         assert read_lock(tmp_path) is LockState.FREE
     finally:

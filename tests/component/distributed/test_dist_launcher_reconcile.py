@@ -1,7 +1,7 @@
 """What a launcher makes of its predecessor's records as it starts (PRD P.5 launcher start, P.14).
 
 One launcher starts an assignment and is closed; the test then drives the engine, a `FakeEngine` of
-a stand-in process's real pid, and opens the next launcher. What the next one made of a record is
+a stand-in process's real pid that holds the lock with it, and opens the next launcher. What the next one made of a record is
 read from the disk before any request: a request would look at a `live` engine by itself.
 """
 
@@ -27,6 +27,7 @@ from ralphd.dist.protocol import engine_records, seam
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.fs import StandInLock
 from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
@@ -39,11 +40,16 @@ class Spawned:
     """What the launcher's spawn returns: a running process, and the fake engine of its pid."""
 
     def __init__(self, argv, clock) -> None:
-        self.process = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-        self.pid = self.process.pid
         launch = engine_records.read_launch_argument(argv[-1])
         self.run_dir = Path(launch.pop("run_dir"))
-        self.engine = FakeEngine(self.run_dir, clock=clock, pid=self.pid, argv=list(argv), **launch)
+        self.lock = StandInLock(self.run_dir)
+        self.process = subprocess.Popen(
+            ["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=[self.lock.fd]
+        )
+        self.pid = self.process.pid
+        self.engine = FakeEngine(
+            self.run_dir, clock=clock, fs=self.lock, pid=self.pid, argv=list(argv), **launch
+        )
 
     def poll(self) -> int | None:
         return self.process.poll()
@@ -59,6 +65,7 @@ class Spawned:
         self.process.kill()
         self.process.wait(wait_bound())
         self.process.stdin.close()
+        self.lock.discard()
 
 
 class Node:
@@ -223,16 +230,43 @@ def test_an_engine_that_never_ran_is_ambiguous(node) -> None:
     assert again["state"] == "ambiguous" and len(node.spawned) == 1  # nothing is relaunched
 
 
+@pytest.mark.parametrize("running", [True, False], ids=["process-running", "process-gone"])
+@pytest.mark.parametrize("ended", [True, False], ids=["exit-record", "no-exit-record"])
 @pytest.mark.parametrize("recorded", ["starting", "live"])
-def test_a_lock_that_is_not_its_own_engines_is_ambiguous(node, recorded: str) -> None:
-    node.row(recorded=recorded).engine.kill()
-    with try_lock(node.root / "run-1"):  # the identity is the assignment's, its process still runs
-        node.spawned[-1].process.kill()
-        node.spawned[-1].process.wait(wait_bound())
+def test_a_lock_that_is_not_its_own_engines_is_ambiguous(
+    node, recorded: str, ended: bool, running: bool
+) -> None:
+    """Another process has the lock its engine gave up. That the engine's process runs changes nothing."""
+    child = node.row(recorded=recorded)
+    child.complete() if ended else child.engine.kill()
+    if not running:
+        child.process.kill()
+        child.process.wait(wait_bound())
+    with try_lock(node.root / "run-1"):  # this process is the other holder
+        assert engine_records.proc_running(child.pid, child.engine.start_time) is running
 
-        node.open()
+        launcher = node.open()
 
         assert node.settled() == ("ambiguous", "lock_held")
+        assert (ask(launcher)["lock"], ask(launcher)["holder"]) == ("held", None)
+
+
+@pytest.mark.parametrize("recorded", ["starting", "live"])
+def test_an_engine_that_ends_as_it_is_looked_at_is_exited(node, recorded: str) -> None:
+    """The lock is its engine's when the launcher tries it, and free when the launcher looks whose it is."""
+    child = node.row(recorded=recorded)
+
+    class Ending(Filesystem):
+        def lock(self, run_dir: str):
+            lock = super().lock(run_dir)
+            if lock is None:
+                child.complete()
+            return lock
+
+    node.open(fs=Ending())
+
+    assert node.settled() == ("exited", None)
+    assert read_lock(node.root / "run-1") is LockState.FREE
 
 
 def test_a_lock_another_assignments_engine_holds_is_ambiguous(node) -> None:

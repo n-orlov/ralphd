@@ -1,8 +1,8 @@
 """What the launcher sees become of an engine (PRD P.5): ``live``, ``exited`` and ``ambiguous``.
 
 The launcher runs in process on a real temporary run root. In most tests its spawn gives a stand-in
-process, which lends the engine a real pid and start time, and the test drives a `FakeEngine` of that
-pid in process. The last tests start the fake engine as the launcher's real child.
+process, which lends the engine a real pid and start time and holds its lock with it, and the test
+drives a `FakeEngine` of that pid in process. The last tests start the fake engine as the launcher's real child.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.dist.launcher import launcher as launcher_module
 from ralphd.dist.launcher.launcher import (
     POLL_SECONDS,
     Launcher,
@@ -27,11 +28,12 @@ from ralphd.dist.launcher.launcher import (
     state_path,
 )
 from ralphd.dist.launcher.server import serve_forever
-from ralphd.dist.lock import LockState, read_lock, try_lock
+from ralphd.dist.lock import LockState, process_holds_lock, read_lock, try_lock
 from ralphd.dist.protocol import engine_records, seam
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.fs import StandInLock
 from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -43,9 +45,11 @@ NOTHING = {"outcome": None, "evidence": None, "mark": None}
 FREE = {"lock": "free", "holder": None}
 
 
-def stand_in() -> subprocess.Popen:
-    """A process that runs until it is ended."""
-    return subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+def stand_in(*descriptors: int) -> subprocess.Popen:
+    """A process that runs, with those descriptors its own too, until it is ended."""
+    return subprocess.Popen(
+        ["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, pass_fds=descriptors
+    )
 
 
 def end_process(process: subprocess.Popen) -> None:
@@ -60,12 +64,15 @@ class Spawned:
 
     def __init__(self, argv, clock) -> None:
         self.argv = list(argv)
-        self.process = stand_in()
-        self.pid = self.process.pid
         self.status: int | None = None
         launch = engine_records.read_launch_argument(argv[-1])
         self.run_dir = Path(launch.pop("run_dir"))
-        self.engine = FakeEngine(self.run_dir, clock=clock, pid=self.pid, argv=self.argv, **launch)
+        self.lock = StandInLock(self.run_dir)
+        self.process = stand_in(self.lock.fd)
+        self.pid = self.process.pid
+        self.engine = FakeEngine(
+            self.run_dir, clock=clock, fs=self.lock, pid=self.pid, argv=self.argv, **launch
+        )
 
     def poll(self) -> int | None:
         return self.status
@@ -140,6 +147,7 @@ class Node:
         for child in self.spawned:
             child.engine.kill()
             end_process(child.process)
+            child.lock.discard()
 
 
 @pytest.fixture
@@ -533,10 +541,20 @@ def test_an_adopted_engine_that_holds_its_lock_stays_live(node) -> None:
     assert ask(launcher)["state"] == "exited"
 
 
+def test_an_adopted_engine_that_runs_on_without_its_lock_is_not_its_holder(node) -> None:
+    _, child = node.live()
+    launcher = node.open()
+    child.run()
+
+    with try_lock(node.run_dir):
+        assert ask(launcher) == ambiguous("lock_held", lock="held", holder=None)
+    assert child.process.poll() is None
+
+
 def test_an_adopted_engine_with_its_exit_record_still_holding_the_lock_is_waited_for(node) -> None:
     _, child = node.live()
     child.run()
-    holder = try_lock(node.run_dir)  # as the engine's, between its exit record and its release
+    holder = child.lock.lock(node.run_dir)  # as it is between its exit record and its release
     launcher = node.open()
 
     assert about(ask(launcher)) == ("live", None)
@@ -633,6 +651,26 @@ def test_a_query_of_an_id_the_launcher_holds_nothing_for_still_reads_the_lock(no
     with try_lock(node.run_dir):
         assert ask(launcher) == {"ok": True, "state": "none", "reason": None, **NOTHING,
                                  "lock": "held", "holder": None}
+
+
+def test_a_query_names_the_engine_as_holder_only_while_it_has_the_lock(node) -> None:
+    launcher, child = node.live()
+    child.run()  # its process, the launcher's child, runs on
+    with try_lock(node.run_dir):
+        assert ask(launcher) == {"ok": True, "state": "live", "reason": None, **NOTHING,
+                                 "lock": "held", "holder": None}
+
+
+def test_a_lock_the_engine_gives_up_during_the_query_reads_free(node, monkeypatch) -> None:
+    launcher, child = node.live()
+
+    def looked(pid: int, run_dir: str) -> bool:
+        child.run()
+        return process_holds_lock(pid, run_dir)
+
+    monkeypatch.setattr(launcher_module, "process_holds_lock", looked)
+
+    assert ask(launcher) == {"ok": True, "state": "live", "reason": None, **NOTHING, **FREE}
 
 
 class Watched:

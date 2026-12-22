@@ -282,6 +282,11 @@ as a holder and a reading creates nothing. An exclusive take that races a readin
 lock busy, so the launcher reads under the same per-run serialization as its decisions. An error other
 than "another holder has it" is raised: it reads as neither free nor held.
 
+Whose lock it is, `/proc` shows: a process holds it when one of its own descriptors carries the
+exclusive lock on that file. The launcher and its engines run as the same user. A process whose
+descriptors cannot be looked at is not shown to hold the lock, and an adopted engine is then
+`ambiguous`.
+
 ### The engine's records
 
 `ralphd.dist.protocol.engine_records` defines what an engine keeps in its run dir. The launcher starts
@@ -343,7 +348,8 @@ its end, the spawn included.
 
 A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
 `free` or `held`, and `holder`, the assignment id, epoch and run-root marker of the run dir's identity
-record when the lock is held and that record's process (pid and start time) is running, else `null`.
+record when that record's process (pid and start time) holds the lock itself, else `null`. A process
+that runs on after it gave the lock up is not its holder.
 The lock is read inside the same one-at-a-time order as every decision, so a reading never shows the
 launcher's own lock of a decision. This is how the worker reads locks.
 
@@ -353,7 +359,7 @@ only) and reconciles what the launchers before it left:
 
 | Found | The run's lock and records | Settled as |
 |---|---|---|
-| `starting` or `live` | the assignment's own identified engine is running and holds the lock | `live` |
+| `starting` or `live` | the process of the assignment's own identity record holds the lock | `live` |
 | `starting` or `live` | the launcher takes the lock and the id's exit record is there | `exited` (`record`) |
 | `starting` or `live` | anything else | `ambiguous` |
 | `none`, with a `begin` effect alone | the launcher takes the lock | `cancelled` (effect `cancelled`) |
