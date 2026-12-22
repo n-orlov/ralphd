@@ -7151,7 +7151,10 @@ no transcripts at all renders `(no transcript yet)`.
 `?follow=true` replays the (possibly tail-limited) snapshot and then continues
 live from where that snapshot's *true, untailed* end was — the byte offset of
 the last iteration's `output.jsonl` at snapshot time, plus whether that
-iteration had already ended. Anchoring on the untailed end is what stops a
+iteration had already ended. That end is read in the same step as the snapshot,
+not after the replay has been read by the client, so an iteration that runs while
+a slow client is still reading the replay is streamed, never taken as part of the
+snapshot. Anchoring on the untailed end is what stops a
 `tail`ed follow from re-emitting or skipping lines at the handover. From there
 the follower walks forward: emit the `start` boundary for an iteration it has
 not opened, stream new bytes as they land, emit the `end` boundary once
