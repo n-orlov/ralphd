@@ -763,6 +763,11 @@ next `hello` carries the state `live`, and no later link sends the frame again. 
 redelivered: a resend is for a `pending` record, or for one still `sent` that the manifest lacks. An
 engine first seen `exited` leaves its record `pending`.
 
+A write of `live` that failed is made again at the next look, even where the record already reads `live`
+and only its directory's sync failed. Until it succeeds no `live` frame is sent and nothing of that
+engine is buffered, and a scan that meets such a record makes it durable before its `hello` carries it,
+or fails.
+
 A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
 one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
 

@@ -11,7 +11,9 @@ are never read, but left for a later look; after the engine's exit nothing more 
 
 A ``pending`` record whose engine the launcher reads ``live`` is first written ``live``, durably, and
 `Ingestor` tells `live` of it before it buffers anything of that engine: the link's `live` frame goes
-before its events. An engine first seen ``exited`` leaves its record ``pending``.
+before its events. A write that failed, even one that left the record reading ``live``, is made again
+first, and nothing of that engine is buffered until it succeeds. An engine first seen ``exited`` leaves
+its record ``pending``.
 
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
 or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
@@ -278,7 +280,7 @@ class Ingestor:
             return True
         if reply["state"] not in ("live", "exited"):
             return reply["state"] == "starting"
-        if reply["state"] == "live" and record["state"] == "pending":
+        if self.store.live_owed(assignment) or (reply["state"] == "live" and record["state"] == "pending"):
             # no await between the write and `live`: a write that waited for a scan's turn then
             # finds the session of that scan's link
             written = await self.store.mark_live(assignment)

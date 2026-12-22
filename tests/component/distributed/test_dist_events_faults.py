@@ -13,6 +13,7 @@ directions from a seed, which it logs; ``RALPHD_DIST_EVENTS_SEED`` replays one.
 from __future__ import annotations
 
 import asyncio
+import errno
 import itertools
 import logging
 import os
@@ -29,10 +30,10 @@ needs.require_websockets()
 
 from ralphd.dist.controller import assignments, delivery, links
 from ralphd.dist.protocol import codec, engine_records, frames, seam
-from ralphd.dist.protocol.durable import read_record
+from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import EVENT_WINDOW, Session, Unacceptable
 from ralphd.testing.distfake.clock import FakeClock
@@ -868,6 +869,92 @@ async def test_a_record_written_live_without_a_welcomed_link(make, monkeypatch, 
     assert rig.assignment("run-1")["state"] == "live"
     live_frames = ["live"] if hello == "sent" else []
     assert spoken(rig, rig.proxy.links[-1].number) == [*live_frames, "events", "events"]
+    rig.assert_history("run-1", 2)
+    assert rig.holds() == [] and rig.broken == []
+
+
+class FailingAssignments(Filesystem):
+    """Fails one step of every write under ``assignments/`` while `failing`, and counts the syncs of
+    that directory that succeeded."""
+
+    def __init__(self, step: str) -> None:
+        self.step = step
+        self.failing = True
+        self.synced = 0
+
+    def rename(self, source: str, target: str) -> None:
+        if self.failing and self.step == "rename" and Path(target).parent.name == "assignments":
+            raise OSError(errno.EIO, "no rename")
+        super().rename(source, target)
+
+    def fsync_dir(self, directory: str) -> None:
+        if Path(directory).name == "assignments":
+            if self.failing and self.step == "fsync_dir":
+                raise OSError(errno.EIO, "no sync")
+            self.synced += 1
+        super().fsync_dir(directory)
+
+
+@pytest.mark.parametrize("then", ["live", "exited"])
+@pytest.mark.parametrize("step", ["rename", "fsync_dir"])
+async def test_a_failed_live_write_is_made_again_before_the_live_frame_and_any_event(
+    make, monkeypatch, step: str, then: str
+) -> None:
+    """Whether the record still reads ``pending`` or already ``live``, and whether or not its engine
+    has exited by the next look."""
+    rig = make()
+    await running(rig, "run-1")
+    link = rig.proxy.links[-1].number
+    rig.records.fs = disk = FailingAssignments(step)
+
+    for _ in range(2):
+        await rig.emit("run-1", 1)
+        assert rig.assignment("run-1")["state"] == ("pending" if step == "rename" else "live")
+        assert spoken(rig, link) == [] and rig.records.buffer("run-1", 1) == []
+    disk.failing, disk.synced = False, 0
+    if then == "exited":
+        rig.engines["run-1"].kill()
+
+        async def exited(run: str, assignment: str) -> dict:
+            return reply("exited", outcome="failed", evidence="killed")
+
+        monkeypatch.setattr(rig, "_query", exited)
+    said = rig.session.live
+
+    async def saying(record) -> None:
+        assert disk.synced == 1, "the frame ran ahead of the durable record"
+        await said(record)
+
+    monkeypatch.setattr(rig.session, "live", saying)
+    await rig.ingest()
+    await rig.settle()
+
+    assert rig.assignment("run-1")["state"] == "live"
+    assert spoken(rig, link) == ["live", "events", "events"]
+    rig.assert_history("run-1", 2)
+    assert rig.holds() == [] and rig.broken == []
+
+
+async def test_a_hello_carries_live_only_once_a_failed_write_of_it_is_durable(make) -> None:
+    rig = make()
+    await running(rig, "run-1")
+    rig.records.fs = disk = FailingAssignments("fsync_dir")
+    await rig.emit("run-1", 1)
+    rig.proxy.set_mode("cut")
+    rig.proxy.set_mode("pass")
+
+    async with rig.records.scan() as scan:
+        with pytest.raises(ScanFailed):
+            scan.snapshot()
+    disk.failing, disk.synced = False, 0
+    await rig.connect()
+    assert disk.synced == 1
+    await rig.pump()
+    await rig.emit("run-1", 1)
+    await rig.settle()
+
+    # the hello said it, so no frame does
+    assert spoken(rig, rig.proxy.links[-1].number) == ["events", "events"]
     rig.assert_history("run-1", 2)
     assert rig.holds() == [] and rig.broken == []
 

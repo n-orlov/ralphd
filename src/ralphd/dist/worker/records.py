@@ -204,6 +204,7 @@ class WorkerRecords:
         self.serializer = serializer or Serializer()
         self.fs = fs
         self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
+        self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._settle()
 
     def _settle(self) -> None:
@@ -397,8 +398,30 @@ class WorkerRecords:
         self._replace(path, record)
         return record
 
+    def _mark_live(self, assignment: str) -> dict[str, Any]:
+        self._marking.add(assignment)
+        record = self._move(assignment, "live")
+        self._marking.discard(assignment)
+        return record
+
     async def mark_live(self, assignment: str) -> dict[str, Any]:
-        return await self.serializer.write(lambda: self._move(assignment, "live"))
+        return await self.serializer.write(lambda: self._mark_live(assignment))
+
+    def live_owed(self, assignment: str) -> bool:
+        """Whether a `mark_live` of it failed and none has succeeded since. Its record may read
+        ``live`` already and not be durable."""
+        return assignment in self._marking
+
+    def _settle_live(self, records: Iterable[Mapping[str, Any]]) -> None:
+        """Make durable every ``live`` record of a failed `mark_live`, for a `hello` to carry."""
+        for record in records:
+            if record["state"] == "live" and record["assignment"] in self._marking:
+                path = self._assignment_path(record["assignment"])
+                try:
+                    self._confirm(path)
+                except OSError as exc:
+                    raise ScanFailed(f"{path} cannot be made durable: {exc}") from None
+                self._marking.discard(record["assignment"])
 
     def _complete(
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
@@ -788,11 +811,13 @@ class WorkerRecords:
                     buffered[records[0]["run"], records[0]["epoch"]] = records
             for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read
                 self._source_at(self._path(SOURCES_DIR, match.string))
+            assignments = self.assignments()
+            self._settle_live(assignments)
             return Snapshot(
                 binding=self.binding(),
                 watermarks=self.watermarks(),
                 evidence=self.evidence(),
-                assignments=self.assignments(),
+                assignments=assignments,
                 commands=self.commands(),
                 buffered=buffered,
             )
