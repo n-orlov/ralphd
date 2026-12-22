@@ -29,7 +29,7 @@ import contextlib
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -586,7 +586,9 @@ class WorkerRecords:
         """A ``begin`` whose process is gone: ``unfinished`` for good."""
         return await self.serializer.write(lambda: self._unfinish(command))
 
-    def _unfinish_begun(self) -> None:
+    def _command_logs(self) -> Iterator[dict[str, Any]]:
+        """Each command log that can be read and is filed under its command. `ScanFailed` when the
+        log cannot be listed. An unreadable log stays as it is: the manifest says `unreadable`."""
         directory = self._path(COMMANDS_DIR)
         try:
             entries = sorted(os.listdir(directory))
@@ -600,18 +602,37 @@ class WorkerRecords:
             match = _HASHED.match(entry)
             if match is None:
                 continue
-            # an unreadable log stays as it is: the manifest says `unreadable`
+            record = None
             with contextlib.suppress(UnreadableRecord):
                 record = read_record(self._path(COMMANDS_DIR, entry), COMMAND_FIELDS, self.fs)
-                if record is None or record["state"] != "begin" or _digest(record["command"]) != match[1]:
-                    continue
+            if record is not None and _digest(record["command"]) == match[1]:
+                yield record
+
+    def _unfinish_begun(self) -> set[str]:
+        marked = set()
+        for record in self._command_logs():
+            if record["state"] != "begin":
+                continue
+            with contextlib.suppress(UnreadableRecord):
                 if seam.enabled("unfinished_is_final"):
                     self._unfinish(record["command"])
+                    marked.add(record["command"])
+        return marked
 
-    async def unfinish_begun(self) -> None:
+    async def unfinish_begun(self) -> set[str]:
         """At a worker's start, before its first hello: every ``begin`` without a ``done`` is
-        ``unfinished`` [``unfinished_is_final``]. `ScanFailed` when the log cannot be listed."""
-        await self.serializer.write(self._unfinish_begun)
+        ``unfinished`` [``unfinished_is_final``], and the ids marked so are returned. `ScanFailed`
+        when the log cannot be listed."""
+        return await self.serializer.write(self._unfinish_begun)
+
+    def unfinished_commands(self) -> list[tuple[str, Mapping[str, Any]]]:
+        """The id and binding of every ``unfinished`` command whose log can be read."""
+        found = []
+        for record in self._command_logs():
+            entry = self.command(record["command"])
+            if entry is not None and entry["state"] == "unfinished":
+                found.append((record["command"], entry["binding"]))
+        return found
 
     # ---- the evidence log -----------------------------------------------------------------------
 

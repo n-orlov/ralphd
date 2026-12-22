@@ -710,7 +710,8 @@ lock was held.
 
 An ordinary start of `python -m ralphd.dist.worker <config>` takes the state directory's lock
 (`worker_locked`), checks the identity, the run-root marker and the binding, and then, before it dials,
-writes every command log at `begin` as `unfinished` (`unfinished_is_final`). A log that cannot be read
+writes every command log at `begin` as `unfinished` (`unfinished_is_final`) and sends the launcher each
+unfinished abort on an open record again ("Commands at the worker" below). A log that cannot be read
 stays as it is, and a command log that cannot be listed refuses the start
 `installation_inconsistent`. A start asks the launcher to start nothing: a `pending` record is only
 reported, until a frame of the controller's gives the authority to start it again.
@@ -1225,9 +1226,10 @@ again. An id that got no log is then handled as new. A `begin` that reached the 
 has no execution: it is `unfinished` when it is met, though nothing was forwarded.
 
 An `abort` sends the launcher `cancel` while the record is `pending` and `stop` once it is `live`, under
-its own command id, and the same request again every 0.1 s until the reply answers it: a request or a
-reply that is lost costs nothing, since an id acts once. A launcher that cannot be reached, refuses or
-reads `unreadable` answers nothing yet. The answer comes from the effect the launcher keeps for this id
+its own command id, and the same request again every 0.1 s until the reply answers it. A request or a
+reply that is lost, a launcher restarting with it unread included, is so sent again
+(`abort_request_retried`), and costs nothing, since an id acts once. A launcher that cannot be reached,
+refuses or reads `unreadable` answers nothing yet. The answer comes from the effect the launcher keeps for this id
 ("The launcher" above), with `source` `effect`. The first row that matches decides:
 
 | The id's effect | The assignment at the launcher | Answer |
@@ -1239,6 +1241,14 @@ reads `unreadable` answers nothing yet. The answer comes from the effect the lau
 | any | not ended | none yet |
 | `signalled` | `exited` with outcome `aborted` | `stopped` |
 | any | `exited`, `cancelled`, `refused` | `already_exited` |
+
+A worker that dies with an abort begun leaves it `unfinished`, answering `indeterminate`, whether or not
+the launcher read it. So that it still acts, every worker start sends the launcher the `cancel` or `stop`
+of each `unfinished` abort whose assignment's record is `pending` or `live`, with the same command id
+(`abort_reissued_at_start`), one an earlier start marked and sent too (`reissue_every_start`). It is sent
+while the launcher reads the assignment neither ended nor `ambiguous`, again every 0.1 s until a reply
+names the id's effect, and holds up neither the start nor the link. It changes no answer: the run is
+settled from what the launcher then holds.
 
 ### The compatibility table
 

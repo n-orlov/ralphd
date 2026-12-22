@@ -19,11 +19,12 @@ log, the evidence log, the event buffer, the welcome watermarks and the event so
 (``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
 
 A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``
-``unfinished``, then dials, scans and says hello (``ralphd.dist.worker.link``), ingests its engines'
-events (``ralphd.dist.worker.ingest``), sends them on the link (``ralphd.dist.worker.session``) and
-handles the commands the link brings (``ralphd.dist.worker.commands``). A ``pending`` record
-found at start is only reported: the launcher is asked to start one when the controller's frame gives
-the authority again (``ralphd.dist.worker.launch``).
+``unfinished``, sends the launcher each unfinished abort on an open record again, then dials, scans
+and says hello (``ralphd.dist.worker.link``), ingests its engines' events
+(``ralphd.dist.worker.ingest``), sends them on the link (``ralphd.dist.worker.session``) and handles
+the commands the link brings (``ralphd.dist.worker.commands``). A ``pending`` record found at start is
+only reported: the launcher is asked to start one when the controller's frame gives the authority
+again (``ralphd.dist.worker.launch``).
 """
 
 from __future__ import annotations
@@ -279,7 +280,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
-        await worker.store.unfinish_begun()
+        marked = await worker.store.unfinish_begun()
     except ScanFailed as exc:
         raise StartRefused(INCONSISTENT, f"the command log cannot be read: {exc}") from None
     launcher = LauncherClient(
@@ -325,6 +326,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         request=launcher.request,
         clock=worker.clock,
         answered=answered,
+        acted=lambda: ingestor.wake(),
     )
     ingestor = Ingestor(
         store=worker.store,
@@ -366,6 +368,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         return newest
 
     try:
+        await commands.reissue(marked)
         async with asyncio.TaskGroup() as running:
             running.create_task(launches.run())
             running.create_task(ingestor.run())

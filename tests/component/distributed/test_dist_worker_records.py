@@ -355,6 +355,7 @@ READS = {
     "assignments": (),
     "command": ("c-1",),
     "commands": (),
+    "unfinished_commands": (),
     "evidence": (),
     "evidence_owed": (),
     "watermark": ("run-1", 1),

@@ -23,7 +23,11 @@ engine ran [``finished_record_answer``].
 
 An ``abort`` is a ``cancel`` of a ``pending`` assignment and a ``stop`` of a ``live`` one, sent under its
 command id again and again until the launcher's reply answers it: an id acts once, however often it is
-sent.
+sent. A request that is lost is sent again [``abort_request_retried``].
+
+A process's start (`reissue`) sends the launcher again the request of every ``unfinished`` abort whose
+assignment is still open [``abort_reissued_at_start``], also of one an earlier start marked
+[``reissue_every_start``]. It only makes the abort act: the id answers `indeterminate` from its log.
 
 The answer of an execution is given to `answered`, for the newest link to send; a link that is gone
 loses it, and the next welcome delivers the binding again, which the log then answers.
@@ -34,7 +38,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,6 +72,16 @@ LOG = "log"
 
 # the launcher states that say an assignment has ended, or never starts
 ENDED: tuple[str, ...] = ("exited", "cancelled", "refused")
+# those an abort is not sent again at: nothing there is left for it to end
+CLOSED: tuple[str, ...] = (*ENDED, "ambiguous")
+
+# the records whose assignment may still run
+OPEN_RECORDS: tuple[str, ...] = ("pending", "live")
+
+# the errors of a launcher or a disk that is asked again
+_ASKED_AGAIN = (
+    OSError, EOFError, codec.CodecError, LauncherMismatch, UnreadableRecord, ScanFailed, RecordConflict,
+)
 
 # `query(run, assignment)`: the launcher's reply to that request (``launcher_wire``)
 Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
@@ -127,24 +141,64 @@ class Commands:
         request: Request,
         clock: Clock,
         answered: Answered,
+        acted: Callable[[], None] = lambda: None,
         fs: Filesystem = REAL,
     ) -> None:
-        """`fs` reaches the engines' inboxes and replies."""
+        """`acted` is told of each abort sent at the start that the launcher took: its assignment may
+        have ended. `fs` reaches the engines' inboxes and replies."""
         self.store = store
         self.run_root = os.fspath(run_root)
         self.query = query
         self.request = request
         self.clock = clock
         self.answered = answered
+        self.acted = acted
         self.fs = fs
         self._locks: dict[str, asyncio.Lock] = {}  # by command id
         self._running: dict[str, asyncio.Task[None] | None] = {}  # the executions in flight
+        self._reissued: set[asyncio.Task[None]] = set()  # the aborts being sent again
+        self._lost: set[str] = set()  # the ids whose latest abort request was lost
 
     def close(self) -> None:
         """The process is stopping: the executions in flight stay ``begin`` in the log."""
-        for task in self._running.values():
+        for task in (*self._running.values(), *self._reissued):
             if task is not None:
                 task.cancel()
+
+    async def reissue(self, marked: Collection[str]) -> None:
+        """At a process's start, before its first hello: send the launcher again the request of each
+        ``unfinished`` abort on an open record. `marked` are the ids this start marked
+        ``unfinished``. Each is sent by a task of its own, so a launcher that cannot be reached holds
+        up nothing."""
+        for command, binding in self.store.unfinished_commands():
+            if binding["kind"] != frames.ABORT_KIND or not seam.enabled("abort_reissued_at_start"):
+                continue
+            if command not in marked and not seam.enabled("reissue_every_start"):
+                continue
+            task = asyncio.ensure_future(self._reissue(command, binding))
+            self._reissued.add(task)
+            task.add_done_callback(self._reissued.discard)
+
+    async def _reissue(self, command: str, binding: Mapping[str, Any]) -> None:
+        """Send the abort until the launcher has taken it, while its assignment is open."""
+        run, assignment = binding["run"], binding["assignment"]
+        while True:
+            try:
+                record = self.store.assignment(assignment)
+                if record is None or record["state"] not in OPEN_RECORDS:
+                    return
+                reading = launcher_wire.decode_query_reply(await self.query(run, assignment))
+                if reading["state"] in CLOSED:
+                    return
+                ending = await self._ask_end(command, binding)
+                if ending is None:
+                    return
+                if ending["effect"] is not None:
+                    self.acted()
+                    return
+            except _ASKED_AGAIN as exc:
+                print(f"worker: abort {command!r} is not sent yet: {exc}", file=sys.stderr, flush=True)
+            await self.clock.sleep(REPLY_PAUSE)
 
     async def receive(
         self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
@@ -236,8 +290,7 @@ class Commands:
                 if found is not None:
                     logged = await self.store.answer_command(command, binding, found)
                     break
-            except (OSError, EOFError, codec.CodecError, LauncherMismatch, UnreadableRecord, ScanFailed,
-                    RecordConflict) as exc:
+            except _ASKED_AGAIN as exc:
                 print(f"worker: command {command!r} is not answered yet: {exc}", file=sys.stderr, flush=True)
             await self.clock.sleep(REPLY_PAUSE)
         del self._running[command]
@@ -246,10 +299,12 @@ class Commands:
     async def _end(self, command: str, binding: Mapping[str, Any]) -> dict[str, Any] | None:
         """Send the launcher the abort and read its answer, ``None`` while there is none."""
         ending = await self._ask_end(command, binding)
+        if ending is None:
+            return None
         if ending["effect"] == "none" and ending["acting"] is not None:
             # its own request repeats what the acting id did, and does nothing more
             acting = await self._ask_end(ending["acting"], binding)
-            if acting["effect"] is None:
+            if acting is None or acting["effect"] is None:
                 return None
             if acting["effect"] == "uncertain":
                 return _reply(INDETERMINATE, EFFECT)
@@ -258,14 +313,24 @@ class Commands:
             answer = STOPPED
         return None if answer is None else _reply(answer, EFFECT)
 
-    async def _ask_end(self, command: str, binding: Mapping[str, Any]) -> dict[str, Any]:
+    async def _ask_end(self, command: str, binding: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The launcher's reply to the abort's `cancel` or `stop`. A request that was lost, or whose
+        reply was, is sent again with its id [``abort_request_retried``]; ``None`` when it is not."""
+        if command in self._lost and not seam.enabled("abort_request_retried"):
+            return None
         record = self.store.assignment(binding["assignment"])
         pending = record is not None and record["state"] == "pending"
-        return launcher_wire.decode_end_reply(await self.request({
-            "verb": "cancel" if pending else "stop",
-            **{name: binding[name] for name in ("run", "assignment", "epoch")},
-            "command": command,
-        }))
+        try:
+            reply = launcher_wire.decode_end_reply(await self.request({
+                "verb": "cancel" if pending else "stop",
+                **{name: binding[name] for name in ("run", "assignment", "epoch")},
+                "command": command,
+            }))
+        except _ASKED_AGAIN:
+            self._lost.add(command)
+            raise
+        self._lost.discard(command)
+        return reply
 
     async def _apply(
         self, command: str, binding: Mapping[str, Any], forward: _Forward

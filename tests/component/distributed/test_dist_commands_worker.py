@@ -93,7 +93,7 @@ class Commanded:
         await turns()
         self.session.close()
         self._start_process()
-        await self.records.unfinish_begun()
+        await self.commands.reissue(await self.records.unfinish_begun())
         await self.connect()
 
     async def take(self, state: str = "live") -> None:
@@ -565,14 +565,21 @@ class OfNode:
         self.logs: list[str | None] = []
         # called with each request and what answers it, for a test to lose one or the other
         self.through = lambda message, handle: handle(message)
+        self.down = False  # no launcher listens
 
     async def query(self, run: str, assignment: str) -> dict:
+        self._connect()
         return self.node.launchers[-1].handle({"verb": "query", "run": run, "assignment": assignment})
 
     async def request(self, message: dict) -> dict:
         self.requests.append((message["verb"], message["command"]))
         self.logs.append(self.log(message["command"]))
+        self._connect()
         return self.through(message, self.node.launchers[-1].handle)
+
+    def _connect(self) -> None:
+        if self.down:
+            raise ConnectionRefusedError("no launcher listens")
 
 
 class Aborting(Commanded):
@@ -587,8 +594,14 @@ class Aborting(Commanded):
         await self.deliver(command=command, kind="abort")
         await self.run()
 
-    def effect(self, command: str = "c-1") -> str:
-        return codec.decode(Path(effect_path(self.run_root, "a-1", command)).read_bytes())["effect"]
+    def effect_record(self, command: str = "c-1") -> dict | None:
+        """What the launcher keeps of the id, ``None`` when it never read it."""
+        path = Path(effect_path(self.run_root, "a-1", command))
+        return codec.decode(path.read_bytes()) if path.exists() else None
+
+    def effect(self, command: str = "c-1") -> str | None:
+        record = self.effect_record(command)
+        return None if record is None else record["effect"]
 
 
 @pytest.fixture
@@ -653,17 +666,48 @@ async def test_an_abort_at_starting_acts_on_nothing_and_waits_for_the_end(aborti
     assert aborting.effect() == "not_acted"
 
 
-async def test_two_aborts_of_one_assignment_have_one_effect_and_each_its_answer(aborting) -> None:
+@pytest.mark.parametrize("second", ["before_it_is_read", "after_its_no_op", "with_a_retry"])
+async def test_two_aborts_one_disposition_two_answers(aborting, second: str) -> None:
+    """The engine ends of the first abort's signal, before the launcher has read the second request,
+    after the second recorded that it does nothing, or with that reply lost and the request sent
+    again: one signal, and each id keeps its own answer however often it is delivered."""
     await aborting.take("live")
     _, child = aborting.node.live()
+    unread = [True] if second == "before_it_is_read" else []
+    drop = [True] if second == "with_a_retry" else []
+
+    def through(message, handle):
+        if message["command"] == "c-2":
+            if unread:
+                raise EOFError("the launcher ended the connection")
+            if drop:
+                drop.pop()
+                handle(message)
+                raise EOFError("the launcher ended the connection")
+        return handle(message)
+
+    aborting.launcher.through = through
     await aborting.abort("c-1")
     await aborting.abort("c-2")
-    assert (aborting.effect("c-1"), aborting.effect("c-2"), aborting.answers()) == ("signalled", "none", [])
+    assert (aborting.effect("c-1"), aborting.effect("c-2")) == ("signalled", None if unread else "none")
+    assert aborting.answers() == [] and not drop
 
     terminated(child)
     await aborting.run()
+    if unread:
+        assert aborting.answers() == [("c-1", "stopped", None)]
+        unread.clear()
+        await aborting.run()
 
-    assert sorted(aborting.answers()) == [("c-1", "stopped", None), ("c-2", "already_exited", None)]
+    answered = [("c-1", "stopped", None), ("c-2", "already_exited", None)]
+    assert sorted(aborting.answers()) == answered
+    assert (aborting.effect("c-1"), aborting.effect("c-2")) == ("signalled", "none")
+    assert aborting.effect_record("c-2")["acting"] == "c-1"
+    assert (aborting.log("c-1"), aborting.log("c-2")) == ("done", "done")
+
+    await aborting.abort("c-1")
+    await aborting.abort("c-2")
+    assert aborting.answers()[2:] == answered
 
 
 async def test_an_abort_that_comes_after_another_ones_stop_says_what_it_did_itself(aborting) -> None:
@@ -852,6 +896,117 @@ async def test_an_abort_begun_before_a_restart_is_indeterminate_whatever_its_eff
     assert aborting.effect() == "signalled"
 
 
+# ---- sent again at a start --------------------------------------------------------------------------
+
+
+async def parked(aborting, state: str, command: str = "c-1"):
+    """An abort begun by a process that dies before any request of it reaches a launcher."""
+    await aborting.take(state)
+    if state == "live":
+        _, child = aborting.node.live()
+    else:
+        child = None
+        aborting.node.open()
+    aborting.launcher.down = True
+    await aborting.abort(command)
+    assert (aborting.log(command), aborting.effect(command)) == ("begin", None)
+    aborting.launcher.down = False
+    aborting.launcher.requests.clear()
+    return child
+
+
+@pytest.mark.parametrize(("state", "verb", "effect"), [("pending", "cancel", "cancelled"), ("live", "stop", "signalled")])
+async def test_a_start_sends_an_unfinished_abort_again_and_answers_it_indeterminate(
+    aborting, state: str, verb: str, effect: str
+) -> None:
+    await parked(aborting, state)
+
+    await aborting.restart()
+    await aborting.run()
+
+    assert aborting.launcher.requests == [(verb, "c-1")]
+    assert (aborting.effect(), aborting.answers()) == (effect, [])
+    await aborting.abort()
+    assert (aborting.answers(), aborting.log()) == ([("c-1", "indeterminate", None)], "unfinished")
+    assert aborting.launcher.requests == [(verb, "c-1")]
+
+
+async def test_a_start_sends_every_unfinished_abort_of_an_assignment_and_one_of_them_acts(aborting) -> None:
+    await parked(aborting, "live")
+    aborting.launcher.down = True
+    await aborting.abort("c-2")
+    aborting.launcher.down = False
+    aborting.launcher.requests.clear()
+
+    await aborting.restart()
+    await aborting.run()
+
+    assert sorted(aborting.launcher.requests) == [("stop", "c-1"), ("stop", "c-2")]
+    assert sorted((aborting.effect("c-1"), aborting.effect("c-2"))) == ["none", "signalled"]
+
+
+@pytest.mark.parametrize("closed", ["finished", "never_started", "exited", "ambiguous", "answered", "note"])
+async def test_a_start_sends_nothing_where_there_is_nothing_to_end(aborting, closed: str) -> None:
+    """A record that is complete, a launcher that reads the assignment ended or ambiguous, an abort
+    that is answered and a command that is no abort."""
+    if closed == "note":
+        await aborting.take("live")
+        aborting.node.live()
+        await aborting.records.begin_command("c-1", BINDING)
+    else:
+        child = await parked(aborting, "live")
+        if closed == "finished":
+            await aborting.records.finish("a-1", manifests.completion(1))
+        elif closed == "never_started":
+            await aborting.records.finish("a-1", manifests.completion(1, outcome="aborted"))
+        elif closed == "exited":
+            completed(child)
+        elif closed == "ambiguous":
+            aborting.node.open()  # the engine is adopted and leaves no exit record
+            terminated(child)
+        else:
+            await aborting.records.answer_command(
+                "c-1", {**BINDING, "kind": "abort"}, {"answer": "stopped", "result": None, "source": "effect"}
+            )
+    aborting.launcher.requests.clear()
+
+    await aborting.restart()
+    await aborting.run()
+
+    assert aborting.launcher.requests == [] and aborting.effect() is None
+
+
+@pytest.mark.parametrize("failing", ["launcher_down", "request_lost", "reply_lost", "refused", "unreadable"])
+async def test_an_abort_sent_at_a_start_is_sent_until_the_launcher_takes_it(aborting, failing: str) -> None:
+    await parked(aborting, "live")
+    failed: list[dict] = []
+
+    def fail(message, handle):
+        if len(failed) == 2:
+            return handle(message)
+        failed.append(message)
+        if failing == "reply_lost":
+            handle(message)
+        if failing == "refused":
+            return {"ok": False, "reason": "io_error"}
+        if failing == "unreadable":
+            return {"ok": True, "state": "unreadable", "reason": None, "effect": None, "acting": None}
+        raise EOFError("the launcher ended the connection")
+
+    if failing == "launcher_down":
+        aborting.launcher.down = True
+    else:
+        aborting.launcher.through = fail
+    await aborting.restart()
+    aborting.launcher.down = False
+    await aborting.run()
+
+    assert set(aborting.launcher.requests) == {("stop", "c-1")} and aborting.effect() == "signalled"
+    sent = len(aborting.launcher.requests)
+    await aborting.run()
+    assert len(aborting.launcher.requests) == sent
+
+
 # ---- through the worker's own start -----------------------------------------------------------------
 
 
@@ -921,3 +1076,32 @@ async def test_a_started_worker_cancels_what_an_abort_names_and_its_run_ends_abo
     assert sorted(answers) == ["already_exited", "cancelled"]
     assert node.records.assignment("a-1")["state"] == "never_started"
     assert "start" not in node.verbs()
+
+
+async def test_a_started_worker_sends_its_unfinished_abort_before_any_frame(tmp_path) -> None:
+    """The process's own start, with no controller to reach: what it cancels is read back and
+    recorded never started."""
+    import tempfile
+
+    from tests.component.distributed.test_dist_worker_start import Node as Started
+    from tests.event_wait import wait_for_event_async
+
+    with tempfile.TemporaryDirectory(prefix="wr-") as short:
+        node = Started(tmp_path, Path(short))
+        try:
+            await node.take_assignments()
+            await node.records.begin_command("c-1", {**BINDING, "kind": "abort"})
+
+            def never_started():
+                record = node.records.assignment("a-1")
+                return record if record["state"] == "never_started" else None
+
+            async with node.launching(), node.running("ws://127.0.0.1:1"):
+                record = await wait_for_event_async(never_started, what="the abort to be sent and read back")
+        finally:
+            for launcher in node.launchers:
+                launcher.close()
+
+    assert record["completion"]["outcome"] == "aborted"
+    assert node.records.command("c-1")["state"] == "unfinished"
+    assert [one["verb"] for one in node.asked if one["verb"] in ("start", "cancel", "stop")] == ["cancel"]
