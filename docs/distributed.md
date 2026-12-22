@@ -104,9 +104,71 @@ refused as `unverified_tls`.
 
 ## The admin interface
 
-The controller serves a local admin socket. Its verbs, their arguments and the shape of an answer
-(a refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`) are listed here as the admin
-module defines them.
+The controller serves a Unix socket, `admin_socket` in its configuration (put it beside the catalogue),
+mode `0600`, set before it listens. There is no TCP listener and no authentication: whoever can open the
+socket is the operator. A request is one line holding one JSON object, its `verb` beside the verb's
+arguments, decoded by the codec; each gets one line back, in order, and a connection takes any number of
+them. A line with no end is no request, and a line of more than 4 MiB is refused `bad_request` and ends
+the connection.
+
+`python -m ralphd.dist.admin <socket> <verb> [json]` sends one request, `json` being the object of the
+verb's arguments, and prints the reply line. It exits 0 on an answer, 1 on a refusal and 2 when it could
+not ask (bad usage, or no reply).
+
+An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
+and changes nothing. A verb that mutates runs as one ledger transition and answers after its commit, so a
+lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to see which.
+
+| Verb | Arguments (`?` optional) | Answer |
+|---|---|---|
+| `register` | `node`, `identity` | `node` |
+| `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
+| `runs` | `limit?`, `cursor?` | `items`, `cursor` |
+| `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
+| `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
+| `events` | `run`, `limit?`, `cursor?` | `items`, `cursor` |
+| `nodes` | none | `items` |
+| `catalogue` | none | `id`, `generation`, `stop`, `holds`, `assignments`, `completion_pending` |
+| `backup` | `path` | `path` |
+
+`register` commits a node name's installation identity. A name that has one is refused
+`node_registered`, and an identity another name holds is `identity_registered`: one name per identity,
+and a registration is never replaced.
+
+`submit` commits a job and queues it, for any node or for the named one; a node that is not connected, or
+not yet registered, leaves it queued. The run id is one directory name under a run root (else `bad_run`).
+The payload is at most 48 KiB as canonical JSON (else `payload_too_large`), so that it fits one frame and
+one launch argument. A run belongs to the job that first named it: a second submission of a run, or one
+of a run a non-owner row names, is refused `run_owned` (`owner_check`). A held run takes no submission
+(`held`).
+
+`runs`, `jobs`, `assignments` and `events` are the paged listings below, `items` being rows by column name
+and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
+text. A submitted job has no run row until its first assignment.
+
+`nodes` lists each registered name, by name, with its `identity`, `eligible`, its current `link` (`null`
+when it has none) and `disconnects`, the last 64 links' `link`, `cause` (`heartbeat_timeout`, `closed`,
+`error` or `handshake_timeout`) and `at`, the controller's clock time, oldest first. A name that has only
+a disconnect history is listed with a `null` identity.
+
+`catalogue` is the catalogue as one read: its `id` and `generation`; `stop`, `null` or its `causes`,
+`evidence` and `generation`; `holds` (`run`, `cause`, `installation`, `evidence`, `generation`);
+`assignments` (`assignment`, `run`, `epoch`, `node`, `delivery`); and `completion_pending`
+(`assignment`, `run`, `epoch`, `tuple`).
+
+`backup` takes the online backup below to the new absolute path, while the controller goes on committing.
+A bad target is `backup_target`; a copy that fails is `backup_failed`.
+
+While the stop stands the verbs that mutate, `register` and `submit`, are refused `stopped`
+(`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
+
+| Status | Reasons |
+|---|---|
+| 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held` |
+| 413 | `payload_too_large` |
+| 500 | `backup_failed` |
+| 503 | `stopped` |
 
 ## The catalogue schema and migrations
 
@@ -168,8 +230,8 @@ it) and a further `--init` is `already_initialised`.
 
 An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
 runs the consistency check on it; only a file that passes both is then opened and migrated, and only after
-that does the controller open its worker listener and its admin socket (mode `0600`, set before it
-listens), and print the address it listens on. Nothing is sent to a worker before its `hello`.
+that does the controller open its worker listener and its admin socket (above), and print the address it
+listens on. Nothing is sent to a worker before its `hello`.
 
 ### Classifying a supplied file
 

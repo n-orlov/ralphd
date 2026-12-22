@@ -6,7 +6,17 @@ outside its own process is handed in by name, so `__main__` wires the real parts
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from ralphd.dist.protocol.clock import Clock
+
+
+@dataclass
+class NodeLink:
+    """A node's current link: its id and whether work may be given to the node over it."""
+
+    link: int
+    eligible: bool
 
 
 class Controller:
@@ -14,3 +24,4 @@ class Controller:
         """`clock` times every deadline and interval of this controller and dates its link history.
         It has no default, so a composition that forgets it fails instead of running on real time."""
         self.clock = clock
+        self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable

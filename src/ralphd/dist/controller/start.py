@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ralphd.dist.controller import admin_server
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import RunLock, try_lock_file
@@ -156,17 +157,11 @@ async def _no_frames_yet(connection: Any) -> None:
     transport.abort(connection)  # nothing is sent before a hello, and none is admitted yet
 
 
-async def _no_verbs_yet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    writer.close()
-
-
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
     """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
     async with transport.listen(_no_frames_yet, config["listen_host"], config["listen_port"]) as listener:
-        admin = await asyncio.start_unix_server(_no_verbs_yet, path=config["admin_socket"], start_serving=False)
-        async with admin:
-            os.chmod(config["admin_socket"], 0o600)  # before the socket listens
-            await admin.start_serving()
+        served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
+        async with await admin_server.serve(served, config["admin_socket"]) as admin:
             host, port = next(iter(listener.sockets)).getsockname()[:2]
             print(f"controller: listening on {host}:{port}", flush=True)
             await admin.serve_forever()

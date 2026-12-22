@@ -229,13 +229,6 @@ def _exit_record(
     return ended if ended is not None and ended["assignment"] == record["assignment"] else None
 
 
-def _is_run_id(run: str) -> bool:
-    """One directory name directly under the run root, none of the run root's own dot files."""
-    return bool(run) and not run.startswith(".") and "/" not in run and "\0" not in run and len(
-        run.encode("utf-8")
-    ) <= 255
-
-
 def _records_of(directory: str) -> list[str]:
     """The record files of one of the launcher's directories, leftovers of a cut-off write aside."""
     with os.scandir(directory) as entries:
@@ -347,7 +340,7 @@ class Launcher:
 
     def _handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
         verb, run, assignment = request["verb"], request["run"], request["assignment"]
-        if not _is_run_id(run):
+        if not engine_records.is_run_id(run):
             raise LauncherRefused("bad_run", run)
         ends = verb in ("cancel", "stop")
         effect = acting = None
@@ -430,7 +423,7 @@ class Launcher:
             record = self._read(row["assignment"])
         except UnreadableRecord:  # answered `unreadable`, never written over
             return
-        if record is not None and record["state"] in ("starting", "live") and _is_run_id(record["run"]):
+        if record is not None and record["state"] in ("starting", "live") and engine_records.is_run_id(record["run"]):
             self._observe_adopted(record)
 
     def _finish_begin(self, directory: str) -> None:
@@ -449,7 +442,7 @@ class Launcher:
         except UnreadableRecord:  # nothing is known to be undone: nothing is decided
             return
         for one in effects.values():
-            if one["effect"] == "begin" and _is_run_id(one["run"]):
+            if one["effect"] == "begin" and engine_records.is_run_id(one["run"]):
                 self._never_start({name: one[name] for name in _ABOUT}, one)
                 return
 

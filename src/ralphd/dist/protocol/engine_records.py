@@ -92,6 +92,13 @@ LAUNCH_FIELDS: dict[str, codec.Field] = {
 }
 
 
+def is_run_id(run: str) -> bool:
+    """One directory name directly under the run root, none of the run root's own dot files."""
+    return bool(run) and not run.startswith(".") and "/" not in run and "\0" not in run and len(
+        run.encode("utf-8")
+    ) <= 255
+
+
 def run_root_marker_path(run_root: str | os.PathLike[str]) -> str:
     return os.path.join(os.fspath(run_root), RUN_ROOT_MARKER)
 
