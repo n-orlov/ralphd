@@ -1256,8 +1256,10 @@ into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
 description and `reviewProbes`, and a replacement of the cure inherits them. The
 worker commits them as regression tests in the project's own layout, verify runs them
 and rejects when one fails or was never committed, and the confirmation review runs the
-previous pass's committed probes before writing any of its own. A petition-only adjudication reply derives no cure, so its attempts never replace the
-accepted attempt or the original finding positions a cure reads. The findings schema is
+previous pass's committed probes before writing any of its own. A petition-only adjudication reply creates no finding-derived cure and supplies no
+finding probes (a REFUTED `substance` remedy still inserts its remedy cure, which
+carries no probes), so its attempts never replace the accepted attempt or the original
+finding positions a finding-derived cure reads. The findings schema is
 unchanged, and a peer verdict gate's cure carries no probes.
 
 **Pre-review gate (v0.43 A.3).** With `pre_review_gate_cmd` (`ralphctl start
