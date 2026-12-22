@@ -570,7 +570,7 @@ def test_two_real_review_cycles_persist_findings_unusable_pause_and_keep_first_u
             return _result(json.dumps({
                 "verdict": "rejected", "reason": "channel broken"}))
 
-        async def repair(hat, errors, final_text=None):
+        async def repair(hat, errors, final_text=None, prompt_suffix=None):
             repairs.append(errors)
             return json.dumps({
                 "verdict": "rejected",
@@ -651,7 +651,7 @@ def test_two_real_review_cycles_persist_permission_denied_error_pause_and_keep_s
             return _result(json.dumps({
                 "verdict": "rejected", "reason": "channel unreadable"}))
 
-        async def repair(hat, errors, final_text=None):
+        async def repair(hat, errors, final_text=None, prompt_suffix=None):
             repairs.append(errors)
             return json.dumps({
                 "verdict": "rejected",

@@ -1823,7 +1823,8 @@ def stub_contract_reask(sup, reply: str = "") -> list[list[str]]:
     """
     asked: list[list[str]] = []
 
-    async def fake_ask_contract_fix(hat, errors, final_text=None):
+    async def fake_ask_contract_fix(hat, errors, final_text=None,
+                                    prompt_suffix=None):
         asked.append(list(errors))
         return reply, {}
 
