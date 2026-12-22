@@ -19,6 +19,7 @@ starts over once a link has carried a frame.
 from __future__ import annotations
 
 import asyncio
+import ssl
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
@@ -70,9 +71,11 @@ def jittered(delay: Callable[[int], float], draw: Callable[[], float]) -> Callab
 
 
 class SocketLink:
-    def __init__(self, *, clock: Clock, deadline: float) -> None:
+    def __init__(self, *, clock: Clock, deadline: float, context: ssl.SSLContext | None = None) -> None:
         """A link not yet dialled (`open`). A handshake or a heartbeat that takes `deadline` seconds
-        aborts it, as does a close the peer has not answered within them."""
+        aborts it, as does a close the peer has not answered within them. A `wss://` URL is dialled
+        with `context`, or with one over the system store (``transport.tls_context``)."""
+        self.context = context
         self.connection: Any = None
         self.clock = clock
         self.deadline = deadline
@@ -86,7 +89,7 @@ class SocketLink:
     async def open(self, url: str) -> None:
         """Dial `url` and start the handshake timeout, which the welcome ends."""
         self.watch.arm()
-        self._dialling = asyncio.ensure_future(transport.dial(url))
+        self._dialling = asyncio.ensure_future(transport.dial(url, ssl=self.context))
         try:
             self.connection = await self._dialling
         except asyncio.CancelledError:
@@ -182,10 +185,15 @@ class SocketLink:
 
 
 async def stay_linked(
-    scanner: Scanner, config: dict[str, Any], session: NewSession, *, jitter: Callable[[], float]
+    scanner: Scanner,
+    config: dict[str, Any],
+    session: NewSession,
+    *,
+    jitter: Callable[[], float],
+    context: ssl.SSLContext | None = None,
 ) -> None:
     """Dial the configured controller, say hello and serve the link until cancelled. `jitter` draws
-    from [0, 1) for each backoff."""
+    from [0, 1) for each backoff, and `context` is what a `wss://` controller is verified with."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
@@ -194,7 +202,7 @@ async def stay_linked(
 
     async def dial() -> SocketLink:
         nonlocal current
-        current = SocketLink(clock=clock, deadline=deadline)
+        current = SocketLink(clock=clock, deadline=deadline, context=context)
         await current.open(config["controller_url"])
         return current
 

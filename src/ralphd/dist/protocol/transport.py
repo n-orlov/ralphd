@@ -6,7 +6,8 @@ and `recv_text`. `websockets`' own keepalive pings and close timeouts are off (`
 `ping_timeout` and `close_timeout` are `None`): the heartbeat is an application frame with its own
 deadline and a missed one aborts the transport, so nothing here may wait on a close handshake.
 `Deadline` is that deadline, and the handshake timeout's, on the composition's clock.
-Environment proxies are not consulted, and `wss://` keeps certificate and hostname verification.
+Environment proxies are not consulted. `wss://` is always dialled with a context that verifies
+certificate and hostname (`tls_context`).
 A binary frame is refused: the transport is aborted and `TransportRefusal("binary_frame")` raised.
 """
 
@@ -81,16 +82,31 @@ def check_url(url: str) -> str:
     return url
 
 
+def tls_context(url: str, ca_file: str | None) -> _ssl.SSLContext | None:
+    """The context `url` is dialled with: for `wss://` one that verifies certificate and hostname,
+    against `ca_file` alone when one is given and else against the system store; for `ws://` none,
+    and a CA file is refused. A CA file that cannot be loaded raises `OSError` (`ssl.SSLError`).
+    """
+    if urlsplit(url).scheme != "wss":
+        if ca_file is not None:
+            raise TransportRefusal("unverified_tls", "a CA file for a ws:// URL")
+        return None
+    return _ssl.create_default_context(cafile=ca_file)
+
+
 def check_context(url: str, context: _ssl.SSLContext | None) -> _ssl.SSLContext | None:
-    """A context that verifies certificate and hostname (or `None`: the library default, which does).
+    """The context to dial `url` with: a `wss://` URL always gets one that verifies certificate and
+    hostname, `context` or else one over the system store.
 
     A context for a `ws://` URL is ignored by the library, so it is refused rather than let it
     suggest the link is protected; one that verifies nothing is refused for `wss://`.
     """
-    if context is None:
-        return None
     if urlsplit(url).scheme != "wss":
+        if context is None:
+            return None
         raise TransportRefusal("unverified_tls", "a TLS context for a ws:// URL")
+    if context is None:
+        context = tls_context(url, None)
     if context.verify_mode != _ssl.CERT_REQUIRED or not context.check_hostname:
         raise TransportRefusal("unverified_tls", "certificate or hostname verification is off")
     return context
@@ -195,5 +211,5 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 __all__ = [
     "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS",
     "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "listen", "recv_text",
-    "refusal_reason", "refuse", "send_text",
+    "refusal_reason", "refuse", "send_text", "tls_context",
 ]

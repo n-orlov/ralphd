@@ -98,10 +98,16 @@ does not carry it. A worker dials one outbound `ws://` or `wss://` websocket (an
 `bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
 never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
 application heartbeat, and a transport that must end is aborted without a close handshake. Environment
-proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. A TLS
-context is accepted only for `wss://` and only if it verifies certificate and hostname; any other is
-refused as `unverified_tls`. The controller receives frames of at most 1 MiB, and a longer one ends the
-link; a worker receives frames of any size, since an assignment carries its payload whole.
+proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. The
+controller receives frames of at most 1 MiB, and a longer one ends the link; a worker receives frames of
+any size, since an assignment carries its payload whole.
+
+A `wss://` link always verifies the certificate chain and the hostname. With the worker's `ca_file` set,
+the certificates in that file are the only ones trusted; without it the system store is used. No setting
+turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
+context only for `wss://` and only if it verifies both, refusing any other as `unverified_tls`. A link
+that fails verification, like any failed dial, is printed and redialled after the backoff; nothing is sent
+on it. The controller's own listener is `ws://`: TLS in front of it is a terminating proxy's.
 
 ## The admin interface
 
@@ -467,8 +473,9 @@ A worker's installation is one random identity, written twice as `{"identity": .
 `python -m ralphd.dist.worker [--init] <config>` reads one JSON object: `node` (the node name),
 `controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
 `heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
-`retransmit_interval` (whole seconds) and, optionally, `ca_file`. A configuration that cannot be used
-exits 2. A refusal prints `worker: <reason>: <detail>` on standard error and exits 1.
+`retransmit_interval` (whole seconds) and, optionally, `ca_file` (a PEM file of certificates, for a
+`wss://` `controller_url` only). A configuration that cannot be used, including a `ca_file` that cannot be
+loaded at an ordinary start, exits 2. A refusal prints `worker: <reason>: <detail>` on standard error and exits 1.
 
 `--init` is the only path that creates an installation. If the state directory or the marker exists it
 is refused `already_initialised` and creates nothing. Otherwise it creates the state directory, mode

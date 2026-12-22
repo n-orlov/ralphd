@@ -5,7 +5,8 @@
 The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
 ``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
 ``heartbeat_deadline``, ``backoff_base``, ``backoff_ceiling`` and ``retransmit_interval`` (whole
-seconds) and, optionally, ``ca_file``.
+seconds) and, optionally, ``ca_file``. A ``wss://`` controller is verified, certificate and hostname,
+against ``ca_file`` alone when it is set and else against the system store; no key turns that off.
 
 An installation is one random identity held twice: in the state directory and in the run-root marker.
 ``--init`` creates both, and is the only path that ever does. An ordinary start only reads them, and
@@ -34,6 +35,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec, engine_records, seam, transport
@@ -133,6 +135,8 @@ def load_config(path: str) -> dict[str, Any]:
             raise BadConfig(f"{name} is an absolute path")
     if config["ca_file"] is not None and (not config["ca_file"] or "\0" in config["ca_file"]):
         raise BadConfig("ca_file is a path")
+    if config["ca_file"] is not None and urlsplit(config["controller_url"]).scheme != "wss":
+        raise BadConfig("ca_file is for a wss:// controller_url")
     if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
         raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
     if config["backoff_ceiling"] < config["backoff_base"]:
@@ -264,8 +268,13 @@ def sole_worker(state_dir: str) -> Iterator[None]:
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled (P.14).
 
-    ``installation_inconsistent`` when the command log cannot be listed.
+    ``installation_inconsistent`` when the command log cannot be listed, and `BadConfig`, before
+    anything is written, when the CA file cannot be loaded.
     """
+    try:
+        context = transport.tls_context(config["controller_url"], config["ca_file"])
+    except OSError as exc:  # an ssl.SSLError is one
+        raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
         await worker.store.unfinish_begun()
@@ -341,7 +350,9 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         async with asyncio.TaskGroup() as running:
             running.create_task(launches.run())
             running.create_task(ingestor.run())
-            running.create_task(stay_linked(scanner, config, session, jitter=worker.jitter))
+            running.create_task(
+                stay_linked(scanner, config, session, jitter=worker.jitter, context=context)
+            )
     finally:
         await launcher.close()
 
@@ -366,6 +377,9 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
                 installation = check_installation(config["state_dir"], config["run_root"])
                 worker = Worker(clock=SystemClock(), store=WorkerRecords(config["state_dir"]))
                 asyncio.run(serve(worker, config, installation))
+    except BadConfig as exc:
+        print(f"worker: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except StartRefused as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
