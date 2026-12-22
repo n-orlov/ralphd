@@ -36,6 +36,11 @@ launcher is a real one.
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
+
+Row 31, for any hold. One of each cause, raised by a `hello` a test writes on a seeded catalogue,
+outlasts restarts, disconnects and manifests that no longer show what raised it. And with run-1 held
+by another node's report of its lock, each operation P.13 forbids is tried on run-1 and on run-2,
+which is in the same state and not held.
 """
 
 from __future__ import annotations
@@ -57,16 +62,21 @@ from ralphd.testing.distfake import manifests, needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import completion, links
-from ralphd.dist.controller.ledger import Decision
+from ralphd.dist.controller import admin_server, completion, links
+from ralphd.dist.controller import start as controller_start
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Decision, Ledger
 from ralphd.dist.launcher.launcher import Launcher, effect_path, spawn_engine, state_path
 from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import codec, engine_records, frames, seam
+from ralphd.dist.protocol.causes import HOLD_CAUSES
 from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
+from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND, PREDECESSOR_KIND
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.launcher_answers import holder, reply
+from tests.component.distributed.test_dist_commands_controller import Commanding, commanding  # noqa: F401  (a fixture)
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
 from tests.component.distributed.test_dist_launcher_evidence import TIMEOUT, Node, Spawned, write_identity
 from tests.component.distributed.test_dist_links import (
@@ -83,6 +93,7 @@ from tests.component.distributed.test_dist_links import (
     wire,
 )
 from tests.component.distributed.test_dist_redelivery_processes import _default_sigint
+from tests.component.distributed.test_dist_refusal_matrix_mixed import FREE, lock_entry
 from tests.event_wait import wait_bound, wait_for_event
 
 pytestmark = pytest.mark.component
@@ -1582,3 +1593,376 @@ async def test_hold_stale_epoch_live(wire, launching, locks, name: str) -> None:
         locks.foreign("run-1")
         await refuses_the_resume(launching, second, frame, "lock")
     assert wire.records.assignment(second) is None
+
+
+# ---- row 31: a hold is for good ------------------------------------------------------------------
+
+
+HELD = {"ok": False, "status": 409, "reason": "held"}
+HOLD_ROWS = "SELECT run_id, cause, installation, evidence, generation FROM holds ORDER BY run_id, cause"
+
+
+class Raised(NamedTuple):
+    """One hold cause on a seeded catalogue (`Commanding`: run-n is assignment a-n, accepted on
+    node-a): what the catalogue gets first, and the `hello` whose report raises it. `later` is run-1's
+    entry in a healthy report afterwards, which finds the cause no more."""
+
+    entries: list  # of the raising `hello`
+    before: Callable[[Commanding], None] = lambda world: None
+    node: str = "node-a"
+    header: dict = {}
+    run: str = "run-1"
+    later: dict = manifests.assignment_entry(1)
+
+
+def healthy(*entries: dict) -> list:
+    """node-a's manifest: run-1's `entries`, and the other runs' engines running."""
+    return [*entries, manifests.assignment_entry(2), manifests.assignment_entry(3)]
+
+
+def reported(kind: str, **body) -> dict:
+    """One entry of the worker's evidence log, about run-1, its first epoch unless said."""
+    return {"id": 1, "kind": kind, "body": {"run": "run-1", "epoch": 1, **body}}
+
+
+def only_sent(world: Commanding) -> None:
+    world.write("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1'")
+
+
+def settled_and_resumed(world: Commanding) -> None:
+    world.settle()
+    world.resume()
+    world.write("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1-2'")
+
+
+def bound_note(world: Commanding) -> None:
+    world.write("INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, 'a-1', 'note', '{}', 3, NULL)")
+
+
+def noted(result: int) -> dict:
+    return manifests.assignment_entry(1, commands=[manifests.command_entry("c-1", result=result)])
+
+
+SETTLED = manifests.finished_entry(
+    1,
+    completion=manifests.completion(1, outcome="failed"),
+    launcher=manifests.launcher("exited", outcome="failed", evidence="child"),
+)
+
+RAISED = {
+    "unknown_run": Raised(healthy(manifests.assignment_entry(1), lock_entry("run-9")), run="run-9"),
+    "conflicting_copy": Raised([lock_entry("run-1")], node="node-b"),
+    "unexplained_lock": Raised(healthy(lock_entry("run-1")), before=only_sent),
+    "execution_mismatch": Raised(
+        healthy(manifests.assignment_entry(1, launcher=manifests.launcher("cancelled"), lock=FREE))
+    ),
+    "holder_record_missing": Raised(healthy()),
+    "history_conflict": Raised(
+        healthy(manifests.assignment_entry(1)),
+        header={"evidence": [reported(ACK_REFUSAL_KIND, position=5, case="beyond_produced")]},
+    ),
+    "completion_conflict": Raised(
+        healthy(
+            manifests.finished_entry(1, completion=manifests.completion(1, final=2)),
+            manifests.finished_entry(1, completion=manifests.completion(1, final=3)),
+        )
+    ),
+    "completion_unproven": Raised(
+        healthy(manifests.finished_entry(1, completion=manifests.completion(1, outcome="failed")))
+    ),
+    "live_after_verdict": Raised(
+        healthy(manifests.assignment_entry(1)), before=lambda world: world.settle(), later=SETTLED
+    ),
+    "stale_epoch_live": Raised(
+        healthy(),
+        before=settled_and_resumed,
+        header={"evidence": [reported(PREDECESSOR_KIND, epoch=2, assignment="a-1-2", case="record")]},
+        later=SETTLED,
+    ),
+    "launch_ambiguous": Raised(
+        healthy(manifests.assignment_entry(1, launcher=manifests.launcher("ambiguous")))
+    ),
+    "history_unavailable": Raised(
+        healthy(manifests.assignment_entry(1)),
+        header={"evidence": [reported(HISTORY_KIND, assignment="a-1", case="missing")]},
+    ),
+    "command_unproven": Raised(
+        healthy(manifests.assignment_entry(
+            1, commands=[{"command": "c-1", "state": "unreadable", "binding": None, "reply": None}]
+        ))
+    ),
+    "command_conflict": Raised(healthy(noted(1), noted(2)), before=bound_note),
+}
+
+
+def restart(world: Commanding) -> None:
+    """A new controller process over the same catalogue, which passes an ordinary start's checks."""
+    world.conn.close()
+    world.conn = controller_start.open_catalogue(str(world.path))
+    world.ledger = Ledger(world.conn, die=pytest.fail)
+    world.controller = Controller(clock=FakeClock())
+    world.admin = admin_server.Admin(world.controller, world.ledger, catalogue=str(world.path))
+
+
+def test_every_hold_cause_is_covered() -> None:
+    assert tuple(RAISED) == HOLD_CAUSES
+
+
+@pytest.mark.parametrize("cause", RAISED)
+async def test_hold_persists(commanding, cause: str) -> None:
+    one = RAISED[cause]
+    one.before(commanding)
+    await commanding.connect(one.node, one.entries, **one.header)
+    held = commanding.rows(HOLD_ROWS)
+    assert [row[:2] for row in held] == [(one.run, cause)] and commanding.rows(STOP) == []
+    later = healthy(one.later)
+    seam.reset_hits()  # from here, what judging later reports reaches
+
+    await commanding.connect("node-a", later)  # a manifest
+    assert commanding.rows(HOLD_ROWS) == held
+    commanding.disconnect()  # a disconnect
+    assert commanding.rows(HOLD_ROWS) == held
+    restart(commanding)  # a restart
+    assert commanding.rows(HOLD_ROWS) == held
+    await commanding.connect("node-a", later)
+    await commanding.connect(one.node, later if one.node == "node-a" else [])  # the reporter again
+
+    assert commanding.rows(HOLD_ROWS) == held and commanding.rows(STOP) == []
+    # the later manifests judged the run again, and took nothing away. No healthy report names a run
+    # the catalogue never gave out
+    assert (seam.hits().get("holds_never_lift", 0) > 0) == (one.run != "run-9")
+    shown = await commanding.admin.handle(codec.canonical_dumps({"verb": "catalogue"}))
+    assert [(hold["run"], hold["cause"]) for hold in shown["holds"]] == [(one.run, cause)]
+    assert await commanding.ask("c-held", run=one.run) == HELD
+    assert await commanding.ask("c-other", run="run-2") == {"ok": True, "id": "c-other", "state": "pending"}
+
+
+# ---- row 31: what a hold forbids -----------------------------------------------------------------
+
+
+BOTH = ("run-1", "run-2")
+ASSIGNED_RUNS = "SELECT run_id, epoch FROM assignments ORDER BY run_id, epoch"
+QUEUED = "SELECT j.run_id FROM queue q JOIN jobs j ON j.job_id = q.job_id ORDER BY q.position"
+PENDING_RUNS = "SELECT run_id FROM completion_pending ORDER BY run_id"
+VERDICT_RUNS = "SELECT run_id, outcome FROM verdicts ORDER BY run_id, epoch"
+BOUND = "SELECT command_id, run_id FROM command_bindings ORDER BY rowid"
+
+
+async def hold_run_1(wire: Wire) -> None:
+    """node-b reports run-1's lock held: a run the catalogue never gave it (P.7 step 7), or never gave
+    anyone. node-a's link and state are untouched."""
+    given = wire.rows("SELECT 1 FROM assignments WHERE run_id = 'run-1'")
+    hello = manifests.hello([lock_entry("run-1")], name="node-b", identity="inst-b", generation=1)
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, hello, Connection())
+    assert admission.outcome == "admitted", admission
+    assert wire.rows(HOLDS) == [("run-1", "conflicting_copy" if given else "unknown_run")]
+    seam.reset_hits()
+
+
+async def admin_says(wire: Wire, **request) -> dict:
+    return await wire.controlling.admin.handle(codec.canonical_dumps(request))
+
+
+def dispositions(wire: Wire) -> list[str]:
+    """What the controller's link acks in flight say of the worker's numbered frames, in their order."""
+    wire.collect()
+    said = {one["number"]: one["disposition"] for ack in of_type(wire.down, "link_ack") for one in ack["dispositions"]}
+    return [said[number] for number in sorted(said)]
+
+
+def give_all_up(wire: Wire) -> None:
+    for message in wire.take_up():
+        assert wire.give_up(message)
+
+
+async def submitting(wire: Wire) -> None:
+    await wire.connect()
+    await wire.pump()
+    await hold_run_1(wire)
+
+    assert await admin_says(wire, verb="submit", run="run-1", payload={}) == HELD
+    assert (await admin_says(wire, verb="submit", run="run-2", payload={}))["ok"]
+
+    assert wire.rows("SELECT run_id FROM jobs") == [("run-2",)]
+
+
+async def assigning(wire: Wire) -> None:
+    await wire.submit(*BOTH)  # queued: no node is linked
+    await hold_run_1(wire)
+
+    await wire.connect()
+    await wire.pump()
+
+    assert wire.rows(ASSIGNED_RUNS) == [("run-2", 1)]
+    assert wire.rows(QUEUED) == [("run-1",)]
+
+
+async def resending(wire: Wire) -> None:
+    await wire.submit(*BOTH)
+    await wire.connect()
+    assert [one["type"] for one in map(decoded, wire.take_down())][1:] == ["assignment"] * 2  # both lost
+    await hold_run_1(wire)
+
+    await wire.connect()
+
+    down = [decoded(message) for message in wire.take_down()]
+    assert [(one["type"], one.get("run")) for one in down] == [("welcome", None), ("resend", "run-2")]
+    for message in down:
+        await wire.give_down(codec.canonical_dumps(message).decode())
+    await wire.pump()
+    assert wire.rows(DELIVERY) == [("run-1", "sent"), ("run-2", "accepted")]
+
+
+async def accepting(wire: Wire) -> None:
+    await wire.submit(*BOTH)
+    await wire.connect()
+    for message in wire.take_down():
+        await wire.give_down(message)
+    await hold_run_1(wire)
+
+    give_all_up(wire)  # an `accepted` of each
+
+    assert dispositions(wire) == ["refused", "applied"]
+    assert wire.rows(DELIVERY) == [("run-1", "sent"), ("run-2", "accepted")]
+
+
+async def advancing(wire: Wire) -> None:
+    await emitted(wire, 3, BOTH)
+    await hold_run_1(wire)
+
+    await wire.pump()
+
+    assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1, 2, 3])
+    assert (wire.watermark("run-1"), wire.watermark("run-2")) == (0, 3)
+    assert wire.buffered("run-1") == [1, 2, 3]
+    assert wire.rows("SELECT run_id, cursor FROM event_cursors") == [("run-2", 3)]
+
+
+async def ended(wire: Wire) -> None:
+    """Both runs accepted, their engines gone with one event each, all of it ingested and not sent."""
+    wire.reads_launcher = True
+    await assigned(wire, *BOTH)
+    for run in BOTH:
+        wire.engine(run, 1)
+        wire.end(run)
+    await wire.ingest()
+
+
+async def completing(wire: Wire) -> None:
+    await ended(wire)
+    assert sorted(one["run"] for one in of_type(wire.up, "finished")) == list(BOTH)
+    await hold_run_1(wire)
+
+    await wire.pump()
+
+    assert wire.rows(PENDING_RUNS) == [("run-2",)]
+    assert wire.rows(VERDICT_RUNS) == [("run-2", "succeeded")]
+
+
+async def giving_a_verdict(wire: Wire) -> None:
+    await ended(wire)
+    await wire.connect()  # its `hello` brings each tuple, and no event
+    assert wire.rows(PENDING_RUNS) == [("run-1",), ("run-2",)] and wire.rows(VERDICT_RUNS) == []
+    await hold_run_1(wire)
+
+    await wire.pump()  # the events
+
+    assert wire.rows(VERDICT_RUNS) == [("run-2", "succeeded")]
+    assert wire.rows(PENDING_RUNS) == [("run-1",), ("run-2",)]  # run-1's tuple still waits
+    assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1])
+
+
+async def resuming(wire: Wire) -> None:
+    wire.reads_launcher = True
+    await assigned(wire, *BOTH)
+    for run in BOTH:
+        wire.engine(run, 1, outcome="failed")
+    await wire.ingest()
+    await wire.pump()
+    for run in BOTH:
+        wire.end(run)
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows(VERDICT_RUNS) == [("run-1", "failed"), ("run-2", "failed")]
+    await hold_run_1(wire)
+
+    assert await admin_says(wire, verb="resume", run="run-1") == HELD
+    assert (await admin_says(wire, verb="resume", run="run-2"))["epoch"] == 2
+
+    assert wire.rows(ASSIGNED_RUNS) == [("run-1", 1), ("run-2", 1), ("run-2", 2)]
+
+
+async def asked(wire: Wire, **request) -> dict:
+    """The reply to a request that waits for an answer no one gives: its timeout passes."""
+    task = asyncio.create_task(admin_says(wire, **request))
+    await asyncio.sleep(0)
+    if not task.done():
+        wire.controller.clock.advance(wire.controller.request_timeout)
+    return await task
+
+
+async def commanded(wire: Wire, verb: str, **arguments) -> None:
+    await assigned(wire, *BOTH)
+    await hold_run_1(wire)
+
+    assert await asked(wire, verb=verb, id="c-1", run="run-1", **arguments) == HELD
+    assert await asked(wire, verb=verb, id="c-2", run="run-2", **arguments) == {
+        "ok": True, "id": "c-2", "state": "pending",
+    }
+
+    assert wire.rows(BOUND) == [("c-2", "run-2")]
+    # sent, and sent again while no link ack came
+    assert {(one["type"], one["command"]) for one in map(decoded, wire.take_down())} == {("command", "c-2")}
+
+
+async def forwarding(wire: Answering) -> None:
+    await wire.told(("c-1", "run-1"), ("c-2", "run-2"))  # both `command` frames lost
+    await hold_run_1(wire)
+
+    await wire.connect()
+
+    sent = [decoded(message) for message in wire.take_down()]
+    # run-2's record is still `pending`, so its launch authority goes out again too, and run-1's does not
+    assert [(one["type"], one.get("run"), one.get("command")) for one in sent] == [
+        ("welcome", None, None), ("resend", "run-2", None), ("command", "run-2", "c-2"),
+    ]
+
+
+async def answering_a_command(wire: Answering) -> None:
+    for frame in await wire.told(("c-1", "run-1"), ("c-2", "run-2")):
+        await wire.give_down(frame)
+    assert [one["command"] for one in of_type(wire.up, "result")] == ["c-1", "c-2"]
+    await hold_run_1(wire)
+
+    await wire.pump()
+
+    [(first, unanswered), (second, answer)] = wire.rows(ANSWERS)
+    assert (first, second) == ("c-1", "c-2") and unanswered is None and answer is not None
+
+
+# each operation P.13 forbids a held run, and the guard that refuses it
+FORBIDDEN = {
+    "submit": (submitting, "hold_admission"),
+    "assign": (assigning, "hold_admission"),
+    "resend": (resending, "resend_only_if_assignable"),
+    "accept": (accepting, "hold_admission"),
+    "advance": (advancing, "hold_admission"),
+    "complete": (completing, "hold_admission"),
+    "verdict": (giving_a_verdict, "hold_admission"),
+    "resume": (resuming, "hold_admission"),
+    "command": (functools.partial(commanded, verb="command", kind="note", arguments={}), "hold_admission"),
+    "abort": (functools.partial(commanded, verb="abort"), "hold_admission"),
+    "forward": (forwarding, "hold_admission"),
+    "answer": (answering_a_command, "hold_admission"),
+}
+
+
+@pytest.mark.parametrize("operation", FORBIDDEN)
+async def test_hold_blocks_each_operation(answering, operation: str) -> None:
+    attempt, guard = FORBIDDEN[operation]
+
+    await attempt(answering)
+
+    assert seam.hits()[guard] > 0
+    assert answering.rows(HOLDS) and {run for run, _ in answering.rows(HOLDS)} == {"run-1"}
+    assert answering.rows(STOP) == []

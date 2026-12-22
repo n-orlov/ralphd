@@ -12,6 +12,9 @@ back.
 Row 13: a watermark beyond what is committed. The worker can bound a position only by what it
 produced, so an event ack altered to a position it produced and the controller never committed moves
 its watermark there, and its next hello stops the catalogue.
+
+Row 16: each of those stops stands. A second node, linked with work of its own before the stop, shows
+what the stop takes from it (P.13).
 """
 
 from __future__ import annotations
@@ -24,9 +27,12 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links
+from ralphd.dist import admin
+from ralphd.dist.controller import admin_server, links
 from ralphd.dist.protocol import codec, equality, manifest, seam
+from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.worker.records import WorkerRecords
+from tests.component.distributed.test_dist_completion import restart_controller
 from tests.component.distributed.test_dist_links import (
     Answering,
     Connection,
@@ -37,6 +43,7 @@ from tests.component.distributed.test_dist_links import (
     of_type,
     wire,
 )
+from tests.component.distributed.test_dist_refusal_matrix_holds import asked
 
 pytestmark = pytest.mark.component
 
@@ -296,3 +303,160 @@ async def test_stop_on_watermark_ahead(wire) -> None:
 
     assert refused == "stopped" and connection.sent == [] and not wire.linked
     assert catalogue(wire) == before
+
+
+# ---- row 16: the stop stands -----------------------------------------------------------------------
+
+
+async def generation_ahead(wire: Wire) -> str:
+    await wire.submit("run-1")
+    ahead = wire.ledger.read(lambda view: view.generation) + 1000
+    await given(wire, {"welcome": {"generation": ahead}})
+    return await wire.hello()
+
+
+async def unknown_assignment(wire: Wire) -> str:
+    await wire.submit("run-1")
+    await given(wire, {"assignment": UNKNOWN_ASSIGNMENTS["unknown"][0]})
+    return await wire.hello()
+
+
+async def watermark_ahead(wire: Wire) -> str:
+    await emitted(wire)
+    assert wire.give_up(wire.take_up()[0])  # events 2 and 3 never arrive
+    ack = next(one for one in wire.take_down() if decoded(one)["type"] == "event_ack")
+    await wire.give_down(changed(ack, position=3))
+    return await wire.hello()
+
+
+async def unknown_binding(wire: Answering) -> str:
+    [frame] = await wire.told(("c-1", "run-1"))
+    await unbound_id(wire, frame)
+    return await wire.hello()
+
+
+async def catalogue_mismatch(wire: Wire) -> str:
+    await wire.submit("run-1")
+    other = {"catalogue": "cat-other"}
+    await given(wire, {"welcome": other, "assignment": other})
+    return await wire.hello()
+
+
+# rows 11-15: the stop's cause, and what leaves node-a's worker with the hello that raises it
+ROWS = {
+    "gen_ahead": generation_ahead,
+    "unknown_assignment": unknown_assignment,
+    "watermark_ahead": watermark_ahead,
+    "unknown_binding": unknown_binding,
+    "catalogue_mismatch": catalogue_mismatch,
+}
+
+# every admin verb, as one that changes the catalogue or one that reads it. Without the stop `resume`,
+# `command` and `abort` would each find a run to act on
+MUTATING = (
+    {"verb": "register", "node": "node-c", "identity": "inst-c"},
+    {"verb": "submit", "run": "run-new", "payload": {}},
+    {"verb": "resume", "run": "run-failed"},
+    {"verb": "command", "id": "c-new", "run": "run-live", "kind": "note", "arguments": {}},
+    {"verb": "abort", "id": "c-abort", "run": "run-live"},
+)
+READING = (
+    {"verb": "runs"},
+    {"verb": "jobs"},
+    {"verb": "assignments"},
+    {"verb": "events", "run": "run-failed"},
+    {"verb": "nodes"},
+    {"verb": "catalogue"},
+    {"verb": "backup"},
+)
+STOPPED = {"ok": False, "status": 503, "reason": "stopped"}
+
+
+async def working(wire: Wire) -> None:
+    """node-b beside node-a: `run-failed` settled `failed`, and `run-live` running, its three events
+    sent and not delivered."""
+    wire.reads_launcher = True
+    for run in ("run-failed", "run-live"):
+        await wire.controlling.submit(run, "node-b")
+    await wire.connect()
+    await wire.pump()
+    wire.engine("run-failed", 1, outcome="failed")
+    await wire.ingest()
+    await wire.pump()
+    wire.end("run-failed")
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows("SELECT run_id, outcome FROM verdicts") == [("run-failed", "failed")]
+    wire.engine("run-live", 3)
+    await wire.ingest()
+    assert [decoded(message)["type"] for message in wire.up] == ["events"] * 3
+
+
+async def stands(wire: Answering, other: Wire, cause: str, backup: Path) -> None:
+    """Both nodes' hellos refused, every mutating verb refused and every reading one answered, with
+    nothing of the catalogue changed."""
+
+    def everything() -> tuple:
+        return wire.ledger.read(lambda view: view.generation), catalogue(wire), wire.rows("SELECT * FROM queue")
+
+    def links_held() -> dict:
+        return {name: link.link for name, link in wire.controller.links.items()}
+
+    before, linked = everything(), links_held()
+    for node in (wire, other):
+        refused, connection = await dial(node)
+        assert refused == "stopped" and connection.sent == []
+    assert links_held() == linked  # neither hello became its node's link
+    for request in MUTATING:
+        assert await asked(wire, **request) == STOPPED, request["verb"]
+    for request in READING:
+        if request["verb"] == "backup":
+            request = {**request, "path": str(backup)}
+        reply = await asked(wire, **request)
+        assert reply["ok"], (request["verb"], reply)
+        if request["verb"] == "catalogue":
+            assert reply["stop"]["causes"] == [cause]
+    assert everything() == before and backup.exists()
+
+
+def test_every_stop_cause_and_admin_verb_is_covered() -> None:
+    assert tuple(ROWS) == STOP_CAUSES
+    assert sorted(request["verb"] for request in (*MUTATING, *READING)) == sorted(admin.ADMIN_VERBS)
+
+
+@pytest.mark.parametrize("cause", ROWS)
+async def test_stop_is_terminal(answering, tmp_path, cause: str) -> None:
+    hello = await ROWS[cause](answering)
+    other = Wire(tmp_path / "node-b", node="node-b", identity="inst-b", controlling=answering.controlling)
+    try:
+        await working(other)
+        await dial(answering, hello)
+        assert answering.rows("SELECT cause FROM stop") == [(cause,)]
+        seam.reset_hits()
+
+        # node-b's link outlives the stop: its events are disposed of, and no event ack comes
+        for message in other.take_up():
+            assert other.give_up(message)
+        down = other.take_down()
+        acks = of_type(down, "link_ack")
+        assert of_type(down, "event_ack") == []
+        assert [one["disposition"] for one in acks[-1]["dispositions"]] == ["refused"]
+        for message in down:
+            await other.give_down(message)
+        assert other.committed("run-live") == []
+        assert (other.watermark("run-live"), other.buffered("run-live")) == (0, [1, 2, 3])
+
+        await stands(answering, other, cause, tmp_path / "backup.db")
+
+        restart_controller(answering)
+        other.controller, other.ledger = answering.controller, answering.ledger
+        answering.controlling.admin = admin_server.Admin(
+            answering.controller, answering.ledger, catalogue=str(tmp_path / "catalogue.db")
+        )
+        await stands(answering, other, cause, tmp_path / "backup-after.db")
+
+        assert other.committed("run-live") == []
+        assert (other.watermark("run-live"), other.buffered("run-live")) == (0, [1, 2, 3])
+        assert seam.hits()["stop_admission"] > 0
+    finally:
+        other.close()
