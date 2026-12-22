@@ -9,12 +9,14 @@ unregistered name.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from datetime import UTC, datetime
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from ralphd.dist.controller import manifest_transition
+from ralphd.dist.controller import assignments, manifest_transition
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_transition import Admission
@@ -83,12 +85,20 @@ def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause
     record_disconnect(controller, ledger, node, link, cause)
 
 
+async def _deliver(connection: Any, outbox: asyncio.Queue[str]) -> None:
+    """Send what is queued on a link, in order, until the link ends."""
+    with contextlib.suppress(ConnectionClosed):
+        while True:
+            await transport.send_text(connection, await outbox.get())
+
+
 async def serve_link(controller: Controller, ledger: Ledger, deadline: float, connection: Any) -> None:
     """One worker connection, from its `hello` to its end.
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
-    `deadline` seconds. An admitted hello is answered with its welcome. Nothing is handled after it
-    yet: any further message ends the link.
+    `deadline` seconds. An admitted hello is answered with its welcome, followed by the launch
+    resends it calls for and by whatever queued work the node can take. Of the worker's frames
+    ``accepted`` alone is handled: any other ends the link.
     """
     try:
         message = await connection.recv()
@@ -102,13 +112,30 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
     if link is None:
         transport.abort(connection)
         return
+    node, installation = admission.manifest["name"], admission.manifest["identity"]
     cause = "error"
+    sender = None
     try:
+        # chosen with the welcome, and checked again as each is queued after it
+        resends = ledger.read(lambda view: assignments.resends_for(view, admission.manifest))
         await welcome(controller, admission, link, connection)
-        await transport.recv_text(connection)
+        current = controller.links.get(node)
+        if current is not None and current.link == link:
+            sender = asyncio.ensure_future(_deliver(connection, current.outbox))
+            for assignment in resends:
+                assignments.hand_out(controller, ledger, node, assignment, assignments.RESEND)
+            assignments.dispatch(controller, ledger)
+        while True:
+            message = await transport.recv_text(connection)
+            classified = assignments.receive_frame(controller, ledger, node, installation, message)
+            if classified.ends_link or (classified.frame is not None and classified.frame.type != "accepted"):
+                break  # a stale frame is dropped, its contents unread
         transport.abort(connection)
     except ConnectionClosedOK:
         cause = "closed"
     except (ConnectionClosed, transport.TransportRefusal):
         pass
-    end_link(controller, ledger, admission.manifest["name"], link, cause)
+    finally:
+        if sender is not None:
+            sender.cancel()
+    end_link(controller, ledger, node, link, cause)

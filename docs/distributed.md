@@ -662,13 +662,26 @@ An ordinary start of `python -m ralphd.dist.worker <config>` takes the state dir
 writes every command log at `begin` as `unfinished` (`unfinished_is_final`). A log that cannot be read
 stays as it is, and a command log that cannot be listed refuses the start
 `installation_inconsistent`. A start asks the launcher to start nothing: a `pending` record is only
-reported.
+reported, until a frame of the controller's gives the authority to start it again.
 
 It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
 next attempt number, and each connection begins with a scan and its `hello`. A dial that fails and a
 link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
-`backoff_ceiling` seconds, and starts over once a link has carried a frame. The worker handles no frame
-of the controller's yet.
+`backoff_ceiling` seconds, and starts over once a link has carried a frame.
+
+The controller's frames are handled one at a time (`ralphd.dist.worker.session`). On the `welcome` the
+worker binds the catalogue id and keeps the generation; a `welcome` naming another catalogue than the
+bound one ends the link. An `assignment` or `resend` is handled in this order: the `pending` record,
+durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
+installation or catalogue, with a payload that does not match its digest or that contradicts the record,
+changes no record and ends the link, as does a frame before the welcome. The other frame types are not
+handled yet.
+
+**Launch authority** (`ralphd.dist.worker.launch`) comes from those two frames alone and is kept in
+memory: it is lost when the worker exits, and a restarted worker starts no `pending` record by itself
+(`no_start_without_frame`), whether it is not yet welcomed, its run is held, the catalogue is stopped or
+its scan failed. A `start` the launcher could not be asked for or refused is asked again after a backoff
+from `backoff_base` to `backoff_ceiling`; a start is idempotent. A cut link takes no authority away.
 
 ### The scan and the hello
 
@@ -830,8 +843,33 @@ hello,
 and one that proves a stop, ends its own link too. A refusal closes the websocket with code 1008 and the
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
-history. Nothing but the `hello` is read from a link before its welcome, and no frame after it is handled
-yet: one ends the link.
+history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
+`accepted` alone is handled so far; any other ends the link.
+
+A link numbers the frames it queues from 1 and sends them in that order, after the welcome. A frame's
+final check against the live catalogue (the assignment, its node's installation, its verdict, a hold, the
+stop and the link) and its hand-off to that queue happen under the ledger lock with no commit between
+(`send_revalidates`).
+
+### Dispatch and launch resends
+
+**Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
+submission and after each welcome, in one ledger transition that creates the run, the assignment (epoch
+1, delivery `sent`) and takes the job off the queue. That commit is the point of no return; the
+`assignment` frame follows it, never the other way round. A job goes to the node it named, or to the
+first eligible node by name. It stays queued while that node has no welcomed link, while its run is held
+(`hold_admission`) or belongs to another job (`owner_check`), and while the stop stands. A run is
+dispatched once: a later assignment is a resume.
+
+The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
+the stop nothing moves, and one naming an assignment the catalogue lacks is stop evidence
+(`unknown_assignment`).
+
+**Resends.** A frame is the only source of launch authority, and a welcome reissues what may have been
+lost: a `resend` for each of the installation's assignments that its manifest reports `pending`, and for
+each one still `sent` that the manifest lacks, provided it is assignable now: its run's latest epoch, not
+held, no stop and no verdict (`resend_only_if_assignable`), and no abort bound (`abort_bars_launch`).
+Authority already delivered is not recalled.
 
 ### The compatibility table
 

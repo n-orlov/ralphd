@@ -1,0 +1,241 @@
+"""Handing work to nodes (PRD P.3 sends, P.4 dispatch and launch authority).
+
+`dispatch` gives every queued job that can have one its run's first assignment, in one ledger
+transition, and then sends it: that commit is the point of no return, and no frame of an assignment
+precedes it. A job goes to the node it named, or to the first eligible node by name, once that node
+has a welcomed link. A run that is held, has an assignment already or belongs to another job
+[``owner_check``] is not dispatched, and nothing is while the stop stands.
+
+An assignment frame is the only source of a worker's launch authority. After a welcome, `resends_for`
+chooses the assignments of the answered installation whose authority may be lost (a ``pending``
+record in the manifest, or one still ``sent`` that the manifest lacks) and that are assignable now:
+current, unheld, no stop, no verdict [``resend_only_if_assignable``] and no abort bound
+[``abort_bars_launch``].
+
+`hand_out` checks a frame against the live catalogue and queues it on the node's link under the
+ledger lock, with no commit between [``send_revalidates``].
+
+`receive_frame` applies a worker's ``accepted``: delivery moves from ``sent`` to ``accepted``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from typing import Any
+
+from ralphd.dist.controller import classification
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
+from ralphd.dist.controller.stop_holds import HoldCause, StopCause, held_causes, stop_causes
+from ralphd.dist.protocol import frames, seam
+
+ASSIGNMENT = "assignment"
+RESEND = "resend"
+
+_COLUMNS = (
+    "run_id, assignment_id, job_id, epoch, node, installation, catalogue_id, issue_generation,"
+    " payload, payload_sha256, delivery"
+)
+# the frame fields an assignment row gives, in the row's column order
+_FIELDS = (
+    "run", "assignment", "job", "epoch", "node", "installation", "catalogue", "generation", "payload", "sha256",
+)
+
+
+def _row(view: View, assignment: str) -> dict[str, Any] | None:
+    row = view.one(f"SELECT {_COLUMNS} FROM assignments WHERE assignment_id = ?", (assignment,))  # noqa: S608
+    if row is None:
+        return None
+    return dict(zip((*_FIELDS, "delivery"), row, strict=True))
+
+
+# ---- dispatch -----------------------------------------------------------------------------------
+
+
+def _assign(view: View, eligible: frozenset[str]) -> Decision:
+    """The first assignment of every queued job that can have one now; `eligible` names the nodes
+    with a welcomed link."""
+    if not eligible or (stop_causes(view) and seam.enabled("stop_admission")):
+        return Decision()
+    writes: list[Write] = []
+    made: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    generation = view.next_generation
+    queued = view.rows(
+        "SELECT q.job_id, q.node, j.run_id, j.payload, j.payload_sha256 FROM queue q"
+        " JOIN jobs j ON j.job_id = q.job_id ORDER BY q.position"
+    )
+    for job, wanted, run, payload, digest in queued:
+        node = min(eligible) if wanted is None else wanted
+        row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
+        if node not in eligible or row is None or run in taken:
+            continue
+        if held_causes(view, run) and seam.enabled("hold_admission"):
+            continue
+        owner = view.one("SELECT owner_job FROM runs WHERE run_id = ?", (run,))
+        if owner is not None and owner[0] not in (None, job) and seam.enabled("owner_check"):
+            continue
+        if view.one("SELECT 1 FROM assignments WHERE run_id = ?", (run,)):
+            continue  # a later assignment is a resume, which nothing here makes
+        assignment = uuid.uuid4().hex
+        taken.add(run)
+        made.append((node, assignment))
+        writes += [
+            Write(
+                "INSERT INTO runs (run_id, owner_job, node, installation, created_generation)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET"
+                " owner_job = excluded.owner_job, node = excluded.node, installation = excluded.installation",
+                (run, job, node, row[0], generation),
+            ),
+            Write(
+                "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
+                " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
+                " VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'sent')",
+                (assignment, run, job, node, row[0], view.catalogue_id, generation, payload, digest),
+            ),
+            Write("DELETE FROM queue WHERE job_id = ?", (job,)),
+        ]
+    return Decision(writes, made)
+
+
+def dispatch(controller: Controller, ledger: Ledger) -> None:
+    """Assign every queued job that an eligible node can take, and send each assignment made."""
+    eligible = frozenset(name for name, link in controller.links.items() if link.eligible)
+    if not eligible:
+        return
+    for node, assignment in ledger.transition(lambda view: _assign(view, eligible)).effects:
+        hand_out(controller, ledger, node, assignment, ASSIGNMENT)
+
+
+# ---- launch authority ---------------------------------------------------------------------------
+
+
+def _barred(view: View, assigned: Mapping[str, Any]) -> bool:
+    """Whether the assignment is no longer one to start: the stop, a hold, a later epoch or a
+    verdict."""
+    run = assigned["run"]
+    return bool(
+        stop_causes(view)
+        or held_causes(view, run)
+        or view.one("SELECT 1 FROM assignments WHERE run_id = ? AND epoch > ?", (run, assigned["epoch"]))
+        or view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assigned["assignment"],))
+    )
+
+
+def _may_resend(view: View, assigned: Mapping[str, Any]) -> bool:
+    abort = view.one(
+        "SELECT 1 FROM command_bindings WHERE assignment_id = ? AND kind = 'abort'", (assigned["assignment"],)
+    )
+    if abort is not None and seam.enabled("abort_bars_launch"):
+        return False
+    return not (_barred(view, assigned) and seam.enabled("resend_only_if_assignable"))
+
+
+def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
+    """The assignments whose authority the welcome of this admitted manifest reissues, by run."""
+    reported = {
+        entry["assignment"]: entry["state"]
+        for entry in manifest["entries"]
+        if entry["entry"] == "assignment" and entry["catalogue"] == view.catalogue_id
+    }
+    chosen = []
+    rows = view.rows(
+        "SELECT assignment_id, delivery FROM assignments WHERE installation = ? ORDER BY run_id, epoch",
+        (manifest["identity"],),
+    )
+    for assignment, delivery in rows:
+        state = reported.get(assignment)
+        if state == "pending" or (state is None and delivery == "sent"):
+            assigned = _row(view, assignment)
+            if assigned is not None and _may_resend(view, assigned):
+                chosen.append(assignment)
+    return chosen
+
+
+# ---- sends --------------------------------------------------------------------------------------
+
+
+def _sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> bool:
+    """A frame's final check: the assignment is this node's installation's, and still to be given."""
+    row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
+    if row is None or (assigned["node"], assigned["installation"]) != (node, row[0]):
+        return False
+    return _may_resend(view, assigned) if kind == RESEND else not _barred(view, assigned)
+
+
+def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str, kind: str) -> None:
+    """Queue the `kind` frame of an assignment on the node's link, if it has a welcomed one."""
+
+    def queue(view: View) -> None:
+        link = controller.links.get(node)
+        assigned = _row(view, assignment)
+        if link is None or not link.eligible or assigned is None:
+            return
+        if seam.enabled("send_revalidates") and not _sendable(view, node, assigned, kind):
+            return
+        fields = {name: assigned[name] for name in _FIELDS}
+        fields["payload"] = bytes(fields["payload"]).decode("utf-8")
+        message = frames.encode_frame(
+            kind, link=link.link, attempt=link.attempt, number=link.numbered + 1, **fields
+        )
+        link.numbered += 1
+        link.outbox.put_nowait(message.decode("utf-8"))
+
+    ledger.read(queue)
+
+
+# ---- accepted -----------------------------------------------------------------------------------
+
+
+def receive_frame(
+    controller: Controller, ledger: Ledger, node: str, installation: str, message: str
+) -> classification.Classified:
+    """Classify one frame of `node`'s link, of which ``accepted`` alone applies."""
+
+    def current(view: View, link: int, attempt: int) -> bool:
+        found = controller.links.get(node)
+        return found is not None and (found.link, found.attempt) == (link, attempt)
+
+    def stops(view: View, frame: frames.Frame) -> list[StopCause]:
+        if frame.type != "accepted" or _row(view, frame["assignment"]) is not None:
+            return []
+        evidence = {"node": node, "installation": installation, "assignment": frame["assignment"]}
+        return [StopCause("unknown_assignment", evidence)]
+
+    def holds(view: View, frame: frames.Frame) -> list[HoldCause]:
+        if frame.type != "accepted":
+            return []
+        assigned = _row(view, frame["assignment"])
+        if assigned is None:
+            return []
+        evidence = {"node": node, "assignment": frame["assignment"], "frame": frame.type}
+        if assigned["installation"] != installation and seam.enabled("owned_by_reporter"):
+            return [HoldCause(assigned["run"], "conflicting_copy", evidence, installation)]
+        if (assigned["run"], assigned["epoch"]) != (frame["run"], frame["epoch"]):
+            return [HoldCause(assigned["run"], "execution_mismatch", evidence, installation)]
+        return []
+
+    def duplicate(view: View, frame: frames.Frame) -> bool:
+        assigned = None if frame.type != "accepted" else _row(view, frame["assignment"])
+        return assigned is not None and assigned["delivery"] == "accepted"
+
+    def ordinary(view: View, frame: frames.Frame) -> Decision:
+        if frame.type != "accepted":
+            return Decision()
+        return Decision([
+            Write(
+                "UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ? AND delivery = 'sent'",
+                (frame["assignment"],),
+            )
+        ])
+
+    classified, _ = classification.receive(
+        ledger,
+        message,
+        is_current=current,
+        judges=classification.Judges(stops, holds, duplicate),
+        ordinary=ordinary,
+        record=lambda decided: None,
+    )
+    return classified

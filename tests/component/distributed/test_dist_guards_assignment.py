@@ -1,0 +1,136 @@
+"""F.2 rows of launch authority: each scenario passes on the real code and reaches its guard.
+
+A restarted worker holds a ``pending`` record from before it exited. The controller's admission,
+resends and sends are the real ones on a real catalogue, the worker's records, session and starts
+too; the link between them is carried by hand, and the launcher only notes what it is asked.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.controller import assignments, links
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Decision, Ledger
+from ralphd.dist.controller.stop_holds import HoldCause, hold_writes
+from ralphd.dist.protocol import seam
+from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import consistency
+from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.session import Session
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.clock import FakeClock
+
+pytestmark = pytest.mark.component
+
+
+class Restarted:
+    """node-a's worker after a restart: a ``pending`` record of assignment a-1, no authority."""
+
+    def __init__(self, path, ledger: Ledger) -> None:
+        self.ledger = ledger
+        self.controller = Controller(clock=FakeClock())
+        (path / "state").mkdir()
+        self.records = WorkerRecords(path / "state")
+        self.asked: list[dict] = []
+        self.launches = Launches(store=self.records, request=self.request, clock=FakeClock(), delay=lambda n: 1)
+
+    async def take_assignment(self) -> None:
+        """What the process before this one recorded."""
+        await self.records.bind(manifests.CATALOGUE, 5)
+        await self.records.accept(manifests.assignment_frame(1))
+
+    async def request(self, message) -> dict:
+        self.asked.append(dict(message))
+        return {"ok": True, "state": "starting", "reason": None}
+
+    def starts(self) -> list[str]:
+        return [message["assignment"] for message in self.asked if message["verb"] == "start"]
+
+    async def reconcile(self) -> None:
+        """One link: the hello of the record, then the welcome and every frame after it, each handled."""
+        entry = manifests.assignment_entry(
+            1,
+            state="pending",
+            launcher=manifests.launcher("none"),
+            lock={"reading": "free", "holder": None},
+        )
+        sent: list[str] = []
+
+        class Connection:
+            async def send(self, message, text=None) -> None:
+                sent.append(message)
+
+        admission, link = links.accept_hello(
+            self.controller, self.ledger, manifests.hello([entry]), Connection()
+        )
+        assert admission.outcome == "admitted"
+        resends = self.ledger.read(lambda view: assignments.resends_for(view, admission.manifest))
+        await links.welcome(self.controller, admission, link, self.controller.links["node-a"].connection)
+        for one in resends:
+            assignments.hand_out(self.controller, self.ledger, "node-a", one, assignments.RESEND)
+        outbox = self.controller.links["node-a"].outbox
+        while not outbox.empty():
+            sent.append(outbox.get_nowait())
+
+        async def answer(message: str) -> None:
+            pass
+
+        session = Session(
+            store=self.records, launches=self.launches, send=answer, node="node-a", identity="inst-a"
+        )
+        for message in sent:
+            await session.handle(message)
+
+
+@pytest.fixture
+def worker(tmp_path):
+    path = tmp_path / "catalogue.db"
+    path.touch()
+    store.create_catalogue(path, manifests.CATALOGUE).close()
+    conn = sqlite3.connect(path, isolation_level=None)
+    manifests.seed_catalogue(conn)  # all accepted: the two the worker has no record of hold their runs
+    conn.close()
+    conn = store.open_connection(path)
+    seam.reset_hits()
+    yield Restarted(tmp_path, Ledger(conn, die=pytest.fail))
+    conn.close()
+    assert consistency.classify_with_consistency(path).ok
+
+
+@pytest.mark.parametrize("variant", ["pending_under_hold"])
+async def test_guard_no_start_without_frame(worker, variant: str) -> None:
+    """J7: the run was held while the worker was down, so no frame gives its authority back."""
+    await worker.take_assignment()
+    held = [HoldCause("run-1", "launch_ambiguous", {})]
+    worker.ledger.transition(lambda view: Decision(hold_writes(view, held)[0]))
+
+    await worker.reconcile()
+    await worker.launches.start_pending()
+
+    assert "a-1" not in worker.starts(), "J7: a worker with no authority asked for a start under a hold"
+    assert seam.hits()["no_start_without_frame"] > 0
+
+
+@pytest.mark.parametrize("variant", ["restart_starts_pending"])
+async def test_guard_no_start_without_frame_restart(worker, variant: str) -> None:
+    """J1: before its first welcome the restarted worker has been given nothing to start."""
+    await worker.take_assignment()
+
+    await worker.launches.start_pending()
+
+    assert worker.starts() == [], "J1: a start asked for with no authority since the worker started"
+    assert seam.hits()["no_start_without_frame"] > 0
+
+    await worker.reconcile()  # the welcome's resend gives it, once
+    await worker.launches.start_pending()
+    await worker.launches.start_pending()
+
+    assert worker.starts() == ["a-1"]

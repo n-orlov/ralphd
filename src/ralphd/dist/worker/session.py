@@ -1,0 +1,85 @@
+"""The frames of one link from the controller (PRD P.2 line 2, P.4).
+
+The first is the `welcome`: the worker binds its catalogue id and keeps its generation before it
+answers anything. An `assignment` or `resend` is then handled in this order: the ``pending`` record,
+durable; ``accepted``; launch authority, and with it the launcher's start
+(``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are read and let go.
+
+A frame that does not decode, comes before the welcome, is not for this installation or cannot be
+recorded is `Unacceptable`: it changes no record and ends the link.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+
+from ralphd.dist.protocol import codec, frames, manifest
+from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.records import RecordConflict, WorkerRecords
+
+
+class Unacceptable(Exception):
+    """A frame the worker does not act on; the link it came over ends."""
+
+
+class Session:
+    def __init__(
+        self,
+        *,
+        store: WorkerRecords,
+        launches: Launches,
+        send: Callable[[str], Awaitable[None]],
+        node: str,
+        identity: str,
+    ) -> None:
+        """One link's, `send` writing to it; `node` and `identity` are this installation's."""
+        self.store = store
+        self.launches = launches
+        self.send = send
+        self.node = node
+        self.identity = identity
+        self._link: tuple[int, int] | None = None  # link id and attempt, of the welcome
+        self._number = 0  # of the last numbered frame sent
+
+    async def handle(self, message: str) -> None:
+        try:
+            frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+            if frame.type == "welcome":
+                await self._welcome(frame)
+                return
+            if self._link is None:
+                raise Unacceptable(f"a {frame.type} frame before the welcome")
+            if (frame.link, frame.attempt) != self._link:
+                return  # of another link: dropped
+            if frame.type in ("assignment", "resend"):
+                await self._assigned(frame)
+        except (codec.CodecError, frames.FrameRefusal, RecordConflict, UnreadableRecord) as exc:
+            # an unreadable record is left as it is: the next scan meets it and fails
+            raise Unacceptable(str(exc)) from None
+
+    async def _welcome(self, frame: frames.Frame) -> None:
+        if self._link is not None:
+            raise Unacceptable("a second welcome")
+        await self.store.bind(frame["catalogue"], frame["generation"])
+        self._link = (frame.link, frame.attempt)
+
+    async def _assigned(self, frame: frames.Frame) -> None:
+        if (frame["node"], frame["installation"]) != (self.node, self.identity):
+            raise Unacceptable(f"assignment {frame['assignment']} is another installation's")
+        if frame["catalogue"] != self.store.binding()["catalogue"]:
+            raise Unacceptable(f"assignment {frame['assignment']} is of another catalogue")
+        if manifest.record_digest(frame["payload"].encode("utf-8"), frame["sha256"]) != frame["sha256"]:
+            raise Unacceptable(f"the payload of assignment {frame['assignment']} does not match its digest")
+        await self.store.accept(frame.fields)
+        link, attempt = self._link
+        self._number += 1
+        accepted = frames.encode_frame(
+            "accepted",
+            link=link,
+            attempt=attempt,
+            number=self._number,
+            **{name: frame[name] for name in ("run", "epoch", "assignment")},
+        )
+        await self.send(accepted.decode("utf-8"))
+        self.launches.grant(frame["assignment"])

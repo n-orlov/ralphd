@@ -6,8 +6,9 @@ outside its own process is handed in by name, so `__main__` wires the real parts
 
 from __future__ import annotations
 
+import asyncio
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ralphd.dist.protocol.clock import Clock
@@ -21,6 +22,9 @@ class NodeLink:
     eligible: bool
     attempt: int | None = None  # of the hello that opened it
     connection: Any = None
+    numbered: int = 0  # the link number of the last numbered frame queued
+    # the frames handed to this link, sent in the order they were queued
+    outbox: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
 
 
 class Controller:

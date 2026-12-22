@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
+from ralphd.dist.controller import assignments
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -116,6 +117,7 @@ class Admin:
             ])
 
         self.ledger.transition(decide)
+        assignments.dispatch(self.controller, self.ledger)
         return {"job": job, "run": run}
 
     async def _list(self, kind: str, arguments: Arguments) -> Arguments:

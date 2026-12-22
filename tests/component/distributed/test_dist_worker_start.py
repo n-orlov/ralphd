@@ -2,7 +2,7 @@
 
 The worker's state directory and run root are real, its launcher is the real one served in this
 process on a Unix socket, and its controller is the real hello admission on a real catalogue behind a
-loopback websocket. Time is the fake clock.
+loopback websocket, one that reissues no launch authority. Time is the fake clock.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links
+from ralphd.dist.controller import assignments, links
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
@@ -51,7 +51,8 @@ class Node:
     """node-a's installation, provisioned, bound and handed the three seeded assignments, and its
     launcher behind a socket that keeps what it was asked."""
 
-    def __init__(self, path: Path, short: Path) -> None:
+    def __init__(self, path: Path, short: Path, *, engine_command: tuple[str, ...] = ("/bin/true",)) -> None:
+        self.engine_command = list(engine_command)
         self.path = path
         self.state = path / "state"
         self.run_root = path / "runs"
@@ -69,7 +70,7 @@ class Node:
 
     def open_launcher(self, run_root: Path) -> Launcher:
         launcher = Launcher(
-            run_root=str(run_root), engine_command=["/bin/true"], launch_timeout=10, clock=FakeClock()
+            run_root=str(run_root), engine_command=self.engine_command, launch_timeout=10, clock=FakeClock()
         )
         launcher.open()
         self.launchers.append(launcher)
@@ -148,13 +149,15 @@ def node(tmp_path):
 class Admitting:
     """The controller's end: the real hello admission, keeping each hello and what it came to."""
 
-    def __init__(self, path: Path, monkeypatch) -> None:
+    def __init__(self, path: Path, monkeypatch, *, seed: bool = True) -> None:
+        """Without `seed` the catalogue is a new one: no node is registered and nothing handed out."""
         database = path / "catalogue.db"
         database.touch()
         store.create_catalogue(database, manifests.CATALOGUE).close()
-        conn = sqlite3.connect(database, isolation_level=None)
-        manifests.seed_catalogue(conn, bindings=["c-1", "c-2"])
-        conn.close()
+        if seed:
+            conn = sqlite3.connect(database, isolation_level=None)
+            manifests.seed_catalogue(conn, bindings=["c-1", "c-2"])
+            conn.close()
         self.conn = store.open_connection(database)
         self.ledger = Ledger(self.conn, die=pytest.fail)
         self.controller = Controller(clock=FakeClock())
@@ -192,6 +195,8 @@ class Admitting:
 
 @pytest.fixture
 def controller(tmp_path, monkeypatch):
+    # it admits and welcomes and hands out nothing: what a start does by itself is what shows
+    monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
     one = Admitting(tmp_path, monkeypatch)
     yield one
     one.conn.close()
