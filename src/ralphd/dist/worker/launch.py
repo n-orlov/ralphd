@@ -27,13 +27,21 @@ Request = Callable[[Mapping[str, Any]], Awaitable[Any]]
 
 class Launches:
     def __init__(
-        self, *, store: WorkerRecords, request: Request, clock: Clock, delay: Callable[[int], float]
+        self,
+        *,
+        store: WorkerRecords,
+        request: Request,
+        clock: Clock,
+        delay: Callable[[int], float],
+        taken: Callable[[], None] = lambda: None,
     ) -> None:
-        """`delay(n)` is the wait before asking again after `n` failed passes in a row."""
+        """`delay(n)` is the wait before asking again after `n` failed passes in a row. `taken` is
+        told of each start the launcher takes."""
         self.store = store
         self.request = request
         self.clock = clock
         self.delay = delay
+        self.taken = taken
         self._authority: set[str] = set()  # assignment ids, this process's alone
         self._taken: set[str] = set()  # those the launcher answered since they were granted
         self._wake = asyncio.Event()
@@ -87,6 +95,7 @@ class Launches:
                 reply = f"the launcher cannot be reached: {exc}"
             if isinstance(reply, dict) and reply.get("ok") is True:
                 self._taken.add(assignment)
+                self.taken()
             else:
                 done = False
                 print(f"worker: start of {assignment} not taken: {reply}", file=sys.stderr, flush=True)

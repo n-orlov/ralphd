@@ -737,6 +737,41 @@ commands logged for it, one `lock` entry per run directory with a held lock and 
 `orphan_command` entry per logged command whose assignment record is missing
 (`orphan_command_entries`).
 
+### Ingesting events
+
+The worker (`ralphd.dist.worker.ingest`) reads an engine's source for each `pending` or `live` record
+whose engine the launcher identifies: `live`, or `exited` even where the worker never read it `live`. A
+`starting` one is waited for. It reads only up to the engine's durable mark (`ingest_within_mark`), so
+bytes past it, a partial last line among them, wait for a later read. It checks that the source is the
+file the mark names, and the one it read first, and recomputes the chained hash from the last buffered
+event up to the mark, which it must equal, before it buffers any of the new lines
+(`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
+restarted worker, or one that trimmed its buffer, goes on from verified state. It looks again every
+second while an engine is starting or live or something cannot be read, and reads an exited engine's
+source once.
+
+A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
+one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
+
+| Case | The worker finds |
+|---|---|
+| `source_missing` | no source |
+| `source_replaced` | a source that is another file than the one read before |
+| `shorter_than_offset` | a source shorter than what is already buffered |
+| `shorter_than_mark` | a source shorter than the mark |
+| `hash_differs` | the last buffered line changed, or lines that do not give the mark's count and chain |
+| `unreadable` | a source or a mark that cannot be read |
+| `partial_after_exit` | a partial last line after the engine's exit |
+| `mark_missing` | no mark |
+| `mark_other_source` | a mark naming another source |
+| `final_mark_differs` | after the exit, verified lines that are not the exit record's final mark |
+
+The entry is sent as an `evidence` frame on the welcomed link, once per link, and every `hello` carries
+it until it is acknowledged. The controller holds the run `history_unavailable`, from the frame or from
+the manifest. A report that names another installation's assignment holds that run `conflicting_copy`,
+one whose run or epoch is not the assignment's holds `execution_mismatch`, and one naming an assignment
+the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
+
 ### The manifest
 
 The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node
@@ -746,7 +781,7 @@ and each unacked evidence entry as its id, kind and body) and the entries. `dige
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
 an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
 entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
-lock entry can have.
+lock entry can have. One of kind `history_unavailable` is a report of unavailable history.
 
 | `entry` | Fields beside it |
 |---|---|
@@ -828,7 +863,9 @@ catalogue as it stood before it, in these steps.
    another catalogue's id, known id or not. Each entry, held by this or not, then goes through the
    compatibility table, by run and assignment. An entry stamped with another catalogue's id is compared
    with this catalogue's assignment of the same id, run and epoch, if there is one.
-7. **Locks without a record, and command entries.** Each lock-only entry and each logged lock observation
+7. **Locks without a record, reports, and command entries.** Each logged `history_unavailable` report
+   holds as "Ingesting events" says, one naming an unknown assignment or a future epoch having stopped
+   the controller at step 4. Each lock-only entry and each logged lock observation
    (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
    these that fits:
 
@@ -870,7 +907,7 @@ and one that proves a stop, ends its own link too. A refusal closes the websocke
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted` alone is handled so far; any other ends the link.
+`accepted` and an `evidence` report of unavailable history are handled so far; any other ends the link.
 
 A link numbers the frames it queues from 1 and sends them in that order, after the welcome. A frame's
 final check against the live catalogue (the assignment, its node's installation, its verdict, a hold, the
@@ -1012,6 +1049,14 @@ Each ends the hello's link before any welcome.
 | 13 | a watermark beyond what is committed | `watermark_ahead` |
 | 14 | a command binding, an orphan entry's included, unknown or different | `unknown_binding` |
 | 15 | another catalogue id | `catalogue_mismatch` |
+
+### Holds a worker's report raises
+
+Each leaves the run without a verdict or a further position, and other runs proceed.
+
+| Row | Evidence | Hold cause |
+|---|---|---|
+| 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
 
 ## Known limits (F.3)
 

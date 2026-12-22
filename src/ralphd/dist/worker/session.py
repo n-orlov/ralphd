@@ -12,7 +12,8 @@ recorded is `Unacceptable`: it changes no record and ends the link.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 
 from ralphd.dist.protocol import codec, frames, manifest, seam
 from ralphd.dist.protocol.durable import UnreadableRecord
@@ -43,6 +44,7 @@ class Session:
         self._link: tuple[int, int] | None = None  # link id and attempt, of the welcome
         self._catalogue: str | None = None  # the welcome's
         self._number = 0  # of the last numbered frame sent
+        self._reported: set[int] = set()  # the evidence entries sent on this link
 
     async def handle(self, message: str) -> None:
         try:
@@ -59,6 +61,21 @@ class Session:
         except (codec.CodecError, frames.FrameRefusal, RecordConflict, ScanFailed, UnreadableRecord) as exc:
             # an unreadable record is left as it is: the next scan meets it and fails
             raise Unacceptable(str(exc)) from None
+
+    async def report(self, entry: Mapping[str, Any]) -> None:
+        """Send one logged evidence entry on this link, once; nothing before the welcome."""
+        if self._link is None or entry["id"] in self._reported:
+            return
+        self._reported.add(entry["id"])
+        await self._send_numbered("evidence", **{name: entry[name] for name in ("id", "kind", "body")})
+
+    async def _send_numbered(self, frame_type: str, **fields: Any) -> None:
+        """The next numbered frame of this welcomed link; its number is taken as it is handed over."""
+        assert self._link is not None
+        link, attempt = self._link
+        self._number += 1
+        message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
+        await self.send(message.decode("utf-8"))
 
     async def _welcome(self, frame: frames.Frame) -> None:
         if self._link is not None:
@@ -81,14 +98,5 @@ class Session:
         if manifest.record_digest(frame["payload"].encode("utf-8"), frame["sha256"]) != frame["sha256"]:
             raise Unacceptable(f"the payload of assignment {frame['assignment']} does not match its digest")
         await self.store.accept(frame.fields)
-        link, attempt = self._link
-        self._number += 1
-        accepted = frames.encode_frame(
-            "accepted",
-            link=link,
-            attempt=attempt,
-            number=self._number,
-            **{name: frame[name] for name in ("run", "epoch", "assignment")},
-        )
-        await self.send(accepted.decode("utf-8"))
+        await self._send_numbered("accepted", **{name: frame[name] for name in ("run", "epoch", "assignment")})
         self.launches.grant(frame["assignment"])

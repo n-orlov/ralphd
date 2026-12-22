@@ -98,7 +98,8 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome, followed by the launch
     resends it calls for and by whatever queued work the node can take. Of the worker's frames
-    ``accepted`` alone is handled: any other ends the link.
+    ``accepted`` and an ``evidence`` report of unavailable history are handled
+    (``assignments.handles``): any other ends the link.
     """
     try:
         message = await connection.recv()
@@ -128,7 +129,7 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
         while True:
             message = await transport.recv_text(connection)
             classified = assignments.receive_frame(controller, ledger, node, installation, message)
-            if classified.ends_link or (classified.frame is not None and classified.frame.type != "accepted"):
+            if classified.ends_link or (classified.frame is not None and not assignments.handles(classified.frame)):
                 break  # a stale frame is dropped, its contents unread
         transport.abort(connection)
     except ConnectionClosedOK:

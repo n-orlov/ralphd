@@ -38,7 +38,13 @@ from ralphd.dist.controller.manifest_entries import judge_entries, welcome_posit
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, stop_causes, stop_writes
 from ralphd.dist.protocol import codec, equality, frames, seam
 from ralphd.dist.protocol.causes import STOP_CAUSES
-from ralphd.dist.protocol.manifest import COMPLETE_STATES, decode_manifest, digest_verifies, entry_commands
+from ralphd.dist.protocol.manifest import (
+    COMPLETE_STATES,
+    HISTORY_KIND,
+    decode_manifest,
+    digest_verifies,
+    entry_commands,
+)
 
 # unreadable: the connection ends. refused, dropped: nothing changes, the live link is kept.
 # withdrawn, stopped, admitted: the hello supersedes the node's live link.
@@ -204,6 +210,16 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
             )
             if row is None or not equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True))):
                 stop("unknown_binding", command=command["command"], binding=binding)
+    for logged in manifest["evidence"]:  # a report of unavailable history names an assignment too
+        if logged["kind"] == HISTORY_KIND and manifest["catalogue"] == ours:
+            body = logged["body"]
+            known = _assignment(view, body["assignment"])
+            if (
+                known is None
+                or body["epoch"] > highest_epoch(view, known["run"])
+                or 0 < highest_epoch(view, body["run"]) < body["epoch"]
+            ):
+                stop("unknown_assignment", assignment=body["assignment"], run=body["run"], epoch=body["epoch"])
     return found
 
 

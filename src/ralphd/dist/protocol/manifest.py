@@ -117,6 +117,10 @@ _EVIDENCE: dict[str, Field] = {"id": POS, "kind": STR, "body": ANY}
 # the evidence kind of a logged lock reading (P.6): its body names the run dir and what was read
 OBSERVATION_KIND = "lock_observation"
 _OBSERVATION: dict[str, Field] = {"run": STR, "lock": LOCK}
+# the evidence kind of an unavailable history (P.10), the hold cause it raises: its body names the
+# assignment and the case the worker met
+HISTORY_KIND = "history_unavailable"
+_HISTORY: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR, "case": STR}
 _WATERMARK: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT}
 
 
@@ -139,6 +143,11 @@ def decode_entry(value: Any) -> dict[str, Any]:
     return entry
 
 
+def decode_history(body: Any) -> dict[str, Any]:
+    """The body of a `HISTORY_KIND` evidence entry, a manifest's or an `evidence` frame's."""
+    return object_of(_HISTORY).check(body)
+
+
 def _evidence(value: Any) -> dict[str, Any]:
     logged = object_of(_EVIDENCE).check(value)
     if logged["kind"] == OBSERVATION_KIND:
@@ -146,6 +155,8 @@ def _evidence(value: Any) -> dict[str, Any]:
         if body["lock"]["reading"] not in UNRECORDED_LOCKS:
             raise CodecError("lock_holder", f"an observation cannot read {body['lock']['reading']!r}")
         logged = {**logged, "body": body}
+    elif logged["kind"] == HISTORY_KIND:
+        logged = {**logged, "body": decode_history(logged["body"])}
     return logged
 
 

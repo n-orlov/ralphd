@@ -7,7 +7,8 @@
    `conflicting_copy`, and so does an entry stamped with another catalogue's id. Then each assignment
    entry, whoever's it is, goes through P.8's table (``ralphd.dist.controller.compat``), by run and
    assignment.
-7. **lock-only entries and logged lock observations**, and what the command entries say of
+7. **lock-only entries and logged lock observations**, logged reports of unavailable history
+   (`history_holds`), and what the command entries say of
    themselves: an orphan of a known binding, an unreadable entry.
 8. **missing records**: an accepted, unsettled assignment of the reporting installation
    [``missing_check_own_only``] with no entry.
@@ -32,7 +33,12 @@ from ralphd.dist.controller import compat
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
 from ralphd.dist.protocol import codec, equality, frames, seam
-from ralphd.dist.protocol.manifest import COMPLETE_STATES, OBSERVATION_KIND, entry_commands
+from ralphd.dist.protocol.manifest import (
+    COMPLETE_STATES,
+    HISTORY_KIND,
+    OBSERVATION_KIND,
+    entry_commands,
+)
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,22 @@ def _position(view: View, run: str, epoch: int) -> int:
 def _committed_tuple(view: View, assignment: str, table: str) -> Mapping[str, Any] | None:
     row = view.one(f"SELECT tuple_json FROM {table} WHERE assignment_id = ?", (assignment,))  # noqa: S608
     return None if row is None else codec.decode_canonical(row[0].encode("utf-8"))
+
+
+def history_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
+    """What a report of unavailable history (P.10), decoded, holds: its assignment's run
+    `history_unavailable`, unless the report does not fit the assignment. One naming an assignment
+    the catalogue lacks is stop evidence, judged apart."""
+    known = _assignment(view, body["assignment"])
+    if known is None:
+        return []
+    cause = "history_unavailable"
+    if known.installation != installation and seam.enabled("owned_by_reporter"):
+        cause = "conflicting_copy"
+    elif (known.run, known.epoch) != (body["run"], body["epoch"]):
+        cause = "execution_mismatch"
+    evidence = {"node": node, "assignment": body["assignment"], "case": body["case"]}
+    return [HoldCause(known.run, cause, evidence, installation)]
 
 
 class _Entries:
@@ -199,6 +221,11 @@ class _Entries:
         for logged in self.manifest["evidence"]:
             if logged["kind"] == OBSERVATION_KIND:
                 self.judge_holder(logged["body"]["run"], logged["body"]["lock"])
+
+    def judge_history(self) -> None:
+        for logged in self.manifest["evidence"]:
+            if logged["kind"] == HISTORY_KIND:
+                self.found += history_holds(self.view, self.manifest["name"], self.installation, logged["body"])
 
     def judge_commands(self) -> None:
         for entry in self.manifest["entries"]:
@@ -336,6 +363,7 @@ def judge_entries(view: View, manifest: Mapping[str, Any], conflicts: list[HoldC
     entries.judge_records()
     entries.judge_owners()
     entries.judge_locks()
+    entries.judge_history()
     entries.judge_commands()
     entries.judge_missing()
     entries.judge_own_causes()

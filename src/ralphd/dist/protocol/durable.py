@@ -106,6 +106,17 @@ class Filesystem:
                 raise UnreadableRecord(path, "not_a_file")
             return handle.read()
 
+    def read_from(self, path: str, offset: int) -> tuple[os.stat_result, bytes]:
+        """The status of the regular file at `path` and its bytes from `offset` on, both of the one
+        file opened; `OSError` or `UnreadableRecord` otherwise."""
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb", closefd=True) as handle:
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
+                raise UnreadableRecord(path, "not_a_file")
+            handle.seek(offset)
+            return status, handle.read()
+
 
 REAL = Filesystem()
 

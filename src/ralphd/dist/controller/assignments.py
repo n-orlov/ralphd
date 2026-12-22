@@ -18,7 +18,8 @@ ledger lock, with no commit between [``send_revalidates``].
 
 `receive_frame` classifies a worker's frame. A frame of any type that names an assignment the
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
-An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``.
+An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. An ``evidence`` frame
+reporting an unavailable history holds its run.
 """
 
 from __future__ import annotations
@@ -30,8 +31,9 @@ from typing import Any
 from ralphd.dist.controller import classification
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
+from ralphd.dist.controller.manifest_entries import history_holds
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, held_causes, stop_causes
-from ralphd.dist.protocol import frames, seam
+from ralphd.dist.protocol import codec, frames, manifest, seam
 
 ASSIGNMENT = "assignment"
 RESEND = "resend"
@@ -203,6 +205,21 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
 # ---- a worker's frames ----------------------------------------------------------------------------
 
 
+def _history(frame: frames.Frame) -> dict[str, Any] | None:
+    """The report of unavailable history an `evidence` frame carries, ``None`` when it carries none."""
+    if frame.type != "evidence" or frame["kind"] != manifest.HISTORY_KIND:
+        return None
+    try:
+        return manifest.decode_history(frame["body"])
+    except codec.CodecError:
+        return None
+
+
+def handles(frame: frames.Frame) -> bool:
+    """Whether a worker's frame is one this controller acts on; any other ends its link."""
+    return frame.type == "accepted" or _history(frame) is not None
+
+
 def highest_epoch(view: View, run: str) -> int:
     """The latest epoch the catalogue issued for `run`, 0 when it issued none."""
     [highest] = view.one("SELECT MAX(epoch) FROM assignments WHERE run_id = ?", (run,))
@@ -213,10 +230,11 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
     """What a frame of any type names that this catalogue never issued: an assignment it lacks, or an
     epoch past the latest of the assignment's run or of the run the frame names. None when the
     catalogue knows it all, or the frame names no epoch."""
-    named = frame.fields.get("tuple", frame.fields)
+    named = _history(frame) or frame.fields.get("tuple", frame.fields)
     if "epoch" not in named:
         return None
-    run, epoch, assignment = frame["run"], named["epoch"], named.get("assignment")
+    run = named["run"] if "run" in named else frame["run"]  # a tuple's run is the frame's
+    epoch, assignment = named["epoch"], named.get("assignment")
     evidence = {"frame": frame.type, "run": run, "epoch": epoch, "assignment": assignment}
     highest = highest_epoch(view, run)
     if assignment is None:  # a position query: the run and the epoch are all it names
@@ -232,7 +250,7 @@ def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` alone
-    applies."""
+    applies, and a report of unavailable history holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -245,6 +263,9 @@ def receive_frame(
         return [StopCause("unknown_assignment", {"node": node, "installation": installation, **named})]
 
     def holds(view: View, frame: frames.Frame) -> list[HoldCause]:
+        history = _history(frame)
+        if history is not None:
+            return history_holds(view, node, installation, history)
         if frame.type != "accepted":
             return []
         assigned = _row(view, frame["assignment"])

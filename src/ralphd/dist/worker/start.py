@@ -18,7 +18,8 @@ log, the evidence log, the event buffer and the welcome watermarks
 (``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
 
 A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``
-``unfinished``, then dials, scans and says hello (``ralphd.dist.worker.link``). A ``pending`` record
+``unfinished``, then dials, scans and says hello (``ralphd.dist.worker.link``) and ingests its engines'
+events (``ralphd.dist.worker.ingest``). A ``pending`` record
 found at start is only reported: the launcher is asked to start one when the controller's frame gives
 the authority again (``ralphd.dist.worker.launch``).
 """
@@ -37,7 +38,14 @@ from typing import Any
 from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec, engine_records, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
-from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_temporary, read_record
+from ralphd.dist.protocol.durable import (
+    REAL,
+    Filesystem,
+    UnreadableRecord,
+    is_temporary,
+    read_record,
+)
+from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherClient
 from ralphd.dist.worker.link import backoff, stay_linked
@@ -273,21 +281,45 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         identity=installation.identity,
         clock=worker.clock,
     )
+    newest: Session | None = None  # the latest link's
+
+    async def report(entry):
+        if newest is not None:
+            # a link that ended carries nothing: the next hello does
+            with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
+                await newest.report(entry)
+
+    ingestor = Ingestor(
+        store=worker.store,
+        query=launcher.query,
+        report=report,
+        run_root=config["run_root"],
+        clock=worker.clock,
+    )
     launches = Launches(
         store=worker.store,
         request=launcher.request,
         clock=worker.clock,
         delay=backoff(config["backoff_base"], config["backoff_ceiling"]),
+        taken=ingestor.wake,
     )
 
     def session(send):
-        return Session(
+        nonlocal newest
+        newest = linked = Session(
             store=worker.store, launches=launches, send=send, node=config["node"], identity=installation.identity
-        ).handle
+        )
+
+        async def handle(message):
+            await linked.handle(message)
+            ingestor.wake()  # a welcomed link may have reports to carry
+
+        return handle
 
     try:
         async with asyncio.TaskGroup() as running:
             running.create_task(launches.run())
+            running.create_task(ingestor.run())
             running.create_task(stay_linked(scanner, config, session))
     finally:
         await launcher.close()
