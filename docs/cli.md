@@ -5475,6 +5475,67 @@ the run's `steering/` directory. Screenshots of each view are saved to
   building the wheel and listing its contents — no `package.json`/
   `node_modules`/bundler output anywhere in the tree).
 
+## Run callbacks: what wakes one and what it receives
+
+A callback is a command on the client machine that is told when a run needs attention or
+ends. It gets ids, times, and a type and reason from the lists below, never text written by
+a model or a job. A call is a hint: the run's own record is the truth, so look up the rest
+with `ralphctl`.
+
+Each wake-up comes from a line of the run's `events.jsonl`, except the endings that no line
+tells. **An event the table does not name wakes nobody**, and `notification.*` events change
+nothing.
+
+| `type` | `reason` | source | when |
+|---|---|---|---|
+| `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
+| `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected` with `kind` `no_selectable` or `stagnation` | each detection, also when the engine goes on by itself |
+| `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
+| `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
+| `review_rejected` | `final_review`, `peer_gate` | `approach.verdict_recorded` with `verdict: "rejected"`, by `channel` (`review`, `verdictGate`) | each such event |
+| `review_rejected` | `phase_review`, `phase_peer_gate` | `phase_gate.rejected`, by `judge` (`review`, `verdict_gate`) | each such event; a phase rejection that parks the run instead is `input_needed` |
+| `review_rejected` | `mid_plan_review` | `approach.mid_plan_review_cure` | each such event, whatever its `admitted` says |
+| `budget_near` | `iterations`, `deadline` | `budget.warning` | each such event |
+| `budget_near` | `spend` | `spend.warning` | each such event |
+| `run_ended` | `succeeded`, `failed`, `aborted`, `exhausted` | `state` with that value | the ending of a launch |
+| `run_ended` | `container_died`, `stopped` | no event | the ending of a launch whose container is gone |
+
+- **The reason of a park:** for kind `findings`, its `trigger`: `incurable`,
+  `reviewer_escalation`, `last_cure_pass`, and `cure_rounds_spent` as `cure_ceiling`. For
+  the other kinds: `secret`, `petition_hold`, `verified_unchanged`, and for `dead_end` its
+  `deadEndKind`: `unreachable` as `unreachable_tasks`, `no_selectable` as
+  `no_selectable_tasks`, `stagnation`, `validation_exhausted`.
+- **`other`** is the reason when an event meets its row but its value for the reason is not
+  listed. The value itself is never delivered. A `state` or `dead_end.detected` event with a
+  value the table does not name meets no row.
+- A **launch** is one job container of a run: `start` makes the first, each `resume`
+  another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
+  resumable with a top-up; it is an ending because the container ends.
+- One situation can give two wake-ups, for example a rejection and the park that follows.
+
+A callback reads one line of UTF-8 JSON on stdin, then end of file:
+
+```json
+{"id": "call-…", "time": "2026-01-02T03:04:05Z", "events": [
+  {"id": "ev-…", "run": "my-run", "time": "2026-01-02T03:03:20Z", "type": "task_failed", "task": "020"},
+  {"id": "ev-…", "run": "my-run", "time": "2026-01-02T03:03:58Z", "type": "input_needed", "reason": "cure_ceiling"}]}
+```
+
+| field | meaning |
+|---|---|
+| `id` | the call's id |
+| `time` | the call's time, UTC |
+| `events` | the wake-ups; each run's stay in the order of its record |
+| `events[].id` | `ev-` plus 24 hexadecimal characters; the same whenever the event is delivered again, and different for one run id in two state directories |
+| `events[].run` | the run id |
+| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future, the time at which it was first read |
+| `events[].type` | from the table |
+| `events[].reason` | from the table, where it gives one |
+| `events[].task` | the failed task's id, only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`; else find it with `ralphctl tasks` |
+| `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
+
+The record is written inside the job, so nothing in it is copied unchecked.
+
 ## Notes for AI agents driving ralphctl
 
 - Always pass `--json`; parse stdout only.

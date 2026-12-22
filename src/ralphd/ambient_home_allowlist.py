@@ -48,6 +48,14 @@ AMBIENT_HOME_ALLOWLIST: list[dict[str, str]] = [
                    "where the user's own registrations live."),
     },
     {
+        "path": "cli/callbacks_reader.py",
+        "line": "168",
+        "code": "if run.state_dir == os.path.realpath(Path.home() / \".ralphd\"):",
+        "reason": ("A callback's JSON names a run's state directory only when it is "
+                   "not the default `~/.ralphd` of the operator's own account, so "
+                   "the default has to be that account's home."),
+    },
+    {
         "path": "cli/main.py",
         # Task 028 (#157, requirement D.4) added the `est` column's
         # `task_progress_budget_estimate` import above this read, shifting

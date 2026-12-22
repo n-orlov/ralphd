@@ -1,0 +1,451 @@
+"""Reading a run's record for its callbacks: the wake-ups after a position,
+and whether the latest launch has ended. `read_run` is the whole interface.
+
+**The wake-ups.** Each is one line of `events.jsonl` that the table below
+names, or the ending of a launch. The record is written inside the job, so
+nothing from it is handed on unchecked: types and reasons come from the fixed
+lists here, a task id must match `_TASK_ID`, and a time must parse and not lie
+in the future.
+
+**The position** is the byte offset after the last complete line covered, the
+SHA-256 of that line and of the record's first line, and the number of launch
+endings covered. When the line before the offset is no longer that line, the
+record was cut or rewritten and is read again from the start position; when the
+first line differs, or the run directory is gone, the run was deleted.
+
+**Launches** are passed in, in order, as the run file lists them: `id`,
+`offset` and, for an ending the record does not hold, `ending` (`reason`,
+`time`). A launch covers the record from its offset up to the next one's.
+"""
+
+from __future__ import annotations
+
+import bisect
+import contextlib
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Iterator, MutableMapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from .callbacks_store import Run
+
+# a longer line is skipped; a longer host.json or termination marker is missing
+MAX_BYTES = 1024 * 1024
+_CHUNK = 64 * 1024
+_TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
+# the values of a `state` event that end a launch
+_RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
+# and the two that only a resume or docker can tell
+ENDING_REASONS = (*_RECORD_ENDINGS, "container_died", "stopped")
+
+# -- the table ----------------------------------------------------------------
+
+# the reason of a park: by `trigger` for findings, by `deadEndKind` for a dead
+# end, else by `kind`
+_FINDINGS_PARKS = {"incurable": "incurable",
+                   "reviewer_escalation": "reviewer_escalation",
+                   "last_cure_pass": "last_cure_pass",
+                   "cure_rounds_spent": "cure_ceiling"}
+_DEAD_END_PARKS = {"unreachable": "unreachable_tasks",
+                   "no_selectable": "no_selectable_tasks",
+                   "stagnation": "stagnation",
+                   "validation_exhausted": "validation_exhausted"}
+_OTHER_PARKS = {kind: kind for kind in ("secret", "petition_hold",
+                                        "verified_unchanged")}
+_DEAD_ENDS = {"stagnation": "stagnation",
+              "no_selectable": "no_selectable_tasks"}
+_VERDICT_CHANNELS = {"review": "final_review", "verdictGate": "peer_gate"}
+_PHASE_JUDGES = {"review": "phase_review", "verdict_gate": "phase_peer_gate"}
+_BUDGETS = {"iterations": "iterations", "deadline": "deadline"}
+
+
+def _listed(reasons: dict[str, str], value: Any) -> str:
+    """The reason for `value`, or `other`: the value itself is never handed on."""
+    return reasons.get(value, "other") if isinstance(value, str) else "other"
+
+
+def _park_reason(event: dict) -> str:
+    kind = event.get("kind")
+    if kind == "findings":
+        return _listed(_FINDINGS_PARKS, event.get("trigger"))
+    if kind == "dead_end":
+        return _listed(_DEAD_END_PARKS, event.get("deadEndKind"))
+    return _listed(_OTHER_PARKS, kind)
+
+
+def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
+    """`(type, reason, task)` of the table's row the event meets, or None. The
+    `state` rows are the endings of launches and are not here."""
+    match event["type"]:
+        case "input.parked" if event.get("timeoutAtPark") is not True:
+            return "input_needed", _park_reason(event), None
+        case "dead_end.detected":
+            kind = event.get("kind")
+            if isinstance(kind, str) and kind in _DEAD_ENDS:
+                return "input_needed", _DEAD_ENDS[kind], None
+        case "task" if event.get("newStatus") == "failed":
+            task = event.get("taskId")
+            if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):
+                task = None
+            return "task_failed", None, task
+        case "plan_review.rejected":
+            return "plan_rejected", "peer_plan_review", None
+        case "approach.verdict_recorded" if event.get("verdict") == "rejected":
+            return ("review_rejected",
+                    _listed(_VERDICT_CHANNELS, event.get("channel")), None)
+        case "phase_gate.rejected":
+            return ("review_rejected",
+                    _listed(_PHASE_JUDGES, event.get("judge")), None)
+        case "approach.mid_plan_review_cure":
+            return "review_rejected", "mid_plan_review", None
+        case "budget.warning":
+            return "budget_near", _listed(_BUDGETS, event.get("budget")), None
+        case "spend.warning":
+            return "budget_near", "spend", None
+    return None
+
+
+# -- what is handed out -------------------------------------------------------
+
+@dataclass(frozen=True)
+class Position:
+    offset: int = 0
+    line: str | None = None   # SHA-256 of the line before `offset`
+    first: str | None = None  # SHA-256 of the record's first line
+    endings: int = 0          # how many launches' endings are covered
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_json(cls, record: dict[str, Any]) -> Position:
+        return cls(record["offset"], record["line"], record["first"],
+                   record["endings"])
+
+
+@dataclass(frozen=True)
+class Wakeup:
+    id: str
+    time: str
+    type: str
+    reason: str | None = None
+    task: str | None = None
+
+
+@dataclass(frozen=True)
+class Reading:
+    events: list[Wakeup]     # after the position, in the record's order
+    position: Position       # covers them all
+    latest_ended: bool       # the latest launch has its ending
+    size: int = 0            # of the record, in bytes
+    skipped: int = 0         # bad lines after the position
+    deleted: bool = False    # the run is gone, or its id is used again
+
+
+def event_object(run: Run, wakeup: Wakeup) -> dict[str, str]:
+    """The wake-up as a call's JSON holds it."""
+    event = {"id": wakeup.id, "run": run.run_id, "time": wakeup.time,
+             "type": wakeup.type}
+    if wakeup.reason is not None:
+        event["reason"] = wakeup.reason
+    if wakeup.task is not None:
+        event["task"] = wakeup.task
+    state_dir = state_dir_field(run)
+    if state_dir is not None:
+        event["stateDir"] = state_dir
+    return event
+
+
+def state_dir_field(run: Run) -> str | None:
+    """The `stateDir` of a run's entries: None for the default state directory,
+    else its path, as text that can always be encoded."""
+    if run.state_dir == os.path.realpath(Path.home() / ".ralphd"):
+        return None
+    return os.fsencode(run.state_dir).decode("utf-8", "replace")
+
+
+# -- the files of a run directory ---------------------------------------------
+
+@contextlib.contextmanager
+def _open_regular(path: Path) -> Iterator[BinaryIO | None]:
+    """`path` opened for reading if it is a regular file and no symlink, else
+    None: the job can write there, and could point anywhere."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        yield None
+        return
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        yield None
+        return
+    with os.fdopen(fd, "rb") as handle:
+        yield handle
+
+
+def read_document(path: Path) -> dict[str, Any] | None:
+    """`host.json` or `operator-termination.json`: the JSON object, or None for
+    one that counts as missing or holds none."""
+    with _open_regular(path) as handle:
+        if handle is None:
+            return None
+        data = handle.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        return None
+    try:
+        document = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _lines(handle: BinaryIO, offset: int) -> Iterator[tuple[int, int, str, bytes | None]]:
+    """`(start, end, SHA-256, bytes)` of each complete line from `offset`, the
+    bytes without the newline and None for a line over the limit. A half line
+    at the end is left for the next look."""
+    handle.seek(offset)
+    while True:
+        chunk = handle.readline(MAX_BYTES + 2)
+        whole = chunk.endswith(b"\n")
+        if not whole and len(chunk) < MAX_BYTES + 2:
+            return
+        body = chunk.removesuffix(b"\n")
+        digest = hashlib.sha256(body)
+        length = len(chunk)
+        while not chunk.endswith(b"\n"):
+            chunk = handle.readline(_CHUNK)
+            if not chunk:
+                return
+            digest.update(chunk.removesuffix(b"\n"))
+            length += len(chunk)
+        content = body if whole and len(body) <= MAX_BYTES else None
+        yield offset, offset + length, digest.hexdigest(), content
+        offset += length
+
+
+def _line_before(handle: BinaryIO, offset: int, size: int) -> str | None:
+    """SHA-256 of the line that ends at `offset`, or None if none does."""
+    if not 0 < offset <= size:
+        return None
+    handle.seek(offset - 1)
+    if handle.read(1) != b"\n":
+        return None
+    start, at = 0, offset - 1
+    while at > 0:
+        step = min(_CHUNK, at)
+        handle.seek(at - step)
+        found = handle.read(step).rfind(b"\n")
+        if found >= 0:
+            start = at - step + found + 1
+            break
+        at -= step
+    digest = hashlib.sha256()
+    handle.seek(start)
+    left = offset - 1 - start
+    while left > 0:
+        data = handle.read(min(_CHUNK, left))
+        if not data:
+            return None
+        digest.update(data)
+        left -= len(data)
+    return digest.hexdigest()
+
+
+def _event(content: bytes | None) -> dict | None:
+    """The line's event, or None for a line that is skipped."""
+    if content is None:
+        return None
+    try:
+        event = json.loads(content)
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(event, dict) or type(event.get("id")) is not int
+            or event["id"] < 1 or not isinstance(event.get("type"), str)):
+        return None
+    return event
+
+
+# -- reading ------------------------------------------------------------------
+
+def _event_id(run: Run, source: bytes, data: bytes) -> str:
+    digest = hashlib.sha256()
+    for part in (os.fsencode(run.state_dir), os.fsencode(run.run_id), source):
+        digest.update(part + b"\0")
+    digest.update(data)
+    return f"ev-{digest.hexdigest()[:24]}"
+
+
+def _checked_time(value: Any, now: datetime) -> str | None:
+    """`value` as `2026-01-02T03:04:05Z`, if it is a time with a zone that is
+    not in the future."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+        if at.tzinfo is None:
+            return None
+        at = at.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    return None if at > now else _format_time(at)
+
+
+def _format_time(at: datetime) -> str:
+    return at.astimezone(UTC).replace(tzinfo=None, microsecond=0).isoformat() + "Z"
+
+
+class _Endings:
+    """The one ending of each launch whose ending is not yet covered."""
+
+    def __init__(self, run: Run, launches: Sequence[dict], covered: int) -> None:
+        self.run = run
+        self.launches = launches
+        self.offsets = [launch["offset"] for launch in launches]
+        self.covered = covered
+        self.count = covered
+        self.seen: set[int] = set()
+        # endings the run file holds win over any line, and follow all the
+        # other events of their launch
+        self.stored = [(i, launches[i]["ending"])
+                       for i in range(covered, len(launches))
+                       if launches[i].get("ending")]
+        self.seen.update(i for i, _ in self.stored)
+
+    def scan_from(self, offset: int) -> int:
+        """Where reading starts: an ending not yet covered can lie before the
+        position, as for a run that had ended when it was registered."""
+        if self.covered < len(self.launches):
+            return max(0, min(offset, self.offsets[self.covered]))
+        return offset
+
+    def of_line(self, start: int) -> int | None:
+        """The launch an ending line at `start` ends, if it is the first one."""
+        index = bisect.bisect_right(self.offsets, start) - 1
+        if index < self.covered or index in self.seen:
+            return None
+        self.seen.add(index)
+        return index
+
+    def cover(self, index: int) -> str:
+        """Count the launch's ending as handed out and give its event id."""
+        self.count = max(self.count, index + 1)
+        launch = str(self.launches[index]["id"]).encode()
+        return _event_id(self.run, b"launch", launch)
+
+    def stored_before(self, start: int | None) -> Iterator[tuple[int, dict]]:
+        """The stored endings of the launches over before a line at `start`;
+        with None, all that are left."""
+        while self.stored:
+            index = self.stored[0][0]
+            if start is not None and (index + 1 >= len(self.offsets)
+                                      or start < self.offsets[index + 1]):
+                return
+            yield self.stored.pop(0)
+
+    @property
+    def latest_ended(self) -> bool:
+        latest = len(self.launches) - 1
+        return latest >= 0 and (latest < self.covered or latest in self.seen)
+
+
+def _gone(directory: Path) -> bool:
+    """Whether the run directory is certainly not there any more."""
+    try:
+        return not stat.S_ISDIR(os.stat(directory).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
+             start: Position | None = None, now: datetime | None = None,
+             first_seen: MutableMapping[str, str] | None = None) -> Reading:
+    """The wake-ups of `run` after `position` and the state of its latest
+    launch.
+
+    `start` is the registration's start position, read from again when the
+    record was cut. `first_seen` keeps, by event id, the time given to a line
+    without a usable one, so pass the same mapping at every look."""
+    now = datetime.now(UTC) if now is None else now
+    first_seen = {} if first_seen is None else first_seen
+    directory = Path(run.state_dir) / "runs" / run.run_id
+    if _gone(directory):
+        return Reading([], position, False, deleted=True)
+    with _open_regular(directory / "events.jsonl") as handle:
+        size = 0 if handle is None else os.fstat(handle.fileno()).st_size
+        first = None
+        if handle is not None:
+            first = next((line[2] for line in _lines(handle, 0)), None)
+        if first is not None and position.first not in (None, first):
+            return Reading([], position, False, size=size, deleted=True)
+        if (first is not None and position.offset
+                and _line_before(handle, position.offset, size) != position.line):
+            position = _rewound(handle, size, start, first)
+        return _read(run, handle, size, first, position, launches, now, first_seen)
+
+
+def _rewound(handle: BinaryIO, size: int, start: Position | None, first: str) -> Position:
+    """The start position if the record still holds it, else the beginning."""
+    if start is None:
+        return Position(first=first)
+    if start.offset and _line_before(handle, start.offset, size) != start.line:
+        return Position(first=first, endings=start.endings)
+    return Position(start.offset, start.line, first, start.endings)
+
+
+def _read(run: Run, handle: BinaryIO | None, size: int, first: str | None,
+          position: Position, launches: Sequence[dict], now: datetime,
+          first_seen: MutableMapping[str, str]) -> Reading:
+    endings = _Endings(run, launches, position.endings)
+    events: list[Wakeup] = []
+    offset, last, skipped = position.offset, position.line, 0
+
+    def timed(event_id: str, value: Any) -> str:
+        return (_checked_time(value, now)
+                or first_seen.setdefault(event_id, _format_time(now)))
+
+    def add_stored(before: int | None) -> None:
+        for index, ending in endings.stored_before(before):
+            reason = ending.get("reason")
+            add_ending(index, reason if reason in ENDING_REASONS else "other",
+                       ending.get("time"))
+
+    def add_ending(index: int, reason: str, value: Any) -> None:
+        event_id = endings.cover(index)
+        events.append(Wakeup(event_id, timed(event_id, value), "run_ended", reason))
+
+    lines = () if handle is None else _lines(handle, endings.scan_from(position.offset))
+    for begin, end, digest, content in lines:
+        new = begin >= position.offset
+        if new:
+            offset, last = end, digest
+        elif content is None or b'"state"' not in content:
+            continue  # covered before: only an ending can still be due
+        add_stored(begin)
+        event = _event(content)
+        if event is None:
+            skipped += new
+            continue
+        if event["type"] == "state":
+            state = event.get("state")
+            if state in _RECORD_ENDINGS:
+                index = endings.of_line(begin)
+                if index is not None:
+                    add_ending(index, state, event.get("ts"))
+        elif new:
+            row = _wakeup_of(event)
+            if row is not None:
+                event_id = _event_id(run, b"line", content)
+                kind, reason, task = row
+                events.append(Wakeup(event_id, timed(event_id, event.get("ts")),
+                                     kind, reason, task))
+    add_stored(None)
+    after = Position(offset, last, first or position.first, endings.count)
+    return Reading(events, after, endings.latest_ended, size=size, skipped=skipped)
