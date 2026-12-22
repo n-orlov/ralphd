@@ -1,6 +1,10 @@
 """D.3's stop rows: each stop raised by its evidence, through the real worker, with what it leaves
 unchanged.
 
+Rows 11, 12 and 15: a generation above the catalogue's, an assignment it never made so, and another
+catalogue's id. A frame altered on its way to the worker leaves the real worker holding what this
+catalogue never gave it, and its next hello reports that.
+
 Row 14: a command binding the catalogue lacks or has differently. The controller's `command` frame is
 altered on its way to the worker, which logs what it was given, or the worker's `result` on its way
 back.
@@ -21,7 +25,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import links
-from ralphd.dist.protocol import codec, manifest
+from ralphd.dist.protocol import codec, equality, manifest
 from ralphd.dist.worker.records import WorkerRecords
 from tests.component.distributed.test_dist_links import (
     Answering,
@@ -52,13 +56,119 @@ def catalogue(wire: Wire) -> list:
     return [wire.rows(sql) for sql in CATALOGUE]
 
 
-async def dial(wire: Wire) -> tuple[str, Connection]:
-    """The worker's next hello, delivered: what became of it, and its connection."""
+async def dial(wire: Wire, hello: str | None = None) -> tuple[str, Connection]:
+    """The worker's `hello`, or its next one, delivered: what became of it, and its connection."""
     connection = Connection()
-    admission, link = links.accept_hello(wire.controller, wire.ledger, await wire.hello(), connection)
+    hello = await wire.hello() if hello is None else hello
+    admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
     if link is not None:
         await links.admit(wire.controller, wire.ledger, admission, link, connection)
     return admission.reason or admission.outcome, connection
+
+
+async def stops(wire: Wire, hello: str, cause: str) -> dict:
+    """Deliver `hello`: it commits the stop with `cause` alone, before any welcome and with nothing
+    else changed, and the next hello is refused. The stop's evidence of `cause`."""
+    assert wire.rows("SELECT * FROM stop") == []
+    before = catalogue(wire)
+
+    _, connection = await dial(wire, hello)
+
+    [(causes, evidence)] = wire.rows("SELECT cause, evidence FROM stop")
+    assert causes == cause
+    assert connection.sent == [] and not wire.linked  # no welcome
+    assert catalogue(wire) == before
+
+    refused, connection = await dial(wire)
+
+    assert refused == "stopped" and connection.sent == [] and not wire.linked
+    assert catalogue(wire) == before
+    return codec.decode(evidence)[cause]
+
+
+async def given(wire: Wire, altered: dict[str, dict]) -> dict[str, dict]:
+    """A link whose frames reach the worker with the fields `altered` names for their type changed,
+    and whatever the worker sends back is lost. The frames as the worker was given them."""
+    await wire.connect()
+    frames = {}
+    for message in wire.take_down():
+        message = changed(message, **altered.get(decoded(message)["type"], {}))
+        await wire.give_down(message)
+        frames[decoded(message)["type"]] = decoded(message)
+    wire.take_up()
+    return frames
+
+
+async def test_stop_on_generation_ahead(wire) -> None:
+    await wire.submit("run-1")
+    ahead = wire.ledger.read(lambda view: view.generation) + 1000
+    await given(wire, {"welcome": {"generation": ahead}})
+    hello = await wire.hello()
+    report = decoded(hello)
+    assert report["generation"] == ahead > wire.ledger.read(lambda view: view.generation)
+    assert [entry["entry"] for entry in report["entries"]] == ["assignment"]  # ordinary, not applied
+
+    recorded = await stops(wire, hello, "gen_ahead")
+
+    assert recorded["generation"] == ahead > recorded["committed"]
+    assert wire.rows("SELECT delivery FROM assignments") == [("sent",)]
+
+
+OTHER_PAYLOAD = '{"events":9}'  # a payload no client submitted
+
+# what of the `assignment` frame is altered on its way down, and the field of the worker's entry
+# that then differs from the catalogue's assignment
+UNKNOWN_ASSIGNMENTS = {
+    "unknown": ({"assignment": "as-9"}, "assignment"),
+    "different": (
+        {"payload": OTHER_PAYLOAD, "sha256": manifest.record_digest(OTHER_PAYLOAD.encode(), "")},
+        "sha256",
+    ),
+    "future_epoch": ({"epoch": 2}, "epoch"),
+}
+
+
+def differences(wire: Wire, entry: dict) -> list[str]:
+    """The names under which the worker's entry and the catalogue's one assignment differ."""
+    [row] = wire.rows(
+        "SELECT assignment_id, run_id, job_id, epoch, node, installation, catalogue_id, issue_generation,"
+        " payload_sha256 FROM assignments"
+    )
+    held = dict(zip(equality.ASSIGNMENT_FIELDS, row, strict=True))
+    return [name for name in equality.ASSIGNMENT_FIELDS if entry[name] != held[name]]
+
+
+@pytest.mark.parametrize("name", UNKNOWN_ASSIGNMENTS)
+async def test_stop_on_unknown_assignment(wire, name: str) -> None:
+    altered, field = UNKNOWN_ASSIGNMENTS[name]
+    await wire.submit("run-1")
+    await given(wire, {"assignment": altered})
+    hello = await wire.hello()
+    [entry] = decoded(hello)["entries"]
+    assert entry[field] == altered[field]
+    assert differences(wire, entry) == [field]
+
+    recorded = await stops(wire, hello, "unknown_assignment")
+
+    assert [recorded[one] for one in ("assignment", "run", "epoch")] == [
+        entry[one] for one in ("assignment", "run", "epoch")
+    ]
+
+
+async def test_stop_on_catalogue_mismatch(wire) -> None:
+    await wire.submit("run-1")
+    other = {"catalogue": "cat-other"}
+    await given(wire, {"welcome": other, "assignment": other})
+    assert wire.records.binding()["catalogue"] == "cat-other"
+    hello = await wire.hello()
+    report = decoded(hello)
+    assert (report["catalogue"], report["name"], report["identity"]) == ("cat-other", "node-a", "inst-a")
+    [entry] = report["entries"]
+    assert differences(wire, entry) == ["catalogue"]
+
+    recorded = await stops(wire, hello, "catalogue_mismatch")
+
+    assert recorded["catalogue"] == "cat-other"
 
 
 @pytest.fixture
