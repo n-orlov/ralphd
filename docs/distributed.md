@@ -490,10 +490,20 @@ exclusive `flock` on the state directory itself and holds it for the life of the
 frees it when the process dies. A second start is refused `worker_locked`.
 
 **First binding.** An installation is bound by its first welcome. Until then its `hello` names no
-catalogue and is admitted only from a registered name and identity with an empty manifest. A worker
-that dies, or loses its link, before the binding is durable is still unbound: its next `hello` is
-admitted the same way, and what was handed to it in between is resent. One that dies after it says
-hello as a bound worker.
+catalogue and is admitted only from a registered name and identity with an empty manifest. The binding is
+one atomic record replacement, so what a worker says after dying in the middle of it depends on how far
+that came:
+
+| The worker dies | Its next `hello` |
+|---|---|
+| before the record is renamed into place, or before the welcome reaches it | unbound, admitted as the first one was |
+| after the rename, before the directory is synced | bound: the next start finds the record and syncs the directory before it dials. Only a crash of the host can lose the rename, and the worker is then unbound, as in the first row |
+| after the directory is synced | bound |
+
+In the first two rows it had applied and answered nothing, and what was handed to it is resent once its
+next `hello` is admitted. A write that fails without the worker dying ends the link and leaves the same
+two states: the next dial syncs the state directory before it connects, so no `hello` names a binding
+that is not durable.
 
 **Another identity under a name.** A registered name keeps its identity. A `hello` that names it with
 another one is refused `identity_mismatch` whatever its attempt, its manifest is not read as evidence
