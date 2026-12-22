@@ -78,7 +78,7 @@ def read_history(
     """The buffer records of the events verified after `last`, the last buffered one, and the
     source's identity (device and inode).
 
-    `identity` is the source's as first read, where nothing is buffered to say it. `exited` says the
+    `identity` is the source's as first read; `last` says it too. `exited` says the
     engine was seen to have exited before this read, and `final` is then its exit record's final
     mark, when it has one. `HistoryUnavailable` otherwise.
     """
@@ -168,7 +168,6 @@ class Ingestor:
         self.run_root = os.fspath(run_root)
         self.clock = clock
         self.fs = fs
-        self._identities: dict[str, tuple[str, str]] = {}  # assignment -> its source, as first read
         self._done: set[str] = set()  # assignments with nothing more to take: ended, or reported lost
         self._wake = asyncio.Event()
 
@@ -234,7 +233,7 @@ class Ingestor:
                 run,
                 epoch,
                 last=buffered[-1] if buffered else None,
-                identity=self._identities.get(assignment),
+                identity=self.store.source(run, epoch),
                 exited=reply["state"] == "exited",
                 final=reply["mark"],
                 fs=self.fs,
@@ -244,7 +243,7 @@ class Ingestor:
             await self.store.log_evidence(HISTORY_KIND, body)
             self._done.add(assignment)
             return False
-        self._identities[assignment] = identity
+        await self.store.record_source(run, epoch, *identity)
         for event in events:
             await self.store.buffer_event(event)
         if reply["state"] == "live":

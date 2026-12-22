@@ -14,7 +14,7 @@ refuses before it has created or sent anything.
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
 seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment records, the command
-log, the evidence log, the event buffer and the welcome watermarks
+log, the evidence log, the event buffer, the welcome watermarks and the event sources first read
 (``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
 
 A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``

@@ -31,7 +31,7 @@ from ralphd.dist.protocol.manifest import HISTORY_KIND
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
 from ralphd.dist.worker.ingest import INGEST_PAUSE, Ingestor
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
@@ -247,6 +247,7 @@ async def test_a_source_replaced_with_its_mark_before_any_line_is_another_source
     engine = rig.engine()
     assert engine.start()
     await rig.ingestor.ingest()
+    rig.restart()  # the identity of the first read is kept durably
 
     mark_path = engine_records.mark_path(rig.run_dir, 1)
     mark = read_record(mark_path, engine_records.MARK_FIELDS)
@@ -259,6 +260,23 @@ async def test_a_source_replaced_with_its_mark_before_any_line_is_another_source
     await rig.ingestor.ingest()
 
     assert [body["case"] for body in rig.reports()] == ["source_replaced"]
+
+
+async def test_an_unreadable_source_record_fails_the_scan_and_takes_nothing(rig) -> None:
+    await rig.prepare()
+    engine = rig.engine()
+    assert engine.start()
+    await rig.ingestor.ingest()
+    [record] = (rig.state / "sources").iterdir()
+    record.write_bytes(b"{")
+    run_events(engine, 1)
+
+    assert await rig.ingestor.ingest() is True  # it is tried again
+    async with rig.records.scan() as scan:
+        with pytest.raises(ScanFailed):
+            scan.snapshot()
+
+    assert rig.buffered() == [] and rig.reports() == []
 
 
 async def test_the_report_is_logged_once_and_sent_once_on_each_link(rig) -> None:

@@ -481,7 +481,7 @@ cannot be read, `installation_mismatch` when the two differ, and `installation_i
 catalogue is bound and any record, log or evidence entry exists. The binding is `binding.json` in the
 state directory, `catalogue` (`null` until the first welcome) and `generation`; with no file, or a `null`
 catalogue, nothing is bound, and a binding that cannot be read is `installation_inconsistent`. The
-entries are whatever the directories `assignments`, `commands`, `evidence`, `events` and `watermarks` of
+entries are whatever the directories `assignments`, `commands`, `evidence`, `events`, `watermarks` and `sources` of
 the state directory hold, the temporary file of a cut-short write apart; one of those that cannot be
 listed counts as holding one. A refused start creates and sends nothing. A start that passes goes on
 as the worker's start below says.
@@ -527,6 +527,7 @@ before it says so. A restarted worker syncs what it finds before it relies on it
 | `evidence/<id>.json` | one observation, ids from 1 and never reused, marked acknowledged by its `evidence_ack` |
 | `events/<r>.<epoch>.jsonl` | (`<r>`: SHA-256 of the run id) the event buffer: one line per event with its seq, source device and inode, start and end offsets, line hash and verified chain |
 | `watermarks/<r>.<epoch>.json` | the position the controller committed for that run and epoch |
+| `sources/<r>.<epoch>.json` | the device and inode of that run and epoch's event source as first read; it never changes |
 
 An assignment record moves `pending` → `live` → `finished`, `pending` → `finished` (an exit seen before
 `live`) or `pending` → `never_started`, and never back: `finished` and `never_started` hold their tuple
@@ -546,7 +547,7 @@ write waits, then runs in the order it was asked.
 
 A record that cannot be read is never defaulted. A command whose log is torn, or does not fit its key,
 is an `unreadable` entry, which the controller holds `command_unproven`. An unreadable assignment
-record, evidence entry or watermark, a command that cannot be named, a buffer line before the last that
+record, evidence entry, watermark or event source, a command that cannot be named, a buffer line before the last that
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
 ### The launcher
@@ -743,7 +744,7 @@ The worker (`ralphd.dist.worker.ingest`) reads an engine's source for each `pend
 whose engine the launcher identifies: `live`, or `exited` even where the worker never read it `live`. A
 `starting` one is waited for. It reads only up to the engine's durable mark (`ingest_within_mark`), so
 bytes past it, a partial last line among them, wait for a later read. It checks that the source is the
-file the mark names, and the one it read first, and recomputes the chained hash from the last buffered
+file the mark names, and the one it read first, which it records, and recomputes the chained hash from the last buffered
 event up to the mark, which it must equal, before it buffers any of the new lines
 (`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
 restarted worker, or one that trimmed its buffer, goes on from verified state. It looks again every

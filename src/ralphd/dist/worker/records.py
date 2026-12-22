@@ -15,6 +15,7 @@ before it says so. No record is deleted.
 | ``evidence/<id>.json`` | one observation, ``acked`` once its ``evidence_ack`` came |
 | ``events/<r>.<epoch>.jsonl`` | the event buffer of one run and epoch; `<r>` is the SHA-256 of the run id |
 | ``watermarks/<r>.<epoch>.json`` | the position the controller committed for that run and epoch |
+| ``sources/<r>.<epoch>.json`` | that run and epoch's event source (device and inode) as first read |
 
 A record that cannot be read is never defaulted. A command's log that cannot be read is an
 ``unreadable`` command entry (the controller holds its run ``command_unproven``); any other
@@ -54,8 +55,9 @@ COMMANDS_DIR = "commands"
 EVIDENCE_DIR = "evidence"
 EVENTS_DIR = "events"
 WATERMARKS_DIR = "watermarks"
+SOURCES_DIR = "sources"
 # the records and logs: while no catalogue is bound, none of them holds anything
-ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR)
+ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR, SOURCES_DIR)
 
 # the states an assignment record may move to; a state never moves back
 MOVES: Mapping[str, tuple[str, ...]] = {
@@ -119,6 +121,7 @@ EVIDENCE_FIELDS: dict[str, codec.Field] = {
     "acked": codec.Field("bool", _bool),
 }
 WATERMARK_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS, "position": codec.UINT}
+SOURCE_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS, "device": codec.STR, "inode": codec.STR}
 # one buffered event: its source's identity, its line's offsets and hash, and the verified chain up to it
 BUFFER_FIELDS: dict[str, codec.Field] = {
     "run": codec.STR,
@@ -236,6 +239,9 @@ class WorkerRecords:
 
     def _watermark_path(self, run: str, epoch: int) -> str:
         return self._path(WATERMARKS_DIR, f"{_digest(run)}.{epoch}.json")
+
+    def _source_path(self, run: str, epoch: int) -> str:
+        return self._path(SOURCES_DIR, f"{_digest(run)}.{epoch}.json")
 
     def _directory(self, name: str) -> str:
         """The directory `name`, durably there."""
@@ -730,6 +736,36 @@ class WorkerRecords:
         moves down. Buffered events strictly below it are trimmed, never the last record."""
         await self.serializer.write(lambda: self._move_watermark(run, epoch, position, generation))
 
+    # ---- the event sources ------------------------------------------------------------------------
+
+    def _source_at(self, path: str) -> dict[str, Any] | None:
+        record = read_record(path, SOURCE_FIELDS, self.fs)
+        if record is not None and path != self._source_path(record["run"], record["epoch"]):
+            raise UnreadableRecord(path, "misnamed")
+        return record
+
+    def source(self, run: str, epoch: int) -> tuple[str, str] | None:
+        """The device and inode of the event source as first read, ``None`` before that."""
+        record = self._source_at(self._source_path(run, epoch))
+        return None if record is None else (record["device"], record["inode"])
+
+    def _record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
+        path = self._source_path(run, epoch)
+        record = codec.decode_object(
+            {"run": run, "epoch": epoch, "device": device, "inode": inode}, SOURCE_FIELDS
+        )
+        held = self._source_at(path)
+        if held is None:
+            self._replace(path, record)
+        elif held != record:
+            raise RecordConflict(f"the source of run {run} at epoch {epoch} was another file")
+        else:
+            self._confirm(path)
+
+    async def record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
+        """Keep which file the event source was at its first read. It never changes."""
+        await self.serializer.write(lambda: self._record_source(run, epoch, device, inode))
+
     # ---- the scan -------------------------------------------------------------------------------
 
     def _header(self) -> Header:
@@ -750,6 +786,8 @@ class WorkerRecords:
                 records = self._read_buffer(self._path(EVENTS_DIR, match.string))[0]
                 if records:
                     buffered[records[0]["run"], records[0]["epoch"]] = records
+            for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read
+                self._source_at(self._path(SOURCES_DIR, match.string))
             return Snapshot(
                 binding=self.binding(),
                 watermarks=self.watermarks(),

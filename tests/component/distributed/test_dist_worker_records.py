@@ -345,6 +345,7 @@ WRITES = {
     "ack_evidence": lambda r: r.ack_evidence(1),
     "buffer_event": lambda r: r.buffer_event(event(2)),
     "move_watermark": lambda r: r.move_watermark("run-1", 1, 1),
+    "record_source": lambda r: r.record_source("run-1", 1, "1", "2"),
 }
 READS = {
     "binding": (),
@@ -357,6 +358,7 @@ READS = {
     "watermark": ("run-1", 1),
     "watermarks": (),
     "buffer": ("run-1", 1),
+    "source": ("run-1", 1),
 }
 
 
