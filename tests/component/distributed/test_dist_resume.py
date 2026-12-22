@@ -65,6 +65,13 @@ async def driven(node: Node, found, *, what: str):
     return await wait_for_event_async(look, what=what)
 
 
+async def replied(node: Node, asked: asyncio.Future) -> dict:
+    """A command's reply. The worker looks for its answer as its time passes, and the run's verdict may
+    be committed before that look."""
+    await driven(node, lambda: asked.done() or None, what="the command's reply")
+    return asked.result()
+
+
 def verdicts(controller: Admitting) -> list:
     return [
         (epoch, outcome, codec.decode(tup)["evidence"])
@@ -96,20 +103,22 @@ async def verdict_of_epoch(node: Node, controller: Admitting, epoch: int) -> lis
     )
 
 
-async def live_at_epoch_2(node: Node, controller: Admitting) -> str:
-    """The epoch-2 assignment's id, once it is `accepted`, its engine runs and the worker records that:
-    a command is applied to a ``live`` record alone."""
+async def live_at_epoch(node: Node, controller: Admitting, epoch: int) -> str:
+    """The id of the epoch's assignment, once it is `accepted`, the launcher reads its engine ``live``
+    and the worker records that: a command is applied to a ``live`` record alone, and an abort acts on
+    no engine that is still ``starting``."""
 
     def found() -> str | None:
         made = assignments_of(controller)
-        if len(made) < 2 or made[1][4] != "accepted":
+        if len(made) < epoch or made[epoch - 1][4] != "accepted":
             return None
-        query = {"verb": "query", "run": "run-1", "assignment": made[1][0]}
-        record = node.records.assignment(made[1][0])
+        assignment = made[epoch - 1][0]
+        query = {"verb": "query", "run": "run-1", "assignment": assignment}
+        record = node.records.assignment(assignment)
         running = record["state"] == "live" and node.launcher.handle(query)["state"] == "live"
-        return made[1][0] if running else None
+        return assignment if running else None
 
-    return await driven(node, found, what="the epoch-2 engine to run")
+    return await driven(node, found, what=f"the epoch-{epoch} engine to run")
 
 
 def one_engine_at_epoch_2(node: Node, controller: Admitting, assignment: str) -> None:
@@ -128,7 +137,7 @@ async def finished_at_epoch_2(node: Node, controller: Admitting, admin) -> None:
     before = verdicts(controller)
     release = asyncio.ensure_future(ask(admin, "command", id="c-release", run="run-1", kind="release", arguments={}))
     await verdict_of_epoch(node, controller, 2)
-    assert (await release)["answer"] == "ok"
+    assert (await replied(node, release))["answer"] == "ok"
     assert verdicts(controller)[:1] == before and verdicts(controller)[1][:2] == (2, "succeeded")
     assert starts(node, 2) == 1
     assert controller.holds() == [] and stops(controller) == []
@@ -146,7 +155,7 @@ async def test_a_failed_run_is_resumed_with_a_corrected_payload(world) -> None:
         assert first[:2] == (1, "failed")
 
         resumed = await ask(admin, "resume", run="run-1", payload=HELD)
-        assignment = await live_at_epoch_2(node, controller)
+        assignment = await live_at_epoch(node, controller, 2)
 
         assert (resumed["assignment"], resumed["epoch"]) == (assignment, 2)
         one_engine_at_epoch_2(node, controller, assignment)
@@ -162,18 +171,14 @@ async def test_an_aborted_run_is_resumed_with_the_same_payload(world) -> None:
     await submitted(admin, HELD)
 
     async with node.launching(), controller.listening() as url, node.running(url):
-        await driven(
-            node,
-            lambda: (made := assignments_of(controller)) and made[0][4] == "accepted" and starts(node, 1) or None,
-            what="the engine of epoch 1",
-        )
+        await live_at_epoch(node, controller, 1)
         aborting = asyncio.ensure_future(ask(admin, "abort", id="c-abort", run="run-1"))
         [first] = await verdict_of_epoch(node, controller, 1)
-        await aborting
+        assert (await replied(node, aborting))["answer"] == "stopped"
         assert first[:2] == (1, "aborted")
 
         await ask(admin, "resume", run="run-1")
-        assignment = await live_at_epoch_2(node, controller)
+        assignment = await live_at_epoch(node, controller, 2)
 
         one_engine_at_epoch_2(node, controller, assignment)
         assert node.records.assignment(assignment)["payload"].encode() == codec.canonical_dumps(HELD)
@@ -189,7 +194,7 @@ async def test_a_refused_start_is_resumed_with_a_startable_payload(world) -> Non
         assert first == (1, "failed", "refused") and starts(node, 1) == 0
 
         await ask(admin, "resume", run="run-1", payload=HELD)
-        assignment = await live_at_epoch_2(node, controller)
+        assignment = await live_at_epoch(node, controller, 2)
 
         one_engine_at_epoch_2(node, controller, assignment)
         await finished_at_epoch_2(node, controller, admin)
@@ -244,7 +249,7 @@ async def test_a_resumed_assignment_lost_before_the_worker_receives_it_is_resent
             assert [row[4] for row in assignments_of(controller)] == ["accepted", "sent"]
 
             transport.abort(controller.controller.links["node-a"].connection)
-            assignment = await live_at_epoch_2(node, controller)
+            assignment = await live_at_epoch(node, controller, 2)
 
     spy.assert_resent_the_same(node, controller, assignment)
 
@@ -280,6 +285,6 @@ async def test_a_worker_killed_before_recording_its_resumed_assignment_is_resent
 
         node.records = WorkerRecords(node.state)  # the next process
         async with node.running(relay.url):
-            assignment = await live_at_epoch_2(node, controller)
+            assignment = await live_at_epoch(node, controller, 2)
 
     spy.assert_resent_the_same(node, controller, assignment)
