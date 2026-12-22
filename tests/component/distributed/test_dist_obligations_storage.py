@@ -25,7 +25,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,8 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.launcher.launcher import RECORD_FIELDS, state_path
+from ralphd.dist.controller import commands as controller_commands
+from ralphd.dist.launcher.launcher import RECORD_FIELDS, effect_path, state_path
 from ralphd.dist.protocol import codec, engine_records, frames
 from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord, read_record, write_record
 from ralphd.dist.protocol.manifest import HISTORY_KIND
@@ -51,7 +52,14 @@ from ralphd.testing.distfake.fs import Op, RecordingFilesystem
 from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed import test_dist_catalogue_consistency as related
 from tests.component.distributed import test_dist_links as links_rig
-from tests.component.distributed.test_dist_launcher import Child, open_launcher, provision, query, start
+from tests.component.distributed.test_dist_launcher import (
+    Child,
+    open_launcher,
+    provision,
+    query,
+    start,
+)
+from tests.component.distributed.test_dist_launcher_evidence import Spawned
 from tests.component.distributed.test_dist_worker_records import (
     BINDING,
     FRAME,
@@ -150,6 +158,7 @@ class Journaled(links_rig.Answering):
         self.records = WorkerRecords(path / "state", fs=self.journal)
         self.journal.ops.clear()
         self.command_clock = FakeClock()
+        self.gates: dict[str, asyncio.Event] = {}  # by frame type: its sending waits for the event
 
         async def answered(command, binding, answer) -> None:
             await self.session.result(command, binding, answer)
@@ -161,6 +170,9 @@ class Journaled(links_rig.Answering):
 
     async def _send(self, message: str) -> None:
         fields = codec.decode(message)
+        if fields["type"] in self.gates:
+            self.journal.mark(f"sending {fields['type']}")
+            await self.gates[fields["type"]].wait()
         self.journal.mark(f"send {fields['type']}", str(fields.get("command", fields.get("id", ""))))
         await super()._send(message)
 
@@ -184,10 +196,78 @@ class Journaled(links_rig.Answering):
         await self.ingest()
         await self.pump()
 
+    @contextlib.asynccontextmanager
+    async def launching(self) -> AsyncIterator[None]:
+        """The link's launch loop beside the session, as the worker process runs the two."""
+        loop = asyncio.ensure_future(self.session.launches.run())
+        try:
+            yield
+        finally:
+            loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop
+
 
 @pytest.fixture
 def rig(tmp_path):
     one = Journaled(tmp_path)
+    yield one
+    one.close()
+
+
+class Launching(Journaled):
+    """A `Journaled` whose launcher is the real one, its records in the same `Journal`. Its engines
+    run in this process under a stand-in process's pid."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        write_record(engine_records.run_root_marker_path(self.run_root), {"identity": self.identity})
+        self.children: list[Spawned] = []
+        self.launcher = open_launcher(self.run_root, fs=self.journal, spawn=self.spawn)
+
+    def close(self) -> None:
+        super().close()
+        self.commands.close()
+        self.launcher.close()
+        for child in self.children:
+            if child.status is None:
+                child.die()
+            child.lock.discard()
+
+    def spawn(self, argv) -> Spawned:
+        self.children.append(Spawned(argv, FakeClock()))
+        return self.children[-1]
+
+    async def request(self, message) -> dict:
+        self.journal.mark("launcher", message["verb"])
+        answer = self.launcher.handle(message)
+        if "command" in message:
+            self.journal.mark("launcher replied", f"{message['command']} {answer['state']} {answer['effect']}")
+        return answer
+
+    async def query(self, run: str, assignment: str) -> dict:
+        return self.launcher.handle(query(run, assignment))
+
+    async def abort(self, command: str) -> None:
+        """The client's abort of run-1, bound and delivered to the worker."""
+        controller_commands.request(
+            self.controller, self.ledger, command, "run-1", controller_commands.ABORT, "{}"
+        )
+        await self.pump()
+        await turns()
+
+    async def look(self) -> None:
+        """The worker's next look for what became of its commands."""
+        self.command_clock.advance(worker_commands.REPLY_PAUSE)
+        await turns()
+
+    def effect_path(self, command: str) -> str:
+        return effect_path(self.run_root, self.records.assignments()[0]["assignment"], command)
+
+
+@pytest.fixture
+def launching(tmp_path):
+    one = Launching(tmp_path)
     yield one
     one.close()
 
@@ -252,14 +332,29 @@ async def test_line_1_a_commit_precedes_every_frame_derived_from_it(rig, committ
 
 
 async def test_line_2_pending_is_durable_before_accepted_and_accepted_goes_before_the_start(rig) -> None:
-    await links_rig.assigned(rig, "run-1")
-    await rig.session.launches.start_pending()
-
+    await rig.submit("run-1")
+    await rig.connect()
     journal = rig.journal
-    accepted = journal.first("send accepted")
-    _, record = journal.replaced(rig.assignment_path("run-1"), before=accepted)
-    assert record["state"] == "pending"
-    assert journal.first("launcher", "start") > accepted
+    journal.ops.clear()
+    gate = rig.gates["accepted"] = asyncio.Event()
+    async with rig.launching():
+        await turns()  # the loop waits for authority
+        delivering = asyncio.ensure_future(rig.pump())
+        for _ in range(5):
+            await turns()
+
+        # `accepted` is on its way out and goes no further: the loop is free to run and starts nothing
+        sending = journal.first("sending accepted")
+        _, record = journal.replaced(rig.assignment_path("run-1"), before=sending)
+        assert record["state"] == "pending"
+        assert [op for op in journal.ops if op.op == "launcher"] == []
+
+        gate.set()
+        await delivering
+        await turns()
+
+    assert journal.first("launcher", "start") > journal.first("send accepted")
+    assert [op.path for op in journal.ops if op.op == "launcher"] == ["start"]
 
 
 def test_line_3_the_launchers_starting_is_durable_before_the_spawn(tmp_path) -> None:
@@ -364,6 +459,69 @@ async def test_line_5_a_negative_answer_is_durable_before_it_is_sent(rig) -> Non
     assert renames_under(journal, engine_records.inbox_dir(str(rig.run_root / "run-1"), 1)) == []
 
 
+async def test_line_5_a_cancels_done_comes_from_its_own_effect_record(launching) -> None:
+    rig, journal = launching, launching.journal
+    await links_rig.assigned(rig, "run-1")  # accepted, and not started: the abort is a cancel
+    journal.ops.clear()
+
+    await rig.abort("c-1")
+
+    log, effect = rig.records._command_path("c-1"), rig.effect_path("c-1")
+    asked = journal.first("launcher", "cancel")
+    assert journal.replaced(log, before=asked)[1]["state"] == "begin"
+    replied = journal.first("launcher replied", "c-1 cancelled cancelled")
+    _, recorded = journal.replaced(effect, before=replied)
+    assert (recorded["command"], recorded["effect"]) == ("c-1", "cancelled")
+    done, record = journal.replaced(log, before=journal.first("send result", "c-1"))
+    assert (record["state"], record["reply"]["answer"], record["reply"]["source"]) == ("done", "cancelled", "effect")
+    assert asked < replied < done
+
+
+async def test_line_5_a_stops_done_waits_for_its_own_effect_record_and_the_engines_end(launching) -> None:
+    rig, journal = launching, launching.journal
+    await rig.submit("run-1")
+    await rig.connect()
+    async with rig.launching():
+        await rig.pump()
+        await turns()
+    [child] = rig.children
+    assert child.engine.start()
+    await rig.ingest()
+    await rig.pump()
+    assert rig.records.assignments()[0]["state"] == "live"
+    journal.ops.clear()
+
+    for command in ("c-1", "c-2"):
+        bound = len(journal.ops)
+        await rig.abort(command)
+        asked = journal.first("launcher", "stop", after=bound)
+        assert journal.replaced(rig.records._command_path(command), before=asked)[1]["state"] == "begin"
+    await rig.look()
+
+    # both effects are recorded and read back, and the engine is not seen to have ended: no answer
+    effects = {"c-1": "signalled", "c-2": "none"}
+    for command, effect in effects.items():
+        path = rig.effect_path(command)
+        at, recorded = journal.replaced(path, before=len(journal.ops))
+        assert (recorded["command"], recorded["effect"]) == (command, effect)
+        assert journal.first("read", path, after=at)
+        assert rig.records.command(command)["state"] == "begin"
+    assert "send result" not in [op.op for op in journal.ops]
+
+    child.die(-signal.SIGTERM)
+    ended = len(journal.ops)
+    await rig.look()
+
+    # each answers from its own record, read after the end: the second one's says it did nothing
+    for command, answer in {"c-1": "stopped", "c-2": "already_exited"}.items():
+        log = rig.records._command_path(command)
+        done, record = journal.replaced(log, before=journal.first("send result", command))
+        assert (record["state"], record["reply"]["answer"], record["reply"]["source"]) == ("done", answer, "effect")
+        read = journal.first("read", rig.effect_path(command), after=ended)
+        replied = journal.first("launcher replied", f"{command} exited {effects[command]}", after=ended)
+        assert read < replied < done
+
+
 def lost_history(rig: Journaled) -> dict:
     record = rig.records.assignments()[0]
     return {**{name: record[name] for name in ("run", "epoch", "assignment")}, "case": "source_missing"}
@@ -396,6 +554,32 @@ async def test_line_6_a_report_is_logged_before_it_is_sent_and_acked_after_its_c
     assert journal.replaced(path, before=len(journal.ops))[1]["acked"] is True
 
 
+def watermark_moves(rig: Journaled) -> list[tuple[int, list[int]]]:
+    """Filled from now on: each position run-1's watermark file is given, and what the catalogue then holds."""
+    moves: list[tuple[int, list[int]]] = []
+    watermark = rig.records._watermark_path("run-1", 1)
+
+    def at_rename(target: str, data: bytes) -> None:
+        if target == watermark:
+            moves.append((codec.decode(data)["position"], rig.committed()))
+
+    rig.journal.at_rename = at_rename
+    return moves
+
+
+def trims_below_the_watermark(rig: Journaled, last: int) -> int:
+    """Each trim of run-1's buffer follows the durable watermark that allows it, and keeps what is at
+    it and above, up to `last`. How many there were."""
+    journal = rig.journal
+    buffer, watermark = rig.records._buffer_path("run-1", 1), rig.records._watermark_path("run-1", 1)
+    trims = [i for i, op in enumerate(journal.ops) if op.op == "rename" and op.target == buffer]
+    for trim in trims:
+        position = journal.replaced(watermark, before=trim)[1]["position"]
+        kept = [codec.decode(line)["seq"] for line in journal.renamed[trim].splitlines()]
+        assert kept == list(range(position, last + 1))
+    return len(trims)
+
+
 async def test_line_7_one_record_per_event_and_the_watermark_only_at_a_committed_position(rig) -> None:
     await links_rig.assigned(rig, "run-1")
     rig.journal.ops.clear()
@@ -409,24 +593,38 @@ async def test_line_7_one_record_per_event_and_the_watermark_only_at_a_committed
     assert [codec.decode(line)["seq"] for line in Path(buffer).read_bytes().splitlines()] == [1, 2, 3]
     assert renames_under(journal, os.path.dirname(watermark)) == []  # nothing is committed yet
 
-    moves: list[tuple[int, list[int]]] = []
-
-    def at_rename(target: str, data: bytes) -> None:
-        if target == watermark:
-            moves.append((codec.decode(data)["position"], rig.committed()))
-
-    journal.at_rename = at_rename
+    moves = watermark_moves(rig)
     await rig.pump()
 
     assert moves and all(position in seqs for position, seqs in moves)
     assert rig.watermark() == 3 and rig.buffered() == [3]
-    # each trim follows the durable watermark that allows it and keeps what is at it and above
-    trims = [i for i, op in enumerate(journal.ops) if op.op == "rename" and op.target == buffer]
-    assert trims
-    for trim in trims:
-        position = journal.replaced(watermark, before=trim)[1]["position"]
-        kept = [codec.decode(line)["seq"] for line in journal.renamed[trim].splitlines()]
-        assert kept == list(range(position, 4))
+    assert trims_below_the_watermark(rig, 3)
+
+
+async def test_line_7_a_welcome_moves_the_watermark_to_the_committed_position_and_no_further(rig) -> None:
+    await links_rig.assigned(rig, "run-1")
+    rig.engine("run-1", 3)
+    await rig.ingest()
+    moves = watermark_moves(rig)
+    for message in rig.take_up():  # the third event is lost, and so is every ack
+        fields = codec.decode(message)
+        if fields["type"] != "events" or fields["events"][0]["seq"] < 3:
+            assert rig.give_up(message)
+    assert rig.committed() == [1, 2]
+
+    await rig.connect()
+    assert (moves, rig.watermark(), rig.buffered()) == ([], 0, [1, 2, 3])
+    rig.journal.ops.clear()
+    welcome = rig.down.popleft()
+    assert [(one["run"], one["position"]) for one in codec.decode(welcome)["positions"]] == [("run-1", 2)]
+    await rig.give_down(welcome)  # and nothing else: no event ack has reached this worker
+
+    assert moves == [(2, [1, 2])]
+    assert (rig.watermark(), rig.buffered()) == (2, [2, 3])
+    assert trims_below_the_watermark(rig, 3) == 1
+
+    await rig.pump()  # the third is sent again, and its event ack moves the watermark on
+    assert moves == [(2, [1, 2]), (3, [1, 2, 3])]
 
 
 async def test_line_8_the_attempt_number_is_durably_incremented_before_each_dial(tmp_path) -> None:
