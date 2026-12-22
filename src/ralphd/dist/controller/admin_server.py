@@ -47,6 +47,7 @@ class Admin:
         self._verbs: dict[str, Callable[[Arguments], Awaitable[Arguments]]] = {
             "register": self._register,
             "submit": self._submit,
+            "resume": self._resume,
             "command": self._command,
             "abort": self._abort,
             "runs": functools.partial(self._list, "runs"),
@@ -121,6 +122,16 @@ class Admin:
         self.ledger.transition(decide)
         assignments.dispatch(self.controller, self.ledger)
         return {"job": job, "run": run}
+
+    async def _resume(self, arguments: Arguments) -> Arguments:
+        run = arguments["run"]
+        if not engine_records.is_run_id(run):
+            raise admin.Refused("bad_run")
+        if "payload" in arguments and not isinstance(arguments["payload"], dict):
+            raise admin.Refused("bad_request", "payload is an object")
+        data = codec.canonical_dumps(arguments["payload"]) if "payload" in arguments else None
+        assignment, epoch = assignments.resume(self.controller, self.ledger, run, data)
+        return {"run": run, "assignment": assignment, "epoch": epoch}
 
     async def _command(self, arguments: Arguments) -> Arguments:
         command, run, kind = arguments["id"], arguments["run"], arguments["kind"]

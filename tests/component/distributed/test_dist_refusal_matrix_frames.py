@@ -1,9 +1,11 @@
-"""D.3's refusal matrix, the rows about what a frame may cause (PRD D.3 rows 34 and 38).
+"""D.3's refusal matrix, the rows about what a frame or its absence may cause (PRD D.3 rows 34, 35 and
+38).
 
 The controller is the real link handling on a real catalogue behind a loopback websocket (the harness
 of ``test_dist_worker_start``), and time is the fake clock. For row 38 the worker is the real start
 sequence on real records with the real launcher on a socket; row 34's reports, which a healthy worker
-does not make, are written by the test.
+does not make, are written by the test. Row 35's outage is made on a hand-moved link
+(``test_dist_links.Wire``).
 """
 
 from __future__ import annotations
@@ -19,12 +21,14 @@ needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import admin_server
+from ralphd.dist.controller import admin_server, delivery
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_writes
 from ralphd.dist.launcher.launcher import state_path
 from ralphd.dist.protocol import codec, frames, seam, transport
 from ralphd.testing.distfake import manifests
+from tests.component.distributed.test_dist_completion import restart_controller
+from tests.component.distributed.test_dist_links import Wire, assigned
 from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401  (a fixture)
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -213,3 +217,54 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
             await welcomed(link, controller, attempt=3)
             assignment = await received(link)
             assert (assignment.type, assignment["run"]) == ("assignment", "run-9")
+
+
+# ---- row 35: silence is no verdict ----------------------------------------------------------------
+
+# a month of the controller's clock: no deadline of the package is near it
+LONG_OUTAGE = 30 * 24 * 3600
+
+
+@pytest.fixture
+def wire(tmp_path):
+    seam.reset_hits()
+    one = Wire(tmp_path)
+    one.reads_launcher = True
+    yield one
+    one.close()
+
+
+async def test_long_outage_never_authorizes_replacement(wire) -> None:
+    await assigned(wire, "run-1")
+    wire.engine("run-1", 2, emitted=1)
+    await wire.ingest()
+    await wire.pump()
+    delivery.end_link(
+        wire.controller, wire.ledger, "node-a", wire.controller.links["node-a"].link, "heartbeat_timeout"
+    )
+    wire.controller.clock.advance(LONG_OUTAGE)
+    restart_controller(wire)
+    wire.controller.clock.advance(LONG_OUTAGE)
+    admin = admin_server.Admin(
+        wire.controller, wire.ledger, catalogue=str(wire.run_root.parent / "catalogue.db")
+    )
+    before = run_state(wire)
+
+    reply = await admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+
+    assert reply == {"ok": False, "status": 409, "reason": "not_settled"}
+    assert run_state(wire) == before
+    assert seam.hits()["resume_needs_verdict"] > 0
+
+    # the worker returns, and the run it kept running goes on to its own verdict
+    wire.emit("run-1", 1)
+    await wire.connect()
+    await wire.pump()
+    wire.end("run-1")
+    await wire.ingest()
+    await wire.pump()
+
+    assert wire.committed() == [1, 2]
+    assert wire.rows("SELECT epoch, outcome FROM verdicts") == [(1, "succeeded")]
+    assert wire.rows("SELECT epoch, node FROM assignments") == [(1, "node-a")]
+    assert wire.rows("SELECT * FROM holds") == [] and wire.rows("SELECT * FROM stop") == []

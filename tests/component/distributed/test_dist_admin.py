@@ -313,7 +313,7 @@ def test_a_request_too_long_to_store_is_refused_and_the_connection_ends(served, 
 
 def test_the_verbs_are_exactly_those_of_this_interface(served):
     assert set(admin.ADMIN_VERBS) == {
-        "register", "submit", "command", "abort", "runs", "jobs", "assignments", "events", "nodes", "catalogue",
+        "register", "submit", "resume", "command", "abort", "runs", "jobs", "assignments", "events", "nodes", "catalogue",
         "backup",
     }
     assert set(served.admin._verbs) == set(admin.ADMIN_VERBS)
@@ -441,7 +441,7 @@ def test_a_malformed_request_is_bad_request(served, line):
     assert served.generation() == before
 
 
-@pytest.mark.parametrize("verb", ["clear", "resume", "unhold", "init"])
+@pytest.mark.parametrize("verb", ["clear", "unhold", "init"])
 def test_a_verb_the_interface_does_not_have_is_refused(served, verb):
     assert served.ask(verb) == refused("unknown_verb", 400)
 
@@ -577,6 +577,7 @@ _EVERY_VERB = {
     "submit": {"run": "run-new", "payload": {}},
     "command": {"id": "c-1", "run": "run-1", "kind": "note", "arguments": {}},
     "abort": {"id": "c-2", "run": "run-1"},
+    "resume": {"run": "run-1"},
     "runs": {},
     "jobs": {},
     "assignments": {},
@@ -594,7 +595,7 @@ def test_under_the_stop_mutating_verbs_are_refused_and_reads_answer(served):
     assert set(_EVERY_VERB) | {"backup"} == set(admin.ADMIN_VERBS)
     for verb, arguments in _EVERY_VERB.items():
         reply = served.ask(verb, **arguments)
-        if verb in ("register", "submit", "command", "abort"):
+        if verb in ("register", "submit", "resume", "command", "abort"):
             assert reply == refused("stopped", 503), verb
         else:
             assert reply["ok"], verb

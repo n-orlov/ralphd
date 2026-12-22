@@ -6,6 +6,11 @@ precedes it. A job goes to the node it named, or to the first eligible node by n
 has a welcomed link. A run that is held, has an assignment already or belongs to another job
 [``owner_check``] is not dispatched, and nothing is while the stop stands.
 
+`resume` is every later assignment of a run: the next epoch, on the run's pinned node and
+installation. It needs the current epoch's committed ``failed`` or ``aborted`` verdict
+[``resume_needs_verdict``] and nothing else is taken for proof that the earlier epoch ended: neither
+a lost link nor the time it has been lost.
+
 An assignment frame is the only source of a worker's launch authority. After a welcome, `resends_for`
 chooses the assignments of the answered installation whose authority may be lost (a ``pending``
 record in the manifest, or one still ``sent`` that the manifest lacks) and that are assignable now:
@@ -31,11 +36,13 @@ reporting an unavailable history, or a position the worker refused, holds its ru
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
+from ralphd.dist import admin
 from ralphd.dist.controller import classification, compat, completion, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
@@ -45,6 +52,8 @@ from ralphd.dist.protocol import codec, equality, frames, manifest, seam
 
 ASSIGNMENT = "assignment"
 RESEND = "resend"
+# the verdicts after which a run may be resumed
+RESUMABLE = ("failed", "aborted")
 
 _COLUMNS = (
     "run_id, assignment_id, job_id, epoch, node, installation, catalogue_id, issue_generation,"
@@ -90,7 +99,7 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
         if owner is not None and owner[0] not in (None, job) and seam.enabled("owner_check"):
             continue
         if view.one("SELECT 1 FROM assignments WHERE run_id = ?", (run,)):
-            continue  # a later assignment is a resume, which nothing here makes
+            continue  # a later assignment is a resume, which only the `resume` verb makes
         assignment = uuid.uuid4().hex
         taken.add(run)
         made.append((node, assignment))
@@ -121,6 +130,61 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
         return
     for node, assignment in ledger.transition(lambda view: _assign(view, eligible)).effects:
         hand_out(controller, ledger, node, assignment, ASSIGNMENT)
+
+
+# ---- resume -------------------------------------------------------------------------------------
+
+
+def _resume(view: View, eligible: frozenset[str], run: str, payload: bytes | None) -> Decision:
+    """The next epoch's assignment of `run`, or the refusal of it. Its effect is the node, the
+    assignment id and the epoch. Without a `payload` the current epoch's is given again."""
+    if stop_causes(view) and seam.enabled("stop_admission"):
+        raise admin.Refused("stopped")
+    if held_causes(view, run) and seam.enabled("hold_admission"):
+        raise admin.Refused("held")
+    current = view.one(
+        "SELECT a.assignment_id, a.job_id, a.epoch, a.payload, a.payload_sha256,"
+        " r.owner_job, r.node, r.installation"
+        " FROM assignments a JOIN runs r ON r.run_id = a.run_id WHERE a.run_id = ? ORDER BY a.epoch DESC LIMIT 1",
+        (run,),
+    )
+    if current is None:  # never assigned: there is no epoch to have settled
+        raise admin.Refused("not_settled")
+    assignment, job, epoch, given, digest, owner, node, installation = current
+    # the resume is the owner job's: another job's assignment or second job of the run is not resumed
+    other = job != owner or view.one("SELECT 1 FROM jobs WHERE run_id = ? AND job_id != ?", (run, owner))
+    if other and seam.enabled("owner_check"):
+        raise admin.Refused("run_owned")
+    verdict = view.one("SELECT outcome FROM verdicts WHERE run_id = ? AND epoch = ?", (run, epoch))
+    if (verdict is None or verdict[0] not in RESUMABLE) and seam.enabled("resume_needs_verdict"):
+        raise admin.Refused("not_settled" if verdict is None else "succeeded")
+    registered = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
+    if node not in eligible or registered is None or registered[0] != installation:
+        raise admin.Refused("node_absent")
+    if payload is not None:
+        given, digest = payload, hashlib.sha256(payload).hexdigest()
+    made = uuid.uuid4().hex
+    return Decision(
+        [
+            Write(
+                "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
+                " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
+                " VALUES (?, ?, ?, (SELECT MAX(epoch) + 1 FROM assignments WHERE run_id = ?),"
+                " ?, ?, ?, ?, ?, ?, 'sent')",
+                (made, run, owner, run, node, installation, view.catalogue_id, view.next_generation, given, digest),
+            )
+        ],
+        [(node, made, epoch + 1)],
+    )
+
+
+def resume(controller: Controller, ledger: Ledger, run: str, payload: bytes | None) -> tuple[str, int]:
+    """Assign `run`'s next epoch and send it: the assignment id and the epoch. `payload` is the
+    corrected one, canonical JSON, if there is one. `admin.Refused` when the run cannot be resumed."""
+    eligible = frozenset(name for name, link in controller.links.items() if link.eligible)
+    [(node, assignment, epoch)] = ledger.transition(lambda view: _resume(view, eligible, run, payload)).effects
+    hand_out(controller, ledger, node, assignment, ASSIGNMENT)
+    return assignment, epoch
 
 
 # ---- launch authority ---------------------------------------------------------------------------

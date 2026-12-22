@@ -131,6 +131,7 @@ lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to
 |---|---|---|
 | `register` | `node`, `identity` | `node` |
 | `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
+| `resume` | `run`, `payload?` (an object) | `run`, `assignment` (the new one's id), `epoch` |
 | `command` | `id`, `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
 | `abort` | `id`, `run` | as `command` |
 | `runs` | `limit?`, `cursor?` | `items`, `cursor` |
@@ -151,6 +152,9 @@ A payload is not judged by its size: it is queued and assigned whole, and one to
 with is refused by the launcher (`invalid_payload`), which settles the run as never started. A run
 belongs to the job that first named it: a second submission of a run, or one of a run a non-owner row
 names, is refused `run_owned` (`owner_check`). A held run takes no submission (`held`).
+
+`resume` assigns a run its next epoch, on the node and installation that have had it, to the job that owns
+it ("Resume" below). `payload` replaces the current epoch's; without it the same one is given again.
 
 `runs`, `jobs`, `assignments` and `events` are the paged listings below, `items` being rows by column name
 and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
@@ -182,15 +186,15 @@ anything else `command_id_reused`. The reply waits for the answer up to the cont
 assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
 assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
 
-While the stop stands the verbs that mutate, `register`, `submit`, and a `command` or `abort` with a new
-id, are refused `stopped` (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
+While the stop stands the verbs that mutate, `register`, `submit`, `resume`, and a `command` or `abort`
+with a new id, are refused `stopped` (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
 
 | Status | Reasons |
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
-| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_unreachable`, `abort_unavailable_offline` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
 ## The catalogue schema and migrations
 
@@ -1123,6 +1127,16 @@ first eligible node by name. It stays queued while that node has no welcomed lin
 (`hold_admission`) or belongs to another job (`owner_check`), and while the stop stands. A run is
 dispatched once: a later assignment is a resume. Its owner, node and installation never change.
 
+**Resume** is the admin verb `resume`, the only source of an epoch past the first. In one ledger
+transition it checks, in this order, and refuses with the first that fails: no stop (`stopped`); no hold
+of the run (`held`); the run's current assignment is its owner job's and no second job names the run
+(`run_owned`, `owner_check`); the current epoch has a committed verdict (`not_settled`) that is `failed`
+or `aborted` (`succeeded`), both by `resume_needs_verdict`; and the run's pinned node has a welcomed link
+and is registered with the pinned installation (`node_absent`). A run never assigned is `not_settled`.
+A lost link, however long it has been lost, is no verdict, so it never authorizes a new epoch. The
+assignment (the next epoch, delivery `sent`) is sent once the transition is committed, and is resent
+under the rules of "Resends" below.
+
 **Execution authority** belongs to the run's current epoch (`epoch_check`). The controller neither sends
 nor resends an assignment of an older one. The worker records no assignment older than one it holds for
 the run, the link ending as for any frame it cannot record, and starts no record a later epoch has
@@ -1377,6 +1391,14 @@ Each leaves the run without a verdict or a further position, and other runs proc
 | 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause | `completion_unproven`; nothing settles |
 | 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
+
+### Resume refusals
+
+| Row | Request | Refusal |
+|---|---|---|
+| 35 | `resume` of a run with no verdict, after a long outage and a controller restart | `not_settled`; nothing is created and the run goes on when its worker returns |
+
+The other resume refusals are under "Dispatch and launch resends".
 
 ## Known limits (F.3)
 
