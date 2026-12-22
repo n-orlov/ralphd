@@ -111,8 +111,9 @@ class Node:
             "state_dir": str(self.state),
             "run_root": str(self.run_root),
             "launcher_socket": str(self.socket),
-            "heartbeat_interval": 5,  # past every backoff, which `backoff` tells apart by its length
-            "heartbeat_deadline": 7,
+            # past anything a test moves the clock by: `Admitting` sends no heartbeat to be heard by
+            "heartbeat_interval": 1000,
+            "heartbeat_deadline": 3000,
             "backoff_base": 1,
             "backoff_ceiling": 4,
             "retransmit_interval": 5,
@@ -145,7 +146,7 @@ class Node:
         def wait() -> float | None:
             due = self.clock.next_deadline()
             left = None if due is None else due - self.clock.monotonic()
-            return left if left is not None and left <= 4 else None  # not a close's deadline of 7
+            return left if left is not None and left <= 4 else None  # not a link's own deadlines
 
         return await wait_for_event_async(wait, what="the worker to back off")
 
