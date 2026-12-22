@@ -17013,15 +17013,16 @@ class LoopSupervisor:
         probes = {"chain": [origin[0]] if origin else [],
                   "answering": origin[0] if origin else None}
         # The same rule for the findings channel: every re-ask starts from
-        # the findings files the ORIGINAL reply wrote (snapshot here, on
-        # disk so a kill mid-ladder is put back at the next engine start),
-        # never from what a discarded re-ask left there, and an exhausted
-        # ladder -- which acts on the original reply -- ends on them too.
+        # the findings files the ORIGINAL reply wrote, never from what a
+        # discarded re-ask left there, and an exhausted ladder -- which acts
+        # on the original reply -- ends on them too. They are kept in
+        # memory, and every put-back writes them from there and reads them
+        # back (`_put_back_review_channel`), so neither the accepted record
+        # an exhausted ladder ends on nor a re-ask's starting point depends
+        # on a snapshot on disk. That snapshot is only for a process killed
+        # mid-ladder, put back at the next engine start.
         origin_channel = self.REVIEW_REASK_ORIGIN_DIRNAME
         self._snapshot_review_channel(origin_channel)
-        # PRD v0.43 A.2.1: the original reply's files are also kept in
-        # memory, so the accepted record an exhausted ladder ends on is
-        # theirs whether or not any put-back of the sidecar succeeds.
         try:
             origin_bytes: dict[str, bytes] | str = (
                 self._read_review_channel_bytes())
@@ -17048,8 +17049,7 @@ class LoopSupervisor:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            last_restore_ok[0] = self._restore_review_channel(
-                origin_channel, keep=True)
+            last_restore_ok[0] = self._put_back_review_channel(origin_bytes)
             raw, _usage = asyncio.run_coroutine_threadsafe(
                 self._ask_contract_fix("review", prior_errors or [],
                                        final_text=result.final_text,
@@ -17068,13 +17068,14 @@ class LoopSupervisor:
                 schema=transitions.MIDRUN_REVIEW_SCHEMA if mid_run else None,
             )
         except BaseException:
-            self._restore_review_channel(origin_channel)
+            self._end_review_reask_origin(origin_bytes, origin_channel)
             raise
         if enforcement.ok and answered_by_reask[0]:
             # A repaired ladder acts on the answering re-ask's reply, which
             # started from the original's files and wrote over them as it
-            # chose: keep them -- unless they could not be put back before
-            # it ran, when what the sidecar holds may be a discarded reply's.
+            # chose: keep them -- unless they could not be put back (and
+            # read back) before it ran, when what the sidecar holds may be
+            # a discarded reply's.
             shutil.rmtree(self.run.artifacts_dir / origin_channel,
                           ignore_errors=True)
             self._review_ladder_accepted = (
@@ -17082,7 +17083,7 @@ class LoopSupervisor:
                 "the review findings files could not be put back before the "
                 "re-ask whose reply was accepted ran")
         else:
-            self._restore_review_channel(origin_channel)
+            self._end_review_reask_origin(origin_bytes, origin_channel)
             self._review_ladder_accepted = origin_bytes
         if origin is not None and not origin[1]:
             # The accepted attempt is the one whose reply the engine acts on:
@@ -17568,20 +17569,24 @@ class LoopSupervisor:
         self._restore_review_channel(self.REVIEW_REASK_ORIGIN_DIRNAME)
         self._restore_review_channel(self.REVIEW_CHANNEL_HOLD_DIRNAME)
 
-    def _restore_review_channel(self, dirname: str, *,
-                                keep: bool = False) -> bool:
+    def _restore_review_channel(self, dirname: str) -> bool:
         """Put the review findings files `_snapshot_review_channel(dirname)`
         copied back -- a file that did not exist then is removed -- and drop
-        the snapshot unless `keep`. No snapshot on disk (or one whose
-        manifest was never written, which is dropped) changes nothing."""
+        the snapshot; say whether every file was put back. No snapshot on
+        disk changes nothing (`True`); one whose manifest was never written
+        is dropped and restores nothing (`False`)."""
         hold = self.run.artifacts_dir / dirname
         manifest = hold / self.REVIEW_CHANNEL_HOLD_MANIFEST
         try:
             held = json.loads(manifest.read_text()).get("held") or []
         except (OSError, ValueError, AttributeError):
-            if hold.is_dir():
+            # No snapshot at all is nothing to put back; a snapshot whose
+            # manifest was never written restores nothing, which is never
+            # reported as a put-back that happened.
+            existed = hold.is_dir()
+            if existed:
                 shutil.rmtree(hold, ignore_errors=True)
-            return True
+            return not existed
         # Byte for byte: the files are evidence, not text this restore may
         # decode -- a byte that is not UTF-8 in either one must not stop the
         # other being put back, nor the re-ask that waits on it. Each file
@@ -17598,9 +17603,56 @@ class LoopSupervisor:
                     path.unlink(missing_ok=True)
             except OSError:
                 restored = False
-        if restored and not keep:
+        if restored:
             shutil.rmtree(hold, ignore_errors=True)
         return restored
+
+    def _put_back_review_channel(self, origin: dict[str, bytes] | str) -> bool:
+        """PRD v0.43 A.2.1: make the review findings files hold exactly
+        `origin` -- the bytes the contract ladder read from the ORIGINAL
+        reply before any re-ask ran (a file not in it is removed) -- and say
+        whether they now do, by reading them back. Unlike
+        `_restore_review_channel` this needs no snapshot on disk, so a
+        snapshot that could not be written (its manifest, or a copy) never
+        lets a re-ask start from a discarded re-ask's files while the
+        ladder believes them put back. `origin` as a string (the original
+        files could not be read) puts nothing back and reports `False`."""
+        if isinstance(origin, str):
+            return False
+        ok = True
+        for name, path in self._review_channel_hold_files().items():
+            tmp = path.with_name(path.name + ".restore.tmp")
+            try:
+                if name in origin:
+                    tmp.write_bytes(origin[name])
+                    os.replace(tmp, path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                ok = False
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if not ok:
+            return False
+        try:
+            return self._read_review_channel_bytes() == origin
+        except OSError:
+            return False
+
+    def _end_review_reask_origin(self, origin: dict[str, bytes] | str,
+                                 dirname: str) -> None:
+        """An exhausted (or interrupted) contract ladder ends on the
+        original reply's files: put them back from `origin`, and drop the
+        on-disk snapshot once they are; failing that, from the snapshot,
+        which stays on disk when that fails too so the next engine start
+        tries again (`_release_review_channel`)."""
+        if self._put_back_review_channel(origin):
+            shutil.rmtree(self.run.artifacts_dir / dirname,
+                          ignore_errors=True)
+        else:
+            self._restore_review_channel(dirname)
 
     # PRD v0.43 A.2.1: the findings files of the review whose verdict the
     # engine acts on, kept by the engine in a directory of its own

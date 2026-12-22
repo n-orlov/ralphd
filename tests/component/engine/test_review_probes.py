@@ -1309,6 +1309,96 @@ def test_a_discarded_reask_cannot_change_which_findings_the_accepted_cure_reads(
     assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
 
 
+def _move_the_probe_to_3(directory):
+    (directory / "2" / "accepted_probe.py").rename(
+        _drop(directory, 3, "placeholder.py").parent / "accepted_probe.py")
+    (directory / "3" / "placeholder.py").unlink()
+
+
+def _assert_the_original_blocker_cured(sup, accepted):
+    on_disk = findings.read_findings_json(sup.run.findings_json_file)
+    assert [f["clause"] for f in on_disk] == ["rule R", "rule B"]
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted / "2" / "accepted_probe.py")]
+    assert "rule X" not in json.dumps(sup.run.read_tasks())
+
+
+# The ordinary re-ask starts from the original reply's findings whatever
+# became of the snapshot on disk: each put-back writes the bytes the ladder
+# read before any re-ask ran and reads them back, so a snapshot that could
+# not be written, or was written over, never passes for a put-back.
+
+def test_a_reask_origin_snapshot_whose_manifest_cannot_be_written_still_seeds_from_the_original(
+        tmp_path, monkeypatch):
+    """Review's case: only the write of `review-reask-origin/held.json`
+    fails. Re-ask 1 inserts a blocker at 2 (moving the original's to 3) and
+    is discarded; re-ask 2 answers a valid rejection without rewriting. The
+    cure is the original blocker's, with its position-2 probe -- none for
+    the discarded blocker."""
+    real = os.replace
+
+    def replace(src, dst, *a, **kw):
+        if (Path(dst).name == "held.json"
+                and Path(dst).parent.name == "review-reask-origin"):
+            raise OSError("the snapshot manifest cannot be written")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    sup, _first, (_discarded, accepted) = _two_reask_final_review(
+        tmp_path, _move_the_probe_to_3, channel=_insert_a_blocker_ahead)
+    _assert_the_original_blocker_cured(sup, accepted)
+
+
+def test_a_reask_origin_snapshot_whose_copy_cannot_be_written_still_seeds_from_the_original(
+        tmp_path, monkeypatch):
+    """The same rule, a case review did not list: copying the original's
+    `findings.json` into the snapshot fails (so no manifest is written
+    either). The accepted re-ask still starts from the original findings."""
+    real = shutil.copyfile
+
+    def copyfile(src, dst, *a, **kw):
+        if Path(dst).parent.name == "review-reask-origin":
+            raise OSError("the snapshot copy cannot be written")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(shutil, "copyfile", copyfile)
+    sup, _first, (_discarded, accepted) = _two_reask_final_review(
+        tmp_path, _move_the_probe_to_3, channel=_insert_a_blocker_ahead)
+    _assert_the_original_blocker_cured(sup, accepted)
+
+
+def test_a_reask_origin_snapshot_a_discarded_reask_wrote_over_is_not_put_back(
+        tmp_path):
+    """The same rule, another case review did not list: the discarded
+    re-ask writes its list into the snapshot on disk too. The put-back is
+    of the bytes the ladder read from the original reply, so the accepted
+    re-ask still starts from -- and the cure still reads -- the original."""
+    def over_both(sup):
+        _insert_a_blocker_ahead(sup)
+        shutil.copyfile(sup.run.findings_json_file,
+                        sup.run.artifacts_dir / "review-reask-origin"
+                        / "findings.json")
+
+    sup, _first, (_discarded, accepted) = _two_reask_final_review(
+        tmp_path, _move_the_probe_to_3, channel=over_both)
+    _assert_the_original_blocker_cured(sup, accepted)
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_snapshot_with_no_manifest_is_not_reported_as_put_back(tmp_path):
+    """`_restore_review_channel` restores nothing from a snapshot whose
+    manifest was never written, and says so; with no snapshot at all there
+    is nothing to put back."""
+    sup = _supervisor(tmp_path / "run")
+    hold = sup.run.artifacts_dir / sup.REVIEW_REASK_ORIGIN_DIRNAME
+    assert sup._restore_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    hold.mkdir(parents=True)
+    (hold / "findings.json").write_text("[]\n")
+    assert not sup._restore_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    assert not hold.exists()
+
+
 def test_a_discarded_reask_that_deletes_the_findings_cannot_empty_the_cure(
         tmp_path):
     """The same rule, the other way: a discarded re-ask that removes both

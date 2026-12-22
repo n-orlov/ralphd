@@ -1252,7 +1252,8 @@ approach (across restarts), and an unphased plan behaves as before.
 **Reviewer probes (v0.43 A.2).** Every review-hat dispatch, including a bounded
 mid-run petition adjudication and its retries (a contract re-ask of a review reply
 included, its directory starting as a copy of the probes of the original reply it repairs, never of a discarded re-ask's, and the review findings files put back
-byte for byte as the original reply wrote them before each re-ask and when every re-ask fails, so a discarded re-ask's findings list never reaches a cure), is
+byte for byte as the original reply wrote them before each re-ask and when every re-ask fails -- from the bytes read before any re-ask ran, and checked by reading them back,
+not from a snapshot on disk that may be missing or written over -- so a discarded re-ask's findings list never reaches a cure), is
 given a fresh probe directory under the run's artifacts and told to copy the test that proves blocking finding `n` (its 1-based position in the `findings` list)
 into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
 description and `reviewProbes`, and a replacement of the cure inherits them. The
