@@ -11,6 +11,8 @@ each is acknowledged by a link ack. An `assignment` or `resend` is handled in th
 (``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are acknowledged and let
 go.
 
+`Session.live` sends the `live` frame of a record whose engine runs.
+
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
 sending it again, byte for byte the same, each retransmit interval. `publish` sends the buffered
 events, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
@@ -141,6 +143,13 @@ class Session:
             return
         self._reported.add(entry["id"])
         await self._send_numbered("evidence", **{name: entry[name] for name in ("id", "kind", "body")})
+
+    async def live(self, record: Mapping[str, Any]) -> None:
+        """Say on this link that the engine of `record`'s assignment runs; nothing before the
+        welcome."""
+        if self._link is None:
+            return
+        await self._send_numbered("live", **{name: record[name] for name in ("run", "epoch", "assignment")})
 
     async def publish(self) -> None:
         """Send the buffered events that were not sent on this link and that no event ack covers, as

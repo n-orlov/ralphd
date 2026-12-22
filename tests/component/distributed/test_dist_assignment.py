@@ -188,6 +188,19 @@ async def test_the_controller_takes_no_older_epoch_for_the_current_assignment(co
     assert rows(controlling.ledger, "SELECT delivery FROM assignments ORDER BY epoch") == [("sent",), ("sent",)]
 
 
+async def test_a_live_frame_is_judged_as_an_accepted_one_and_writes_nothing(controlling) -> None:
+    older = await one_assignment(controlling)
+    before = state(controlling.ledger)
+
+    assert received(controlling, naming("live", older, 1)) == "ordinary"
+    assert state(controlling.ledger) == before
+
+    newer = later_epoch(controlling, older)
+    assert received(controlling, naming("live", newer, 1)) == "contradiction"
+    assert rows(controlling.ledger, "SELECT run_id, cause FROM holds") == [("run-1", "execution_mismatch")]
+    assert received(controlling, naming("live", newer, 2)) == "held"
+
+
 # what each worker frame that names an epoch carries besides its link's envelope
 NAMING_AN_EPOCH = {
     "accepted": {},

@@ -19,9 +19,10 @@ retransmission (``ralphd.dist.controller.delivery``).
 
 `receive_frame` classifies a worker's frame. A frame of any type that names an assignment the
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
-An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. An ``events`` frame applies as
-``ralphd.dist.controller.events`` says, or holds its run. An ``evidence`` frame reporting an
-unavailable history, or a position the worker refused, holds its run.
+An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. A ``live`` frame is judged as an
+``accepted`` one is and writes nothing: no catalogue field records that an engine runs. An ``events``
+frame applies as ``ralphd.dist.controller.events`` says, or holds its run. An ``evidence`` frame
+reporting an unavailable history, or a position the worker refused, holds its run.
 """
 
 from __future__ import annotations
@@ -246,7 +247,7 @@ _CONTROL = frozenset({"link_ack", "nack", "position_query", "heartbeat"})
 
 def handles(frame: frames.Frame) -> bool:
     """Whether a worker's frame is one this controller acts on; any other ends its link."""
-    return frame.type in ("accepted", "events") or frame.type in _CONTROL or _report(frame) is not None
+    return frame.type in ("accepted", "live", "events") or frame.type in _CONTROL or _report(frame) is not None
 
 
 def highest_epoch(view: View, run: str) -> int:
@@ -279,7 +280,8 @@ def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` and
-    ``events`` alone write anything when ordinary, and a report in an ``evidence`` frame holds."""
+    ``events`` alone write anything when ordinary, ``live`` among them writing nothing, and a report in
+    an ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -296,7 +298,7 @@ def receive_frame(
         if report is not None:
             _, held_by = _REPORTS[frame["kind"]]
             return held_by(view, node, installation, report)
-        if frame.type not in ("accepted", "events"):
+        if frame.type not in ("accepted", "live", "events"):
             return []
         assigned = _row(view, frame["assignment"])
         if assigned is None:

@@ -931,8 +931,8 @@ and one that proves a stop, ends its own link too. A refusal closes the websocke
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted`, `events`, an `evidence` report of unavailable history or of a refused position, `link_ack`,
-`nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
+`accepted`, `live`, `events`, an `evidence` report of unavailable history or of a refused position,
+`link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
 
 **Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
 that order. A frame's final check against the live catalogue (the assignment, its node's installation,
@@ -994,7 +994,8 @@ superseded. The engine refuses a command bound to another epoch (`other_epoch`) 
 frame or command with no epoch is refused by its schema.
 
 The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
-the stop nothing moves.
+the stop nothing moves. Its `live` frame is judged as an `accepted` one is and writes nothing: no
+catalogue field records that an engine runs.
 
 **A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
 assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
