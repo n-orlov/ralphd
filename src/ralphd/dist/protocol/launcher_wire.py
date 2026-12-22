@@ -40,7 +40,7 @@ from __future__ import annotations
 from typing import Any
 
 from ralphd.dist.protocol import codec
-from ralphd.dist.protocol.frames import JUDGED, object_of, one_of
+from ralphd.dist.protocol.frames import EXIT_OUTCOMES, JUDGED, object_of, one_of
 
 # the states a launcher records for an assignment
 RECORDED_STATES: tuple[str, ...] = ("starting", "live", "exited", "cancelled", "refused", "ambiguous")
@@ -86,6 +86,19 @@ _QUERY_REPLY: dict[str, codec.Field] = {
 }
 
 
+# what a command id did, as the reply to its `cancel` or `stop` says it
+REPLIED_EFFECTS: tuple[str, ...] = ("cancelled", "signalled", "none", "uncertain", "not_acted")
+
+_END_REPLY: dict[str, codec.Field] = {
+    "ok": codec.Field("true", _accepted),
+    "state": one_of(STATES),
+    "reason": codec.nullable(codec.STR),
+    "effect": codec.nullable(one_of(REPLIED_EFFECTS)),
+    "acting": codec.nullable(codec.STR),
+}
+_EXIT: dict[str, codec.Field] = {"outcome": one_of(EXIT_OUTCOMES), "evidence": JUDGED, "mark": JUDGED}
+
+
 _ROOT_REPLY: dict[str, codec.Field] = {"ok": codec.Field("true", _accepted), **_ROOT}
 
 
@@ -105,6 +118,17 @@ def decode_query_reply(value: Any) -> dict[str, Any]:
     reply = codec.decode_object(value, _QUERY_REPLY)
     if reply["lock"] == "free" and reply["holder"] is not None:
         raise codec.CodecError("lock_holder", "a free lock has no holder")
+    return reply
+
+
+def decode_end_reply(value: Any) -> dict[str, Any]:
+    """The reply to a `cancel` or `stop`: `CodecError` for a refused request and for anything else."""
+    if not isinstance(value, dict):
+        raise codec.CodecError("not_object", type(value).__name__)
+    exited = value.get("state") == "exited"
+    reply = codec.decode_object(value, {**_END_REPLY, **(_EXIT if exited else {})})
+    if (reply["effect"] is None) != (reply["state"] == "unreadable"):
+        raise codec.CodecError("not_allowed_value", "effect")
     return reply
 
 

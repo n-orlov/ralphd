@@ -3,13 +3,14 @@
 `ScriptedLauncher.bind` and `query` are what a ``ralphd.dist.worker.scan.Scanner`` takes; `bind`
 finds the launcher on the worker's run root. Each (run,
 assignment) answers the replies given to `answers` in order and repeats the last one; anything not
-scripted is ``none`` with a free lock. `asked` keeps every query in order.
+scripted is ``none`` with a free lock. `asked` keeps every query in order. Any other request is kept in
+`requests` and refused.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 from ralphd.testing.distfake.clock import FakeClock
@@ -65,6 +66,7 @@ async def drive(clock: FakeClock, awaitable: Awaitable[T], *, waits: int = 1000)
 class ScriptedLauncher:
     def __init__(self) -> None:
         self.asked: list[tuple[str, str]] = []
+        self.requests: list[dict[str, Any]] = []
         self._replies: dict[tuple[str, str], list[dict[str, Any]]] = {}
         # called with each query before it is answered
         self.before: Callable[[str, str], object] = lambda run, assignment: None
@@ -77,6 +79,10 @@ class ScriptedLauncher:
 
     async def bind(self) -> None:
         return None
+
+    async def request(self, message: Mapping[str, Any]) -> dict[str, Any]:
+        self.requests.append(dict(message))
+        return {"ok": False, "reason": "bad_request"}
 
     async def query(self, run: str, assignment: str) -> dict[str, Any]:
         self.before(run, assignment)

@@ -11,11 +11,16 @@ id with another binding is refused here: nothing is answered and the refusal is 
 (``manifest.BINDING_REFUSAL_KIND``).
 
 An id with no log is executed only for a `command` frame whose binding's assignment has a ``live``
-record that no later epoch of its run supersedes [``command_admission``]. ``begin`` is durable before
-the engine is given the command, and ``done`` is written only from the evidence: the engine's reply, or
-the launcher's reading that the engine is gone or cannot be told [``answer_from_evidence``]. Every
-other case has its negative answer, durable before it is sent [``durable_negative_answer``]. An
-``abort`` of a ``pending`` or ``live`` assignment is neither executed nor answered yet.
+record, or for an ``abort`` a ``pending`` one, that no later epoch of its run supersedes
+[``command_admission``]. ``begin`` is durable before the engine is given the command, or the launcher
+is sent the abort, and ``done`` is written only from the evidence [``answer_from_evidence``]: the
+engine's reply, or the launcher's reading that the engine is gone or cannot be told; of an abort, the
+effect the launcher recorded for this id and what became of the assignment. Every other case has its
+negative answer, durable before it is sent [``durable_negative_answer``].
+
+An ``abort`` is a ``cancel`` of a ``pending`` assignment and a ``stop`` of a ``live`` one, sent under its
+command id again and again until the launcher's reply answers it: an id acts once, however often it is
+sent.
 
 The answer of an execution is given to `answered`, for the newest link to send; a link that is gone
 loses it, and the next welcome delivers the binding again, which the log then answers.
@@ -27,6 +32,7 @@ import asyncio
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ralphd.dist.protocol import codec, engine_records, equality, frames, launcher_wire, manifest, seam
@@ -35,7 +41,7 @@ from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, rea
 from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords, superseded
 
-# the seconds between two looks for an engine's reply
+# the seconds between two looks for what became of an execution
 REPLY_PAUSE = 0.1
 
 OK = "ok"
@@ -44,16 +50,26 @@ ENGINE_GONE = "engine_gone"
 INDETERMINATE = "indeterminate"
 SUPERSEDED = "superseded"
 ALREADY_EXITED = "already_exited"
-ANSWERS: tuple[str, ...] = (OK, REFUSED, ENGINE_GONE, INDETERMINATE, SUPERSEDED, ALREADY_EXITED)
+CANCELLED = "cancelled"
+STOPPED = "stopped"
+ANSWERS: tuple[str, ...] = (
+    OK, REFUSED, ENGINE_GONE, INDETERMINATE, SUPERSEDED, ALREADY_EXITED, CANCELLED, STOPPED,
+)
 
 # the evidence an answer was read from
 ENGINE = "engine"
 LAUNCHER = "launcher"
+EFFECT = "effect"  # the launcher's effect record of an abort's id
 RECORD = "record"
 LOG = "log"
 
+# the launcher states that say an assignment has ended, or never starts
+ENDED: tuple[str, ...] = ("exited", "cancelled", "refused")
+
 # `query(run, assignment)`: the launcher's reply to that request (``launcher_wire``)
 Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
+# `request(message)`: the launcher's reply to that request
+Request = Callable[[Mapping[str, Any]], Awaitable[Any]]
 # `answered(command, binding, reply)`: send an execution's answer on the newest link, if there is one
 Answered = Callable[[str, Mapping[str, Any], Mapping[str, Any]], Awaitable[None]]
 
@@ -74,6 +90,28 @@ def _negative(frame_type: str, kind: str, record: Mapping[str, Any] | None) -> d
     return _reply(SUPERSEDED, RECORD)
 
 
+def _abort_answer(ending: Mapping[str, Any]) -> str | None:
+    """An abort's answer from the launcher's reply for its id, whose acting id is not ``uncertain``;
+    ``None`` while the assignment has not ended."""
+    effect, state = ending["effect"], ending["state"]
+    if effect == "cancelled":
+        return CANCELLED
+    if effect == "uncertain" or state == "ambiguous":
+        return INDETERMINATE
+    if effect is None or state not in ENDED:
+        return None
+    stopped = effect == "signalled" and state == "exited" and ending["outcome"] == "aborted"
+    return STOPPED if stopped else ALREADY_EXITED
+
+
+@dataclass
+class _Forward:
+    """How far a command got towards its engine."""
+
+    begun: bool = False  # the engine may have it
+    sent: bool = False  # the write to its inbox succeeded
+
+
 class Commands:
     def __init__(
         self,
@@ -81,6 +119,7 @@ class Commands:
         store: WorkerRecords,
         run_root: str | os.PathLike[str],
         query: Query,
+        request: Request,
         clock: Clock,
         answered: Answered,
         fs: Filesystem = REAL,
@@ -89,6 +128,7 @@ class Commands:
         self.store = store
         self.run_root = os.fspath(run_root)
         self.query = query
+        self.request = request
         self.clock = clock
         self.answered = answered
         self.fs = fs
@@ -138,11 +178,9 @@ class Commands:
         if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
             record = None
         if record is not None and frame_type == "command":
-            current = not superseded(record, self.store.assignments())
-            if binding["kind"] == frames.ABORT_KIND:
-                if current and record["state"] in ("pending", "live"):
-                    return None  # neither executed nor answered yet
-            elif (current and record["state"] == "live") or not seam.enabled("command_admission"):
+            running = ("pending", "live") if binding["kind"] == frames.ABORT_KIND else ("live",)
+            admitted = record["state"] in running and not superseded(record, self.store.assignments())
+            if admitted or not seam.enabled("command_admission"):
                 await self._start(command, binding, generation)
                 return None
         reply = _negative(frame_type, binding["kind"], record)
@@ -183,33 +221,16 @@ class Commands:
         self._running[command] = asyncio.ensure_future(self._execute(command, dict(binding)))
 
     async def _execute(self, command: str, binding: Mapping[str, Any]) -> None:
-        """Give the engine the command and write ``done`` from what becomes of it, however long that
-        takes: a launcher or a disk that fails is asked again."""
-        run_dir = os.path.join(self.run_root, binding["run"])
-        forwarded = sent = False  # the engine may have it; the write to its inbox succeeded
+        """Carry the command out and write ``done`` from what becomes of it, however long that takes:
+        a launcher or a disk that fails is asked again."""
+        forward = _Forward()
         found: dict[str, Any] | None = None  # the answer, once read: it does not change
         while True:
             try:
-                if found is None:
-                    reading = launcher_wire.decode_query_reply(
-                        await self.query(binding["run"], binding["assignment"])
-                    )
-                    state = reading["state"]
-                    if forwarded:
-                        # read after the launcher's state: an engine replies before its exit record
-                        found = self._engine_reply(run_dir, command, binding)
-                        if found is None and state in ("exited", "ambiguous"):
-                            found = _reply(INDETERMINATE, LAUNCHER)
-                    elif state in ("exited", "cancelled", "refused"):
-                        found = _reply(ENGINE_GONE, LAUNCHER)
-                    elif state == "ambiguous":
-                        found = _reply(INDETERMINATE, LAUNCHER)
-                    if found is None and state == "live" and not sent:
-                        forwarded = True  # whatever becomes of the write
-                        self._forward(run_dir, command, binding)
-                        sent = True
-                        if not seam.enabled("answer_from_evidence"):
-                            found = _reply(OK, LAUNCHER)
+                if found is None and binding["kind"] == frames.ABORT_KIND:
+                    found = await self._end(command, binding)
+                elif found is None:
+                    found = await self._apply(command, binding, forward)
                 if found is not None:
                     logged = await self.store.answer_command(command, binding, found)
                     break
@@ -219,6 +240,57 @@ class Commands:
             await self.clock.sleep(REPLY_PAUSE)
         del self._running[command]
         await self.answered(command, binding, logged["reply"])
+
+    async def _end(self, command: str, binding: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Send the launcher the abort and read its answer, ``None`` while there is none."""
+        ending = await self._ask_end(command, binding)
+        if ending["effect"] == "none" and ending["acting"] is not None:
+            # its own request repeats what the acting id did, and does nothing more
+            acting = await self._ask_end(ending["acting"], binding)
+            if acting["effect"] is None:
+                return None
+            if acting["effect"] == "uncertain":
+                return _reply(INDETERMINATE, EFFECT)
+        answer = _abort_answer(ending)
+        if answer is None and not seam.enabled("answer_from_evidence"):
+            answer = STOPPED
+        return None if answer is None else _reply(answer, EFFECT)
+
+    async def _ask_end(self, command: str, binding: Mapping[str, Any]) -> dict[str, Any]:
+        record = self.store.assignment(binding["assignment"])
+        pending = record is not None and record["state"] == "pending"
+        return launcher_wire.decode_end_reply(await self.request({
+            "verb": "cancel" if pending else "stop",
+            **{name: binding[name] for name in ("run", "assignment", "epoch")},
+            "command": command,
+        }))
+
+    async def _apply(
+        self, command: str, binding: Mapping[str, Any], forward: _Forward
+    ) -> dict[str, Any] | None:
+        """Give the engine the command, once it is seen ``live``, and read its answer, ``None`` while
+        there is none."""
+        run_dir = os.path.join(self.run_root, binding["run"])
+        reading = launcher_wire.decode_query_reply(await self.query(binding["run"], binding["assignment"]))
+        state = reading["state"]
+        if forward.begun:
+            # read after the launcher's state: an engine replies before its exit record
+            found = self._engine_reply(run_dir, command, binding)
+            if found is not None:
+                return found
+            if state in ("exited", "ambiguous"):
+                return _reply(INDETERMINATE, LAUNCHER)
+        elif state in ENDED:
+            return _reply(ENGINE_GONE, LAUNCHER)
+        elif state == "ambiguous":
+            return _reply(INDETERMINATE, LAUNCHER)
+        if state == "live" and not forward.sent:
+            forward.begun = True  # whatever becomes of the write
+            self._forward(run_dir, command, binding)
+            forward.sent = True
+            if not seam.enabled("answer_from_evidence"):
+                return _reply(OK, LAUNCHER)
+        return None
 
     def _forward(self, run_dir: str, command: str, binding: Mapping[str, Any]) -> None:
         """Put the command in the inbox of its binding's engine. Written again, it is the same file,

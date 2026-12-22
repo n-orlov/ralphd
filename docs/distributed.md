@@ -1176,21 +1176,20 @@ refusal is logged once as evidence of kind `binding_refusal` (the id, the bindin
 received), which the next `hello` carries.
 
 An id with no log is executed only for a `command` whose binding's assignment has a `live` record of that
-run and epoch, with no record of a later epoch of the run (`command_admission`). Every other case is
+run and epoch, or for an `abort` a `pending` one, with no record of a later epoch of the run
+(`command_admission`). Every other case is
 answered at once, `done` without a `begin`, durable before it is sent (`durable_negative_answer`):
 
 | Record | `command` | `lookup` | Evidence `source` |
 |---|---|---|---|
 | none | `superseded` | `superseded` | `log` |
-| `pending` | `superseded` | `superseded` | `record` |
-| `live`, of the run's latest epoch | executed | `superseded` | `record` |
+| `pending` | `superseded`; an `abort`, of the run's latest epoch, is executed: `cancel` | `superseded` | `record` |
+| `live`, of the run's latest epoch | executed; an `abort` as `stop` | `superseded` | `record` |
 | `finished` | `engine_gone`; an `abort` `already_exited` | `superseded` | `record` |
 | `never_started` | `superseded`; an `abort` `already_exited` | `superseded` | `record` |
 
-An `abort` of a `pending` or `live` assignment is neither executed nor answered yet, so its id stays
-unanswered.
-
-An execution writes `begin`, durably, before the engine is given anything. It then asks the launcher: a
+An execution writes `begin`, durably, before the engine is given anything or the launcher is sent an
+abort. For a command that is no abort it then asks the launcher: a
 `live` engine gets the command in its epoch's inbox, and a write that fails is made again; an engine read
 `exited`, `cancelled` or `refused` is `engine_gone`, and an `ambiguous` one `indeterminate`; any other
 reading is asked again. After the forward the engine's reply is looked for every 0.1 s: its `ok` or
@@ -1200,6 +1199,22 @@ with its `source` `engine` or `launcher`, and the answer is then sent on the new
 answer that finds no link is not lost: the next welcome delivers the binding again, and the log answers.
 A negative answer or a `begin` that cannot be written ends the link, so the next welcome delivers it
 again.
+
+An `abort` sends the launcher `cancel` while the record is `pending` and `stop` once it is `live`, under
+its own command id, and the same request again every 0.1 s until the reply answers it: a request or a
+reply that is lost costs nothing, since an id acts once. A launcher that cannot be reached, refuses or
+reads `unreadable` answers nothing yet. The answer comes from the effect the launcher keeps for this id
+("The launcher" above), with `source` `effect`. The first row that matches decides:
+
+| The id's effect | The assignment at the launcher | Answer |
+|---|---|---|
+| `cancelled` | `cancelled` | `cancelled` |
+| `none`, and its acting id's effect is `uncertain` | any | `indeterminate` |
+| `uncertain` | any | `indeterminate` |
+| any | `ambiguous` | `indeterminate` |
+| any | not ended | none yet |
+| `signalled` | `exited` with outcome `aborted` | `stopped` |
+| any | `exited`, `cancelled`, `refused` | `already_exited` |
 
 ### The compatibility table
 

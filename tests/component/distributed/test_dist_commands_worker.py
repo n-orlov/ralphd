@@ -2,7 +2,7 @@
 
 The real session, command handling and records of node-a's worker, fed the frames a test writes, with
 a launcher whose answers the test writes and the fake engine in process. The engine takes a command
-only when a test steps it.
+only when a test steps it. An abort is sent to the real launcher, on the worker's run root.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import errno
 import hashlib
+import signal
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,8 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.launcher.launcher import effect_path
+from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import codec, engine_records, frames, manifest, seam
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import commands as worker_commands
@@ -30,6 +33,7 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine, read_counter
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, live, reply
+from tests.component.distributed.test_dist_launcher_evidence import Node, write_effect
 
 pytestmark = pytest.mark.component
 
@@ -51,7 +55,7 @@ class Failing(Filesystem):
 
 
 class Commanded:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, launcher=None) -> None:
         self.state = directory / "state"
         self.run_root = directory / "runs"
         self.run_dir = self.run_root / "run-1"
@@ -60,7 +64,7 @@ class Commanded:
         self.clock = FakeClock()
         self.fs = Failing()  # the records'
         self.inbox_fs = Failing()  # the engine's inbox and replies
-        self.launcher = ScriptedLauncher()
+        self.launcher = launcher or ScriptedLauncher()
         self.engine: FakeEngine | None = None
         self.links = 0
         self.number = 0
@@ -76,8 +80,8 @@ class Commanded:
             await self.session.result(command, binding, found)
 
         self.commands = Commands(
-            store=self.records, run_root=self.run_root, query=self.launcher.query, clock=self.clock,
-            answered=answered, fs=self.inbox_fs,
+            store=self.records, run_root=self.run_root, query=self.launcher.query, request=self.launcher.request,
+            clock=self.clock, answered=answered, fs=self.inbox_fs,
         )
 
     async def restart(self) -> None:
@@ -337,6 +341,7 @@ NOT_EXECUTED = [
     ("live", "lookup", "note", "superseded", "record"),
     ("finished", "lookup", "note", "superseded", "record"),
     ("never_started", "lookup", "note", "superseded", "record"),
+    ("pending", "lookup", "abort", "superseded", "record"),
     ("live", "lookup", "abort", "superseded", "record"),
     ("finished", "lookup", "abort", "superseded", "record"),
 ]
@@ -355,27 +360,17 @@ async def test_only_the_bound_running_assignment_executes(worker, state, frame_t
     assert not worker.forwarded() and read_counter(worker.run_dir) == 0
 
 
-@pytest.mark.parametrize("state", ["pending", "live"])
-async def test_an_abort_of_a_running_assignment_is_neither_executed_nor_answered(worker, state: str) -> None:
-    await worker.take(state)
-    worker.spawn()
-
-    await worker.deliver(kind="abort")
-    await worker.run()
-
-    assert (worker.answers(), worker.log(), worker.forwarded()) == ([], None, False)
-
-
-async def test_an_older_epochs_live_record_executes_nothing(worker) -> None:
+@pytest.mark.parametrize("kind", ["note", "abort"])
+async def test_an_older_epochs_live_record_executes_nothing(worker, kind: str) -> None:
     await worker.take("live")
     worker.spawn()
     await worker.records.accept(manifests.assignment_frame(1, epoch=2, assignment="a-1-2"))
 
-    await worker.deliver()
+    await worker.deliver(kind=kind)
     await worker.run()
 
     assert worker.answers() == [("c-1", "superseded", None)]
-    assert not worker.forwarded()
+    assert not worker.forwarded() and worker.launcher.requests == []
 
 
 async def test_a_binding_of_another_epoch_than_the_records_executes_nothing(worker) -> None:
@@ -529,6 +524,261 @@ async def test_a_begin_that_no_execution_holds_is_unfinished_when_it_is_met(work
     assert worker.log() == "unfinished" and not worker.forwarded()
 
 
+# ---- aborts, with the real launcher -----------------------------------------------------------------
+
+
+class OfNode:
+    """The launcher of a `Node` as the worker reaches it: each request kept, with the log of its
+    command as it was sent."""
+
+    def __init__(self) -> None:
+        self.node: Node | None = None
+        self.log = lambda command: None
+        self.requests: list[tuple[str, str]] = []  # (verb, command id)
+        self.logs: list[str | None] = []
+        # called with each request and what answers it, for a test to lose one or the other
+        self.through = lambda message, handle: handle(message)
+
+    async def query(self, run: str, assignment: str) -> dict:
+        return self.node.launchers[-1].handle({"verb": "query", "run": run, "assignment": assignment})
+
+    async def request(self, message: dict) -> dict:
+        self.requests.append((message["verb"], message["command"]))
+        self.logs.append(self.log(message["command"]))
+        return self.through(message, self.node.launchers[-1].handle)
+
+
+class Aborting(Commanded):
+    """The worker with a real launcher on its run root, whose engines run only as a test says."""
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__(directory, OfNode())
+        self.node = self.launcher.node = Node(self.run_root)
+        self.launcher.log = self.log
+
+    async def abort(self, command: str = "c-1") -> None:
+        await self.deliver(command=command, kind="abort")
+        await self.run()
+
+    def effect(self, command: str = "c-1") -> str:
+        return codec.decode(Path(effect_path(self.run_root, "a-1", command)).read_bytes())["effect"]
+
+
+@pytest.fixture
+async def aborting(tmp_path):
+    seam.reset_hits()
+    one = Aborting(tmp_path)
+    await one.connect()
+    yield one
+    one.commands.close()
+    one.session.close()
+    one.node.close()
+
+
+def terminated(child) -> None:
+    """The engine ends of the launcher's signal, with no exit record."""
+    child.die(-signal.SIGTERM)
+
+
+def completed(child) -> None:
+    child.run()
+    child.end(0)
+
+
+async def test_an_abort_of_a_pending_assignment_begins_and_cancels_it(aborting) -> None:
+    await aborting.take("pending")
+    aborting.node.open()
+
+    await aborting.abort()
+
+    assert (aborting.launcher.requests, aborting.launcher.logs) == ([("cancel", "c-1")], ["begin"])
+    assert aborting.results == [{"command": "c-1", "answer": "cancelled", "result": None, "source": "effect"}]
+    assert (aborting.log(), aborting.effect(), aborting.node.record()["state"]) == ("done", "cancelled", "cancelled")
+    assert aborting.states_at_send == ["done"]
+
+
+@pytest.mark.parametrize(("ends", "answered"), [(terminated, "stopped"), (completed, "already_exited")])
+async def test_an_abort_of_a_live_assignment_begins_and_stops_it(aborting, ends, answered: str) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+
+    await aborting.abort()
+    assert set(aborting.launcher.requests) == {("stop", "c-1")} and set(aborting.launcher.logs) == {"begin"}
+    assert (aborting.answers(), aborting.log(), aborting.effect()) == ([], "begin", "signalled")
+
+    ends(child)
+    await aborting.run()
+    assert (aborting.answers(), aborting.log()) == ([("c-1", answered, None)], "done")
+    assert aborting.results[0]["source"] == "effect"
+    assert not aborting.forwarded()
+
+
+async def test_an_abort_at_starting_acts_on_nothing_and_waits_for_the_end(aborting) -> None:
+    await aborting.take("pending")
+    _, child = aborting.node.start()
+
+    await aborting.abort()
+    assert (aborting.answers(), aborting.effect()) == ([], "not_acted")
+
+    completed(child)
+    await aborting.run()
+    assert aborting.answers() == [("c-1", "already_exited", None)]
+    assert aborting.effect() == "not_acted"
+
+
+async def test_two_aborts_of_one_assignment_have_one_effect_and_each_its_answer(aborting) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    await aborting.abort("c-1")
+    await aborting.abort("c-2")
+    assert (aborting.effect("c-1"), aborting.effect("c-2"), aborting.answers()) == ("signalled", "none", [])
+
+    terminated(child)
+    await aborting.run()
+
+    assert sorted(aborting.answers()) == [("c-1", "stopped", None), ("c-2", "already_exited", None)]
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_an_abort_whose_acting_id_is_uncertain_is_indeterminate(aborting, ended: bool) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    write_effect(aborting.node, "begin", command="c-0")  # its launcher died around the signal
+    if ended:
+        completed(child)
+
+    await aborting.abort()
+
+    assert aborting.answers() == [("c-1", "indeterminate", None)]
+    assert (aborting.effect("c-0"), aborting.effect("c-1")) == ("uncertain", "none")
+
+
+async def test_an_abort_whose_own_effect_is_uncertain_is_indeterminate(aborting) -> None:
+    await aborting.take("live")
+    aborting.node.live()
+    write_effect(aborting.node, "begin")
+
+    await aborting.abort()
+
+    assert (aborting.answers(), aborting.effect()) == ([("c-1", "indeterminate", None)], "uncertain")
+
+
+async def test_an_abort_of_a_pending_assignment_whose_lock_is_held_is_indeterminate(aborting) -> None:
+    await aborting.take("pending")
+    aborting.node.open()
+    lock = try_lock(aborting.run_dir)
+    try:
+        await aborting.abort()
+    finally:
+        lock.release()
+
+    assert aborting.answers() == [("c-1", "indeterminate", None)]
+    assert aborting.node.record()["state"] == "ambiguous"
+
+
+async def test_an_assignment_that_turns_ambiguous_after_the_signal_leaves_the_abort_indeterminate(aborting) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    await aborting.abort()
+    assert aborting.answers() == []
+
+    aborting.node.open()  # the engine is adopted, and leaves no exit record
+    terminated(child)
+    await aborting.run()
+
+    assert aborting.answers() == [("c-1", "indeterminate", None)]
+    assert (aborting.effect(), aborting.node.record()["state"]) == ("signalled", "ambiguous")
+
+
+@pytest.mark.parametrize("read", [False, True], ids=["request-lost", "reply-lost"])
+async def test_an_abort_lost_on_its_way_is_sent_again_with_its_id_and_acts_once(aborting, read: bool) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    lost: list[dict] = []
+
+    def lose(message, handle):
+        if len(lost) == 2:
+            return handle(message)
+        lost.append(message)
+        if read:
+            handle(message)
+        raise EOFError("the launcher ended the connection")
+
+    aborting.launcher.through = lose
+    await aborting.abort()
+    terminated(child)
+    await aborting.run()
+
+    assert set(aborting.launcher.requests) == {("stop", "c-1")} and len(lost) == 2
+    assert (aborting.answers(), aborting.effect()) == ([("c-1", "stopped", None)], "signalled")
+
+
+@pytest.mark.parametrize("said", [
+    {"ok": False, "reason": "io_error"},
+    {"ok": True, "state": "unreadable", "reason": None, "effect": None, "acting": None},
+    {"ok": True, "state": "live", "reason": None, "effect": None, "acting": None},
+    {"ok": True, "state": "live", "reason": None, "effect": "begin", "acting": None},
+    {"ok": True, "state": "exited", "reason": None, "effect": "signalled", "acting": None},
+    "refused",
+])
+async def test_a_launcher_reply_that_says_no_effect_answers_nothing(aborting, said) -> None:
+    await aborting.take("pending")
+    aborting.node.open()
+    aborting.launcher.through = lambda message, handle: said
+    await aborting.abort()
+    assert (aborting.answers(), aborting.log()) == ([], "begin")
+
+    aborting.launcher.through = lambda message, handle: handle(message)
+    await aborting.run()
+    assert aborting.answers() == [("c-1", "cancelled", None)]
+
+
+async def test_an_abort_whose_begin_cannot_be_written_asks_the_launcher_nothing(aborting) -> None:
+    await aborting.take("pending")
+    aborting.node.open()
+    aborting.fs.armed = True
+
+    with pytest.raises(Unacceptable, match="no sync"):
+        await aborting.deliver(kind="abort")
+    await aborting.run()
+    assert (aborting.launcher.requests, aborting.answers()) == ([], [])
+
+    await aborting.connect()
+    await aborting.abort()
+    assert aborting.answers() == [("c-1", "cancelled", None)]
+
+
+async def test_an_abort_in_flight_is_joined_and_its_answer_stays(aborting) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    await aborting.abort()
+    await aborting.deliver("lookup", kind="abort")
+    await aborting.connect()
+    await aborting.abort()
+    assert aborting.answers() == []
+
+    terminated(child)
+    await aborting.run()
+    assert aborting.answers() == [("c-1", "stopped", None)]
+
+    await aborting.records.finish("a-1", manifests.completion(1, outcome="aborted"))
+    await aborting.deliver(kind="abort")
+    assert aborting.answers() == [("c-1", "stopped", None)] * 2
+
+
+async def test_an_abort_begun_before_a_restart_is_indeterminate_whatever_its_effect_became(aborting) -> None:
+    await aborting.take("live")
+    _, child = aborting.node.live()
+    await aborting.abort()
+
+    await aborting.restart()
+    terminated(child)
+    await aborting.abort()
+
+    assert (aborting.answers(), aborting.log()) == ([("c-1", "indeterminate", None)], "unfinished")
+    assert aborting.effect() == "signalled"
+
+
 # ---- through the worker's own start -----------------------------------------------------------------
 
 
@@ -560,3 +810,41 @@ async def test_a_started_worker_answers_the_commands_its_welcome_brings(tmp_path
 
     superseded = codec.canonical_dumps({"answer": "superseded", "result": None}).decode()
     assert [tuple(row) for row in rows] == [("c-1", superseded), ("c-2", superseded)]
+
+
+async def test_a_started_worker_cancels_what_an_abort_names_and_its_run_ends_aborted(tmp_path, monkeypatch) -> None:
+    import sqlite3
+    import tempfile
+
+    from ralphd.dist.controller import assignments
+    from tests.component.distributed.test_dist_worker_start import Admitting
+    from tests.component.distributed.test_dist_worker_start import Node as Started
+    from tests.event_wait import wait_for_event_async
+
+    monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
+    controller = Admitting(tmp_path, monkeypatch)
+    with contextlib.closing(sqlite3.connect(tmp_path / "catalogue.db", isolation_level=None)) as conn:
+        conn.execute("UPDATE command_bindings SET kind = 'abort'")
+    with tempfile.TemporaryDirectory(prefix="wa-") as short, contextlib.closing(controller.conn):
+        node = Started(tmp_path, Path(short))
+        try:
+            await node.take_assignments()
+
+            def ended():
+                return controller.ledger.read(lambda view: view.rows("SELECT run_id, outcome FROM verdicts")) or None
+
+            def answered():
+                rows = controller.ledger.read(lambda view: view.rows("SELECT answer FROM command_bindings"))
+                return [codec.decode(answer)["answer"] for (answer,) in rows] if all(a for (a,) in rows) else None
+
+            async with node.launching(), controller.listening() as url, node.running(url):
+                verdicts = await wait_for_event_async(ended, what="the aborted run to end")
+                answers = await wait_for_event_async(answered, what="both aborts to be answered")
+        finally:
+            for launcher in node.launchers:
+                launcher.close()
+
+    assert [tuple(row) for row in verdicts] == [("run-1", "aborted")]
+    assert sorted(answers) == ["already_exited", "cancelled"]
+    assert node.records.assignment("a-1")["state"] == "never_started"
+    assert "start" not in node.verbs()
