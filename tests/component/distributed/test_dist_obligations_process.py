@@ -14,6 +14,16 @@ Run as a program, this module is one of those processes: ``controller``, ``worke
   (``how`` is ``ended-at-spawn``) or runs with the guard ``how`` disabled;
 * an engine that detaches, while ``<dir>/detach`` says how, or that stops between its exit record and
   its lock's release (``point`` is ``exit-held``).
+
+For the crashes between paired steps, each process also has barriers between the two:
+
+* controller: ``before_send``, an assignment committed and its frame not sent;
+* worker: ``tuple_written`` and ``done_written`` (durable, nothing sent), ``logged:<kind>`` (that
+  evidence durable, not sent), ``probed`` (a scan's first read made, its second not), ``marked_one``
+  and ``marked_all`` (a start's ``begin`` entries becoming ``unfinished``, no abort sent again);
+  while ``<dir>/ends-lost`` is there, no ``cancel`` or ``stop`` reaches the launcher;
+* engine: while ``<dir>/zero-mark`` is there, ``mark`` of ``test_dist_redelivery_processes``: its
+  source created and no zero mark yet.
 """
 
 from __future__ import annotations
@@ -36,17 +46,20 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.launcher.launcher import effect_path
+from ralphd.dist.launcher.launcher import STATE_DIR, effect_path
 from ralphd.dist.lock import LockState, read_lock
-from ralphd.dist.protocol import codec, engine_records, manifest, seam
+from ralphd.dist.protocol import codec, engine_records, manifest, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
 from ralphd.dist.worker.launcher_client import LauncherClient
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.scan import Scanner
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake.engine import FakeEngine, read_counter, read_oracle
 from ralphd.testing.distfake.proxy import Data
 from tests.component.distributed import test_dist_abort_processes as chain
 from tests.component.distributed import test_dist_launcher_processes as cells
+from tests.component.distributed import test_dist_redelivery_processes as redelivery
 from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -57,18 +70,84 @@ WRITTEN = "written"  # one line per `cancel` or `stop` a worker has written to t
 DETACH = "detach"  # while it is there, the chain's engines detach, in the way it says
 ENDED_AT_SPAWN = "ended-at-spawn"
 EXIT_HELD = "exit-held"
+ENDS_LOST = "ends-lost"
+ZERO_MARK = "zero-mark"
+
+BEFORE_SEND = "before_send"
+TUPLE_WRITTEN = "tuple_written"
+DONE_WRITTEN = "done_written"
+LOGGED = "logged"
+PROBED = "probed"
+MARKED_ONE = "marked_one"
+MARKED_ALL = "marked_all"
 
 
 # --- the processes ----------------------------------------------------------------------------------
 
 
+def controller_process(directory: str, point: str, config: str) -> int:
+    hold, send = chain.Hold(directory, "controller"), transport.send_text
+
+    async def send_text(connection: Any, data: Any) -> None:
+        if codec.decode(data)["type"] == "assignment":
+            hold.reach(BEFORE_SEND)
+        await send(connection, data)
+
+    transport.send_text = send_text
+    return chain.controller_process(directory, point, config)
+
+
+def between_the_workers_steps(directory: str) -> None:
+    """Barriers that stop the whole worker, its event loop with it, between a step and the next."""
+    hold = chain.Hold(directory, "worker")
+    complete, log, log_evidence = WorkerRecords._complete, WorkerRecords._log, WorkerRecords._log_evidence
+    unfinish, unfinish_begun, read = WorkerRecords._unfinish, WorkerRecords._unfinish_begun, Scanner._read
+
+    def completed(self: WorkerRecords, *args: Any) -> Any:
+        record = complete(self, *args)
+        hold.reach(TUPLE_WRITTEN)
+        return record
+
+    def logged(self: WorkerRecords, command: str, binding: Any, state: str, *args: Any) -> Any:
+        record = log(self, command, binding, state, *args)
+        if state == "done":
+            hold.reach(DONE_WRITTEN)
+        return record
+
+    def evidence_logged(self: WorkerRecords, kind: str, body: Any) -> int:
+        identity = log_evidence(self, kind, body)
+        hold.reach(f"{LOGGED}:{kind}")
+        return identity
+
+    def marked(self: WorkerRecords, command: str) -> Any:
+        record = unfinish(self, command)
+        hold.reach(MARKED_ONE)
+        return record
+
+    def all_marked(self: WorkerRecords) -> set[str]:
+        commands = unfinish_begun(self)
+        hold.reach(MARKED_ALL)
+        return commands
+
+    async def probed(self: Scanner, *args: Any) -> Any:
+        found = await read(self, *args)
+        hold.reach(PROBED)
+        return found
+
+    WorkerRecords._complete, WorkerRecords._log, WorkerRecords._log_evidence = completed, logged, evidence_logged
+    WorkerRecords._unfinish, WorkerRecords._unfinish_begun, Scanner._read = marked, all_marked, probed
+
+
 def worker_process(directory: str, point: str) -> int:
+    between_the_workers_steps(directory)
     exchange = LauncherClient._exchange
 
     async def written(self: LauncherClient, message: Any) -> Any:
         verb = message["verb"]
         if verb not in ("cancel", "stop"):
             return await exchange(self, message)
+        if os.path.exists(os.path.join(directory, ENDS_LOST)):
+            raise ConnectionResetError("the test loses this request unsent")
         await asyncio.to_thread(chain.Hold(directory, "worker").reach, f"writing:{verb}")
         writer = self._streams[1]
         drain = writer.drain
@@ -122,11 +201,16 @@ def engine_process(directory: str, point: str, argument: str) -> int:
     how = Path(directory) / DETACH
     if how.exists():
         return fake.detaching_engine(directory, how.read_text(encoding="ascii"), argument)
-    if point != EXIT_HELD:
+    zero_mark = (Path(directory) / ZERO_MARK).exists()
+    if point != EXIT_HELD and not zero_mark:
         return chain.engine_process(directory, point, argument)
     launch = engine_records.read_launch_argument(argument)
-    fs = HeldAtRelease(fake.Barrier(directory, EXIT_HELD))
-    return asyncio.run(FakeEngine(launch.pop("run_dir"), clock=SystemClock(), fs=fs, **launch).run())
+    run_dir = launch.pop("run_dir")
+    if zero_mark:
+        fs = redelivery.EngineFiles(fake.Barrier(directory, "mark"), run_dir, launch["epoch"])
+    else:
+        fs = HeldAtRelease(fake.Barrier(directory, EXIT_HELD))
+    return asyncio.run(FakeEngine(run_dir, clock=SystemClock(), fs=fs, **launch).run())
 
 
 # --- a launcher and its engines ---------------------------------------------------------------------
@@ -297,16 +381,19 @@ def test_a_pid_recycled_between_the_look_and_the_signal_is_never_signalled(host,
 
 
 class Obliged(chain.Aborting):
-    """node-a's four processes, which also keeps each hello the relay was given."""
+    """node-a's four processes, which also keeps each hello the relay was given and every frame's
+    type."""
 
     module = MODULE
 
     def __init__(self, directory: Path, identity: str, point: str) -> None:
         self.hellos: list[dict] = []
+        self.types: list[str] = []
         super().__init__(directory, identity, point)
 
     def _tap(self, data: Data) -> bool:
         frame = codec.decode(data)
+        self.types.append(frame["type"])
         if frame["type"] == "hello":
             self.hellos.append(frame)
         return super()._tap(data)
@@ -611,10 +698,253 @@ async def test_a_matched_child_dying_unrecorded_with_its_launcher_unreaping_is_l
         assert len(one.oracle(chain.FAULTED, "start")) == 1
 
 
+# --- (4) a crash between each pair of steps ---------------------------------------------------------
+
+
+async def both_running(one: Obliged) -> None:
+    await one.running()
+    await one.admin("submit", run=chain.HEALTHY, payload=chain.SCRIPTS[chain.HEALTHY], node="node-a")
+    await one.at_hold(chain.HEALTHY)
+    await one.recorded({chain.FAULTED: "live", chain.HEALTHY: "live"})
+
+
+async def lock_given_up(one: Obliged, run: str) -> None:
+    """An engine writes its exit record while it still has its lock."""
+    await wait_for_event_async(
+        lambda: read_lock(one.run_dir(run)) is LockState.FREE or None, what=f"{run}'s lock"
+    )
+
+
+async def outcomes(one: Obliged, expected: dict[str, str]) -> None:
+    await wait_for_event_async(
+        lambda: dict(one.verdicts()) == expected or None, what=f"the verdicts {expected}"
+    )
+    assert len(one.verdicts()) == len(expected)
+
+
+def one_engine_each_and_no_hold(one: Obliged, *runs: str) -> None:
+    for run in runs:
+        assert (one.asked(run), one.spawned(run), len(one.oracle(run, "start"))) == (1, 1, 1)
+    assert one.causes() == [] and one.rows("SELECT * FROM stop") == []
+
+
+async def between_a_commit_and_its_send(one: Obliged, port: int) -> None:
+    one.arm("controller", BEFORE_SEND)
+    await one.request("submit", run=chain.FAULTED, payload=chain.SCRIPTS[chain.FAULTED], node="node-a")
+    await one.held("controller", BEFORE_SEND)
+    [committed] = one.assignments()
+    assert (one.sent, one.records()) == ([], [])
+    one.kill_controller()
+    await one.start_controller("none", port)
+
+    await one.at_hold(chain.FAULTED)
+    assert [frame["type"] for frame in one.sent][0] == "resend"
+    await one.finish(chain.FAULTED)
+    await outcomes(one, {chain.FAULTED: "succeeded"})
+    [accepted] = one.assignments()
+    assert accepted[:-1] == committed[:-1] and accepted[-1] == "accepted"
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_a_start_marking_and_sending_again(one: Obliged, port: int) -> None:
+    await one.running()
+    one.arm("worker", "after_begin:c-1")
+    await one.abort("c-1")
+    await one.held("worker", "after_begin:c-1")
+    one.kill_worker()
+    one.arm("worker", MARKED_ALL)
+    one.start_worker("none")
+    await one.held("worker", MARKED_ALL)
+    assert (one.logged(), one.ends(), one.signals()) == ("unfinished", [], 0)
+    one.kill_worker()
+    await one.restart_worker()  # which marks nothing
+
+    await outcomes(one, {chain.FAULTED: "aborted"})
+    assert await one.answers("c-1") == ["indeterminate"]
+    assert set(one.ends()) == {"stop c-1"}
+    assert (one.signals(), one.kills()) == (1, 1)
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_a_tuple_and_its_send(one: Obliged, port: int) -> None:
+    await one.running()
+    one.arm("worker", TUPLE_WRITTEN)
+    await one.finish(chain.FAULTED)
+    await one.held("worker", TUPLE_WRITTEN)
+    [record] = one.records()
+    assert record["state"] == "finished" and record["completion"]["outcome"] == "succeeded"
+    assert "finished" not in one.types and one.verdicts() == []
+    one.kill_worker()
+    before = len(one.hellos)
+    await one.restart_worker()
+
+    [entry] = one.hellos[before]["entries"]
+    assert entry["completion"] == record["completion"]
+    await outcomes(one, {chain.FAULTED: "succeeded"})
+    assert one.records()[0]["completion"] == record["completion"]
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_an_answer_and_its_send(one: Obliged, port: int) -> None:
+    await one.running()
+    one.arm("worker", DONE_WRITTEN)
+    await one.request("command", id="c-1", run=chain.FAULTED, kind="note", arguments={})
+    await one.held("worker", DONE_WRITTEN)
+    assert one.logged() == "done" and one.bound() == {"c-1": None}
+    assert "result" not in one.types and read_counter(one.run_dir(chain.FAULTED)) == 1
+    one.kill_worker()
+    await one.restart_worker()
+
+    assert await one.answers("c-1") == ["ok"]
+    await one.finish(chain.FAULTED)  # the engine takes every waiting command before it exits
+    await outcomes(one, {chain.FAULTED: "succeeded"})
+    assert read_counter(one.run_dir(chain.FAULTED)) == 1
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_an_evidence_write_and_its_report(one: Obliged, port: int) -> None:
+    """The source is replaced, and put back once the worker has logged it: only the log says so."""
+    await one.running()
+    source = Path(engine_records.source_path(str(one.run_dir(chain.FAULTED)), 1))
+    kept, other = source.with_name("kept"), source.with_name("other")
+    other.write_bytes(source.read_bytes())
+    one.arm("worker", f"{LOGGED}:{manifest.HISTORY_KIND}")
+    os.link(source, kept)
+    os.replace(other, source)
+    await one.held("worker", f"{LOGGED}:{manifest.HISTORY_KIND}")
+    assert "evidence" not in one.types and one.causes() == []
+    one.kill_worker()
+    os.replace(kept, source)
+    [logged] = WorkerRecords(one.directory / "state").evidence()
+    before = len(one.hellos)
+    await one.restart_worker()
+
+    assert [(e["id"], e["kind"]) for e in one.hellos[before]["evidence"]] == [(logged["id"], logged["kind"])]
+    await wait_for_event_async(lambda: one.causes() or None, what="the hold")
+    assert one.causes() == [(chain.FAULTED, "history_unavailable")] and one.verdicts() == []
+    await wait_for_event_async(
+        lambda: one.types.count("evidence_ack") or None, what="the evidence to be acknowledged"
+    )
+    assert one.spawned(chain.FAULTED) == 1
+
+
+async def between_a_probe_and_its_second_read(one: Obliged, port: int) -> None:
+    """The engine ends between the two, so what the first read said is out of date."""
+    await one.running()
+    one.kill_worker()
+    before = len(one.hellos)
+    one.arm("worker", PROBED)
+    one.start_worker("none")
+    await one.held("worker", PROBED)
+    assert len(one.hellos) == before and one.state()["state"] == "live"
+    one.kill_worker()
+    await one.finish(chain.FAULTED)
+    await lock_given_up(one, chain.FAULTED)
+    await one.restart_worker()
+
+    hello = one.hellos[before]
+    [entry] = hello["entries"]
+    assert (hello["scan"], entry["launcher"]["state"], entry["lock"]["reading"]) == ("ok", "exited", "free")
+    await outcomes(one, {chain.FAULTED: "succeeded"})
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_a_source_and_its_zero_mark(one: Obliged, port: int) -> None:
+    (one.directory / ZERO_MARK).touch()
+    await one.submitted()
+    reached = one.directory / fake.REACHED_FILE
+    await wait_for_event_async(lambda: reached.exists() or None, what="the source, no mark yet")
+    run_dir = str(one.run_dir(chain.FAULTED))
+    source, mark, identity = (
+        Path(engine_records.source_path(run_dir, 1)),
+        Path(engine_records.mark_path(run_dir, 1)),
+        Path(engine_records.identity_path(run_dir)),
+    )
+    assert source.read_bytes() == b"" and not mark.exists() and not identity.exists()
+    [(_, pid, started)] = [line.split() for line in chain.lines(one.directory, chain.SPAWNS)]
+    kill_engine(int(pid), int(started))
+    await wait_for_event_async(
+        lambda: (one.state() or {}).get("state") == "ambiguous" or None, what="the child's end"
+    )
+    one.kill_worker()
+    await one.restart_worker()
+
+    await wait_for_event_async(lambda: one.causes() or None, what="the hold")
+    assert one.causes() == [(chain.FAULTED, "launch_ambiguous")]
+    assert one.verdicts() == [] and one.rows("SELECT * FROM events") == []
+    assert not mark.exists() and not identity.exists()
+    assert (one.asked(chain.FAULTED), one.spawned(chain.FAULTED)) == (1, 1)
+
+
+async def between_the_rows_of_a_launcher_start(one: Obliged, port: int) -> None:
+    await both_running(one)
+    one.kill_launcher()
+    for run in (chain.FAULTED, chain.HEALTHY):
+        await one.finish(run)
+        await lock_given_up(one, run)
+
+    def rows() -> list[str]:
+        records = (one.root / STATE_DIR).glob("*.json")
+        return sorted(json.loads(path.read_bytes())["state"] for path in records)
+
+    one.arm("launcher", "exited")
+    one.spawn("launcher", "none")
+    await one.held("launcher", "exited")
+    assert rows() == ["exited", "live"]
+    one.kill_launcher()
+    await one.start_launcher()
+
+    assert rows() == ["exited", "exited"]
+    await outcomes(one, {chain.FAULTED: "succeeded", chain.HEALTHY: "succeeded"})
+    one_engine_each_and_no_hold(one, chain.FAULTED, chain.HEALTHY)
+
+
+async def between_the_entries_of_a_worker_start(one: Obliged, port: int) -> None:
+    await both_running(one)
+    (one.directory / ENDS_LOST).touch()
+    await one.abort("c-1")
+    await one.request("abort", id="c-2", run=chain.HEALTHY)
+    await one.has_logged("begin", "c-1")
+    await one.has_logged("begin", "c-2")
+    one.kill_worker()
+    (one.directory / ENDS_LOST).unlink()
+    one.arm("worker", MARKED_ONE)
+    one.start_worker("none")
+    await one.held("worker", MARKED_ONE)
+    assert sorted([one.logged("c-1"), one.logged("c-2")]) == ["begin", "unfinished"]
+    assert (one.ends(), one.signals()) == ([], 0)
+    one.kill_worker()
+    await one.restart_worker()
+
+    await outcomes(one, {chain.FAULTED: "aborted", chain.HEALTHY: "aborted"})
+    assert await one.answers("c-1", "c-2") == ["indeterminate", "indeterminate"]
+    assert set(one.ends()) == {"stop c-1", "stop c-2"} and one.signals() == 2
+    one_engine_each_and_no_hold(one, chain.FAULTED, chain.HEALTHY)
+
+
+PAIRS = {
+    "ledger-commit-and-send": between_a_commit_and_its_send,
+    "worker-start": between_a_start_marking_and_sending_again,
+    "tuple-and-send": between_a_tuple_and_its_send,
+    "answer-and-send": between_an_answer_and_its_send,
+    "evidence-write": between_an_evidence_write_and_its_report,
+    "probe-and-second-read": between_a_probe_and_its_second_read,
+    "source-and-zero-mark": between_a_source_and_its_zero_mark,
+    "multi-entry-launcher-start": between_the_rows_of_a_launcher_start,
+    "multi-entry-worker-start": between_the_entries_of_a_worker_start,
+}
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+async def test_crash_between_paired_writes(pair: str) -> None:
+    async with installed() as (one, port):
+        await PAIRS[pair](one, port)
+
+
 def main(argv: list[str]) -> int:
     role, arguments = argv[0], argv[1:]
     roles = {
-        "controller": chain.controller_process,
+        "controller": controller_process,
         "worker": worker_process,
         "launcher": launcher_process,
         "engine": engine_process,
