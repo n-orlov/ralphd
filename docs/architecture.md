@@ -5089,9 +5089,11 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
   when `validationAttempts` is above zero, so a first or reopened verify carries none.
 - **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start, and each
-  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the repaired reply's probes), gets a
+  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the original reply's probes, never a discarded re-ask's), gets a
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
-  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
+  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A
+  petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
+  put the review findings files back when it ends (and at the next start after a kill). A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only
   its own files (`reviewProbes`, in its description); a replacement inherits them
   (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to

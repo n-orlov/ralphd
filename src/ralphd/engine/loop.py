@@ -7165,6 +7165,10 @@ class LoopSupervisor:
         # rulings` is the ONLY applier (the steer hat's status tool calls the
         # same function, never a second copy of these rules).
         self._apply_operator_status_rulings()
+        # PRD v0.43 A.2.1: a petition-only episode a killed process left
+        # mid-flight still holds the review findings files; put them back
+        # before anything this episode does reads them.
+        self._release_review_channel()
         start_approach, skip_planning, step = self._resume_point()
         self._approach = start_approach
         try:
@@ -16951,10 +16955,12 @@ class LoopSupervisor:
         event_loop = asyncio.get_running_loop()
         replies: list[str] = []
         # PRD v0.43 A.2.1: a contract re-ask is a review-hat dispatch too, so
-        # each one that reaches the model starts a fresh probe attempt (seeded
-        # with a copy of the previous attempt's probes, so findings keep
-        # theirs) and its prompt renders the directory and the 1-based
-        # position rule. `probes["answering"]` is the attempt whose reply the
+        # each one that reaches the model starts a fresh probe attempt and its
+        # prompt renders the directory and the 1-based position rule. Every
+        # re-ask repairs the ORIGINAL reply (`final_text` is the original's),
+        # so its directory is seeded with a copy of the original dispatch's
+        # probes -- never of an earlier re-ask's, whose reply was discarded
+        # and whose files therefore never reach a cure. `probes["answering"]` is the attempt whose reply the
         # last `respond` returned: the new attempt for a model re-ask, the
         # original for attempt 0 or a fenced extraction from its text.
         origin = self._review_probe_last
@@ -16965,11 +16971,12 @@ class LoopSupervisor:
             if origin is None:
                 return ""
             attempt = self._begin_review_probe_attempt(
-                seed_from=probes["chain"][-1], petition_only=origin[1],
+                seed_from=origin[0], petition_only=origin[1],
                 record_latest=False)
             probes["chain"].append(attempt)
             probes["answering"] = attempt
-            return self._review_probe_dir_context(attempt, reask=True)
+            return self._review_probe_dir_context(
+                attempt, reask=True, petition_only=origin[1])
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
             probes["answering"] = origin[0] if origin else None
@@ -17375,7 +17382,8 @@ class LoopSupervisor:
         unchanged-run guards pin both for a run with no phases. Its directory
         is created here. A contract re-ask of a review reply
         (`_review_contract_ladder`) starts one too, `seed_from` the attempt
-        whose reply it repairs and with `latest` left to the ladder, which
+        whose reply it repairs (always the original dispatch's, never an
+        earlier re-ask's) and with `latest` left to the ladder, which
         records whichever attempt's reply the engine then acts on."""
         base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
         if petition_only is None:
@@ -17386,10 +17394,11 @@ class LoopSupervisor:
                 break
         try:
             if seed_from and (base / seed_from).is_dir():
-                # A contract re-ask repairs the reply of the attempt before
-                # it: its fresh directory starts as a copy of that attempt's
+                # A contract re-ask repairs the original dispatch's reply:
+                # its fresh directory starts as a copy of that dispatch's
                 # probes, so each finding keeps its probe whichever reply is
-                # accepted, and the two never share a directory.
+                # accepted, no two attempts share a directory, and nothing a
+                # discarded re-ask wrote is carried into a later one.
                 shutil.copytree(base / seed_from, base / attempt,
                                 symlinks=True)
             else:
@@ -17407,6 +17416,64 @@ class LoopSupervisor:
             return attempt
         self._record_review_probe_latest(attempt)
         return attempt
+
+    # PRD v0.43 A.2.1: where a petition-only dispatch's hold of the review
+    # findings channel lives while the episode runs (`_hold_review_channel`).
+    REVIEW_CHANNEL_HOLD_DIRNAME = "review-channel-hold"
+    REVIEW_CHANNEL_HOLD_MANIFEST = "held.json"
+
+    def _review_channel_hold_files(self) -> dict[str, Path]:
+        return {"findings.md": self.run.findings_file,
+                "findings.json": self.run.findings_json_file}
+
+    def _hold_review_channel(self) -> None:
+        """PRD v0.43 A.2.1: before a petition-only dispatch (the mid-run
+        adjudication episode), copy the review findings files -- the ones a
+        finding-derived cure reads its findings and their original positions
+        from -- to `<artifacts>/review-channel-hold/`, the manifest (which
+        files existed) written last. The episode may write those files for
+        its own contract; `_release_review_channel` puts the held copies back
+        when it ends, so neither its first call nor a re-ask can change which
+        findings or positions a later cure reads. A hold already on disk is
+        one a killed episode left: it is released first, never overwritten."""
+        self._release_review_channel()
+        hold = self.run.artifacts_dir / self.REVIEW_CHANNEL_HOLD_DIRNAME
+        held: list[str] = []
+        try:
+            hold.mkdir(parents=True, exist_ok=True)
+            for name, path in self._review_channel_hold_files().items():
+                if path.is_file():
+                    shutil.copyfile(path, hold / name)
+                    held.append(name)
+            atomic_write_json(hold / self.REVIEW_CHANNEL_HOLD_MANIFEST,
+                              {"held": held}, any_depth=True)
+        except OSError:
+            pass
+
+    def _release_review_channel(self) -> None:
+        """Put back the review findings files `_hold_review_channel` held --
+        a file that did not exist then is removed -- and drop the hold. No
+        hold on disk (no petition-only episode in flight, or a hold whose
+        manifest was never written) changes nothing. Called when the episode
+        ends and once per engine episode before it resumes, so a hold a
+        killed process left is released before anything reads the channel."""
+        hold = self.run.artifacts_dir / self.REVIEW_CHANNEL_HOLD_DIRNAME
+        manifest = hold / self.REVIEW_CHANNEL_HOLD_MANIFEST
+        try:
+            held = json.loads(manifest.read_text()).get("held") or []
+        except (OSError, ValueError, AttributeError):
+            if hold.is_dir():
+                shutil.rmtree(hold, ignore_errors=True)
+            return
+        try:
+            for name, path in self._review_channel_hold_files().items():
+                if name in held and (hold / name).is_file():
+                    state.atomic_write(path, (hold / name).read_text())
+                else:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            return
+        shutil.rmtree(hold, ignore_errors=True)
 
     def _record_review_probe_latest(self, attempt: str | None) -> None:
         """Persist `attempt` as the accepted review-probe attempt."""
@@ -17433,12 +17500,18 @@ class LoopSupervisor:
         return attempt or None
 
     def _review_probe_dir_context(self, attempt: str | None = None, *,
-                                  reask: bool = False) -> str:
+                                  reask: bool = False,
+                                  petition_only: bool | None = None) -> str:
         """PRD v0.43 A.2: the `## Reviewer probes` section of a review
         dispatch's prompt -- the probe directory of THIS attempt (`attempt`,
         else the dispatch's current one). Empty outside a dispatch. A
         contract re-ask's section (`reask`) also says the directory starts
-        as a copy of the previous reply's probes."""
+        as a copy of the original reply's probes. A petition-only dispatch
+        (the mid-run adjudication episode and its re-asks) is told instead
+        that nothing it writes there or to the findings channel reaches a
+        finding-derived cure (`_hold_review_channel`)."""
+        if petition_only is None:
+            petition_only = self._review_probe_petition_only
         attempt = attempt or self._review_probe_attempt
         if not attempt:
             return ""
@@ -17452,10 +17525,16 @@ class LoopSupervisor:
             "is the finding's 1-based position in the `findings` list you "
             "write to `review-findings.json`. Copy the file as it ran; do "
             "not write one for a finding you did not probe.\n")
-        if reask:
+        if petition_only:
+            text += (
+                "- This reply is petition-only: no cure is built from the "
+                "findings or probes it writes, and the findings files the "
+                "last accepted review wrote are put back when this episode "
+                "ends.\n")
+        elif reask:
             text += (
                 "- This directory starts as a copy of the probes saved for "
-                "your previous reply. If your corrected `findings` list "
+                "your original reply. If your corrected `findings` list "
                 "moves a finding to another position, move its probe to "
                 "the matching `<n>/`; writing here is not workspace work.\n")
         return text
@@ -25158,24 +25237,32 @@ class LoopSupervisor:
         # path and the 1-based position rule. Its reply is petition-only: it
         # derives no cure, so its attempts are never recorded as the accepted
         # one (`latest`) a finding-derived cure reads its probes from.
-        self._review_probe_dispatch = True
-        self._review_probe_petition_only = True
+        # Its first call and its re-asks may write the review findings files
+        # for their own contract; the files the last accepted review wrote
+        # are held and put back when the episode ends, so no finding-derived
+        # cure reads another findings list or position because of it.
+        self._hold_review_channel()
         try:
-            result = await self.run_iteration(
-                "review",
-                extra=self._midrun_adjudication_extra(open_petitions),
-                tier=state.run_level_verify_tier())
-        finally:
-            self._review_probe_dispatch = False
-            self._review_probe_petition_only = False
-            self._review_probe_attempt = None
-        self._refund_iteration("adjudication")
-        self._petition_adjudication_seen |= obligations_now
-        if result is None:
+            self._review_probe_dispatch = True
+            self._review_probe_petition_only = True
+            try:
+                result = await self.run_iteration(
+                    "review",
+                    extra=self._midrun_adjudication_extra(open_petitions),
+                    tier=state.run_level_verify_tier())
+            finally:
+                self._review_probe_dispatch = False
+                self._review_probe_petition_only = False
+                self._review_probe_attempt = None
+            self._refund_iteration("adjudication")
+            self._petition_adjudication_seen |= obligations_now
+            if result is None:
+                return True
+            result = await self._review_contract_ladder(result, mid_run=True)
+            self._review_verdict(result, mid_run=True)
             return True
-        result = await self._review_contract_ladder(result, mid_run=True)
-        self._review_verdict(result, mid_run=True)
-        return True
+        finally:
+            self._release_review_channel()
 
     def _midrun_adjudication_extra(self, open_petitions: list[dict]) -> str:
         """The scoped prompt context for the mid-run adjudication episode

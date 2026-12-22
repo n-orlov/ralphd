@@ -945,3 +945,319 @@ def test_a_fenced_payload_repair_dispatches_nothing_and_adds_no_directory(
     assert [p.name for p in base.iterdir() if p.is_dir()] == [
         _probe_dir(prompt).name]
     assert (base / "latest").read_text().strip() == _probe_dir(prompt).name
+
+
+# -- evidence isolation (A.2.1): petition-only replies and discarded re-asks --
+
+PETITION_ONLY_LINE = "This reply is petition-only"
+
+
+def _accepted_review(sup, items, probes, accepted):
+    """The review step of a fake hat that writes `items` and drops
+    `probes` -- `{position: name}` -- into its own probe directory."""
+    def step(prompt):
+        directory = _probe_dir(prompt)
+        accepted.append(directory)
+        for position, name in probes.items():
+            _drop(directory, position, name)
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+    return step
+
+
+def _reordering_adjudication(sup, obligation, *, on_reask: bool, rewritten):
+    """An adjudication that rewrites the shared findings sidecar to
+    `rewritten` -- in its first call (`on_reask` False) or in the contract
+    re-ask after a prose first reply (`on_reask` True) -- and moves the probe
+    of its own directory as a re-ask is told a corrected list may."""
+    prompts: list[str] = []
+
+    def step(prompt):
+        prompts.append(prompt)
+        directory = _probe_dir(prompt)
+        if REASK in prompt or not on_reask:
+            findings.write_findings_json(sup.run.findings_json_file, rewritten)
+            _drop(directory, 1, "moved_petition_probe.py")
+            return _confirming(obligation)
+        return _result("I confirm the petition, in prose only")
+    return step, prompts
+
+
+def _petition_isolation_run(tmp_path, *, on_reask: bool, rewritten):
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    review_step = _accepted_review(sup, items, {2: "accepted_probe.py"},
+                                   accepted)
+    adjudication_step, adjudication_prompts = _reordering_adjudication(
+        sup, obligation, on_reask=on_reask, rewritten=rewritten)
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt or "Mid-run petition adjudication episode" in prompt:
+            return adjudication_step(prompt)
+        return review_step(prompt)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    sidecar_before = sup.run.findings_json_file.read_text()
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    return sup, accepted, adjudication_prompts, sidecar_before
+
+
+def _assert_accepted_review_still_cured(sup, accepted, sidecar_before):
+    (accepted_dir,) = accepted
+    assert sup.run.findings_json_file.read_text() == sidecar_before
+    assert sup._accepted_review_probe_attempt() == accepted_dir.name
+    assert not (sup.run.artifacts_dir / "review-channel-hold").exists()
+    sup._take_cure_pass(1)
+    (cure,) = [t for t in _cures(sup) if not t.get("remedyFor")]
+    assert cure["title"] == "rule B"
+    assert cure["reviewProbes"] == [str(accepted_dir / "2" / "accepted_probe.py")]
+    assert _listed(cure) == [str(accepted_dir / "2" / "accepted_probe.py")]
+    assert "petition_probe" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_petition_reask_cannot_move_the_accepted_review_findings(tmp_path):
+    """The review accepted with its blocker at position 2; the adjudication's
+    contract re-ask rewrites the shared sidecar with the blocker at position
+    1. When the episode ends the accepted review's findings file is back, so
+    the cure is still built from the blocker at position 2 with its probe.
+    The re-ask's prompt keeps its own directory and the 1-based rule and is
+    told it is petition-only, not to move probes for a corrected list."""
+    sup, accepted, prompts, before = _petition_isolation_run(
+        tmp_path, on_reask=True, rewritten=[_finding("blocking", "rule B")])
+    first, reask = prompts
+    assert REASK in reask and REASK not in first
+    for prompt in (first, reask):
+        assert _probe_dir(prompt) != _NO_DIRECTORY
+        assert "1-based position" in prompt
+        assert PETITION_ONLY_LINE in prompt
+    assert "move its probe" not in reask
+    assert _probe_dir(reask).name != _probe_dir(first).name
+    _assert_accepted_review_still_cured(sup, accepted, before)
+
+
+def test_an_initial_petition_reply_cannot_move_the_accepted_review_findings(
+        tmp_path):
+    sup, accepted, prompts, before = _petition_isolation_run(
+        tmp_path, on_reask=False, rewritten=[_finding("blocking", "rule B")])
+    (prompt,) = prompts
+    assert PETITION_ONLY_LINE in prompt and "1-based position" in prompt
+    _assert_accepted_review_still_cured(sup, accepted, before)
+
+
+def test_a_petition_reply_cannot_add_a_finding_a_later_cure_is_built_from(
+        tmp_path):
+    """Which accepted findings a cure reads is fixed too: a petition-only
+    reply that writes an extra blocking finding (and a probe at its position)
+    inserts no cure for it once the episode is over."""
+    sup, accepted, _prompts, before = _petition_isolation_run(
+        tmp_path, on_reask=False,
+        rewritten=[_finding("blocking", "rule X"),
+                   _finding("residual", "rule R", curable=False),
+                   _finding("blocking", "rule B")])
+    _assert_accepted_review_still_cured(sup, accepted, before)
+    assert "rule X" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_petition_reply_with_no_accepted_review_leaves_no_findings_behind(
+        tmp_path):
+    """With no accepted review's findings file yet, what the adjudication
+    wrote is removed when the episode ends, so no later reader takes it for
+    a review's findings."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    seen: list[bool] = []
+
+    async def review(prompt, transcript, **kw):
+        findings.write_findings_json(sup.run.findings_json_file,
+                                     [_finding("blocking", "rule X")])
+        sup.run.findings_file.write_text("# rule X\n")
+        seen.append(PETITION_ONLY_LINE in prompt)
+        return _confirming(obligation)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    assert not sup.run.findings_json_file.exists()
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    assert seen == [True]
+    # the ruling the reply carried was still applied
+    assert petitions.open_unconfirmed_petitions(
+        sup.workspace, sup.run, contract_text=sup._contract_text(),
+        tasks=sup.run.read_tasks()["tasks"]) == []
+    assert not sup.run.findings_json_file.exists()
+    assert not sup.run.findings_file.exists()
+    assert sup._review_findings() is None
+
+
+class _StopAtResume(Exception):
+    pass
+
+
+def test_a_hold_a_killed_adjudication_left_is_released_before_the_run_resumes(
+        tmp_path, monkeypatch):
+    """A process killed mid-episode leaves the hold on disk and the sidecar
+    as the adjudication wrote it. The next engine episode puts the accepted
+    review's findings back before it resumes anything."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    step = _accepted_review(sup, items, {2: "accepted_probe.py"}, accepted)
+
+    async def review(prompt, transcript, **kw):
+        return step(prompt)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    before = sup.run.findings_json_file.read_text()
+    # what a killed episode leaves: the hold, and its own rewrite
+    sup._hold_review_channel()
+    findings.write_findings_json(sup.run.findings_json_file,
+                                 [_finding("blocking", "rule B")])
+    assert sup.run.findings_json_file.read_text() != before
+
+    from tests.conftest import make_supervisor
+    fresh = make_supervisor(
+        tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
+        run_root="run", workspace="workspace", status={"state": "running"},
+        max_approaches=3, iterations=10)
+    seen: list[str] = []
+
+    def resume_point():
+        seen.append(fresh.run.findings_json_file.read_text())
+        raise _StopAtResume
+
+    monkeypatch.setattr(fresh, "_resume_point", resume_point)
+    try:
+        _bounded(fresh._run_job_core())
+    except _StopAtResume:
+        pass
+    assert seen == [before]
+    assert not (fresh.run.artifacts_dir / "review-channel-hold").exists()
+    fresh._approach = 1
+    fresh._take_cure_pass(1)
+    (cure,) = _cures(fresh)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted[0] / "2" / "accepted_probe.py")]
+
+
+def _two_reask_final_review(tmp_path, first_reask):
+    """A final review claims `verified` beside its blocker at position 2, so
+    the ladder re-asks: re-ask 1 runs `first_reask(directory)` and answers
+    prose (discarded), re-ask 2 answers a valid rejection (accepted)."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    first: list[Path] = []
+    reasks: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            reasks.append(_probe_dir(prompt))
+            if len(reasks) == 1:
+                first_reask(reasks[-1])
+                return _result("a draft with no payload")
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        first.append(_probe_dir(prompt))
+        _drop(first[-1], 2, "accepted_probe.py", text="probe body")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "verified"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    assert sup.cfg.contract_retry_max >= 2
+    _bounded(sup._step_review())
+    return sup, first, reasks
+
+
+def test_a_discarded_reask_contributes_no_probe_to_the_accepted_cure(tmp_path):
+    sup, (original,), reasks = _two_reask_final_review(
+        tmp_path, lambda d: _drop(d, 2, "discarded_draft_probe.py"))
+    discarded, accepted = reasks
+    assert len({original.name, discarded.name, accepted.name}) == 3
+    assert sorted(p.name for p in (accepted / "2").iterdir()) == [
+        "accepted_probe.py"]
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == accepted.name
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(accepted / "2" / "accepted_probe.py")]
+    assert "discarded_draft" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_discarded_reask_that_removes_a_probe_cannot_take_it_from_the_cure(
+        tmp_path):
+    """The other direction of the same rule: a discarded re-ask that deletes
+    or moves the original's probe changes nothing the accepted re-ask sees."""
+    def scramble(directory):
+        (directory / "2" / "accepted_probe.py").rename(
+            _drop(directory, 1, "placeholder.py").parent / "accepted_probe.py")
+        (directory / "1" / "placeholder.py").unlink()
+
+    sup, (original,), (discarded, accepted) = _two_reask_final_review(
+        tmp_path, scramble)
+    assert not (discarded / "2" / "accepted_probe.py").exists()
+    assert (accepted / "2" / "accepted_probe.py").read_text() == "probe body"
+    assert not (accepted / "1").exists()
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(accepted / "2" / "accepted_probe.py")]
+
+
+def test_a_probe_an_accepted_repair_moves_stays_with_its_finding_through_a_park_and_restart(
+        tmp_path):
+    """A phase review claims `verified` beside its blocker at position 3; the
+    accepted re-ask corrects the list (dropping a residual, so the blocker is
+    now at 2) and moves its probe to `2/` as told. The phase parks, a fresh
+    supervisor resumes it, and the cure lists the moved probe of the
+    accepted re-ask's directory."""
+    first: list[Path] = []
+    reasks: list[Path] = []
+    items = [_finding("residual", "requirement R", curable=False),
+             _finding("residual", "requirement S", curable=False),
+             _finding("blocking", "requirement A")]
+
+    def review(sup, prompt=""):
+        directory = _probe_dir(prompt)
+        if REASK in prompt:
+            reasks.append(directory)
+            assert "move its probe" in prompt
+            (directory / "3" / "a_probe.py").rename(
+                _drop(directory, 2, "placeholder.py").parent / "a_probe.py")
+            (directory / "2" / "placeholder.py").unlink()
+            findings.write_findings_json(sup.run.findings_json_file,
+                                         [items[0], items[2]])
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        first.append(directory)
+        _drop(directory, 3, "a_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "verified", "reason": "fine"}))
+
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "run" / "prd.md").write_text("# PRD\n")
+    sup = _seeded_sup(tmp_path, {"review": [review]},
+                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+    assert asyncio.run(sup._run_phase_review("one")) == (
+        "advance", "paused", "phase_gate_operator_input_needed")
+    (original,) = first
+    (accepted,) = reasks
+    assert accepted.name != original.name
+    (record_path,) = [p for p in state.phase_entry(
+        sup.run.read_tasks(), "one")["records"] if p.endswith("-review.json")]
+    record = json.loads((sup.run.root / record_path).read_text())
+    assert record["probeAttempt"] == accepted.name
+
+    from tests.component.judges.test_phase_gate_cure import _supervisor as mk
+    fresh = mk(tmp_path, {}, operator_input_needed_pause=True,
+               cure_pass_ceiling=0)
+    fresh._approach = 1
+    fresh.answer(cure_rounds=1)
+    assert asyncio.run(fresh._step_paused()) == (
+        "advance", "worker", "paused_resumed_phase_gate")
+    (cure,) = [t for t in fresh.run.read_tasks()["tasks"]
+               if t.get("origin") == "review-cure"]
+    assert cure["title"] == "requirement A"
+    assert _listed(cure) == [str(accepted / "2" / "a_probe.py")]
+    assert str(original) not in json.dumps(cure)
