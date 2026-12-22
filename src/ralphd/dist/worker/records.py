@@ -32,7 +32,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ralphd.dist.protocol import codec, equality, frames, manifest
+from ralphd.dist.protocol import codec, equality, frames, manifest, seam
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -528,6 +528,33 @@ class WorkerRecords:
     async def mark_unfinished(self, command: str) -> dict[str, Any]:
         """A ``begin`` whose process is gone: ``unfinished`` for good."""
         return await self.serializer.write(lambda: self._unfinish(command))
+
+    def _unfinish_begun(self) -> None:
+        directory = self._path(COMMANDS_DIR)
+        try:
+            entries = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            if os.path.islink(directory):
+                raise ScanFailed(f"{directory} points nowhere") from None
+            return
+        except OSError as exc:
+            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
+        for entry in entries:
+            match = _HASHED.match(entry)
+            if match is None:
+                continue
+            # an unreadable log stays as it is: the manifest says `unreadable`
+            with contextlib.suppress(UnreadableRecord):
+                record = read_record(self._path(COMMANDS_DIR, entry), COMMAND_FIELDS, self.fs)
+                if record is None or record["state"] != "begin" or _digest(record["command"]) != match[1]:
+                    continue
+                if seam.enabled("unfinished_is_final"):
+                    self._unfinish(record["command"])
+
+    async def unfinish_begun(self) -> None:
+        """At a worker's start, before its first hello: every ``begin`` without a ``done`` is
+        ``unfinished`` [``unfinished_is_final``]. `ScanFailed` when the log cannot be listed."""
+        await self.serializer.write(self._unfinish_begun)
 
     # ---- the evidence log -----------------------------------------------------------------------
 

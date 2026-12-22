@@ -37,7 +37,8 @@ from ralphd.dist.protocol import codec, frames, seam
 from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
 from ralphd.dist.protocol.frames import array_of, object_of, one_of
 
-SCAN_RESULTS: tuple[str, ...] = ("ok", "failed")
+# every result but ``ok`` is a failed scan; ``launcher_mismatch``: of a launcher on another run root
+SCAN_RESULTS: tuple[str, ...] = ("ok", "failed", "launcher_mismatch")
 RECORD_STATES: tuple[str, ...] = ("pending", "live", "finished", "never_started")
 # the record states that hold a completion tuple
 COMPLETE_STATES: tuple[str, ...] = ("finished", "never_started")

@@ -1,6 +1,8 @@
 """The scan a worker makes before each `hello`, and the manifest it builds from it (PRD P.6).
 
-A scan holds the worker's serializer from its first query until its hello is sent. It asks the
+A scan holds the worker's serializer from its first query until its hello is sent. Before anything
+else it binds the launcher (``ralphd.dist.worker.launcher_client``): a launcher on another run root is
+asked nothing, and the scan fails as ``launcher_mismatch``. It then asks the
 launcher for every assignment record's state with the run's lock, and for the lock of every run dir
 it has no record of, then asks again, until two successive reads agree. It reads again however well
 they agree while a `live` state meets a free lock, or a `starting` one a holder nothing identifies
@@ -15,12 +17,14 @@ read [``log_every_foreign_lock``], but for an unidentified holder of a run that 
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, manifest, seam
 from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import ScanFailed, Scan, Snapshot, WorkerRecords
 
 # the reads of one scan, and the seconds it waits before each one after the second
@@ -29,6 +33,8 @@ SCAN_PAUSE = 0.05
 # what a `query` for the lock of a run without a record names: no assignment has this id
 NO_ASSIGNMENT = ""
 
+# `bind()`: check the launcher's run root, before it is asked anything
+Bind = Callable[[], Awaitable[None]]
 # `query(run, assignment)`: the launcher's reply to that request (``launcher_wire``)
 Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
 # one read: the reply for each (run, assignment) asked about
@@ -83,6 +89,7 @@ class Scanner:
         self,
         *,
         store: WorkerRecords,
+        bind: Bind,
         query: Query,
         run_root: str | os.PathLike[str],
         node: str,
@@ -91,6 +98,7 @@ class Scanner:
     ) -> None:
         """`identity` is the installation's, which its engines carry as their run-root marker."""
         self.store = store
+        self.bind = bind
         self.query = query
         self.run_root = os.fspath(run_root)
         self.node = node
@@ -106,9 +114,15 @@ class Scanner:
 
     async def _scan(self, scan: Scan, attempt: int) -> Scanned:
         snapshot = read = failed = None
+        result = "failed"
         try:
+            await self.bind()
             snapshot = scan.snapshot()
             read, failed = await self._until_stable(scan, snapshot)
+        except LauncherMismatch as exc:
+            failed, result = str(exc), "launcher_mismatch"
+        except (OSError, EOFError, codec.CodecError) as exc:  # of `bind`
+            failed = f"the launcher cannot be reached: {exc}"
         except ScanFailed as exc:
             failed = str(exc)
         entries: list[dict[str, Any]] = []
@@ -123,7 +137,7 @@ class Scanner:
             "identity": self.identity,
             "catalogue": catalogue,
             "generation": None if catalogue is None else header.binding["generation"],
-            "scan": "ok" if failed is None else "failed",
+            "scan": "ok" if failed is None else result,
             "watermarks": header.watermarks,
             "evidence": header.evidence,
             "entries": entries,
@@ -275,6 +289,7 @@ async def greet(
         scanned = await scanner.hello(attempt, link.send)
         if scanned.failed is None:
             return link
+        print(f"worker: scan failed: {scanned.failed}", file=sys.stderr, flush=True)
         await link.close()
         failures += 1
         await scanner.clock.sleep(delay(failures))

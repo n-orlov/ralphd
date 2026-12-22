@@ -1,6 +1,12 @@
 """What the worker and the launcher say to each other over the launcher's Unix socket (PRD P.5).
 
-One JSON object per line each way. A request names a `verb`, the run and the assignment id:
+One JSON object per line each way. The first request on a connection is ``root``: the ``device``,
+``inode`` and ``marker`` of the worker's run root. The launcher answers ``{"ok": true, ...}`` with
+those three of its own, or refuses ``launcher_mismatch`` when they differ and ``marker_missing`` when
+its run root has no marker. The worker sends nothing further unless the reply is its own three
+[``run_root_binding``].
+
+Every other request names a `verb`, the run and the assignment id:
 
 * ``start`` (with the assignment's epoch and payload) starts the assignment's engine;
 * ``cancel`` and ``stop`` (with the epoch and the command id) end it;
@@ -43,10 +49,16 @@ STATES: tuple[str, ...] = ("none", *RECORDED_STATES, "unreadable")
 # what the reply to `query` says of the run's lock
 LOCK_READINGS: tuple[str, ...] = ("free", "held")
 
+# why the reply to `root` says the two have different run roots
+DIFFERENT_ROOT: tuple[str, ...] = ("launcher_mismatch", "marker_missing")
+
+_ROOT: dict[str, codec.Field] = {"device": codec.STR, "inode": codec.STR, "marker": codec.STR}
+
 _ABOUT: dict[str, codec.Field] = {"verb": codec.STR, "run": codec.STR, "assignment": codec.STR}
 _EFFECT: dict[str, codec.Field] = {**_ABOUT, "epoch": codec.POS, "command": codec.STR}
 
 REQUEST_FIELDS: dict[str, dict[str, codec.Field]] = {
+    "root": {"verb": codec.STR, **_ROOT},
     "start": {**_ABOUT, "epoch": codec.POS, "payload": codec.STR},
     "cancel": _EFFECT,
     "stop": _EFFECT,
@@ -72,6 +84,18 @@ _QUERY_REPLY: dict[str, codec.Field] = {
     "lock": one_of(LOCK_READINGS),
     "holder": codec.nullable(object_of(_HOLDER)),
 }
+
+
+_ROOT_REPLY: dict[str, codec.Field] = {"ok": codec.Field("true", _accepted), **_ROOT}
+
+
+def decode_root_reply(value: Any) -> dict[str, str]:
+    """The launcher's device, inode and marker: `CodecError` for a refusal and for anything else."""
+    if not isinstance(value, dict):
+        raise codec.CodecError("not_object", type(value).__name__)
+    reply = codec.decode_object(value, _ROOT_REPLY)
+    del reply["ok"]
+    return reply
 
 
 def decode_query_reply(value: Any) -> dict[str, Any]:

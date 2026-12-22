@@ -13,7 +13,7 @@
    [``manifest_digest_check``].
 2. **header stop evidence**: another catalogue id, a generation or a watermark ahead of the
    catalogue's, logged evidence of a stop cause.
-3. **a failed scan**, after step 2 [``header_before_withdrawal``]: nothing more applies and the node
+3. **a failed scan** (any scan result but ``ok``), after step 2 [``header_before_withdrawal``]: nothing more applies and the node
    is not eligible [``withdraw_on_failed_scan``].
 4. **entry stop evidence**: an assignment stamped with this catalogue's id, or a command binding,
    that the catalogue lacks or has differently. Every stop cause of steps 2 and 4 commits together
@@ -126,9 +126,10 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     if not verified:
         return "withdrawn", "bad_digest", writes
 
-    failed = manifest["scan"] == "failed" and seam.enabled("withdraw_on_failed_scan")
+    failed = manifest["scan"] != "ok" and seam.enabled("withdraw_on_failed_scan")
+    withdrawn = "launcher_mismatch" if manifest["scan"] == "launcher_mismatch" else "failed_scan"
     if failed and not seam.enabled("header_before_withdrawal"):
-        return "withdrawn", "failed_scan", writes
+        return "withdrawn", withdrawn, writes
     stops = header_stop_causes(view, manifest)  # 2
     if not failed:  # 3: a failed scan's entries are never read
         stops += entry_stop_causes(view, manifest)  # 4
@@ -137,7 +138,7 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
             stops = [one for one in stops if one.cause == stops[0].cause]
         return "stopped", "", writes + stop_writes(view, stops)
     if failed:
-        return "withdrawn", "failed_scan", writes
+        return "withdrawn", withdrawn, writes
 
     holds: list[HoldCause] = []
     if seam.enabled("manifest_self_consistent"):

@@ -482,8 +482,8 @@ state directory, `catalogue` (`null` until the first welcome) and `generation`; 
 catalogue, nothing is bound, and a binding that cannot be read is `installation_inconsistent`. The
 entries are whatever the directories `assignments`, `commands`, `evidence`, `events` and `watermarks` of
 the state directory hold, the temporary file of a cut-short write apart; one of those that cannot be
-listed counts as holding one. A refused start creates and sends nothing. A start that passes opens no
-link yet.
+listed counts as holding one. A refused start creates and sends nothing. A start that passes goes on
+as the worker's start below says.
 
 One worker runs per state directory (`worker_locked`): before it reads anything a start takes an
 exclusive `flock` on the state directory itself and holds it for the life of the process, so the kernel
@@ -538,6 +538,11 @@ run root exits `launcher_locked`. It keeps one durable record per assignment id 
 `<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed and, once `exited`,
 outcome, evidence and mark), and the run dir of a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,
 `<run root>/.installation`, and hands it to each engine it starts.
+
+The first request on a connection is `root`: the worker names its run root's device, inode and marker.
+The launcher answers with its own three, or refuses `launcher_mismatch` when they differ and
+`marker_missing` when its run root has no marker. The worker compares the answer with its own, and on
+any difference closes the connection having sent nothing else (`run_root_binding`).
 
 The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
 `start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
@@ -650,18 +655,36 @@ earlier launcher: `starting`, which it then settles, `ambiguous`, which does not
 starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
 lock was held.
 
+### The worker's start and its link
+
+An ordinary start of `python -m ralphd.dist.worker <config>` takes the state directory's lock
+(`worker_locked`), checks the identity, the run-root marker and the binding, and then, before it dials,
+writes every command log at `begin` as `unfinished` (`unfinished_is_final`). A log that cannot be read
+stays as it is, and a command log that cannot be listed refuses the start
+`installation_inconsistent`. A start asks the launcher to start nothing: a `pending` record is only
+reported.
+
+It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
+next attempt number, and each connection begins with a scan and its `hello`. A dial that fails and a
+link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
+`backoff_ceiling` seconds, and starts over once a link has carried a frame. The worker handles no frame
+of the controller's yet.
+
 ### The scan and the hello
 
 Before each `hello` the worker scans (`ralphd.dist.worker.scan`). The scan holds the worker's serializer
-from its first query until the hello is sent. It reads the launcher's answer to `query` for every
+from its first query until the hello is sent. It first opens a new connection to the launcher and checks
+its run root. A launcher on another run root is asked nothing: the scan fails with the result
+`launcher_mismatch`, so the controller does not count the node eligible. It then reads the launcher's answer to `query` for every
 assignment record, and for every directory of the run root that it has no record of, so it reads locks
 only through the launcher. Then it reads again, until two successive reads agree. It also reads again,
 however well they agree, while a `live` state meets a free lock or a `starting` state a holder nothing
 identifies (`scan_until_stable`).
 
-A scan fails when ten reads have not settled, and when a record of the worker or an answer of the
-launcher cannot be read, the run root cannot be listed or the launcher refuses the query. A failed
-scan's hello is its header only, with no entry (`failed_scan_header_only`): the controller holds nothing
+A scan fails when ten reads have not settled, and when the launcher cannot be reached or is on another
+run root, a record of the worker or an answer of the launcher cannot be read, the run root cannot be
+listed or the launcher refuses the query. A failed scan's
+hello is its header only, with no entry (`failed_scan_header_only`): the controller holds nothing
 for it and does not count the node eligible. The worker closes that link and dials again, with the next
 attempt number, after a backoff.
 
@@ -680,7 +703,8 @@ commands logged for it, one `lock` entry per run directory with a held lock and 
 ### The manifest
 
 The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node
-name, identity, bound catalogue id, highest generation, welcome watermarks, scan result `ok` or `failed`,
+name, identity, bound catalogue id, highest generation, welcome watermarks, scan result `ok`, `failed` or
+`launcher_mismatch` (a failed scan too),
 and each unacked evidence entry as its id, kind and body) and the entries. `digest` is the SHA-256, in
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
 an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence

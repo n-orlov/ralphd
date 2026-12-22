@@ -64,6 +64,7 @@ class Node:
 
         scanner = Scanner(
             store=self.records,
+            bind=self.launcher.bind,
             query=self.launcher.query,
             run_root=self.run_root,
             node="node-a",

@@ -74,6 +74,7 @@ class Node:
     def scanner(self) -> Scanner:
         return Scanner(
             store=self.records,
+            bind=self.launcher.bind,
             query=self.launcher.query,
             run_root=self.run_root,
             node="node-a",
@@ -457,7 +458,7 @@ async def test_the_real_launchers_answers_are_the_ones_the_scan_reads(tmp_path) 
         sent.append(message)
 
     scanner = Scanner(
-        store=records, query=query, run_root=tmp_path / "runs", node="node-a", identity=identity, clock=FakeClock()
+        store=records, bind=ScriptedLauncher().bind, query=query, run_root=tmp_path / "runs", node="node-a", identity=identity, clock=FakeClock()
     )
     try:
         seam.reset_hits()

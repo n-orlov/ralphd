@@ -1,6 +1,7 @@
 """A launcher whose answers a test writes itself: what the worker's scan reads (PRD P.6).
 
-`ScriptedLauncher.query` is the `query` a ``ralphd.dist.worker.scan.Scanner`` takes. Each (run,
+`ScriptedLauncher.bind` and `query` are what a ``ralphd.dist.worker.scan.Scanner`` takes; `bind`
+finds the launcher on the worker's run root. Each (run,
 assignment) answers the replies given to `answers` in order and repeats the last one; anything not
 scripted is ``none`` with a free lock. `asked` keeps every query in order.
 """
@@ -73,6 +74,9 @@ class ScriptedLauncher:
 
     def reads(self, run: str, assignment: str) -> int:
         return self.asked.count((run, assignment))
+
+    async def bind(self) -> None:
+        return None
 
     async def query(self, run: str, assignment: str) -> dict[str, Any]:
         self.before(run, assignment)

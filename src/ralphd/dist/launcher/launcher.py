@@ -148,6 +148,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "marker_missing",
     "generation_unreadable",
     "io_error",
+    "launcher_mismatch",
 )
 
 
@@ -338,7 +339,16 @@ class Launcher:
                 except (OSError, UnreadableRecord):
                     continue
 
+    def _root(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Say which run root this is; a worker of another one is refused [``run_root_binding``]."""
+        mine = {**engine_records.run_root_place(self.run_root), "marker": self._marker()}
+        if seam.enabled("run_root_binding") and any(request[name] != value for name, value in mine.items()):
+            raise LauncherRefused("launcher_mismatch", self.run_root)
+        return {"ok": True, **mine}
+
     def _handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if request["verb"] == "root":
+            return self._root(request)
         verb, run, assignment = request["verb"], request["run"], request["assignment"]
         if not engine_records.is_run_id(run):
             raise LauncherRefused("bad_run", run)

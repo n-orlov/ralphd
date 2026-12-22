@@ -13,7 +13,8 @@ The engine writes them, and the launcher and the worker read them:
 * ``replies/<epoch>/<name>.json``: the engine's reply to the command of the same name.
 
 The launcher and the worker also read the **run-root marker**, `<run root>/.installation`: the one
-record holding the identity of the installation that owns the run root (P.4).
+record holding the identity of the installation that owns the run root (P.4). Its identity and the run
+root's device and inode are what the two compare before they talk (P.5).
 
 A command's file is named by the SHA-256 of its id, which is the client's choice and may be any
 string. A command without a reply says nothing about whether it was applied. The arguments and the
@@ -101,6 +102,12 @@ def is_run_id(run: str) -> bool:
 
 def run_root_marker_path(run_root: str | os.PathLike[str]) -> str:
     return os.path.join(os.fspath(run_root), RUN_ROOT_MARKER)
+
+
+def run_root_place(run_root: str | os.PathLike[str]) -> dict[str, str]:
+    """Which directory `run_root` is: its device and inode, whatever path reaches it."""
+    found = os.stat(run_root)
+    return {"device": str(found.st_dev), "inode": str(found.st_ino)}
 
 
 def identity_path(run_dir: str | os.PathLike[str]) -> str:

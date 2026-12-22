@@ -340,6 +340,7 @@ WRITES = {
     "begin_command": lambda r: r.begin_command("c-9", BINDING),
     "answer_command": lambda r: r.answer_command("c-1", BINDING, REPLY),
     "mark_unfinished": lambda r: r.mark_unfinished("c-1"),
+    "unfinish_begun": lambda r: r.unfinish_begun(),
     "log_evidence": lambda r: r.log_evidence("kind", {}),
     "ack_evidence": lambda r: r.ack_evidence(1),
     "buffer_event": lambda r: r.buffer_event(event(2)),

@@ -16,6 +16,10 @@ The state directory holds the identity (``installation.json``), the binding to a
 seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment records, the command
 log, the evidence log, the event buffer and the welcome watermarks
 (``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
+
+A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``
+``unfinished``, then dials, scans and says hello (``ralphd.dist.worker.link``). It asks the launcher
+to start nothing: a ``pending`` record found at start is only reported.
 """
 
 from __future__ import annotations
@@ -33,14 +37,18 @@ from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec, engine_records, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_temporary, read_record
+from ralphd.dist.worker.launcher_client import LauncherClient
+from ralphd.dist.worker.link import stay_linked
 from ralphd.dist.worker.records import (  # noqa: F401  (the directory names are this layout's too)
     ASSIGNMENTS_DIR,
     BINDING_FIELDS,
     BINDING_FILE,
     COMMANDS_DIR,
     ENTRY_DIRS,
+    ScanFailed,
     WorkerRecords,
 )
+from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.worker import Worker
 
 EXIT_REFUSED = 1
@@ -241,9 +249,31 @@ def sole_worker(state_dir: str) -> Iterator[None]:
 
 
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
-    """Run the checked installation until cancelled. It opens no link and sends nothing."""
+    """Run the checked installation until cancelled (P.14).
+
+    ``installation_inconsistent`` when the command log cannot be listed.
+    """
     print(f"worker: installation {installation.identity} checked", flush=True)
-    await asyncio.Event().wait()
+    try:
+        await worker.store.unfinish_begun()
+    except ScanFailed as exc:
+        raise StartRefused(INCONSISTENT, f"the command log cannot be read: {exc}") from None
+    launcher = LauncherClient(
+        socket_path=config["launcher_socket"], run_root=config["run_root"], identity=installation.identity
+    )
+    scanner = Scanner(
+        store=worker.store,
+        bind=launcher.bind,
+        query=launcher.query,
+        run_root=config["run_root"],
+        node=config["node"],
+        identity=installation.identity,
+        clock=worker.clock,
+    )
+    try:
+        await stay_linked(scanner, config)
+    finally:
+        await launcher.close()
 
 
 def main(argv: list[str], *, serve: Serve = serve_forever) -> int:

@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import WebSocketException
 
 from ralphd.dist.protocol.clock import Clock
 
@@ -27,6 +28,8 @@ SCHEMES: tuple[str, ...] = ("ws", "wss")
 MAX_FRAME_BYTES = 1 << 20
 # the close code of a connection refused with a reason (policy violation)
 REFUSED_CODE = 1008
+# what a dial that fails, and a connection that ends, raise
+LINK_ERRORS: tuple[type[Exception], ...] = (OSError, EOFError, WebSocketException)
 
 TRANSPORT_REFUSALS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
 
@@ -154,6 +157,6 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 
 
 __all__ = [
-    "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS", "Server", "TransportRefusal", "abort", "check_context",
+    "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS", "Server", "TransportRefusal", "abort", "check_context",
     "check_url", "dial", "listen", "recv_text", "refuse", "send_text",
 ]
