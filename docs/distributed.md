@@ -725,8 +725,9 @@ answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming 
 `catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,
 durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
 installation or catalogue, with a payload that does not match its digest or that contradicts the record,
-changes no record and ends the link, as does a frame before the welcome. The `command`, `lookup` and
-`evidence_ack` frames are acknowledged on the link and not handled yet. The welcome's committed positions
+changes no record and ends the link, as does a frame before the welcome. `command` and `lookup` frames
+are handled as "Commands at the worker" below says. The `evidence_ack` frames are acknowledged on the
+link and not handled yet. The welcome's committed positions
 move the watermarks, within the bounds under "Refused positions" below. How the frames are ordered, acknowledged and repeated, and how events are sent, is
 under Links below.
 
@@ -1159,6 +1160,46 @@ while it would still be chosen; otherwise the link ends, and the next welcome ch
 The first `result` naming a binding's id, run, epoch and assignment, or the reply a manifest carries,
 becomes its answer, for good, and releases the requests waiting for it. A request that no answer reaches
 within the request timeout is told `pending`; the binding stands, and a later request with the id reads it.
+
+### Commands at the worker
+
+`ralphd.dist.worker.commands` handles a `command` or `lookup` frame. It takes one lock per command id
+across reading the log, registering the execution and writing `begin`, so two deliveries of one id make
+one execution. An execution belongs to the worker process, not to the link that brought the frame.
+
+A logged id answers from its log, whichever frame names it: `done` its answer, `unfinished`
+`indeterminate`, and `begin` of this process joins the execution in flight. A `begin` that no execution of
+the process holds is written `unfinished` (`unfinished_is_final`), at the worker's start and whenever one
+is met later: it answers `indeterminate` for good and is not forwarded again. A log that cannot be read
+answers nothing. A logged id with another binding is refused: nothing is answered or changed, and the
+refusal is logged once as evidence of kind `binding_refusal` (the id, the binding logged and the one
+received), which the next `hello` carries.
+
+An id with no log is executed only for a `command` whose binding's assignment has a `live` record of that
+run and epoch, with no record of a later epoch of the run (`command_admission`). Every other case is
+answered at once, `done` without a `begin`, durable before it is sent (`durable_negative_answer`):
+
+| Record | `command` | `lookup` | Evidence `source` |
+|---|---|---|---|
+| none | `superseded` | `superseded` | `log` |
+| `pending` | `superseded` | `superseded` | `record` |
+| `live`, of the run's latest epoch | executed | `superseded` | `record` |
+| `finished` | `engine_gone`; an `abort` `already_exited` | `superseded` | `record` |
+| `never_started` | `superseded`; an `abort` `already_exited` | `superseded` | `record` |
+
+An `abort` of a `pending` or `live` assignment is neither executed nor answered yet, so its id stays
+unanswered.
+
+An execution writes `begin`, durably, before the engine is given anything. It then asks the launcher: a
+`live` engine gets the command in its epoch's inbox, and a write that fails is made again; an engine read
+`exited`, `cancelled` or `refused` is `engine_gone`, and an `ambiguous` one `indeterminate`; any other
+reading is asked again. After the forward the engine's reply is looked for every 0.1 s: its `ok` or
+`refused`, with its result, is the answer. An engine read `exited` or `ambiguous` with no reply to read
+leaves the command `indeterminate`. `done` is written only from that evidence (`answer_from_evidence`),
+with its `source` `engine` or `launcher`, and the answer is then sent on the newest welcomed link. An
+answer that finds no link is not lost: the next welcome delivers the binding again, and the log answers.
+A negative answer or a `begin` that cannot be written ends the link, so the next welcome delivers it
+again.
 
 ### The compatibility table
 

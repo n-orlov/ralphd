@@ -31,11 +31,11 @@ from ralphd.dist.controller import assignments, delivery
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
-from ralphd.dist.protocol import codec, equality, seam
+from ralphd.dist.protocol import codec, equality, frames, seam
 
 COMMAND = "command"
 LOOKUP = "lookup"
-ABORT = "abort"
+ABORT = frames.ABORT_KIND
 # what a binding's id, kind and canonical arguments may take together: a frame carries all three, the
 # arguments escaped as a string, and one too long for the link could never be delivered
 MAX_COMMAND_BYTES = 256 * 1024

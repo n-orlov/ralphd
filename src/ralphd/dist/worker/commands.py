@@ -1,0 +1,250 @@
+"""Commands at the worker (PRD P.12 worker table and engine application, P.2 line 5).
+
+`Commands` is one per worker process: its executions outlive the link that brought their frame. A
+`command` or `lookup` frame (`receive`) is judged under its id's lock, held across the lookup, the
+registration of the execution and ``begin``.
+
+A logged id answers from its log: ``done`` its answer, ``unfinished`` `indeterminate`, and ``begin``
+of this process joins the execution in flight. A ``begin`` that no execution of this process holds is
+``unfinished`` for good [``unfinished_is_final``]. A log that cannot be read answers nothing. A logged
+id with another binding is refused here: nothing is answered and the refusal is logged as evidence
+(``manifest.BINDING_REFUSAL_KIND``).
+
+An id with no log is executed only for a `command` frame whose binding's assignment has a ``live``
+record that no later epoch of its run supersedes [``command_admission``]. ``begin`` is durable before
+the engine is given the command, and ``done`` is written only from the evidence: the engine's reply, or
+the launcher's reading that the engine is gone or cannot be told [``answer_from_evidence``]. Every
+other case has its negative answer, durable before it is sent [``durable_negative_answer``]. An
+``abort`` of a ``pending`` or ``live`` assignment is neither executed nor answered yet.
+
+The answer of an execution is given to `answered`, for the newest link to send; a link that is gone
+loses it, and the next welcome delivers the binding again, which the log then answers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
+
+from ralphd.dist.protocol import codec, engine_records, equality, frames, launcher_wire, manifest, seam
+from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
+from ralphd.dist.worker.launcher_client import LauncherMismatch
+from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords, superseded
+
+# the seconds between two looks for an engine's reply
+REPLY_PAUSE = 0.1
+
+OK = "ok"
+REFUSED = "refused"  # the engine's own: a kind it does not know
+ENGINE_GONE = "engine_gone"
+INDETERMINATE = "indeterminate"
+SUPERSEDED = "superseded"
+ALREADY_EXITED = "already_exited"
+ANSWERS: tuple[str, ...] = (OK, REFUSED, ENGINE_GONE, INDETERMINATE, SUPERSEDED, ALREADY_EXITED)
+
+# the evidence an answer was read from
+ENGINE = "engine"
+LAUNCHER = "launcher"
+RECORD = "record"
+LOG = "log"
+
+# `query(run, assignment)`: the launcher's reply to that request (``launcher_wire``)
+Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
+# `answered(command, binding, reply)`: send an execution's answer on the newest link, if there is one
+Answered = Callable[[str, Mapping[str, Any], Mapping[str, Any]], Awaitable[None]]
+
+
+def _reply(answer: str, source: str, result: Any = None) -> dict[str, Any]:
+    return {"answer": answer, "result": result, "source": source}
+
+
+def _negative(frame_type: str, kind: str, record: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The answer of a command that is not executed (P.12's table)."""
+    if record is None:
+        return _reply(SUPERSEDED, LOG)
+    if frame_type == "command" and record["state"] in manifest.COMPLETE_STATES:
+        if kind == frames.ABORT_KIND:
+            return _reply(ALREADY_EXITED, RECORD)
+        if record["state"] == "finished":
+            return _reply(ENGINE_GONE, RECORD)
+    return _reply(SUPERSEDED, RECORD)
+
+
+class Commands:
+    def __init__(
+        self,
+        *,
+        store: WorkerRecords,
+        run_root: str | os.PathLike[str],
+        query: Query,
+        clock: Clock,
+        answered: Answered,
+        fs: Filesystem = REAL,
+    ) -> None:
+        """`fs` reaches the engines' inboxes and replies."""
+        self.store = store
+        self.run_root = os.fspath(run_root)
+        self.query = query
+        self.clock = clock
+        self.answered = answered
+        self.fs = fs
+        self._locks: dict[str, asyncio.Lock] = {}  # by command id
+        self._running: dict[str, asyncio.Task[None] | None] = {}  # the executions in flight
+        self._unbegun: set[str] = set()  # ids whose `begin` write failed: nothing was forwarded
+
+    def close(self) -> None:
+        """The process is stopping: the executions in flight stay ``begin`` in the log."""
+        for task in self._running.values():
+            if task is not None:
+                task.cancel()
+
+    async def receive(
+        self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
+    ) -> dict[str, Any] | None:
+        """What a `command` or `lookup` frame of `command` is answered with now, ``None`` when it is
+        answered later or not at all. `binding` is the frame's, `generation` its binding's commit."""
+        async with self._locks.setdefault(command, asyncio.Lock()):
+            held = self.store.command(command)
+            if held is None:
+                return await self._unlogged(frame_type, command, binding, generation)
+            if held["state"] == "unreadable":
+                return None
+            if not equality.same_binding(held["binding"], binding):
+                await self._refuse(command, held["binding"], binding, generation)
+                return None
+            if held["state"] == "done":
+                # written again as it stands: durable before it is sent
+                again = await self.store.answer_command(command, held["binding"], held["reply"], generation)
+                return again["reply"]
+            if held["state"] == "begin":
+                # before any await: an execution leaves `_running` only once ``done`` is written
+                if command in self._running:
+                    return None
+                if command in self._unbegun or not seam.enabled("unfinished_is_final"):
+                    await self._start(command, held["binding"], generation)
+                    return None
+            await self.store.mark_unfinished(command)
+            await self.store.see_generation(generation)
+            return _reply(INDETERMINATE, LOG)
+
+    async def _unlogged(
+        self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
+    ) -> dict[str, Any] | None:
+        record = self.store.assignment(binding["assignment"])
+        if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
+            record = None
+        if record is not None and frame_type == "command":
+            current = not superseded(record, self.store.assignments())
+            if binding["kind"] == frames.ABORT_KIND:
+                if current and record["state"] in ("pending", "live"):
+                    return None  # neither executed nor answered yet
+            elif (current and record["state"] == "live") or not seam.enabled("command_admission"):
+                await self._start(command, binding, generation)
+                return None
+        reply = _negative(frame_type, binding["kind"], record)
+        if seam.enabled("durable_negative_answer"):
+            logged = await self.store.answer_command(command, binding, reply, generation)
+            return logged["reply"]
+        await self.store.see_generation(generation)
+        return reply
+
+    async def _refuse(
+        self, command: str, logged: Mapping[str, Any], received: Mapping[str, Any], generation: int
+    ) -> None:
+        print(f"worker: command {command!r} is refused: it is logged with another binding", file=sys.stderr, flush=True)
+        await self.store.see_generation(generation)
+        kind = manifest.BINDING_REFUSAL_KIND
+        body = {"command": command, "logged": dict(logged), "received": dict(received)}
+        # every delivery of the frame is refused: one entry for one refusal
+        wanted = codec.canonical_dumps(body)
+        if any(
+            one["kind"] == kind and codec.canonical_dumps(one["body"]) == wanted for one in self.store.evidence()
+        ):
+            await self.store.settle_evidence()
+        else:
+            await self.store.log_evidence(kind, body)
+
+    # ---- execution -------------------------------------------------------------------------------
+
+    async def _start(self, command: str, binding: Mapping[str, Any], generation: int) -> None:
+        """Register the execution, write ``begin`` and only then run it."""
+        self._running[command] = None
+        try:
+            await self.store.begin_command(command, binding, generation)
+        except BaseException:
+            del self._running[command]
+            self._unbegun.add(command)
+            raise
+        self._unbegun.discard(command)
+        self._running[command] = asyncio.ensure_future(self._execute(command, dict(binding)))
+
+    async def _execute(self, command: str, binding: Mapping[str, Any]) -> None:
+        """Give the engine the command and write ``done`` from what becomes of it, however long that
+        takes: a launcher or a disk that fails is asked again."""
+        run_dir = os.path.join(self.run_root, binding["run"])
+        forwarded = sent = False  # the engine may have it; the write to its inbox succeeded
+        found: dict[str, Any] | None = None  # the answer, once read: it does not change
+        while True:
+            try:
+                if found is None:
+                    reading = launcher_wire.decode_query_reply(
+                        await self.query(binding["run"], binding["assignment"])
+                    )
+                    state = reading["state"]
+                    if forwarded:
+                        # read after the launcher's state: an engine replies before its exit record
+                        found = self._engine_reply(run_dir, command, binding)
+                        if found is None and state in ("exited", "ambiguous"):
+                            found = _reply(INDETERMINATE, LAUNCHER)
+                    elif state in ("exited", "cancelled", "refused"):
+                        found = _reply(ENGINE_GONE, LAUNCHER)
+                    elif state == "ambiguous":
+                        found = _reply(INDETERMINATE, LAUNCHER)
+                    if found is None and state == "live" and not sent:
+                        forwarded = True  # whatever becomes of the write
+                        self._forward(run_dir, command, binding)
+                        sent = True
+                        if not seam.enabled("answer_from_evidence"):
+                            found = _reply(OK, LAUNCHER)
+                if found is not None:
+                    logged = await self.store.answer_command(command, binding, found)
+                    break
+            except (OSError, EOFError, codec.CodecError, LauncherMismatch, UnreadableRecord, ScanFailed,
+                    RecordConflict) as exc:
+                print(f"worker: command {command!r} is not answered yet: {exc}", file=sys.stderr, flush=True)
+            await self.clock.sleep(REPLY_PAUSE)
+        del self._running[command]
+        await self.answered(command, binding, logged["reply"])
+
+    def _forward(self, run_dir: str, command: str, binding: Mapping[str, Any]) -> None:
+        """Put the command in the inbox of its binding's engine. Written again, it is the same file,
+        which an engine takes once."""
+        engine_records.send_command(
+            run_dir,
+            inbox=binding["epoch"],
+            command=command,
+            assignment=binding["assignment"],
+            epoch=binding["epoch"],
+            kind=binding["kind"],
+            arguments=binding["arguments"],
+            fs=self.fs,
+        )
+
+    def _engine_reply(self, run_dir: str, command: str, binding: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The reply of the binding's own engine to `command`, ``None`` while there is none to read."""
+        path = engine_records.reply_path(run_dir, binding["epoch"], command)
+        try:
+            found = read_record(path, engine_records.REPLY_FIELDS, self.fs)
+            if found is None or (found["command"], found["assignment"], found["epoch"]) != (
+                command, binding["assignment"], binding["epoch"]
+            ):
+                return None
+            result = codec.decode_canonical(found["result"].encode("utf-8"))
+        except (UnreadableRecord, codec.CodecError) as exc:
+            print(f"worker: the reply to command {command!r} cannot be read: {exc}", file=sys.stderr, flush=True)
+            return None
+        return _reply(found["answer"], ENGINE, result)

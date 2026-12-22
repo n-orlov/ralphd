@@ -1,0 +1,562 @@
+"""Commands at the worker (PRD P.12 worker table and engine application, P.2 line 5).
+
+The real session, command handling and records of node-a's worker, fed the frames a test writes, with
+a launcher whose answers the test writes and the fake engine in process. The engine takes a command
+only when a test steps it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.protocol import codec, engine_records, frames, manifest, seam
+from ralphd.dist.protocol.durable import Filesystem
+from ralphd.dist.worker import commands as worker_commands
+from ralphd.dist.worker.commands import REPLY_PAUSE, Commands
+from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.session import Session, Unacceptable
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.engine import FakeEngine, read_counter
+from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, live, reply
+
+pytestmark = pytest.mark.component
+
+BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+# an engine that holds, taking commands, until it is told otherwise
+HOLDING = '{"events":0,"hold_at":0}'
+
+
+class Failing(Filesystem):
+    """A disk whose next directory sync fails once `armed`."""
+
+    armed = False
+
+    def fsync_dir(self, path: str) -> None:
+        if self.armed:
+            self.armed = False
+            raise OSError(errno.EIO, "no sync")
+        super().fsync_dir(path)
+
+
+class Commanded:
+    def __init__(self, directory: Path) -> None:
+        self.state = directory / "state"
+        self.run_root = directory / "runs"
+        self.run_dir = self.run_root / "run-1"
+        self.state.mkdir()
+        self.run_dir.mkdir(parents=True)
+        self.clock = FakeClock()
+        self.fs = Failing()  # the records'
+        self.inbox_fs = Failing()  # the engine's inbox and replies
+        self.launcher = ScriptedLauncher()
+        self.engine: FakeEngine | None = None
+        self.links = 0
+        self.number = 0
+        self.results: list[dict] = []  # every `result` frame's answer, once per link and number
+        self.states_at_send: list[str] = []  # the command's log as each of those was first sent
+        self._seen: set[tuple[int, int]] = set()
+        self._start_process()
+
+    def _start_process(self) -> None:
+        self.records = WorkerRecords(self.state, fs=self.fs)
+
+        async def answered(command, binding, found) -> None:
+            await self.session.result(command, binding, found)
+
+        self.commands = Commands(
+            store=self.records, run_root=self.run_root, query=self.launcher.query, clock=self.clock,
+            answered=answered, fs=self.inbox_fs,
+        )
+
+    async def restart(self) -> None:
+        """The worker process dies and another starts: its executions are gone."""
+        self.commands.close()
+        await turns()
+        self.session.close()
+        self._start_process()
+        await self.records.unfinish_begun()
+        await self.connect()
+
+    async def take(self, state: str = "live") -> None:
+        """Assignment 1 recorded in `state`; ``none`` records nothing."""
+        await self.records.bind(manifests.CATALOGUE, 5)
+        if state == "none":
+            return
+        await self.records.accept(manifests.assignment_frame(1))
+        if state == "live":
+            await self.records.mark_live("a-1")
+        elif state == "finished":
+            await self.records.finish("a-1", manifests.completion(1))
+        elif state == "never_started":
+            await self.records.never_start("a-1", manifests.completion(1, outcome="failed", evidence="refused"))
+
+    def spawn(self) -> FakeEngine:
+        """A running engine of assignment 1, which the launcher reads ``live``."""
+        self.engine = FakeEngine(
+            self.run_dir, assignment="a-1", epoch=1, marker="inst-a", payload=HOLDING, clock=self.clock
+        )
+        assert self.engine.start()
+        self.launcher.answers("run-1", "a-1", live("a-1"))
+        return self.engine
+
+    def kill(self) -> None:
+        assert self.engine is not None
+        self.engine.kill()
+        self.launcher.answers("run-1", "a-1", reply("exited", outcome="failed", evidence="child"))
+
+    # ---- the link ----------------------------------------------------------------------------------
+
+    async def connect(self) -> None:
+        """A new link, welcomed."""
+        self.links += 1
+        self.number = 0
+        link = self.links
+
+        async def send(message: str) -> None:
+            frame = frames.decode_frame(message, sender=frames.WORKER)
+            if frame.type == "result" and (link, frame.number) not in self._seen:
+                self._seen.add((link, frame.number))
+                self.results.append({name: frame[name] for name in ("command", "answer", "result", "source")})
+                self.states_at_send.append((self.records.command(frame["command"]) or {}).get("state", "absent"))
+
+        self.session = Session(
+            store=self.records,
+            launches=Launches(store=self.records, request=None, clock=self.clock, delay=float),
+            send=send,
+            node="node-a",
+            identity="inst-a",
+            clock=self.clock,
+            retransmit_interval=5,
+            attempt=link,
+            commands=self.commands,
+        )
+        await self.session.handle(frames.encode_frame(
+            "welcome", link=link, attempt=link, version=frames.PROTOCOL_VERSION, catalogue=manifests.CATALOGUE,
+            generation=5, positions=[],
+        ).decode())
+
+    async def deliver(self, frame_type: str = "command", command: str = "c-1", **changes) -> None:
+        """The controller's next numbered frame of the link, handled."""
+        self.number += 1
+        await self.session.handle(frames.encode_frame(
+            frame_type, link=self.links, attempt=self.links, number=self.number, command=command,
+            generation=6, **{**BINDING, **changes},
+        ).decode())
+        await turns()
+
+    # ---- time --------------------------------------------------------------------------------------
+
+    async def run(self, *, engine: bool = True, looks: int = 5) -> None:
+        """Let `looks` looks for a reply pass, the engine stepping between them unless held still."""
+        for _ in range(looks):
+            await turns()
+            if engine and self.engine is not None:
+                self.engine.step()
+            self.clock.advance(REPLY_PAUSE)
+        await turns()
+
+    # ---- what there is -------------------------------------------------------------------------------
+
+    def answers(self) -> list[tuple]:
+        return [(one["command"], one["answer"], one["result"]) for one in self.results]
+
+    def log(self, command: str = "c-1") -> str | None:
+        found = self.records.command(command)
+        return None if found is None else found["state"]
+
+    def forwarded(self) -> bool:
+        return Path(engine_records.inbox_dir(self.run_dir, 1)).exists()
+
+
+async def turns() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+async def worker(tmp_path):
+    seam.reset_hits()
+    one = Commanded(tmp_path)
+    await one.connect()
+    yield one
+    one.commands.close()
+    one.session.close()
+    if one.engine is not None:
+        one.engine.kill()
+
+
+@pytest.fixture
+def sends(monkeypatch, worker):
+    """The command's log as each forward to an engine was made."""
+    real, seen = engine_records.send_command, []
+
+    def send_command(run_dir, **command) -> None:
+        seen.append(worker.log(command["command"]))
+        real(run_dir, **command)
+
+    monkeypatch.setattr(worker_commands.engine_records, "send_command", send_command)
+    return seen
+
+
+# ---- execution --------------------------------------------------------------------------------------
+
+
+async def test_begin_is_durable_before_the_engine_is_given_the_command(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+
+    await worker.deliver()
+    await worker.run()
+
+    assert sends == ["begin"]
+    assert worker.results == [{"command": "c-1", "answer": "ok", "result": 1, "source": "engine"}]
+    assert worker.log() == "done" and read_counter(worker.run_dir) == 1
+
+
+async def test_a_command_is_done_only_once_its_evidence_says_so(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+
+    await worker.deliver()
+    await worker.run(engine=False)
+
+    assert (worker.answers(), worker.log()) == ([], "begin")
+    await worker.run()
+    assert (worker.answers(), worker.log()) == ([("c-1", "ok", 1)], "done")
+    assert seam.hits()["answer_from_evidence"] > 0
+
+
+@pytest.mark.parametrize("state", ["exited", "ambiguous"])
+async def test_an_engine_lost_after_the_forward_leaves_the_command_indeterminate(worker, state: str) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.deliver()
+    await worker.run(engine=False)
+
+    worker.launcher.answers("run-1", "a-1", reply(state))
+    await worker.run(engine=False)
+
+    assert worker.answers() == [("c-1", "indeterminate", None)]
+
+
+async def test_a_reply_made_before_the_engine_ended_is_the_answer(worker) -> None:
+    await worker.take("live")
+    engine = worker.spawn()
+    await worker.deliver()
+    await worker.run(engine=False)
+
+    assert engine.step()  # it applies and replies, and is gone before the worker looks again
+    worker.kill()
+    await worker.run(engine=False)
+
+    assert worker.answers() == [("c-1", "ok", 1)]
+
+
+@pytest.mark.parametrize(("state", "answered"), [
+    ("exited", "engine_gone"), ("cancelled", "engine_gone"), ("ambiguous", "indeterminate"),
+])
+async def test_an_engine_the_launcher_does_not_have_at_the_forward(worker, state: str, answered: str) -> None:
+    await worker.take("live")
+    worker.launcher.answers("run-1", "a-1", reply(state))
+
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", answered, None)]
+    assert not worker.forwarded()
+
+
+async def test_a_command_waits_while_the_launcher_cannot_say(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+    worker.launcher.answers("run-1", "a-1", reply("unreadable"), reply("unreadable"), live("a-1"))
+
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "ok", 1)]
+
+
+async def test_a_forward_whose_write_fails_is_made_again(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+    worker.inbox_fs.armed = True
+
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "ok", 1)] and len(sends) == 2
+
+
+async def test_a_forward_that_failed_is_not_taken_for_never_made(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+    worker.inbox_fs.armed = True  # a failed write does not show whether the engine has it
+    await worker.deliver()
+
+    worker.launcher.answers("run-1", "a-1", reply("exited", outcome="failed", evidence="child"))
+    await worker.run(engine=False)
+
+    assert worker.answers() == [("c-1", "indeterminate", None)]
+
+
+async def test_an_engine_refuses_a_kind_it_does_not_know(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+
+    await worker.deliver(kind="shout")
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "refused", "unknown_kind")]
+
+
+# ---- the log-state table ----------------------------------------------------------------------------
+
+NOT_EXECUTED = [
+    ("none", "command", "note", "superseded", "log"),
+    ("pending", "command", "note", "superseded", "record"),
+    ("finished", "command", "note", "engine_gone", "record"),
+    ("never_started", "command", "note", "superseded", "record"),
+    ("none", "command", "abort", "superseded", "log"),
+    ("finished", "command", "abort", "already_exited", "record"),
+    ("never_started", "command", "abort", "already_exited", "record"),
+    ("none", "lookup", "note", "superseded", "log"),
+    ("pending", "lookup", "note", "superseded", "record"),
+    ("live", "lookup", "note", "superseded", "record"),
+    ("finished", "lookup", "note", "superseded", "record"),
+    ("never_started", "lookup", "note", "superseded", "record"),
+    ("live", "lookup", "abort", "superseded", "record"),
+    ("finished", "lookup", "abort", "superseded", "record"),
+]
+
+
+@pytest.mark.parametrize(("state", "frame_type", "kind", "answered", "source"), NOT_EXECUTED)
+async def test_only_the_bound_running_assignment_executes(worker, state, frame_type, kind, answered, source) -> None:
+    await worker.take(state)
+    worker.spawn()
+
+    await worker.deliver(frame_type, kind=kind)
+    await worker.run()
+
+    assert worker.results == [{"command": "c-1", "answer": answered, "result": None, "source": source}]
+    assert worker.log() == "done"
+    assert not worker.forwarded() and read_counter(worker.run_dir) == 0
+
+
+@pytest.mark.parametrize("state", ["pending", "live"])
+async def test_an_abort_of_a_running_assignment_is_neither_executed_nor_answered(worker, state: str) -> None:
+    await worker.take(state)
+    worker.spawn()
+
+    await worker.deliver(kind="abort")
+    await worker.run()
+
+    assert (worker.answers(), worker.log(), worker.forwarded()) == ([], None, False)
+
+
+async def test_an_older_epochs_live_record_executes_nothing(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.records.accept(manifests.assignment_frame(1, epoch=2, assignment="a-1-2"))
+
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "superseded", None)]
+    assert not worker.forwarded()
+
+
+async def test_a_binding_of_another_epoch_than_the_records_executes_nothing(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+
+    await worker.deliver(epoch=2)
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "superseded", None)]
+    assert not worker.forwarded()
+
+
+@pytest.mark.parametrize("state", ["pending", "finished", "never_started"])
+async def test_a_negative_answer_is_durable_before_it_is_sent_and_stays(worker, state: str) -> None:
+    await worker.take(state)
+    worker.spawn()
+    await worker.deliver()
+    [first] = worker.results
+
+    await worker.restart()  # the frame that carried it was lost, and the worker with it
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.states_at_send == ["done", "done"]
+    assert worker.results == [first, first]
+    assert seam.hits()["durable_negative_answer"] > 0
+
+
+async def test_a_negative_answer_that_cannot_be_written_ends_the_link_and_is_not_sent(worker) -> None:
+    await worker.take("pending")
+    worker.fs.armed = True
+
+    with pytest.raises(Unacceptable, match="no sync"):
+        await worker.deliver()
+
+    assert worker.answers() == []
+    await worker.connect()
+    await worker.deliver()
+    assert worker.answers() == [("c-1", "superseded", None)]
+
+
+async def test_a_begin_that_cannot_be_written_forwards_nothing_and_the_next_delivery_executes(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+    worker.fs.armed = True
+
+    with pytest.raises(Unacceptable, match="no sync"):
+        await worker.deliver()
+    await worker.run()
+    assert sends == [] and worker.answers() == []
+
+    await worker.connect()
+    await worker.deliver()
+    await worker.run()
+    assert worker.answers() == [("c-1", "ok", 1)] and len(sends) == 1
+
+
+# ---- one command once -------------------------------------------------------------------------------
+
+
+async def test_a_delivery_of_a_command_in_flight_joins_it_and_the_newest_link_is_answered(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.deliver()
+    await worker.deliver("lookup")
+    await worker.connect()
+    await worker.deliver()
+
+    await worker.run()
+
+    assert len(sends) == 1 and worker.answers() == [("c-1", "ok", 1)]
+    await worker.deliver()
+    assert worker.answers() == [("c-1", "ok", 1)] * 2 and len(sends) == 1
+
+
+async def test_two_deliveries_of_one_unlogged_id_at_once_make_one_execution(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+
+    async with worker.records.scan():  # no write runs until it closes
+        both = [asyncio.ensure_future(worker.commands.receive("command", "c-1", BINDING, 6)) for _ in range(2)]
+        await turns()
+    assert await asyncio.gather(*both) == [None, None]
+    await worker.run()
+
+    assert len(sends) == 1 and read_counter(worker.run_dir) == 1
+
+
+async def test_a_known_id_with_another_binding_is_refused_and_logged(worker, sends) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.deliver()
+    await worker.run()
+
+    await worker.deliver(arguments='{"a":1}')
+    await worker.deliver(arguments='{"a":1}')
+    await worker.run()
+
+    assert len(worker.answers()) == 1 and len(sends) == 1
+    [logged] = worker.records.evidence()
+    assert logged["kind"] == manifest.BINDING_REFUSAL_KIND
+    assert logged["body"] == {"command": "c-1", "logged": BINDING, "received": {**BINDING, "arguments": '{"a":1}'}}
+
+
+async def test_a_log_that_cannot_be_read_answers_nothing(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.records.begin_command("c-1", BINDING)
+    log = worker.state / "commands" / f"{hashlib.sha256(b'c-1').hexdigest()}.json"
+    log.write_bytes(b'{"command":')
+
+    await worker.deliver()
+    await worker.deliver("lookup")
+    await worker.run()
+
+    assert worker.answers() == [] and not worker.forwarded()
+    assert log.read_bytes() == b'{"command":'
+
+
+# ---- unfinished -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("frame_type", ["command", "lookup"])
+async def test_a_begin_without_done_is_unfinished_for_good_after_a_restart(worker, frame_type: str) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.deliver()
+    await worker.run(engine=False)
+
+    await worker.restart()
+    assert worker.log() == "unfinished"
+    await worker.deliver(frame_type)
+    await worker.run()  # the engine applies what was forwarded to it, and replies
+    await worker.deliver(frame_type)
+
+    assert worker.answers() == [("c-1", "indeterminate", None)] * 2
+    assert worker.log() == "unfinished" and read_counter(worker.run_dir) == 1
+    assert seam.hits()["unfinished_is_final"] > 0
+
+
+async def test_a_begin_that_no_execution_holds_is_unfinished_when_it_is_met(worker) -> None:
+    await worker.take("live")
+    worker.spawn()
+    await worker.records.begin_command("c-1", BINDING)  # as one whose start could not read it then
+
+    await worker.deliver()
+    await worker.run()
+
+    assert worker.answers() == [("c-1", "indeterminate", None)]
+    assert worker.log() == "unfinished" and not worker.forwarded()
+
+
+# ---- through the worker's own start -----------------------------------------------------------------
+
+
+async def test_a_started_worker_answers_the_commands_its_welcome_brings(tmp_path, monkeypatch) -> None:
+    import tempfile
+
+    from ralphd.dist.controller import assignments
+    from tests.component.distributed.test_dist_worker_start import Admitting, Node
+    from tests.event_wait import wait_for_event_async
+
+    monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
+    controller = Admitting(tmp_path, monkeypatch)
+    with tempfile.TemporaryDirectory(prefix="wc-") as short, contextlib.closing(controller.conn):
+        node = Node(tmp_path, Path(short))
+        try:
+            await node.take_assignments()
+
+            def answered():
+                rows = controller.ledger.read(
+                    lambda view: view.rows("SELECT command_id, answer FROM command_bindings ORDER BY command_id")
+                )
+                return rows if all(answer is not None for _, answer in rows) else None
+
+            async with node.launching(), controller.listening() as url, node.running(url):
+                rows = await wait_for_event_async(answered, what="both commands to be answered")
+        finally:
+            for launcher in node.launchers:
+                launcher.close()
+
+    superseded = codec.canonical_dumps({"answer": "superseded", "result": None}).decode()
+    assert [tuple(row) for row in rows] == [("c-1", superseded), ("c-2", superseded)]

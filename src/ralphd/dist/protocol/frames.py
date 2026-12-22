@@ -79,6 +79,8 @@ CONTROLLER = "controller"
 BOTH = "both"
 
 DISPOSITIONS: tuple[str, ...] = ("applied", "refused")
+# the command kind that ends an assignment: admitted and answered by rules of its own (P.12)
+ABORT_KIND = "abort"
 
 
 class FrameRefusal(ValueError):

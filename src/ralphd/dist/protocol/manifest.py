@@ -125,6 +125,9 @@ _HISTORY: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR, "case
 # position it was given and why it could not be one of the worker's
 ACK_REFUSAL_KIND = "ack_refusal"
 _ACK_REFUSAL: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT, "case": STR}
+# the evidence kind of a command frame refused because its id is logged with another binding (P.12): its
+# body names the id, the binding logged and the one received
+BINDING_REFUSAL_KIND = "binding_refusal"
 _WATERMARK: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT}
 
 

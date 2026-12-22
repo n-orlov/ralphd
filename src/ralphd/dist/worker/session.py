@@ -11,8 +11,10 @@ buffered past them are sent.
 The controller's numbered frames are applied in number order (``ralphd.dist.protocol.ordering``) and
 each is acknowledged by a link ack. An `assignment` or `resend` is handled in this order: the
 ``pending`` record, durable; ``accepted``; launch authority, and with it the launcher's start
-(``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are acknowledged and let
-go.
+(``ralphd.dist.worker.launch``). A `command` or `lookup` goes to the process's
+``ralphd.dist.worker.commands``: what it can answer at once is sent as a `result` before the frame's
+link ack, and an execution's answer is sent by `Session.result` when it comes. An `evidence_ack` is
+acknowledged and let go.
 
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
@@ -53,10 +55,11 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, frames, launcher_wire, manifest, seam, transport
+from ralphd.dist.protocol import codec, equality, frames, launcher_wire, manifest, seam, transport
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.protocol.ordering import Inbound, LinkOrderBroken
+from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import HistoryUnavailable
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherMismatch
@@ -98,12 +101,14 @@ class Session:
         heartbeat_interval: float | None = None,
         read_launcher: ReadLauncher | None = None,
         attempt: int | None = None,
+        commands: Commands | None = None,
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
         told after each frame but a heartbeat. Without `heartbeat_interval` no heartbeat is sent.
         `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
-        names; without it the first `welcome` is taken for the link's."""
+        names; without it the first `welcome` is taken for the link's. Without `commands` a `command` or
+        `lookup` is acknowledged and not handled."""
         self.store = store
         self.launches = launches
         self.send = send
@@ -114,6 +119,7 @@ class Session:
         self.read_event = read_event
         self.read_launcher = read_launcher
         self.attempt = attempt
+        self.commands = commands
         self.handled = handled
         self.window = window
         self.heartbeat_interval = heartbeat_interval
@@ -188,6 +194,17 @@ class Session:
         while self._link is not None and self._running:
             record = self._running.pop(next(iter(self._running)))
             await self._send_numbered("live", **{name: record[name] for name in ("run", "epoch", "assignment")})
+
+    async def result(self, command: str, binding: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
+        """Send one command's answer on this link; nothing before the welcome."""
+        if self._link is None:
+            return
+        await self._send_numbered(
+            "result",
+            command=command,
+            **{name: binding[name] for name in ("run", "epoch", "assignment")},
+            **reply,
+        )
 
     async def publish(self) -> None:
         """Send the `live` frames still to send, then for each record the buffered events that were
@@ -368,6 +385,17 @@ class Session:
     async def _apply(self, frame: frames.Frame) -> None:
         if frame.type in ("assignment", "resend"):
             await self._assigned(frame)
+        elif frame.type in ("command", "lookup") and self.commands is not None:
+            await self._commanded(frame)
+
+    async def _commanded(self, frame: frames.Frame) -> None:
+        binding = {name: frame[name] for name in equality.BINDING_FIELDS}
+        try:
+            reply = await self.commands.receive(frame.type, frame["command"], binding, frame["generation"])
+        except OSError as exc:  # what cannot be recorded is not acknowledged: the welcome brings it again
+            raise Unacceptable(f"command {frame['command']!r} cannot be recorded: {exc}") from None
+        if reply is not None:
+            await self.result(frame["command"], binding, reply)
 
     async def _link_acked(self, frame: frames.Frame) -> None:
         for one in frame["dispositions"]:

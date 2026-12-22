@@ -20,7 +20,8 @@ log, the evidence log, the event buffer, the welcome watermarks and the event so
 
 A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``
 ``unfinished``, then dials, scans and says hello (``ralphd.dist.worker.link``), ingests its engines'
-events (``ralphd.dist.worker.ingest``) and sends them on the link (``ralphd.dist.worker.session``). A ``pending`` record
+events (``ralphd.dist.worker.ingest``), sends them on the link (``ralphd.dist.worker.session``) and
+handles the commands the link brings (``ralphd.dist.worker.commands``). A ``pending`` record
 found at start is only reported: the launcher is asked to start one when the controller's frame gives
 the authority again (``ralphd.dist.worker.launch``).
 """
@@ -47,6 +48,7 @@ from ralphd.dist.protocol.durable import (
     is_temporary,
     read_record,
 )
+from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherClient
@@ -310,6 +312,18 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
                 await newest.live(record)
 
+    async def answered(command, binding, reply):
+        if newest is not None:
+            with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
+                await newest.result(command, binding, reply)
+
+    commands = Commands(
+        store=worker.store,
+        run_root=config["run_root"],
+        query=launcher.query,
+        clock=worker.clock,
+        answered=answered,
+    )
     ingestor = Ingestor(
         store=worker.store,
         query=launcher.query,
@@ -345,6 +359,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             attempt=worker.store.attempt(),  # the dial that has just said its `hello`
             handled=ingestor.wake,  # a welcomed link may have reports to carry
             heartbeat_interval=config["heartbeat_interval"],
+            commands=commands,
         )
         return newest
 
@@ -356,6 +371,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
                 stay_linked(scanner, config, session, jitter=worker.jitter, context=context)
             )
     finally:
+        commands.close()
         await launcher.close()
 
 
