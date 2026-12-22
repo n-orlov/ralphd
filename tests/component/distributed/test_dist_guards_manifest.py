@@ -87,9 +87,13 @@ def test_guard_stop_records_every_cause(catalogue, variant: str) -> None:
     assert seam.hits()["stop_records_every_cause"] > 0
 
 
+# the seeded runs a scenario is not about, each reported healthy
+OTHERS = (assignment_entry(2), assignment_entry(3))
+
+
 def pending_beside_finished_tuple(catalogue) -> None:
     """J5: one assignment reported both unfinished and finished."""
-    catalogue.send(hello([assignment_entry(1, state="pending"), finished_entry(1)]))
+    catalogue.send(hello([assignment_entry(1, state="pending"), finished_entry(1), *OTHERS]))
 
     assert catalogue.holds == [("run-1", "execution_mismatch")], "J5: the contradiction holds the run"
 
@@ -99,7 +103,7 @@ def two_final_tuples(catalogue) -> None:
     before = catalogue.gains()
     tuples = [finished_entry(1, completion=completion(1, final=final)) for final in (2, 3)]
 
-    catalogue.send(hello([*tuples, assignment_entry(2)]))
+    catalogue.send(hello([*tuples, *OTHERS]))
 
     assert catalogue.holds == [("run-1", "completion_conflict")], "J7: the contradiction holds the run"
     assert catalogue.gains() == before, "J7: a held run gained something"
@@ -109,7 +113,8 @@ def two_results(catalogue) -> None:
     """J7: one command id with two results."""
     before = catalogue.gains()
 
-    catalogue.send(hello([assignment_entry(1, commands=[command_entry(result=1), command_entry(result=2)])]))
+    both = [command_entry(result=1), command_entry(result=2)]
+    catalogue.send(hello([assignment_entry(1, commands=both), *OTHERS]))
 
     assert catalogue.holds == [("run-1", "command_conflict")], "J7: the contradiction holds the run"
     assert catalogue.gains() == before, "J7: a held run gained something"

@@ -20,17 +20,20 @@
    [``stop_records_every_cause``], and nothing else.
 5. **the manifest against itself** [``manifest_self_consistent``]: a conflict holds the run.
 
-The holds commit with the transition (step 10 for the causes of step 5).
+Steps 6-11, the entries against the catalogue, are ``ralphd.dist.controller.manifest_entries``. An
+admitted hello's holds and ordinary entries commit in this one transition, and its welcome
+(``Admission.welcome``) says what stands committed after it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
-from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_causes, stop_writes
+from ralphd.dist.controller.manifest_entries import judge_entries, welcome_positions
+from ralphd.dist.controller.stop_holds import HoldCause, StopCause, stop_causes, stop_writes
 from ralphd.dist.protocol import codec, equality, frames, seam
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import COMPLETE_STATES, decode_manifest, digest_verifies, entry_commands
@@ -55,6 +58,8 @@ class Admission:
     outcome: str  # one of OUTCOMES
     reason: str = ""  # why it was refused or withdrawn
     manifest: Mapping[str, Any] | None = None
+    # of an admitted one: the welcome's catalogue, generation and positions
+    welcome: Mapping[str, Any] | None = None
 
     @property
     def supersedes(self) -> bool:
@@ -78,11 +83,18 @@ def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
 
     def decide(view: View) -> Decision:
         outcome, reason, writes = _judge(view, frame.fields, manifest)
-        found.append(Admission(outcome, reason, manifest))
+        welcome = None
+        if outcome == "admitted":
+            # nothing this transition writes moves a committed position
+            welcome = {"catalogue": view.catalogue_id, "positions": welcome_positions(view, manifest)}
+        found.append(Admission(outcome, reason, manifest, welcome))
         return Decision(writes)
 
-    ledger.transition(decide)
-    return found[0]
+    committed = ledger.transition(decide)
+    admission = found[0]
+    if admission.welcome is None:
+        return admission
+    return replace(admission, welcome={**admission.welcome, "generation": committed.generation})
 
 
 def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) -> tuple[str, str, list[Write]]:
@@ -130,8 +142,7 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     holds: list[HoldCause] = []
     if seam.enabled("manifest_self_consistent"):
         holds = self_conflicts(manifest, installation)  # 5
-    held, _ = hold_writes(view, holds)  # 10
-    return "admitted", "", writes + held
+    return "admitted", "", writes + judge_entries(view, manifest, holds)  # 6-11
 
 
 def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause]:

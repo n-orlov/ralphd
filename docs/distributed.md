@@ -615,7 +615,9 @@ The manifest is a `hello` frame but for its `type` and `digest`: a header (proto
 name, identity, bound catalogue id, highest generation, welcome watermarks, scan result `ok` or `failed`,
 and each unacked evidence entry as its id, kind and body) and the entries. `digest` is the SHA-256, in
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
-an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal.
+an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
+entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
+lock entry can have.
 
 | `entry` | Fields beside it |
 |---|---|
@@ -639,7 +641,8 @@ envelope failure.
 `ralphd.dist.protocol.equality` holds the one comparison of each record kind (`record_equality`), made on
 canonical bytes: an assignment on its id, run, job, epoch, node, installation, catalogue id, issue
 generation and payload digest; a command binding on run, epoch, assignment, kind and canonical arguments;
-a completion tuple on every field.
+a completion tuple on every field. A command's committed answer is the canonical JSON of its answer and
+result, so where a worker read them does not make two answers differ.
 
 ### The manifest transition
 
@@ -688,16 +691,52 @@ catalogue as it stood before it, in these steps.
    | two unfinished records of a run, or one below the run's highest epoch in the manifest | `execution_mismatch` |
    | buffered events of a (run, epoch) that leave a gap above the watermark | `execution_mismatch` |
 
-The holds commit with the transition.
+6. **Ownership, then the compatibility table.** Every assignment entry, command binding, watermark and
+   lock holder must be the reporting installation's (`owned_by_reporter`). Another installation's holds its
+   run `conflicting_copy`, and so does a holder that is another run's assignment, or an entry stamped with
+   another catalogue's id, known id or not. Each entry of this catalogue then goes through the
+   compatibility table, by run and assignment.
+7. **Locks without a record, and command entries.** Each lock-only entry and each logged lock observation
+   (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
+   these that fits:
+
+   | The held lock | Hold |
+   |---|---|
+   | of a run with no assignment | `unknown_run` |
+   | of a run assigned to another installation, or held by another installation's or run's assignment | `conflicting_copy` |
+   | held from another run root (`other_root_is_copy`) | `conflicting_copy` |
+   | of a run the manifest has a record of, finished ones included (`observation_beside_any_record`) | `execution_mismatch` |
+   | otherwise, the run's latest assignment only `sent` | `unexplained_lock` |
+   | otherwise, the run's latest assignment `accepted` | `holder_record_missing` |
+
+   An orphan command entry of a known binding is `holder_record_missing`, a settled assignment's too
+   (`settled_orphan_record_missing`). An unreadable command entry is `command_unproven`.
+8. **Missing records.** An accepted, unsettled assignment of the reporting installation
+   (`missing_check_own_only`) with no entry is `holder_record_missing`, whether it is running
+   (`missing_record_holds`) or its completion is pending (`missing_record_after_tuple`).
+9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`). A
+   tuple of another assignment or epoch, of no valid form, or never-started beside committed events is
+   `completion_unproven`, and a final below the committed position `completion_conflict`
+   (`tuple_validated`). A tuple the launcher's read beside it contradicts is `completion_unproven`
+   (`entry_agrees_with_launcher`). A command result unequal to the committed answer is `command_conflict`.
+10. **The holds** of steps 5 to 9 commit.
+11. **The ordinary entries** of runs without a hold apply: a `sent` assignment with a record is `accepted`,
+    a reported tuple is recorded as the pending completion (the first one stands) and a reported result
+    becomes the binding's answer. No entry applies before every cause of every run is found
+    (`causes_before_apply`).
+12. **Commit, then the welcome**, which carries the catalogue id, the commit's generation and the committed
+    position of each of the installation's assignments the manifest listed (`welcome_names_own_only`).
 
 ### Links
 
 Each link has an id the controller chooses. A hello that passes admission ends the transport of the
-node's earlier link and takes its place; it is not eligible for work until a welcome. A withdrawn hello,
+node's earlier link and takes its place; it is not eligible for work until its welcome is sent. A withdrawn
+hello,
 and one that proves a stop, ends its own link too. A refusal closes the websocket with code 1008 and the
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
-history. Nothing but the `hello` is read from a link before its welcome.
+history. Nothing but the `hello` is read from a link before its welcome, and no frame after it is handled
+yet: one ends the link.
 
 ### The compatibility table
 

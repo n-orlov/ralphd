@@ -5,7 +5,7 @@ frame but for its `type` and `digest`:
 
 * the **header**: protocol `version`, `attempt`, node `name`, `identity`, bound `catalogue` id and
   highest `generation`, the welcome `watermarks`, the `scan` result and every unacked `evidence`
-  entry;
+  entry, a `lock_observation` among them typed as the run it names and the lock it read;
 * the **entries**, each of one of `ENTRY_KINDS`: an `assignment` entry per assignment record, a
   `lock` entry per run dir with a held lock and no record, and an `orphan_command` entry per command
   log entry whose assignment record is missing.
@@ -113,6 +113,9 @@ ENTRY_FIELDS: Mapping[str, Mapping[str, Field]] = {
 }
 
 _EVIDENCE: dict[str, Field] = {"id": POS, "kind": STR, "body": ANY}
+# the evidence kind of a logged lock reading (P.6): its body names the run dir and what was read
+OBSERVATION_KIND = "lock_observation"
+_OBSERVATION: dict[str, Field] = {"run": STR, "lock": LOCK}
 _WATERMARK: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT}
 
 
@@ -133,6 +136,16 @@ def decode_entry(value: Any) -> dict[str, Any]:
     elif kind == "lock" and entry["lock"]["reading"] not in UNRECORDED_LOCKS:
         raise CodecError("lock_holder", f"a lock entry cannot read {entry['lock']['reading']!r}")
     return entry
+
+
+def _evidence(value: Any) -> dict[str, Any]:
+    logged = object_of(_EVIDENCE).check(value)
+    if logged["kind"] == OBSERVATION_KIND:
+        body = object_of(_OBSERVATION).check(logged["body"])
+        if body["lock"]["reading"] not in UNRECORDED_LOCKS:
+            raise CodecError("lock_holder", f"an observation cannot read {body['lock']['reading']!r}")
+        logged = {**logged, "body": body}
+    return logged
 
 
 def entry_commands(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -163,7 +176,7 @@ def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:
     manifest = {
         **hello,
         "watermarks": array_of(object_of(_WATERMARK)).check(hello["watermarks"]),
-        "evidence": array_of(object_of(_EVIDENCE)).check(hello["evidence"]),
+        "evidence": array_of(Field("evidence", _evidence)).check(hello["evidence"]),
         "entries": array_of(Field("entry", decode_entry)).check(hello["entries"]),
     }
     _check_repeats(manifest["entries"])

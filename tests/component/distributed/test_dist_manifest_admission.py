@@ -102,7 +102,8 @@ def world(tmp_path):
     path.touch()
     store.create_catalogue(path, manifests.CATALOGUE).close()
     conn = sqlite3.connect(path, isolation_level=None)
-    manifests.seed_catalogue(conn, bindings=("c-1",))
+    # not yet accepted: a manifest of one entry, or of none, misses no record (step 8)
+    manifests.seed_catalogue(conn, bindings=("c-1",), delivery="sent")
     conn.close()
     seam.reset_hits()
     one = World(path)
@@ -537,7 +538,7 @@ CONFLICTS = {
     "two_lock_entries": (
         [lock_entry("run-9", "x-1"), lock_entry("run-9", "x-2")],
         {},
-        [("run-9", "execution_mismatch")],
+        [("run-9", "execution_mismatch"), ("run-9", "unknown_run")],
     ),
     "buffered_above_a_gap": (
         [assignment_entry(1, buffered=buffered(2, 3))],
@@ -566,7 +567,8 @@ def test_a_manifest_that_contradicts_itself_holds_the_run_in_any_order(world, ca
 def test_two_unfinished_records_of_a_run_hold_it(world, order):
     two_epochs(world)
     assert world.send(hello([assignment_entry(1), second_epoch()][::order])).outcome == "admitted"
-    assert world.holds == [("run-1", "execution_mismatch")]
+    assert ("run-1", "execution_mismatch") in world.holds
+    assert {run for run, _ in world.holds} == {"run-1"}
 
 
 def test_an_unfinished_record_below_the_highest_epoch_holds_the_run(world):
@@ -574,12 +576,16 @@ def test_an_unfinished_record_below_the_highest_epoch_holds_the_run(world):
     done = second_epoch(state="finished", completion=completion(4) | {"epoch": 2})
     message = hello([assignment_entry(1), done])
     assert world.send(message).outcome == "admitted"
-    assert world.holds == [("run-1", "execution_mismatch")]
+    assert ("run-1", "execution_mismatch") in world.holds
+    assert {run for run, _ in world.holds} == {"run-1"}
 
 
 def test_an_unfinished_record_at_the_highest_epoch_is_no_conflict(world):
     two_epochs(world)
-    message = hello([finished_entry(1, completion=completion(1, outcome="failed")), second_epoch()])
+    failed = finished_entry(
+        1, completion=completion(1, outcome="failed"), launcher=manifests.launcher("exited", outcome="failed", evidence="child")
+    )
+    message = hello([failed, second_epoch()])
     assert world.send(message).outcome == "admitted"
     assert world.holds == []
 
@@ -700,7 +706,55 @@ async def test_the_next_admitted_connection_takes_the_link_and_its_end_is_record
         old = await wait_for_event_async(lambda: current(1), what="the first link")
         await transport.send_text(second, hello(attempt=2))
         new = await wait_for_event_async(lambda: current(2), what="the second link")
+        assert codec.decode(await asyncio.wait_for(first.recv(), wait_bound()))["type"] == "welcome"
         assert await closed_with(first) == ""
         await second.close()
         await wait_for_event_async(lambda: not world.controller.links or None, what="the link's end")
     assert world.disconnects() == [("node-a", old.link, "closed"), ("node-a", new.link, "closed")]
+
+
+async def test_an_admitted_hello_is_welcomed_and_its_node_becomes_eligible(world):
+    commit_two_events(world)
+    message = hello([assignment_entry(1)], attempt=3, watermarks=[mark(2)])
+
+    async with listening(world) as url, transport.dial(url) as worker:
+        await transport.send_text(worker, message)
+        welcome = frames.decode_frame(await asyncio.wait_for(worker.recv(), wait_bound()), sender=frames.CONTROLLER)
+        link = await wait_for_event_async(
+            lambda: (found := world.controller.links.get("node-a")) is not None and found.eligible and found,
+            what="an eligible link",
+        )
+        [(generation,)] = world.rows("SELECT generation FROM catalogue_meta")
+
+    assert welcome.type == "welcome"
+    assert dict(welcome.fields) == {
+        "type": "welcome",
+        "link": link.link,
+        "attempt": 3,
+        "version": frames.PROTOCOL_VERSION,
+        "catalogue": manifests.CATALOGUE,
+        "generation": generation,
+        "positions": [{"run": "run-1", "epoch": 1, "position": 2}],
+    }
+
+
+class Sink(Connection):
+    """A connection that keeps what is sent over it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[str] = []
+
+    async def send(self, message: str, text: bool | None = None) -> None:
+        self.sent.append(message)
+
+
+async def test_a_welcome_of_a_superseded_link_makes_no_node_eligible(world):
+    connection = Sink()
+    admission, link = links.accept_hello(world.controller, world.ledger, hello(attempt=1), connection)
+    assert world.send(hello(attempt=2)).outcome == "admitted"
+
+    await links.welcome(world.controller, admission, link, connection)
+
+    assert len(connection.sent) == 1
+    assert world.controller.links["node-a"].eligible is False

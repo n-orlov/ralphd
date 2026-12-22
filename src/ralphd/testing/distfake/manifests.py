@@ -23,10 +23,11 @@ SHA = hashlib.sha256(PAYLOAD).hexdigest()
 RUNS = 3
 
 
-def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = ()) -> None:
+def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), delivery: str = "accepted") -> None:
     """Rows of a created catalogue named `CATALOGUE`, at generation 5; `conn` is in autocommit mode.
 
-    Each id in `bindings` is a `note` bound to run-1's assignment, unanswered.
+    Each id in `bindings` is a `note` bound to run-1's assignment, unanswered. Every assignment's
+    delivery is `delivery`: a manifest that lacks an accepted one holds its run.
     """
     for name, identity in NODES.items():
         conn.execute("INSERT INTO nodes VALUES (?, ?, 1)", (name, identity))
@@ -34,8 +35,8 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = ()) ->
         conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", PAYLOAD, SHA, f"run-{n}"))
         conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
         conn.execute(
-            "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', ?, 2, ?, ?, 'accepted')",
-            (f"a-{n}", f"run-{n}", f"job-{n}", CATALOGUE, PAYLOAD, SHA),
+            "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', ?, 2, ?, ?, ?)",
+            (f"a-{n}", f"run-{n}", f"job-{n}", CATALOGUE, PAYLOAD, SHA, delivery),
         )
     for command in bindings:
         conn.execute("INSERT INTO command_bindings VALUES (?, 'run-1', 1, 'a-1', 'note', '{}', NULL)", (command,))

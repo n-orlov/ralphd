@@ -1,0 +1,349 @@
+"""Steps 6-11 of the manifest transition (PRD P.7): the entries against the catalogue.
+
+`judge_entries` takes a manifest that passed steps 1-5 and finds every hold its entries call for:
+
+6. **ownership** [``owned_by_reporter``]: an assignment, a command's binding, a watermark or a lock
+   holder that is another installation's (or a holder of another run) holds the run
+   `conflicting_copy`, and so does an entry stamped with another catalogue's id. Then each assignment
+   entry goes through P.8's table (``ralphd.dist.controller.compat``), by run and assignment.
+7. **lock-only entries and logged lock observations**, and what the command entries say of
+   themselves: an orphan of a known binding, an unreadable entry.
+8. **missing records**: an accepted, unsettled assignment of the reporting installation
+   [``missing_check_own_only``] with no entry.
+9. **every entry's own causes**, whatever an earlier step found [``every_entry_cause``]: the tuple
+   (P.9) and a result unequal to the committed one.
+
+Steps 10 and 11 then write the holds and apply the ordinary entries, those of runs without a hold:
+deliveries accepted, completion tuples and command results. Every cause of every run is found before
+any of them applies [``causes_before_apply``].
+
+Everything here only reads the transition's view; the writes are the caller's to commit.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.controller import compat
+from ralphd.dist.controller.ledger import View, Write
+from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
+from ralphd.dist.protocol import codec, equality, frames, seam
+from ralphd.dist.protocol.manifest import COMPLETE_STATES, OBSERVATION_KIND, entry_commands
+
+
+@dataclass(frozen=True)
+class _Known:
+    """A committed assignment."""
+
+    assignment: str
+    run: str
+    epoch: int
+    installation: str
+    delivery: str
+
+
+_COLUMNS = "assignment_id, run_id, epoch, installation, delivery"
+
+
+def _assignment(view: View, assignment: str) -> _Known | None:
+    row = view.one(f"SELECT {_COLUMNS} FROM assignments WHERE assignment_id = ?", (assignment,))
+    return None if row is None else _Known(*row)
+
+
+def _current(view: View, run: str) -> _Known | None:
+    """The run's assignment of the highest epoch."""
+    row = view.one(f"SELECT {_COLUMNS} FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1", (run,))
+    return None if row is None else _Known(*row)
+
+
+def _has_verdict(view: View, assignment: str) -> bool:
+    return view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)) is not None
+
+
+def _position(view: View, run: str, epoch: int) -> int:
+    row = view.one("SELECT cursor FROM event_cursors WHERE run_id = ? AND epoch = ?", (run, epoch))
+    return 0 if row is None else row[0]
+
+
+def _committed_tuple(view: View, assignment: str, table: str) -> Mapping[str, Any] | None:
+    row = view.one(f"SELECT tuple_json FROM {table} WHERE assignment_id = ?", (assignment,))  # noqa: S608
+    return None if row is None else codec.decode_canonical(row[0].encode("utf-8"))
+
+
+class _Entries:
+    def __init__(self, view: View, manifest: Mapping[str, Any], conflicts: list[HoldCause]) -> None:
+        self.view = view
+        self.manifest = manifest
+        self.installation = manifest["identity"]
+        self.found = list(conflicts)
+        self.applied: list[Write] = []
+        entries = manifest["entries"]
+        # by run, then by assignment; the canonical bytes settle what is left, whatever the order sent
+        self.records = sorted(
+            (e for e in entries if e["entry"] == "assignment"),
+            key=lambda e: (e["run"], e["assignment"], codec.canonical_dumps(e)),
+        )
+        self.locks = [e for e in entries if e["entry"] == "lock"]
+        self.orphans = [e for e in entries if e["entry"] == "orphan_command"]
+
+    def hold(self, run: str, cause: str, **evidence: Any) -> None:
+        self.found.append(HoldCause(run, cause, {"node": self.manifest["name"], **evidence}, self.installation))
+
+    def is_held(self, run: str) -> bool:
+        return any(one.run == run for one in self.found) or bool(held_causes(self.view, run))
+
+    def ours(self, record: Mapping[str, Any]) -> _Known | None:
+        """The catalogue's assignment of a record stamped with this catalogue's id."""
+        if record["catalogue"] != self.view.catalogue_id:
+            return None
+        return _assignment(self.view, record["assignment"])
+
+    def not_the_reporters(self, run: str, holder: Mapping[str, Any] | None) -> bool:
+        """Whether a lock holder of `run` is an assignment of another installation or another run. A
+        holder the catalogue lacks proves nothing here."""
+        known = None if holder is None else _assignment(self.view, holder["assignment"])
+        return known is not None and (known.installation != self.installation or known.run != run)
+
+    # step 6
+
+    def judge_records(self) -> None:
+        for record in self.records:
+            run = record["run"]
+            if record["catalogue"] != self.view.catalogue_id:
+                if seam.enabled("owned_by_reporter"):
+                    self.hold(run, "conflicting_copy", assignment=record["assignment"], catalogue=record["catalogue"])
+                continue
+            known = self.ours(record)
+            if known is None:  # step 4 stopped on it
+                continue
+            foreign = known.installation != self.installation or self.not_the_reporters(run, record["lock"]["holder"])
+            if foreign and seam.enabled("owned_by_reporter"):
+                self.hold(run, "conflicting_copy", assignment=known.assignment)
+            judged = compat.judge(record, self.standing(record, known))
+            if judged.cause is not None:
+                self.hold(run, judged.cause, assignment=known.assignment, row=judged.row)
+            # disabled, each entry applies as soon as nothing found so far holds its run
+            if not seam.enabled("causes_before_apply") and not self.is_held(run):
+                self.apply(record, known)
+
+    def standing(self, record: Mapping[str, Any], known: _Known) -> compat.Standing:
+        view = self.view
+        current = _current(view, known.run)
+        later = current.epoch > known.epoch or any(
+            other["run"] == record["run"] and other["epoch"] > record["epoch"] for other in self.records
+        )
+        pending = _committed_tuple(view, known.assignment, "completion_pending")
+        return compat.Standing(
+            later_epoch=later,
+            verdict=_has_verdict(view, known.assignment),
+            completion_pending=pending is not None,
+            completion=pending or _committed_tuple(view, known.assignment, "verdicts"),
+            history=_position(view, known.run, known.epoch) > 0,
+        )
+
+    def judge_owners(self) -> None:
+        """Whose the watermarks and the command bindings are."""
+        for mark in self.manifest["watermarks"]:
+            row = self.view.one(
+                "SELECT installation FROM assignments WHERE run_id = ? AND epoch = ?", (mark["run"], mark["epoch"])
+            )
+            if row is not None and row[0] != self.installation and seam.enabled("owned_by_reporter"):
+                self.hold(mark["run"], "conflicting_copy", epoch=mark["epoch"], position=mark["position"])
+        for entry in self.manifest["entries"]:
+            for command in entry_commands(entry):
+                if command["binding"] is None:
+                    continue
+                known = _assignment(self.view, command["binding"]["assignment"])
+                if known is not None and known.installation != self.installation and seam.enabled("owned_by_reporter"):
+                    self.hold(known.run, "conflicting_copy", command=command["command"])
+
+    # step 7
+
+    def judge_holder(self, run: str, lock: Mapping[str, Any]) -> None:
+        """One held lock with no record beside it in the report: a lock-only entry or an observation."""
+        current = _current(self.view, run)
+        if current is None:
+            self.hold(run, "unknown_run", lock=lock)
+            return
+        foreign = current.installation != self.installation or self.not_the_reporters(run, lock["holder"])
+        if foreign and seam.enabled("owned_by_reporter"):
+            self.hold(run, "conflicting_copy", lock=lock)
+            return
+        if lock["reading"] == "other_root" and seam.enabled("other_root_is_copy"):
+            self.hold(run, "conflicting_copy", lock=lock)
+            return
+        states = [record["state"] for record in self.records if record["run"] == run]
+        if states:
+            # disabled, a completed record explains its run's lock
+            unfinished = any(state not in COMPLETE_STATES for state in states)
+            if unfinished or seam.enabled("observation_beside_any_record"):
+                self.hold(run, "execution_mismatch", lock=lock)
+            return
+        cause = "unexplained_lock" if current.delivery == "sent" else "holder_record_missing"
+        self.hold(run, cause, lock=lock)
+
+    def judge_locks(self) -> None:
+        for entry in self.locks:
+            self.judge_holder(entry["run"], entry["lock"])
+        for logged in self.manifest["evidence"]:
+            if logged["kind"] == OBSERVATION_KIND:
+                self.judge_holder(logged["body"]["run"], logged["body"]["lock"])
+
+    def judge_commands(self) -> None:
+        for entry in self.manifest["entries"]:
+            for command in entry_commands(entry):
+                if command["state"] == "unreadable":
+                    self.hold(entry["run"], "command_unproven", command=command["command"])
+        recorded = {record["assignment"] for record in self.records}
+        for orphan in self.orphans:
+            if orphan["command"]["binding"] is None or orphan["assignment"] in recorded:
+                continue  # unreadable, or step 5's contradiction
+            known = _assignment(self.view, orphan["assignment"])
+            if known is None:
+                continue
+            if known.installation != self.installation:
+                if seam.enabled("owned_by_reporter"):
+                    self.hold(known.run, "conflicting_copy", command=orphan["command"]["command"])
+                continue
+            # disabled, only an unsettled assignment's record is missed
+            if not _has_verdict(self.view, known.assignment) or seam.enabled("settled_orphan_record_missing"):
+                self.hold(known.run, "holder_record_missing", command=orphan["command"]["command"])
+
+    # step 8
+
+    def judge_missing(self) -> None:
+        recorded = {r["assignment"] for r in self.records if r["catalogue"] == self.view.catalogue_id}
+        own = seam.enabled("missing_check_own_only")
+        for row in self.view.rows(
+            f"SELECT {_COLUMNS} FROM assignments WHERE delivery = 'accepted' AND assignment_id NOT IN"
+            " (SELECT assignment_id FROM verdicts) ORDER BY run_id, epoch"
+        ):
+            known = _Known(*row)
+            if known.assignment in recorded or (own and known.installation != self.installation):
+                continue
+            pending = _committed_tuple(self.view, known.assignment, "completion_pending") is not None
+            if seam.enabled("missing_record_after_tuple" if pending else "missing_record_holds"):
+                self.hold(known.run, "holder_record_missing", assignment=known.assignment)
+
+    # step 9
+
+    def judge_own_causes(self) -> None:
+        earlier = {one.run for one in self.found}
+
+        def judged(run: str) -> bool:
+            return run not in earlier or seam.enabled("every_entry_cause")
+
+        for record in self.records:
+            known = self.ours(record)
+            if known is not None and record["completion"] is not None and judged(known.run):
+                self.judge_tuple(record, known)
+        for entry in self.manifest["entries"]:
+            for command in entry_commands(entry):
+                self.judge_result(command, judged)
+
+    def judge_tuple(self, record: Mapping[str, Any], known: _Known) -> None:
+        completion = record["completion"]
+        committed = _position(self.view, known.run, known.epoch)
+
+        def hold(cause: str, check: str) -> None:
+            self.hold(known.run, cause, assignment=known.assignment, check=check)
+
+        unproven = (
+            (completion["assignment"], completion["epoch"]) != (known.assignment, known.epoch)
+            or frames.tuple_form_cause(completion) is not None
+            or (completion["evidence"] in tuple(frames.NEVER_STARTED_OUTCOME) and committed > 0)
+        )
+        if unproven and seam.enabled("tuple_validated"):
+            hold(frames.COMPLETION_UNPROVEN, "tuple")
+        if completion["final"] < committed and seam.enabled("tuple_validated"):
+            hold("completion_conflict", "final_below_committed")
+        if not compat.tuple_agrees(completion, record["launcher"]) and seam.enabled("entry_agrees_with_launcher"):
+            hold(frames.COMPLETION_UNPROVEN, "launcher")
+
+    def judge_result(self, command: Mapping[str, Any], judged: Any) -> None:
+        if command["reply"] is None:
+            return
+        row = self.view.one("SELECT run_id, answer FROM command_bindings WHERE command_id = ?", (command["command"],))
+        if row is None or row[1] is None or not judged(row[0]):
+            return
+        if row[1] != equality.answer_record(command["reply"]):
+            self.hold(row[0], "command_conflict", command=command["command"])
+
+    # step 11
+
+    def apply(self, record: Mapping[str, Any], known: _Known) -> None:
+        if known.delivery == "sent":
+            self.applied.append(
+                Write("UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ?", (known.assignment,))
+            )
+        completion = record["completion"]
+        if completion is not None and not _has_verdict(self.view, known.assignment):
+            evidence = completion["evidence"]
+            self.applied.append(
+                Write(
+                    # the first tuple is fixed: a later one never replaces it
+                    "INSERT OR IGNORE INTO completion_pending (assignment_id, run_id, epoch, outcome, evidence,"
+                    " final_position, tuple_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        known.assignment,
+                        known.run,
+                        known.epoch,
+                        completion["outcome"],
+                        evidence if isinstance(evidence, str) else None,
+                        completion["final"],
+                        codec.canonical_dumps(completion).decode(),
+                    ),
+                )
+            )
+        for command in record["commands"]:
+            if command["reply"] is None:
+                continue
+            row = self.view.one("SELECT run_id FROM command_bindings WHERE command_id = ?", (command["command"],))
+            if row is not None and row[0] == known.run:
+                self.applied.append(
+                    Write(
+                        "UPDATE command_bindings SET answer = ? WHERE command_id = ? AND answer IS NULL",
+                        (equality.answer_record(command["reply"]), command["command"]),
+                    )
+                )
+
+
+def judge_entries(view: View, manifest: Mapping[str, Any], conflicts: list[HoldCause]) -> list[Write]:
+    """Steps 6-11: the writes of every hold, `conflicts` (step 5) among them, and then of the ordinary
+    entries of the runs left without one."""
+    entries = _Entries(view, manifest, conflicts)
+    entries.judge_records()
+    entries.judge_owners()
+    entries.judge_locks()
+    entries.judge_commands()
+    entries.judge_missing()
+    entries.judge_own_causes()
+    judged = [entry["run"] for entry in manifest["entries"]]
+    writes, held = hold_writes(view, entries.found, judged)  # 10
+    if seam.enabled("causes_before_apply"):  # 11
+        for record in entries.records:
+            known = entries.ours(record)
+            if known is not None and known.run not in held:
+                entries.apply(record, known)
+    return writes + entries.applied
+
+
+def welcome_positions(view: View, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The committed positions a welcome carries: those of the reporting installation's assignments
+    its manifest listed [``welcome_names_own_only``]."""
+    if seam.enabled("welcome_names_own_only"):
+        named = {
+            record["assignment"]
+            for record in manifest["entries"]
+            if record["entry"] == "assignment" and record["catalogue"] == view.catalogue_id
+        }
+        rows = view.rows(
+            "SELECT assignment_id, run_id, epoch FROM assignments WHERE installation = ? ORDER BY run_id, epoch",
+            (manifest["identity"],),
+        )
+        listed = [(run, epoch) for assignment, run, epoch in rows if assignment in named]
+    else:
+        listed = view.rows("SELECT run_id, epoch FROM assignments ORDER BY run_id, epoch")
+    return [{"run": run, "epoch": epoch, "position": _position(view, run, epoch)} for run, epoch in listed]

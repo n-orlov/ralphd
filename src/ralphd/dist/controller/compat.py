@@ -66,6 +66,12 @@ def tuple_agrees(completion: Mapping[str, Any], launcher: Mapping[str, Any]) -> 
     return isinstance(mark, Mapping) and type(mark.get("count")) is int and mark["count"] == completion["final"]
 
 
+def _launcher_cause(completion: Mapping[str, Any], launcher: Mapping[str, Any]) -> str | None:
+    if tuple_agrees(completion, launcher) or not seam.enabled("entry_agrees_with_launcher"):
+        return None
+    return frames.COMPLETION_UNPROVEN
+
+
 def _is_free(lock: Mapping[str, Any], epoch: int) -> bool:
     if lock["reading"] == "free":
         return True
@@ -113,7 +119,7 @@ def judge(entry: Mapping[str, Any], standing: Standing) -> Judged:
             if state in _NEVER_STARTED and free:
                 return Judged(11, "execution_mismatch" if seam.enabled("live_vs_never_started") else None)
         elif record == "finished" and state == "exited" and free:
-            return Judged(12, None if tuple_agrees(completion, launcher) else frames.COMPLETION_UNPROVEN)
+            return Judged(12, _launcher_cause(completion, launcher))
         elif record == "never_started" and state in _NEVER_STARTED and free:
-            return Judged(13, None if tuple_agrees(completion, launcher) else frames.COMPLETION_UNPROVEN)
+            return Judged(13, _launcher_cause(completion, launcher))
     return Judged(14, "execution_mismatch" if seam.enabled("unlisted_pair_holds") else None)

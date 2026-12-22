@@ -18,7 +18,7 @@ from ralphd.dist.controller import manifest_transition
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_transition import Admission
-from ralphd.dist.protocol import transport
+from ralphd.dist.protocol import frames, transport
 
 
 def record_disconnect(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
@@ -61,6 +61,19 @@ def accept_hello(
     return admission, link
 
 
+async def welcome(controller: Controller, admission: Admission, link: int, connection: Any) -> None:
+    """Send the welcome of an admitted hello. The node is eligible for work once it is sent, if this
+    link is still its own."""
+    manifest = admission.manifest
+    message = frames.encode_frame(
+        "welcome", link=link, attempt=manifest["attempt"], version=frames.PROTOCOL_VERSION, **admission.welcome
+    )
+    await transport.send_text(connection, message.decode())
+    current = controller.links.get(manifest["name"])
+    if current is not None and current.link == link:
+        current.eligible = True
+
+
 def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
     """The node's link ended. A superseded one is already recorded and nothing changes."""
     current = controller.links.get(node)
@@ -74,7 +87,8 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
     """One worker connection, from its `hello` to its end.
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
-    `deadline` seconds. Nothing but the `hello` may arrive before a welcome.
+    `deadline` seconds. An admitted hello is answered with its welcome. Nothing is handled after it
+    yet: any further message ends the link.
     """
     try:
         message = await connection.recv()
@@ -90,6 +104,7 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
         return
     cause = "error"
     try:
+        await welcome(controller, admission, link, connection)
         await transport.recv_text(connection)
         transport.abort(connection)
     except ConnectionClosedOK:

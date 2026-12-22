@@ -45,6 +45,13 @@ def same_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     return _same(one, other, BINDING_FIELDS, ())
 
 
+def answer_record(reply: Mapping[str, Any]) -> str:
+    """What the catalogue keeps of a command's answer: the answer and its result in canonical JSON.
+    Where the worker read them (`source`) is not part of the answer. Two answers are equal when
+    their records are."""
+    return codec.canonical_dumps({"answer": reply["answer"], "result": reply["result"]}).decode()
+
+
 def same_tuple(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     """Two completion tuples, on every field either carries."""
     fields = tuple(sorted(set(one) | set(other)))
