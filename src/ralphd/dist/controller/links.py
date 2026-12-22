@@ -5,12 +5,18 @@ A link gets its id from the controller. A `hello` that passes admission
 ended; a refused or dropped one supersedes nothing. A link that ends is written to the node's
 disconnect history (``ralphd.dist.controller.delivery``), and so is the refusal of an unregistered
 name. After the welcome, `receive` takes the worker's frames in link order (P.11).
+
+A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
+for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
+misses the deadline is aborted, without a close handshake: ``handshake_timeout`` when nothing came
+after the hello, else ``heartbeat_timeout``. It ends the link and nothing else.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
@@ -179,19 +185,43 @@ async def _deliver(connection: Any, outbox: asyncio.Queue[str]) -> None:
             await transport.send_text(connection, await outbox.get())
 
 
-async def serve_link(controller: Controller, ledger: Ledger, deadline: float, connection: Any) -> None:
+async def _beat(controller: Controller, node: str, link: int, interval: float) -> None:
+    """Queue a heartbeat on the link each interval, for as long as it is the node's."""
+    while True:
+        await controller.clock.sleep(interval)
+        current = controller.links.get(node)
+        if current is None or current.link != link:
+            return
+        delivery.send(current, "heartbeat")
+
+
+async def serve_link(
+    controller: Controller,
+    ledger: Ledger,
+    deadline: float,
+    connection: Any,
+    *,
+    interval: float | None = None,
+) -> None:
     """One worker connection, from its `hello` to its end.
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
-    `deadline` seconds. An admitted hello is answered with its welcome (`admit`). Of the worker's
-    frames ``accepted``, ``live``, ``events``, an ``evidence`` report (unavailable history, a refused
-    position) and the link's own unnumbered ones are handled (``assignments.handles``): any other ends
-    the link.
+    `deadline` seconds. An admitted hello is answered with its welcome (`admit`), and a heartbeat
+    is queued each `interval` seconds (none without one). A connection silent for `deadline` seconds
+    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, an ``evidence`` report
+    (unavailable history, a refused position) and the link's own unnumbered ones are handled
+    (``assignments.handles``): any other ends the link.
     """
+    watch = transport.Deadline(controller.clock, deadline, lambda: transport.abort(connection))
+    watch.arm()
     try:
         message = await connection.recv()
     except ConnectionClosed:
+        if watch.passed:
+            print(f"controller: a connection ended: {transport.HANDSHAKE_TIMEOUT}", file=sys.stderr, flush=True)
         return
+    finally:
+        watch.cancel()
     admission, link = accept_hello(controller, ledger, message, connection)
     if admission.outcome in ("refused", "dropped"):
         reason = admission.reason or admission.outcome
@@ -202,19 +232,35 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
         return
     node, installation = admission.manifest["name"], admission.manifest["identity"]
     cause = "error"
-    sender = None
+    heard = False
+    tasks: list[asyncio.Task[None]] = []
     try:
+        watch.arm()
         outbox = await admit(controller, ledger, admission, link, connection)
         if outbox is not None:
-            sender = asyncio.ensure_future(_deliver(connection, outbox))
-        while receive(controller, ledger, node, installation, await transport.recv_text(connection)):
-            pass
+            tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
+            if interval is not None:
+                tasks.append(asyncio.ensure_future(_beat(controller, node, link, interval)))
+        while True:
+            watch.arm()
+            message = await transport.recv_text(connection)
+            watch.cancel()
+            heard = True
+            current = controller.links.get(node)
+            if current is not None and current.link == link:
+                current.heard = controller.clock.monotonic()
+            if not receive(controller, ledger, node, installation, message):
+                break
         transport.abort(connection)
     except ConnectionClosedOK:
         cause = "closed"
     except (ConnectionClosed, transport.TransportRefusal):
         pass
     finally:
-        if sender is not None:
-            sender.cancel()
+        watch.cancel()
+        for task in tasks:
+            task.cancel()
+    if watch.passed:
+        cause = transport.HEARTBEAT_TIMEOUT if heard else transport.HANDSHAKE_TIMEOUT
+        print(f"controller: link {link} of {node} ended: {cause}", file=sys.stderr, flush=True)
     end_link(controller, ledger, node, link, cause)

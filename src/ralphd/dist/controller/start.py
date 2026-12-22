@@ -4,7 +4,7 @@
 
 The configuration is one JSON object: ``listen_host`` and ``listen_port`` (where workers connect),
 ``catalogue`` (the catalogue file), ``admin_socket`` (an absolute path) and ``heartbeat_interval`` and
-``heartbeat_deadline`` (whole seconds).
+``heartbeat_deadline`` (whole seconds, the deadline longer than the interval).
 
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
@@ -83,6 +83,8 @@ def load_config(path: str) -> dict[str, Any]:
             raise BadConfig(f"{name} is a non-empty string")
     if not os.path.isabs(config["admin_socket"]):
         raise BadConfig("admin_socket is an absolute path")
+    if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
+        raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
     if config["listen_port"] > 65535:
         raise BadConfig("listen_port is at most 65535")
     return config
@@ -155,8 +157,14 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
 
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
     """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
-    handler = functools.partial(links.serve_link, controller, ledger, config["heartbeat_deadline"])
-    async with transport.listen(handler, config["listen_host"], config["listen_port"]) as listener:
+    deadline = config["heartbeat_deadline"]
+    handler = functools.partial(
+        links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"]
+    )
+    # the listener's own bound ends a connection that never finishes its upgrade
+    async with transport.listen(
+        handler, config["listen_host"], config["listen_port"], open_timeout=deadline
+    ) as listener:
         served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
         async with await admin_server.serve(served, config["admin_socket"]) as admin:
             host, port = next(iter(listener.sockets)).getsockname()[:2]

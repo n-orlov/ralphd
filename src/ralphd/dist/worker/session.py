@@ -15,6 +15,9 @@ go.
 at once on a welcomed link, and otherwise after the welcome, for the record was written after the
 link's `hello` was sent. A later link sends none again: its `hello` carries the state.
 
+From the welcome on it sends a `heartbeat` each heartbeat interval, which the controller's own need no
+answer to: the link's deadline (``ralphd.dist.worker.link``) is what listens.
+
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
 sending it again, byte for byte the same, each retransmit interval. `publish` sends the buffered
 events, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
@@ -37,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,9 +83,11 @@ class Session:
         read_event: ReadEvent | None = None,
         handled: Callable[[], None] = lambda: None,
         window: int = EVENT_WINDOW,
+        heartbeat_interval: float | None = None,
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
-        `read_event` no event is sent. `handled` is told after each frame."""
+        `read_event` no event is sent. `handled` is told after each frame but a heartbeat. Without
+        `heartbeat_interval` no heartbeat is sent."""
         self.store = store
         self.launches = launches
         self.send = send
@@ -93,6 +98,8 @@ class Session:
         self.read_event = read_event
         self.handled = handled
         self.window = window
+        self.heartbeat_interval = heartbeat_interval
+        self._beat: Timer | None = None  # of the next heartbeat
         self._link: tuple[int, int] | None = None  # link id and attempt, of the welcome
         self._catalogue: str | None = None  # the welcome's
         self._number = 0  # of the last numbered frame sent
@@ -118,6 +125,8 @@ class Session:
                 raise Unacceptable(f"a {frame.type} frame before the welcome")
             elif (frame.link, frame.attempt) != self._link:
                 return  # of another link: dropped
+            elif frame.type == "heartbeat":
+                return  # that it came is all it says
             elif frame.numbered:
                 await self._numbered(frame, message)
             elif frame.type == "link_ack":
@@ -137,6 +146,8 @@ class Session:
         """The link is over: nothing more is sent on it."""
         self._closed = True
         self._arm()
+        if self._beat is not None:
+            self._beat.cancel()
         for task in self._again:
             task.cancel()
 
@@ -239,7 +250,22 @@ class Session:
     def _interval(self) -> None:
         self._timer = None
         self._arm()
-        task = asyncio.ensure_future(self._repeat())
+        self._spawn(self._repeat())
+
+    def _next_beat(self) -> None:
+        if self.heartbeat_interval is not None and not self._closed:
+            self._beat = self.clock.call_later(self.heartbeat_interval, self._heartbeat)
+
+    def _heartbeat(self) -> None:
+        self._next_beat()
+        self._spawn(self._say_heartbeat())
+
+    async def _say_heartbeat(self) -> None:
+        with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
+            await self._send("heartbeat")
+
+    def _spawn(self, saying: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(saying)
         self._again.add(task)
         task.add_done_callback(self._again.discard)
 
@@ -269,6 +295,7 @@ class Session:
             await self._committed(one["run"], one["epoch"], one["position"], frame["generation"])
         self._catalogue = catalogue
         self._link = (frame.link, frame.attempt)
+        self._next_beat()  # before anything that may wait on the peer
         await self._report_refused()
         await self.publish()
 

@@ -213,7 +213,8 @@ the earlier migrations stay applied. A file at a version newer than the build kn
 
 `python -m ralphd.dist.controller [--init] <config>` reads one JSON object: `listen_host` and `listen_port`
 (where workers connect), `catalogue` (the catalogue file), `admin_socket` (an absolute path) and
-`heartbeat_interval` and `heartbeat_deadline` (whole seconds). A configuration that cannot be used exits 2.
+`heartbeat_interval` and `heartbeat_deadline` (whole seconds, the deadline longer than the interval, here
+and in the worker's). A configuration that cannot be used exits 2.
 A refusal prints `controller: <reason>: <detail>` on standard error and exits 1.
 
 Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
@@ -691,7 +692,9 @@ reported, until a frame of the controller's gives the authority to start it agai
 It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
 next attempt number, and each connection begins with a scan and its `hello`. A dial that fails and a
 link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
-`backoff_ceiling` seconds, and starts over once a link has carried a frame.
+`backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link has
+carried a frame. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
+handshake timeout" below.
 
 The controller's frames are handled one at a time (`ralphd.dist.worker.session`). On the `welcome` the
 worker writes the catalogue id and the generation to its binding, durably, before it applies or
@@ -943,9 +946,26 @@ hello,
 and one that proves a stop, ends its own link too. A refusal closes the websocket with code 1008 and the
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
-history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
+history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
+frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
 `accepted`, `live`, `events`, an `evidence` report of unavailable history or of a refused position,
 `link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
+
+**Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
+`heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
+`heartbeat_deadline` seconds to be heard from, by a frame of any type; a link that is not is aborted
+without a close handshake and ends `heartbeat_timeout`, so a half-open link is found by each end within
+one deadline plus one interval, whatever the other learns. The worker reads frames apart from handling
+them: a slow handler is not the controller's silence, and a handler stuck sending to a dead peer is cut.
+
+One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
+welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
+controller bounds its side in steps of the same length: its listener the upgrade, then the wait for the
+`hello`, then the welcome's sending and the first frame after it. A handshake that misses it is aborted
+and ends `handshake_timeout`; the controller records it in the history once it has admitted the `hello`,
+and has no node to record it for before that. Each end prints the cause with the link's id when it has one.
+A missed deadline ends a link and nothing else: no run is held, and no assignment, epoch or verdict
+changes.
 
 **Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
 that order. A frame's final check against the live catalogue (the assignment, its node's installation,

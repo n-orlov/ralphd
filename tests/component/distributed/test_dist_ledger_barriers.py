@@ -284,8 +284,9 @@ async def node(point: str, *, kind: type[Node] = Node, engine: list[str] = proce
                     "state_dir": str(directory / "state"),
                     "run_root": str(directory / "runs"),
                     "launcher_socket": str(directory / "s"),
-                    "heartbeat_interval": 3,
-                    "heartbeat_deadline": 7,
+                    # the worker's clock is `Quick`: a heartbeat a second, and a deadline past the whole test
+                    "heartbeat_interval": 100,
+                    "heartbeat_deadline": 6000,
                     "backoff_base": 1,
                     "backoff_ceiling": 4,
                     "retransmit_interval": 5,

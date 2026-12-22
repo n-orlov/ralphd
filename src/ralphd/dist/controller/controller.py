@@ -35,6 +35,7 @@ class NodeLink:
     eligible: bool
     attempt: int | None = None  # of the hello that opened it
     connection: Any = None
+    heard: float | None = None  # when the last frame came after the hello, on the clock
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
     outbox: asyncio.Queue[str] = field(default_factory=asyncio.Queue)

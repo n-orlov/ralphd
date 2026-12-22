@@ -1,23 +1,35 @@
 """The worker's link to its controller: one outbound websocket, redialled for as long as it runs.
 
 Each connection begins with a scan and its `hello` (``ralphd.dist.worker.scan``). The controller's
-frames are then handled one at a time, in the order received (``ralphd.dist.worker.session``). A link
-that ends, and a dial that fails, is followed by another after a backoff that doubles from `base` to
-`ceiling` seconds (`backoff`) and starts over once a link has carried a frame.
+frames are then handled one at a time, in the order received (``ralphd.dist.worker.session``).
+
+One handshake timeout, the heartbeat deadline in length, runs from the dial until the `welcome` is
+received: TCP, TLS, the upgrade, the scan, the `hello` and the `welcome` (``handshake_timeout``).
+From then on the controller has the heartbeat deadline to be heard from, by any frame
+(``heartbeat_timeout``). Frames are read apart from their handling, so a handler that is slow is no
+silence of the controller's and one stuck in a send to a dead peer is cut. A link that misses either
+is aborted, without a close handshake. It ends the link and nothing else.
+
+A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
+`base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
+starts over once a link has carried a frame.
 """
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
-from ralphd.dist.protocol import transport
+from ralphd.dist.protocol import codec, frames, transport
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.worker.scan import Scanner, greet
 from ralphd.dist.worker.session import Unacceptable
 
 _ENDED = (*transport.LINK_ERRORS, transport.TransportRefusal, Unacceptable)
+# the frames read and not yet handled; past them nothing more is read
+INBOX = 16
 
 # `handle(message)`: one frame of the link
 Handle = Callable[[str], Awaitable[None]]
@@ -45,17 +57,63 @@ def backoff(base: float, ceiling: float) -> Callable[[int], float]:
     return delay
 
 
+def jittered(delay: Callable[[int], float], draw: Callable[[], float]) -> Callable[[int], float]:
+    """`delay` less a part of up to half of it, drawn by `draw` from [0, 1) each time, so workers
+    that lost one controller together do not all return together."""
+
+    def drawn(failures: int) -> float:
+        return delay(failures) * (1 - draw() / 2)
+
+    return drawn
+
+
 class SocketLink:
-    def __init__(self, connection: Any, *, clock: Clock, deadline: float) -> None:
-        """A close the peer has not answered within `deadline` seconds cuts the transport."""
-        self.connection = connection
+    def __init__(self, *, clock: Clock, deadline: float) -> None:
+        """A link not yet dialled (`open`). A handshake or a heartbeat that takes `deadline` seconds
+        aborts it, as does a close the peer has not answered within them."""
+        self.connection: Any = None
         self.clock = clock
         self.deadline = deadline
+        self.watch = transport.Deadline(clock, deadline, self._missed)
+        self.number: int | None = None  # the link id, of the welcome
+        self.welcomed = False
+        self.cause: str | None = None  # why this end aborted it for silence
+        self.heard: float | None = None  # when the last frame came, on the clock
+        self._dialling: asyncio.Future[Any] | None = None
+
+    async def open(self, url: str) -> None:
+        """Dial `url` and start the handshake timeout, which the welcome ends."""
+        self.watch.arm()
+        self._dialling = asyncio.ensure_future(transport.dial(url))
+        try:
+            self.connection = await self._dialling
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not self.watch.passed or (current is not None and current.cancelling()):
+                self.watch.cancel()
+                raise
+            raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None
+        except BaseException:
+            self.watch.cancel()
+            raise
+        if self.watch.passed:
+            transport.abort(self.connection)
+            raise TimeoutError(transport.HANDSHAKE_TIMEOUT)
+
+    def _missed(self) -> None:
+        self.cause = transport.HEARTBEAT_TIMEOUT if self.welcomed else transport.HANDSHAKE_TIMEOUT
+        number = "" if self.number is None else f" {self.number}"
+        print(f"worker: link{number} ended: {self.cause}", file=sys.stderr, flush=True)
+        if self.connection is not None:
+            transport.abort(self.connection)
+        elif self._dialling is not None:
+            self._dialling.cancel()
 
     async def send(self, message: str) -> None:
         await transport.send_text(self.connection, message)
 
     async def close(self) -> None:
+        self.watch.cancel()
         timer = self.clock.call_later(self.deadline, self.abort)
         try:
             await self.connection.close()
@@ -63,35 +121,73 @@ class SocketLink:
             timer.cancel()
 
     def abort(self) -> None:
-        transport.abort(self.connection)
+        self.watch.cancel()
+        if self.connection is not None:
+            transport.abort(self.connection)
 
     async def serve(self, handle: Handle) -> bool:
         """Hand every frame to `handle` until the link ends; whether any frame came."""
+        inbox: asyncio.Queue[str | Exception] = asyncio.Queue(INBOX)
+        reading = asyncio.ensure_future(self._read(inbox))
         heard = False
         try:
             while True:
-                message = await transport.recv_text(self.connection)
+                message = await inbox.get()
+                if isinstance(message, Exception):
+                    raise message
                 heard = True
                 await handle(message)
         except _ENDED as exc:
-            # a refused frame, or a record that could not be written: not only a link that closed
-            if isinstance(exc, (Unacceptable, OSError, transport.TransportRefusal)):
+            # a refused frame or connection, or a record that could not be written: not only a link
+            # that closed
+            if (reason := transport.refusal_reason(exc)) is not None:
+                print(f"worker: link refused: {reason}", file=sys.stderr, flush=True)
+            elif isinstance(exc, (Unacceptable, OSError, transport.TransportRefusal)):
                 print(f"worker: link ended: {exc}", file=sys.stderr, flush=True)
             return heard
+        finally:
+            reading.cancel()
+            self.watch.cancel()
+
+    async def _read(self, inbox: asyncio.Queue[str | Exception]) -> None:
+        """Read the link's frames into `inbox`, then what ended it. The deadline runs while a frame
+        is waited for: the handshake's until the first, a heartbeat's after it."""
+        try:
+            while True:
+                message = await transport.recv_text(self.connection)
+                self.watch.cancel()
+                self.heard = self.clock.monotonic()
+                if not self.welcomed:
+                    self._welcome(message)
+                await inbox.put(message)
+                self.watch.arm()
+        except Exception as exc:  # the handler raises it, after the frames already read
+            await inbox.put(exc)
+
+    def _welcome(self, message: str) -> None:
+        """The first frame ends the handshake; one that is no welcome ends the link when handled."""
+        self.welcomed = True
+        try:
+            self.number = frames.peek_envelope(message)[0]
+        except codec.CodecError:
+            pass
 
 
-async def stay_linked(scanner: Scanner, config: dict[str, Any], session: NewSession) -> None:
-    """Dial the configured controller, say hello and serve the link until cancelled."""
+async def stay_linked(
+    scanner: Scanner, config: dict[str, Any], session: NewSession, *, jitter: Callable[[], float]
+) -> None:
+    """Dial the configured controller, say hello and serve the link until cancelled. `jitter` draws
+    from [0, 1) for each backoff."""
     clock = scanner.clock
-    delay = backoff(config["backoff_base"], config["backoff_ceiling"])
+    delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
 
     current: SocketLink | None = None
 
     async def dial() -> SocketLink:
         nonlocal current
-        connection = await transport.dial(config["controller_url"], open_timeout=deadline)
-        current = SocketLink(connection, clock=clock, deadline=deadline)
+        current = SocketLink(clock=clock, deadline=deadline)
+        await current.open(config["controller_url"])
         return current
 
     failures = 0

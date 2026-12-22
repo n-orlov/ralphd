@@ -5,6 +5,7 @@ the only module that names `websockets` for the wire; the rest of the package se
 and `recv_text`. `websockets`' own keepalive pings and close timeouts are off (`ping_interval`,
 `ping_timeout` and `close_timeout` are `None`): the heartbeat is an application frame with its own
 deadline and a missed one aborts the transport, so nothing here may wait on a close handshake.
+`Deadline` is that deadline, and the handshake timeout's, on the composition's clock.
 Environment proxies are not consulted, and `wss://` keeps certificate and hostname verification.
 A binary frame is refused: the transport is aborted and `TransportRefusal("binary_frame")` raised.
 """
@@ -18,9 +19,9 @@ from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.clock import Clock, Timer
 
 SCHEMES: tuple[str, ...] = ("ws", "wss")
 # the bound on a frame the controller receives; one above it ends the link. A worker bounds none: an
@@ -28,6 +29,9 @@ SCHEMES: tuple[str, ...] = ("ws", "wss")
 MAX_FRAME_BYTES = 1 << 20
 # the close code of a connection refused with a reason (policy violation)
 REFUSED_CODE = 1008
+# why a link that missed a deadline ended: before its handshake was over, and after
+HANDSHAKE_TIMEOUT = "handshake_timeout"
+HEARTBEAT_TIMEOUT = "heartbeat_timeout"
 # what a dial that fails, and a connection that ends, raise
 LINK_ERRORS: tuple[type[Exception], ...] = (OSError, EOFError, WebSocketException)
 
@@ -41,6 +45,32 @@ class TransportRefusal(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+class Deadline:
+    """What a link waits for, bounded: `arm` starts it over, `cancel` stops it, and one that passes
+    calls `expire` once and leaves `passed` true."""
+
+    def __init__(self, clock: Clock, seconds: float, expire: Callable[[], object]) -> None:
+        self.clock = clock
+        self.seconds = seconds
+        self.expire = expire
+        self.passed = False
+        self._timer: Timer | None = None
+
+    def arm(self) -> None:
+        self.cancel()
+        self._timer = self.clock.call_later(self.seconds, self._pass)
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _pass(self) -> None:
+        self._timer = None
+        self.passed = True
+        self.expire()
 
 
 def check_url(url: str) -> str:
@@ -74,9 +104,9 @@ def dial(
 ) -> connect:
     """One outbound websocket to `url`, to be awaited or used as `async with`.
 
-    Compression, keepalive, close timeout and environment proxies are all off. `open_timeout` is the
-    one handshake bound (TCP, TLS and the upgrade); the caller's `hello`/`welcome` deadline wraps
-    the rest.
+    Compression, keepalive, close timeout and environment proxies are all off. `open_timeout` bounds
+    TCP, TLS and the upgrade on the loop's clock; a caller with a handshake timeout of its own passes
+    none and cancels the dial.
     """
     check_url(url)
     kwargs: dict[str, Any] = {}
@@ -122,6 +152,12 @@ def listen(
     )
 
 
+def refusal_reason(error: Exception) -> str | None:
+    """The reason the peer closed with when it refused the connection (`refuse`), else None."""
+    received = error.rcvd if isinstance(error, ConnectionClosed) else None
+    return received.reason if received is not None and received.code == REFUSED_CODE else None
+
+
 def abort(connection: ClientConnection | ServerConnection) -> None:
     """End the transport at once, without a close handshake."""
     connection.transport.abort()
@@ -157,6 +193,7 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 
 
 __all__ = [
-    "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS", "Server", "TransportRefusal", "abort", "check_context",
-    "check_url", "dial", "listen", "recv_text", "refuse", "send_text",
+    "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS",
+    "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "listen", "recv_text",
+    "refusal_reason", "refuse", "send_text",
 ]

@@ -133,6 +133,8 @@ def load_config(path: str) -> dict[str, Any]:
             raise BadConfig(f"{name} is an absolute path")
     if config["ca_file"] is not None and (not config["ca_file"] or "\0" in config["ca_file"]):
         raise BadConfig("ca_file is a path")
+    if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
+        raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
     if config["backoff_ceiling"] < config["backoff_base"]:
         raise BadConfig("backoff_ceiling is at least backoff_base")
     return config
@@ -331,6 +333,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             retransmit_interval=config["retransmit_interval"],
             read_event=read,
             handled=ingestor.wake,  # a welcomed link may have reports to carry
+            heartbeat_interval=config["heartbeat_interval"],
         )
         return newest
 
@@ -338,7 +341,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         async with asyncio.TaskGroup() as running:
             running.create_task(launches.run())
             running.create_task(ingestor.run())
-            running.create_task(stay_linked(scanner, config, session))
+            running.create_task(stay_linked(scanner, config, session, jitter=worker.jitter))
     finally:
         await launcher.close()
 

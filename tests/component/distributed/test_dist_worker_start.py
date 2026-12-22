@@ -111,7 +111,7 @@ class Node:
             "state_dir": str(self.state),
             "run_root": str(self.run_root),
             "launcher_socket": str(self.socket),
-            "heartbeat_interval": 3,
+            "heartbeat_interval": 5,  # past every backoff, which `backoff` tells apart by its length
             "heartbeat_deadline": 7,
             "backoff_base": 1,
             "backoff_ceiling": 4,
@@ -130,7 +130,7 @@ class Node:
     async def running(self, url: str):
         """The start sequence of the checked installation, until the block ends."""
         installation = worker_start.check_installation(str(self.state), str(self.run_root))
-        worker = Worker(clock=self.clock, store=self.records)
+        worker = Worker(clock=self.clock, store=self.records, jitter=lambda: 0.0)  # whole backoffs
         task = asyncio.ensure_future(worker_start.serve_forever(worker, self.config(url), installation))
         try:
             yield task
@@ -365,7 +365,7 @@ async def test_a_launcher_on_another_run_root_is_asked_nothing_and_the_node_is_n
     break_it(node)
 
     async with node.launching(), controller.listening() as url:
-        worker = Worker(clock=node.clock, store=node.records)
+        worker = Worker(clock=node.clock, store=node.records, jitter=lambda: 0.0)
         task = asyncio.ensure_future(worker_start.serve_forever(worker, node.config(url), installation))
         try:
             assert await node.backoff() == 1
