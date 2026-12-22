@@ -5,13 +5,15 @@
 6. **ownership** [``owned_by_reporter``]: an assignment, a command's binding, a watermark or a lock
    holder that is another installation's (or a holder of another run) holds the run
    `conflicting_copy`, and so does an entry stamped with another catalogue's id. Then each assignment
-   entry goes through P.8's table (``ralphd.dist.controller.compat``), by run and assignment.
+   entry, whoever's it is, goes through P.8's table (``ralphd.dist.controller.compat``), by run and
+   assignment.
 7. **lock-only entries and logged lock observations**, and what the command entries say of
    themselves: an orphan of a known binding, an unreadable entry.
 8. **missing records**: an accepted, unsettled assignment of the reporting installation
    [``missing_check_own_only``] with no entry.
 9. **every entry's own causes**, whatever an earlier step found [``every_entry_cause``]: the tuple
-   (P.9) and a result unequal to the committed one.
+   (P.9), by itself, against the launcher read beside it and against the catalogue, and a result
+   unequal to the committed one.
 
 Steps 10 and 11 then write the holds and apply the ordinary entries, those of runs without a hold:
 deliveries accepted, completion tuples and command results. Every cause of every run is found before
@@ -100,6 +102,14 @@ class _Entries:
             return None
         return _assignment(self.view, record["assignment"])
 
+    def named(self, record: Mapping[str, Any]) -> _Known | None:
+        """The catalogue's assignment a record names by its id, run and epoch, whatever its stamp: what
+        the catalogue knows of an entry held for its stamp is still compared with it."""
+        known = _assignment(self.view, record["assignment"])
+        if known is None or (known.run, known.epoch) != (record["run"], record["epoch"]):
+            return None
+        return known
+
     def not_the_reporters(self, run: str, holder: Mapping[str, Any] | None) -> bool:
         """Whether a lock holder of `run` is an assignment of another installation or another run. A
         holder the catalogue lacks proves nothing here."""
@@ -110,30 +120,29 @@ class _Entries:
 
     def judge_records(self) -> None:
         for record in self.records:
-            run = record["run"]
-            if record["catalogue"] != self.view.catalogue_id:
-                if seam.enabled("owned_by_reporter"):
-                    self.hold(run, "conflicting_copy", assignment=record["assignment"], catalogue=record["catalogue"])
-                continue
-            known = self.ours(record)
-            if known is None:  # step 4 stopped on it
-                continue
-            foreign = known.installation != self.installation or self.not_the_reporters(run, record["lock"]["holder"])
+            run, known = record["run"], self.ours(record)
+            foreign = (
+                record["catalogue"] != self.view.catalogue_id
+                or (known is not None and known.installation != self.installation)
+                or self.not_the_reporters(run, record["lock"]["holder"])
+            )
             if foreign and seam.enabled("owned_by_reporter"):
-                self.hold(run, "conflicting_copy", assignment=known.assignment)
-            judged = compat.judge(record, self.standing(record, known))
+                self.hold(run, "conflicting_copy", assignment=record["assignment"], catalogue=record["catalogue"])
+            judged = compat.judge(record, self.standing(record))
             if judged.cause is not None:
-                self.hold(run, judged.cause, assignment=known.assignment, row=judged.row)
+                self.hold(run, judged.cause, assignment=record["assignment"], row=judged.row)
             # disabled, each entry applies as soon as nothing found so far holds its run
-            if not seam.enabled("causes_before_apply") and not self.is_held(run):
+            if known is not None and not seam.enabled("causes_before_apply") and not self.is_held(run):
                 self.apply(record, known)
 
-    def standing(self, record: Mapping[str, Any], known: _Known) -> compat.Standing:
-        view = self.view
-        current = _current(view, known.run)
-        later = current.epoch > known.epoch or any(
+    def standing(self, record: Mapping[str, Any]) -> compat.Standing:
+        view, known = self.view, self.named(record)
+        current = _current(view, record["run"])
+        later = (current is not None and current.epoch > record["epoch"]) or any(
             other["run"] == record["run"] and other["epoch"] > record["epoch"] for other in self.records
         )
+        if known is None:  # the catalogue holds nothing of this assignment
+            return compat.Standing(later, verdict=False, completion_pending=False, completion=None, history=False)
         pending = _committed_tuple(view, known.assignment, "completion_pending")
         return compat.Standing(
             later_epoch=later,
@@ -236,22 +245,22 @@ class _Entries:
             return run not in earlier or seam.enabled("every_entry_cause")
 
         for record in self.records:
-            known = self.ours(record)
-            if known is not None and record["completion"] is not None and judged(known.run):
-                self.judge_tuple(record, known)
+            if record["completion"] is not None and judged(record["run"]):
+                self.judge_tuple(record)
         for entry in self.manifest["entries"]:
             for command in entry_commands(entry):
                 self.judge_result(command, judged)
 
-    def judge_tuple(self, record: Mapping[str, Any], known: _Known) -> None:
-        completion = record["completion"]
-        committed = _position(self.view, known.run, known.epoch)
+    def judge_tuple(self, record: Mapping[str, Any]) -> None:
+        completion, run, epoch = record["completion"], record["run"], record["epoch"]
+        # the events of an assignment the catalogue lacks are none of its own
+        committed = 0 if self.named(record) is None else _position(self.view, run, epoch)
 
         def hold(cause: str, check: str) -> None:
-            self.hold(known.run, cause, assignment=known.assignment, check=check)
+            self.hold(run, cause, assignment=record["assignment"], check=check)
 
         unproven = (
-            (completion["assignment"], completion["epoch"]) != (known.assignment, known.epoch)
+            (completion["assignment"], completion["epoch"]) != (record["assignment"], epoch)
             or frames.tuple_form_cause(completion) is not None
             or (completion["evidence"] in tuple(frames.NEVER_STARTED_OUTCOME) and committed > 0)
         )
@@ -263,7 +272,7 @@ class _Entries:
             (
                 other["buffered"]["last"]
                 for other in self.records
-                if (other["run"], other["epoch"]) == (known.run, known.epoch) and other["buffered"] is not None
+                if (other["run"], other["epoch"]) == (run, epoch) and other["buffered"] is not None
             ),
             default=0,
         )

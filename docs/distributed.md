@@ -694,8 +694,9 @@ catalogue as it stood before it, in these steps.
 6. **Ownership, then the compatibility table.** Every assignment entry, command binding, watermark and
    lock holder must be the reporting installation's (`owned_by_reporter`). Another installation's holds its
    run `conflicting_copy`, and so does a holder that is another run's assignment, or an entry stamped with
-   another catalogue's id, known id or not. Each entry of this catalogue then goes through the
-   compatibility table, by run and assignment.
+   another catalogue's id, known id or not. Each entry, held by this or not, then goes through the
+   compatibility table, by run and assignment. An entry stamped with another catalogue's id is compared
+   with this catalogue's assignment of the same id, run and epoch, if there is one.
 7. **Locks without a record, and command entries.** Each lock-only entry and each logged lock observation
    (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
    these that fits:
@@ -714,7 +715,8 @@ catalogue as it stood before it, in these steps.
 8. **Missing records.** An accepted, unsettled assignment of the reporting installation
    (`missing_check_own_only`) with no entry is `holder_record_missing`, whether it is running
    (`missing_record_holds`) or its completion is pending (`missing_record_after_tuple`).
-9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`). A
+9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`),
+   and whichever installation or catalogue the entry is of. A
    tuple of another assignment or epoch, of no valid form, or never-started beside committed events is
    `completion_unproven`, and a final below the committed position `completion_conflict`
    (`tuple_validated`), as is a final below the events the manifest says are buffered for that epoch

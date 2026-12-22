@@ -324,6 +324,39 @@ CASES = {
         holds=[("run-1", "command_conflict"), ("run-1", "completion_unproven"), ("run-1", "execution_mismatch")],
         gained=applied(2, 3),
     ),
+    "own_causes_of_another_catalogues_entry": Case(
+        [ran(1, catalogue="cat-other", completion=completion(1, outcome="failed", final=1)), ran(2), ran(3)],
+        before=(("events", 1, 2), ("answered", "c-1", 7)),
+        holds=[
+            ("run-1", "command_conflict"),
+            ("run-1", "completion_conflict"),
+            ("run-1", "completion_unproven"),
+            ("run-1", "conflicting_copy"),
+        ],
+        gained=applied(2, 3),
+    ),
+    "own_causes_of_an_unknown_assignment_of_another_catalogue": Case(
+        [
+            ran(
+                1,
+                catalogue="cat-other",
+                assignment="a-nowhere",
+                completion={**completion(1, outcome="failed"), "assignment": "a-nowhere"},
+                commands=[],
+            ),
+            ran(2),
+            ran(3),
+        ],
+        # the catalogue's events of run-1 are another assignment's: no final is below them
+        before=(("events", 1, 2),),
+        holds=[("run-1", "completion_unproven"), ("run-1", "conflicting_copy")],
+        gained=applied(2, 3),
+    ),
+    "an_ambiguous_launcher_of_another_catalogues_entry": Case(
+        [assignment_entry(1, catalogue="cat-other", launcher=launcher("ambiguous")), ran(2), ran(3)],
+        holds=[("run-1", "conflicting_copy"), ("run-1", "launch_ambiguous")],
+        gained=applied(2, 3),
+    ),
     "a_result_unequal_to_the_committed_one": Case(
         [ran(1), ran(2), ran(3)],
         before=(("answered", "c-1", 7),),
@@ -377,6 +410,37 @@ def test_mixed_manifest(world, case: str, order: int) -> None:
     assert world.holds == one.holds
     gained = tuple(after - was for after, was in zip(world.state(), before, strict=True))
     assert gained == one.gained
+
+
+# what an earlier step (5-8) already holds run-1 for: changes to its entry, the header, other entries, the cause
+EARLIER = {
+    "contradicted_by_a_second_entry": ({}, {}, [assignment_entry(1)], "execution_mismatch"),
+    "another_catalogues_stamp": ({"catalogue": "cat-other"}, {}, [], "conflicting_copy"),
+    "another_installations": ({}, NODE_B, [], "conflicting_copy"),
+    "another_runs_holder": (
+        {"lock": {"reading": "other", "holder": {"assignment": "a-2", "epoch": 2}}}, {}, [], "conflicting_copy"
+    ),
+    "an_unlisted_lock": ({"lock": UNIDENTIFIED}, {}, [], "execution_mismatch"),
+    "a_lock_entry": ({}, {}, [lock_entry("run-1")], "execution_mismatch"),
+    "an_observation": ({}, {"evidence": [observed("run-1")]}, [], "execution_mismatch"),
+    "an_unreadable_command": (
+        {"commands": [{"command": "c-1", "state": "unreadable", "binding": None, "reply": None}]},
+        {},
+        [],
+        "command_unproven",
+    ),
+}
+
+
+@pytest.mark.parametrize("earlier", EARLIER)
+def test_a_launcher_disagreement_is_recorded_beside_any_earlier_hold(world, earlier: str):
+    changes, header, others, cause = EARLIER[earlier]
+    entry = ran(1, completion=completion(1, outcome="failed"), **changes)
+
+    assert world.send(hello([entry, *others], **header)).outcome == "admitted"
+
+    assert world.holds == sorted([("run-1", cause), ("run-1", "completion_unproven")])
+    assert world.state() == NOTHING
 
 
 def test_a_standing_hold_keeps_its_run_from_every_later_ordinary_entry(world):
