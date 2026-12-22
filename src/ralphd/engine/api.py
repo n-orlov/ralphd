@@ -377,30 +377,43 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             text = "".join(line for _, line in entries)
             return PlainTextResponse(text, media_type="application/x-ndjson")
 
+        # Where the live part continues from: wherever that snapshot's true
+        # (untailed) end was -- the actual end of the last iteration's
+        # output.jsonl at snapshot time, and whether that iteration had
+        # already ended. Read here, in the same synchronous step as the
+        # snapshot, never after the replay: the replay yields suspend this
+        # generator until the client has read each line, and an iteration
+        # that starts (or ends) in the meantime -- a slow client, a loaded
+        # host -- would otherwise be taken as part of the snapshot and its
+        # output skipped.
+        dirs = _iteration_dirs()
+        if dirs:
+            idx = len(dirs) - 1
+            try:
+                last_meta = json.loads((dirs[idx] / "meta.json").read_text())
+            except (OSError, ValueError):
+                last_meta = None  # its meta is not written yet: not replayed
+            out = dirs[idx] / "output.jsonl"
+            pos = out.stat().st_size if out.exists() else 0
+            if last_meta is None:
+                pos = 0
+                start_emitted = False
+            elif last_meta.get("endedAt"):
+                idx += 1
+                pos = 0
+                start_emitted = False
+            else:
+                start_emitted = True  # its start boundary was already replayed above
+        else:
+            idx = 0
+            pos = 0
+            start_emitted = False
+
         async def follower():
+            nonlocal idx, pos, start_emitted
             # Replay the (possibly tail-limited) snapshot first.
             for _, line in entries:
                 yield line
-
-            # Then continue live from wherever that snapshot's true (untailed)
-            # end was: the actual end of the last iteration's output.jsonl at
-            # snapshot time, and whether that iteration had already ended.
-            dirs = _iteration_dirs()
-            if dirs:
-                idx = len(dirs) - 1
-                last_meta = json.loads((dirs[idx] / "meta.json").read_text())
-                out = dirs[idx] / "output.jsonl"
-                pos = out.stat().st_size if out.exists() else 0
-                if last_meta.get("endedAt"):
-                    idx += 1
-                    pos = 0
-                    start_emitted = False
-                else:
-                    start_emitted = True  # its start boundary was already replayed above
-            else:
-                idx = 0
-                pos = 0
-                start_emitted = False
 
             while True:
                 dirs = _iteration_dirs()

@@ -5088,9 +5088,25 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.1 verify is told why it rejected.** `LoopSupervisor._verify_task_extra` adds the previous
   rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
   when `validationAttempts` is above zero, so a first or reopened verify carries none.
-- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start gets a
+- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start, and each
+  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the original reply's probes, never a discarded re-ask's,
+  and with the original's findings files put back before each re-ask and after an exhausted ladder from the bytes it read before
+  any re-ask, then read back (`_put_back_review_channel`); `review-reask-origin/` is only for a process killed mid-ladder), gets a
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
-  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
+  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A
+  petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
+  put the review findings files back when it ends (and at the next start after a kill). A finding-derived cure does
+  not depend on that put-back: `_record_accepted_review_findings` writes a manifest of each findings file's digest, then a copy
+  of the bytes, into `review-accepted/` when a finding-producing review's reply is settled -- only
+  the files that dispatch's own last runner start wrote (`_settle_review_dispatch_channel` compares
+  each file's bytes and identity with `_review_channel_fingerprint`'s, taken as the start began, and
+  removes a file left untouched, so a rejection that writes no findings supplies none; and it records
+  none at all when another writer of the files -- a review runner start, a contract re-ask, a contract
+  ladder's thread, tracked per run directory by `_review_channel_writer` -- was alive while the start
+  ran, `_ReviewWriterWindow`; a cancelled petition re-ask's runner keeps running, so this is what keeps
+  its late draft out) -- and
+  `_review_findings(accepted=True)` reads only bytes matching that digest (the copy, else the unchanged live file) for the cure pass,
+  curability, the phase ladder, the phase record and the mid-plan cure; with none it derives no cure. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only
   its own files (`reviewProbes`, in its description); a replacement inherits them
   (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to

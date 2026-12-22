@@ -56,7 +56,7 @@ from ralphd.engine.state import (
     atomic_write_json,
 )
 
-from tests.conftest import supervisor_factory
+from tests.conftest import review_rewrites_its_findings, supervisor_factory
 from tests.event_wait import scaled
 
 
@@ -363,6 +363,7 @@ def _no_progress_confirmation_rejection(tmp_path, *, cure_pass_ceiling: int,
                       "first counterexample")]
     findings.write_findings_json(sup.run.findings_json_file, first)
     sup.runner.run = _rejecting_runner("first pass")  # type: ignore[method-assign]
+    review_rewrites_its_findings(sup)
     outcome1 = _bounded(sup._step_review())
     assert outcome1 == ("advance", "cure", "rejected_curable_pass_available")
     cure_task = next(t for t in sup.run.read_tasks()["tasks"]
@@ -373,6 +374,7 @@ def _no_progress_confirmation_rejection(tmp_path, *, cure_pass_ceiling: int,
                        reopens=cure_task["id"])]
     findings.write_findings_json(sup.run.findings_json_file, second)
     sup.runner.run = _rejecting_runner("still broken")  # type: ignore[method-assign]
+    review_rewrites_its_findings(sup)
     outcome2 = _bounded(sup._step_review())
     assert outcome2 == expected_second
     return sup, root

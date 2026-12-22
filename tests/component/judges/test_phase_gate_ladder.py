@@ -222,7 +222,8 @@ def _no_verdict(tmp_path, judge):
             calls.append((hat, approach, reason))
             return await real(hat, approach, reason)
 
-        async def malformed_fix(hat, errors, final_text=None, *,
+        async def malformed_fix(hat, errors, final_text=None,
+                                prompt_suffix=None, *,
                                 fixes=fixes):
             fixes.append(hat)
             return "still not a verdict", None

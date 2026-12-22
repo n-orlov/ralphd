@@ -596,7 +596,17 @@ its CRLF split between the two, was written with CRLF or sits just
 before the last 50 lines, and each of its lines on its own when the log docker kept
 itself begins inside it); they are recorded in the run dir as
 `startup-failure.json` the first time `status` sees them, and later calls reuse
-the record without asking docker for the log again. An **absent** container
+the record without asking docker for the log again.
+
+The neighbour-preservation claims above are best effort. Redaction may
+conservatively mask text that is not part of a credential, such as an untouched
+line next to one (for instance a stdout without a final line break, repeated
+retained text or a re-encoded escaped spelling), and the tail does not guarantee
+exact masking or that every untouched line is kept. That over-masking fails safe:
+no fragment of a registered credential is ever shown on any status or persistence
+surface.
+
+An **absent** container
 reports `startup_failed` with no log (or the one already recorded). A **running**
 one reports `starting` and an **unknown** one `unknown`, neither claiming a
 failure; an inspect answer that is not valid UTF-8 is malformed and reads as

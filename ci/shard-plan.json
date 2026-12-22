@@ -499,6 +499,7 @@
     "tests/component/engine/test_llm_test_real_path.py": 52.67,
     "tests/component/engine/test_llm_test_v031.py": 30.06,
     "tests/component/engine/test_lock_acquire_retry.py": 0.76,
+    "tests/component/engine/test_logs_follow_snapshot_boundary.py": 0.5,
     "tests/component/engine/test_mid_plan_review_phased.py": 3.0,
     "tests/component/engine/test_mockagent_dsl.py": 10.23,
     "tests/component/engine/test_mockagent_hats.py": 167.07,
@@ -2008,7 +2009,7 @@
     {
      "id": "component-08",
      "class": "light",
-     "recorded_seconds": 231.7,
+     "recorded_seconds": 232.2,
      "modules": [
       "tests/component/cli/test_cli_logs_dead_run.py",
       "tests/component/cli/test_cli_retry.py",
@@ -2020,6 +2021,7 @@
       "tests/component/engine/test_deferred_until_tasks.py",
       "tests/component/engine/test_deferred_wait_wake_task028a.py",
       "tests/component/engine/test_e2e.py",
+      "tests/component/engine/test_logs_follow_snapshot_boundary.py",
       "tests/component/engine/test_plan_ingestion_warnings_surfaced.py",
       "tests/component/engine/test_planning_reflection_additions.py",
       "tests/component/engine/test_progress_budget_task013.py",
