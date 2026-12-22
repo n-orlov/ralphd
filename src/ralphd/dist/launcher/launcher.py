@@ -8,7 +8,7 @@ An engine is never the worker's child. The launcher keeps, under its run root:
   (assignment, run, epoch, state, reason, confirmed and, of an ``exited`` one, outcome, evidence and
   mark). No record is the state ``none``;
 * ``.launcher/effects/<sha256 of the assignment id>/<sha256 of the command id>.json``: what a
-  ``cancel`` or ``stop`` did.
+  ``cancel`` or ``stop`` did (assignment, run, epoch, command, effect, acting).
 
 The run dir of a run is ``<run root>/<run id>``.
 
@@ -20,6 +20,20 @@ recorded state is not decided again. From ``none``:
   ``refused`` under the lock. A lock another holds is ``ambiguous`` (``lock_held``).
 * ``cancel`` and ``stop`` take the run's lock first [`probe_before_never_started`]: taken,
   ``cancelled``; not taken, ``ambiguous``.
+
+A ``cancel`` or ``stop`` has one effect per command id, durable before the reply
+[`abort_effect_per_id`]. An id that acts writes ``begin`` before it does and its effect after:
+``cancelled`` for a never-started decision, ``signalled`` for a signal sent, ``uncertain`` when
+neither is shown. The first such id is the assignment's only acting id. Every later id is ``none``,
+naming it, as is an id that finds the assignment already ended (naming nobody). At ``starting``
+nothing is acted on: ``not_acted``, with no ``begin``. An id never acts twice
+[`retry_keeps_command_id`]: a retry reads its record and repeats it. A ``begin`` with no effect (a
+crash or a failed write between) is ``uncertain``, with no second signal; at ``none``, where nothing
+was acted on, the retry finishes the never-started decision under the lock.
+
+A ``live`` engine is sent `END_SIGNAL` through a pidfd of the identity record's pid, once that
+process is seen to have the identity's start time [`pidfd_signal`]: a pid another process now holds
+is never signalled.
 
 A never-started decision (``cancelled``, ``refused``) holds the run's lock until its record is
 durable [`lock_held_across_decision`]. It is written twice: unconfirmed, and, only once that write
@@ -64,6 +78,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import signal
 import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -93,10 +108,17 @@ POLL_SECONDS = 0.05
 EFFECTS: tuple[str, ...] = ("begin", "cancelled", "signalled", "none", "uncertain", "not_acted")
 EFFECT_FIELDS: dict[str, codec.Field] = {
     "assignment": codec.STR,
+    "run": codec.STR,  # with the epoch, what a `begin` at `none` is finished from
+    "epoch": codec.POS,
     "command": codec.STR,
     "effect": one_of(EFFECTS),
     "acting": codec.nullable(codec.STR),  # of `none`: the id that acts
 }
+# the effects of an id that wrote `begin`: the assignment's acting id
+ACTING: tuple[str, ...] = ("begin", "cancelled", "signalled", "uncertain")
+
+# what a `cancel` or `stop` sends a live engine
+END_SIGNAL = signal.SIGTERM
 
 # the states that say no engine of the assignment will ever start
 NEVER_STARTED: tuple[str, ...] = ("cancelled", "refused")
@@ -229,6 +251,8 @@ class Launcher:
         self.serial = threading.Lock()  # held by each request and each `poll`, to its end
         # assignment id -> its state still, where the write of a new one failed
         self._standing: dict[str, dict[str, Any] | None] = {}
+        # effect record path -> the record still, likewise
+        self._standing_effects: dict[str, dict[str, Any] | None] = {}
         self._lock: RunLock | None = None
 
     def open(self) -> None:
@@ -239,14 +263,20 @@ class Launcher:
             raise LauncherRefused("launcher_locked", self.run_root)
         try:
             states = os.path.join(self.run_root, STATE_DIR)
+            effects = os.path.join(self.run_root, EFFECTS_DIR)
             self.fs.make_dir(states)
+            self.fs.make_dir(effects)
+            with os.scandir(effects) as entries:
+                of_assignments = [entry.path for entry in entries if entry.is_dir()]
             parents = (os.path.dirname(states), self.run_root, os.path.dirname(self.run_root))
-            for directory in (states, *parents):  # `states`: a record renamed but not yet synced
+            # `states` and each of effects: a record renamed but not yet synced
+            for directory in (states, *of_assignments, effects, *parents):
                 self.fs.fsync_dir(directory)
         except BaseException:
             lock.release()
             raise
         self._standing.clear()
+        self._standing_effects.clear()
         self._lock = lock
 
     def close(self) -> None:
@@ -290,21 +320,27 @@ class Launcher:
         verb, run, assignment = request["verb"], request["run"], request["assignment"]
         if not _is_run_id(run):
             raise LauncherRefused("bad_run", run)
+        ends = verb in ("cancel", "stop")
+        effect = acting = None
         try:
             record = self._read(assignment)
         except UnreadableRecord:  # never defaulted, never written over
-            return self._reply(verb, run, None, state="unreadable")
-        if record is not None:
-            if record["run"] != run or request.get("epoch", record["epoch"]) != record["epoch"]:
-                raise LauncherRefused("assignment_mismatch", assignment)
-            record = self._observe(record)
-        elif verb != "query":
-            about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
-            if verb == "start":
+            reply = self._reply(verb, run, None, state="unreadable")
+        else:
+            if record is not None:
+                if record["run"] != run or request.get("epoch", record["epoch"]) != record["epoch"]:
+                    raise LauncherRefused("assignment_mismatch", assignment)
+                record = self._observe(record)
+            if verb == "start" and record is None:
+                about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
                 record = self._start(about, request["payload"])
-            else:
-                record = self._end_before_start(about)
-        return self._reply(verb, run, record)
+            elif ends:
+                about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
+                record, effect, acting = self._end(about, record, request["command"])
+            reply = self._reply(verb, run, record)
+        if ends:
+            reply.update(effect=effect, acting=acting)
+        return reply
 
     def _reply(
         self, verb: str, run: str, record: Mapping[str, Any] | None, *, state: str = "none"
@@ -466,21 +502,142 @@ class Launcher:
 
     def _signalled(self, assignment: str) -> bool:
         """Whether an effect record shows the launcher signalled the assignment's engine."""
+        return any(one["effect"] == "signalled" for one in self._effects(assignment).values())
+
+    # ---- cancel and stop -----------------------------------------------------------------------
+
+    def _end(
+        self, about: dict[str, Any], record: dict[str, Any] | None, command: str
+    ) -> tuple[dict[str, Any] | None, str, str | None]:
+        """A `cancel` or `stop`: the assignment's record after it, and the id's effect and acting id."""
+        assignment = about["assignment"]
+        try:
+            effects = self._effects(assignment)
+        except UnreadableRecord:  # any id may have acted: nothing is done, nothing written over
+            return record, "uncertain", None
+        if any((one["run"], one["epoch"]) != (about["run"], about["epoch"]) for one in effects.values()):
+            raise LauncherRefused("assignment_mismatch", assignment)  # at `none` only these say so
+        state = "none" if record is None else record["state"]
+        own = effects.get(command)
+        if own is not None and seam.enabled("retry_keeps_command_id"):
+            if own["effect"] == "begin":
+                if state == "none":  # it acted on nothing: its decision is still to be made
+                    return self._never_start(about, own)
+                own = self._write_effect(about, command, "uncertain", former=own)
+            return record, own["effect"], own["acting"]
+        acting = next(
+            (other for other, one in effects.items() if other != command and one["effect"] in ACTING), None
+        )
+        former = own
+        if acting is not None and seam.enabled("abort_effect_per_id"):
+            effect = "none"
+        elif state == "starting":
+            effect = "not_acted"
+        elif state == "none":
+            return self._never_start(about, self._write_effect(about, command, "begin", former=own))
+        elif state == "live":
+            former = self._write_effect(about, command, "begin", former=own)
+            effect = "signalled" if self._signal(record) else "uncertain"
+        else:
+            effect = "none"
+        named = acting if effect == "none" else None
+        written = self._write_effect(about, command, effect, acting=named, former=former)
+        return record, written["effect"], written["acting"]
+
+    def _never_start(
+        self, about: dict[str, Any], begin: dict[str, Any]
+    ) -> tuple[dict[str, Any], str, None]:
+        """The never-started decision of an id whose `begin` stands."""
+        record = self._end_before_start(about)
+        effect = "cancelled" if record["state"] == "cancelled" else "uncertain"
+        self._write_effect(about, begin["command"], effect, former=begin)
+        return record, effect, None
+
+    def _signal(self, record: Mapping[str, Any]) -> bool:
+        """Send the live engine `END_SIGNAL`; false when its process is not shown to be the engine's."""
+        child = self.children.get(record["assignment"])
+        try:
+            marker = child.marker if child is not None else self._marker()
+            identity = self._identity(self._run_dir(record["run"]))
+        except (LauncherRefused, UnreadableRecord):
+            return False
+        if identity is None or not _is_of(identity, record, marker):
+            return False
+        pid = identity["pid"]
+        if child is not None and pid != child.process.pid:
+            return False  # not the process this launcher started
+        try:
+            if not seam.enabled("pidfd_signal"):
+                os.kill(pid, END_SIGNAL)
+                return True
+            handle = os.pidfd_open(pid)
+            try:
+                # read after the pidfd was opened: the same start time is the same process
+                if engine_records.proc_start_time(pid) != identity["start_time"]:
+                    return False
+                signal.pidfd_send_signal(handle, END_SIGNAL)
+            finally:
+                os.close(handle)
+        except OSError:
+            return False
+        return True
+
+    def _effects(self, assignment: str) -> dict[str, dict[str, Any]]:
+        """The assignment's effect records by command id; `UnreadableRecord` when one cannot be read."""
         directory = os.path.dirname(effect_path(self.run_root, assignment, ""))
         try:
             names = os.listdir(directory)
         except FileNotFoundError:
-            return False
-        signalled = False
+            return {}
+        effects = {}
         for name in names:
             if is_temporary(name):
                 continue
             path = os.path.join(directory, name)
-            effect = read_record(path, EFFECT_FIELDS, self.fs)
-            if effect is None or effect["assignment"] != assignment:
+            if path in self._standing_effects:
+                effect = self._standing_effects[path]
+                if effect is None:
+                    continue
+            else:
+                effect = read_record(path, EFFECT_FIELDS, self.fs)
+            if (
+                effect is None
+                or effect["assignment"] != assignment
+                or name != os.path.basename(effect_path(self.run_root, assignment, effect["command"]))
+            ):
                 raise UnreadableRecord(path, "other_assignment")
-            signalled = signalled or effect["effect"] == "signalled"
-        return signalled
+            effects[effect["command"]] = effect
+        return effects
+
+    def _write_effect(
+        self,
+        about: Mapping[str, Any],
+        command: str,
+        effect: str,
+        *,
+        acting: str | None = None,
+        former: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Record the id's effect in place of `former`, which stands when the write fails."""
+        path = effect_path(self.run_root, about["assignment"], command)
+        directory = os.path.dirname(path)
+        record = {name: about[name] for name in _ABOUT}
+        record.update(command=command, effect=effect, acting=acting)
+        try:
+            self.fs.make_dir(directory)
+            self.fs.fsync_dir(os.path.dirname(directory))
+            write_record(path, record, self.fs)
+        except OSError:
+            self._standing_effects[path] = former
+            with contextlib.suppress(OSError):
+                if former is None:
+                    self.fs.unlink(path)
+                    self.fs.fsync_dir(directory)
+                else:
+                    write_record(path, former, self.fs)
+            raise
+        self._standing_effects.pop(path, None)
+        return record
 
     # ---- records -------------------------------------------------------------------------------
 

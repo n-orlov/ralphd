@@ -192,7 +192,8 @@ def write_identity(node: Node, child: Spawned, **changes) -> None:
 def write_effect(node: Node, effect: str, assignment: str = "a-1", command: str = "c-1") -> None:
     path = Path(effect_path(node.root, assignment, command))
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_record(path, {"assignment": assignment, "command": command, "effect": effect, "acting": None})
+    record = {"assignment": assignment, "run": "run-1", "epoch": 1, "command": command}
+    write_record(path, {**record, "effect": effect, "acting": None})
 
 
 # ---- live -----------------------------------------------------------------------------------------
@@ -403,7 +404,9 @@ def test_a_matched_childs_outcome_is_its_exit_records(node, status: int, outcome
     for verb in ("start", "cancel"):
         request = {"verb": verb, "run": "run-1", "assignment": "a-1", "epoch": 1}
         request.update({"payload": RELEASED} if verb == "start" else {"command": "c-9"})
-        assert launcher.handle(request) == exited(outcome, "child", mark)
+        answer = launcher.handle(request)
+        answer.pop("effect", None), answer.pop("acting", None)
+        assert answer == exited(outcome, "child", mark)
     assert len(node.spawned) == 1
     assert about(node.open().handle({"verb": "query", "run": "run-1", "assignment": "a-1"})) == ("exited", None)
 
@@ -659,9 +662,9 @@ class AsksDuringTheDecision(Filesystem):
 
     def rename(self, source: str, target: str) -> None:
         super().rename(source, target)
-        launcher, self.launcher = self.launcher, None
-        if launcher is None:
+        if self.launcher is None or target != state_path(self.launcher.run_root, "a-1"):
             return
+        launcher, self.launcher = self.launcher, None
         self.lock_then = read_lock(Path(launcher.run_root) / "run-1")
         self.thread = threading.Thread(target=lambda: self.answers.append(ask(launcher)), daemon=True)
         self.thread.start()

@@ -14,6 +14,11 @@ was refused and changed no state. A caller that lost a reply asks again with ``q
 and ``unreadable`` when the record of the id cannot be read. ``reason`` says why a state is
 ``refused`` or ``ambiguous`` and is ``null`` otherwise.
 
+A reply to ``cancel`` and ``stop`` also carries ``effect``, what the command id did (``cancelled``,
+``signalled``, ``none``, ``uncertain`` or ``not_acted``), and ``acting``, of a ``none``, the command
+id that acts on the assignment (``null`` when none does). Both are ``null`` for an ``unreadable``
+state. A retry of an id repeats its effect.
+
 A reply with the state ``exited``, and every reply to ``query``, also carries ``outcome``,
 ``evidence`` (``child`` or ``record``) and ``mark`` (the exit record's final mark, or ``null``), all
 ``null`` in any other state.

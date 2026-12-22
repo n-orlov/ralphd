@@ -337,7 +337,8 @@ The worker speaks to it over its Unix socket (mode `0600`), one JSON object per 
 assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
 `ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
 about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
-record's final mark, `null` when there is none. The launcher handles one request at a time, each to
+record's final mark, `null` when there is none. A `cancel` or `stop` reply also carries `effect` and
+`acting` (both `null` for an `unreadable` state). The launcher handles one request at a time, each to
 its end, the spawn included.
 
 A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
@@ -382,8 +383,29 @@ Otherwise the assignment is `ambiguous`: `lock_held` (another holds the lock), `
 adopted engine left none), `identity_replaced` (the identity record is no longer of this assignment,
 epoch and run root),
 `identity_unreadable` or `effect_unreadable`. An adopted engine that is running and holds its lock
-stays `live`. The effect records are under `<run root>/.launcher/effects/`, one per assignment and
-command id.
+stays `live`.
+
+A `cancel` or `stop` has one effect per command id, kept in a record under
+`<run root>/.launcher/effects/` (assignment, run, epoch, command, effect, acting) and durable before
+the reply. An id that acts writes `begin` before it does, and its effect after; the first such id is
+the assignment's only acting id. Ids are handled one at a time.
+
+| Effect | When |
+|---|---|
+| `cancelled` | the id made the never-started decision |
+| `signalled` | the id sent the `live` engine `SIGTERM` |
+| `none` | another id acts (`acting` names it), or the assignment had already ended (`acting` is `null` when no id acted) |
+| `not_acted` | the request came at `starting`; written alone, with no `begin` |
+| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect; or the assignment's effect records cannot be read |
+
+The signal goes through a pidfd of the identity record's pid, after the process is seen to have the
+identity's start time, so a pid that another process now holds is never signalled. A child of this
+launcher must also be the pid it spawned. An id never acts twice: a retry reads its record and
+repeats the effect. A `begin` left with no effect (a crash or a failed write in between) reads as
+`uncertain` and sends no second signal; at `none`, where nothing was acted on, the retry finishes the
+never-started decision under the lock. An unreadable effect record is never written over, and while
+one stands no id acts on the assignment. An id stays with the run and epoch of its effect records:
+another is refused `assignment_mismatch`. An effect whose write failed is never answered with.
 
 The launcher looks at an engine when a request names its assignment, and its server also looks at
 every child it has not reaped a few times a second.
@@ -394,7 +416,8 @@ names another run or epoch), `marker_missing` (no readable run-root marker, so n
 `io_error` (the disk failed). A launcher never answers with a state whose write or sync it saw fail,
 even when its file can be read: the state before it stands, `query` reports that one, and a retry
 decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting`. A
-launcher that opens a run root syncs the records it finds before it answers with one. It can find a
+launcher that opens a run root syncs the records it finds, effect records included, before it
+answers with one. It can find a
 record whose write failed under an earlier launcher and answers with it: `starting` or `ambiguous`,
 neither of which says the run never starts, or a confirmed `cancelled` or `refused`, whose
 unconfirmed write was durable while the run's lock was held.

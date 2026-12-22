@@ -102,9 +102,17 @@ def query(run="run-1", assignment="a-1") -> dict:
 QUERY_ONLY = ("outcome", "evidence", "mark", "lock", "holder")
 
 
+EFFECT_ONLY = ("effect", "acting")
+
+
+def stated(answer: dict) -> dict:
+    """A reply without what `cancel` and `stop` add (test_dist_launcher_effects.py)."""
+    return {name: value for name, value in answer.items() if name not in EFFECT_ONLY}
+
+
 def plain(answer: dict) -> dict:
-    """A reply without what `query` adds (test_dist_launcher_evidence.py)."""
-    return {name: value for name, value in answer.items() if name not in QUERY_ONLY}
+    """`stated`, without what `query` adds (test_dist_launcher_evidence.py)."""
+    return {name: value for name, value in stated(answer).items() if name not in QUERY_ONLY}
 
 
 def reply(state: str, reason: str | None = None) -> dict:
@@ -131,7 +139,7 @@ def test_each_assignment_has_one_durable_state_that_survives_a_restart(root) -> 
     launcher = open_launcher(root)
     assert plain(launcher.handle(query())) == reply("none")
     assert launcher.handle(start()) == reply("starting")
-    assert launcher.handle(end(run="run-2", assignment="a-2")) == reply("cancelled")
+    assert stated(launcher.handle(end(run="run-2", assignment="a-2"))) == reply("cancelled")
     launcher.close()
 
     again = open_launcher(root)
@@ -252,7 +260,7 @@ def test_a_payload_no_engine_can_be_handed_is_refused(root, payload: str) -> Non
 
     assert launcher.handle(start(payload=payload)) == reply("refused", "invalid_payload")
     assert launcher.handle(start()) == reply("refused", "invalid_payload")
-    assert launcher.handle(end()) == reply("refused", "invalid_payload")
+    assert stated(launcher.handle(end())) == reply("refused", "invalid_payload")
 
     assert spawns.argvs == [] and read_lock(root / "run-1") is LockState.FREE
 
@@ -276,7 +284,7 @@ def test_a_lock_another_holds_is_ambiguous_for_good(root, request_: dict) -> Non
     launcher = open_launcher(root, spawn=spawns)
     holder = try_lock(root / "run-1")
 
-    assert launcher.handle(request_) == reply("ambiguous", "lock_held")
+    assert stated(launcher.handle(request_)) == reply("ambiguous", "lock_held")
     holder.release()
 
     for later in (start(), end("cancel"), end("stop"), query()):
@@ -289,7 +297,7 @@ def test_an_end_before_any_start_cancels_and_nothing_ever_spawns(root, verb: str
     spawns = Spawns(root)
     launcher = open_launcher(root, spawn=spawns)
 
-    assert launcher.handle(end(verb)) == reply("cancelled")
+    assert stated(launcher.handle(end(verb))) == reply("cancelled")
 
     assert read_lock(root / "run-1") is LockState.FREE
     for later in (start(), end("cancel", command="c-2"), end("stop"), query()):
@@ -303,7 +311,7 @@ def test_an_end_at_starting_is_not_acted_on(root, verb: str) -> None:
     assert launcher.handle(start()) == reply("starting")
     before = Path(state_path(root, "a-1")).read_bytes()
 
-    assert launcher.handle(end(verb)) == reply("starting")
+    assert stated(launcher.handle(end(verb))) == reply("starting")
 
     assert Path(state_path(root, "a-1")).read_bytes() == before
 
@@ -424,7 +432,7 @@ def test_ambiguous_is_durable_when_it_is_answered(root, monkeypatch, request_: d
     launcher = open_launcher(root)
     with try_lock(root / "run-1"):
         disk = Disk(root, monkeypatch)
-        assert launcher.handle(request_) == reply("ambiguous", "lock_held")
+        assert stated(launcher.handle(request_)) == reply("ambiguous", "lock_held")
         assert disk.steps == durable_write("ambiguous", LockState.HELD)
 
 
@@ -476,7 +484,7 @@ def test_another_request_decides_after_a_state_that_could_not_be_synced(root, mo
     assert launcher.handle(start()) == refused("io_error")
 
     disk.failing = None
-    assert launcher.handle(end()) == reply("cancelled")
+    assert stated(launcher.handle(end())) == reply("cancelled")
     assert launcher.handle(start()) == reply("cancelled")
     launcher.close()
     assert open_launcher(root, spawn=spawns).handle(start()) == reply("cancelled")
@@ -553,9 +561,9 @@ def test_an_unconfirmed_decision_is_decided_again_under_the_lock(
     assert disk.steps == []  # the restart and the query decide nothing
 
     if holder is not None:
-        assert again.handle(request_) == reply("ambiguous", "lock_held")
+        assert stated(again.handle(request_)) == reply("ambiguous", "lock_held")
         holder.release()
-        assert again.handle(request_) == reply("ambiguous", "lock_held")
+        assert stated(again.handle(request_)) == reply("ambiguous", "lock_held")
     else:
         assert again.handle(request_)["state"] == state
         assert disk.steps == writes(state, LockState.HELD)
@@ -585,7 +593,7 @@ def test_the_directories_of_the_records_are_durable_once_the_launcher_is_open(ro
     disk = Disk(root, monkeypatch)
     open_launcher(root)
     synced = dict(disk.synced)
-    for directory in (root / ".launcher" / "state", root / ".launcher", root):
+    for directory in (root / ".launcher" / "state", root / ".launcher" / "effects", root / ".launcher", root):
         assert directory.name in synced[str(directory.parent)]
 
 
