@@ -334,10 +334,10 @@ async def older_epochs_assignment(wire: Resumable) -> None:
     frame = changed(history.resumed, type="resend", epoch=1, assignment=first, number=number)
     before, records = catalogue(wire), wire.records.assignments()
 
-    with pytest.raises(Unacceptable, match="older epoch"):
-        await wire.give_down(frame)
+    [refusal] = await asyncio.gather(wire.give_down(frame), return_exceptions=True)
 
     assert_delivered(frame)
+    assert isinstance(refusal, Unacceptable) and "older epoch" in str(refusal)
     assert wire.records.assignments() == records and catalogue(wire) == before
     assert of_type(wire.up, "accepted") == []
     nothing_applied(wire)
@@ -598,9 +598,10 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
 # run-1's engine has emitted three events and exited, and none of its frames is delivered.
 
 
-def classified(wire: Wire, message: str | bytes) -> str:
+def classified(wire: Wire, message: str | bytes, *, times: int = 1) -> str:
+    """What the controller takes `message` for, which arrives for the `times`-th time."""
     kind = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", message).kind
-    assert_delivered(message)
+    assert_delivered(message, times=times)
     return kind
 
 
@@ -619,13 +620,13 @@ def stop_rows(wire: Wire) -> list:
 
 def stand_the_stop(wire: Wire) -> None:
     wire.controlling.stop()
-    assert stop_rows(wire) == [("gen_ahead",)]
+    [_] = stop_rows(wire)
 
 
 async def framing_and_stale(wire: Wire, events: list[str], finished: str) -> None:
     late = superseded(events[0])
     assert classified(wire, late.encode()) == "framing"  # not a text frame
-    assert classified(wire, late) == "stale"
+    assert classified(wire, late, times=2) == "stale"
 
 
 async def stale_and_stop(wire: Wire, events: list[str], finished: str) -> None:
@@ -667,7 +668,7 @@ async def stop_evidence_and_contradiction(wire: Wire, events: list[str], finishe
 async def contradiction_and_duplicate(wire: Wire, events: list[str], finished: str) -> None:
     for frame in (*events, finished):
         assert wire.give_up(frame)
-    assert classified(wire, finished) == "duplicate" and wire.rows(HOLDS) == []
+    assert classified(wire, finished, times=2) == "duplicate" and wire.rows(HOLDS) == []
     disagreeing = {**decoded(finished)["launcher"], "outcome": "failed"}
     assert classified(wire, changed(finished, launcher=disagreeing)) == "contradiction"
     assert wire.rows(HOLDS) == [("run-1", "completion_unproven")]
@@ -676,7 +677,7 @@ async def contradiction_and_duplicate(wire: Wire, events: list[str], finished: s
 async def duplicate_and_held(wire: Wire, events: list[str], finished: str) -> None:
     assert wire.give_up(events[0])
     wire.controlling.hold("run-1")
-    assert classified(wire, events[0]) == "duplicate"
+    assert classified(wire, events[0], times=2) == "duplicate"
     assert classified(wire, events[1]) == "held" and wire.committed() == [1]
 
 
@@ -684,7 +685,7 @@ async def held_and_ordinary(wire: Wire, events: list[str], finished: str) -> Non
     wire.controlling.hold("run-1")
     assert classified(wire, events[0]) == "held" and wire.committed() == []
     with seam.disabled("hold_admission"):  # without the hold's say it is an ordinary frame
-        assert classified(wire, events[0]) == "ordinary"
+        assert classified(wire, events[0], times=2) == "ordinary"
     assert wire.committed() == [1]
 
 

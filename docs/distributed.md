@@ -1370,7 +1370,8 @@ raises it and what it leaves unchanged. A stop is catalogue-wide and terminal; a
 permanent; nothing in the package clears either. A stop takes precedence over holds.
 
 The tests of rows 11 to 38 name their evidence as delivered (`ralphd.testing.distfake.arrivals`: by
-link and number, or by correlation id) before they assert what it refused, and
+link and number, or by correlation id, and how many times it arrived) before they assert what it
+refused, an exception included, and
 `tests/component/distributed/test_dist_refusal_matrix_fixtures.py` reads their source to hold them to
 it.
 
