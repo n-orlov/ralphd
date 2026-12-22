@@ -8,6 +8,7 @@ passes when the test says so. Events are written by the fake engine and taken by
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 from collections import deque
 from pathlib import Path
@@ -20,7 +21,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import delivery, links
 from ralphd.dist.protocol import codec, engine_records, frames, seam
-from ralphd.dist.protocol.durable import read_record
+from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND
 from ralphd.dist.worker.ingest import HistoryUnavailable, Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
@@ -707,6 +708,32 @@ async def test_a_position_that_cannot_be_the_workers_is_refused(wire, via: str, 
     # it takes the next number, behind the frames queued already
     assert report["number"] == 1 + max((number for _, number in queued), default=0)
     assert seam.hits()["ack_range_check"] > 0
+
+
+async def test_a_refusal_logged_but_not_durable_is_synced_before_it_is_reported(wire) -> None:
+    """Its first write failed at the directory's sync; the same position comes again."""
+
+    class FailingEvidence(Filesystem):
+        failing = True
+
+        def fsync_dir(self, directory: str) -> None:
+            if self.failing and Path(directory).name == "evidence":
+                raise OSError(errno.EIO, "no sync")
+            super().fsync_dir(directory)
+
+    await emitted(wire)
+    wire.records.fs = fs = FailingEvidence()
+    again = position_frame(wire, "event_ack", "run-1", 1, 9)
+    for _ in range(2):
+        with pytest.raises(OSError, match="no sync"):
+            await wire.give_down(again)
+        assert len(wire.records.evidence()) == 1 and of_type(wire.up, "evidence") == []
+
+    fs.failing = False
+    await wire.give_down(again)
+
+    [report] = of_type(wire.up, "evidence")
+    assert (report["id"], report["kind"]) == (1, ACK_REFUSAL_KIND)
 
 
 async def test_the_position_of_the_last_event_produced_is_taken(wire) -> None:

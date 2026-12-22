@@ -205,7 +205,8 @@ class WorkerRecords:
         self.fs = fs
         self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
-        self._completing: set[str] = set()  # those whose completion tuple's write failed
+        self._completed: set[str] = set()  # those whose completion tuple this process made durable
+        self._evidence_synced = False  # whether this process made every logged entry durable
         self._settle()
 
     def _settle(self) -> None:
@@ -414,28 +415,29 @@ class WorkerRecords:
         return assignment in self._marking
 
     def completion_owed(self, assignment: str) -> bool:
-        """Whether a write of its completion tuple failed and none has succeeded since. Its record may
-        hold the tuple already and not be durable."""
-        return assignment in self._completing
+        """Whether this process has yet to make its completion tuple durable. Its record may hold the
+        tuple already: from a write whose directory sync failed, here or in a process before this one."""
+        return assignment not in self._completed
 
     def _settle_moves(self, records: Iterable[Mapping[str, Any]]) -> None:
-        """Make durable every record a failed `mark_live`, `finish` or `never_start` left reading as
-        moved, for a `hello` to carry."""
+        """Make durable, for a `hello` to carry, every record that reads ``live`` after a failed
+        `mark_live` and every completion tuple this process has not made durable yet."""
+        live, complete = set(), set()
         for record in records:
             assignment = record["assignment"]
-            if record["state"] == "live":
-                owed = self._marking
-            elif record["state"] in manifest.COMPLETE_STATES:
-                owed = self._completing
-            else:
-                continue
-            if assignment in owed:
-                path = self._assignment_path(assignment)
-                try:
-                    self._confirm(path)
-                except OSError as exc:
-                    raise ScanFailed(f"{path} cannot be made durable: {exc}") from None
-                owed.discard(assignment)
+            if record["state"] == "live" and self.live_owed(assignment):
+                live.add(assignment)
+            elif record["state"] in manifest.COMPLETE_STATES and self.completion_owed(assignment):
+                complete.add(assignment)
+        if live or complete:
+            directory = self._path(ASSIGNMENTS_DIR)
+            try:
+                self.fs.fsync_dir(directory)
+                self.fs.fsync_dir(self.state_dir)
+            except OSError as exc:
+                raise ScanFailed(f"{directory} cannot be made durable: {exc}") from None
+            self._marking -= live
+            self._completed |= complete
 
     def _complete(
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
@@ -447,12 +449,8 @@ class WorkerRecords:
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
         if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:
             raise RecordConflict(f"no tuple of a {state} record: {completion['evidence']!r}")
-        try:
-            record = self._move(assignment, state, completion=completion, reason=reason)
-        except OSError:
-            self._completing.add(assignment)
-            raise
-        self._completing.discard(assignment)
+        record = self._move(assignment, state, completion=completion, reason=reason)
+        self._completed.add(assignment)
         return record
 
     async def finish(self, assignment: str, completion: Mapping[str, Any]) -> dict[str, Any]:
@@ -649,12 +647,30 @@ class WorkerRecords:
             "body": codec.canonical_dumps(body).decode("utf-8"),
             "acked": False,
         }
+        synced, self._evidence_synced = self._evidence_synced, False
         self._replace(self._evidence_path(identity), record)
+        self._evidence_synced = synced
         return identity
 
     async def log_evidence(self, kind: str, body: Any) -> int:
         """Append an observation, durably before it is sent, and return its id."""
         return await self.serializer.write(lambda: self._log_evidence(kind, body))
+
+    def evidence_owed(self) -> bool:
+        """Whether an entry may be logged and not durable: from a write whose directory sync failed,
+        here or in a process before this one. `settle_evidence` comes before any entry is sent."""
+        return not self._evidence_synced
+
+    def _settle_evidence(self) -> None:
+        if not self._evidence_synced:
+            if os.path.isdir(self._path(EVIDENCE_DIR)):
+                self.fs.fsync_dir(self._path(EVIDENCE_DIR))
+                self.fs.fsync_dir(self.state_dir)
+            self._evidence_synced = True
+
+    async def settle_evidence(self) -> None:
+        """Make every logged entry durable."""
+        await self.serializer.write(self._settle_evidence)
 
     def _ack_evidence(self, identity: int, generation: int | None) -> None:
         self._see_generation(generation)
@@ -812,13 +828,15 @@ class WorkerRecords:
     # ---- the scan -------------------------------------------------------------------------------
 
     def _header(self) -> Header:
-        """A watermark or evidence list that cannot all be read is left empty: the snapshot that
-        meets it fails its scan, and a failed scan's header applies nothing."""
+        """A watermark or evidence list that cannot all be read, or evidence that cannot be made
+        durable, is left empty: the snapshot that meets it fails its scan, and a failed scan's header
+        applies nothing."""
         watermarks: list[Mapping[str, Any]] = []
         evidence: list[Mapping[str, Any]] = []
         with contextlib.suppress(ScanFailed, UnreadableRecord):
             watermarks = self.watermarks()
-        with contextlib.suppress(ScanFailed, UnreadableRecord):
+        with contextlib.suppress(ScanFailed, UnreadableRecord, OSError):
+            self._settle_evidence()
             evidence = self.evidence()
         return Header(self.binding(), watermarks, evidence)
 
@@ -833,6 +851,10 @@ class WorkerRecords:
                 self._source_at(self._path(SOURCES_DIR, match.string))
             assignments = self.assignments()
             self._settle_moves(assignments)
+            try:
+                self._settle_evidence()
+            except OSError as exc:
+                raise ScanFailed(f"the evidence log cannot be made durable: {exc}") from None
             return Snapshot(
                 binding=self.binding(),
                 watermarks=self.watermarks(),

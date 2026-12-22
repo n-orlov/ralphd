@@ -90,8 +90,8 @@ def exit_mark(rig) -> dict:
     return identity["exit"]["mark"]
 
 
-async def hello_evidence(rig, attempt: int) -> list[dict]:
-    """The evidence a new scan's hello carries."""
+async def scanned(rig, attempt: int) -> tuple[str | None, dict]:
+    """Why a new scan failed, if it did, and its hello."""
     sent: list[str] = []
 
     async def bind() -> None:
@@ -104,8 +104,15 @@ async def hello_evidence(rig, attempt: int) -> list[dict]:
         store=rig.records, bind=bind, query=rig.query, run_root=rig.run_root, node="node-a",
         identity="inst-a", clock=FakeClock(),
     )
-    assert (await scanner.hello(attempt, keep)).failed is None
-    return [(entry["kind"], entry["body"]) for entry in codec.decode(sent[0])["evidence"]]
+    failed = (await scanner.hello(attempt, keep)).failed
+    return failed, codec.decode(sent[0])
+
+
+async def hello_evidence(rig, attempt: int) -> list[dict]:
+    """The evidence a new scan's hello carries."""
+    failed, hello = await scanned(rig, attempt)
+    assert failed is None
+    return [(entry["kind"], entry["body"]) for entry in hello["evidence"]]
 
 
 # ---- the exited form -----------------------------------------------------------------------------
@@ -357,20 +364,21 @@ async def test_a_tuple_built_with_no_link_is_sent_after_the_welcome(rig) -> None
 
 
 class FailingRecord(Filesystem):
-    """Fails one step of every write under ``assignments/`` while `failing`."""
+    """Fails one step of every write under `directory` while `failing`."""
 
     failing = True
 
-    def __init__(self, step: str) -> None:
+    def __init__(self, step: str, directory: str = "assignments") -> None:
         self.step = step
+        self.directory = directory
 
     def rename(self, source: str, target: str) -> None:
-        if self.failing and self.step == "rename" and Path(target).parent.name == "assignments":
+        if self.failing and self.step == "rename" and Path(target).parent.name == self.directory:
             raise OSError(errno.EIO, "no rename")
         super().rename(source, target)
 
     def fsync_dir(self, directory: str) -> None:
-        if self.failing and self.step == "fsync_dir" and Path(directory).name == "assignments":
+        if self.failing and self.step == "fsync_dir" and Path(directory).name == self.directory:
             raise OSError(errno.EIO, "no sync")
         super().fsync_dir(directory)
 
@@ -409,6 +417,70 @@ async def test_a_scan_makes_the_record_durable_or_fails(rig) -> None:
         scan.snapshot()
 
     assert not rig.records.completion_owed("a-1")
+
+
+@pytest.mark.parametrize("form", ["finished", "never_started"])
+async def test_a_restart_reports_no_tuple_it_has_not_synced(rig, form: str) -> None:
+    """The tuple's directory sync fails, and goes on failing in the next process, whether that
+    begins before or after the process has synced what it found at its start."""
+    await rig.prepare()
+    if form == "finished":
+        await exited(rig)
+    else:
+        os.makedirs(rig.run_root)
+        says(rig, state="cancelled")
+    fs = FailingRecord("fsync_dir")
+    rig.records.fs = fs
+    assert await rig.ingestor.ingest() is True
+    built = record(rig)["completion"]
+    assert record(rig)["state"] == form and built is not None
+
+    with pytest.raises(OSError, match="no sync"):  # the start itself is refused
+        WorkerRecords(rig.state, fs=fs)
+    rig.restart()
+    rig.records.fs = fs
+
+    failed, hello = await scanned(rig, 1)
+    assert "cannot be made durable" in failed and hello["entries"] == []
+    await linked(rig, attempt=2)
+    assert await rig.ingestor.ingest() is True
+    assert record(rig)["completion"] == built and finished(rig) == []
+
+    fs.failing = False
+    await rig.ingestor.ingest()
+
+    assert [frame["tuple"] for frame in finished(rig)] == [built]
+    failed, hello = await scanned(rig, 3)
+    assert failed is None and [entry["completion"] for entry in hello["entries"]] == [built]
+
+
+@pytest.mark.parametrize("restarts", [False, True], ids=["same_process", "restarted"])
+@pytest.mark.parametrize("step", ["rename", "fsync_dir"])
+async def test_no_missing_precondition_is_reported_before_its_evidence_is_durable(
+    rig, step: str, restarts: bool
+) -> None:
+    await rig.prepare()
+    await linked(rig)
+    await exited(rig)
+    says(rig, state="exited", outcome="succeeded", evidence="child", **no_mark(rig))
+    rig.records.fs = fs = FailingRecord(step, "evidence")
+
+    assert await rig.ingestor.ingest() is True  # to be tried again
+    if restarts:
+        rig.restart()
+        rig.records.fs = fs
+        await linked(rig, attempt=2)
+    assert await rig.ingestor.ingest() is True
+    assert carried(rig) == []
+    failed, hello = await scanned(rig, 3)
+    assert hello["evidence"] == [] and (failed is None) == (step == "rename")
+
+    fs.failing = False
+    await rig.ingestor.ingest()
+
+    body = {"run": "run-1", "epoch": 1, "assignment": "a-1", "case": "mark_missing"}
+    assert carried(rig) == [body] and await hello_evidence(rig, 4) == [(HISTORY_KIND, body)]
+    assert record(rig)["completion"] is None and finished(rig) == []
 
 
 async def test_a_launcher_that_cannot_be_read_is_asked_again_each_interval(rig) -> None:

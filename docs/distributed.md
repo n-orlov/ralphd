@@ -794,7 +794,9 @@ one `history_unavailable` evidence entry, its body the run, epoch, assignment an
 | `mark_other_source` | a mark naming another source |
 | `final_mark_differs` | after the exit, verified lines that are not the exit record's final mark |
 
-The entry is sent as an `evidence` frame on the welcomed link, once per link, and every `hello` carries
+The entry is durable before it is sent: one whose directory sync failed, or that a restarted worker finds,
+is synced first, and until that succeeds no `evidence` frame carries it and a scan fails with no evidence
+in its header. It is sent as an `evidence` frame on the welcomed link, once per link, and every `hello` carries
 it until it is acknowledged. The controller holds the run `history_unavailable`, from the frame or from
 the manifest. A report that names another installation's assignment holds that run `conflicting_copy`,
 one whose run or epoch is not the assignment's holds `execution_mismatch`, and one naming an assignment
@@ -820,7 +822,9 @@ is built, and the report goes out on the live link at once and in every later `h
 
 The tuple is durably in the record before anything reports it, and never changes. A write that failed is
 made again, and until it succeeds no `finished` frame carries the tuple and a scan that meets the record
-makes it durable or fails. It is reported two ways: in the record's entry of every `hello`, and in a
+makes it durable or fails. A restart changes none of this: a tuple a process finds in a record may be one
+whose directory sync failed before it started, so no `hello` or `finished` frame of that process carries it
+until that process has synced the record itself. It is reported two ways: in the record's entry of every `hello`, and in a
 `finished` frame once per welcomed link, each beside the launcher's state, outcome, evidence and mark as
 read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
 frame is sent.

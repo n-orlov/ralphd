@@ -405,6 +405,8 @@ class Session:
         body = {"run": run, "epoch": epoch, "position": position, "case": case}
         # the same position may be given again, by every position query or welcome: one entry for it
         logged = [one["id"] for one in self.store.evidence() if one["kind"] == kind and one["body"] == body]
+        if logged and self.store.evidence_owed():
+            await self.store.settle_evidence()
         found = logged[0] if logged else await self.store.log_evidence(kind, body)
         self._refused.append({"id": found, "kind": kind, "body": body})
 

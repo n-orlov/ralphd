@@ -272,8 +272,11 @@ class Ingestor:
                     print(f"worker: {record['assignment']} is not ingested: {exc}", file=sys.stderr, flush=True)
                     again = True
         try:
+            if self.store.evidence_owed():
+                await self.store.settle_evidence()
             reports = self._reports()
-        except (ScanFailed, UnreadableRecord):
+        except (OSError, ScanFailed, UnreadableRecord) as exc:
+            print(f"worker: no evidence is sent: {exc}", file=sys.stderr, flush=True)
             return True
         for entry in reports:
             await self.report(entry)
