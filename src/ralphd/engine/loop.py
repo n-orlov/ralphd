@@ -680,6 +680,10 @@ class LoopSupervisor:
         # kept past the dispatch so its contract ladder can seed a re-ask's
         # fresh probe attempt from it (A.2.1).
         self._review_probe_last: tuple[str, bool] | None = None
+        # PRD v0.43 A.2.1: what `_review_contract_ladder_core` settled as the
+        # accepted findings (None: the sidecar as it stands; bytes by file
+        # name; a reason string: none can be trusted).
+        self._review_ladder_accepted: dict[str, bytes] | str | None = None
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -16163,7 +16167,7 @@ class LoopSupervisor:
         and are never subject to the rule.
         """
         findings_list, errors = self._review_findings_channel_raw(
-            accepted=accepted and not mid_run)
+            accepted=accepted)
         if (not mid_run and findings_list
                 and self._is_confirmation_review()):
             listed_ids = self._confirmation_review_listed_cure_task_ids()
@@ -16189,13 +16193,16 @@ class LoopSupervisor:
         downgrade (task 006): the sidecar read, the petition-confirmed
         downgrade and the engine-appended findings, exactly as documented
         on that method."""
-        path = self.run.findings_json_file
+        path: Path | None = self.run.findings_json_file
         if accepted:
             # PRD v0.43 A.2.1: the findings a cure is derived from are the
-            # accepted review's own, as the engine recorded them.
-            base = self._accepted_review_channel_dir()
-            if base is not None:
-                path = base / "findings.json"
+            # accepted review's own, as the engine recorded them -- and when
+            # the engine holds no copy matching its record, there are none
+            # to derive a cure from: a contract error, never the sidecar.
+            held, refused = self._accepted_review_channel()
+            if refused is not None:
+                return None, [f"findings: {refused}"]
+            path = held.get("findings.json")
         # Task 024 (requirement E.3, #116 section 2): the engine-forced
         # blocking finding for a criteria-tamper marker is derived BEFORE
         # the no-channel early return below, because an absent channel
@@ -16210,7 +16217,7 @@ class LoopSupervisor:
             self.run.read_tasks().get("tasks", []))
         if flagged:
             self._record_flagged_criteria_findings(flagged)
-        if not path.exists():
+        if path is None or not path.exists():
             return (flagged, []) if flagged else (None, [])
         try:
             findings_list = findings.read_findings_json(path)
@@ -16629,17 +16636,33 @@ class LoopSupervisor:
         return verified, payload, contract_errors
 
     async def _review_contract_ladder(
-        self, result: IterationResult | None, mid_run: bool = False
+        self, result: IterationResult | None, mid_run: bool = False, *,
+        petition_only: bool | None = None,
     ) -> IterationResult | None:
         """The review contract ladder (`_review_contract_ladder_core`), then
         -- for a finding-producing review that was not cut short (never the
-        mid-run petition adjudication, which derives no cure) -- the engine's
-        own record of the findings that review was accepted with
-        (`_record_accepted_review_findings`)."""
+        mid-run petition adjudication, `petition_only`, which derives no
+        cure; when not said, a `mid_run` ladder is taken to be one) -- the
+        engine's own record of the findings that review was accepted with
+        (`_record_accepted_review_findings`): the original reply's files as
+        the ladder snapshotted them when the engine acts on the original
+        reply, the answering re-ask's when it acts on a repaired one, and
+        none at all when the files that re-ask started from could not be
+        put back (its findings may then be a discarded reply's)."""
+        if petition_only is None:
+            petition_only = mid_run
+        self._review_ladder_accepted = None
         out = await self._review_contract_ladder_core(result, mid_run)
-        if (not mid_run and out is not None
+        if (not petition_only and out is not None
                 and not self._review_interrupted(out)):
-            self._record_accepted_review_findings()
+            accepted = self._review_ladder_accepted
+            if accepted is None:
+                self._record_accepted_review_findings()
+            elif isinstance(accepted, str):
+                self._record_accepted_review_findings(unavailable=accepted)
+            else:
+                self._record_accepted_review_findings(accepted)
+        self._review_ladder_accepted = None
         return out
 
     async def _review_contract_ladder_core(
@@ -16996,7 +17019,17 @@ class LoopSupervisor:
         # ladder -- which acts on the original reply -- ends on them too.
         origin_channel = self.REVIEW_REASK_ORIGIN_DIRNAME
         self._snapshot_review_channel(origin_channel)
+        # PRD v0.43 A.2.1: the original reply's files are also kept in
+        # memory, so the accepted record an exhausted ladder ends on is
+        # theirs whether or not any put-back of the sidecar succeeds.
+        try:
+            origin_bytes: dict[str, bytes] | str = (
+                self._read_review_channel_bytes())
+        except OSError as exc:
+            origin_bytes = ("the original review reply's findings files could "
+                            f"not be read: {exc}")
         answered_by_reask = [False]
+        last_restore_ok = [True]
 
         def reask_probe_section() -> str:
             if origin is None:
@@ -17015,7 +17048,8 @@ class LoopSupervisor:
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            self._restore_review_channel(origin_channel, keep=True)
+            last_restore_ok[0] = self._restore_review_channel(
+                origin_channel, keep=True)
             raw, _usage = asyncio.run_coroutine_threadsafe(
                 self._ask_contract_fix("review", prior_errors or [],
                                        final_text=result.final_text,
@@ -17039,11 +17073,17 @@ class LoopSupervisor:
         if enforcement.ok and answered_by_reask[0]:
             # A repaired ladder acts on the answering re-ask's reply, which
             # started from the original's files and wrote over them as it
-            # chose: keep them.
+            # chose: keep them -- unless they could not be put back before
+            # it ran, when what the sidecar holds may be a discarded reply's.
             shutil.rmtree(self.run.artifacts_dir / origin_channel,
                           ignore_errors=True)
+            self._review_ladder_accepted = (
+                None if last_restore_ok[0] else
+                "the review findings files could not be put back before the "
+                "re-ask whose reply was accepted ran")
         else:
             self._restore_review_channel(origin_channel)
+            self._review_ladder_accepted = origin_bytes
         if origin is not None and not origin[1]:
             # The accepted attempt is the one whose reply the engine acts on:
             # the answering re-ask's on a repaired ladder, the original's on
@@ -17491,6 +17531,10 @@ class LoopSupervisor:
         findings or positions a later cure reads. A hold already on disk is
         one a killed episode left: it is released first, never overwritten."""
         self._release_review_channel()
+        if self._review_channel_untouched_by_this_engine():
+            # An older engine's run directory: the files as they stand,
+            # before anything this dispatch writes, become the record.
+            self._record_accepted_review_findings()
         self._snapshot_review_channel(self.REVIEW_CHANNEL_HOLD_DIRNAME)
 
     def _snapshot_review_channel(self, dirname: str) -> None:
@@ -17525,7 +17569,7 @@ class LoopSupervisor:
         self._restore_review_channel(self.REVIEW_CHANNEL_HOLD_DIRNAME)
 
     def _restore_review_channel(self, dirname: str, *,
-                                keep: bool = False) -> None:
+                                keep: bool = False) -> bool:
         """Put the review findings files `_snapshot_review_channel(dirname)`
         copied back -- a file that did not exist then is removed -- and drop
         the snapshot unless `keep`. No snapshot on disk (or one whose
@@ -17537,7 +17581,7 @@ class LoopSupervisor:
         except (OSError, ValueError, AttributeError):
             if hold.is_dir():
                 shutil.rmtree(hold, ignore_errors=True)
-            return
+            return True
         # Byte for byte: the files are evidence, not text this restore may
         # decode -- a byte that is not UTF-8 in either one must not stop the
         # other being put back, nor the re-ask that waits on it. Each file
@@ -17556,58 +17600,164 @@ class LoopSupervisor:
                 restored = False
         if restored and not keep:
             shutil.rmtree(hold, ignore_errors=True)
+        return restored
 
     # PRD v0.43 A.2.1: the findings files of the review whose verdict the
     # engine acts on, kept by the engine in a directory of its own
-    # (`_record_accepted_review_findings`). Every finding-derived cure reads
-    # its findings and their original positions from here
-    # (`_review_findings(accepted=True)`), never from the shared sidecar a
-    # petition-only reply, a discarded re-ask or a runner still unwinding
-    # after a cancel may write -- so what a cure sees does not depend on any
-    # restore of that sidecar having happened, or succeeded.
+    # (`_record_accepted_review_findings`): a manifest naming each file's
+    # SHA-256, written first, then a copy of each file. Every
+    # finding-derived cure reads its findings and their original positions
+    # through `_accepted_review_channel`, which hands out only bytes matching
+    # those digests -- never the shared sidecar a petition-only reply, a
+    # discarded re-ask or a runner still unwinding after a cancel may have
+    # written over them -- so what a cure sees does not depend on any
+    # restore of that sidecar having happened, or succeeded, nor on the copy
+    # having been written: with no matching bytes it derives no cure.
     REVIEW_ACCEPTED_DIRNAME = "review-accepted"
 
-    def _record_accepted_review_findings(self) -> None:
-        """Copy the review findings files as they stand to
-        `<artifacts>/review-accepted/` (replacing the earlier record), the
-        manifest -- which files existed -- written last. Called when a
+    def _read_review_channel_bytes(self) -> dict[str, bytes]:
+        """The review findings files as they stand, byte for byte (a file
+        that does not exist is left out). Raises `OSError`."""
+        out: dict[str, bytes] = {}
+        for name, path in self._review_channel_hold_files().items():
+            try:
+                out[name] = path.read_bytes()
+            except FileNotFoundError:
+                continue
+        return out
+
+    def _record_accepted_review_findings(
+            self, source: dict[str, bytes] | None = None, *,
+            unavailable: str | None = None) -> None:
+        """Make `source` (the findings files as the live sidecar holds them
+        when `None`) the accepted review's findings in
+        `<artifacts>/review-accepted/`: the manifest (`held.json`, each
+        file's SHA-256) first, then a copy of each file (a copy that cannot
+        be written is not needed while the sidecar still holds the same
+        bytes, and a sidecar that no longer does is refused). Called when a
         finding-producing review's reply is settled (its dispatch returned,
         and again when its contract ladder ended), never for a petition-only
-        dispatch. The earlier record is dropped first, so a copy that cannot
-        be completed leaves no record -- and readers fall back to the live
-        files -- rather than a stale one."""
+        dispatch. `unavailable` (or a sidecar that cannot be read, or a
+        manifest that cannot be written) records -- by the manifest saying
+        so, or by its absence -- that the engine holds no trustworthy copy of
+        the accepted findings: readers then derive no finding-derived cure at
+        all, rather than read the sidecar."""
+        if unavailable is None and source is None:
+            try:
+                source = self._read_review_channel_bytes()
+            except OSError as exc:
+                unavailable = ("the review findings files could not be read: "
+                               f"{exc}")
+        base = self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
+        manifest: dict = (
+            {"unavailable": unavailable} if unavailable is not None else
+            {"files": {name: hashlib.sha256(data).hexdigest()
+                       for name, data in (source or {}).items()}})
+        try:
+            shutil.rmtree(base, ignore_errors=True)
+            base.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(base / self.REVIEW_CHANNEL_HOLD_MANIFEST,
+                              manifest, any_depth=True)
+        except OSError as exc:
+            shutil.rmtree(base, ignore_errors=True)
+            unavailable = unavailable or (
+                f"the record of the accepted findings could not be written: {exc}")
+        if unavailable is not None:
+            self.run.emit("review.accepted_findings_unavailable",
+                          approach=self._approach, reason=unavailable)
+            return
+        try:
+            for name, data in (source or {}).items():
+                tmp = base / (name + ".tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, base / name)
+        except OSError:
+            pass
+
+    def _accepted_review_channel(self) -> tuple[dict[str, Path], str | None]:
+        """The accepted review's findings files, as `(paths, None)` -- each
+        file the manifest names, at a path whose bytes match its recorded
+        digest (the engine's copy, else the sidecar while it still holds the
+        same bytes) -- or `({}, reason)` when no such bytes exist: the
+        manifest says none could be taken, it is missing or unreadable, or
+        every copy of a file has changed since. The one exception is a run
+        directory no review dispatch of this engine has touched (no manifest
+        and no `review-probes/`, which every such dispatch creates; a
+        petition-only one records a manifest first, `_hold_review_channel`):
+        one an older engine wrote, whose sidecar is still what its last
+        review wrote, and is read as it stands."""
+        base = self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
+        live = self._review_channel_hold_files()
+        manifest_path = base / self.REVIEW_CHANNEL_HOLD_MANIFEST
+        if self._review_channel_untouched_by_this_engine():
+            return {name: path for name, path in live.items()
+                    if path.is_file()}, None
+        try:
+            record = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
+            record = None
+        if not isinstance(record, dict):
+            return {}, ("the engine holds no record of the accepted review's "
+                        "findings, so no cure is derived from them")
+        if "unavailable" in record:
+            return {}, ("the engine holds no trustworthy copy of the accepted "
+                        f"review's findings ({record.get('unavailable')}), so "
+                        "no cure is derived from them")
+        digests = record.get("files")
+        if not isinstance(digests, dict):
+            return {}, ("the record of the accepted review's findings is "
+                        "malformed, so no cure is derived from them")
+        paths: dict[str, Path] = {}
+        for name, digest in digests.items():
+            if name not in live:
+                continue
+            for candidate in (base / name, live[name]):
+                try:
+                    data = candidate.read_bytes()
+                except OSError:
+                    continue
+                if hashlib.sha256(data).hexdigest() == digest:
+                    paths[name] = candidate
+                    break
+            else:
+                return {}, (f"the accepted review's {name} no longer matches "
+                            "the engine's record of it, so no cure is derived "
+                            "from it")
+        return paths, None
+
+    def _review_channel_untouched_by_this_engine(self) -> bool:
+        """Whether no review dispatch of this engine has written the review
+        findings files since they were last cleared: the record's manifest
+        says they were cleared (`_clear_accepted_review_findings`) and no
+        review has been accepted since, or there is no manifest and no
+        `review-probes/` either (which every review dispatch of this engine
+        creates) -- a run directory an older engine wrote, or one no review
+        has run in yet. A missing manifest beside `review-probes/` is a
+        record that could not be written, never this."""
+        manifest = (self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
+                    / self.REVIEW_CHANNEL_HOLD_MANIFEST)
+        if manifest.exists():
+            try:
+                record = json.loads(manifest.read_text())
+            except (OSError, ValueError):
+                return False
+            return isinstance(record, dict) and record.get("cleared") is True
+        return not (self.run.artifacts_dir
+                    / state.REVIEW_PROBES_DIRNAME).exists()
+
+    def _clear_accepted_review_findings(self) -> None:
+        """The accepted review's findings are gone with the review channel
+        (`_clear_review_channel_files`): record that they were cleared, so
+        the next review (or petition-only hold) records afresh. A manifest
+        that cannot be written leaves none, which readers refuse."""
         base = self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
         try:
             shutil.rmtree(base, ignore_errors=True)
             base.mkdir(parents=True, exist_ok=True)
-            held: list[str] = []
-            for name, path in self._review_channel_hold_files().items():
-                if path.is_file():
-                    tmp = base / (name + ".tmp")
-                    shutil.copyfile(path, tmp)
-                    os.replace(tmp, base / name)
-                    held.append(name)
             atomic_write_json(base / self.REVIEW_CHANNEL_HOLD_MANIFEST,
-                              {"held": held}, any_depth=True)
+                              {"cleared": True}, any_depth=True)
         except OSError:
             shutil.rmtree(base, ignore_errors=True)
-
-    def _accepted_review_channel_dir(self) -> Path | None:
-        """The directory of the accepted review's findings files, or `None`
-        when the engine holds no complete record of one (a run directory that
-        predates it, or a record that could not be written)."""
-        base = self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME
-        try:
-            held = json.loads(
-                (base / self.REVIEW_CHANNEL_HOLD_MANIFEST).read_text()
-            ).get("held")
-        except (OSError, ValueError, AttributeError):
-            return None
-        return base if isinstance(held, list) else None
-
-    def _clear_accepted_review_findings(self) -> None:
-        shutil.rmtree(self.run.artifacts_dir / self.REVIEW_ACCEPTED_DIRNAME,
-                      ignore_errors=True)
 
     def _record_review_probe_latest(self, attempt: str | None) -> None:
         """Persist `attempt` as the accepted review-probe attempt."""
@@ -18330,11 +18480,10 @@ class LoopSupervisor:
         else:
             findings_list, _errors = self._review_findings_channel(
                 accepted=True)
-            md_path = self.run.findings_file
-            accepted_dir = self._accepted_review_channel_dir()
-            if accepted_dir is not None:
-                md_path = accepted_dir / "findings.md"
-        md_text = md_path.read_text() if md_path.exists() else ""
+            held, _refused = self._accepted_review_channel()
+            md_path = held.get("findings.md")
+        md_text = (md_path.read_text(errors="replace")
+                   if md_path is not None and md_path.exists() else "")
         if not md_text:
             md_text = f"# Phase {pid} {judge} (round {round_})\n\n" + (
                 "\n".join(
@@ -20363,7 +20512,8 @@ class LoopSupervisor:
         # PRD v0.43 A.2.1: a review's cure is built from the findings that
         # review was accepted with, as the engine recorded them -- never
         # from the shared sidecar a petition-only reply may have written.
-        findings_list = self._review_findings(accepted=not mid_run) or []
+        findings_list = self._review_findings(
+            mid_run=mid_run, accepted=True) or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         cured = self._unwaived(blocking)
         inserted = state.insert_cure_tasks(
@@ -25405,7 +25555,8 @@ class LoopSupervisor:
             self._petition_adjudication_seen |= obligations_now
             if result is None:
                 return True
-            result = await self._review_contract_ladder(result, mid_run=True)
+            result = await self._review_contract_ladder(
+                result, mid_run=True, petition_only=True)
             self._review_verdict(result, mid_run=True)
             return True
         finally:
@@ -25680,14 +25831,19 @@ class LoopSupervisor:
             result = await self.run_iteration(
                 "review", extra=self._mid_plan_review_extra(validated_tasks),
                 tier=state.run_level_verify_tier())
+            if result is not None and not self._review_interrupted(result):
+                self._record_accepted_review_findings()
         finally:
             self._review_probe_dispatch = False
             self._review_probe_attempt = None
         if result is None:
             return
-        result = await self._review_contract_ladder(result, mid_run=True)
+        # PRD v0.43 A.2.1: the mid-plan review produces findings, so its
+        # cures are built from its accepted record like any other review's.
+        result = await self._review_contract_ladder(
+            result, mid_run=True, petition_only=False)
         self._review_verdict(result, mid_run=True)
-        findings_list = self._review_findings(mid_run=True) or []
+        findings_list = self._review_findings(mid_run=True, accepted=True) or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         if not blocking:
             return
