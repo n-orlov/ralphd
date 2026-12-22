@@ -3,13 +3,15 @@
 One process composes node-a's records, session, ingestion and commands, a launcher on a temporary
 run root and a controller, each through the tap's seams. The launcher's spawn starts a fake engine
 in this process, and the two ends' frames pass through two lists the test empties, on fake clocks.
-The run goes from its submission through a note to its verdict.
+The run goes from its submission through a note, an abort or an engine's death to its verdict, and
+the oracles judge it, also with the guard disabled that kept them satisfied.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import signal
 from collections import deque
 from types import SimpleNamespace
 
@@ -21,7 +23,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import links
 from ralphd.dist.launcher.launcher import EFFECTS_DIR, STATE_DIR, Launcher
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker.commands import REPLY_PAUSE, Commands
@@ -54,6 +56,7 @@ class Cluster:
         self.to_worker: deque[str] = deque()
         self.to_controller: deque[str] = deque()
         self.engines: dict[str, FakeEngine] = {}
+        self.killed: dict[str, int] = {}  # assignment -> the signal its engine died of
         for actor in (tapped.CONTROLLER, WORKER, LAUNCHER):
             self.tap.started(actor)
 
@@ -100,7 +103,13 @@ class Cluster:
         )
         assert engine.start()
         self.engines[engine.assignment] = engine
-        return SimpleNamespace(pid=os.getpid(), poll=lambda: 0 if engine.done else None)
+        return SimpleNamespace(
+            pid=os.getpid(), poll=lambda: -self.killed.get(engine.assignment, 0) if engine.done else None
+        )
+
+    def kill(self, assignment: str, number: int = signal.SIGKILL) -> None:
+        self.killed[assignment] = number
+        self.engines[assignment].kill()
 
     async def _request(self, message):
         return self.launcher.handle(message)
@@ -188,16 +197,20 @@ def cluster(tmp_path):
     one.close()
 
 
-async def run_to_its_verdict(cluster: Cluster) -> str:
+async def run_live(cluster: Cluster) -> str:
     await cluster.controlling.submit("run-1")
     await cluster.connect()
     cluster.controller.clock.advance(INTERVAL)  # nothing acknowledged yet: the assignment goes again
     await cluster.pump()
     assert await cluster.launches.start_pending()
     [assignment] = cluster.engines
-    engine = cluster.engines[assignment]
     await cluster.ingest()
+    return assignment
 
+
+async def run_to_its_verdict(cluster: Cluster) -> str:
+    assignment = await run_live(cluster)
+    engine = cluster.engines[assignment]
     request = asyncio.create_task(cluster.controlling.admin.handle(codec.canonical_dumps(
         {"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}}
     )))
@@ -250,11 +263,92 @@ async def test_every_seam_writes_and_the_oracles_pass_the_real_run(cluster) -> N
 
     durable = observed.read_durable(cluster.observer, [cluster.run_root])
     assert durable.catalogue.verdicts["run-1", 1]["outcome"] == "succeeded"
-    assert durable.marks["run-1", 1] == 1 and durable.launched[assignment]["state"] == "exited"
+    assert durable.marks["run-1", 1]["count"] == 1 and durable.launched[assignment]["state"] == "exited"
     assert j1_one_launch(durable, records) == []
     assert j2_one_stream(durable) == []
     assert j3_commands_once(durable, records) == []
     assert j4_epochs([durable.catalogue], records) == []
+
+
+def judged(cluster: Cluster) -> tuple[observed.Durable, dict[str, list[str]]]:
+    durable, records = observed.read_durable(cluster.observer, [cluster.run_root]), cluster.tap.records
+    return durable, {
+        "J1": j1_one_launch(durable, records),
+        "J2": j2_one_stream(durable),
+        "J3": j3_commands_once(durable, records),
+        "J4": j4_epochs([durable.catalogue], records),
+    }
+
+
+def violated(found: dict[str, list[str]]) -> set[str]:
+    return {name for name, problems in found.items() if problems}
+
+
+@pytest.mark.parametrize("disabled", [(), ("final_mark_equals_source",)], ids=["intact", "disabled"])
+async def test_a_verdict_over_an_uncertain_tail_violates_j2_alone(cluster, disabled) -> None:
+    assignment = await run_live(cluster)
+    engine = cluster.engines[assignment]
+    while engine.step():
+        pass
+    await cluster.ingest()
+    with open(engine_records.source_path(cluster.run_root / "run-1", 1), "ab") as source:
+        source.write(b'{"n":9')  # the line it was writing as it died
+    cluster.kill(assignment)
+    with seam.disabled(*disabled):
+        await cluster.ingest()
+    durable, found = judged(cluster)
+    if disabled:
+        assert durable.catalogue.verdicts["run-1", 1]["outcome"] == "failed"
+        assert violated(found) == {"J2"} and "uncertain tail" in found["J2"][0], found
+    else:
+        assert (durable.catalogue.verdicts, durable.catalogue.holds) == ({}, {"run-1": ("history_unavailable",)})
+        assert violated(found) == set(), found
+
+
+ABORT_GUARDS = {
+    "intact": ((), "stopped", set()),
+    "signal_proves_abort": (("signal_proves_abort",), "already_exited", {"J3"}),
+    "retry_keeps_command_id": (("retry_keeps_command_id",), "already_exited", {"J3"}),
+    "answer_from_evidence": (("answer_from_evidence",), "stopped", {"J3"}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ABORT_GUARDS))
+async def test_the_answer_of_a_real_abort_is_judged_by_what_became_of_its_engine(cluster, monkeypatch, case) -> None:
+    """The reply to the abort's first `stop` is lost, and the engine dies of its signal."""
+    disabled, answer, expected = ABORT_GUARDS[case]
+    assignment = await run_live(cluster)
+    signals: list[int] = []
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
+    handle, lost = cluster.launcher.handle, []
+
+    def losing(request):
+        reply = handle(request)
+        if request["verb"] == "stop" and not lost:
+            lost.append(request)
+            raise EOFError("the launcher ended the connection")
+        return reply
+
+    cluster.launcher.handle = losing
+    with seam.disabled(*disabled):
+        request = asyncio.create_task(cluster.controlling.admin.handle(codec.canonical_dumps(
+            {"verb": "abort", "id": "c-1", "run": "run-1"}
+        )))
+        await turns()
+        await cluster.pump()
+        assert signals == [signal.SIGTERM]
+        if case == "answer_from_evidence":  # it answers while the engine still runs
+            cluster.pauses.advance(REPLY_PAUSE)
+            await cluster.pump()
+        found = [judged(cluster)[1]]
+        cluster.kill(assignment, signal.SIGTERM)
+        for _ in range(3):
+            cluster.pauses.advance(REPLY_PAUSE)
+            await cluster.pump()
+        assert (await request)["answer"] == answer
+        await cluster.ingest()
+        found.append(judged(cluster)[1])
+    assert set().union(*map(violated, found)) == expected, found
 
 
 async def test_an_answer_with_no_begin_is_written_as_refused_admission(cluster) -> None:
@@ -264,6 +358,50 @@ async def test_an_answer_with_no_begin_is_written_as_refused_admission(cluster) 
     await cluster.records.answer_command("c-9", binding, reply)  # the same answer, written again
     found = [one for one in cluster.tap.records if one["event"] == "admission"]
     assert [(one["admitted"], one["answer"], one["state"]) for one in found] == [(False, "superseded", None)]
+
+
+async def test_a_refused_admission_whose_write_failed_answered_nothing(tmp_path) -> None:
+    async def failing(*args) -> None:
+        raise OSError("the disk is full")
+
+    store = SimpleNamespace(
+        begin_command=failing, answer_command=failing, command=lambda command: None,
+        assignment=lambda assignment: None, assignments=list,
+    )
+    tap = Tap(clock=FakeClock(), snapshot=dict)
+    tap.store(WORKER, store)
+    binding = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+    with pytest.raises(OSError):
+        await store.answer_command("c-9", binding, {"answer": "superseded", "result": None, "source": "log"})
+    assert tap.records == ()
+    with pytest.raises(OSError):
+        await store.begin_command("c-9", binding)
+    assert [(one["admitted"], one["failed"]) for one in tap.records] == [(True, False), (True, True)]
+
+
+async def test_another_installations_copy_never_stands_for_the_assignments_own_records(cluster, tmp_path) -> None:
+    assignment = await run_to_its_verdict(cluster)
+    alone = observed.read_durable(cluster.observer, [cluster.run_root])
+    other = tmp_path / "other"
+    other.mkdir()
+    write_record(engine_records.run_root_marker_path(other), {"identity": "inst-b"})
+    launcher = Launcher(
+        run_root=other, engine_command=["engine"], launch_timeout=30, clock=FakeClock(),
+        spawn=cluster.tap.spawn("launcher:node-b", cluster._spawn),
+    )
+    launcher.open()
+    cluster.tap.copy_injected("launcher:node-b", assignment)
+    launcher.handle({
+        "verb": "start", "run": "run-1", "assignment": assignment, "epoch": 1,
+        "payload": alone.catalogue.assignments[assignment]["payload"].decode(),
+    })
+    launcher.close()
+    both = observed.read_durable(cluster.observer, [cluster.run_root, other])
+    assert set(both.engines) == {(str(cluster.run_root), "run-1"), (str(other), "run-1")}
+    assert (both.marks, both.sources, both.launched, both.effects) == (
+        alone.marks, alone.sources, alone.launched, alone.effects
+    )
+    assert j1_one_launch(both, cluster.tap.records) == [] and j2_one_stream(both) == []
 
 
 async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(cluster) -> None:

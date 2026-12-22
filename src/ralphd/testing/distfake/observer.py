@@ -2,9 +2,12 @@
 
 `Observer` holds the catalogue's read-only connection, which the tap reopens after each controller
 death (`ralphd.testing.distfake.tap`). `read_durable` gathers one look at everything durable: the
-catalogue through that connection, and under each run root the fake engines' oracle files and marks
-and the launcher's state and effect records. Nothing here reads a worker's records, its buffer or
+catalogue through that connection, and under each run root the fake engines' oracle files, sources and
+marks and the launcher's state and effect records. Nothing here reads a worker's records, its buffer or
 anything in memory.
+
+An assignment has one installation. What another installation's run root holds of it (a copy a test
+injected there) is kept among `Durable.engines` alone, so it never stands for the assignment's own.
 """
 
 from __future__ import annotations
@@ -50,10 +53,15 @@ class Durable:
     catalogue: Catalogue
     # (run root, run) -> the run's oracle records, oldest first
     engines: Mapping[tuple[str, str], tuple[Mapping[str, Any], ...]] = field(default_factory=dict)
-    marks: Mapping[tuple[str, int], int] = field(default_factory=dict)  # (run, epoch) -> durable events
+    installations: Mapping[str, str] = field(default_factory=dict)  # run root -> its marker's identity
+    # (run, epoch) -> the engine's mark: device, inode, length and count of the durable part, chain
+    marks: Mapping[tuple[str, int], Mapping[str, Any]] = field(default_factory=dict)
+    # (run, epoch) -> the source as it is: device, inode, length
+    sources: Mapping[tuple[str, int], Mapping[str, Any]] = field(default_factory=dict)
     # (assignment, command id) -> the launcher's effect record
     effects: Mapping[tuple[str, str], Mapping[str, Any]] = field(default_factory=dict)
-    launched: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # assignment -> state record
+    # assignment -> the launcher's state record; an unconfirmed one is no state
+    launched: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 class Observer:
@@ -163,33 +171,56 @@ def _record(path: str) -> dict[str, Any] | None:
         return None
 
 
+def _source(path: str) -> dict[str, Any] | None:
+    try:
+        found = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return {"device": str(found.st_dev), "inode": str(found.st_ino), "length": found.st_size}
+
+
 def read_durable(observer: Observer, run_roots: Iterable[str | os.PathLike[str]]) -> Durable:
     catalogue = observer.catalogue()
-    engines: dict[tuple[str, str], tuple[Mapping[str, Any], ...]] = {}
-    marks: dict[tuple[str, int], int] = {}
-    effects: dict[tuple[str, str], Mapping[str, Any]] = {}
-    launched: dict[str, Mapping[str, Any]] = {}
+    of_epoch = {(row["run"], row["epoch"]): row["installation"] for row in catalogue.assignments.values()}
+    found = Durable(catalogue, engines={}, installations={}, marks={}, sources={}, effects={}, launched={})
     for root in map(os.fspath, run_roots):
+        marker = _record(engine_records.run_root_marker_path(root))
+        identity = None if marker is None else marker.get("identity")
+        if identity is not None:
+            found.installations[root] = identity
+
+        def own(installation: str | None, identity: str | None = identity) -> bool:
+            return installation is None or installation == identity  # none: the catalogue has no such one
+
         for run in _entries(root):
             run_dir = os.path.join(root, run)
             if run.startswith(".") or not os.path.isdir(run_dir):
                 continue
             records = tuple(read_oracle(run_dir))
             if records:
-                engines[root, run] = records
+                found.engines[root, run] = records
             for epoch in {one["epoch"] for one in records}:
-                mark = _record(engine_records.mark_path(run_dir, epoch))
-                if mark is not None:
-                    marks[run, epoch] = mark["count"]
+                if not own(of_epoch.get((run, epoch))):
+                    continue
+                for held, one in (
+                    (found.marks, _record(engine_records.mark_path(run_dir, epoch))),
+                    (found.sources, _source(engine_records.source_path(run_dir, epoch))),
+                ):
+                    if one is not None:
+                        held[run, epoch] = one
         states = os.path.join(root, LAUNCHER_STATE_DIR)
-        for name in _entries(states):
-            state = _record(os.path.join(states, name))
-            if state is not None:
-                launched[state["assignment"]] = state
         acted = os.path.join(root, LAUNCHER_EFFECTS_DIR)
-        for assignment_dir in _entries(acted):
-            for name in _entries(os.path.join(acted, assignment_dir)):
-                effect = _record(os.path.join(acted, assignment_dir, name))
-                if effect is not None:
-                    effects[effect["assignment"], effect["command"]] = effect
-    return Durable(catalogue, engines, marks, effects, launched)
+        kept = [(states, name) for name in _entries(states)]
+        kept += [(os.path.join(acted, one), name) for one in _entries(acted) for name in _entries(os.path.join(acted, one))]
+        for directory, name in kept:
+            record = _record(os.path.join(directory, name))
+            if record is None:
+                continue
+            assignment = record["assignment"]
+            if not own(catalogue.assignments.get(assignment, {}).get("installation")):
+                continue
+            if directory != states:
+                found.effects[assignment, record["command"]] = record
+            elif record["confirmed"]:
+                found.launched[assignment] = record
+    return found

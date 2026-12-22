@@ -9,8 +9,12 @@ answered.
   without authority received since the worker started; no new authority under a hold or the stop.
   An engine spawned for an injected copy of an assignment is counted apart.
 * `j2_one_stream`: the committed history is a prefix of the engine's durable events, within its
-  mark, and all of them at a verdict.
-* `j3_commands_once`: one answer per command id, admitted and applied only where it may be.
+  mark, and all of them at a verdict, over a source that ends at its mark: nothing settles over an
+  uncertain tail.
+* `j3_commands_once`: one binding, one answer and one effect per command id, admitted and applied only
+  where it may be, and each answer the one P.12 gives for what the records show.
+
+Look after every transition: what was wrong for a moment may read as right later.
 * `j4_epochs` (`Epochs`, look by look): epochs in order, each after a resumable verdict, and what
   was once issued or bound never changes.
 """
@@ -31,11 +35,15 @@ RESUMABLE = ("failed", "aborted")
 ABORT = "abort"
 # P.12: what an abort may be answered with, and what a note or another command may
 ABORT_ANSWERS = ("cancelled", "stopped", "already_exited", "superseded", "indeterminate")
-COMMAND_ANSWERS = ("ok", "refused", "engine_gone", "indeterminate", "superseded", "already_exited")
+COMMAND_ANSWERS = ("ok", "refused", "engine_gone", "indeterminate", "superseded")
 # the answers that say the command was never applied
-NEGATIVE = ("superseded", "engine_gone", "already_exited")
-# the effect an abort's own record must show for its answer
-EFFECT_OF = {"cancelled": "cancelled", "stopped": "signalled"}
+NEGATIVE = ("superseded", "engine_gone", "already_exited", "refused")
+# those of an abort that say its own id ended the assignment
+ENDED_IT = ("cancelled", "stopped")
+# the effects of an id that acted, or may have: an assignment has one such id
+ACTING = ("begin", "cancelled", "signalled", "uncertain")
+UNCERTAIN = ("begin", "uncertain")  # a `begin` alone is read as uncertain
+ENDED = ("exited", "cancelled", "refused")  # the launcher states that settle an assignment
 
 
 def _own(tap: Records) -> Iterable[Mapping[str, Any]]:
@@ -102,14 +110,43 @@ def _on_the_lock(run: str, records: Sequence[Mapping[str, Any]]) -> list[str]:
 # ---- J2 one stream ------------------------------------------------------------------------------------
 
 
+def _own_engines(durable: Durable) -> Iterable[Mapping[str, Any]]:
+    """Every record of an engine under the run root of its assignment's own installation."""
+    for (root, _), records in durable.engines.items():
+        identity = durable.installations.get(root)
+        for one in records:
+            assigned = durable.catalogue.assignments.get(one["assignment"])
+            if identity is None or assigned is None or assigned["installation"] == identity:
+                yield one
+
+
 def _produced(durable: Durable) -> dict[tuple[str, int], dict[int, str]]:
     """Each (run, epoch)'s events as its engine wrote them, by seq."""
+    runs = {assignment: row["run"] for assignment, row in durable.catalogue.assignments.items()}
     found: defaultdict[tuple[str, int], dict[int, str]] = defaultdict(dict)
-    for (_, run), records in durable.engines.items():
-        for one in records:
-            if one["record"] == "event":
-                found[run, one["epoch"]][one["seq"]] = codec.canonical_dumps(one["content"]).decode()
+    for one in _own_engines(durable):
+        if one["record"] == "event" and one["assignment"] in runs:
+            found[runs[one["assignment"]], one["epoch"]][one["seq"]] = codec.canonical_dumps(one["content"]).decode()
     return found
+
+
+def _tail(durable: Durable, key: tuple[str, int], assignment: str) -> str | None:
+    """Why the end of a settled epoch's source is uncertain, ``None`` when its mark covers it all.
+
+    A source shorter than its mark lost what was committed before, and says nothing of a tail.
+    """
+    if not any(one["record"] == "lock" and one["assignment"] == assignment for one in _own_engines(durable)):
+        return None  # no engine ran, so there is no source to end
+    source, mark = durable.sources.get(key), durable.marks.get(key)
+    if source is None:
+        return "has no source"
+    if mark is None:
+        return "has a source with no mark"
+    if (mark["device"], mark["inode"]) != (source["device"], source["inode"]):
+        return "has the mark of another source"
+    if source["length"] > mark["length"]:
+        return f"has an uncertain tail: {source['length']} bytes of source, {mark['length']} of them marked"
+    return None
 
 
 def j2_one_stream(durable: Durable) -> list[str]:
@@ -126,11 +163,15 @@ def j2_one_stream(durable: Durable) -> list[str]:
         for seq, content in history:
             if engine.get(seq) != content:
                 found.append(f"{name} position {seq} is not what the engine wrote there")
-        if count > durable.marks.get(key, 0):
-            found.append(f"{name} {count} events are committed past the mark {durable.marks.get(key, 0)}")
+        marked = durable.marks[key]["count"] if key in durable.marks else 0
+        if count > marked:
+            found.append(f"{name} {count} events are committed past the mark {marked}")
         if catalogue.cursors.get(key, 0) != count:
             found.append(f"{name} the cursor is {catalogue.cursors.get(key, 0)}, the history holds {count}")
         verdict = catalogue.verdicts.get(key)
+        tail = None if verdict is None else _tail(durable, key, verdict["assignment"])
+        if tail is not None:
+            found.append(f"{name} a verdict stands and the epoch {tail}")
         if verdict is not None and not count == verdict["final"] == len(engine):
             found.append(
                 f"{name} a verdict of final {verdict['final']} stands with {count} committed of"
@@ -169,6 +210,7 @@ def _answers(durable: Durable, tap: Records) -> dict[str, set[str]]:
 def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
     found: list[str] = []
     bindings = durable.catalogue.bindings
+    settled = {one["assignment"] for one in durable.catalogue.verdicts.values()}
     applied: defaultdict[str, list[str]] = defaultdict(list)  # command -> the assignments that applied it
     for (_, run), records in sorted(durable.engines.items()):
         ended: set[str] = set()
@@ -179,6 +221,9 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
                 applied[one["command"]].append(one["assignment"])
                 if one["assignment"] in ended:
                     found.append(f"J3: {one['command']} was applied in run {run} after the engine ended")
+        for one in records:
+            if one["record"] == "command" and one["assignment"] in settled - ended:
+                found.append(f"J3: {one['command']} was applied in run {run}, settled with its engine not ended")
     for command, by in sorted(applied.items()):
         binding = bindings.get(command)
         if binding is None:
@@ -188,7 +233,7 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
             found.append(f"J3: {command} was applied {len(by)} times")
         if any(one != binding["assignment"] for one in by):
             found.append(f"J3: {command} was applied by another assignment's engine")
-    found += _admissions(tap, bindings)
+    found += _meanings(tap, bindings) + _admissions(tap, bindings) + _effects(durable, tap)
     answers = _answers(durable, tap)
     for command, given in sorted(answers.items()):
         if len(given) > 1:
@@ -199,8 +244,14 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
         if binding is None:  # an injected or unbound id is J5's stop evidence
             continue
         for word in sorted({codec.decode(one)["answer"] for one in given}):
-            found += _answer(durable, tap, command, binding, word, command in applied)
-            if word in EFFECT_OF:
+            name = f"J3: {command} is answered {word}"
+            if binding["kind"] == ABORT:
+                problem = _abort_answer(durable, tap, command, binding["assignment"], word)
+            else:
+                problem = _command_answer(durable, tap, command, binding, word, command in applied)
+            if problem is not None:
+                found.append(f"{name}{problem}")
+            if binding["kind"] == ABORT and word in ENDED_IT:
                 stopping[binding["assignment"]].add(command)
     for assignment, commands in sorted(stopping.items()):
         if len(commands) > 1:
@@ -208,51 +259,165 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
     return found
 
 
+def _meanings(tap: Records, bindings: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """One id is put on a link with one binding, the committed one."""
+    fields = ("run", "epoch", "assignment", "kind", "arguments")
+    meant: defaultdict[str, set[tuple[Any, ...]]] = defaultdict(set)
+    for one in _own(tap):
+        if one["event"] == "send" and one["type"] in ("command", "lookup"):
+            meant[one["frame"]["command"]].add(tuple(one["frame"][name] for name in fields))
+    for command, binding in bindings.items():
+        if command in meant:
+            meant[command].add(tuple(binding[name] for name in fields))
+    return [f"J3: {command} has {len(given)} meanings" for command, given in sorted(meant.items()) if len(given) > 1]
+
+
+def _refusal(frame: str, abort: bool, state: str | None) -> str:
+    """P.12's answer of a command that is not executed, by its frame and its assignment's record."""
+    if frame == "command" and abort and state in ("finished", "never_started"):
+        return "already_exited"
+    if frame == "command" and state == "finished":
+        return "engine_gone"
+    return "superseded"
+
+
 def _admissions(tap: Records, bindings: Mapping[str, Mapping[str, Any]]) -> list[str]:
     found = []
     brought: dict[tuple[str, str], str] = {}  # (worker, command) -> the type of the frame that last brought it
-    for one in _own(tap):
-        if one["event"] == "delivery" and one["type"] in ("command", "lookup"):
+    begun: Counter[str] = Counter()  # the times each id began, less those whose write failed
+    for one in tap:
+        if one["event"] == "delivery" and one["type"] in ("command", "lookup"):  # an injected one too
             brought[one["actor"], one["frame"]["command"]] = one["type"]
         if one["event"] != "admission":
             continue
-        command = one["command"]
+        command, state, abort = one["command"], one["state"], one["kind"] == ABORT
+        frame = brought.get((one["actor"], command))
+        may_run = state in (("pending", "live") if abort else ("live",)) and not one["superseded"]
         if not one["admitted"]:
-            frame = brought.get((one["actor"], command))
-            if one["answer"] == "superseded" and one["state"] == "finished" and frame == "command":
-                found.append(f"J3: {command} was refused superseded for a command frame at a finished record")
+            if frame == "command" and may_run:
+                found.append(f"J3: {command} was refused {one['answer']} with its assignment {state}")
+            elif frame is not None and one["answer"] != _refusal(frame, abort, state):
+                record = "no record" if state is None else f"a {state} record"
+                found.append(f"J3: {command} was refused {one['answer']} for a {frame} frame at {record}")
             continue
-        running = ("pending", "live") if one["kind"] == ABORT else ("live",)
-        if one["state"] not in running or one["superseded"]:
+        if one["failed"]:
+            begun[command] -= 1
+            continue
+        begun[command] += 1
+        if not may_run:
             later = " and superseded" if one["superseded"] else ""
-            found.append(f"J3: {command} was admitted with its assignment {one['state']}{later}")
+            found.append(f"J3: {command} was admitted with its assignment {state}{later}")
+        if frame == "lookup":
+            found.append(f"J3: {command} was admitted for a lookup frame")
         binding = bindings.get(command)
         if binding is not None and binding["assignment"] != one["assignment"]:
             found.append(f"J3: {command} was admitted for another assignment than the one it is bound to")
-    return found
+    return found + [f"J3: {command} began {times} times" for command, times in sorted(begun.items()) if times > 1]
 
 
-def _answer(
+def _effects(durable: Durable, tap: Records) -> list[str]:
+    """One effect per abort id, whatever retried it, and one acting id per assignment (P.5)."""
+    given: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+    acting: defaultdict[str, set[str]] = defaultdict(set)
+    for (assignment, command), record in durable.effects.items():
+        if record["effect"] != "begin":
+            given[assignment, command].add(record["effect"])
+        if record["effect"] in ACTING:
+            acting[assignment].add(command)
+    for one in tap:
+        if one["event"] == "launcher_disposition" and one["effect"] is not None:
+            given[one["assignment"], one["command"]].add(one["effect"])
+    found = [
+        f"J3: the launcher gave {command} the effects {', '.join(sorted(effects))}"
+        for (_, command), effects in sorted(given.items())
+        if len(effects) > 1
+    ]
+    return found + [
+        f"J3: {len(commands)} aborts of assignment {assignment} acted: {', '.join(sorted(commands))}"
+        for assignment, commands in sorted(acting.items())
+        if len(commands) > 1
+    ]
+
+
+def _command_answer(
     durable: Durable, tap: Records, command: str, binding: Mapping[str, Any], word: str, applied: bool
-) -> list[str]:
-    """Whether one answer of a bound id is one its evidence gives."""
-    assignment, abort = binding["assignment"], binding["kind"] == ABORT
-    name = f"J3: {command} is answered {word}"
-    if word not in (ABORT_ANSWERS if abort else COMMAND_ANSWERS):
-        return [f"{name}, which is no answer of a {binding['kind']}"]
+) -> str | None:
+    """What is wrong with one answer of a bound id that is no abort."""
+    assignment = binding["assignment"]
+    if word not in COMMAND_ANSWERS:
+        return f", which is no answer of a {binding['kind']}"
     if word == "ok" and not applied:
-        return [f"{name} and was never applied"]
+        return " and was never applied"
     if word in NEGATIVE and applied:
-        return [f"{name} and was applied"]
-    if word == "engine_gone" and not _spawned(durable, tap, assignment):
-        return [f"{name} and no engine of {assignment} was spawned"]
-    if word in EFFECT_OF:
-        effect = durable.effects.get((assignment, command), {}).get("effect")
-        if effect != EFFECT_OF[word]:
-            return [f"{name} and its own effect record says {effect}"]
-    if word == "indeterminate" and not _may_be_indeterminate(durable, tap, command, assignment, abort):
-        return [f"{name} with nothing that leaves it uncertain"]
-    return []
+        return " and was applied"
+    if word in ("engine_gone", "refused") and not _spawned(durable, tap, assignment):
+        return f" and no engine of {assignment} was spawned"
+    if word == "engine_gone" and (state := _launched(durable, assignment)["state"]) != "exited":
+        return f" and the launcher has its engine as {state}"
+    if word == "indeterminate" and not _may_be_indeterminate(durable, tap, command, assignment, False):
+        return " with nothing that leaves it uncertain"
+    return None
+
+
+def _abort_answer(durable: Durable, tap: Records, command: str, assignment: str, word: str) -> str | None:
+    """What is wrong with one answer of a bound abort: P.12's abort results, from its own effect
+    record and what became of the assignment."""
+    if word not in ABORT_ANSWERS:
+        return ", which is no answer of an abort"
+    if word == "indeterminate":
+        if _may_be_indeterminate(durable, tap, command, assignment, True):
+            return None
+        return " with nothing that leaves it uncertain"
+    own = durable.effects.get((assignment, command), {})
+    effect, launched = own.get("effect"), _launched(durable, assignment)
+    state, outcome = launched["state"], launched.get("outcome")
+    if word == "superseded":
+        return None if effect is None else f" and its own effect record says {effect}"
+    if word == "cancelled":
+        if effect != "cancelled":
+            return f" and its own effect record says {effect}"
+        return None if state == "cancelled" else f" and the launcher has the assignment as {state}"
+    exits = [
+        one["outcome"] for one in _own_engines(durable) if one["record"] == "exit" and one["assignment"] == assignment
+    ]
+    if word == "stopped":
+        if effect != "signalled":
+            return f" and its own effect record says {effect}"
+        if (state, outcome) != ("exited", "aborted"):
+            return f" and the launcher has the assignment as {state} {outcome}"
+        return None if set(exits) <= {"aborted"} else f" and its engine exited {exits[-1]}"
+    # already_exited
+    if state not in ENDED:
+        return f" and the launcher has the assignment as {state}"
+    if effect is None:
+        refused = any(
+            one["event"] == "admission" and one["command"] == command and one["answer"] == word for one in tap
+        )
+        return None if refused or _began(tap, command) is None else " and it began and has no effect record"
+    if effect in ("cancelled", *UNCERTAIN):
+        return f" and its own effect record says {effect}"
+    if effect == "none" and durable.effects.get((assignment, own["acting"]), {}).get("effect") in UNCERTAIN:
+        return f" and the effect of the acting id {own['acting']} is uncertain"
+    unrecorded = not exits and launched.get("mark") is None
+    if effect == "signalled" and (outcome == "aborted" or unrecorded):
+        # with no exit record the engine died of the signal, whatever outcome the launcher gave it
+        return f" and its signal ended the engine (the launcher has {state} {outcome})"
+    return None
+
+
+def _launched(durable: Durable, assignment: str) -> Mapping[str, Any]:
+    return durable.launched.get(assignment, {"state": "none"})
+
+
+def _began(tap: Records, command: str) -> Mapping[str, Any] | None:
+    """The admission `command` began at, ``None`` when it never did or the write of one failed."""
+    began = None
+    for one in tap:
+        if one["event"] == "admission" and one["admitted"] and one["command"] == command:
+            if one["failed"]:
+                return None
+            began = began or one
+    return began
 
 
 def _spawned(durable: Durable, tap: Records, assignment: str) -> bool:
@@ -267,8 +432,8 @@ def _spawned(durable: Durable, tap: Records, assignment: str) -> bool:
 
 def _may_be_indeterminate(durable: Durable, tap: Records, command: str, assignment: str, abort: bool) -> bool:
     """P.12: only of an id that began, and only when the worker restarted over it or its ``begin``
-    failed, the launcher cannot tell what became of the engine, an abort's effect is uncertain, or
-    the engine of another command ended."""
+    failed, the launcher cannot tell what became of the engine, an abort's own effect or its acting
+    id's is uncertain, or the engine of another command ended."""
     began: Mapping[str, Any] | None = None
     ambiguous = durable.launched.get(assignment, {}).get("state") == "ambiguous"
     for one in tap:
@@ -285,9 +450,9 @@ def _may_be_indeterminate(durable: Durable, tap: Records, command: str, assignme
     if ambiguous:
         return True
     if abort:
-        return any(
-            one["effect"] == "uncertain" for (of, _), one in durable.effects.items() if of == assignment
-        )
+        own = durable.effects.get((assignment, command), {})
+        ends = own if own.get("effect") != "none" else durable.effects.get((assignment, own["acting"]), {})
+        return ends.get("effect") in UNCERTAIN
     return any(
         one["record"] in ("exit", "kill") and one["assignment"] == assignment
         for records in durable.engines.values()

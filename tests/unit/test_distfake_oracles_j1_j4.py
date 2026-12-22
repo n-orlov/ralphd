@@ -54,10 +54,20 @@ ENGINE = (
 )
 
 
+LINES = 16  # the bytes of the engine's two events
+SOURCE = {"device": "1", "inode": "7", "length": LINES}
+MARK = {**SOURCE, "count": 2, "chain": "digest"}
+
+
+def launched(state: str = "exited", outcome: str | None = None, mark: Any = None) -> dict[str, Any]:
+    return {"a-1": {"assignment": "a-1", "state": state, "outcome": outcome, "mark": mark}}
+
+
 def durable(catalogue: Catalogue = CATALOGUE, records: tuple = ENGINE, **changes: Any) -> Durable:
     found = Durable(
-        catalogue, engines={("/root-a", "run-1"): records}, marks={("run-1", 1): 2},
-        launched={"a-1": {"state": "exited"}},
+        catalogue, engines={("/root-a", "run-1"): records}, installations={"/root-a": "inst-a"},
+        marks={("run-1", 1): MARK}, sources={("run-1", 1): SOURCE},
+        launched=launched("exited", "succeeded", MARK),
     )
     return replace(found, **changes)
 
@@ -157,7 +167,10 @@ def test_j1_names_a_second_launch(case: str) -> None:
 def test_j1_counts_an_injected_copy_apart() -> None:
     spawn = {**TAP[4], "actor": "launcher:node-b", "injected": True}
     copy = (engine("start", pid=9), engine("lock"), engine("exit", outcome="succeeded"))
-    both = durable(engines={("/root-a", "run-1"): ENGINE, ("/root-b", "run-1"): copy})
+    both = durable(
+        engines={("/root-a", "run-1"): ENGINE, ("/root-b", "run-1"): copy},
+        installations={"/root-a": "inst-a", "/root-b": "inst-b"},
+    )
     assert j1_one_launch(both, numbered(TAP + (spawn,))) == []
     one_violation(j1_one_launch(both, numbered(TAP)), "spawned twice")
     one_violation(j1_one_launch(both, numbered(TAP)), "2 run roots")
@@ -186,13 +199,31 @@ J2 = {
     "a_gap": (durable(history(SECOND, final=None)), "not positions"),
     "other_content": (durable(history(FIRST, (2, '{"n":3}'))), "position 2 is not what the engine wrote"),
     "nothing_wrote_it": (durable(records=()), "not what the engine wrote"),
-    "past_the_mark": (durable(marks={("run-1", 1): 1}), "past the mark 1"),
+    "past_the_mark": (durable(marks={("run-1", 1): {**MARK, "count": 1}}), "past the mark 1"),
     "no_mark": (durable(marks={}), "past the mark 0"),
     "cursor_over_a_missing_event": (durable(history(FIRST, cursor=2, final=None)), "the cursor is 2"),
     "verdict_over_a_part": (durable(history(FIRST, final=1)), "1 committed of 2"),
     "verdict_of_another_final": (durable(history(FIRST, SECOND, final=3)), "final 3"),
-    "verdict_over_an_uncertain_tail": (
+    "verdict_over_an_event_more": (
         durable(records=ENGINE + (engine("event", seq=3, content={"n": 3}),)), "2 committed of 3",
+    ),
+    "verdict_over_a_partial_last_line": (
+        durable(sources={("run-1", 1): {**SOURCE, "length": LINES + 6}}), "uncertain tail: 22 bytes of source, 16",
+    ),
+    "verdict_over_an_unmarked_tail_of_an_empty_history": (
+        durable(
+            history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): {**MARK, "length": 0, "count": 0}},
+            sources={("run-1", 1): {**SOURCE, "length": 6}},
+        ),
+        "uncertain tail: 6 bytes of source, 0",
+    ),
+    "verdict_with_no_mark": (
+        durable(history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={}, sources={("run-1", 1): {**SOURCE, "length": 0}}),
+        "a source with no mark",
+    ),
+    "verdict_with_no_source": (durable(sources={}), "has no source"),
+    "verdict_under_the_mark_of_another_source": (
+        durable(marks={("run-1", 1): {**MARK, "inode": "8"}}), "the mark of another source",
     ),
 }
 
@@ -203,8 +234,29 @@ def test_j2_names_a_broken_stream(case: str) -> None:
     one_violation(j2_one_stream(records), words)
 
 
-def test_j2_allows_a_prefix_without_a_verdict() -> None:
-    assert j2_one_stream(durable(history(FIRST, final=None))) == []
+J2_ALLOWED = {
+    "a_prefix_without_a_verdict": durable(history(FIRST, final=None)),
+    "an_uncertain_tail_without_a_verdict": durable(
+        history(FIRST, SECOND, final=None), sources={("run-1", 1): {**SOURCE, "length": LINES + 6}}
+    ),
+    "a_source_cut_short_after_its_verdict": durable(sources={("run-1", 1): {**SOURCE, "length": 3}}),
+    "an_empty_source_with_its_zero_mark": durable(
+        history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): {**MARK, "length": 0, "count": 0}},
+        sources={("run-1", 1): {**SOURCE, "length": 0}},
+    ),
+    "an_assignment_that_never_started": durable(history(final=0), (), marks={}, sources={}),
+    "the_events_of_an_injected_copy": durable(
+        engines={("/root-b", "run-1"): (*ENGINE[:2], engine("event", seq=1, content={"n": 9})),
+                 ("/root-a", "run-1"): ENGINE,
+                 ("/root-c", "run-1"): (*ENGINE[:2], engine("event", seq=3, content={"n": 9}))},
+        installations={"/root-a": "inst-a", "/root-b": "inst-b", "/root-c": "inst-c"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(J2_ALLOWED))
+def test_j2_allows_a_certain_stream(case: str) -> None:
+    assert j2_one_stream(J2_ALLOWED[case]) == []
 
 
 # ---- J3 ------------------------------------------------------------------------------------------------
@@ -221,9 +273,31 @@ PLAIN = TAP[:8]  # as far as the admission, no answer yet
 ABORTED = (*TAP[:5], admission(kind="abort", state="pending"))
 
 
-def abort(answer: str, effect: str | None, **changes: Any) -> Durable:
-    effects = {} if effect is None else {("a-1", "c-1"): {"effect": effect}}
-    return durable(commanded(answer, "abort"), WITHOUT, effects=effects, **changes)
+KILLED = (engine("start", pid=7), engine("lock"), engine("kill"))  # died, with no exit record
+BY_SIGNAL = launched("exited", "aborted")
+FAILED = launched("exited", "failed")
+
+
+def acted(effect: str, acting: str | None = None) -> dict[str, Any]:
+    return {"effect": effect, "acting": acting}
+
+
+def abort(answer: str | None, effect: str | None, acting: str | None = None, /, **changes: Any) -> Durable:
+    """The abort c-1, its own effect record, and the engine that exited `succeeded` by itself."""
+    effects = {} if effect is None else {("a-1", "c-1"): acted(effect, acting)}
+    other = changes.pop("others", {})
+    records = changes.pop("records", WITHOUT)
+    return durable(commanded(answer, "abort"), records, effects={**effects, **other}, **changes)
+
+
+def disposed(effect: str | None, command: str = "c-1") -> dict[str, Any]:
+    return event(
+        "launcher_disposition", LAUNCHER, verb="stop", assignment="a-1", run="run-1", command=command, ok=True,
+        state="live", effect=effect,
+    )
+
+
+UNSURE = {("a-1", "c-2"): acted("uncertain")}
 
 
 def refused(answer: str, frame_type: str, state: str = "finished", kind: str = "note") -> tuple:
@@ -252,9 +326,80 @@ J3 = {
         durable(commanded("superseded"), WITHOUT), refused("superseded", "command"), "command frame at a finished",
     ),
     "a_note_answered_as_an_abort": (durable(commanded("stopped"), WITHOUT), PLAIN, "no answer of a note"),
-    "an_abort_answered_as_a_note": (abort("ok", None), ABORTED, "no answer of a abort"),
+    "a_note_answered_already_exited": (durable(commanded("already_exited"), WITHOUT), PLAIN, "no answer of a note"),
+    "refused_after_applying": (durable(commanded("refused")), PLAIN, "was applied"),
+    "engine_gone_while_it_runs": (
+        durable(commanded("engine_gone"), LIVE, launched=launched("live")), PLAIN, "its engine as live",
+    ),
+    "applied_after_the_verdict": (durable(records=ENGINE[:-1]), TAP, "settled with its engine not ended"),
+    "two_meanings": (
+        durable(), TAP + (frame("send", CONTROLLER, "command", **{**COMMANDED, "arguments": "[]"}),), "2 meanings",
+    ),
+    "begun_twice": (
+        durable(), TAP[:8] + (event("process_start", WORKER), TAP[6], admission(), *TAP[8:]), "began 2 times",
+    ),
+    "admitted_for_a_lookup": (
+        durable(), TAP[:6] + (frame("delivery", WORKER, "lookup", **COMMANDED), *TAP[7:]), "for a lookup frame",
+    ),
+    "refused_while_it_runs": (
+        durable(commanded("superseded"), WITHOUT), refused("superseded", "command", "live"), "refused superseded with",
+    ),
+    "an_abort_refused_while_pending": (
+        abort("superseded", None), refused("superseded", "command", "pending", "abort"), "refused superseded with",
+    ),
+    "engine_gone_to_a_lookup": (
+        durable(commanded("engine_gone"), WITHOUT), refused("engine_gone", "lookup"), "for a lookup frame at a finished",
+    ),
+    "an_abort_superseded_at_finished": (
+        abort("superseded", None), refused("superseded", "command", "finished", "abort"), "command frame at a finished",
+    ),
+    "an_abort_answered_as_a_note": (abort("ok", None), ABORTED, "no answer of an abort"),
     "cancelled_without_its_effect": (abort("cancelled", "none"), ABORTED, "effect record says none"),
+    "cancelled_after_it_ran": (abort("cancelled", "cancelled"), ABORTED, "has the assignment as exited"),
     "stopped_after_not_acted": (abort("stopped", "not_acted"), ABORTED, "effect record says not_acted"),
+    "stopped_while_it_runs": (
+        abort("stopped", "signalled", records=LIVE, launched=launched("live")), ABORTED, "has the assignment as live",
+    ),
+    "stopped_after_success": (abort("stopped", "signalled"), ABORTED, "has the assignment as exited succeeded"),
+    "stopped_after_failure": (
+        abort("stopped", "signalled", records=KILLED, launched=FAILED), ABORTED, "has the assignment as exited failed",
+    ),
+    "stopped_against_the_exit_record": (
+        abort("stopped", "signalled", launched=BY_SIGNAL), ABORTED, "its engine exited succeeded",
+    ),
+    "already_exited_while_it_runs": (
+        abort("already_exited", "signalled", records=LIVE, launched=launched("live")), ABORTED, "the assignment as live",
+    ),
+    "already_exited_of_its_own_signal": (
+        abort("already_exited", "signalled", records=KILLED, launched=BY_SIGNAL), ABORTED, "its signal ended the engine",
+    ),
+    "already_exited_of_a_signal_taken_for_a_failure": (
+        abort("already_exited", "signalled", records=KILLED, launched=FAILED), ABORTED, "its signal ended the engine",
+    ),
+    "already_exited_after_cancelling": (
+        abort("already_exited", "cancelled", launched=launched("cancelled")), ABORTED, "effect record says cancelled",
+    ),
+    "already_exited_with_an_uncertain_effect": (
+        abort("already_exited", "uncertain"), ABORTED, "effect record says uncertain",
+    ),
+    "already_exited_beside_an_uncertain_acting_id": (
+        abort("already_exited", "none", "c-2", others=UNSURE), ABORTED, "the acting id c-2 is uncertain",
+    ),
+    "already_exited_begun_and_never_asked": (abort("already_exited", None), ABORTED, "has no effect record"),
+    "superseded_after_acting": (abort("superseded", "signalled"), ABORTED, "effect record says signalled"),
+    "an_id_acted_again": (
+        abort("already_exited", "none", launched=BY_SIGNAL, records=KILLED), ABORTED + (disposed("signalled"),),
+        "gave c-1 the effects none, signalled",
+    ),
+    "two_ids_acted": (
+        abort(None, "signalled", others={("a-1", "c-2"): acted("signalled")}), ABORTED, "2 aborts of assignment a-1 acted",
+    ),
+    "abort_indeterminate_beside_a_sure_acting_id": (
+        abort("indeterminate", "none", "c-2", others={("a-1", "c-2"): acted("signalled")}), ABORTED, "nothing that leaves",
+    ),
+    "abort_indeterminate_for_the_uncertainty_of_another_id": (
+        abort("indeterminate", "signalled", others=UNSURE), ABORTED, "nothing that leaves",
+    ),
     "indeterminate_never_begun": (durable(commanded("indeterminate"), LIVE), TAP[:5], "nothing that leaves it"),
     "indeterminate_while_it_runs": (durable(commanded("indeterminate"), LIVE), PLAIN, "nothing that leaves it"),
     "abort_indeterminate_with_a_sure_effect": (abort("indeterminate", "signalled"), ABORTED, "nothing that leaves"),
@@ -268,9 +413,9 @@ def test_j3_names_a_command_answered_or_applied_wrongly(case: str) -> None:
 
 
 def test_j3_counts_one_effect_over_every_abort_of_an_assignment() -> None:
-    records = abort("cancelled", "cancelled")
+    records = abort("cancelled", "cancelled", launched=launched("cancelled"))
     bindings = {**records.catalogue.bindings, "c-2": records.catalogue.bindings["c-1"]}
-    effects = {**records.effects, ("a-1", "c-2"): {"effect": "cancelled"}}
+    effects = {**records.effects, ("a-1", "c-2"): acted("cancelled")}
     both = replace(records, catalogue=replace(records.catalogue, bindings=bindings), effects=effects)
     one_violation(j3_commands_once(both, numbered(ABORTED)), "ended by 2 aborts")
 
@@ -283,9 +428,43 @@ ALLOWED = {
     "superseded_to_a_lookup_at_finished": (
         durable(commanded("superseded"), WITHOUT), refused("superseded", "lookup"),
     ),
-    "cancelled_by_its_own_effect": (abort("cancelled", "cancelled"), ABORTED),
-    "stopped_by_its_own_effect": (abort("stopped", "signalled"), ABORTED),
-    "already_exited_after_a_signal": (abort("already_exited", "signalled"), ABORTED),
+    "superseded_at_a_pending_record": (
+        durable(commanded("superseded"), WITHOUT), refused("superseded", "command", "pending"),
+    ),
+    "refused_by_the_engine": (durable(commanded("refused"), WITHOUT), PLAIN),
+    "begun_again_after_a_failed_write": (
+        durable(), PLAIN + (admission(failed=True), event("process_start", WORKER), TAP[6], *TAP[7:]),
+    ),
+    "cancelled_by_its_own_effect": (
+        abort("cancelled", "cancelled", launched=launched("cancelled"), records=()), ABORTED,
+    ),
+    "stopped_by_its_own_effect": (
+        abort("stopped", "signalled", records=KILLED, launched=BY_SIGNAL), ABORTED + (disposed("signalled"),) * 2,
+    ),
+    "stopped_with_an_aborted_exit_record": (
+        abort(
+            "stopped", "signalled", records=(*ENGINE[:2], engine("exit", outcome="aborted")),
+            launched=launched("exited", "aborted", MARK),
+        ),
+        ABORTED,
+    ),
+    "already_exited_after_a_signal_too_late": (abort("already_exited", "signalled"), ABORTED),
+    "already_exited_after_not_acted": (abort("already_exited", "not_acted"), ABORTED),
+    "already_exited_beside_the_acting_id": (
+        abort(
+            "already_exited", "none", "c-2", records=KILLED, launched=BY_SIGNAL,
+            others={("a-1", "c-2"): acted("signalled")},
+        ),
+        ABORTED,
+    ),
+    "already_exited_at_a_finished_record": (
+        abort("already_exited", None), refused("already_exited", "command", "finished", "abort"),
+    ),
+    "already_exited_at_a_never_started_record": (
+        abort("already_exited", None, records=(), launched=launched("refused")),
+        refused("already_exited", "command", "never_started", "abort"),
+    ),
+    "an_abort_not_answered_yet": (abort(None, "signalled", records=LIVE, launched=launched("live")), ABORTED),
     "indeterminate_after_a_restart": (
         durable(commanded("indeterminate"), LIVE), PLAIN + (event("process_start", WORKER),),
     ),
@@ -294,9 +473,12 @@ ALLOWED = {
     ),
     "indeterminate_once_the_engine_is_gone": (durable(commanded("indeterminate"), WITHOUT), PLAIN),
     "indeterminate_with_an_ambiguous_launcher": (
-        durable(commanded("indeterminate"), LIVE, launched={"a-1": {"state": "ambiguous"}}), PLAIN,
+        durable(commanded("indeterminate"), LIVE, launched=launched("ambiguous")), PLAIN,
     ),
     "indeterminate_with_an_uncertain_effect": (abort("indeterminate", "uncertain"), ABORTED),
+    "indeterminate_beside_an_uncertain_acting_id": (
+        abort("indeterminate", "none", "c-2", others=UNSURE), ABORTED,
+    ),
     "an_injected_answer": (durable(), TAP + ({**result(answer="superseded", value=None), "injected": True},)),
 }
 

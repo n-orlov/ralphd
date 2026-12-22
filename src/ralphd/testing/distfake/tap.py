@@ -196,48 +196,45 @@ class Tap:
         return launches
 
     def store(self, actor: str, store: Any) -> Any:
-        """A command is admitted as its ``begin`` is written; one answered with no ``begin`` is
-        refused admission."""
+        """A command is admitted as its ``begin`` is written, and one whose write failed is noted
+        again. One answered with no ``begin`` is refused admission, noted once that answer is durable:
+        a write that failed answered nothing."""
         begin, answer = store.begin_command, store.answer_command
 
         async def begin_command(command: str, binding: Mapping[str, Any], generation: int | None = None) -> Any:
-            self._admission(actor, store, command, binding, admitted=True)
+            judged = self._judged(store, command, binding)
+            self.write("admission", actor, **judged, admitted=True, answer=None, failed=False)
             try:
                 return await begin(command, binding, generation)
             except BaseException:
-                self._admission(actor, store, command, binding, admitted=True, failed=True)
+                self.write("admission", actor, **judged, admitted=True, answer=None, failed=True)
                 raise
 
         async def answer_command(
             command: str, binding: Mapping[str, Any], reply: Mapping[str, Any], generation: int | None = None
         ) -> Any:
-            if store.command(command) is None:
-                self._admission(actor, store, command, binding, admitted=False, answer=reply["answer"])
-            return await answer(command, binding, reply, generation)
+            judged = self._judged(store, command, binding) if store.command(command) is None else None
+            logged = await answer(command, binding, reply, generation)
+            if judged is not None:
+                self.write("admission", actor, **judged, admitted=False, answer=reply["answer"], failed=False)
+            return logged
 
         store.begin_command, store.answer_command = begin_command, answer_command
         return store
 
-    def _admission(
-        self,
-        actor: str,
-        store: Any,
-        command: str,
-        binding: Mapping[str, Any],
-        *,
-        admitted: bool,
-        answer: str | None = None,
-        failed: bool = False,
-    ) -> None:
+    def _judged(self, store: Any, command: str, binding: Mapping[str, Any]) -> dict[str, Any]:
+        """The command, and the record of its assignment as it stands now."""
         record = store.assignment(binding["assignment"])
+        if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
+            record = None  # as the worker reads it
         later = record is not None and any(
             one["run"] == record["run"] and one["epoch"] > record["epoch"] for one in store.assignments()
         )
-        self.write(
-            "admission", actor, command=command, assignment=binding["assignment"], run=binding["run"],
-            epoch=binding["epoch"], kind=binding["kind"], state=None if record is None else record["state"],
-            superseded=later, admitted=admitted, answer=answer, failed=failed,
-        )
+        return {
+            "command": command, "assignment": binding["assignment"], "run": binding["run"],
+            "epoch": binding["epoch"], "kind": binding["kind"],
+            "state": None if record is None else record["state"], "superseded": later,
+        }
 
     # ---- the launcher --------------------------------------------------------------------------
 

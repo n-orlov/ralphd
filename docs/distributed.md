@@ -498,17 +498,23 @@ each start request, grant, command admission, spawn, send, retransmission, deliv
 acceptance, evidence-log write, run-lock take and release, and each process start and death, every one
 with the stop and holds committed as it was written. The package never imports it and never reads it.
 `ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
-controller death, and gathers the engines' records and marks and the launcher's state and effect
-records. `ralphd.testing.distfake.oracles` judges those and the tap alone, never a worker's buffer or
+controller death, and gathers the engines' records, sources and marks and the launcher's state and effect
+records, those of an assignment only from the run root of its own installation. `ralphd.testing.distfake.oracles` judges those and the tap alone, never a worker's buffer or
 memory:
 
 - **J1, one launch.** No assignment is spawned twice and no two engines of a run are on its lock at once;
   no worker asks for a start without authority delivered since it started; no new assignment or resend is
   sent for a held run or under the stop. The spawn of an injected copy is counted apart.
 - **J2, one stream.** Each committed history is a prefix of the engine's events, in content and order,
-  within its mark, and all of them where there is a verdict.
-- **J3, commands once.** One answer per command id, admitted only while its assignment may run, a
-  non-abort applied at most once, and each answer one the evidence gives.
+  within its mark, and all of them where there is a verdict. No verdict stands over an uncertain tail: a
+  source that is missing, has no mark of its own, or is longer than its mark. One shorter than its mark
+  after the verdict is a later fault.
+- **J3, commands once.** One binding, one answer and one effect per command id, begun and admitted once
+  and only while its assignment may run, a non-abort applied at most once, and each answer the one the
+  evidence gives: of a refused id, that of its frame and record; of an abort, that of its own effect
+  record and the assignment's end, so `stopped` only where its own signal left the assignment `exited`
+  with outcome `aborted`. The oracles are asked after every transition: an answer given too early reads
+  as right once its evidence is there.
 - **J4, epochs.** Epochs run 1, 2, …, each after a `failed` or `aborted` verdict of the one before, and
   no issued assignment or command binding changes.
 
