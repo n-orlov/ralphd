@@ -1442,7 +1442,70 @@ The other resume refusals are under "Dispatch and launch resends".
 
 ## Known limits (F.3)
 
-The limits of the guarantee are stated here, one sentence each. The package does not recover or roll
-back a catalogue, detect node loss, clear a hold or a stop, authenticate clients, serve an HTTP API or
-run a real engine, and restoring a backup is not supported; an absent node may leave a run waiting indefinitely, and a held or ambiguous
-execution is never replaced.
+The limits of the guarantee, one sentence each.
+
+- Catalogue loss, emptying, restore or rollback is refused or stops the controller for good: the package
+  recovers none of them, and restoring a backup is not supported.
+- The only way on is an offline procedure that retires the whole old installation and never clears a stop
+  or a hold: keep the stop's evidence, prove that no engine, pending record or launcher state of the old
+  catalogue survives, replace every worker's state directory, run root and marker, start a fresh catalogue
+  with `--init` at a fresh path, and resubmit.
+- Rollback detection covers only evidence a worker still holds.
+- An abort needs a connected worker with an accepted assignment.
+- There is no node loss: nothing declares a node lost, so an absent node may leave a run waiting
+  indefinitely, and a held or ambiguous execution is never replaced.
+- Workers are trusted: nothing authenticates a worker or a client.
+- The run lock is proven on local filesystems only.
+- The package serves no HTTP API and runs no real engine.
+- An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
+  ends the node's link each time it is sent, so its run gets no verdict.
+
+### Outside the guarantee
+
+These conditions are not supported:
+
+- Launch authority once delivered is never recalled.
+- Nothing recovers from a hold or the stop.
+- Crashes alone can hold a healthy run, as the accepted cost of the launcher writing ahead: a launcher
+  dying between `starting` and the spawn, or an engine dying before its identity matched, can end in
+  `launch_ambiguous` or `execution_mismatch`.
+- Catalogue loss, corruption or rollback beyond the start refusals and stop causes above is not covered.
+- A torn catalogue commit is not covered.
+- Frames reordered within one websocket are not covered.
+- A second intruding holder of a run's lock is not covered.
+- A reused pid beyond what the pidfd check catches is not covered.
+- A foreign lock holder that is gone before its observation is logged is not covered.
+- Power loss is not covered.
+- Clock faults are not covered.
+- A full disk is not covered.
+- Cloned installation identities are not covered.
+- A scan that never stabilises is not covered.
+
+### Assumptions about processes and storage
+
+The protocol's model takes these as given, so only tests on real processes can check them:
+
+- A file is replaced atomically, and what was synced is durable in the order it was synced.
+- The kernel releases the lock of a holder that dies.
+- `waitpid` and pidfds behave as documented.
+- A detached engine reads as an unidentified holder of the lock.
+- One websocket keeps frame order, through a half-close and a late `hello`.
+- A launcher that restarts has lost its request queue.
+- The worker's serializer runs its writes one at a time.
+- The engine itself refuses a command bound to another epoch.
+- The drain bound holds against real timing.
+
+### Limits of the model's evidence
+
+These are limits of the evidence for the protocol, not of the code:
+
+- An executable model checked the core of the protocol P exhaustively per family at small bounds (one
+  controller, two installations, two runs, two epochs, two events, three links, and one controller, two
+  worker and one launcher crash), never as one combined search.
+- Only its completed families are claimed, within their limits: one owner per run, resume only after
+  `failed`, few command and retry combinations, incomplete mixed-evidence intersections, fixed fault
+  ceilings, and some families explored by random walks only.
+- It modelled two installations and the refusal of an impostor, but not real registration, more
+  installations, launcher isolation, that a command refused offline binds nothing, the codec, the rules
+  this package adds beyond it or the drain bound against real timing.
+- The package's tests go further than the model and are still not exhaustive.
