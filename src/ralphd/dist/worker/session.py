@@ -11,6 +11,12 @@ each is acknowledged by a link ack. An `assignment` or `resend` is handled in th
 (``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are acknowledged and let
 go.
 
+`publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
+the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
+frame. A record written while there was no link has its frame sent after the next `welcome`. A
+launcher that cannot be read is asked again each retransmit interval, and a record whose write has
+not succeeded is not reported.
+
 `Session.live` sends the `live` frame of a record written ``live``, ahead of its assignment's events:
 at once on a welcomed link, and otherwise after the welcome, for the record was written after the
 link's `hello` was sent. A later link sends none again: its `hello` carries the state.
@@ -44,12 +50,13 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, frames, manifest, seam, transport
+from ralphd.dist.protocol import codec, frames, launcher_wire, manifest, seam, transport
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.protocol.ordering import Inbound, LinkOrderBroken
 from ralphd.dist.worker.ingest import HistoryUnavailable
 from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
 
 # W: the most event frames a link carries unacknowledged
@@ -57,6 +64,8 @@ EVENT_WINDOW = 32
 
 # `read_event(record)`: the content of one buffered event, or `HistoryUnavailable`
 ReadEvent = Callable[[Mapping[str, Any]], Any]
+# `read_launcher(run, assignment)`: the launcher's reply to that `query` (``launcher_wire``)
+ReadLauncher = Callable[[str, str], Awaitable[Any]]
 
 
 class Unacceptable(Exception):
@@ -84,10 +93,11 @@ class Session:
         handled: Callable[[], None] = lambda: None,
         window: int = EVENT_WINDOW,
         heartbeat_interval: float | None = None,
+        read_launcher: ReadLauncher | None = None,
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
-        `read_event` no event is sent. `handled` is told after each frame but a heartbeat. Without
-        `heartbeat_interval` no heartbeat is sent."""
+        `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
+        told after each frame but a heartbeat. Without `heartbeat_interval` no heartbeat is sent."""
         self.store = store
         self.launches = launches
         self.send = send
@@ -96,6 +106,7 @@ class Session:
         self.clock = clock
         self.retransmit_interval = retransmit_interval
         self.read_event = read_event
+        self.read_launcher = read_launcher
         self.handled = handled
         self.window = window
         self.heartbeat_interval = heartbeat_interval
@@ -111,6 +122,8 @@ class Session:
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
         self._running: dict[str, Mapping[str, Any]] = {}  # records whose `live` frame is not yet sent
+        self._finished: set[str] = set()  # assignments whose `finished` frame was sent on this link
+        self._unread = False  # a `finished` frame waits for the launcher to be read
         self._publishing = asyncio.Lock()
         self._timer: Timer | None = None
         self._again: set[asyncio.Task[None]] = set()
@@ -170,19 +183,41 @@ class Session:
             await self._send_numbered("live", **{name: record[name] for name in ("run", "epoch", "assignment")})
 
     async def publish(self) -> None:
-        """Send the `live` frames still to send, then the buffered events that were not sent on this
-        link and that no event ack covers, as far as the window allows. Nothing before the welcome."""
+        """Send the `live` frames still to send, then for each record the buffered events that were
+        not sent on this link and that no event ack covers, as far as the window allows, and its
+        `finished` frame if that was not sent on this link. Nothing before the welcome."""
         if self._link is None:
             return
         async with self._publishing:
             await self._announce()
-            if self.read_event is None:
-                return
+            self._unread = False
             try:
                 for record in self.store.assignments():
-                    await self._publish(record)
+                    if self.read_event is not None:
+                        await self._publish(record)
+                    if record["state"] in manifest.COMPLETE_STATES:
+                        await self._report_finished(record)
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
+            self._arm()
+
+    async def _report_finished(self, record: Mapping[str, Any]) -> None:
+        run, assignment = record["run"], record["assignment"]
+        if self.read_launcher is None or assignment in self._finished or self.store.completion_owed(assignment):
+            return
+        try:
+            reply = launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
+        except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
+            print(f"worker: {assignment} is not reported finished: {exc}", file=sys.stderr, flush=True)
+            self._unread = True
+            return
+        self._finished.add(assignment)
+        await self._send_numbered(
+            "finished",
+            run=run,
+            tuple=record["completion"],
+            launcher={name: reply[name] for name in frames.LAUNCHER_FIELDS},
+        )
 
     async def _publish(self, record: Mapping[str, Any]) -> None:
         run, epoch, assignment = record["run"], record["epoch"], record["assignment"]
@@ -237,7 +272,11 @@ class Session:
 
     def _waiting(self) -> bool:
         """Whether there is anything to say again at the next interval."""
-        return bool(self._unacked) or (bool(self._uncovered) and seam.enabled("event_ack_recovery"))
+        return (
+            bool(self._unacked)
+            or self._unread
+            or (bool(self._uncovered) and seam.enabled("event_ack_recovery"))
+        )
 
     def _arm(self) -> None:
         if self._closed or not self._waiting():
@@ -278,6 +317,8 @@ class Session:
             if seam.enabled("event_ack_recovery"):
                 for run, epoch in sorted(self._uncovered):
                     await self._send("position_query", run=run, epoch=epoch)
+            if self._unread:
+                await self.publish()
 
     # ---- the controller's frames ------------------------------------------------------------------
 

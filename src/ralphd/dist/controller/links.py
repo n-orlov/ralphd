@@ -208,9 +208,9 @@ async def serve_link(
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome (`admit`), and a heartbeat
     is queued each `interval` seconds (none without one). A connection silent for `deadline` seconds
-    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, an ``evidence`` report
-    (unavailable history, a refused position) and the link's own unnumbered ones are handled
-    (``assignments.handles``): any other ends the link.
+    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, ``finished``, an
+    ``evidence`` report (unavailable history, a refused position) and the link's own unnumbered
+    ones are handled (``assignments.handles``): any other ends the link.
     """
     watch = transport.Deadline(controller.clock, deadline, lambda: transport.abort(connection))
     watch.arm()

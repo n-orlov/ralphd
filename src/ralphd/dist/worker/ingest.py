@@ -19,6 +19,11 @@ its record ``pending``.
 or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
 start, or by a frame of a link. An exited engine's source is read once.
 
+After each look `Ingestor` asks for the completion tuple (``ralphd.dist.worker.completion``), of an
+exited engine and of an assignment the launcher never started, and writes it into the record before
+`buffered` is told, so a link sends no tuple its record does not hold. A write that failed, even one
+that left the record reading as complete, is made again first.
+
 A history that is **unavailable** is never taken short: nothing more of it is buffered, and the
 report, one of `CASES`, goes to the evidence log and from there to the controller, on the live link
 at once and in every `hello` until it is acknowledged. The controller holds the run
@@ -36,10 +41,11 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
+from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, seam
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
-from ralphd.dist.protocol.manifest import HISTORY_KIND
+from ralphd.dist.protocol.manifest import COMPLETE_STATES, HISTORY_KIND
+from ralphd.dist.worker import completion
 from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
 
@@ -113,7 +119,11 @@ def read_history(
         if identity is not None and found != identity:
             raise HistoryUnavailable("source_replaced")
         if mark is None:
-            raise HistoryUnavailable(mark_case)
+            # a missing mark says nothing of how far the source is durable: never that it is 0 bytes
+            if mark_case != "mark_missing" or seam.enabled("mark_required"):
+                raise HistoryUnavailable(mark_case)
+            empty = {"length": 0, "count": 0, "chain": engine_records.EMPTY_CHAIN}
+            mark = {"device": found[0], "inode": found[1], **empty}
         if (mark["device"], mark["inode"]) != found:
             raise HistoryUnavailable("mark_other_source")
         if status.st_size < offset:
@@ -251,9 +261,13 @@ class Ingestor:
             return True
         again = False
         for record in records:
-            if record["state"] in ("pending", "live") and record["assignment"] not in self._done:
+            owed = self.store.completion_owed(record["assignment"]) and record["state"] in COMPLETE_STATES
+            if owed or (record["state"] in ("pending", "live") and record["assignment"] not in self._done):
                 try:
-                    again = await self._take(record) or again
+                    if owed:
+                        await self._write_completion(record, record["state"], record["completion"], record["reason"])
+                    else:
+                        again = await self._take(record) or again
                 except (OSError, UnreadableRecord, ScanFailed, RecordConflict) as exc:
                     print(f"worker: {record['assignment']} is not ingested: {exc}", file=sys.stderr, flush=True)
                     again = True
@@ -278,6 +292,9 @@ class Ingestor:
         except (EOFError, codec.CodecError, LauncherMismatch) as exc:
             print(f"worker: the launcher's state of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
             return True
+        if reply["state"] in frames.NEVER_STARTED_OUTCOME:
+            await self._complete(record, reply)
+            return False
         if reply["state"] not in ("live", "exited"):
             return reply["state"] == "starting"
         if self.store.live_owed(assignment) or (reply["state"] == "live" and record["state"] == "pending"):
@@ -306,7 +323,30 @@ class Ingestor:
         await self.store.record_source(run, epoch, *identity)
         for event in events:
             await self.store.buffer_event(event)
+        await self._complete(record, reply)
         if reply["state"] == "live":
             return True
         self._done.add(assignment)
         return False
+
+    async def _complete(self, record: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
+        """Write the completion tuple of `record` into it, when `reply` and what was ingested give
+        one."""
+        run, epoch = record["run"], record["epoch"]
+        built = completion.construct(
+            record,
+            reply,
+            run_dir=os.path.join(self.run_root, run),
+            buffered=self.store.buffer(run, epoch),
+            source=self.store.source(run, epoch),
+        )
+        if built is not None:
+            await self._write_completion(record, *built, reply["reason"])
+
+    async def _write_completion(
+        self, record: Mapping[str, Any], state: str, held: Mapping[str, Any], reason: str | None
+    ) -> None:
+        if state == "finished":
+            await self.store.finish(record["assignment"], held)
+        else:
+            await self.store.never_start(record["assignment"], held, reason)

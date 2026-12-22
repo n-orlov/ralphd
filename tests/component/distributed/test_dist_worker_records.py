@@ -360,6 +360,7 @@ READS = {
     "buffer": ("run-1", 1),
     "source": ("run-1", 1),
     "live_owed": ("a-1",),
+    "completion_owed": ("a-1",),
 }
 
 

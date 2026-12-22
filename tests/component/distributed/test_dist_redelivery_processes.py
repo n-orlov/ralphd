@@ -341,12 +341,21 @@ class Cluster:
             for entry in hello["entries"]
         }
 
+    async def recorded(self, states: dict[str, str]) -> None:
+        """Wait until the worker's records are in `states`, by run."""
+        records = WorkerRecords(self.directory / "state")
+        await wait_for_event_async(
+            lambda: {record["run"]: record["state"] for record in records.assignments()} == states or None,
+            what=f"the records to be {states}",
+        )
+
     async def let_live(self) -> None:
-        """Let the worker write `FAULTED`'s record ``live``, and wait until it has."""
+        """Let the worker write `FAULTED`'s record ``live``, and wait until every record is written so
+        or, its engine having exited, holds its completion tuple."""
         (self.directory / LIVE).touch()
         records = WorkerRecords(self.directory / "state")
         await wait_for_event_async(
-            lambda: all(record["state"] == "live" for record in records.assignments()) or None,
+            lambda: all(record["state"] in ("live", "finished") for record in records.assignments()) or None,
             what="every record to be written live",
         )
 
@@ -358,11 +367,13 @@ class Cluster:
         assert "resend" in self.tapped
 
         await self.let_live()
+        await self.recorded({FAULTED: "live", HEALTHY: "finished"})
         ended = await self.reported(redelivered=False)
-        assert ended == {FAULTED: ("live", "live", "own"), HEALTHY: ("live", "exited", "free")}
+        assert ended == {FAULTED: ("live", "live", "own"), HEALTHY: ("finished", "exited", "free")}
         await self.finish(FAULTED)
+        await self.recorded(dict.fromkeys(SCRIPTS, "finished"))
         ended = await self.reported(redelivered=False)
-        assert ended == {run: ("live", "exited", "free") for run in SCRIPTS}
+        assert ended == {run: ("finished", "exited", "free") for run in SCRIPTS}
 
         for run in SCRIPTS:
             assert (self.spawned(run), len(self.oracle(run, "start")), len(self.oracle(run, "lock"))) == (1, 1, 1)

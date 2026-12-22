@@ -64,6 +64,7 @@ class Rig:
         self.session: Session | None = None
         self.sent: list[tuple[frames.Frame, str]] = []  # with the class the controller gave it
         self.state_override: str | None = None
+        self.reads_launcher = False  # whether a link's session reports completion tuples
         self.clock = FakeClock()
         self.ingestor = self._ingestor()
 
@@ -130,6 +131,8 @@ class Rig:
             self.session = Session(
                 store=self.records, launches=None, send=self.receive, node="node-a", identity="inst-a",
                 clock=FakeClock(), retransmit_interval=5,
+                # whatever `query` is when the frame is built
+                read_launcher=(lambda run, assignment: self.query(run, assignment)) if self.reads_launcher else None,
             )
             # the hello speaks for three records and this worker keeps one at most: only the positions
             # of what it holds are heard, the others being ones it would refuse

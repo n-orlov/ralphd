@@ -247,7 +247,8 @@ _CONTROL = frozenset({"link_ack", "nack", "position_query", "heartbeat"})
 
 def handles(frame: frames.Frame) -> bool:
     """Whether a worker's frame is one this controller acts on; any other ends its link."""
-    return frame.type in ("accepted", "live", "events") or frame.type in _CONTROL or _report(frame) is not None
+    handled = ("accepted", "live", "events", "finished")
+    return frame.type in handled or frame.type in _CONTROL or _report(frame) is not None
 
 
 def highest_epoch(view: View, run: str) -> int:
@@ -280,8 +281,8 @@ def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` and
-    ``events`` alone write anything when ordinary, ``live`` among them writing nothing, and a report in
-    an ``evidence`` frame holds."""
+    ``events`` alone write anything when ordinary, ``live`` and ``finished`` writing nothing, and a
+    report in an ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)

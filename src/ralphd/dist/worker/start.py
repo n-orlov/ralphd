@@ -341,6 +341,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             clock=worker.clock,
             retransmit_interval=config["retransmit_interval"],
             read_event=read,
+            read_launcher=launcher.query,
             handled=ingestor.wake,  # a welcomed link may have reports to carry
             heartbeat_interval=config["heartbeat_interval"],
         )

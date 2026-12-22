@@ -205,6 +205,7 @@ class WorkerRecords:
         self.fs = fs
         self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
+        self._completing: set[str] = set()  # those whose completion tuple's write failed
         self._settle()
 
     def _settle(self) -> None:
@@ -412,16 +413,29 @@ class WorkerRecords:
         ``live`` already and not be durable."""
         return assignment in self._marking
 
-    def _settle_live(self, records: Iterable[Mapping[str, Any]]) -> None:
-        """Make durable every ``live`` record of a failed `mark_live`, for a `hello` to carry."""
+    def completion_owed(self, assignment: str) -> bool:
+        """Whether a write of its completion tuple failed and none has succeeded since. Its record may
+        hold the tuple already and not be durable."""
+        return assignment in self._completing
+
+    def _settle_moves(self, records: Iterable[Mapping[str, Any]]) -> None:
+        """Make durable every record a failed `mark_live`, `finish` or `never_start` left reading as
+        moved, for a `hello` to carry."""
         for record in records:
-            if record["state"] == "live" and record["assignment"] in self._marking:
-                path = self._assignment_path(record["assignment"])
+            assignment = record["assignment"]
+            if record["state"] == "live":
+                owed = self._marking
+            elif record["state"] in manifest.COMPLETE_STATES:
+                owed = self._completing
+            else:
+                continue
+            if assignment in owed:
+                path = self._assignment_path(assignment)
                 try:
                     self._confirm(path)
                 except OSError as exc:
                     raise ScanFailed(f"{path} cannot be made durable: {exc}") from None
-                self._marking.discard(record["assignment"])
+                owed.discard(assignment)
 
     def _complete(
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
@@ -433,7 +447,13 @@ class WorkerRecords:
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
         if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:
             raise RecordConflict(f"no tuple of a {state} record: {completion['evidence']!r}")
-        return self._move(assignment, state, completion=completion, reason=reason)
+        try:
+            record = self._move(assignment, state, completion=completion, reason=reason)
+        except OSError:
+            self._completing.add(assignment)
+            raise
+        self._completing.discard(assignment)
+        return record
 
     async def finish(self, assignment: str, completion: Mapping[str, Any]) -> dict[str, Any]:
         """``finished``, holding the complete tuple of an exit, durably before it is reported."""
@@ -812,7 +832,7 @@ class WorkerRecords:
             for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read
                 self._source_at(self._path(SOURCES_DIR, match.string))
             assignments = self.assignments()
-            self._settle_live(assignments)
+            self._settle_moves(assignments)
             return Snapshot(
                 binding=self.binding(),
                 watermarks=self.watermarks(),

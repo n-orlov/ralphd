@@ -800,6 +800,34 @@ the manifest. A report that names another installation's assignment holds that r
 one whose run or epoch is not the assignment's holds `execution_mismatch`, and one naming an assignment
 the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
 
+### Completion
+
+The worker builds an assignment's completion tuple (assignment, epoch, outcome, evidence, `final`) in one
+step (`ralphd.dist.worker.completion`), after each look at the launcher and the source. It has two forms,
+and a missing precondition builds nothing:
+
+| Record | Precondition | Tuple |
+|---|---|---|
+| `pending` or `live`, to `finished` | the launcher reads `exited` for the assignment, with an outcome and an evidence kind (`completion_built_from_evidence`) | the launcher's outcome and evidence; `final` is the count of the ingested history |
+| `pending`, to `never_started` | the launcher reads `cancelled` or `refused` (`never_started_tuple`), and there is no source, mark, buffered event or engine of the assignment on the lock | outcome `aborted` for `cancelled`, `failed` for `refused`; evidence is the launcher state; `final` 0. The record keeps the launcher's reason |
+
+An exited engine's history is complete only against its final mark, the exit record's or, with no exit
+record, the last mark written: ingestion reads to it and the count, byte length and chained hash there must
+be the same. A source longer than it is an uncertain tail, not history (`final_mark_equals_source`), and a
+missing mark is never read as 0 (`mark_required`). A proven empty source settles at 0 from its zero mark.
+A precondition that can no longer be met is a case of unavailable history ("Ingesting events"): no tuple
+is built, and the report goes out on the live link at once and in every later `hello`.
+
+The tuple is durably in the record before anything reports it, and never changes. A write that failed is
+made again, and until it succeeds no `finished` frame carries the tuple and a scan that meets the record
+makes it durable or fails. It is reported two ways: in the record's entry of every `hello`, and in a
+`finished` frame once per welcomed link, each beside the launcher's state, outcome, evidence and mark as
+read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
+frame is sent.
+
+The controller does not act on a `finished` frame yet: it judges it for stop evidence, acknowledges it
+and writes nothing, and takes the pending completion from the next manifest.
+
 ### Refused positions
 
 A position the controller gives the worker, in an `event_ack` or a `welcome`, is taken only when the
@@ -955,8 +983,8 @@ refusal reason as the close reason (a dropped hello gives `dropped`); a peer tha
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
 frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted`, `live`, `events`, an `evidence` report of unavailable history or of a refused position,
-`link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
+`accepted`, `live`, `events`, `finished`, an `evidence` report of unavailable history or of a refused
+position, `link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
@@ -1038,7 +1066,7 @@ frame or command with no epoch is refused by its schema.
 
 The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
 the stop nothing moves. Its `live` frame is judged as an `accepted` one is and writes nothing: no
-catalogue field records that an engine runs.
+catalogue field records that an engine runs. Its `finished` frame writes nothing yet ("Completion").
 
 **A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
 assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
