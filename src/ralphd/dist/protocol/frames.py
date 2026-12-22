@@ -393,8 +393,8 @@ def encode_frame(frame_type: str, **fields: Any) -> bytes:
 def peek_envelope(data: bytes | bytearray | memoryview | str) -> tuple[int, int]:
     """The (link id, attempt) of a frame, for classification step 1 (P.3).
 
-    Raises `CodecError` when the bytes are not an object carrying a decodable link id and attempt,
-    which ends the link; nothing else of the frame is read or judged.
+    Raises `CodecError` when the text carries no decodable link id and attempt, which ends the link;
+    nothing else of the frame is read or judged, malformed or not.
     """
     found = codec.peek_members(data, ("link", "attempt"))
     return found["link"], found["attempt"]

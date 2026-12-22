@@ -230,6 +230,9 @@ FIXTURES: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
     ("stopped_catalogue_frozen", "assignment_at_the_stop_generation", False, _sql("UPDATE stop SET generation = 9")),
     ("stopped_catalogue_frozen", "verdict_after_the_stop", False, _sql("UPDATE stop SET generation = 7", "UPDATE holds SET generation = 10")),
     ("stopped_catalogue_frozen", "node_registered_after_the_stop", False, _sql("INSERT INTO nodes VALUES ('node-c', 'inst-c', 14)")),
+    ("stopped_catalogue_frozen", "ownerless_run_without_a_hold", False, _sql("INSERT INTO runs VALUES ('run-9', NULL, NULL, NULL, 14)")),
+    ("stopped_catalogue_frozen", "ownerless_run_held_only_later", False, _sql("INSERT INTO runs VALUES ('run-9', NULL, NULL, NULL, 14)", "INSERT INTO holds VALUES ('run-9', 'unknown_run', NULL, '{}', 15)")),
+    ("stopped_catalogue_frozen", "pinned_run_beside_its_hold", False, _sql("INSERT INTO runs VALUES ('run-9', NULL, 'node-a', 'inst-a', 14)", "INSERT INTO holds VALUES ('run-9', 'unknown_run', NULL, '{}', 14)")),
     ("stopped_catalogue_frozen", "job_submitted_after_the_stop", False, _sql("INSERT INTO jobs VALUES ('job-9', x'7b7d', '" + hashlib.sha256(b"{}").hexdigest() + "', NULL, 'run-9', 15)")),
     ("hold_cause", "a_stop_cause_as_hold", False, _sql("UPDATE holds SET cause = 'gen_ahead'")),
 )

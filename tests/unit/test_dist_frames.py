@@ -344,20 +344,39 @@ def test_the_envelope_peek_needs_a_decodable_link_id_and_attempt() -> None:
         '"n":2.0,"m":-1,"o":NaN',
         '"text":"}],\\"link\\":9","nested":{"link":1,"link":2}',
         '"deep":' + "[" * 100_000 + "-1" + "]" * 100_000,
+        r'"text":"\q"',
+        r'"text":"\u12"',
+        r'"text":"\\\"","more":"\\"',
+        '"text":"a\nb"',
+        r'"te\qxt":1',
+        '"text"',
+        '"x":',
+        '"x":]',
+        "junk",
+        "",
     ],
 )
 def test_the_envelope_peek_leaves_the_rest_of_the_object_unread(beside: str) -> None:
     assert frames.peek_envelope(f'{{{beside},"link":7, "attempt":2}}') == (7, 2)
+    assert frames.peek_envelope(f'{{"link":7, "attempt":2 ,{beside}}}') == (7, 2)
+
+
+@pytest.mark.parametrize("rest", ["} x", "}}", ",", ',"x":[', ',"x":"', ',"x":"\\', ',"x":[}', ',"link'])
+def test_the_envelope_peek_reads_no_further_than_a_whole_envelope(rest: str) -> None:
+    data = '{"link":7,"attempt":2' + rest
+    assert frames.peek_envelope(data) == (7, 2)
+    with pytest.raises(CodecError):
+        codec.decode(data)
 
 
 @pytest.mark.parametrize(
     "data",
     [
-        '{"link":7,"attempt":2} x',
         '{"link":7,"attempt":2',
-        '{"link":7,"attempt":2,"x":}',
-        '{"link":7,"attempt":2,"x":[',
-        '{"link":7,"attempt":2,"x":"',
+        '{"link":7,"x":"\\","attempt":2}',
+        '{"link":7,"x":["attempt":2}',
+        '{"link":7,"x":{"attempt":2}}',
+        '{"link":7} {"attempt":2}',
         '{"link":7,"attempt":2 "x":1}',
         '{"link":7,"li\\u006ek":7,"attempt":2}',
         '{"link":2.0,"attempt":2}',
@@ -366,7 +385,7 @@ def test_the_envelope_peek_leaves_the_rest_of_the_object_unread(beside: str) -> 
         b'{"link":7,"attempt":2,"x":"\xff"}',
     ],
 )
-def test_the_envelope_peek_refuses_an_object_it_cannot_follow(data: str | bytes) -> None:
+def test_the_envelope_peek_refuses_an_envelope_it_cannot_read_whole(data: str | bytes) -> None:
     with pytest.raises(CodecError):
         frames.peek_envelope(data)
 

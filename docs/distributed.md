@@ -229,7 +229,7 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
 | `hold_cause` | every hold has evidence and a hold cause |
 | `held_run_frozen` | no assignment of a held run is issued, and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
-| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, with the ownerless run row a hold of an unknown run needs) |
+| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
 
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
@@ -309,9 +309,10 @@ committed.
 | `held` | its run is held | disposed (`hold_admission`) |
 | `ordinary` | everything else | it applies, in the same transition |
 
-The first two classes read only the object's own shape and its `link` and `attempt` members, so a frame
-of a superseded link, or one arriving under the stop, is not ended for what the codec would refuse
-elsewhere in it. A frame's run is the one it names and the one its assignment belongs to. A held run's
+The first two classes read only the `link` and `attempt` members of the object, each whole and present
+once. Nothing else is read, so a frame of a superseded link, or one arriving under the stop, does not end
+the link for what the codec would refuse elsewhere in it: an invalid escape in another member, say, or
+text cut short after both. A frame's run is the one it names and the one its assignment belongs to. A held run's
 frames are still judged for stop and hold evidence, and what they prove is recorded
 (`held_evidence_still_judged`), before they are disposed. The link ack of a numbered frame says
 `applied` for an ordinary or duplicate frame and `refused` for one disposed under the stop or a hold or

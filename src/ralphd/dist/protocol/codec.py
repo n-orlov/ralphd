@@ -34,6 +34,8 @@ _SPACE = re.compile(r"[ \t\n\r]*")
 _NUMBER = re.compile(r"(-?(?:0|[1-9][0-9]*))(\.[0-9]+)?([eE][-+]?[0-9]+)?")
 _LITERALS: tuple[tuple[str, Any], ...] = (("null", None), ("true", True), ("false", False))
 _CONSTANTS = ("NaN", "Infinity", "-Infinity")
+_STRING_MARK = re.compile(r'["\\]')
+_STRUCTURE = re.compile(r'["\[\]{},]')
 _STRING = json.JSONEncoder(ensure_ascii=False)
 
 
@@ -213,64 +215,63 @@ def decode(data: bytes | bytearray | memoryview | str) -> Any:
     return value
 
 
-def _skip_value(text: str, at: int) -> int:
-    """Where the value starting at `at` ends, found by its brackets and strings alone, unjudged."""
-    depth = 0
-    while at < len(text):
-        char = text[at]
-        if char == '"':
-            _, at = json.decoder.scanstring(text, at + 1, False)  # type: ignore[attr-defined]
-        elif char in "[{":
-            depth, at = depth + 1, at + 1
-        elif depth and char in "]}":
-            depth, at = depth - 1, at + 1
+def _string_end(text: str, at: int) -> int:
+    """Past the closing quote of the string opening at `at`, its content unjudged; the text's end if none closes it."""
+    at += 1
+    while (match := _STRING_MARK.search(text, at)) is not None:
+        if match.group() == '"':
+            return match.end()
+        at = match.end() + 1  # the character after a backslash never closes the string
+    return len(text)
+
+
+def _member_texts(text: str, at: int) -> Iterator[str]:
+    """The text of each member of the object whose content starts at `at`, found by its strings, brackets and
+    commas alone. One that no comma or closing brace ends is cut short, and is left out."""
+    start, depth = at, 0
+    while (match := _STRUCTURE.search(text, at)) is not None:
+        mark, at = match.group(), match.end()
+        if mark == '"':
+            at = _string_end(text, match.start())
+        elif mark in "[{":
+            depth += 1
         elif depth:
-            at += 1
-            continue
-        elif char in ",}] \t\n\r":
-            return at
-        else:
-            at += 1
-            continue
-        if not depth:
-            return at
-    raise _syntax("the end of a value", at)
+            if mark != ",":
+                depth -= 1
+        elif mark != "]":
+            yield text[start : match.start()]
+            if mark == "}":
+                return
+            start = at
 
 
 def peek_members(data: bytes | bytearray | memoryview | str, names: tuple[str, ...]) -> dict[str, int]:
     """The named top-level members of one JSON object, each a number of at least 1.
 
-    For classification's envelope (P.3): only the object's own shape and these members are judged.
-    Everything else is skipped unread, so what the codec would refuse elsewhere in the document is
-    left to `decode`. A missing, repeated or ill-typed named member is a refusal.
+    For classification's envelope (P.3): only these members are judged. Whatever else the document holds,
+    inside another member or after the object, is left unread for `decode` to refuse. A missing,
+    repeated, cut short or ill-typed named member is a refusal, as is text that opens no object.
     """
     try:
         text = data if isinstance(data, str) else bytes(data).decode("utf-8")
-        found: dict[str, int] = {}
-        at = _skip(text, 0)
-        if text[at : at + 1] != "{":
-            raise CodecError("not_object", "not an object")
-        at = _skip(text, at + 1)
-        while text[at : at + 1] != "}":
-            key, at = _scan_key(text, at)
-            end = _skip_value(text, at)
-            if end == at:
-                raise _syntax("a value", at)
-            if key in names:
-                if key in found:
-                    raise CodecError("duplicate_key", key)
-                found[key] = POS.check(_parse_int(text[at:end]))
-            at = _skip(text, end)
-            if text[at : at + 1] == ",":
-                at = _skip(text, at + 1)
-            elif text[at : at + 1] != "}":
-                raise _syntax("a comma or the end of the object", at)
-        if _skip(text, at + 1) != len(text):
-            raise _syntax("the end of the document", at + 1)
-    except CodecError:
-        raise
-    except ValueError as exc:  # an unreadable string or undecodable bytes
-        raise CodecError("invalid_json", str(exc)) from None
+    except UnicodeDecodeError as exc:
+        raise CodecError("invalid_utf8", str(exc)) from None
+    at = _skip(text, 0)
+    if text[at : at + 1] != "{":
+        raise CodecError("not_object", "not an object")
+    found: dict[str, int] = {}
+    for member in _member_texts(text, at + 1):
+        start = _skip(member, 0)
+        if member[start : start + 1] != '"':
+            continue
+        try:
+            key, start = _scan_key(member, start)
+        except ValueError:  # what cannot be read as a key names none of `names`
+            continue
+        if key in names:
+            if key in found:
+                raise CodecError("duplicate_key", key)
+            found[key] = POS.check(_parse_int(member[start:].rstrip(" \t\n\r")))
     missing = [name for name in names if name not in found]
     if missing:
         raise CodecError("missing_field", ",".join(missing))

@@ -281,6 +281,11 @@ def test_a_frame_with_no_decodable_link_id_and_attempt_is_a_framing_failure(cont
         ',"type":"events","epoch":-1',
         ',"type":"log","x":NaN',
         ',"x":' + "[" * 100_000 + "1.5" + "]" * 100_000,
+        r',"type":"events","run":"\q"',
+        ',"type":"events","run":"a\nb"',
+        r',"ty\qpe":"events"',
+        ',"type":"events",',
+        ',"type":"events"} x{',
     ],
 )
 def test_what_the_codec_refuses_beside_the_envelope_waits_for_its_class(controller, rest):
@@ -342,6 +347,11 @@ def test_under_the_stop_only_evidence_is_recorded(controller):
     assert controller.committed("run-1") == [] and controller.committed("run-2") == []
     controller.close()
     assert consistency.classify_with_consistency(controller.path).ok
+    # the unknown run is evidence only through its hold
+    conn = sqlite3.connect(controller.path, isolation_level=None)
+    conn.execute("DELETE FROM holds WHERE run_id = 'run-nowhere'")
+    conn.close()
+    assert "stopped_catalogue_frozen" in consistency.classify_with_consistency(controller.path).detail
 
 
 def test_evidence_the_ledger_is_already_holding_commits_nothing(controller):
