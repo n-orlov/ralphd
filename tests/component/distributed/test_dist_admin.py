@@ -289,7 +289,11 @@ def test_the_client_exits_2_when_the_connection_closes_without_a_reply(short, ca
     assert "without a reply" in capsys.readouterr().err
 
 
-def test_an_oversized_request_is_refused_and_the_connection_ends(served):
+def test_a_request_too_long_to_store_is_refused_and_the_connection_ends(served, monkeypatch):
+    # the bound is SQLite's own on one row, too long a line to send in a test
+    assert served.conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) - admin_server.MAX_REQUEST_BYTES == 1 << 20
+    monkeypatch.setattr(admin_server, "MAX_REQUEST_BYTES", 4096)
+
     async def scenario():
         path = str(served.directory / "s")
         async with await admin_server.serve(served.admin, path):
@@ -373,13 +377,32 @@ def test_submit_queues_a_job_and_the_listing_shows_it(served):
         ({"run": "run-9", "payload": {}, "node": 3}, "bad_request", 400),
         ({"run": "run-9"}, "bad_request", 400),
         ({"run": "run-9", "payload": {}, "job": "j"}, "bad_request", 400),
-        ({"run": "run-9", "payload": {"x": "y" * admin_server.MAX_PAYLOAD_BYTES}}, "payload_too_large", 413),
     ],
 )
 def test_submit_refuses_what_it_cannot_take(served, arguments, reason, status):
     before = served.generation()
     assert served.ask("submit", **arguments) == refused(reason, status)
     assert (served.generation(), served.rows("SELECT * FROM jobs")) == (before, [])
+
+
+@pytest.mark.parametrize("size", [48 << 10, 128 << 10, 5 << 20], ids=["48K", "128K", "5M"])
+def test_submit_takes_a_payload_of_any_size(served, size):
+    """No size is refused here, over the socket or in the verb: the job is queued and stored whole."""
+    payload = {"events": 1, "x": '"' * size}
+    request = codec.canonical_dumps({"verb": "submit", "run": "run-1", "payload": payload})
+
+    async def scenario():
+        path = str(served.directory / "s")
+        async with await admin_server.serve(served.admin, path):
+            return await asyncio.to_thread(admin._ask, path, request)
+
+    reply = codec.decode(asyncio.run(scenario()))
+    assert reply == {"ok": True, "job": reply["job"], "run": "run-1"}
+    data = codec.canonical_dumps(payload)
+    (stored,) = served.rows("SELECT job_id, payload, payload_sha256 FROM jobs")
+    assert stored == (reply["job"], data, hashlib.sha256(data).hexdigest())
+    assert served.rows("SELECT job_id FROM queue") == [(reply["job"],)]
+    assert served.consistent() == []
 
 
 def test_a_second_job_for_a_run_is_refused(served):

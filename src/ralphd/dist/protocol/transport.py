@@ -20,7 +20,8 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 
 SCHEMES: tuple[str, ...] = ("ws", "wss")
-# the one bound on the wire's frame size; a frame above it ends the link
+# the bound on a frame the controller receives; one above it ends the link. A worker bounds none: an
+# assignment carries its payload whole, and a frame refused for its size would only be sent again
 MAX_FRAME_BYTES = 1 << 20
 
 TRANSPORT_REFUSALS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
@@ -83,7 +84,7 @@ def dial(
         close_timeout=None,
         open_timeout=open_timeout,
         proxy=None,
-        max_size=MAX_FRAME_BYTES,
+        max_size=None,
         **kwargs,
     )
 

@@ -25,9 +25,6 @@ from ralphd.dist.protocol.frames import array_of
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
 
-# a payload of one frame, escaped once more, and the rest of a request
-MAX_REQUEST_BYTES = 4 << 20
-
 CONFIG_FIELDS: dict[str, codec.Field] = {
     "socket": codec.STR,
     "run_root": codec.STR,
@@ -64,7 +61,7 @@ async def _connection(
                 break
             writer.write(codec.canonical_dumps(launcher.handle(line)) + b"\n")
             await writer.drain()
-    except (ConnectionError, ValueError):  # gone, or a line over the bound
+    except ConnectionError:
         pass
     finally:
         writer.close()
@@ -75,7 +72,7 @@ async def serve(launcher: Launcher, socket_path: str) -> asyncio.Server:
     server = await asyncio.start_unix_server(
         functools.partial(_connection, launcher),
         path=socket_path,
-        limit=MAX_REQUEST_BYTES,
+        limit=sys.maxsize,  # a payload too long to start an engine with is answered, not cut off
         start_serving=False,
     )
     os.chmod(socket_path, 0o600)  # before the socket listens

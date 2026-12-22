@@ -688,6 +688,24 @@ async def test_the_socket_serves_idempotent_requests(short_dir) -> None:
         launcher.close()
 
 
+async def test_the_socket_answers_a_payload_of_any_size(short_dir) -> None:
+    """One no engine can be started with is refused with evidence, however long: never cut off."""
+    root = short_dir / "runs"
+    provision(root)
+    spawns = Spawns(root)
+    launcher = open_launcher(root, spawn=spawns)
+    server = await serve(launcher, str(short_dir / "s"))
+    try:
+        payload = '{"a":"%s"}' % ("x" * (5 << 20))
+        assert await ask(short_dir / "s", start(payload=payload), query()) == [
+            reply("refused", "invalid_payload")
+        ] * 2
+        assert spawns.argvs == []
+    finally:
+        server.close()
+        launcher.close()
+
+
 @pytest.mark.parametrize(
     "request_, state",
     [(end("cancel"), "cancelled"), (end("stop"), "cancelled"), (start(payload="x"), "refused")],

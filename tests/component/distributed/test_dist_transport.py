@@ -78,6 +78,27 @@ async def test_a_text_frame_round_trips_unchanged():
             assert await transport.recv_text(client) == '{"type":"hello"}'
 
 
+async def test_a_worker_receives_a_frame_of_any_size_and_the_controller_a_bounded_one():
+    """An assignment carries its payload whole; what a worker sends is bounded."""
+    text = "x" * (6 * transport.MAX_FRAME_BYTES)
+
+    async def handler(connection):
+        await transport.send_text(connection, text)
+        try:
+            await transport.recv_text(connection)
+        except ConnectionClosed:
+            pass
+
+    async with transport.listen(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with transport.dial(f"ws://127.0.0.1:{port}") as client:
+            assert await transport.recv_text(client) == text
+            await transport.send_text(client, "x" * (transport.MAX_FRAME_BYTES + 1))
+            with pytest.raises(ConnectionClosed) as closed:
+                await transport.recv_text(client)
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == 1009  # message too big
+
+
 async def test_a_binary_frame_from_the_worker_is_refused_and_the_transport_aborted():
     outcome: asyncio.Future = asyncio.get_running_loop().create_future()
 

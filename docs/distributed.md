@@ -100,7 +100,8 @@ never offered or accepted. The library's keepalive pings and close timeouts are 
 application heartbeat, and a transport that must end is aborted without a close handshake. Environment
 proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. A TLS
 context is accepted only for `wss://` and only if it verifies certificate and hostname; any other is
-refused as `unverified_tls`.
+refused as `unverified_tls`. The controller receives frames of at most 1 MiB, and a longer one ends the
+link; a worker receives frames of any size, since an assignment carries its payload whole.
 
 ## The admin interface
 
@@ -108,12 +109,13 @@ The controller serves a Unix socket, `admin_socket` in its configuration (put it
 mode `0600`, set before it listens. There is no TCP listener and no authentication: whoever can open the
 socket is the operator. A request is one line holding one JSON object, its `verb` beside the verb's
 arguments, decoded by the codec; each gets one line back, in order, and a connection takes any number of
-them. A line with no end is no request, and a line of more than 4 MiB is refused `bad_request` and ends
-the connection.
+them. A line with no end is no request. A line longer than SQLite can store in one row (10^9 bytes, less
+1 MiB for the row's other columns) is refused `bad_request` and ends the connection.
 
 `python -m ralphd.dist.admin <socket> <verb> [json]` sends one request, `json` being the object of the
 verb's arguments, and prints the reply line. It exits 0 on an answer, 1 on a refusal and 2 when it could
-not ask (bad usage, or no reply).
+not ask (bad usage, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
+longer request is written to the socket.
 
 An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
 and changes nothing. A verb that mutates runs as one ledger transition and answers after its commit, so a
@@ -137,10 +139,10 @@ and a registration is never replaced.
 
 `submit` commits a job and queues it, for any node or for the named one; a node that is not connected, or
 not yet registered, leaves it queued. The run id is one directory name under a run root (else `bad_run`).
-The payload is at most 48 KiB as canonical JSON (else `payload_too_large`), so that it fits one frame and
-one launch argument. A run belongs to the job that first named it: a second submission of a run, or one
-of a run a non-owner row names, is refused `run_owned` (`owner_check`). A held run takes no submission
-(`held`).
+A payload is not judged by its size: it is queued and assigned whole, and one too long to start an engine
+with is refused by the launcher (`invalid_payload`), which settles the run as never started. A run
+belongs to the job that first named it: a second submission of a run, or one of a run a non-owner row
+names, is refused `run_owned` (`owner_check`). A held run takes no submission (`held`).
 
 `runs`, `jobs`, `assignments` and `events` are the paged listings below, `items` being rows by column name
 and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
@@ -166,7 +168,6 @@ While the stop stands the verbs that mutate, `register` and `submit`, are refuse
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
 | 409 | `node_registered`, `identity_registered`, `run_owned`, `held` |
-| 413 | `payload_too_large` |
 | 500 | `backup_failed` |
 | 503 | `stopped` |
 

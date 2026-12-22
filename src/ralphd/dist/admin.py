@@ -52,7 +52,6 @@ STATUS: dict[str, int] = {
     "identity_registered": 409,
     "run_owned": 409,
     "held": 409,
-    "payload_too_large": 413,
     "backup_failed": 500,
     "stopped": 503,
 }

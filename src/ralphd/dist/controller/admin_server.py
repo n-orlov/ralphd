@@ -25,9 +25,9 @@ from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.store import backup, listing
 from ralphd.dist.store.catalogue import CatalogueUnsupported
 
-MAX_REQUEST_BYTES = 4 << 20
-# the canonical payload's bound: escaped once more it still fits one frame and one launch argument
-MAX_PAYLOAD_BYTES = 48 << 10
+# what SQLite can store in one row (10^9 bytes), less room for the row's other columns: a payload
+# filling a longer line could not be committed. It is no judgement of a payload, which is the launcher's to make
+MAX_REQUEST_BYTES = 10**9 - (1 << 20)
 MAX_DISCONNECTS = 64
 
 Arguments = dict[str, Any]
@@ -92,8 +92,6 @@ class Admin:
         if not isinstance(payload, dict) or node == "":
             raise admin.Refused("bad_request", "payload is an object, node a name or null")
         data = codec.canonical_dumps(payload)
-        if len(data) > MAX_PAYLOAD_BYTES:
-            raise admin.Refused("payload_too_large")
         job = uuid.uuid4().hex
 
         def decide(view: View) -> Decision:
