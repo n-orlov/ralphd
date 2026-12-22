@@ -841,8 +841,22 @@ frame is sent.
 | has a final below the highest buffered seq a manifest has listed for its (run, epoch), this one or an earlier one (`final_not_below_buffered`) | `completion_conflict` |
 | differs from the tuple the catalogue committed for the assignment (`first_tuple_final`) | `completion_conflict` |
 
-A frame naming another installation's assignment also holds its run `conflicting_copy`. The launcher's
-read beside a tuple is compared on a manifest entry ("The manifest").
+A frame naming another installation's assignment also holds its run `conflicting_copy`.
+
+**Launcher agreement.** Every delivery carries the launcher's read beside the tuple, on a manifest entry
+(`entry_agrees_with_launcher`) and on a `finished` frame (`frame_agrees_with_launcher`). The tuple must say
+what that read says, else the run is held `completion_unproven`:
+
+| The launcher reads | The tuple |
+|---|---|
+| `exited` | evidence `child` or `record` as read, the read's outcome, and as `final` the count of the exit record's final mark when the read has one |
+| `cancelled` | evidence `cancelled`, outcome `aborted`, final 0 |
+| `refused` | evidence `refused`, outcome `failed`, final 0 |
+| any other state | none agrees |
+
+The comparison is made before duplicate handling, so an equal repeat of a committed tuple holds too when
+its read disagrees, and also when another cause already holds the entry or the run: the hold is recorded
+beside it.
 
 A tuple with no cause, of a run with no hold and under no stop, commits as the assignment's
 `completion_pending`, and that first one is fixed; an equal one later is a duplicate and changes nothing.
@@ -1221,6 +1235,7 @@ Each leaves the run without a verdict or a further position, and other runs proc
 |---|---|---|
 | 20 | an event at a committed position with other content, one above a pending or settled final, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
 | 21 | a second, different tuple; a tuple below the committed position or the highest buffered seq | `completion_conflict`, with `completion_unproven` when the launcher contradicts it |
+| 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause | `completion_unproven`; nothing settles |
 | 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
 

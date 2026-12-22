@@ -33,7 +33,7 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from ralphd.dist.controller import classification, completion, delivery, events
+from ralphd.dist.controller import classification, compat, completion, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds
@@ -299,6 +299,9 @@ def _finished_holds(view: View, node: str, installation: str, frame: frames.Fram
     )
     if frame["run"] != run and seam.enabled("tuple_validated"):
         causes.insert(0, (frames.COMPLETION_UNPROVEN, "run"))
+    # beside any other cause, and of a duplicate too: contradictions are judged first
+    if not compat.tuple_agrees(tup, frame["launcher"]) and seam.enabled("frame_agrees_with_launcher"):
+        causes.append((frames.COMPLETION_UNPROVEN, "launcher"))
     return found + [HoldCause(run, cause, {**evidence, "check": check}, installation) for cause, check in causes]
 
 

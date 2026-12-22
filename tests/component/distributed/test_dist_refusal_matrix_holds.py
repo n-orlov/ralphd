@@ -8,6 +8,9 @@ Rows 21 and 24: a completion that contradicts what the catalogue holds (PRD P.9,
 short tuple is the worker's own `finished` frame or `hello` altered on the way; a rolled back record is
 the worker's own earlier one put back, and reported by its next scan.
 
+Row 22: a tuple that proves nothing: by itself, or against the launcher's read beside it. The worker's
+own `finished` frame or `hello` is altered on the way (PRD P.9).
+
 Row 28: every case of unavailable history (PRD P.10). An engine's source is damaged in one way at a
 time, the worker's ingestion finds it, and its report on a live link holds the run, neither the
 worker's buffer nor the controller's cursors moving.
@@ -34,8 +37,18 @@ from ralphd.dist.protocol import codec, engine_records, frames
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
-from tests.component.distributed.test_dist_links import Connection, Wire, changed, decoded, emitted, of_type, wire
+from tests.component.distributed.test_dist_links import (
+    Connection,
+    Wire,
+    assigned,
+    changed,
+    decoded,
+    emitted,
+    of_type,
+    wire,
+)
 
 pytestmark = pytest.mark.component
 
@@ -477,6 +490,82 @@ async def test_hold_completion_conflict(wire, name: str) -> None:
     assert wire.rows(VERDICTS) == ([("run-1", "succeeded", 3)] if one.verdict else [])
     assert wire.committed() == list(range(1, one.cursor + 1))
     assert set(wire.rows(HOLDS)) >= {("run-1", cause) for cause in one.causes}
+
+
+async def refused_start(wire: Wire) -> tuple[list[str], str]:
+    """run-1's start was refused before any engine: no event frame, and the `finished` frame of the
+    never-started tuple, not delivered."""
+
+    async def refused(run: str, assignment: str) -> dict:
+        return reply("refused")
+
+    wire.query, wire.reads_launcher = refused, True
+    await assigned(wire, "run-1")
+    await wire.ingest()
+    sent = wire.take_up()
+    assert [decoded(frame)["type"] for frame in sent] == ["finished"]
+    return [], sent[0]
+
+
+class Unproven(NamedTuple):
+    """What is changed of a delivery that would otherwise settle."""
+
+    tup: dict
+    launcher: dict = {}
+    started: bool = True  # an engine ran and exited, or the start was refused
+
+
+UNPROVEN = {
+    "null_evidence": Unproven({"evidence": None}),
+    # a `finished` frame names it by its run, a manifest entry by its record's assignment
+    "another_id": Unproven({"assignment": "a-other"}),
+    "an_outcome_its_evidence_does_not_give": Unproven({"outcome": "cancelled"}, {"outcome": "cancelled"}),
+    "the_outcome_alone": Unproven({"outcome": "failed"}),
+    "the_evidence_kind_alone": Unproven({"evidence": "child"}),
+    "the_final_alone": Unproven({"final": 4}),
+    "a_flipped_never_started_pair": Unproven({"evidence": "cancelled", "outcome": "aborted"}, started=False),
+}
+
+
+@pytest.mark.parametrize(
+    "name,delivery",
+    [(name, delivery) for name in UNPROVEN for delivery in ("finished_frame", "manifest_entry")]
+    # only a manifest entry reads a lock
+    + [("the_outcome_alone", "manifest_entry_beside_a_held_lock")],
+)
+async def test_hold_completion_unproven(wire, name: str, delivery: str) -> None:
+    one = UNPROVEN[name]
+    events, finished = await (completed if one.started else refused_start)(wire)
+    causes = ["completion_unproven"]
+    history: list[int] = []
+
+    if delivery == "finished_frame":
+        for frame in events:  # the history is whole: an accepted tuple would settle at once
+            assert wire.give_up(frame)
+        history = list(range(1, len(events) + 1))
+        fields = decoded(finished)
+        if name == "another_id":
+            forged = changed(finished, run="run-9")
+        else:
+            forged = changed(
+                finished, tuple={**fields["tuple"], **one.tup}, launcher={**fields["launcher"], **one.launcher}
+            )
+        assert wire.give_up(forged)
+    else:
+
+        def alter(entry: dict) -> None:
+            entry["completion"].update(one.tup)
+            entry["launcher"].update(one.launcher)
+            if delivery.endswith("held_lock"):
+                holder = {"assignment": entry["assignment"], "epoch": entry["epoch"]}
+                entry["lock"] = {"reading": "own", "holder": holder}
+                causes.append("execution_mismatch")
+
+        admit(wire, redigested(await wire.hello(), alter))
+
+    assert sorted(wire.rows(HOLDS)) == [("run-1", cause) for cause in causes]
+    assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
+    assert wire.committed() == history
 
 
 class Rolled(NamedTuple):

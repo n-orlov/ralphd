@@ -13,6 +13,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import codec
+from ralphd.testing.distfake import manifests
 from tests.component.distributed.test_dist_links import Wire, changed, decoded, wire
 from tests.component.distributed.test_dist_refusal_matrix_holds import (
     HOLDS,
@@ -20,6 +21,7 @@ from tests.component.distributed.test_dist_refusal_matrix_holds import (
     VERDICTS,
     admit,
     completed,
+    redigested,
 )
 
 pytestmark = pytest.mark.component
@@ -112,3 +114,46 @@ async def test_a_finished_frame_that_proves_nothing_commits_no_tuple(wire: Wire,
 
     assert ("run-1", "completion_unproven") in wire.rows(HOLDS)
     assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
+
+
+@pytest.mark.parametrize("tuples", ["equal", "conflicting"])
+@pytest.mark.parametrize("delivery", ["finished_frame", "manifest_entry"])
+@pytest.mark.parametrize("first", ["pending", "settled"])
+async def test_tuple_launcher_disagreement_holds(wire, first: str, delivery: str, tuples: str) -> None:
+    """A tuple delivered again, the committed one or another, against a launcher read that says
+    something else: held before it is taken for a duplicate, and beside the conflict."""
+    await completed(wire)
+    admit(wire, await wire.hello())  # the first tuple, none of its events yet: pending
+    await wire.connect()
+    wire.collect()
+    for message in wire.take_down():
+        await wire.give_down(message)
+    *events, finished = wire.take_up()
+    if first == "settled":
+        for message in events:
+            assert wire.give_up(message)
+    verdicts = SUCCEEDED if first == "settled" else []
+    assert (wire.rows(PENDING), wire.rows(VERDICTS), wire.rows(HOLDS)) == (SUCCEEDED, verdicts, [])
+
+    fields = decoded(finished)
+    # a conflicting tuple against the true read, or the committed one against a read of another outcome
+    tup = {"outcome": "failed"} if tuples == "conflicting" else {}
+    read = manifests.launcher("exited", outcome="succeeded", evidence="record", mark=fields["launcher"]["mark"])
+    if tuples == "equal":
+        read["outcome"] = "failed"
+
+    if delivery == "finished_frame":
+        number = fields["number"] if first == "settled" else decoded(events[0])["number"]
+        forged = changed(finished, tuple={**fields["tuple"], **tup}, launcher=read, number=number)
+        assert wire.give_up(forged)
+    else:
+
+        def alter(entry: dict) -> None:
+            entry["completion"].update(tup)
+            entry["launcher"] = read
+
+        admit(wire, redigested(await wire.hello(), alter))
+
+    causes = ["completion_conflict"] if tuples == "conflicting" else []
+    assert sorted(wire.rows(HOLDS)) == [("run-1", cause) for cause in [*causes, "completion_unproven"]]
+    assert (wire.rows(PENDING), wire.rows(VERDICTS)) == (SUCCEEDED, verdicts)

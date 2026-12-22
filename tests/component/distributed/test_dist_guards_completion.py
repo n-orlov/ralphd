@@ -6,9 +6,9 @@ controller (``tests.component.distributed.test_dist_ingest.Rig``). The never-sta
 job to a real controller, hands its frames to the worker's real session by hand and starts it at a
 real launcher, which refuses it before any engine is spawned.
 
-In the rows of the controller's checks the real worker reports an engine that exited after three events
-(``tests.component.distributed.test_dist_links.Wire``), and one of its frames is altered or repeated
-on the way, with the next link number where it is a new one.
+In the rows of the controller's checks the real worker reports an engine that exited after three events,
+or a start its launcher refused (``tests.component.distributed.test_dist_links.Wire``), and one of its
+frames or its `hello` is altered or repeated on the way, a new frame with the next link number.
 """
 
 from __future__ import annotations
@@ -38,7 +38,16 @@ from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed.test_dist_dispatch import Controlling, ask
 from tests.component.distributed.test_dist_guards_events import Died, DiesAtTheMark
 from tests.component.distributed.test_dist_ingest import LOST, rig_at
-from tests.component.distributed.test_dist_refusal_matrix_holds import HOLDS, VERDICTS, completed, other_tuple
+from tests.component.distributed.test_dist_refusal_matrix_holds import (
+    HOLDS,
+    PENDING,
+    VERDICTS,
+    admit,
+    completed,
+    other_tuple,
+    redigested,
+    refused_start,
+)
 from tests.component.distributed.test_dist_links import Connection, Wire, changed, decoded, wire
 
 pytestmark = pytest.mark.component
@@ -233,21 +242,85 @@ async def test_guard_nothing_above_final(wire, variant: str) -> None:
     assert seam.hits()["nothing_above_final"] > 0
 
 
-@pytest.mark.parametrize("variant", ["final_below_committed_valid_evidence"])
+@pytest.mark.parametrize("variant", ["final_below_committed_valid_evidence", "null_evidence_wrong_outcome"])
 async def test_guard_tuple_validated(wire, variant: str) -> None:
-    """J5: three events are committed and a tuple says the history ends at 2, its form, outcome,
-    evidence and launcher read all sound."""
+    """J5: three events are committed and either a tuple says the history ends at 2, its form, outcome,
+    evidence and launcher read all sound, or a manifest entry's tuple has `null` evidence and an
+    outcome its launcher read does not give (both guards find that one)."""
     events, finished = await completed(wire)
     for frame in events:
         assert wire.give_up(frame)
 
-    assert wire.give_up(other_tuple(finished, final=2))
+    if variant == "final_below_committed_valid_evidence":
+        assert wire.give_up(other_tuple(finished, final=2))
+        cause, guards = "completion_conflict", ["tuple_validated"]
+    else:
+        admit(wire, redigested(await wire.hello(), lambda e: e["completion"].update(evidence=None, outcome="failed")))
+        cause, guards = "completion_unproven", ["tuple_validated", "entry_agrees_with_launcher"]
 
-    assert wire.rows(HOLDS) == [("run-1", "completion_conflict")], (
-        "J5: a final below the committed history was delivered and its run is not held"
+    assert wire.rows(HOLDS) == [("run-1", cause)], "J5: a tuple that proves nothing was delivered and its run is not held"
+    assert wire.rows(VERDICTS) == [] and wire.rows(PENDING) == []
+    assert all(seam.hits()[guard] > 0 for guard in guards)
+
+
+@pytest.mark.parametrize("variant", ["wrong_outcome", "never_started_flipped"])
+async def test_guard_entry_agrees_with_launcher(wire, variant: str) -> None:
+    """J5: a manifest entry's tuple, sound by itself, says something else than the launcher read beside
+    it: another outcome than the engine's, or cancelled for a start the launcher refused."""
+    started = variant == "wrong_outcome"
+    events, _ = await (completed if started else refused_start)(wire)
+    for frame in events:
+        assert wire.give_up(frame)
+    change = {"outcome": "failed"} if started else {"evidence": "cancelled", "outcome": "aborted"}
+
+    admit(wire, redigested(await wire.hello(), lambda entry: entry["completion"].update(change)))
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_unproven")], (
+        "J5: an entry the launcher's read contradicts was delivered and its run is not held"
     )
-    assert wire.rows(VERDICTS) == [] and wire.rows("SELECT * FROM completion_pending") == []
-    assert seam.hits()["tuple_validated"] > 0
+    assert wire.rows(VERDICTS) == [] and wire.rows(PENDING) == []
+    assert seam.hits()["entry_agrees_with_launcher"] > 0
+
+
+@pytest.mark.parametrize("variant", ["finished_frame"])
+async def test_guard_frame_agrees_with_launcher(wire, variant: str) -> None:
+    """J5: the history is committed and a `finished` frame's tuple has another outcome than the
+    launcher read it carries."""
+    events, finished = await completed(wire)
+    for frame in events:
+        assert wire.give_up(frame)
+
+    assert wire.give_up(changed(finished, tuple={**decoded(finished)["tuple"], "outcome": "failed"}))
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_unproven")], (
+        "J5: a frame the launcher's read contradicts was delivered and its run is not held"
+    )
+    assert wire.rows(VERDICTS) == [] and wire.rows(PENDING) == []
+    assert seam.hits()["frame_agrees_with_launcher"] > 0
+
+
+@pytest.mark.parametrize("variant", ["lost_acceptance_then_null_evidence"])
+async def test_guard_causes_before_apply(wire, variant: str) -> None:
+    """J7: the worker's `accepted` is lost, so the assignment is still `sent` when a manifest brings its
+    record, with a tuple of `null` evidence: nothing ordinary of the run may apply."""
+    await wire.submit("run-1")
+    wire.reads_launcher = True
+    await wire.connect()
+    for message in wire.take_down():
+        await wire.give_down(message)
+    wire.take_up()  # the acceptance is lost
+    wire.engine("run-1", 3)
+    wire.end()
+    await wire.ingest()
+    delivered = "SELECT delivery FROM assignments"
+    assert wire.rows(delivered) == [("sent",)]
+
+    admit(wire, redigested(await wire.hello(), lambda entry: entry["completion"].update(evidence=None)))
+
+    assert wire.rows(HOLDS) == [("run-1", "completion_unproven")]
+    assert wire.rows(delivered) == [("sent",)], "J7: a held run's delivery was taken as accepted"
+    assert wire.rows(VERDICTS) == [] and wire.rows(PENDING) == []
+    assert seam.hits()["causes_before_apply"] > 0 and seam.hits()["entry_agrees_with_launcher"] > 0
 
 
 @pytest.mark.parametrize("variant", ["second_tuple"])
