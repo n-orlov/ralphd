@@ -9,12 +9,13 @@ The configuration is one JSON object: ``listen_host`` and ``listen_port`` (where
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
-runs the migrations and opens its listener and admin socket.
+runs the migrations, gives that connection to the ledger and opens its listener and admin socket.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import sqlite3
 import sys
@@ -23,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import RunLock, try_lock_file
 from ralphd.dist.protocol import codec, transport
 from ralphd.dist.protocol.clock import SystemClock
@@ -50,7 +52,10 @@ CONFIG_FIELDS: dict[str, codec.Field] = {
     "heartbeat_deadline": codec.POS,
 }
 
-Serve = Callable[[Controller, dict[str, Any], sqlite3.Connection], Awaitable[None]]
+Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
+
+# the ledger's lock, not the thread that opened the connection, is what serializes its use
+_connect = functools.partial(sqlite3.connect, check_same_thread=False)
 
 
 class BadConfig(Exception):
@@ -136,7 +141,7 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
     if verdict.reason is not None:
         raise StartRefused(verdict.reason, verdict.detail)
     try:
-        conn = store.open_connection(catalogue, connect=seams.get("connect", sqlite3.connect))
+        conn = store.open_connection(catalogue, connect=seams.get("connect", _connect))
         try:
             store.migrate(conn)
         except BaseException:
@@ -155,7 +160,7 @@ async def _no_verbs_yet(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     writer.close()
 
 
-async def serve_forever(controller: Controller, config: dict[str, Any], catalogue: sqlite3.Connection) -> None:
+async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
     """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
     async with transport.listen(_no_frames_yet, config["listen_host"], config["listen_port"]) as listener:
         admin = await asyncio.start_unix_server(_no_verbs_yet, path=config["admin_socket"], start_serving=False)
@@ -177,7 +182,7 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     with lock:
         conn = open_catalogue(catalogue, **seams)
         try:
-            asyncio.run(serve(Controller(clock=SystemClock()), config, conn))
+            asyncio.run(serve(Controller(clock=SystemClock()), config, Ledger(conn)))
         finally:
             conn.close()
 

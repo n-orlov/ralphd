@@ -27,6 +27,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start
+from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import try_lock_file
 from ralphd.dist.protocol import codec
 from ralphd.dist.store import catalogue as store
@@ -101,10 +102,10 @@ class Start:
                 }
             )
         )
-        self.served: list[sqlite3.Connection] = []
+        self.served: list[Ledger] = []
 
-    async def _serve(self, controller, config, catalogue) -> None:
-        self.served.append(catalogue)  # in place of the listener and the admin socket
+    async def _serve(self, controller, config, ledger) -> None:
+        self.served.append(ledger)  # in place of the listener and the admin socket
 
     def here(self, *flags: str, **seams) -> int:
         return start.main([*flags, str(self.config)], serve=self._serve, **seams)
@@ -408,8 +409,9 @@ def test_a_start_that_passes_holds_the_lock_and_serves_on_the_migrated_catalogue
     command = case(_catalogue(work))
     observed: list = []
 
-    async def serve(controller, config, catalogue):
-        observed.append((try_lock_file(start.lock_file(command.catalogue)), store.schema_version(catalogue)))
+    async def serve(controller, config, ledger):
+        version = ledger.read(lambda view: view.one("SELECT schema_version FROM catalogue_meta")[0])
+        observed.append((try_lock_file(start.lock_file(command.catalogue)), version))
 
     assert start.main([str(command.config)], serve=serve) == 0
     assert observed == [(None, store.latest_version())]

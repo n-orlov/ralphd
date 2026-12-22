@@ -272,6 +272,24 @@ installations and ownership, the launcher, the scan and the hello, the manifest 
 compatibility table, completion and the verdict, history and ingestion, links, commands, the stop and
 holds, and process start. Each is described here as the code implements it.
 
+### The ledger
+
+`ralphd.dist.controller.ledger` is the only path that mutates a catalogue table. A transition is a
+synchronous function of a read-only view of the live catalogue that returns the writes to make and the
+effects they cause. The ledger runs it and its writes in one SQLite transaction under one
+controller-wide lock (`ledger_atomic`), so no other transition or read through the ledger falls between
+a precondition and its commit. It raises the generation by one for each commit and hands the effects
+back only after that commit has returned. A transition with nothing to write commits nothing and keeps
+the generation, and one that refuses leaves the catalogue as it was.
+
+The ledger owns the catalogue's one writing connection. Outside a transition's writes SQLite refuses
+every statement on it but a read.
+
+A commit that fails, or a catalogue that cannot be read inside a transition, ends the controller at
+once with exit status 3 and `controller: commit_failed: <detail>` on standard error. Whether the commit
+reached the disk is then unknown, so nothing it would have caused is sent; the next start reads what is
+there.
+
 ### Durable writes
 
 `ralphd.dist.protocol.durable` replaces a durable record whole: it writes a temporary file in the
