@@ -755,6 +755,14 @@ restarted worker, or one that trimmed its buffer, goes on from verified state. I
 second while an engine is starting or live or something cannot be read, and reads an exited engine's
 source once.
 
+**The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
+first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then
+buffers anything of that engine, so the frame precedes every `events` frame of the assignment. A record
+written after a link's `hello` was sent has its frame sent after that link's `welcome`. With no link, the
+next `hello` carries the state `live`, and no later link sends the frame again. A `live` record is not
+redelivered: a resend is for a `pending` record, or for one still `sent` that the manifest lacks. An
+engine first seen `exited` leaves its record `pending`.
+
 A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
 one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
 

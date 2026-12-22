@@ -14,6 +14,10 @@ killed or its link cut:
 A lost launcher reply is one the launcher never sends (``lose``), or one a killed worker never reads
 (``reply``).
 
+A worker writes a record ``live`` once it reads the engine so, and a ``live`` record is not
+redelivered. To redeliver a ``pending`` record beside a running engine, ``run-1``'s worker cannot make
+that write until the test lets it.
+
 Run as a program, this module is one of those processes: ``worker <dir> <point>``, ``launcher <dir>
 <point>``, or ``engine <dir> <point> <launch argument>``. A process stops only at its own point, only
 for ``run-1`` and only once the test has armed it. Each process's waits (backoff, the pause between
@@ -78,6 +82,7 @@ SCRIPTS = {
 ARMED = "armed"  # once it is there, a process stops at its point
 SPAWNS = "spawns"  # one line per engine the launcher spawned: run, pid, start time
 ASKED = "asked"  # one line per `start` the launcher was asked: the run
+LIVE = "live-allowed"  # once it is there, a worker may write `run-1`'s record ``live``
 
 
 # --- the processes ----------------------------------------------------------------------------------
@@ -113,6 +118,19 @@ def lines(directory: str | os.PathLike[str], name: str) -> list[str]:
         return []
 
 
+class HeldPending(WorkerRecords):
+    """Records whose ``live`` write of `FAULTED` fails, and is tried again, until `LIVE` is there."""
+
+    def __init__(self, directory: str) -> None:
+        super().__init__(os.path.join(directory, "state"))
+        self.gate = os.path.join(directory, LIVE)
+
+    async def mark_live(self, assignment):
+        if self.assignment(assignment)["run"] == FAULTED and not os.path.exists(self.gate):
+            raise OSError("the test holds this record pending")
+        return await super().mark_live(assignment)
+
+
 def worker_process(directory: str, point: str) -> None:
     """The worker's start, as ``python -m ralphd.dist.worker`` makes it, over the ``start`` point."""
     barrier = Armed(directory, point)
@@ -128,7 +146,7 @@ def worker_process(directory: str, point: str) -> None:
     config = worker_start.load_config(os.path.join(directory, "worker.json"))
     with worker_start.sole_worker(config["state_dir"]):
         installation = worker_start.check_installation(config["state_dir"], config["run_root"])
-        worker = Worker(clock=Quick(), store=WorkerRecords(config["state_dir"]))
+        worker = Worker(clock=Quick(), store=HeldPending(directory))
         asyncio.run(worker_start.serve_forever(worker, config, installation))
 
 
@@ -311,25 +329,40 @@ class Cluster:
         assert [one["seq"] for one in self.oracle(run, "event")] == list(range(1, SCRIPTS[run]["events"] + 1))
         assert [one["outcome"] for one in self.oracle(run, "exit")] == ["succeeded"]
 
-    async def reported(self) -> dict[str, tuple[str, str, str]]:
+    async def reported(self, *, redelivered: bool = True) -> dict[str, tuple[str, str, str]]:
         """Reconnect, and return each run's (record state, launcher state, lock reading) as the next
         hello gives them, once the launcher has been asked again for what was redelivered."""
         asked = self.asked(FAULTED)
         hello = await self.hello_after(self.cut())
-        await wait_for_event_async(lambda: self.asked(FAULTED) > asked or None, what="the redelivered start")
+        if redelivered:
+            await wait_for_event_async(lambda: self.asked(FAULTED) > asked or None, what="the redelivered start")
         return {
             entry["run"]: (entry["state"], entry["launcher"]["state"], entry["lock"]["reading"])
             for entry in hello["entries"]
         }
 
+    async def let_live(self) -> None:
+        """Let the worker write `FAULTED`'s record ``live``, and wait until it has."""
+        (self.directory / LIVE).touch()
+        records = WorkerRecords(self.directory / "state")
+        await wait_for_event_async(
+            lambda: all(record["state"] == "live" for record in records.assignments()) or None,
+            what="every record to be written live",
+        )
+
     async def assert_one_engine_and_no_hold(self) -> None:
-        """Both engines are reported, re-adopted while running and then ended, and each run had one."""
+        """Both engines are reported, re-adopted while running and then ended, and each run had one.
+        A ``pending`` record is redelivered by resend, beside its running engine too."""
         await self.at_hold(FAULTED)
         assert (await self.reported())[FAULTED] == ("pending", "live", "own")
+        assert "resend" in self.tapped
 
+        await self.let_live()
+        ended = await self.reported(redelivered=False)
+        assert ended == {FAULTED: ("live", "live", "own"), HEALTHY: ("live", "exited", "free")}
         await self.finish(FAULTED)
-        ended = await self.reported()
-        assert ended == {run: ("pending", "exited", "free") for run in SCRIPTS}
+        ended = await self.reported(redelivered=False)
+        assert ended == {run: ("live", "exited", "free") for run in SCRIPTS}
 
         for run in SCRIPTS:
             assert (self.spawned(run), len(self.oracle(run, "start")), len(self.oracle(run, "lock"))) == (1, 1, 1)

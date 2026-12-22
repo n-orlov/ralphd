@@ -9,6 +9,10 @@ restart or a trim resumes from verified state. Bytes past the mark, a partial la
 are never read, but left for a later look; after the engine's exit nothing more can cover them
 [``final_mark_equals_source``].
 
+A ``pending`` record whose engine the launcher reads ``live`` is first written ``live``, durably, and
+`Ingestor` tells `live` of it before it buffers anything of that engine: the link's `live` frame goes
+before its events. An engine first seen ``exited`` leaves its record ``pending``.
+
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
 or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
 start, or by a frame of a link. An exited engine's source is read once.
@@ -201,14 +205,16 @@ class Ingestor:
         run_root: str | os.PathLike[str],
         clock: Clock,
         buffered: Callable[[], Awaitable[None]] | None = None,
+        live: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
         fs: Filesystem = REAL,
     ) -> None:
         """`fs` reads the engines' files. `buffered` is told after each look, for the link to send
-        what there now is."""
+        what there now is. `live` is told of each record once it is written ``live``."""
         self.store = store
         self.query = query
         self.report = report
         self.buffered = buffered
+        self.live = live
         self.run_root = os.fspath(run_root)
         self.clock = clock
         self.fs = fs
@@ -272,6 +278,12 @@ class Ingestor:
             return True
         if reply["state"] not in ("live", "exited"):
             return reply["state"] == "starting"
+        if reply["state"] == "live" and record["state"] == "pending":
+            # no await between the write and `live`: a write that waited for a scan's turn then
+            # finds the session of that scan's link
+            written = await self.store.mark_live(assignment)
+            if self.live is not None:
+                await self.live(written)
         buffered = self.store.buffer(run, epoch)
         try:
             events, identity = read_history(

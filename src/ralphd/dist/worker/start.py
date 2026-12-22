@@ -294,6 +294,11 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
                 await newest.publish()
 
+    async def running_engine(record):
+        if newest is not None:
+            with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
+                await newest.live(record)
+
     ingestor = Ingestor(
         store=worker.store,
         query=launcher.query,
@@ -301,6 +306,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         run_root=config["run_root"],
         clock=worker.clock,
         buffered=publish,
+        live=running_engine,
     )
     launches = Launches(
         store=worker.store,

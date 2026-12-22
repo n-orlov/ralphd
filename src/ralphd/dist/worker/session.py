@@ -11,7 +11,9 @@ each is acknowledged by a link ack. An `assignment` or `resend` is handled in th
 (``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are acknowledged and let
 go.
 
-`Session.live` sends the `live` frame of a record whose engine runs.
+`Session.live` sends the `live` frame of a record written ``live``, ahead of its assignment's events:
+at once on a welcomed link, and otherwise after the welcome, for the record was written after the
+link's `hello` was sent. A later link sends none again: its `hello` carries the state.
 
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
 sending it again, byte for byte the same, each retransmit interval. `publish` sends the buffered
@@ -101,6 +103,7 @@ class Session:
         self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
+        self._running: dict[str, Mapping[str, Any]] = {}  # records whose `live` frame is not yet sent
         self._publishing = asyncio.Lock()
         self._timer: Timer | None = None
         self._again: set[asyncio.Task[None]] = set()
@@ -145,18 +148,25 @@ class Session:
         await self._send_numbered("evidence", **{name: entry[name] for name in ("id", "kind", "body")})
 
     async def live(self, record: Mapping[str, Any]) -> None:
-        """Say on this link that the engine of `record`'s assignment runs; nothing before the
-        welcome."""
-        if self._link is None:
-            return
-        await self._send_numbered("live", **{name: record[name] for name in ("run", "epoch", "assignment")})
+        """Say on this link that the engine of `record`'s assignment runs; before the welcome, after
+        it."""
+        self._running[record["assignment"]] = record
+        await self._announce()
+
+    async def _announce(self) -> None:
+        while self._link is not None and self._running:
+            record = self._running.pop(next(iter(self._running)))
+            await self._send_numbered("live", **{name: record[name] for name in ("run", "epoch", "assignment")})
 
     async def publish(self) -> None:
-        """Send the buffered events that were not sent on this link and that no event ack covers, as
-        far as the window allows. Nothing before the welcome."""
-        if self._link is None or self.read_event is None:
+        """Send the `live` frames still to send, then the buffered events that were not sent on this
+        link and that no event ack covers, as far as the window allows. Nothing before the welcome."""
+        if self._link is None:
             return
         async with self._publishing:
+            await self._announce()
+            if self.read_event is None:
+                return
             try:
                 for record in self.store.assignments():
                     await self._publish(record)

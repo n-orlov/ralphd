@@ -15,6 +15,9 @@ Each point is a named barrier: the process that reaches it writes the name and w
 kills the controller only once it has read it. At the two points inside the worker the worker goes on
 once the controller is back (its record then reaches the restarted controller), or is killed too.
 
+A ``pending`` record is redelivered by a `resend`; a ``live`` one is not. ``run-1``'s worker cannot
+write it ``live`` until the test lets it (``HeldPending``).
+
 Run as a program, this module is the controller (``controller <dir> <point> <config>``) or the worker
 (``worker <dir> <point>``). The launcher and the engine are those of
 ``test_dist_redelivery_processes``.
@@ -53,9 +56,11 @@ from tests.component.distributed import test_dist_redelivery_processes as proces
 from tests.component.distributed.test_dist_redelivery_processes import (
     ARMED,
     FAULTED,
+    HEALTHY,
     SCRIPTS,
     Armed,
     Cluster,
+    HeldPending,
     Quick,
 )
 from tests.event_wait import wait_bound, wait_for_event_async
@@ -116,7 +121,7 @@ def worker_process(directory: str, point: str) -> int:
     """The worker's start, as ``python -m ralphd.dist.worker`` makes it, over its two barriers."""
     barrier = Armed(directory, point)
 
-    class Stopping(WorkerRecords):
+    class Stopping(HeldPending):
         async def accept(self, frame):
             # in a thread, so that the stopped worker still sees its link end
             await asyncio.to_thread(barrier.reach, BEFORE_RECORD)
@@ -127,7 +132,7 @@ def worker_process(directory: str, point: str) -> int:
     config = worker_start.load_config(os.path.join(directory, "worker.json"))
     with worker_start.sole_worker(config["state_dir"]):
         installation = worker_start.check_installation(config["state_dir"], config["run_root"])
-        worker = Worker(clock=Quick(), store=Stopping(config["state_dir"]))
+        worker = Worker(clock=Quick(), store=Stopping(directory))
         asyncio.run(worker_start.serve_forever(worker, config, installation))
     return 0
 
@@ -363,6 +368,8 @@ async def test_a_controller_killed_at_an_assignment_boundary(point: str, worker_
         # a grant of an already started assignment asks the launcher again, and starts nothing
         asks = asked + 1
         await wait_for_event_async(lambda: one.asked(FAULTED) >= asks or None, what="the start to be asked")
+        await one.at_hold(FAULTED)
+        await one.let_live()
         await one.finish(FAULTED)
         await wait_for_event_async(
             lambda: one.assignments()[0][-1] == "accepted" or None, what="the acceptance to be recorded"
@@ -372,6 +379,28 @@ async def test_a_controller_killed_at_an_assignment_boundary(point: str, worker_
         ]
         assert {frame["assignment"] for frame in one.sent} == {assignment}
         assert [record["assignment"] for record in one.records()] == [assignment]
+        assert (one.spawned(FAULTED), len(one.oracle(FAULTED, "start")), len(one.oracle(FAULTED, "lock"))) == (1, 1, 1)
+        assert one.rows("SELECT * FROM holds") == [] and one.rows("SELECT * FROM stop") == []
+
+
+async def test_a_live_record_is_not_redelivered_to_a_restarted_controller() -> None:
+    async with node(AFTER_ACCEPT_COMMIT) as (one, port):
+        await one.request("submit", run=FAULTED, payload=SCRIPTS[FAULTED], node="node-a")
+        await one.at_barrier()
+        await one.at_hold(FAULTED)
+        await one.let_live()
+        one.kill_controller()
+        before, welcomed, asked = len(one.sent), len(one.welcomes), one.asked(FAULTED)
+
+        await one.start_controller("none", port)
+        await wait_for_event_async(lambda: len(one.welcomes) > welcomed or None, what="the next welcome")
+        # a resend would be queued ahead of the work submitted after the welcome
+        await one.admin("submit", run=HEALTHY, payload=SCRIPTS[HEALTHY], node="node-a")
+        await wait_for_event_async(lambda: len(one.sent) > before or None, what="the other assignment")
+        assert [(frame["type"], frame["run"]) for frame in one.sent[before:]] == [("assignment", HEALTHY)]
+        await one.at_hold(HEALTHY)
+
+        assert one.asked(FAULTED) == asked
         assert (one.spawned(FAULTED), len(one.oracle(FAULTED, "start")), len(one.oracle(FAULTED, "lock"))) == (1, 1, 1)
         assert one.rows("SELECT * FROM holds") == [] and one.rows("SELECT * FROM stop") == []
 

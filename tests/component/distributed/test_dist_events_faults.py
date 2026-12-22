@@ -314,7 +314,7 @@ class Rig:
     async def ingest(self) -> None:
         ingestor = Ingestor(
             store=self.records, query=self._query, report=self.session.report, run_root=self.run_root,
-            clock=FakeClock(), buffered=self.session.publish,
+            clock=FakeClock(), buffered=self.session.publish, live=self.session.live,
         )
         await ingestor.ingest()
 
@@ -790,7 +790,6 @@ async def test_accepted_live_and_events_apply_in_link_order_however_they_arrive(
     await rig.connect()
     await rig.pump()
     rig.start_engine("run-1", 4)
-    await rig.session.live(rig.assignment("run-1"))
     await rig.emit("run-1", 2)
     held = rig.proxy.held()
     assert [codec.decode(one.data)["type"] for one in held] == ["accepted", "live", "events", "events"]
@@ -804,6 +803,73 @@ async def test_accepted_live_and_events_apply_in_link_order_however_they_arrive(
     rig.assert_history("run-1", 2)
     assert rig.rows("SELECT delivery FROM assignments") == [("accepted",)]
     assert rig.holds() == [] and rig.broken == [] and len(rig.proxy.links) == 1
+
+
+def spoken(rig: Rig, link: int) -> list[str]:
+    """The `live` and `events` frames the worker gave the proxy's link, in order."""
+    types = (codec.decode(message)["type"] for on, sender, message in rig.sent if (on, sender) == (link, frames.WORKER))
+    return [one for one in types if one in ("live", "events")]
+
+
+async def test_a_record_is_written_live_and_says_so_once_before_its_events(make) -> None:
+    rig = make()
+    await rig.controlling.submit("run-1")
+    await rig.connect()
+    await rig.pump()
+    rig.start_engine("run-1", 4)
+
+    await rig.emit("run-1", 2)
+    await rig.pump()
+    await rig.emit("run-1", 1)
+    await rig.settle()
+
+    assert rig.assignment("run-1")["state"] == "live"
+    assert spoken(rig, rig.proxy.links[-1].number) == ["live", "events", "events", "events"]
+    rig.assert_history("run-1", 3)
+    assert rig.holds() == [] and rig.broken == []
+
+
+@pytest.mark.parametrize("hello", ["sent", "next"])
+async def test_a_record_written_live_without_a_welcomed_link(make, monkeypatch, hello: str) -> None:
+    """Written after the link's `hello` went out and before its welcome, the frame follows the welcome;
+    written before the next hello, that hello carries the state and no frame is sent."""
+    rig = make()
+    carried: list[list[str]] = []
+    said = rig._hello
+
+    async def saying() -> str:
+        message = await said()
+        carried.append([entry["state"] for entry in codec.decode(message)["entries"]])
+        return message
+
+    monkeypatch.setattr(rig, "_hello", saying)
+    await rig.controlling.submit("run-1")
+    await rig.connect()
+    await rig.pump()
+    rig.start_engine("run-1", 4)
+    rig.proxy.set_mode("cut")
+    rig.proxy.set_mode("pass")
+    if hello == "sent":
+        await rig.connect()  # the welcome is not yet delivered
+        await rig.emit("run-1", 2)
+    else:
+        unlinked = Ingestor(
+            store=rig.records, query=rig._query, report=rig.session.report, run_root=rig.run_root,
+            clock=FakeClock(),
+        )
+        await unlinked.ingest()
+        assert rig.assignment("run-1")["state"] == "live"
+        await rig.connect()
+        await rig.pump()
+        await rig.emit("run-1", 2)
+    await rig.settle()
+
+    assert carried[-1] == ["pending" if hello == "sent" else "live"]
+    assert rig.assignment("run-1")["state"] == "live"
+    live_frames = ["live"] if hello == "sent" else []
+    assert spoken(rig, rig.proxy.links[-1].number) == [*live_frames, "events", "events"]
+    rig.assert_history("run-1", 2)
+    assert rig.holds() == [] and rig.broken == []
 
 
 async def test_a_dead_assignment_frame_of_a_held_run_never_blocks_another_run(make) -> None:

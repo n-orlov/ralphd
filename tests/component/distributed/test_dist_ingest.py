@@ -23,6 +23,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import assignments, links
+from ralphd.dist.controller.admin_server import Admin
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import codec, engine_records, frames, seam
@@ -35,7 +36,7 @@ from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.engine import FakeEngine, read_oracle
 from ralphd.testing.distfake.launcher_answers import holder, live, reply
 from tests.component.distributed import test_dist_worker_start as starting
 from tests.event_wait import wait_for_event_async
@@ -494,26 +495,39 @@ async def test_the_loop_sleeps_with_no_timer_when_nothing_can_come_until_it_is_w
 
 
 async def test_a_started_worker_delivers_its_engines_events(tmp_path, monkeypatch) -> None:
-    """The real worker, launcher and engine child: the worker's own loop ingests them and sends them."""
-    monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
-    controller = starting.Admitting(tmp_path, monkeypatch)
+    """The real controller, worker, launcher and engine child: the submitted run is started, its record
+    written ``live``, and the frame saying so sent ahead of its events."""
+    controller = starting.Admitting(tmp_path, monkeypatch, seed=False)
     with tempfile.TemporaryDirectory(prefix="ws-") as short:
         node = starting.Node(
             tmp_path, Path(short), engine_command=(sys.executable, "-m", "ralphd.testing.distfake.engine")
         )
         try:
-            await delivers_both_events(node, controller)
+            await delivers_both_events(node, controller, monkeypatch, str(tmp_path / "catalogue.db"))
         finally:
             for launcher in node.launchers:
                 launcher.close()
             controller.conn.close()
 
 
-async def delivers_both_events(node, controller) -> None:
-    await node.take_assignments()
-    node.launcher.handle(
-        {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": '{"events":2}'}
-    )
+async def delivers_both_events(node, controller, monkeypatch, catalogue: str) -> None:
+    received: list[str] = []
+    receive = assignments.receive_frame
+
+    def receiving(*arguments):
+        classified = receive(*arguments)
+        received.append(classified.frame.type)
+        return classified
+
+    monkeypatch.setattr(assignments, "receive_frame", receiving)
+    served = Admin(controller.controller, controller.ledger, catalogue=catalogue)
+    script = {"events": 2, "hold_at": 2, "hold_timeout": 120}
+    for request in (
+        {"verb": "register", "node": "node-a", "identity": node.identity},
+        {"verb": "submit", "run": "run-1", "payload": script},
+    ):
+        assert (await served.handle(codec.canonical_dumps(request)))["ok"]
+    run_dir = node.run_root / "run-1"
 
     def both() -> bool | None:
         node.clock.advance(INGEST_PAUSE)
@@ -521,7 +535,18 @@ async def delivers_both_events(node, controller) -> None:
         sql = "SELECT seq FROM events WHERE run_id = 'run-1' ORDER BY seq"
         return controller.ledger.read(lambda view: view.rows(sql)) == [(1,), (2,)] or None
 
+    def exited() -> bool | None:
+        node.launcher.poll()
+        return any(one["record"] == "exit" for one in read_oracle(run_dir)) or None
+
     async with node.launching(), controller.listening() as url, node.running(url):
         await wait_for_event_async(both, what="both events to be committed")
+        [record] = node.records.assignments()
+        engine_records.send_command(
+            run_dir, inbox=1, command="c-release", assignment=record["assignment"], epoch=1, kind="release"
+        )
+        await wait_for_event_async(exited, what="the engine to exit")
 
+    assert record["state"] == "live"
+    assert [one for one in received if one in ("live", "events")] == ["live", "events", "events"]
     assert controller.holds() == [] and node.records.evidence() == []
