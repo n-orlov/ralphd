@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 from pathlib import Path
 
 from ralphd.engine import findings, petitions, state
@@ -1426,3 +1427,157 @@ def test_a_ladder_killed_mid_reask_is_put_back_before_the_run_resumes(
     (cure,) = _cures(fresh)
     assert cure["title"] == "rule B"
     assert _listed(cure) == [str(accepted[0] / "2" / "accepted_probe.py")]
+
+
+# The restore copies the findings files byte for byte: bytes that are not
+# UTF-8 in either file neither stop the other being put back nor stop the
+# re-ask waiting on the restore.
+_NOT_UTF8 = b"# Review findings\n\nraw tool output: \xff\xfe\x80 end\n"
+
+
+def test_a_petition_reply_over_findings_that_are_not_utf8_is_still_put_back(
+        tmp_path):
+    """Verify's case: the accepted review left a Markdown report holding
+    bytes that are not UTF-8 and a sidecar with a residual at position 1 and
+    its blocker at 2. A petition-only first reply replaces the sidecar. When
+    the episode ends both files are back byte for byte and the cure is built
+    from the blocker at position 2 with its own probe."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    review_step = _accepted_review(sup, items, {2: "accepted_probe.py"},
+                                   accepted)
+    adjudication_step, _prompts = _reordering_adjudication(
+        sup, obligation, on_reask=False,
+        rewritten=[_finding("blocking", "petition draft")])
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt or "Mid-run petition adjudication episode" in prompt:
+            return adjudication_step(prompt)
+        result = review_step(prompt)
+        sup.run.findings_file.write_bytes(_NOT_UTF8)
+        return result
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    sidecar_before = sup.run.findings_json_file.read_text()
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    assert sup.run.findings_file.read_bytes() == _NOT_UTF8
+    assert "petition draft" not in sup.run.findings_json_file.read_text()
+    _assert_accepted_review_still_cured(sup, accepted, sidecar_before)
+
+
+def test_a_contract_repair_of_findings_that_are_not_utf8_still_reasks(
+        tmp_path):
+    """Verify's second case: the original reply's sidecar holds a byte that
+    is not UTF-8, so it is an invalid findings channel and the ladder
+    re-asks. The restore before the re-ask copies those bytes back without
+    decoding them, the re-ask (a second runner start) writes a valid
+    sidecar, and its repaired cure carries the re-ask's probe."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    starts: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        starts.append(_probe_dir(prompt))
+        if REASK in prompt:
+            _drop(starts[-1], 1, "repaired_probe.py")
+            findings.write_findings_json(sup.run.findings_json_file,
+                                         [_finding("blocking", "rule A")])
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        sup.run.findings_json_file.write_bytes(b'[{"clause": "\xff"}]\n')
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    assert len(starts) == 2 and starts[0].name != starts[1].name
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule A"
+    assert _listed(cure) == [str(starts[1] / "1" / "repaired_probe.py")]
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_an_exhausted_ladder_puts_back_findings_that_are_not_utf8_byte_for_byte(
+        tmp_path):
+    """A case of the same rule verify did not list: every re-ask fails and
+    rewrites both files; the original wrote a Markdown report that is not
+    UTF-8. The ladder ends on the original's bytes in both files."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            findings.write_findings_json(sup.run.findings_json_file,
+                                         [_finding("blocking", "draft")])
+            sup.run.findings_file.write_text("# a draft\n")
+            return _result("no payload again")
+        findings.write_findings_json(sup.run.findings_json_file,
+                                     [_finding("blocking", "rule A")])
+        sup.run.findings_file.write_bytes(_NOT_UTF8)
+        return _result("no payload")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    original_json: list[bytes] = []
+
+    async def one_pass():
+        dispatched = await sup._run_one_review_dispatch()
+        original_json.append(sup.run.findings_json_file.read_bytes())
+        return await sup._review_contract_ladder(dispatched)
+
+    _bounded(one_pass())
+    assert sup.run.findings_json_file.read_bytes() == original_json[0]
+    assert sup.run.findings_file.read_bytes() == _NOT_UTF8
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_killed_ladders_snapshot_that_is_not_utf8_is_put_back_at_restart(
+        tmp_path):
+    """Another unlisted case: a ladder killed mid-re-ask left a snapshot
+    whose Markdown is not UTF-8, and the findings as the unfinished re-ask
+    wrote them. The next engine start puts both original files back byte
+    for byte and drops the snapshot."""
+    sup = _supervisor(tmp_path / "run")
+    findings.write_findings_json(sup.run.findings_json_file,
+                                 [_finding("blocking", "rule B")])
+    sup.run.findings_file.write_bytes(_NOT_UTF8)
+    original_json = sup.run.findings_json_file.read_bytes()
+    sup._snapshot_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    _insert_a_blocker_ahead(sup)
+    sup.run.findings_file.write_text("# the unfinished re-ask's report\n")
+    sup._release_review_channel()
+    assert sup.run.findings_json_file.read_bytes() == original_json
+    assert sup.run.findings_file.read_bytes() == _NOT_UTF8
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_file_that_cannot_be_put_back_leaves_the_other_restored_and_the_snapshot_kept(
+        tmp_path, monkeypatch):
+    """One file failing to restore (an OSError) does not stop the other:
+    the sidecar is still put back, and the snapshot stays on disk so the
+    next engine start tries again instead of losing the original."""
+    sup = _supervisor(tmp_path / "run")
+    findings.write_findings_json(sup.run.findings_json_file,
+                                 [_finding("blocking", "rule B")])
+    sup.run.findings_file.write_bytes(_NOT_UTF8)
+    original_json = sup.run.findings_json_file.read_bytes()
+    sup._snapshot_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    _insert_a_blocker_ahead(sup)
+    real_copy = shutil.copyfile
+
+    def copy(src, dst, *a, **kw):
+        if Path(src).name == "findings.md":
+            raise PermissionError("denied")
+        return real_copy(src, dst, *a, **kw)
+
+    monkeypatch.setattr(shutil, "copyfile", copy)
+    sup._restore_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    assert sup.run.findings_json_file.read_bytes() == original_json
+    assert (sup.run.artifacts_dir / "review-reask-origin" / "held.json").is_file()
+    monkeypatch.setattr(shutil, "copyfile", real_copy)
+    sup._release_review_channel()
+    assert sup.run.findings_file.read_bytes() == _NOT_UTF8
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()

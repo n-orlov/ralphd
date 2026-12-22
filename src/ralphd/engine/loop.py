@@ -17512,15 +17512,23 @@ class LoopSupervisor:
             if hold.is_dir():
                 shutil.rmtree(hold, ignore_errors=True)
             return
-        try:
-            for name, path in self._review_channel_hold_files().items():
+        # Byte for byte: the files are evidence, not text this restore may
+        # decode -- a byte that is not UTF-8 in either one must not stop the
+        # other being put back, nor the re-ask that waits on it. Each file
+        # is put back on its own; a snapshot any file failed to restore from
+        # stays on disk, so the next engine start tries again.
+        restored = True
+        for name, path in self._review_channel_hold_files().items():
+            try:
                 if name in held and (hold / name).is_file():
-                    state.atomic_write(path, (hold / name).read_text())
+                    tmp = path.with_name(path.name + ".restore.tmp")
+                    shutil.copyfile(hold / name, tmp)
+                    os.replace(tmp, path)
                 else:
                     path.unlink(missing_ok=True)
-        except OSError:
-            return
-        if not keep:
+            except OSError:
+                restored = False
+        if restored and not keep:
             shutil.rmtree(hold, ignore_errors=True)
 
     def _record_review_probe_latest(self, attempt: str | None) -> None:

@@ -1252,7 +1252,7 @@ approach (across restarts), and an unphased plan behaves as before.
 **Reviewer probes (v0.43 A.2).** Every review-hat dispatch, including a bounded
 mid-run petition adjudication and its retries (a contract re-ask of a review reply
 included, its directory starting as a copy of the probes of the original reply it repairs, never of a discarded re-ask's, and the review findings files put back
-as the original reply wrote them before each re-ask and when every re-ask fails, so a discarded re-ask's findings list never reaches a cure), is
+byte for byte as the original reply wrote them before each re-ask and when every re-ask fails, so a discarded re-ask's findings list never reaches a cure), is
 given a fresh probe directory under the run's artifacts and told to copy the test that proves blocking finding `n` (its 1-based position in the `findings` list)
 into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
 description and `reviewProbes`, and a replacement of the cure inherits them. The
@@ -1261,7 +1261,7 @@ and rejects when one fails or was never committed, and the confirmation review r
 previous pass's committed probes before writing any of its own. A petition-only adjudication reply creates no finding-derived cure and supplies no
 finding probes (a REFUTED `substance` remedy still inserts its remedy cure, which
 carries no probes), so its attempts never replace the accepted attempt, and the review findings files are
-held for the episode and put back when it ends (a hold a killed process left is released
+held for the episode and put back byte for byte when it ends (a hold a killed process left is released
 at the next start), so it never changes which findings or original positions a
 finding-derived cure reads. The findings schema is
 unchanged, and a peer verdict gate's cure carries no probes.
