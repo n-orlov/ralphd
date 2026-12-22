@@ -1123,6 +1123,16 @@ Each ends the hello's link before any welcome.
 | 14 | a command binding, an orphan entry's included, unknown or different | `unknown_binding` |
 | 15 | another catalogue id | `catalogue_mismatch` |
 
+### Reports with no authority
+
+Nothing of the report is applied and no run changes. The link ends, and the node takes no work until a
+later hello is accepted.
+
+| Row | Report | Outcome |
+|---|---|---|
+| 34 | the registered installation's hello with a failed scan, a digest that does not verify or `launcher_mismatch` | it supersedes the node's link and its attempt counts; its own link is cut unwelcomed (a failed scan's header evidence still stops) |
+| 34 | a numbered frame with other bytes under a number already applied | the link ends |
+
 ### Holds a worker's report raises
 
 Each leaves the run without a verdict or a further position, and other runs proceed.

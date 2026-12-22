@@ -12,6 +12,7 @@ worker's buffer nor the controller's cursors moving.
 from __future__ import annotations
 
 import errno
+import functools
 import os
 from collections.abc import Callable
 from typing import NamedTuple
@@ -86,6 +87,28 @@ class FailingSource(Filesystem):
         raise OSError(errno.EIO, "the disk fails")
 
 
+def line_cut_short(rig: Rig) -> None:
+    """The third line's first bytes alone are left, past the two ingested."""
+    lines = rig.lines()
+    write(rig.source(), b"".join(lines[:2]) + lines[2][:3])
+
+
+class FailingPast(Filesystem):
+    """A source that reads up to `offset` and no further."""
+
+    def __init__(self, offset: int) -> None:
+        self.offset = offset
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        if stop > self.offset:
+            raise OSError(errno.EIO, "the disk fails")
+        return super().read_range(fd, start, stop)
+
+
+def failing_past_the_offset(rig: Rig) -> None:
+    rig.ingestor.fs = FailingPast(sum(len(line) for line in rig.lines()[:2]))
+
+
 def unreadable_source(rig: Rig) -> None:
     rig.ingestor.fs = DeniedSource()
 
@@ -151,6 +174,28 @@ UNAVAILABLE = {
     "the_final_mark_differs": Case("final_mark_differs", other_final_mark, then=2),
 }
 
+first_read = functools.partial(Case, emitted=0, before_any_read=True)
+past_the_offset = functools.partial(Case, then=1)  # a third line is written and not yet read
+
+# damage found by the first read of the source, nothing of it ingested before
+BEFORE_THE_FIRST_READ = {
+    "source_missing": first_read("source_missing", missing, then=2),
+    "another_file_than_the_mark_names": first_read("mark_other_source", replaced, then=2),
+    "shorter_than_the_mark": first_read("shorter_than_mark", shorter_than_mark, then=3),
+    "the_source_cannot_be_read": first_read("unreadable", failing_source, then=2),
+    "the_mark_is_missing": first_read("mark_missing", no_mark, then=2),
+    "a_partial_line_after_the_exit": first_read("longer_after_exit", partial_line, then=4),
+    "the_final_mark_differs": first_read("final_mark_differs", other_final_mark, then=4),
+}
+# damage past what is ingested, the ingested lines left as they were
+BEYOND_THE_LAST_INGESTED_OFFSET = {
+    "a_line_cut_short": past_the_offset("shorter_than_mark", line_cut_short),
+    "the_source_cannot_be_read": past_the_offset("unreadable", failing_past_the_offset),
+    "the_mark_is_missing": past_the_offset("mark_missing", no_mark),
+}
+UNAVAILABLE |= {f"before_the_first_read-{name}": one for name, one in BEFORE_THE_FIRST_READ.items()}
+UNAVAILABLE |= {f"beyond_the_offset-{name}": one for name, one in BEYOND_THE_LAST_INGESTED_OFFSET.items()}
+
 
 def test_every_case_the_worker_reports_is_covered() -> None:
     assert {one.case for one in UNAVAILABLE.values()} == set(CASES)
@@ -170,6 +215,7 @@ async def test_hold_history_unavailable(tmp_path, name: str) -> None:
         run_events(engine, one.then)
         assert rig.reports() == [] and rig.holds() == []
         verified, cursors = rig.buffered(), rig.cursors()
+        assert (verified == []) is (one.emitted == 0 or one.before_any_read)
 
         one.damage(rig)
         await rig.ingestor.ingest()

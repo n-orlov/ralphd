@@ -1,8 +1,9 @@
-"""D.3's refusal matrix, the rows about what a frame may cause (PRD D.3 row 38).
+"""D.3's refusal matrix, the rows about what a frame may cause (PRD D.3 rows 34 and 38).
 
-The worker is the real start sequence on real records with the real launcher on a socket, and the
-controller the real link handling on a real catalogue behind a loopback websocket (the harness of
-``test_dist_worker_start``). Time is the fake clock.
+The controller is the real link handling on a real catalogue behind a loopback websocket (the harness
+of ``test_dist_worker_start``), and time is the fake clock. For row 38 the worker is the real start
+sequence on real records with the real launcher on a socket; row 34's reports, which a healthy worker
+does not make, are written by the test.
 """
 
 from __future__ import annotations
@@ -16,10 +17,14 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from websockets.exceptions import ConnectionClosed
+
+from ralphd.dist.controller import admin_server
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_writes
 from ralphd.dist.launcher.launcher import state_path
-from ralphd.dist.protocol import seam, transport
+from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.testing.distfake import manifests
 from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401  (a fixture)
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -109,3 +114,98 @@ async def test_pending_record_needs_fresh_authority(node, controller, situation)
     assert {r["assignment"]: r["state"] for r in node.records.assignments()} == {
         f"a-{n}": "pending" for n in (1, 2, 3)
     }
+
+
+# ---- row 34: a report with no authority -----------------------------------------------------------
+
+# the genuine installation's manifest, its three engines running
+HEALTHY = [manifests.assignment_entry(n) for n in (1, 2, 3)]
+# what a run is: nothing of it moves for a report with no authority
+RUN_TABLES = (
+    "jobs", "queue", "runs", "assignments", "events", "event_cursors", "completion_pending", "verdicts",
+    "command_bindings", "holds", "stop",
+)
+# hellos that would hold all three runs if their empty manifest were applied
+WITHDRAWN_HELLOS = {
+    "failed_scan": ({"scan": "failed"}, "failed_scan"),
+    "bad_digest": ({"digest": "0" * 64}, "bad_digest"),
+    "launcher_mismatch": ({"scan": "launcher_mismatch"}, "launcher_mismatch"),
+}
+
+
+def run_state(controller) -> list:
+    return controller.ledger.read(
+        lambda view: [view.rows(f"SELECT * FROM {name} ORDER BY rowid") for name in RUN_TABLES]
+    )
+
+
+async def received(connection) -> frames.Frame:
+    return frames.decode_frame(await transport.recv_text(connection), sender=frames.CONTROLLER)
+
+
+async def closed_with(connection) -> str:
+    """The reason the connection is closed with, past what it was still to receive."""
+    try:
+        while True:
+            await connection.recv()
+    except ConnectionClosed as closed:
+        return "" if closed.rcvd is None else closed.rcvd.reason
+
+
+async def welcomed(connection, controller, *, attempt: int) -> frames.Frame:
+    await transport.send_text(connection, manifests.hello(HEALTHY, attempt=attempt))
+    welcome = await received(connection)
+    assert (welcome.type, welcome.attempt) == ("welcome", attempt)
+    await controller.welcomed()
+    return welcome
+
+
+async def withdrawn_hello(controller, url: str, link, welcome: frames.Frame, name: str) -> None:
+    """A newer hello supersedes the live link, its attempt counts, and its own link ends."""
+    fields, reason = WITHDRAWN_HELLOS[name]
+    async with transport.dial(url) as newer:
+        await transport.send_text(newer, manifests.hello(attempt=2, **fields))
+        assert await closed_with(newer) == ""  # cut: no welcome and no refusal reason
+    last = controller.admissions[-1]
+    assert (last.outcome, last.reason, last.welcome) == ("withdrawn", reason, None)
+
+
+async def unequal_frame(controller, url: str, link, welcome: frames.Frame, name: str) -> None:
+    """Other bytes under an applied number: they would commit an event, and they end the link."""
+    of_run_1 = {"run": "run-1", "epoch": 1, "assignment": "a-1", "number": 1}
+    header = {"link": welcome.link, "attempt": welcome.attempt}
+    await transport.send_text(link, frames.encode_frame("accepted", **header, **of_run_1).decode())
+    ack = await received(link)
+    assert (ack.type, ack["dispositions"]) == ("link_ack", [{"number": 1, "disposition": "applied"}])
+    events = [{"seq": 1, "content": {}}]
+    await transport.send_text(link, frames.encode_frame("events", **header, **of_run_1, events=events).decode())
+
+
+@pytest.mark.parametrize("name", [*WITHDRAWN_HELLOS, "unequal_frame"])
+async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_path, name: str) -> None:
+    report = unequal_frame if name == "unequal_frame" else withdrawn_hello
+    admin = admin_server.Admin(controller.controller, controller.ledger, catalogue=str(tmp_path / "catalogue.db"))
+    async with controller.listening() as url, asyncio.timeout(wait_bound()):
+        async with transport.dial(url) as link:
+            welcome = await welcomed(link, controller, attempt=1)
+            before = run_state(controller)
+
+            await report(controller, url, link, welcome, name)
+
+            assert await closed_with(link) == ""
+            await wait_for_event_async(lambda: not controller.controller.links or None, what="no link")
+        assert not controller.eligible() and run_state(controller) == before
+        attempts = controller.ledger.read(lambda view: view.rows("SELECT * FROM connection_attempts"))
+        assert attempts == [("inst-a", 1 if name == "unequal_frame" else 2)]
+
+        # until an accepted hello the node takes no work
+        job = {"verb": "submit", "run": "run-9", "payload": {"events": 1}, "node": "node-a"}
+        reply = await admin.handle(codec.canonical_dumps(job))
+        assert reply["ok"], reply
+        queued = "SELECT run_id FROM jobs JOIN queue USING (job_id)"
+        assert controller.ledger.read(lambda view: view.rows(queued)) == [("run-9",)]
+
+        async with transport.dial(url) as link:
+            await welcomed(link, controller, attempt=3)
+            assignment = await received(link)
+            assert (assignment.type, assignment["run"]) == ("assignment", "run-9")

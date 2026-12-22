@@ -1,4 +1,5 @@
-"""Event delivery across processes killed with SIGKILL, and a torn buffer record (PRD B.1).
+"""Event delivery between real processes: across kills with SIGKILL, over a link that loses frames
+and stays up, and from a torn or replaced file (PRD B.1, E.5).
 
 The controller, the worker, the launcher and the engine are real processes; the link runs through the
 frame relay. The engine emits no further than the test lets it, so a test says how far the stream has
@@ -10,6 +11,10 @@ barrier only the process that reaches it writes:
 * ``before_fsync_<seq>``, ``after_fsync_<seq>``: the worker has appended the event's buffer record and
   is about to make it durable, or just has, and has not sent the event;
 * ``torn_mid_record_<seq>``, ``torn_newline_<seq>``: the worker has appended part of that record.
+
+Two more points alter what a process does: ``skip_<seq>`` has the worker send that event of the first
+run one position past its own, and while the FIFO ``tear`` is there the engine writes its next line in
+two halves, the second once the test opens the FIFO.
 
 Each worker process keeps a journal of the reads of its ingestion, of the buffer records it appends
 and of the events it sends, in the order it does them.
@@ -28,6 +33,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -38,16 +44,18 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start
-from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.dist.protocol import codec, engine_records, frames, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.worker import Worker
+from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.proxy import Data, Match, of_type
 from tests.component.distributed.test_dist_ledger_barriers import Node, node
-from tests.component.distributed.test_dist_redelivery_processes import FAULTED, Armed, Quick, lines
+from tests.component.distributed.test_dist_redelivery_processes import FAULTED, HEALTHY, Armed, Quick, lines
 from tests.event_wait import wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -59,16 +67,37 @@ EVENTS = 20
 SCRIPT = {"events": EVENTS, "hold_at": EVENTS, "hold_timeout": 600}
 ALLOWED = "allowed"  # how far the engine may emit
 JOURNAL = "journal"
+TEAR = "tear"
 
 
 # --- the processes ----------------------------------------------------------------------------------
+
+
+class Tearing(Filesystem):
+    """The engine's filesystem: while the FIFO is there, a line of the source is written in two
+    halves, the second once the test opens the FIFO."""
+
+    def __init__(self, fifo: str, source: Callable[[], int | None]) -> None:
+        self.fifo = fifo
+        self.source = source  # the engine's open source
+
+    def write(self, fd: int, data: bytes) -> None:
+        if fd != self.source() or not os.path.exists(self.fifo):
+            super().write(fd, data)
+            return
+        super().write(fd, data[: len(data) // 2])
+        with open(self.fifo, "rb") as release:
+            release.read()
+        os.unlink(self.fifo)
+        super().write(fd, data[len(data) // 2 :])
 
 
 class Paced(FakeEngine):
     """The fake engine, emitting no event past what the test allows."""
 
     def __init__(self, directory: str, run_dir: str, **launch: Any) -> None:
-        super().__init__(run_dir, **launch)
+        fs = Tearing(os.path.join(directory, TEAR), lambda: self._source)
+        super().__init__(run_dir, fs=fs, **launch)
         self.allowed = os.path.join(directory, ALLOWED)
 
     def step(self) -> bool:
@@ -178,6 +207,9 @@ def worker_process(directory: str, point: str) -> int:
         seqs = [event["seq"] for event in frame["events"]] if frame["type"] == "events" else []
         for seq in seqs:
             journal(directory, "send", seq)
+            if frame["run"] == FAULTED and barrier.name == f"skip_{seq}":
+                frame["events"][0]["seq"] += 1  # the same bytes each time it is sent
+                data = codec.canonical_dumps(frame).decode()
         await send(connection, data)
         for seq in seqs:
             barrier.reach(f"sent_{seq}")
@@ -195,9 +227,38 @@ def worker_process(directory: str, point: str) -> int:
 
 
 class Streaming(Node):
-    """node-a's processes with one run whose engine emits as far as `allow` says."""
+    """node-a's processes with one run whose engine emits as far as `allow` says, keeping every frame
+    either end gave the relay."""
 
     module = MODULE
+
+    def __init__(self, directory: Path, identity: str, point: str) -> None:
+        self.heard: list[dict] = []
+        super().__init__(directory, identity, point)
+
+    def _tap(self, data: Data) -> bool:
+        self.heard.append(codec.decode(data))
+        return super()._tap(data)
+
+    def lose(self, sender: str, match: Match) -> Any:
+        """Drop `sender`'s matching frames from now on, the link staying up."""
+        return self.proxy.set_mode("drop", sender=sender, match=match)
+
+    def restore(self, sender: str) -> None:
+        self.proxy.set_mode("pass", sender=sender)
+
+    def watermark(self) -> int:
+        return WorkerRecords(self.directory / "state").watermark(FAULTED, 1)
+
+    async def covered(self, count: int) -> None:
+        """Wait for the worker to hold an event ack of position `count`."""
+        await wait_for_event_async(lambda: self.watermark() == count or None, what=f"the event ack of {count}")
+
+    def holds(self) -> list[tuple]:
+        return self.rows("SELECT run_id, cause, evidence FROM holds")
+
+    def source(self) -> Path:
+        return Path(engine_records.source_path(self.run_dir(FAULTED), 1))
 
     def allow(self, count: int) -> None:
         temporary = self.directory / f"{ALLOWED}.new"
@@ -237,7 +298,8 @@ class Streaming(Node):
         return self.directory / "state" / "events" / f"{hashlib.sha256(FAULTED.encode()).hexdigest()}.1.jsonl"
 
     def journalled(self) -> list[list]:
-        return [json.loads(line) for line in lines(self.directory, JOURNAL)]
+        # without a line a process is still writing
+        return [json.loads(line) for line in lines(self.directory, JOURNAL) if line.endswith("]")]
 
 
 async def submit(one: Streaming) -> None:
@@ -367,6 +429,127 @@ async def test_torn_last_buffer_record_rereads_previous_offset(tear: str) -> Non
         source = Path(engine_records.source_path(one.run_dir(FAULTED), 1)).read_bytes()
         assert first[3] == previous["end"] + len(source.splitlines(keepends=True)[2])
         assert after.index(first) < after.index(["send", 3])
+
+
+def of_seq(seq: int) -> Match:
+    """A `match` for the `events` frame of position `seq`."""
+    events = of_type("events")
+    return lambda data: events(data) and codec.decode(data)["events"][0]["seq"] == seq
+
+
+async def test_link_loss_without_disconnect() -> None:
+    """Acks lost apart from frames, then a worker frame lost, on one link that never ends; then an
+    event sent past its position, which holds the run and no other."""
+    async with streaming("skip_12") as (one, _):
+        await submit(one)
+        one.allow(3)
+        await one.committed(3)
+        await one.covered(3)
+        # the worker may have dialled more than once while its launcher came up
+        links = len(one.proxy.links)
+
+        # link acks lost, event acks delivered: the frames are sent again and apply once
+        lost = one.lose(frames.CONTROLLER, of_type("link_ack"))
+        one.allow(5)
+        await one.committed(5)
+        await one.covered(5)
+        await wait_for_event_async(
+            lambda: one.journalled().count(["send", 4]) >= 3 or None, what="event 4 to be sent again"
+        )
+        assert lost.applied > 0
+        one.assert_history(5)
+        one.restore(frames.CONTROLLER)
+
+        # event acks lost, link acks delivered: the worker asks for the position
+        lost = one.lose(frames.CONTROLLER, of_type("event_ack"))
+        before = len(one.heard)
+        one.allow(7)
+        await one.committed(7)
+        await wait_for_event_async(
+            lambda: [frame["type"] for frame in one.heard[before:]].count("position_query") >= 2 or None,
+            what="position queries",
+        )
+        assert lost.applied > 0 and one.watermark() == 5
+        one.restore(frames.CONTROLLER)
+        await one.covered(7)
+
+        # the worker's frame of event 8 lost: what follows waits for it on the same link
+        lost = one.lose(frames.WORKER, of_seq(8))
+        assert not any(frame["type"] == "nack" for frame in one.heard)
+        one.allow(10)
+        await wait_for_event_async(
+            lambda: any(frame["type"] == "nack" for frame in one.heard) or None, what="the nack of the gap"
+        )
+        assert lost.applied > 0 and one.positions() == list(range(1, 8))
+        one.restore(frames.WORKER)
+        await one.committed(10)
+        await one.covered(10)
+        one.assert_history(10)
+
+        # a seq gap, in link order: event 12 arrives as position 13 and no retransmission repairs it
+        one.allow(14)
+        await wait_for_event_async(lambda: one.holds() or None, what="the hold")
+        [(run, cause, evidence)] = one.holds()
+        recorded = codec.decode(evidence)
+        assert (run, cause, recorded["check"], recorded["seq"]) == (FAULTED, "history_conflict", "gap", 13)
+
+        # the link lives on: another run is assigned over it and all its events commit
+        await one.admin("submit", run=HEALTHY, payload=SCRIPT, node="node-a")
+        healthy = f"SELECT seq FROM events WHERE run_id = '{HEALTHY}' ORDER BY seq"
+        await wait_for_event_async(
+            lambda: len(one.rows(healthy)) == 14 or None, what="the other run's events"
+        )
+        assert one.rows(healthy) == [(seq,) for seq in range(1, 15)]
+        assert one.positions() == list(range(1, 12)) and one.watermark() == 11
+        assert one.rows(f"SELECT cursor FROM event_cursors WHERE run_id = '{FAULTED}'") == [(11,)]
+        assert [(run, cause) for run, cause, _ in one.holds()] == [(FAULTED, "history_conflict")]
+        assert len(one.proxy.links) == links and one.rows("SELECT * FROM stop") == []
+
+
+async def test_torn_line_waits_replaced_source_holds() -> None:
+    async with streaming("none") as (one, _):
+        await submit(one)
+        one.allow(2)
+        await one.committed(2)
+        whole = one.source().read_bytes()
+
+        # half of the third line: looked at again and again, and never read
+        os.mkfifo(one.directory / TEAR)
+        one.allow(3)
+        await wait_for_event_async(
+            lambda: len(one.source().read_bytes()) > len(whole) or None, what="the torn line"
+        )
+        torn = one.source().read_bytes()
+        assert torn.startswith(whole + b"{") and not torn.endswith(b"\n")
+        before = len(one.journalled())
+
+        def reads() -> list[list] | None:
+            found = [entry for entry in one.journalled()[before:] if entry[0] == "read"]
+            return found if len(found) >= 3 else None
+
+        looks = await wait_for_event_async(reads, what="the worker to look at the torn source")
+        assert {stop for _, _, stop in looks} == {len(whole)}
+        assert one.emitted() == 2
+        one.assert_history(2)
+
+        await wait_for_event_async(lambda: fake.open_fifo(one.directory / TEAR), what="the engine to go on")
+        await one.committed(3)
+        one.assert_history(3)
+        await one.covered(3)
+
+        # another file with the same bytes under the source's name
+        other = one.source().with_suffix(".other")
+        other.write_bytes(one.source().read_bytes())
+        other.replace(one.source())
+        await wait_for_event_async(lambda: one.holds() or None, what="the hold")
+        [(run, cause, evidence)] = one.holds()
+        assert (run, cause) == (FAULTED, "history_unavailable")
+        assert codec.decode(evidence)["case"] == "source_replaced"
+        one.allow(6)  # written to the file that is no longer the source
+        await one.engine_at(6)
+        assert one.positions() == [1, 2, 3] and one.watermark() == 3
+        assert one.rows("SELECT cursor FROM event_cursors") == [(3,)]
+        assert one.rows("SELECT * FROM stop") == []
 
 
 def main(argv: list[str]) -> int:
