@@ -676,6 +676,10 @@ class LoopSupervisor:
         self._review_probe_attempt: str | None = None
         self._review_probe_dispatch = False
         self._review_probe_petition_only = False
+        # The (attempt, petition-only) pair of the latest review runner start;
+        # kept past the dispatch so its contract ladder can seed a re-ask's
+        # fresh probe attempt from it (A.2.1).
+        self._review_probe_last: tuple[str, bool] | None = None
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -4312,6 +4316,8 @@ class LoopSupervisor:
             # never shares a directory with the attempt that crashed.
             self._begin_review_probe_attempt()
             extra = extra + self._review_probe_dir_context()
+        elif phase == "review":
+            self._review_probe_last = None
         prompt = self.build_prompt(phase, extra, prompt_name=prompt_name)
         (itdir / "prompt.md").write_text(prompt)
 
@@ -11666,6 +11672,7 @@ class LoopSupervisor:
 
     async def _ask_contract_fix(
         self, hat: str, errors: list[str], final_text: str | None = None,
+        prompt_suffix=None,
     ) -> tuple[str, dict]:
         """The contract-repair channel (task 001's requirement B decision,
         task 002): one tiny, UNCOUNTED question, built directly on
@@ -11735,6 +11742,13 @@ class LoopSupervisor:
            JSON payload, no further workspace work.
 
         Pinned by `tests/test_contract_reask_grounding.py`.
+
+        PRD v0.43 A.2.1: `prompt_suffix`, when given, is a callable called
+        only once a model call is really about to be made (never for a
+        fenced extraction above, which dispatches nothing); its text is
+        appended to the re-ask prompt. The review ladder passes one that
+        starts a fresh reviewer-probe attempt, so a review re-ask is a
+        review-hat dispatch with its own probe directory and position rule.
         """
         fenced_payload = self._extract_validated_fenced_payload(hat, final_text)
         if fenced_payload is not None:
@@ -11761,6 +11775,8 @@ class LoopSupervisor:
             "work, and do not include anything other than the corrected "
             "JSON object itself."
         )
+        if prompt_suffix is not None:
+            prompt += prompt_suffix() or ""
         return await self._run_side_call(
             hat, hat, prompt, transcript, usage_phase="contract")
 
@@ -16934,14 +16950,36 @@ class LoopSupervisor:
         first_attempt_text = last_nonblank_line(result.final_text)
         event_loop = asyncio.get_running_loop()
         replies: list[str] = []
+        # PRD v0.43 A.2.1: a contract re-ask is a review-hat dispatch too, so
+        # each one that reaches the model starts a fresh probe attempt (seeded
+        # with a copy of the previous attempt's probes, so findings keep
+        # theirs) and its prompt renders the directory and the 1-based
+        # position rule. `probes["answering"]` is the attempt whose reply the
+        # last `respond` returned: the new attempt for a model re-ask, the
+        # original for attempt 0 or a fenced extraction from its text.
+        origin = self._review_probe_last
+        probes = {"chain": [origin[0]] if origin else [],
+                  "answering": origin[0] if origin else None}
+
+        def reask_probe_section() -> str:
+            if origin is None:
+                return ""
+            attempt = self._begin_review_probe_attempt(
+                seed_from=probes["chain"][-1], petition_only=origin[1],
+                record_latest=False)
+            probes["chain"].append(attempt)
+            probes["answering"] = attempt
+            return self._review_probe_dir_context(attempt, reask=True)
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
+            probes["answering"] = origin[0] if origin else None
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
             raw, _usage = asyncio.run_coroutine_threadsafe(
                 self._ask_contract_fix("review", prior_errors or [],
-                                       final_text=result.final_text),
+                                       final_text=result.final_text,
+                                       prompt_suffix=reask_probe_section),
                 event_loop).result()
             replies.append(raw or "")
             return last_nonblank_line(raw)
@@ -16954,6 +16992,13 @@ class LoopSupervisor:
             extra_validate=extra_validate,
             schema=transitions.MIDRUN_REVIEW_SCHEMA if mid_run else None,
         )
+        if origin is not None and not origin[1]:
+            # The accepted attempt is the one whose reply the engine acts on:
+            # the answering re-ask's on a repaired ladder, the original's on
+            # an exhausted one (which returns `result` unchanged). A
+            # petition-only dispatch never moves `latest`.
+            self._record_review_probe_latest(
+                probes["answering"] if enforcement.ok else origin[0])
         if enforcement.ok:
             return dataclasses.replace(
                 result, final_text=json.dumps(enforcement.payload))
@@ -17312,7 +17357,10 @@ class LoopSupervisor:
             broker.serve_once()
             self._review_tool_broker = None
 
-    def _begin_review_probe_attempt(self) -> str:
+    def _begin_review_probe_attempt(
+            self, *, seed_from: str | None = None,
+            petition_only: bool | None = None,
+            record_latest: bool = True) -> str:
         """PRD v0.43 A.2: a fresh attempt id for the review runner start about
         to run -- one per start, so an infrastructure retry of the same
         iteration (`_run_iteration_with_infra_retry`, which reuses the
@@ -17325,29 +17373,52 @@ class LoopSupervisor:
         findings sidecar the engine then acts on is the latest one started,
         and that survives a restart. Neither a status key nor an event is added: the
         unchanged-run guards pin both for a run with no phases. Its directory
-        is created here."""
+        is created here. A contract re-ask of a review reply
+        (`_review_contract_ladder`) starts one too, `seed_from` the attempt
+        whose reply it repairs and with `latest` left to the ladder, which
+        records whichever attempt's reply the engine then acts on."""
         base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
+        if petition_only is None:
+            petition_only = self._review_probe_petition_only
         while True:
             attempt = secrets.token_hex(6)
             if not (base / attempt).exists():
                 break
         try:
-            (base / attempt).mkdir(parents=True, exist_ok=True)
+            if seed_from and (base / seed_from).is_dir():
+                # A contract re-ask repairs the reply of the attempt before
+                # it: its fresh directory starts as a copy of that attempt's
+                # probes, so each finding keeps its probe whichever reply is
+                # accepted, and the two never share a directory.
+                shutil.copytree(base / seed_from, base / attempt,
+                                symlinks=True)
+            else:
+                (base / attempt).mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
         self._review_probe_attempt = attempt
-        if self._review_probe_petition_only:
-            # A petition-only dispatch (the mid-run adjudication episode) has
-            # a directory of its own but is never the accepted attempt: the
-            # `latest` pointer a finding-derived cure reads stays where the
-            # last finding-producing review left it.
+        self._review_probe_last = (attempt, petition_only)
+        if petition_only or not record_latest:
+            # A petition-only dispatch (the mid-run adjudication episode and
+            # its re-asks) has a directory of its own but is never the
+            # accepted attempt: the `latest` pointer a finding-derived cure
+            # reads stays where the last finding-producing review left it.
+            # A re-ask's `latest` is settled by the contract ladder.
             return attempt
+        self._record_review_probe_latest(attempt)
+        return attempt
+
+    def _record_review_probe_latest(self, attempt: str | None) -> None:
+        """Persist `attempt` as the accepted review-probe attempt."""
+        if not attempt:
+            return
+        base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
         try:
+            base.mkdir(parents=True, exist_ok=True)
             state.atomic_write(base / state.REVIEW_PROBES_LATEST_FILE,
                                attempt + "\n")
         except OSError:
             pass
-        return attempt
 
     def _accepted_review_probe_attempt(self) -> str | None:
         """The attempt id of the review dispatch whose verdict the engine is
@@ -17361,16 +17432,19 @@ class LoopSupervisor:
             return None
         return attempt or None
 
-    def _review_probe_dir_context(self) -> str:
+    def _review_probe_dir_context(self, attempt: str | None = None, *,
+                                  reask: bool = False) -> str:
         """PRD v0.43 A.2: the `## Reviewer probes` section of a review
-        dispatch's prompt -- the probe directory of THIS attempt. Empty
-        outside a dispatch."""
-        attempt = self._review_probe_attempt
+        dispatch's prompt -- the probe directory of THIS attempt (`attempt`,
+        else the dispatch's current one). Empty outside a dispatch. A
+        contract re-ask's section (`reask`) also says the directory starts
+        as a copy of the previous reply's probes."""
+        attempt = attempt or self._review_probe_attempt
         if not attempt:
             return ""
         directory = state.review_probe_attempt_dir(
             self.run.artifacts_dir, attempt)
-        return (
+        text = (
             "\n## Reviewer probes\n\n"
             f"- Probe directory for this review: `{directory}/`\n"
             "- For each blocking, curable finding you proved with a probe "
@@ -17378,6 +17452,13 @@ class LoopSupervisor:
             "is the finding's 1-based position in the `findings` list you "
             "write to `review-findings.json`. Copy the file as it ran; do "
             "not write one for a finding you did not probe.\n")
+        if reask:
+            text += (
+                "- This directory starts as a copy of the probes saved for "
+                "your previous reply. If your corrected `findings` list "
+                "moves a finding to another position, move its probe to "
+                "the matching `<n>/`; writing here is not workspace work.\n")
+        return text
 
     def _review_unjudged_at_budget_end(self, approach: int) -> tuple:
         """Requirement A (#72): budget/wall clock ran out while review

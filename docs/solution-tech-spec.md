@@ -1250,8 +1250,9 @@ so the episode is suppressed, `mid_plan_review.suppressed_phased` is emitted onc
 approach (across restarts), and an unphased plan behaves as before.
 
 **Reviewer probes (v0.43 A.2).** Every review-hat dispatch, including a bounded
-mid-run petition adjudication and its retries, is given a fresh probe directory under the
-run's artifacts and told to copy the test that proves blocking finding `n` (its 1-based position in the `findings` list)
+mid-run petition adjudication and its retries (a contract re-ask of a review reply
+included, its directory starting as a copy of the probes of the reply it repairs), is
+given a fresh probe directory under the run's artifacts and told to copy the test that proves blocking finding `n` (its 1-based position in the `findings` list)
 into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
 description and `reviewProbes`, and a replacement of the cure inherits them. The
 worker commits them as regression tests in the project's own layout, verify runs them

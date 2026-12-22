@@ -5088,7 +5088,8 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.1 verify is told why it rejected.** `LoopSupervisor._verify_task_extra` adds the previous
   rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
   when `validationAttempts` is above zero, so a first or reopened verify carries none.
-- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start gets a
+- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start, and each
+  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the repaired reply's probes), gets a
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
   one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only

@@ -759,3 +759,189 @@ def test_an_adjudication_with_no_earlier_review_leaves_no_accepted_attempt(
     assert directory.is_dir()
     assert not (sup.run.artifacts_dir / "review-probes" / "latest").exists()
     assert sup._accepted_review_probe_attempt() is None
+
+
+# -- contract re-asks (A.2.1): a re-ask of a review reply is a dispatch too ---
+
+REASK = "did not satisfy its required response contract"
+
+
+def test_an_adjudication_contract_retry_gets_a_fresh_directory_in_its_prompt(
+        tmp_path):
+    """The adjudication's first reply is not JSON, so the review contract
+    ladder re-asks the review model. The re-ask is a review-hat dispatch:
+    its prompt renders a fresh probe directory of its own and the 1-based
+    position rule, and as a petition-only reply it leaves the accepted
+    attempt and the finding's original position alone."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("residual", "rule S", curable=False),
+             _finding("residual", "rule T", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    adjudication: list[Path] = []
+    retries: list[tuple[str, str]] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            retries.append((prompt, str(transcript)))
+            _drop(_probe_dir(prompt), 4, "retry_probe.py")
+            return _confirming(obligation)
+        directory = _probe_dir(prompt)
+        if "Mid-run petition adjudication episode" in prompt:
+            adjudication.append(directory)
+            return _result("I confirm the petition, in prose only")
+        accepted.append(directory)
+        _drop(directory, 4, "b_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    (accepted_dir,) = accepted
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    (adjudication_dir,) = adjudication
+    (retry_prompt, transcript), = retries
+    assert transcript.endswith("contract/0001.jsonl")
+    retry_dir = _probe_dir(retry_prompt)
+    assert retry_dir != _NO_DIRECTORY
+    assert retry_dir.parent == sup.run.artifacts_dir / "review-probes"
+    assert retry_dir.is_dir()
+    assert retry_dir.name not in (accepted_dir.name, adjudication_dir.name)
+    assert "1-based position" in retry_prompt
+    # the retry's ruling was applied: the petition is confirmed
+    assert petitions.open_unconfirmed_petitions(
+        sup.workspace, sup.run, contract_text=sup._contract_text(),
+        tasks=sup.run.read_tasks()["tasks"]) == []
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == accepted_dir.name
+    sup._take_cure_pass(1)
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(accepted_dir / "4" / "b_probe.py")]
+    assert "retry_probe" not in json.dumps(sup.run.read_tasks())
+
+
+def test_each_adjudication_contract_retry_gets_its_own_directory(tmp_path):
+    """Two malformed adjudication replies in a row: each re-ask renders a
+    directory no earlier start of the episode used."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    seen: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        seen.append(_probe_dir(prompt))
+        if len(seen) < 3:
+            return _result("still prose, no payload")
+        return _confirming(obligation)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    assert sup.cfg.contract_retry_max >= 2
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    assert len(seen) == 3 and _NO_DIRECTORY not in seen
+    assert len({d.name for d in seen}) == 3
+    assert all(d.is_dir() for d in seen)
+    assert not (sup.run.artifacts_dir / "review-probes" / "latest").exists()
+
+
+def test_a_final_review_contract_retry_gets_a_fresh_directory_seeded_with_its_probes(
+        tmp_path):
+    """A final review claims `verified` beside a blocking finding, so the
+    ladder re-asks it. The re-ask's prompt renders a fresh directory that
+    starts as a copy of the first reply's probes; the repaired reply is the
+    one the engine acts on, so its attempt becomes the accepted one and the
+    cure lists the finding's probe from there, at its original position."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    first: list[Path] = []
+    retries: list[str] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            retries.append(prompt)
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        directory = _probe_dir(prompt)
+        first.append(directory)
+        _drop(directory, 2, "b_probe.py", text="probe body")
+        findings.write_findings_json(sup.run.findings_json_file, items)
+        return _result(json.dumps({"verdict": "verified"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (original,) = first
+    (retry_prompt,) = retries
+    retry_dir = _probe_dir(retry_prompt)
+    assert retry_dir != _NO_DIRECTORY and retry_dir.name != original.name
+    assert "1-based position" in retry_prompt
+    assert (retry_dir / "2" / "b_probe.py").read_text() == "probe body"
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == retry_dir.name
+    (cure,) = _cures(sup)
+    assert _listed(cure) == [str(retry_dir / "2" / "b_probe.py")]
+
+
+def test_an_exhausted_review_ladder_keeps_the_original_attempt_accepted(
+        tmp_path):
+    """Every re-ask still fails, so the engine acts on the first reply: each
+    re-ask had its own directory, and the accepted attempt is the first
+    reply's."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    first: list[Path] = []
+    retry_dirs: list[Path] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            retry_dirs.append(_probe_dir(prompt))
+            return _result("no payload again")
+        first.append(_probe_dir(prompt))
+        _drop(first[-1], 1, "a_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file,
+                                     [_finding("blocking", "rule A")])
+        return _result("no payload")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+
+    async def one_pass():
+        return await sup._review_contract_ladder(
+            await sup._run_one_review_dispatch())
+
+    result = _bounded(one_pass())
+    assert result.final_text == "no payload"
+    (original,) = first
+    assert retry_dirs and _NO_DIRECTORY not in retry_dirs
+    assert original.name not in {d.name for d in retry_dirs}
+    assert len({d.name for d in retry_dirs}) == len(retry_dirs)
+    latest = sup.run.artifacts_dir / "review-probes" / "latest"
+    assert latest.read_text().strip() == original.name
+
+
+def test_a_fenced_payload_repair_dispatches_nothing_and_adds_no_directory(
+        tmp_path):
+    """A reply whose valid payload sits in a fenced block is repaired by the
+    engine from its own text, without a model call: no re-ask is dispatched,
+    so no probe directory is added and the first attempt stays accepted."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    calls: list[str] = []
+    payload = json.dumps({"verdict": "rejected", "reason": "no"})
+
+    async def review(prompt, transcript, **kw):
+        calls.append(prompt)
+        _drop(_probe_dir(prompt), 1, "a_probe.py")
+        findings.write_findings_json(sup.run.findings_json_file,
+                                     [_finding("blocking", "rule A")])
+        return _result(f"Here it is:\n```json\n{payload}\n```\nthat was all")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_review_iteration(1))
+    (prompt,) = calls
+    base = sup.run.artifacts_dir / "review-probes"
+    assert [p.name for p in base.iterdir() if p.is_dir()] == [
+        _probe_dir(prompt).name]
+    assert (base / "latest").read_text().strip() == _probe_dir(prompt).name
