@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 
 import pytest
@@ -16,6 +17,18 @@ pytestmark = pytest.mark.component
 
 class Died(BaseException):
     """The launcher process ends here; nothing in it handles this."""
+
+
+class Child:
+    """A spawned process: running, or ended with the status given."""
+
+    pid = os.getpid()
+
+    def __init__(self, status: int | None = None) -> None:
+        self.status = status
+
+    def poll(self) -> int | None:
+        return self.status
 
 
 @pytest.fixture(autouse=True)
@@ -44,7 +57,7 @@ def test_guard_starting_before_spawn(tmp_path, variant: str) -> None:
 
     def answer(argv):
         spawned[engine_records.read_launch_argument(argv[-1])["assignment"]] += 1
-        return object()
+        return Child()
 
     request = {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": '{"events":1}'}
     first = open_launcher(tmp_path, spawn)
@@ -57,3 +70,18 @@ def test_guard_starting_before_spawn(tmp_path, variant: str) -> None:
 
     assert spawned == {"a-1": 1}, "J1: the assignment was spawned twice"
     assert seam.hits()["starting_before_spawn"] > 0
+
+
+@pytest.mark.parametrize("variant", ["exit_before_identity"])
+def test_guard_unmatched_exit_ambiguous(tmp_path, variant: str) -> None:
+    """J5: the engine ends before it has written an identity record; no end is proven."""
+    write_record(engine_records.run_root_marker_path(tmp_path), {"identity": "install-1"})
+    launcher = open_launcher(tmp_path, lambda argv: Child(1))
+    request = {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": '{"events":1}'}
+    launcher.handle(request)
+
+    answer = launcher.handle({"verb": "query", "run": "run-1", "assignment": "a-1"})
+
+    assert (answer["state"], answer["reason"]) == ("ambiguous", "identity_unmatched"), \
+        "J5: an unmatched exit was taken for an end"
+    assert seam.hits()["unmatched_exit_ambiguous"] > 0

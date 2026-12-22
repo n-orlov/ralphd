@@ -165,18 +165,30 @@ def chain_hash(previous: str, line: bytes) -> str:
     return hashlib.sha256(bytes.fromhex(previous) + line).hexdigest()
 
 
-def proc_start_time(pid: int) -> int | None:
-    """The process's start time in clock ticks since boot, or ``None`` when there is no such pid.
-
-    With the pid it names one process: a recycled pid has another start time.
-    """
+def _proc_stat(pid: int) -> list[bytes] | None:
+    """The fields of `/proc/<pid>/stat` from the state (field 3) on, ``None`` when there is no such pid."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             data = handle.read()
     except (FileNotFoundError, ProcessLookupError):
         return None
     # the command name, field 2, may hold spaces and parentheses: fields are counted after its last
-    return int(data.rpartition(b")")[2].split()[19])
+    return data.rpartition(b")")[2].split()
+
+
+def proc_start_time(pid: int) -> int | None:
+    """The process's start time in clock ticks since boot, or ``None`` when there is no such pid.
+
+    With the pid it names one process: a recycled pid has another start time.
+    """
+    fields = _proc_stat(pid)
+    return None if fields is None else int(fields[19])
+
+
+def proc_running(pid: int, start_time: int) -> bool:
+    """Whether the process of that pid and start time has not ended. A zombie has: it holds no lock."""
+    fields = _proc_stat(pid)
+    return fields is not None and int(fields[19]) == start_time and fields[0] not in (b"Z", b"X")
 
 
 def launch_argument(*, run_dir: str, assignment: str, epoch: int, marker: str, payload: str) -> str:

@@ -328,15 +328,23 @@ worker's child. `python -m ralphd.dist.launcher <config>` reads one JSON object:
 
 The launcher holds a `flock` on `<run root>/.launcher.lock` for its life; a second launcher of the
 run root exits `launcher_locked`. It keeps one durable record per assignment id under
-`<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed), and the run dir of
-a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,
+`<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed and, once `exited`,
+outcome, evidence and mark), and the run dir of a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,
 `<run root>/.installation`, and hands it to each engine it starts.
 
 The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
 `start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
 assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
-`ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. The
-launcher handles one request at a time, each to its end, the spawn included.
+`ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
+about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
+record's final mark, `null` when there is none. The launcher handles one request at a time, each to
+its end, the spawn included.
+
+A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
+`free` or `held`, and `holder`, the assignment id, epoch and run-root marker of the run dir's identity
+record when the lock is held and that record's process (pid and start time) is running, else `null`.
+The lock is read inside the same one-at-a-time order as every decision, so a reading never shows the
+launcher's own lock of a decision. This is how the worker reads locks.
 
 A recorded state is not decided again, and nothing spawns twice. From `none`:
 
@@ -353,6 +361,30 @@ reads as `none`, also to a launcher that starts later and finds it, and the next
 again, taking the lock first (`ambiguous`, `lock_held`, when another holds it). A payload is usable when it is one JSON object the
 codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
 `ambiguous` (`spawn_failed`).
+
+A `starting` assignment is `live` once the run dir's identity record matches the spawn: the child's
+pid and start time, the assignment id, epoch and run-root marker it was handed, and its launch
+argument. A child that ends before that is `ambiguous` (`identity_unmatched`), unless its `waitpid`
+status is a clean exit, the id's exit record is there and the launcher can take the run's lock: the
+run completed, and the assignment is `exited`. Without a match within `launch_timeout` it is
+`ambiguous` (`launch_timeout`). The launcher kills nothing.
+
+An end is proven by one of two kinds of evidence, each with the run's lock taken by the launcher:
+
+| Evidence | The engine | Proven by | Outcome |
+|---|---|---|---|
+| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when an effect record shows this launcher `signalled` the assignment |
+| `record` | adopted: `live`, spawned by an earlier launcher | its exit record | the exit record's |
+
+Otherwise the assignment is `ambiguous`: `lock_held` (another holds the lock), `no_exit_record` (an
+adopted engine left none), `identity_replaced` (the identity record is no longer of this assignment,
+epoch and run root),
+`identity_unreadable` or `effect_unreadable`. An adopted engine that is running and holds its lock
+stays `live`. The effect records are under `<run root>/.launcher/effects/`, one per assignment and
+command id.
+
+The launcher looks at an engine when a request names its assignment, and its server also looks at
+every child it has not reaped a few times a second.
 
 A request that is refused changes no state: `bad_request` (not a request of the wire), `bad_run` (a
 run id that is not one directory name, or starts with a dot), `assignment_mismatch` (the id's record

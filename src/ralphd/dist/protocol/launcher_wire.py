@@ -13,6 +13,15 @@ was refused and changed no state. A caller that lost a reply asks again with ``q
 ``state`` is one of `STATES`: ``none`` (the launcher holds nothing for the id), the recorded states,
 and ``unreadable`` when the record of the id cannot be read. ``reason`` says why a state is
 ``refused`` or ``ambiguous`` and is ``null`` otherwise.
+
+A reply with the state ``exited``, and every reply to ``query``, also carries ``outcome``,
+``evidence`` (``child`` or ``record``) and ``mark`` (the exit record's final mark, or ``null``), all
+``null`` in any other state.
+
+A reply to ``query`` alone carries the run's lock as the launcher read it with that state:
+``lock``, ``free`` or ``held``, and ``holder``. The holder is ``null`` for a free lock and for a
+holder nothing identifies; otherwise it is the ``assignment``, ``epoch`` and run-root ``marker`` of
+the run dir's identity record, whose process is running.
 """
 
 from __future__ import annotations
@@ -24,6 +33,9 @@ from ralphd.dist.protocol import codec
 # the states a launcher records for an assignment
 RECORDED_STATES: tuple[str, ...] = ("starting", "live", "exited", "cancelled", "refused", "ambiguous")
 STATES: tuple[str, ...] = ("none", *RECORDED_STATES, "unreadable")
+
+# what the reply to `query` says of the run's lock
+LOCK_READINGS: tuple[str, ...] = ("free", "held")
 
 _ABOUT: dict[str, codec.Field] = {"verb": codec.STR, "run": codec.STR, "assignment": codec.STR}
 _EFFECT: dict[str, codec.Field] = {**_ABOUT, "epoch": codec.POS, "command": codec.STR}

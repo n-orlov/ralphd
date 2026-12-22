@@ -41,6 +41,15 @@ ENGINE = [sys.executable, "-m", "ralphd.testing.distfake.engine"]
 PAYLOAD = '{"events":2}'
 
 
+class Child:
+    """A spawned process that is still running."""
+
+    pid = os.getpid()
+
+    def poll(self) -> None:
+        return None
+
+
 class Spawns:
     """The launcher's spawn: what it was asked to start, and what stood on disk at that moment."""
 
@@ -55,7 +64,7 @@ class Spawns:
             if os.path.exists(state_path(self.root, launch["assignment"])) else "none"
         self.seen.append((state, read_lock(launch["run_dir"])))
         self.argvs.append(list(argv))
-        return object()
+        return Child()
 
 
 def provision(root: Path) -> None:
@@ -90,6 +99,14 @@ def query(run="run-1", assignment="a-1") -> dict:
     return {"verb": "query", "run": run, "assignment": assignment}
 
 
+QUERY_ONLY = ("outcome", "evidence", "mark", "lock", "holder")
+
+
+def plain(answer: dict) -> dict:
+    """A reply without what `query` adds (test_dist_launcher_evidence.py)."""
+    return {name: value for name, value in answer.items() if name not in QUERY_ONLY}
+
+
 def reply(state: str, reason: str | None = None) -> dict:
     return {"ok": True, "state": state, "reason": reason}
 
@@ -112,15 +129,15 @@ def test_a_second_launcher_of_the_run_root_is_refused(root) -> None:
 
 def test_each_assignment_has_one_durable_state_that_survives_a_restart(root) -> None:
     launcher = open_launcher(root)
-    assert launcher.handle(query()) == reply("none")
+    assert plain(launcher.handle(query())) == reply("none")
     assert launcher.handle(start()) == reply("starting")
     assert launcher.handle(end(run="run-2", assignment="a-2")) == reply("cancelled")
     launcher.close()
 
     again = open_launcher(root)
-    assert again.handle(query()) == reply("starting")
-    assert again.handle(query(run="run-2", assignment="a-2")) == reply("cancelled")
-    assert again.handle(query(run="run-3", assignment="a-3")) == reply("none")
+    assert plain(again.handle(query())) == reply("starting")
+    assert plain(again.handle(query(run="run-2", assignment="a-2"))) == reply("cancelled")
+    assert plain(again.handle(query(run="run-3", assignment="a-3"))) == reply("none")
     assert len(list((root / ".launcher" / "state").iterdir())) == 2
 
 
@@ -131,17 +148,17 @@ def test_an_unreadable_state_is_reported_and_never_written_over(root, content: b
     if content == b"other":  # a sound record of another assignment
         content = codec.canonical_dumps(
             {"assignment": "a-9", "run": "run-1", "epoch": 1, "state": "cancelled", "reason": None,
-             "confirmed": True}
+             "confirmed": True, "outcome": None, "evidence": None, "mark": None}
         )
     if content == b"unconfirmed":  # only a never-started decision is ever written unconfirmed
         content = codec.canonical_dumps(
             {"assignment": "a-1", "run": "run-1", "epoch": 1, "state": "starting", "reason": None,
-             "confirmed": False}
+             "confirmed": False, "outcome": None, "evidence": None, "mark": None}
         )
     Path(state_path(root, "a-1")).write_bytes(content)
 
     for request in (query(), start(), end("cancel"), end("stop")):
-        assert launcher.handle(request) == reply("unreadable")
+        assert plain(launcher.handle(request)) == reply("unreadable")
 
     assert Path(state_path(root, "a-1")).read_bytes() == content
     assert spawns.argvs == []
@@ -179,7 +196,7 @@ def test_an_assignment_id_stays_with_its_run_and_epoch(root, other: dict) -> Non
     assert launcher.handle(start()) == reply("starting")
 
     assert launcher.handle(other) == refused("assignment_mismatch")
-    assert len(spawns.argvs) == 1 and launcher.handle(query()) == reply("starting")
+    assert len(spawns.argvs) == 1 and plain(launcher.handle(query())) == reply("starting")
 
 
 @pytest.mark.parametrize("marker", [None, b"{", b'{"other":"x"}'])
@@ -193,7 +210,7 @@ def test_without_a_marker_nothing_starts(tmp_path, marker: bytes | None) -> None
 
     assert launcher.handle(start()) == refused("marker_missing")
 
-    assert spawns.argvs == [] and launcher.handle(query()) == reply("none")
+    assert spawns.argvs == [] and plain(launcher.handle(query())) == reply("none")
 
 
 # ---- start ----------------------------------------------------------------------------------------
@@ -263,7 +280,7 @@ def test_a_lock_another_holds_is_ambiguous_for_good(root, request_: dict) -> Non
     holder.release()
 
     for later in (start(), end("cancel"), end("stop"), query()):
-        assert launcher.handle(later) == reply("ambiguous", "lock_held")
+        assert plain(launcher.handle(later)) == reply("ambiguous", "lock_held")
     assert spawns.argvs == []
 
 
@@ -276,7 +293,7 @@ def test_an_end_before_any_start_cancels_and_nothing_ever_spawns(root, verb: str
 
     assert read_lock(root / "run-1") is LockState.FREE
     for later in (start(), end("cancel", command="c-2"), end("stop"), query()):
-        assert launcher.handle(later) == reply("cancelled")
+        assert plain(launcher.handle(later)) == reply("cancelled")
     assert spawns.argvs == []
 
 
@@ -394,7 +411,7 @@ def test_a_never_started_decision_holds_the_run_lock_until_it_is_durable(
 
 def test_starting_is_durable_before_the_lock_is_released_and_the_engine_spawned(root, monkeypatch) -> None:
     disk = Disk(root, monkeypatch)
-    launcher = open_launcher(root, spawn=lambda argv: disk.note("spawn"))
+    launcher = open_launcher(root, spawn=lambda argv: disk.note("spawn") or Child())
     disk.steps.clear()
 
     assert launcher.handle(start()) == reply("starting")
@@ -437,7 +454,7 @@ def test_a_state_that_could_not_be_synced_is_never_answered(
     # while the disk fails, no retry and no query finds the state the first request left behind
     for _ in range(2):
         assert launcher.handle(request_) == refused("io_error")
-        assert launcher.handle(query()) == reply("none")
+        assert plain(launcher.handle(query())) == reply("none")
         assert spawns.argvs == [] and read_lock(root / "run-1") is lock
 
     # once it works, the retry decides again and answers with a record it made durable itself
@@ -532,7 +549,7 @@ def test_an_unconfirmed_decision_is_decided_again_under_the_lock(
     holder = try_lock(root / "run-1") if held else None
     again = open_launcher(root, spawn=spawns)
     disk.steps.clear()
-    assert again.handle(query()) == reply("none")
+    assert plain(again.handle(query())) == reply("none")
     assert disk.steps == []  # the restart and the query decide nothing
 
     if holder is not None:
@@ -556,7 +573,7 @@ def test_a_failed_spawn_whose_record_could_not_be_synced_stays_starting(root, mo
 
     launcher = open_launcher(root, spawn=fail)
     assert launcher.handle(start()) == refused("io_error")
-    assert launcher.handle(query()) == launcher.handle(start()) == reply("starting")
+    assert plain(launcher.handle(query())) == launcher.handle(start()) == reply("starting")
 
     disk.failing = None
     launcher.close()
@@ -618,7 +635,7 @@ async def ask(path: Path, *requests: dict) -> list[dict]:
         writer.write(b"".join(codec.canonical_dumps(r) + b"\n" for r in requests))
         await writer.drain()
         return [
-            codec.decode(await asyncio.wait_for(reader.readline(), wait_bound())) for _ in requests
+            plain(codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))) for _ in requests
         ]
     finally:
         writer.close()

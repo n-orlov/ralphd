@@ -5,7 +5,10 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 * ``.launcher.lock``: held for the launcher's life, so a second launcher of the run root is refused
   ``launcher_locked``;
 * ``.launcher/state/<sha256 of the assignment id>.json``: one durable record per assignment id
-  (assignment, run, epoch, state, reason, confirmed). No record is the state ``none``.
+  (assignment, run, epoch, state, reason, confirmed and, of an ``exited`` one, outcome, evidence and
+  mark). No record is the state ``none``;
+* ``.launcher/effects/<sha256 of the assignment id>/<sha256 of the command id>.json``: what a
+  ``cancel`` or ``stop`` did.
 
 The run dir of a run is ``<run root>/<run id>``.
 
@@ -33,8 +36,26 @@ run never starts, or a confirmed decision, whose unconfirmed write was durable u
 A payload is one JSON object the codec decodes, whose launch argument fits in one argument of a
 process.
 
-Requests are handled one at a time, each to its end, the spawn included: that is the serialization
-of a run's requests.
+A ``starting`` assignment is ``live`` once the run dir's identity record matches the spawn: the
+child's pid and start time, the assignment id, epoch and marker it was handed and its launch
+argument. A child that ends before that is ``ambiguous`` (``identity_unmatched``)
+[`unmatched_exit_ambiguous`] unless it exited with status 0, the id's exit record is there and the
+launcher can take the run's lock. No match within the launch timeout is ``ambiguous``
+(``launch_timeout``). The launcher kills nothing.
+
+An end is ``exited`` with its evidence kind, and needs the run's lock taken by the launcher. Of a
+``child`` of this launcher it needs the ``waitpid`` status: the outcome is the exit record's, or
+with none ``failed``, or ``aborted`` for a death by signal that an effect record shows the launcher
+sent [`signal_proves_abort`]. Of a ``live`` assignment the launcher did not spawn (an adopted
+engine) it needs the exit record (``record``). Anything short of that is ``ambiguous``:
+``lock_held``, ``no_exit_record``, ``identity_replaced`` (the identity record is no longer of the
+matched engine's assignment, epoch and root), ``identity_unreadable`` or ``effect_unreadable``. An
+adopted engine that is running and holds the lock stays ``live``.
+
+The launcher looks at an engine when a request names its assignment, and `poll` looks at every
+child. Requests and `poll` run one at a time, each to its end, the spawn included: that is the
+serialization of a run's requests, and ``query`` reads the run's lock inside it
+[`launcher_probe_serialized`], so it never reads the launcher's own lock of a decision as a holder.
 """
 
 from __future__ import annotations
@@ -43,23 +64,38 @@ import contextlib
 import hashlib
 import os
 import subprocess
+import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
-from ralphd.dist.lock import RunLock, try_lock_file
+from ralphd.dist.lock import LockState, RunLock, read_lock, try_lock_file
 from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
+    is_temporary,
     read_record,
     write_record,
 )
-from ralphd.dist.protocol.frames import one_of
+from ralphd.dist.protocol.frames import EXIT_EVIDENCE, object_of, one_of
 
 LOCK_FILE = ".launcher.lock"
 STATE_DIR = os.path.join(".launcher", "state")
+EFFECTS_DIR = os.path.join(".launcher", "effects")
+
+# seconds between the server's looks at the launcher's children
+POLL_SECONDS = 0.05
+
+# how far the effect record of one command id got
+EFFECTS: tuple[str, ...] = ("begin", "cancelled", "signalled", "none", "uncertain", "not_acted")
+EFFECT_FIELDS: dict[str, codec.Field] = {
+    "assignment": codec.STR,
+    "command": codec.STR,
+    "effect": one_of(EFFECTS),
+    "acting": codec.nullable(codec.STR),  # of `none`: the id that acts
+}
 
 # the states that say no engine of the assignment will ever start
 NEVER_STARTED: tuple[str, ...] = ("cancelled", "refused")
@@ -91,7 +127,13 @@ RECORD_FIELDS: dict[str, codec.Field] = {
     "state": one_of(launcher_wire.RECORDED_STATES),
     "reason": codec.nullable(codec.STR),
     "confirmed": codec.Field("bool", _bool),  # false only for a never-started decision not yet known to be durable
+    "outcome": codec.nullable(one_of(engine_records.OUTCOMES)),  # these three: of `exited` alone
+    "evidence": codec.nullable(one_of(EXIT_EVIDENCE)),
+    "mark": codec.nullable(object_of(engine_records.MARK_FIELDS)),
 }
+
+_ABOUT = ("assignment", "run", "epoch")
+_EXIT = ("outcome", "evidence", "mark")
 
 
 class LauncherRefused(Exception):
@@ -110,9 +152,43 @@ def spawn_engine(argv: Sequence[str]) -> subprocess.Popen[bytes]:
     )
 
 
+class Child(NamedTuple):
+    """An engine this launcher spawned and has not reaped."""
+
+    process: Any  # what `spawn` returned: a `pid`, and `poll()` giving the `waitpid` status
+    start_time: int | None
+    marker: str
+    argument: str
+    deadline: float  # by which its identity record matches, on the launcher's clock
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def state_path(run_root: str | os.PathLike[str], assignment: str) -> str:
-    name = hashlib.sha256(assignment.encode("utf-8")).hexdigest() + ".json"
-    return os.path.join(os.fspath(run_root), STATE_DIR, name)
+    return os.path.join(os.fspath(run_root), STATE_DIR, _digest(assignment) + ".json")
+
+
+def effect_path(run_root: str | os.PathLike[str], assignment: str, command: str) -> str:
+    name = _digest(command) + ".json"
+    return os.path.join(os.fspath(run_root), EFFECTS_DIR, _digest(assignment), name)
+
+
+def _is_of(identity: Mapping[str, Any], record: Mapping[str, Any], marker: str) -> bool:
+    """Whether the identity record is of the record's assignment, on this run root."""
+    return (identity["assignment"], identity["epoch"], identity["marker"]) == (
+        record["assignment"], record["epoch"], marker,
+    )
+
+
+def _exit_record(
+    identity: Mapping[str, Any] | None, record: Mapping[str, Any], marker: str
+) -> Mapping[str, Any] | None:
+    if identity is None or not _is_of(identity, record, marker):
+        return None
+    ended = identity["exit"]
+    return ended if ended is not None and ended["assignment"] == record["assignment"] else None
 
 
 def _is_run_id(run: str) -> bool:
@@ -147,7 +223,8 @@ class Launcher:
         self.clock = clock
         self.fs = fs
         self.spawn = spawn
-        self.children: dict[str, Any] = {}  # assignment id -> what `spawn` returned for it
+        self.children: dict[str, Child] = {}  # by assignment id
+        self.serial = threading.Lock()  # held by each request and each `poll`, to its end
         # assignment id -> its state still, where the write of a new one failed
         self._standing: dict[str, dict[str, Any] | None] = {}
         self._lock: RunLock | None = None
@@ -181,13 +258,31 @@ class Launcher:
         if self._lock is None:
             raise RuntimeError("the launcher is not open")
         try:
-            return self._handle(launcher_wire.decode_request(request))
+            decoded = launcher_wire.decode_request(request)
+            if decoded["verb"] == "query" and not seam.enabled("launcher_probe_serialized"):
+                return self._handle(decoded)
+            with self.serial:
+                return self._handle(decoded)
         except codec.CodecError:
             return {"ok": False, "reason": "bad_request"}
         except LauncherRefused as exc:
             return {"ok": False, "reason": exc.reason}
         except OSError:
             return {"ok": False, "reason": "io_error"}
+
+    def poll(self) -> None:
+        """Look at every child once: match its identity, apply the launch timeout, reap it.
+
+        One whose record cannot be read or written now is left for the next look.
+        """
+        with self.serial:
+            for assignment in list(self.children):
+                try:
+                    record = self._read(assignment)
+                    if record is not None:
+                        self._observe(record)
+                except (OSError, UnreadableRecord):
+                    continue
 
     def _handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
         verb, run, assignment = request["verb"], request["run"], request["assignment"]
@@ -196,19 +291,181 @@ class Launcher:
         try:
             record = self._read(assignment)
         except UnreadableRecord:  # never defaulted, never written over
-            return {"ok": True, "state": "unreadable", "reason": None}
+            return self._reply(verb, run, None, state="unreadable")
         if record is not None:
             if record["run"] != run or request.get("epoch", record["epoch"]) != record["epoch"]:
                 raise LauncherRefused("assignment_mismatch", assignment)
+            record = self._observe(record)
         elif verb != "query":
             about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
             if verb == "start":
                 record = self._start(about, request["payload"])
             else:
                 record = self._end_before_start(about)
-        if record is None:
-            return {"ok": True, "state": "none", "reason": None}
-        return {"ok": True, "state": record["state"], "reason": record["reason"]}
+        return self._reply(verb, run, record)
+
+    def _reply(
+        self, verb: str, run: str, record: Mapping[str, Any] | None, *, state: str = "none"
+    ) -> dict[str, Any]:
+        state = state if record is None else record["state"]
+        reply = {"ok": True, "state": state, "reason": None if record is None else record["reason"]}
+        if verb == "query" or state == "exited":
+            reply.update({name: None if record is None else record[name] for name in _EXIT})
+        if verb == "query":
+            reply.update(self._read_run_lock(self._run_dir(run)))
+        return reply
+
+    def _read_run_lock(self, run_dir: str) -> dict[str, Any]:
+        holder = None
+        reading = read_lock(run_dir)
+        if reading is LockState.HELD:
+            try:
+                identity = self._identity(run_dir)
+            except UnreadableRecord:
+                identity = None
+            if identity is not None and engine_records.proc_running(identity["pid"], identity["start_time"]):
+                holder = {name: identity[name] for name in ("assignment", "epoch", "marker")}
+        return {"lock": reading.value, "holder": holder}
+
+    # ---- what became of an engine -------------------------------------------------------------
+
+    def _identity(self, run_dir: str) -> dict[str, Any] | None:
+        path = engine_records.identity_path(run_dir)
+        return read_record(path, engine_records.IDENTITY_FIELDS, self.fs)
+
+    def _observe(self, record: dict[str, Any]) -> dict[str, Any]:
+        """The record after a look at its engine, a new state written when there is one."""
+        assignment, state = record["assignment"], record["state"]
+        child = self.children.get(assignment)
+        if state not in ("starting", "live"):
+            if child is not None and child.process.poll() is not None:
+                del self.children[assignment]  # reaped
+            return record
+        if child is None:
+            # an earlier launcher's engine; its `starting` is settled when a launcher starts
+            return self._observe_adopted(record) if state == "live" else record
+        # the status first: an ended child writes no more, so the records read after it are final
+        status = child.process.poll()
+        if status is None:
+            return self._match(record, child) if state == "starting" else record
+        if state == "starting" and seam.enabled("unmatched_exit_ambiguous"):
+            record = self._unmatched_exit(record, child, status)
+        else:
+            record = self._child_exit(record, child, status)
+        del self.children[assignment]
+        return record
+
+    def _match(self, record: dict[str, Any], child: Child) -> dict[str, Any]:
+        try:
+            identity = self._identity(self._run_dir(record["run"]))
+        except UnreadableRecord:
+            identity = None
+        if (
+            identity is not None
+            and _is_of(identity, record, child.marker)
+            and (identity["pid"], identity["start_time"]) == (child.process.pid, child.start_time)
+            and identity["argv"][-1:] == [child.argument]
+        ):
+            return self._write(record, "live", former=record)
+        if self.clock.monotonic() >= child.deadline:
+            return self._write(record, "ambiguous", "launch_timeout", former=record)
+        return record
+
+    def _unmatched_exit(self, record: dict[str, Any], child: Child, status: int) -> dict[str, Any]:
+        """A child ended before it was matched: `exited` only if the run is shown completed."""
+        run_dir = self._run_dir(record["run"])
+        lock = self.fs.lock(run_dir)
+        try:
+            ended = None
+            if lock is not None and status == 0:
+                try:
+                    ended = _exit_record(self._identity(run_dir), record, child.marker)
+                except UnreadableRecord:
+                    ended = None
+            if ended is None:
+                return self._write(record, "ambiguous", "identity_unmatched", former=record)
+            return self._write_exit(record, ended["outcome"], "child", ended["mark"])
+        finally:
+            if lock is not None:
+                self.fs.unlock(lock)
+
+    def _child_exit(self, record: dict[str, Any], child: Child, status: int) -> dict[str, Any]:
+        run_dir = self._run_dir(record["run"])
+        lock = self.fs.lock(run_dir)
+        if lock is None:
+            return self._write(record, "ambiguous", "lock_held", former=record)
+        try:
+            try:
+                identity = self._identity(run_dir)
+            except UnreadableRecord:
+                return self._write(record, "ambiguous", "identity_unreadable", former=record)
+            matched = record["state"] == "live"
+            if matched and identity is not None and not _is_of(identity, record, child.marker):
+                return self._write(record, "ambiguous", "identity_replaced", former=record)
+            ended = _exit_record(identity, record, child.marker)
+            if ended is not None:
+                return self._write_exit(record, ended["outcome"], "child", ended["mark"])
+            outcome = "failed"
+            if status < 0:  # death by signal
+                try:
+                    if not seam.enabled("signal_proves_abort") or self._signalled(record["assignment"]):
+                        outcome = "aborted"
+                except UnreadableRecord:
+                    return self._write(record, "ambiguous", "effect_unreadable", former=record)
+            return self._write_exit(record, outcome, "child", None)
+        finally:
+            self.fs.unlock(lock)
+
+    def _observe_adopted(self, record: dict[str, Any]) -> dict[str, Any]:
+        run_dir = self._run_dir(record["run"])
+        try:
+            marker = self._marker()
+        except LauncherRefused:
+            marker = None  # no identity record is known to be of this run root
+        lock = self.fs.lock(run_dir)
+        try:
+            try:
+                identity = self._identity(run_dir)
+            except UnreadableRecord:
+                if lock is None:
+                    return self._write(record, "ambiguous", "lock_held", former=record)
+                return self._write(record, "ambiguous", "identity_unreadable", former=record)
+            if lock is None:
+                if (
+                    identity is not None
+                    and marker is not None
+                    and _is_of(identity, record, marker)
+                    and engine_records.proc_running(identity["pid"], identity["start_time"])
+                ):
+                    return record  # its engine holds the lock: it runs on
+                return self._write(record, "ambiguous", "lock_held", former=record)
+            ended = None if marker is None else _exit_record(identity, record, marker)
+            if ended is None:
+                return self._write(record, "ambiguous", "no_exit_record", former=record)
+            return self._write_exit(record, ended["outcome"], "record", ended["mark"])
+        finally:
+            if lock is not None:
+                self.fs.unlock(lock)
+
+    def _signalled(self, assignment: str) -> bool:
+        """Whether an effect record shows the launcher signalled the assignment's engine."""
+        directory = os.path.dirname(effect_path(self.run_root, assignment, ""))
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            return False
+        signalled = False
+        for name in names:
+            if is_temporary(name):
+                continue
+            path = os.path.join(directory, name)
+            effect = read_record(path, EFFECT_FIELDS, self.fs)
+            if effect is None or effect["assignment"] != assignment:
+                raise UnreadableRecord(path, "other_assignment")
+            signalled = signalled or effect["effect"] == "signalled"
+        return signalled
+
+    # ---- records -------------------------------------------------------------------------------
 
     def _run_dir(self, run: str) -> str:
         return os.path.join(self.run_root, run)
@@ -220,6 +477,8 @@ class Launcher:
         record = read_record(path, RECORD_FIELDS, self.fs)
         if record is not None and record["assignment"] != assignment:
             raise UnreadableRecord(path, "other_assignment")
+        if record is not None and record["state"] == "exited" and None in (record["outcome"], record["evidence"]):
+            raise UnreadableRecord(path, "exit_without_evidence")
         if record is not None and not record["confirmed"]:
             if record["state"] not in NEVER_STARTED:
                 raise UnreadableRecord(path, "unconfirmed_state", record["state"])
@@ -234,11 +493,14 @@ class Launcher:
         *,
         former: dict[str, Any] | None = None,
         confirmed: bool = True,
+        exit_: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a new state in place of `former`, which stands when the write fails."""
         assignment = about["assignment"]
         path = state_path(self.run_root, assignment)
-        record = {**about, "state": state, "reason": reason, "confirmed": confirmed}
+        record = {name: about[name] for name in _ABOUT}
+        record.update(state=state, reason=reason, confirmed=confirmed)
+        record.update(exit_ or dict.fromkeys(_EXIT))
         try:
             write_record(path, record, self.fs)
         except OSError:
@@ -254,6 +516,12 @@ class Launcher:
             raise
         self._standing.pop(assignment, None)
         return record
+
+    def _write_exit(
+        self, former: dict[str, Any], outcome: str, evidence: str, mark: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        ended = {"outcome": outcome, "evidence": evidence, "mark": mark}
+        return self._write(former, "exited", former=former, exit_=ended)
 
     def _marker(self) -> str:
         path = engine_records.run_root_marker_path(self.run_root)
@@ -284,21 +552,24 @@ class Launcher:
             if seam.enabled("starting_before_spawn"):
                 record = self._write(about, "starting")
                 self.fs.unlock(lock)  # the engine takes it
-                return self._spawn(about, argument, record) or record
+                return self._spawn(about, argument, marker, record) or record
             self.fs.unlock(lock)
-            return self._spawn(about, argument, None) or self._write(about, "starting")
+            return self._spawn(about, argument, marker, None) or self._write(about, "starting")
         finally:
             self.fs.unlock(lock)
 
     def _spawn(
-        self, about: dict[str, Any], argument: str, former: dict[str, Any] | None
+        self, about: dict[str, Any], argument: str, marker: str, former: dict[str, Any] | None
     ) -> dict[str, Any] | None:
         """Spawn the engine. The record to answer with when there is none, else ``None``."""
         try:
-            child = self.spawn([*self.engine_command, argument])
+            process = self.spawn([*self.engine_command, argument])
         except OSError:
             return self._write(about, "ambiguous", "spawn_failed", former=former)
-        self.children[about["assignment"]] = child
+        # unreaped, so the pid is still this child's
+        start_time = engine_records.proc_start_time(process.pid)
+        deadline = self.clock.monotonic() + self.launch_timeout
+        self.children[about["assignment"]] = Child(process, start_time, marker, argument, deadline)
         return None
 
     def _end_before_start(self, about: dict[str, Any]) -> dict[str, Any]:

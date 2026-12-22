@@ -1,5 +1,8 @@
 """The launcher's Unix socket and its configuration (PRD Decision 2, P.5).
 
+The server also has the launcher look at its children every `POLL_SECONDS`, so an engine is matched,
+timed out and reaped with no request.
+
 The configuration is one JSON object: ``socket`` and ``run_root`` (absolute paths),
 ``engine_command`` (the argument list an engine is started with, before its launch argument) and
 ``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
@@ -14,7 +17,7 @@ import os
 import sys
 from typing import Any
 
-from ralphd.dist.launcher.launcher import Launcher, LauncherRefused
+from ralphd.dist.launcher.launcher import POLL_SECONDS, Launcher, LauncherRefused
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.frames import array_of
@@ -80,10 +83,17 @@ async def serve(launcher: Launcher, socket_path: str) -> asyncio.Server:
     return server
 
 
-async def _serve_forever(launcher: Launcher, socket_path: str) -> None:
+async def _poll_forever(launcher: Launcher) -> None:
+    while True:
+        await launcher.clock.sleep(POLL_SECONDS)
+        launcher.poll()
+
+
+async def serve_forever(launcher: Launcher, socket_path: str) -> None:
+    """Serve an open launcher's requests and look at its children until cancelled."""
     server = await serve(launcher, socket_path)
     async with server:
-        await server.serve_forever()
+        await asyncio.gather(server.serve_forever(), _poll_forever(launcher))
 
 
 def main(argv: list[str]) -> int:
@@ -106,5 +116,5 @@ def main(argv: list[str]) -> int:
     except LauncherRefused as exc:
         print(f"launcher: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    asyncio.run(_serve_forever(launcher, config["socket"]))
+    asyncio.run(serve_forever(launcher, config["socket"]))
     return 0
