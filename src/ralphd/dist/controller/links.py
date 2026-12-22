@@ -80,7 +80,8 @@ async def welcome(controller: Controller, admission: Admission, link: int, conne
 async def admit(
     controller: Controller, ledger: Ledger, admission: Admission, link: int, connection: Any
 ) -> asyncio.Queue[str] | None:
-    """Welcome an admitted hello, then queue the launch resends it calls for, the command or lookup of
+    """Welcome an admitted hello, then queue the ack of each evidence entry its manifest carried, the
+    launch resends it calls for, the command or lookup of
     each unanswered binding of its installation and whatever queued work the node can take. The link's
     queue to send from, None when the link is no longer the node's."""
     manifest = admission.manifest
@@ -90,6 +91,8 @@ async def admit(
     current = controller.links.get(manifest["name"])
     if current is None or current.link != link:
         return None
+    for logged in manifest["evidence"]:  # the welcome's commit recorded what each proves
+        delivery.ack_evidence(controller, ledger, manifest["name"], current, logged["id"], admission.welcome["generation"])
     for assignment in resends:
         assignments.hand_out(controller, ledger, manifest["name"], assignment, assignments.RESEND)
     # after the resends: in link order a command follows the assignment it is bound to
@@ -148,6 +151,9 @@ def _take(controller: Controller, ledger: Ledger, node: str, installation: str, 
             break  # disabled, what is refused is never passed
         link.inbound.done(number, disposition)
         acks.append({"number": number, "disposition": disposition})
+        if classified.frame.type == "evidence":
+            # judged and recorded by that commit, whatever it was classed as
+            delivery.ack_evidence(controller, ledger, node, link, classified.frame["id"], classified.generation)
         if disposition == "applied" and classified.frame.type == "events":
             positions[classified.frame["run"], classified.frame["epoch"]] = None
     if link.inbound.missing is not None:

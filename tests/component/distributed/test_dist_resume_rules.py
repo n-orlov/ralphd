@@ -240,7 +240,8 @@ async def test_a_refusal_lost_with_its_link_is_said_again_by_the_next_hello(wire
 
     # the holder the scan now sees beside the settled record may hold the run besides
     assert ("run-1", "stale_epoch_live") in wire.rows(HOLDS)
-    assert [message for message in wire.take_down() if decoded(message)["type"] != "welcome"] == []
+    # the welcome, and an ack of what each logged entry proved: nothing that hands out work
+    assert {decoded(message)["type"] for message in wire.take_down()} == {"welcome", "evidence_ack"}
 
 
 async def test_a_launcher_that_cannot_be_read_ends_the_link_and_gives_nothing(wire, launching) -> None:

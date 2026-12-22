@@ -11,7 +11,8 @@ launcher answer that cannot be read. A failed scan's hello is its header only
 [``failed_scan_header_only``].
 
 Every held lock that is not the worker's own identified engine goes into the evidence log as it is
-read [``log_every_foreign_lock``], but for an unidentified holder of a run that is `starting`.
+read [``log_every_foreign_lock``], but for an unidentified holder of a run that is `starting`. It is
+there, durably, before the `hello` that carries it is sent [``evidence_logged_before_send``].
 """
 
 from __future__ import annotations
@@ -104,12 +105,16 @@ class Scanner:
         self.node = node
         self.identity = identity
         self.clock = clock
+        self._unlogged: list[dict[str, Any]] = []  # [``evidence_logged_before_send``] disabled
 
     async def hello(self, attempt: int, send: Callable[[str], Awaitable[None]]) -> Scanned:
         """Scan and `send` the hello of dial `attempt`; no other write runs until it is sent."""
         async with self.store.scan() as scan:
+            self._unlogged = []
             scanned = await self._scan(scan, attempt)
             await send(scanned.hello)
+            for body in self._unlogged:  # disabled, what was sent is logged only now
+                scan.log_evidence(manifest.OBSERVATION_KIND, body)
         return scanned
 
     async def _scan(self, scan: Scan, attempt: int) -> Scanned:
@@ -129,6 +134,10 @@ class Scanner:
         if read is not None and (failed is None or not seam.enabled("failed_scan_header_only")):
             entries = self._entries(snapshot, read)
         header = scan.header()
+        evidence = list(header.evidence)
+        for offset, body in enumerate(self._unlogged):
+            entry = {"id": scan.next_evidence_id() + offset, "kind": manifest.OBSERVATION_KIND, "body": body}
+            evidence.append(entry)
         catalogue = header.binding["catalogue"]
         fields = {
             "version": frames.PROTOCOL_VERSION,
@@ -139,7 +148,7 @@ class Scanner:
             "generation": None if catalogue is None else header.binding["generation"],
             "scan": "ok" if failed is None else result,
             "watermarks": header.watermarks,
-            "evidence": header.evidence,
+            "evidence": evidence,
             "entries": entries,
         }
         fields["digest"] = manifest.manifest_digest(fields)
@@ -222,7 +231,11 @@ class Scanner:
         running = any(record["state"] in ("pending", "live") for record in records)
         if not seam.enabled("log_every_foreign_lock") and running:
             return
-        scan.log_evidence(manifest.OBSERVATION_KIND, {"run": run, "lock": self._lock(reply, None)})
+        body = {"run": run, "lock": self._lock(reply, None)}
+        if seam.enabled("evidence_logged_before_send"):
+            scan.log_evidence(manifest.OBSERVATION_KIND, body)
+        else:
+            self._unlogged.append(body)
 
     # ---- the manifest ---------------------------------------------------------------------------
 

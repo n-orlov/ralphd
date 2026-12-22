@@ -673,6 +673,12 @@ class WorkerRecords:
         self._evidence_synced = synced
         return identity
 
+    def evidence_acknowledged(self, kind: str, body: Any) -> bool:
+        """Whether an entry of this kind and body was logged and has had its ``evidence_ack``."""
+        text = codec.canonical_dumps(body).decode("utf-8")
+        records = (self._evidence_at(identity) for identity in self._evidence_ids())
+        return any(one["acked"] and (one["kind"], one["body"]) == (kind, text) for one in records)
+
     async def log_evidence(self, kind: str, body: Any) -> int:
         """Append an observation, durably before it is sent, and return its id."""
         return await self.serializer.write(lambda: self._log_evidence(kind, body))
@@ -917,3 +923,7 @@ class Scan:
 
     def log_evidence(self, kind: str, body: Any) -> int:
         return self._turn.write(lambda: self._records._log_evidence(kind, body))
+
+    def next_evidence_id(self) -> int:
+        """The id the next `log_evidence` gives."""
+        return max(self._records._evidence_ids(), default=0) + 1

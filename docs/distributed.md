@@ -742,8 +742,8 @@ answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming 
 durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
 installation or catalogue, with a payload that does not match its digest or that contradicts the record,
 changes no record and ends the link, as does a frame before the welcome. `command` and `lookup` frames
-are handled as "Commands at the worker" below says. The `evidence_ack` frames are acknowledged on the
-link and not handled yet. The welcome's committed positions
+are handled as "Commands at the worker" below says. An `evidence_ack` marks its evidence entry
+acknowledged, durably, before the link ack of the frame ("Acknowledged evidence" below). The welcome's committed positions
 move the watermarks, within the bounds under "Refused positions" below. How the frames are ordered, acknowledged and repeated, and how events are sent, is
 under Links below.
 
@@ -774,9 +774,19 @@ attempt number, after a backoff.
 Every held lock that is not the worker's own identified engine (an engine of this installation and of
 an assignment it has a record of for that run) is appended to the evidence log as it is read, whatever
 the record's state (`log_every_foreign_lock`). The one exception is an unidentified holder of a run
-whose state is `starting`: that is a start in progress. The log keeps an observation until its
-`evidence_ack`, across a worker's death and after the holder has gone, and only the installation that
-saw it reports it. The entries of a later scan say what that scan read.
+whose state is `starting`: that is a start in progress. It is in the log, durably, before any `hello` or
+frame carries it (`evidence_logged_before_send`), so a worker that dies before saying it says it after its
+restart. The log keeps an observation until its `evidence_ack`, across a worker's death and after the
+holder has gone, and only the installation that saw it reports it. The entries of a later scan say what
+that scan read.
+
+**Acknowledged evidence.** The controller sends an `evidence_ack` only after the commit that records what
+an entry proves, with that commit's generation: for an `evidence` frame once its transition has committed,
+whatever the frame was classed as (also under a hold or the stop), and for the entries of an admitted
+`hello` behind its `welcome`, ahead of the resends and commands. A withdrawn, refused or stopping `hello`
+is answered by none, so its evidence stays in the log. A controller killed before that commit is told the
+entry again by the next `hello`, and so is one killed after it and before the ack. The stop or hold it
+committed stands from its start, before any worker reaches it. An acknowledged entry is not sent again.
 
 The entries come from the records and the last read alone: one `assignment` entry per record with the
 commands logged for it, one `lock` entry per run directory with a held lock and no record, and one
@@ -903,7 +913,7 @@ worker has a record of that run and epoch and buffered an event that far; positi
 alone. Any other is refused at once (`ack_range_check`): no watermark moves and nothing is trimmed, and the
 link goes on. The worker logs an `ack_refusal` evidence entry, its body the run, epoch, position and case
 (`not_held` or `above_produced`), and sends it behind the frames already queued (`ack_refusal_reported`); a
-position given again is not logged again while the entry is unacknowledged.
+position given again is not logged again, whether or not the entry is acknowledged yet.
 
 When the entry is delivered, in an `evidence` frame or a manifest, the controller holds the run
 `history_conflict`. A verdict that committed first stands, its history having been complete; the hold
@@ -1041,6 +1051,7 @@ catalogue as it stood before it, in these steps.
     (`causes_before_apply`).
 12. **Commit, then the welcome**, which carries the catalogue id, the commit's generation and the committed
     position of each of the installation's assignments the manifest listed (`welcome_names_own_only`).
+    An `evidence_ack` for each evidence entry of the manifest follows it.
 
 ### Links
 

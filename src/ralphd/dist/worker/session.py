@@ -24,8 +24,9 @@ granted nothing. A launcher that cannot be read ends the link.
 
 A `command` or `lookup` goes to the process's
 ``ralphd.dist.worker.commands``: what it can answer at once is sent as a `result` before the frame's
-link ack, and an execution's answer is sent by `Session.result` when it comes. An `evidence_ack` is
-acknowledged and let go.
+link ack, and an execution's answer is sent by `Session.result` when it comes. An `evidence_ack`
+marks the logged entry it names acknowledged, durably, before its link ack: no later `hello` or frame
+carries that entry, and a refusal it recorded is not logged again.
 
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
@@ -400,6 +401,11 @@ class Session:
             await self._assigned(frame)
         elif frame.type in ("command", "lookup") and self.commands is not None:
             await self._commanded(frame)
+        elif frame.type == "evidence_ack":
+            try:
+                await self.store.ack_evidence(frame["id"], frame["generation"])
+            except OSError as exc:  # what cannot be recorded is not acknowledged
+                raise Unacceptable(f"the ack of evidence {frame['id']} cannot be recorded: {exc}") from None
 
     async def _commanded(self, frame: frames.Frame) -> None:
         binding = {name: frame[name] for name in equality.BINDING_FIELDS}
@@ -455,11 +461,14 @@ class Session:
         if not seam.enabled("ack_refusal_reported"):
             return
         body = {"run": run, "epoch": epoch, "position": position, "case": case}
-        self._refused.append(await self._log_once(manifest.ACK_REFUSAL_KIND, body))
+        if (entry := await self._log_once(manifest.ACK_REFUSAL_KIND, body)) is not None:
+            self._refused.append(entry)
 
-    async def _log_once(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        """The durable evidence entry of a refusal. The same one may come again, by every position
-        query, welcome or resend: one entry for it."""
+    async def _log_once(self, kind: str, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The durable evidence entry of a refusal, ``None`` when the controller has acknowledged it.
+        The same one may come again, by every position query, welcome or resend: one entry for it."""
+        if self.store.evidence_acknowledged(kind, body):
+            return None
         logged = [one["id"] for one in self.store.evidence() if one["kind"] == kind and one["body"] == body]
         if logged and self.store.evidence_owed():
             await self.store.settle_evidence()
@@ -484,7 +493,9 @@ class Session:
             if unproven is not None:
                 await self.store.see_generation(frame["generation"])
                 body = {name: frame[name] for name in ("run", "epoch", "assignment")}
-                await self.report(await self._log_once(manifest.PREDECESSOR_KIND, {**body, "case": unproven}))
+                entry = await self._log_once(manifest.PREDECESSOR_KIND, {**body, "case": unproven})
+                if entry is not None:
+                    await self.report(entry)
                 return
         await self.store.accept(frame.fields)
         await self._send_numbered("accepted", **{name: frame[name] for name in ("run", "epoch", "assignment")})

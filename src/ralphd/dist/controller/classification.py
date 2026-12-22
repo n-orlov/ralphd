@@ -23,7 +23,7 @@ and records the decision once it has committed.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
@@ -53,6 +53,8 @@ class Classified:
     link: int | None = None
     attempt: int | None = None
     frame: frames.Frame | None = None  # None when the class matched before the frame was decoded
+    # of the commit that recorded the decision, set by `receive`
+    generation: int = field(default=0, compare=False)
 
     @property
     def ends_link(self) -> bool:
@@ -178,5 +180,6 @@ def receive(
         return Decision([*writes, *applied.writes], applied.effects)
 
     committed = ledger.transition(decide)
-    record(decisions[0])
-    return decisions[0], committed.effects
+    classified = replace(decisions[0], generation=committed.generation)
+    record(classified)
+    return classified, committed.effects

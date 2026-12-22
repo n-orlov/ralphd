@@ -32,6 +32,10 @@ pytestmark = pytest.mark.component
 RUNS = (1, 2, 3)
 
 
+class WorkerDied(Exception):
+    """The worker process ends here."""
+
+
 class Node:
     """node-a's worker, handed all three seeded assignments, and the controller's catalogue."""
 
@@ -55,11 +59,14 @@ class Node:
         if state == "live":
             await self.records.mark_live("a-1")
 
-    async def hello(self) -> str:
-        """One dial's scan; the hello it sends, not yet delivered."""
+    async def hello(self, *, dies: bool = False) -> str:
+        """One dial's scan; the hello it sends, not yet delivered. With `dies` the worker is gone as it
+        sends, and nothing it does after that happens."""
         sent: list[str] = []
 
         async def send(message: str) -> None:
+            if dies:
+                raise WorkerDied
             sent.append(message)
 
         scanner = Scanner(
@@ -73,6 +80,10 @@ class Node:
         )
         await drive(self.clock, scanner.hello(await self.records.next_attempt(), send))
         return sent[-1]
+
+    def restart_worker(self) -> None:
+        """What a new worker process finds: the state directory alone."""
+        self.records = WorkerRecords(self.run_root.parent / "state")
 
     def deliver(self, message: str):
         return apply_hello(self.ledger, message)
@@ -109,6 +120,22 @@ async def test_guard_log_every_foreign_lock(node, variant: str) -> None:
 
     assert node.holds == [("run-1", "execution_mismatch")], "drain: the holder seen is never judged"
     assert seam.hits()["log_every_foreign_lock"] > 0
+
+
+@pytest.mark.parametrize("variant", ["worker_death_before_hello_holder_releases"])
+async def test_guard_evidence_logged_before_send(node, variant: str) -> None:
+    """Drain: a holder seen by a worker that dies as it says so, and gone before the next one looks."""
+    await node.take_assignments(state="pending")
+    node.launcher.answers("run-1", "a-1", reply(held=True))
+    with pytest.raises(WorkerDied):
+        await node.hello(dies=True)
+
+    node.launcher.answers("run-1", "a-1", reply())  # the holder let go
+    node.restart_worker()
+    node.deliver(await node.hello())
+
+    assert node.holds == [("run-1", "execution_mismatch")], "drain: the holder seen is never judged"
+    assert seam.hits()["evidence_logged_before_send"] > 0
 
 
 @pytest.mark.parametrize("variant", ["empty_manifest_misread"])

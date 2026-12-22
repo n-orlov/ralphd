@@ -77,6 +77,18 @@ def send_numbered(
     arm(controller, ledger, node, link)
 
 
+def ack_evidence(
+    controller: Controller, ledger: Ledger, node: str, link: NodeLink, identity: int, generation: int
+) -> None:
+    """Acknowledge one logged evidence entry, after the commit of `generation` that recorded it. It
+    stays true whatever follows, so it is retransmitted until its link ack."""
+    ledger.read(
+        lambda view: send_numbered(
+            controller, ledger, node, link, "evidence_ack", lambda _: True, {"id": identity, "generation": generation}
+        )
+    )
+
+
 def arm(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
     """Have the link's retransmit timer running exactly while a frame of its is unacknowledged."""
     if not link.unacked:
