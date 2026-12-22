@@ -1,10 +1,16 @@
-"""D.3 rows 1-10: what ``--init`` and an ordinary controller start refuse.
+"""D.3 rows 1-10 and 39: what ``--init`` and an ordinary start refuse, controller and worker.
+
+Rows 1-10, the controller's:
 
 Each refusal is observed through the start path twice, on the same files: in this process, through the
 command's ``main``, and as a real ``python -m ralphd.dist.controller`` child, for its exit status and
 diagnostics. Both times the catalogue, its ``-wal`` and its ``-shm`` are byte for byte (and in
 modification time) as they were, the only new file is the controller's lock and no socket is bound or
 listened on. The catalogues are those of the classifier's and the consistency check's own cases.
+
+Row 39, provisioning: a refused ``python -m ralphd.dist.worker``, in process and as a child, leaves
+every file as it was, runs nothing and neither binds nor connects a socket; a refused ``register``
+changes nothing in the catalogue.
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ import errno
 import os
 import select
 import socket
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -29,10 +36,12 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import try_lock_file
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency as cons
+from ralphd.dist.worker import start as worker_start
+from tests.component.distributed import test_dist_admin as admin_cases
 from tests.component.distributed import test_dist_catalogue_classify as supplied
 from tests.component.distributed import test_dist_catalogue_consistency as related
 from tests.event_wait import wait_bound
@@ -445,4 +454,370 @@ def test_a_bad_configuration_is_refused_before_anything_is_touched(change, case,
 def test_the_usage_is_refused_with_its_own_status(capsys):
     assert start.main([]) == start.EXIT_BAD_CONFIG
     assert start.main(["--init"]) == start.EXIT_BAD_CONFIG
+    assert "usage: " in capsys.readouterr().err
+
+
+# --- row 39: provisioning -----------------------------------------------------------------------------
+
+# the worker command as ``python -m`` runs it, its sockets logged as the controller's are
+_WORKER_CHILD = _CHILD.replace("ralphd.dist.controller", "ralphd.dist.worker")
+
+
+def _tree(root: Path) -> dict[str, tuple]:
+    """Every path under `root` with its mode, modification time and, for a file, its bytes."""
+    found = {}
+    for path in sorted(root.rglob("*")):
+        status = os.lstat(path)
+        data = path.read_bytes() if stat.S_ISREG(status.st_mode) else None
+        found[str(path.relative_to(root))] = (status.st_mode, status.st_mtime_ns, data)
+    return found
+
+
+class Node:
+    """One worker configuration and the two ways of running the command on it."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path / "node"  # the state directory and the run root, and nothing else
+        self.root.mkdir()
+        self.state = self.root / "state"
+        self.run_root = self.root / "runs"
+        self.log = tmp_path / "sockets.log"
+        self.config = tmp_path / "worker.json"
+        self.values = {
+            "node": "node-a",
+            "controller_url": "ws://127.0.0.1:9",
+            "state_dir": str(self.state),
+            "run_root": str(self.run_root),
+            "launcher_socket": str(tmp_path / "launcher.sock"),
+            "heartbeat_interval": 5,
+            "heartbeat_deadline": 15,
+            "backoff_base": 1,
+            "backoff_ceiling": 30,
+            "retransmit_interval": 2,
+        }
+        self.configure()
+        self.served: list[worker_start.Installation] = []
+
+    def configure(self, **change) -> None:
+        self.config.write_bytes(codec.canonical_dumps(self.values | change))
+
+    @property
+    def held(self) -> Path:
+        return self.state / worker_start.IDENTITY_FILE
+
+    @property
+    def marker(self) -> Path:
+        return Path(engine_records.run_root_marker_path(self.run_root))
+
+    async def _serve(self, worker, config, installation) -> None:
+        self.served.append(installation)  # in place of the running worker
+
+    def here(self, *flags: str) -> int:
+        return worker_start.main([*flags, str(self.config)], serve=self._serve)
+
+    def child_argv(self, *flags: str) -> list[str]:
+        return [sys.executable, "-c", _WORKER_CHILD, str(self.log), *flags, str(self.config)]
+
+    def child(self, *flags: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            self.child_argv(*flags), capture_output=True, text=True, timeout=wait_bound(), check=False
+        )
+
+    def init(self, capsys) -> str:
+        assert self.here("--init") == 0
+        return capsys.readouterr().out.strip()
+
+    def refused(self, reason: str, capsys, *flags: str) -> None:
+        before = _tree(self.root)
+        assert self.here(*flags) == worker_start.EXIT_REFUSED
+        said = capsys.readouterr()
+        assert said.err.startswith(f"worker: {reason}: "), said.err
+        assert (said.out, self.served, _tree(self.root)) == ("", [], before)
+        done = self.child(*flags)
+        assert (done.returncode, done.stdout) == (worker_start.EXIT_REFUSED, ""), done.stderr
+        assert done.stderr.startswith(f"worker: {reason}: "), done.stderr
+        assert _tree(self.root) == before
+        assert not self.log.exists(), self.log.read_text()
+
+    def passes(self, capsys) -> worker_start.Installation:
+        before = _tree(self.root)
+        assert self.here() == 0, capsys.readouterr().err
+        assert _tree(self.root) == before
+        return self.served.pop()
+
+
+def _identity_record(identity: str) -> bytes:
+    return codec.canonical_dumps({"identity": identity})
+
+
+def _refuses_init_over_what_is_there(tmp_path, capsys) -> None:
+    for name in ("both", "state-only", "empty-state", "marker-only", "dangling-marker"):
+        (tmp_path / name).mkdir()
+        node = Node(tmp_path / name)
+        if name in ("both", "state-only", "marker-only"):
+            node.init(capsys)
+        if name == "state-only":
+            node.marker.unlink()
+        if name == "marker-only":
+            node.held.unlink()
+            node.state.rmdir()
+        if name == "empty-state":
+            node.state.mkdir()
+        if name == "dangling-marker":
+            node.run_root.mkdir()
+            node.marker.symlink_to(node.root / "nothing")
+        node.refused("already_initialised", capsys, "--init")
+
+
+def _refuses_a_missing_identity(tmp_path, capsys) -> None:
+    def nothing(node):
+        pass
+
+    def no_identity_file(node):
+        node.held.unlink()
+
+    def no_marker(node):
+        node.marker.unlink()
+
+    def no_run_root(node):
+        node.marker.unlink()
+        node.run_root.rmdir()
+
+    def torn_identity(node):
+        node.held.write_bytes(node.held.read_bytes()[:-3])
+
+    def torn_marker(node):
+        node.marker.write_bytes(b"")
+
+    def empty_identity(node):
+        node.held.write_bytes(_identity_record(""))
+        node.marker.write_bytes(_identity_record(""))
+
+    for build in (nothing, no_identity_file, no_marker, no_run_root, torn_identity, torn_marker, empty_identity):
+        (tmp_path / build.__name__).mkdir()
+        node = Node(tmp_path / build.__name__)
+        if build is not nothing:
+            node.init(capsys)
+        build(node)
+        node.refused("installation_missing", capsys)
+
+
+def _refuses_two_identities(tmp_path, capsys) -> None:
+    node = Node(tmp_path)
+    node.init(capsys)
+    node.marker.write_bytes(_identity_record("another-installation"))
+    node.refused("installation_mismatch", capsys)
+
+
+def _refuses_unbound_records(tmp_path, capsys) -> None:
+    def entry(name):
+        def build(node):
+            (node.state / name).mkdir()
+            (node.state / name / "one.json").write_bytes(b"{}")
+
+        build.__name__ = name
+        return build
+
+    def bound_to_null(node):
+        entry(worker_start.ASSIGNMENTS_DIR)(node)
+        (node.state / worker_start.BINDING_FILE).write_bytes(b'{"catalogue":null,"generation":null}')
+
+    def torn_binding(node):
+        (node.state / worker_start.BINDING_FILE).write_bytes(b'{"catalogue":')
+
+    def not_a_directory(node):
+        (node.state / worker_start.COMMANDS_DIR).write_bytes(b"")
+
+    cases = [entry(name) for name in worker_start.ENTRY_DIRS] + [bound_to_null, torn_binding, not_a_directory]
+    for build in cases:
+        (tmp_path / build.__name__).mkdir()
+        node = Node(tmp_path / build.__name__)
+        node.init(capsys)
+        build(node)
+        node.refused("installation_inconsistent", capsys)
+
+
+def _refused_registration(tmp_path, capsys, reason: str, node_name: str, same_identity: bool) -> None:
+    identities = []
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        identities.append(Node(tmp_path / name).init(capsys))
+    served = admin_cases.Served(tmp_path)
+    try:
+        served.register("node-a", identities[0])
+        before = (served.generation(), served.rows("SELECT * FROM nodes"))
+        identity = identities[0 if same_identity else 1]
+        assert served.ask("register", node=node_name, identity=identity) == admin_cases.refused(reason, 409)
+        assert (served.generation(), served.rows("SELECT * FROM nodes")) == before
+    finally:
+        served.conn.close()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        _refuses_init_over_what_is_there,
+        _refuses_a_missing_identity,
+        _refuses_two_identities,
+        _refuses_unbound_records,
+        # the same name again, with another identity
+        lambda tmp_path, capsys: _refused_registration(tmp_path, capsys, "node_registered", "node-a", False),
+        # the registered identity under another name
+        lambda tmp_path, capsys: _refused_registration(tmp_path, capsys, "identity_registered", "node-b", True),
+    ],
+    ids=[
+        "already_initialised",
+        "installation_missing",
+        "installation_mismatch",
+        "installation_inconsistent",
+        "node_registered",
+        "identity_registered",
+    ],
+)
+def test_installation_provisioning_refusals(refusal, tmp_path, capsys):
+    refusal(tmp_path, capsys)
+
+
+def test_worker_init_creates_one_fresh_identity_twice_and_prints_it(tmp_path, capsys):
+    identities = []
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        node = Node(tmp_path / name)
+        identity = node.init(capsys)
+        assert stat.S_IMODE(os.stat(node.state).st_mode) == 0o700
+        assert [stat.S_IMODE(os.stat(path).st_mode) for path in (node.held, node.marker)] == [0o600, 0o600]
+        assert node.held.read_bytes() == node.marker.read_bytes() == _identity_record(identity)
+        assert node.passes(capsys) == worker_start.Installation(identity, None, None)
+        identities.append(identity)
+    assert len(set(identities)) == 2 and all(identities)
+    (tmp_path / "child").mkdir()
+    node = Node(tmp_path / "child")
+    done = node.child("--init")
+    assert done.returncode == 0, done.stderr
+    assert node.marker.read_bytes() == node.held.read_bytes() == _identity_record(done.stdout.strip())
+    assert not node.log.exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "run_root"),
+    [("node/state", "node/state"), ("node/state", "node/state/runs"), ("node/runs/.state", "node/runs")],
+    ids=["one-directory", "run-root-inside", "state-inside"],
+)
+def test_worker_init_takes_overlapping_directories(state, run_root, tmp_path, capsys):
+    node = Node(tmp_path)
+    node.state, node.run_root = tmp_path / state, tmp_path / run_root
+    node.configure(state_dir=str(node.state), run_root=str(node.run_root))
+    identity = node.init(capsys)
+    assert node.passes(capsys).identity == identity
+
+
+@pytest.mark.parametrize("existing", ["state", "marker"])
+def test_worker_init_creates_each_exclusively_even_past_the_existence_check(existing, tmp_path, capsys, monkeypatch):
+    node = Node(tmp_path)
+    if existing == "state":
+        node.state.mkdir()
+    else:
+        node.run_root.mkdir()
+        node.marker.write_bytes(_identity_record("another"))
+    before = _tree(node.root)
+    monkeypatch.setattr(worker_start, "_exists", lambda path: False)
+    assert node.here("--init") == worker_start.EXIT_REFUSED
+    assert capsys.readouterr().err.startswith("worker: already_initialised: ")
+    after = _tree(node.root)
+    assert set(after) - set(before) <= {"runs"}  # the run root itself is no record
+    assert {name: found[2] for name, found in after.items() if name in before} == {
+        name: found[2] for name, found in before.items()
+    }
+
+
+def test_worker_init_syncs_each_file_and_the_directory_naming_it(tmp_path, capsys, monkeypatch):
+    synced: list[str] = []
+    real = os.fsync
+
+    def fsync(fd):
+        synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    node = Node(tmp_path)
+    node.init(capsys)
+    root = Path(os.path.realpath(node.root))
+    held, marker = root / "state" / worker_start.IDENTITY_FILE, root / "runs" / node.marker.name
+    for path in (held, marker):  # the file, then the directory that names it
+        assert str(path.parent) in synced[synced.index(str(path)) + 1 :]
+    assert synced.count(str(root)) >= 2  # names both new directories
+
+
+def test_an_init_whose_run_root_cannot_be_made_leaves_nothing(tmp_path, capsys):
+    node = Node(tmp_path)
+    node.run_root.write_bytes(b"a file")
+    before = set(_tree(node.root))
+    assert node.here("--init") == worker_start.EXIT_REFUSED
+    assert capsys.readouterr().err.startswith("worker: ")
+    assert set(_tree(node.root)) == before
+
+
+def test_a_bound_worker_starts_with_its_records_and_an_unbound_one_with_none(tmp_path, capsys):
+    node = Node(tmp_path)
+    identity = node.init(capsys)
+    # empty record directories, a crashed write's leftover and an attempt number are no entries
+    for name in worker_start.ENTRY_DIRS:
+        (node.state / name).mkdir()
+    (node.state / worker_start.ASSIGNMENTS_DIR / ".one.json.x1.tmp").write_bytes(b"{")
+    (node.state / "attempt.json").write_bytes(b'{"attempt":3}')
+    assert node.passes(capsys) == worker_start.Installation(identity, None, None)
+    (node.state / worker_start.ASSIGNMENTS_DIR / "one.json").write_bytes(b"{}")
+    (node.state / worker_start.BINDING_FILE).write_bytes(b'{"catalogue":"c-1","generation":7}')
+    assert node.passes(capsys) == worker_start.Installation(identity, "c-1", 7)
+
+
+def test_a_worker_start_that_passes_keeps_running_and_opens_no_socket(tmp_path, capsys):
+    node = Node(tmp_path)
+    identity = node.init(capsys)
+    before = _tree(node.root)
+    process = subprocess.Popen(
+        node.child_argv(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),  # noqa: PLW1509
+    )
+    try:
+        assert select.select([process.stdout], [], [], wait_bound())[0], "the worker said nothing"
+        assert process.stdout.readline() == f"worker: installation {identity} checked\n"
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.communicate(timeout=wait_bound())
+    assert _tree(node.root) == before
+    assert not node.log.exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"node": ""},
+        {"controller_url": "http://controller.example"},
+        {"state_dir": "relative"},
+        {"run_root": ""},
+        {"launcher_socket": "relative.sock"},
+        {"ca_file": ""},
+        {"retransmit_interval": 0},
+        {"backoff_ceiling": 1, "backoff_base": 2},
+        {"unknown": 1},
+    ],
+    ids=["node", "url", "state-dir", "run-root", "launcher-socket", "ca-file", "interval", "backoff", "unknown-field"],
+)
+def test_a_bad_worker_configuration_is_refused_before_anything_is_touched(change, tmp_path, capsys):
+    node = Node(tmp_path)
+    node.configure(**change)
+    for flags in ((), ("--init",)):
+        assert node.here(*flags) == worker_start.EXIT_BAD_CONFIG
+        assert capsys.readouterr().err.startswith("worker: bad config: ")
+    assert (_tree(node.root), node.served) == ({}, [])
+
+
+def test_the_worker_usage_is_refused_with_its_own_status(capsys):
+    assert worker_start.main([]) == worker_start.EXIT_BAD_CONFIG
+    assert worker_start.main(["--init"]) == worker_start.EXIT_BAD_CONFIG
     assert "usage: " in capsys.readouterr().err

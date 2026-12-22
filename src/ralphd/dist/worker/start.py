@@ -1,0 +1,255 @@
+"""How a worker is provisioned and how it starts (PRD Decision 2, P.4, P.14, D.3 row 39).
+
+``python -m ralphd.dist.worker [--init] <config>``.
+
+The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
+``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
+``heartbeat_deadline``, ``backoff_base``, ``backoff_ceiling`` and ``retransmit_interval`` (whole
+seconds) and, optionally, ``ca_file``.
+
+An installation is one random identity held twice: in the state directory and in the run-root marker.
+``--init`` creates both, and is the only path that ever does. An ordinary start only reads them, and
+refuses before it has created or sent anything.
+
+The state directory holds the identity (``installation.json``), the binding to a catalogue
+(``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
+seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment records, the command
+log, the evidence log, the event buffer and the welcome watermarks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import sys
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_temporary, read_record
+from ralphd.dist.worker.worker import Worker
+
+EXIT_REFUSED = 1
+EXIT_BAD_CONFIG = 2
+
+ALREADY_INITIALISED = "already_initialised"
+MISSING = "installation_missing"
+MISMATCH = "installation_mismatch"
+INCONSISTENT = "installation_inconsistent"
+REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT)
+
+IDENTITY_FILE = "installation.json"
+BINDING_FILE = "binding.json"
+ASSIGNMENTS_DIR = "assignments"
+COMMANDS_DIR = "commands"
+EVIDENCE_DIR = "evidence"
+EVENTS_DIR = "events"
+WATERMARKS_DIR = "watermarks"
+# the records and logs: while no catalogue is bound, none of them holds anything
+ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR)
+
+IDENTITY_FIELDS = engine_records.RUN_ROOT_MARKER_FIELDS  # the marker is the identity, written twice
+BINDING_FIELDS: dict[str, codec.Field] = {
+    "catalogue": codec.nullable(codec.STR),
+    "generation": codec.nullable(codec.UINT),
+}
+
+_PATHS = ("state_dir", "run_root", "launcher_socket")
+CONFIG_FIELDS: dict[str, codec.Field] = {
+    "node": codec.STR,
+    "controller_url": codec.STR,
+    "state_dir": codec.STR,
+    "run_root": codec.STR,
+    "launcher_socket": codec.STR,
+    "ca_file": codec.nullable(codec.STR),
+    "heartbeat_interval": codec.POS,
+    "heartbeat_deadline": codec.POS,
+    "backoff_base": codec.POS,
+    "backoff_ceiling": codec.POS,
+    "retransmit_interval": codec.POS,
+}
+
+
+class BadConfig(Exception):
+    """The configuration cannot be used."""
+
+
+class StartRefused(Exception):
+    """The worker does not start; `reason` is the stable word for why."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Installation:
+    """What a start that passed its checks found. An unbound one has no `catalogue`."""
+
+    identity: str
+    catalogue: str | None
+    generation: int | None
+
+
+Serve = Callable[[Worker, dict[str, Any], Installation], Awaitable[None]]
+
+
+def load_config(path: str) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as handle:
+            found = codec.decode(handle.read())
+        if isinstance(found, dict):
+            found.setdefault("ca_file", None)
+        config = codec.decode_object(found, CONFIG_FIELDS)
+        transport.check_url(config["controller_url"])
+    except (OSError, ValueError, codec.CodecError, transport.TransportRefusal) as exc:
+        raise BadConfig(str(exc)) from None
+    if not config["node"]:
+        raise BadConfig("node is a non-empty string")
+    for name in _PATHS:
+        if not os.path.isabs(config[name]) or "\0" in config[name]:
+            raise BadConfig(f"{name} is an absolute path")
+    if config["ca_file"] is not None and (not config["ca_file"] or "\0" in config["ca_file"]):
+        raise BadConfig("ca_file is a path")
+    if config["backoff_ceiling"] < config["backoff_base"]:
+        raise BadConfig("backoff_ceiling is at least backoff_base")
+    return config
+
+
+def _exists(path: str) -> bool:
+    return os.path.lexists(path)
+
+
+def _create(path: str, data: bytes, fs: Filesystem) -> None:
+    """A new file at `path` holding `data`, durable with its name; `FileExistsError` otherwise."""
+    fd = fs.create(path)  # O_EXCL
+    try:
+        fs.write(fd, data)
+        fs.fsync(fd)
+    finally:
+        fs.close(fd)
+    fs.fsync_dir(os.path.dirname(path))
+
+
+def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -> str:
+    """``--init``: create the state directory and the run-root marker and return their fresh identity.
+
+    Either one already there is ``already_initialised`` and nothing is created. Each is created
+    exclusively. A creation cut short leaves what it wrote: a start refuses it
+    (``installation_missing``) and so does ``--init``.
+    """
+    state_dir = os.path.normpath(state_dir)
+    marker = engine_records.run_root_marker_path(os.path.normpath(run_root))
+    if _exists(state_dir) or _exists(marker):
+        raise StartRefused(ALREADY_INITIALISED, "the state directory or the run-root marker exists")
+    identity = uuid.uuid4().hex
+    record = codec.canonical_dumps({"identity": identity})
+    parent, root = os.path.dirname(state_dir), os.path.dirname(marker)
+    fs.make_dir(parent)
+    fs.fsync_dir(os.path.dirname(parent))
+    try:
+        os.mkdir(state_dir, 0o700)
+    except FileExistsError:
+        raise StartRefused(ALREADY_INITIALISED, "the state directory exists") from None
+    # after the state directory: a run root inside it must not be what made it
+    try:
+        fs.make_dir(root)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.rmdir(state_dir)
+        raise
+    fs.fsync_dir(parent)
+    fs.fsync_dir(os.path.dirname(root))
+    held = os.path.join(state_dir, IDENTITY_FILE)
+    _create(held, record, fs)
+    try:
+        _create(marker, record, fs)
+    except FileExistsError:
+        # another's marker: take back the state directory this call made
+        with contextlib.suppress(OSError):
+            fs.unlink(held)
+            os.rmdir(state_dir)
+        raise StartRefused(ALREADY_INITIALISED, "the run-root marker exists") from None
+    return identity
+
+
+def _identity(path: str, fs: Filesystem) -> str:
+    try:
+        record = read_record(path, IDENTITY_FIELDS, fs)
+    except UnreadableRecord as exc:
+        raise StartRefused(MISSING, f"no identity can be read: {exc}") from None
+    if record is None or not record["identity"]:
+        raise StartRefused(MISSING, f"no identity at {path}")
+    return record["identity"]
+
+
+def _holds_an_entry(directory: str) -> bool:
+    """Whether anything is recorded there. What cannot be looked at is taken to hold something."""
+    try:
+        with os.scandir(directory) as entries:
+            return any(not is_temporary(entry.name) for entry in entries)
+    except FileNotFoundError:
+        return os.path.islink(directory)
+    except OSError:
+        return True
+
+
+def check_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -> Installation:
+    """An ordinary start's checks, which only read.
+
+    ``installation_missing`` when either identity is absent or unreadable, ``installation_mismatch``
+    when they differ, ``installation_inconsistent`` when no catalogue is bound and yet a record, log
+    or evidence entry exists, or when the binding cannot be read.
+    """
+    identity = _identity(os.path.join(state_dir, IDENTITY_FILE), fs)
+    marked = _identity(engine_records.run_root_marker_path(run_root), fs)
+    if identity != marked:
+        raise StartRefused(MISMATCH, "the state directory and the run-root marker name different installations")
+    try:
+        binding = read_record(os.path.join(state_dir, BINDING_FILE), BINDING_FIELDS, fs)
+    except UnreadableRecord as exc:
+        raise StartRefused(INCONSISTENT, f"the binding cannot be read: {exc}") from None
+    if binding is not None and binding["catalogue"] is not None:
+        return Installation(identity, binding["catalogue"], binding["generation"])
+    found = [name for name in ENTRY_DIRS if _holds_an_entry(os.path.join(state_dir, name))]
+    if found:
+        raise StartRefused(INCONSISTENT, f"no catalogue is bound, yet there are entries in {', '.join(found)}")
+    return Installation(identity, None, None if binding is None else binding["generation"])
+
+
+async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
+    """Run the checked installation until cancelled. It opens no link and sends nothing."""
+    print(f"worker: installation {installation.identity} checked", flush=True)
+    await asyncio.Event().wait()
+
+
+def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
+    """Run one form of the command; `serve` is a test's to replace."""
+    init = argv[:1] == ["--init"]
+    rest = argv[1:] if init else argv
+    if len(rest) != 1:
+        print("usage: python -m ralphd.dist.worker [--init] <config>", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    try:
+        config = load_config(rest[0])
+    except BadConfig as exc:
+        print(f"worker: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    try:
+        if init:
+            print(init_installation(config["state_dir"], config["run_root"]), flush=True)
+        else:
+            installation = check_installation(config["state_dir"], config["run_root"])
+            asyncio.run(serve(Worker(clock=SystemClock()), config, installation))
+    except StartRefused as exc:
+        print(f"worker: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except OSError as exc:  # --init could not create what it had to
+        print(f"worker: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    return 0

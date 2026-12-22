@@ -458,6 +458,33 @@ reply included, until the scenario releases it through a file in the run dir. It
 time in process or as a child process, and keeps a separate append-only record for test oracles: each
 event per epoch, each command it applied with its id, and its start, lock, exit and kill times.
 
+### Installations and provisioning
+
+A worker's installation is one random identity, written twice as `{"identity": ...}`: in
+`installation.json` in its state directory and in the run-root marker, `<run root>/.installation`.
+`python -m ralphd.dist.worker [--init] <config>` reads one JSON object: `node` (the node name),
+`controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
+`heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
+`retransmit_interval` (whole seconds) and, optionally, `ca_file`. A configuration that cannot be used
+exits 2. A refusal prints `worker: <reason>: <detail>` on standard error and exits 1.
+
+`--init` is the only path that creates an installation. If the state directory or the marker exists it
+is refused `already_initialised` and creates nothing. Otherwise it creates the state directory, mode
+`0700`, then the identity file and the marker, mode `0600`, each exclusively and synced with the
+directory that names it, making the run root when it is absent, and prints the identity. A creation cut
+short leaves what it wrote: a start refuses it `installation_missing` and `--init`
+`already_initialised`.
+
+An ordinary start only reads them. It refuses `installation_missing` when either identity is absent or
+cannot be read, `installation_mismatch` when the two differ, and `installation_inconsistent` when no
+catalogue is bound and any record, log or evidence entry exists. The binding is `binding.json` in the
+state directory, `catalogue` (`null` until the first welcome) and `generation`; with no file, or a `null`
+catalogue, nothing is bound, and a binding that cannot be read is `installation_inconsistent`. The
+entries are whatever the directories `assignments`, `commands`, `evidence`, `events` and `watermarks` of
+the state directory hold, the temporary file of a cut-short write apart; one of those that cannot be
+listed counts as holding one. A refused start creates and sends nothing. A start that passes opens no
+link yet.
+
 ### The launcher
 
 `ralphd.dist.launcher` is the one process on a node that starts engines; an engine is never the
@@ -618,6 +645,19 @@ controller's lock file, and opens no listener or socket.
 | 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
 | 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
 | 10 | the controller lock is held | `controller_locked` |
+
+### Provisioning refusals
+
+Nothing is created or sent.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 39 | worker `--init` over an existing state directory or marker | `already_initialised` |
+| 39 | worker start with either identity missing or unreadable | `installation_missing` |
+| 39 | worker start with the two identities differing | `installation_mismatch` |
+| 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
+| 39 | `register` of a name that has an identity | `node_registered` |
+| 39 | `register` of an identity another name holds | `identity_registered` |
 
 ## Known limits (F.3)
 
