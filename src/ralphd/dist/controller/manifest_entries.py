@@ -259,6 +259,16 @@ class _Entries:
             hold(frames.COMPLETION_UNPROVEN, "tuple")
         if completion["final"] < committed and seam.enabled("tuple_validated"):
             hold("completion_conflict", "final_below_committed")
+        advertised = max(
+            (
+                other["buffered"]["last"]
+                for other in self.records
+                if (other["run"], other["epoch"]) == (known.run, known.epoch) and other["buffered"] is not None
+            ),
+            default=0,
+        )
+        if completion["final"] < advertised and seam.enabled("final_not_below_buffered"):
+            hold("completion_conflict", "final_below_buffered")
         if not compat.tuple_agrees(completion, record["launcher"]) and seam.enabled("entry_agrees_with_launcher"):
             hold(frames.COMPLETION_UNPROVEN, "launcher")
 

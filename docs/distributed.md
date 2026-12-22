@@ -717,7 +717,8 @@ catalogue as it stood before it, in these steps.
 9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`). A
    tuple of another assignment or epoch, of no valid form, or never-started beside committed events is
    `completion_unproven`, and a final below the committed position `completion_conflict`
-   (`tuple_validated`). A tuple the launcher's read beside it contradicts is `completion_unproven`
+   (`tuple_validated`), as is a final below the events the manifest says are buffered for that epoch
+   (`final_not_below_buffered`). A tuple the launcher's read beside it contradicts is `completion_unproven`
    (`entry_agrees_with_launcher`). A command result unequal to the committed answer is `command_conflict`.
 10. **The holds** of steps 5 to 9 commit.
 11. **The ordinary entries** of runs without a hold apply: a `sent` assignment with a record is `accepted`,

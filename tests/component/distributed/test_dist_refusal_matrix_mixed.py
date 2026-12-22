@@ -344,6 +344,11 @@ CASES = {
         holds=[("run-1", "completion_conflict")],
         gained=applied(2, 3),
     ),
+    "a_final_below_the_buffered_events": Case(
+        [ran(1, buffered={"first": 1, "last": 2}), ran(2), ran(3)],
+        holds=[("run-1", "completion_conflict")],
+        gained=applied(2, 3),
+    ),
     "a_never_started_tuple_after_events": Case(
         [NEVER, ran(2), ran(3)],
         before=(("events", 1, 2),),
