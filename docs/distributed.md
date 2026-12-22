@@ -469,10 +469,12 @@ assignment id, epoch, run-root marker and payload.
 
 The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to
 the SHA-256 of the previous digest's bytes followed by the line. The engine takes the lock, creates the
-source and makes it durable, writes a zero mark and only then its identity record. For each event it
-makes the line durable before it replaces the mark. Its exit record, with the final mark, is durable
-before it releases the lock. An engine is never restarted: one that finds its epoch's source already
-there stops without writing a mark or an identity record.
+source and makes it durable, writes a zero mark and only then its identity record. The identity record
+is what makes the two readable, so they count together or not at all: an engine that dies between them
+leaves what one that died before both leaves, no history. For each event it makes the line durable
+before it replaces the mark. Its exit record, with the final mark, is durable before it releases the
+lock. An engine is never restarted: one that finds its epoch's source already there stops without
+writing a mark or an identity record.
 
 An engine takes commands only from its epoch's inbox and only until its exit record. It refuses one
 bound to another assignment or epoch (`epoch_check` for the epoch), and one of a kind it does not know. A command with no reply may

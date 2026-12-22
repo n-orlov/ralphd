@@ -22,8 +22,8 @@ For the crashes between paired steps, each process also has barriers between the
   evidence durable, not sent), ``probed`` (a scan's first read made, its second not), ``marked_one``
   and ``marked_all`` (a start's ``begin`` entries becoming ``unfinished``, no abort sent again);
   while ``<dir>/ends-lost`` is there, no ``cancel`` or ``stop`` reaches the launcher;
-* engine: while ``<dir>/zero-mark`` is there, ``mark`` of ``test_dist_redelivery_processes``: its
-  source created and no zero mark yet.
+* engine: the one ``<dir>/source-step`` names, a point of ``test_dist_redelivery_processes``:
+  ``source``, neither its source nor its zero mark made, or ``mark``, the source made and not the mark.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ DETACH = "detach"  # while it is there, the chain's engines detach, in the way i
 ENDED_AT_SPAWN = "ended-at-spawn"
 EXIT_HELD = "exit-held"
 ENDS_LOST = "ends-lost"
-ZERO_MARK = "zero-mark"
+SOURCE_STEP = "source-step"
 
 BEFORE_SEND = "before_send"
 TUPLE_WRITTEN = "tuple_written"
@@ -201,13 +201,14 @@ def engine_process(directory: str, point: str, argument: str) -> int:
     how = Path(directory) / DETACH
     if how.exists():
         return fake.detaching_engine(directory, how.read_text(encoding="ascii"), argument)
-    zero_mark = (Path(directory) / ZERO_MARK).exists()
-    if point != EXIT_HELD and not zero_mark:
+    step = Path(directory) / SOURCE_STEP
+    if point != EXIT_HELD and not step.exists():
         return chain.engine_process(directory, point, argument)
     launch = engine_records.read_launch_argument(argument)
     run_dir = launch.pop("run_dir")
-    if zero_mark:
-        fs = redelivery.EngineFiles(fake.Barrier(directory, "mark"), run_dir, launch["epoch"])
+    if step.exists():
+        barrier = fake.Barrier(directory, step.read_text(encoding="ascii"))
+        fs = redelivery.EngineFiles(barrier, run_dir, launch["epoch"])
     else:
         fs = HeldAtRelease(fake.Barrier(directory, EXIT_HELD))
     return asyncio.run(FakeEngine(run_dir, clock=SystemClock(), fs=fs, **launch).run())
@@ -738,7 +739,7 @@ async def between_a_commit_and_its_send(one: Obliged, port: int) -> None:
     await one.start_controller("none", port)
 
     await one.at_hold(chain.FAULTED)
-    assert [frame["type"] for frame in one.sent][0] == "resend"
+    assert one.sent[0]["type"] == "resend"
     await one.finish(chain.FAULTED)
     await outcomes(one, {chain.FAULTED: "succeeded"})
     [accepted] = one.assignments()
@@ -849,31 +850,140 @@ async def between_a_probe_and_its_second_read(one: Obliged, port: int) -> None:
     one_engine_each_and_no_hold(one, chain.FAULTED)
 
 
-async def between_a_source_and_its_zero_mark(one: Obliged, port: int) -> None:
-    (one.directory / ZERO_MARK).touch()
-    await one.submitted()
+async def engine_stopped(one: Obliged, run: str, step: str) -> tuple[int, int]:
+    """Submit `run`, whose engine stops at `step`: the engine's pid and start time."""
+    (one.directory / SOURCE_STEP).write_text(step, encoding="ascii")
     reached = one.directory / fake.REACHED_FILE
-    await wait_for_event_async(lambda: reached.exists() or None, what="the source, no mark yet")
-    run_dir = str(one.run_dir(chain.FAULTED))
-    source, mark, identity = (
-        Path(engine_records.source_path(run_dir, 1)),
-        Path(engine_records.mark_path(run_dir, 1)),
-        Path(engine_records.identity_path(run_dir)),
-    )
-    assert source.read_bytes() == b"" and not mark.exists() and not identity.exists()
-    [(_, pid, started)] = [line.split() for line in chain.lines(one.directory, chain.SPAWNS)]
-    kill_engine(int(pid), int(started))
+    reached.unlink(missing_ok=True)
+    await one.admin("submit", run=run, payload=chain.SCRIPTS[run], node="node-a")
     await wait_for_event_async(
-        lambda: (one.state() or {}).get("state") == "ambiguous" or None, what="the child's end"
+        lambda: (reached.exists() and reached.read_text(encoding="ascii") == step) or None,
+        what=f"{run}'s engine at {step}",
     )
-    one.kill_worker()
-    await one.restart_worker()
+    (one.directory / SOURCE_STEP).unlink()
+    return spawned_engine(one, run)
 
-    await wait_for_event_async(lambda: one.causes() or None, what="the hold")
-    assert one.causes() == [(chain.FAULTED, "launch_ambiguous")]
-    assert one.verdicts() == [] and one.rows("SELECT * FROM events") == []
-    assert not mark.exists() and not identity.exists()
-    assert (one.asked(chain.FAULTED), one.spawned(chain.FAULTED)) == (1, 1)
+
+def spawned_engine(one: Obliged, run: str) -> tuple[int, int]:
+    [(pid, started)] = [
+        (int(line.split()[1]), int(line.split()[2]))
+        for line in chain.lines(one.directory, chain.SPAWNS)
+        if line.split()[0] == run
+    ]
+    return pid, started
+
+
+def source_files(one: Obliged, run: str) -> tuple[bytes | None, dict | None, bool]:
+    """The bytes of the source, the mark, and whether there is an identity record."""
+    run_dir = str(one.run_dir(run))
+    source = Path(engine_records.source_path(run_dir, 1))
+    return (
+        source.read_bytes() if source.exists() else None,
+        read_record(engine_records.mark_path(run_dir, 1), engine_records.MARK_FIELDS),
+        os.path.exists(engine_records.identity_path(run_dir)),
+    )
+
+
+def launcher_state(one: Obliged, run: str) -> dict:
+    records = [json.loads(path.read_bytes()) for path in (one.root / STATE_DIR).glob("*.json")]
+    [found] = [record for record in records if record["run"] == run]
+    return found
+
+
+async def between_a_source_and_its_zero_mark(one: Obliged, port: int) -> None:
+    """The worker and the controller die there. The mark is the engine's to write, and it does."""
+    await engine_stopped(one, chain.FAULTED, "mark")
+    assert source_files(one, chain.FAULTED) == (b"", None, False)
+    one.kill_worker()
+    one.kill_controller()
+    before = len(one.hellos)
+    await one.start_controller("none", port)
+    one.start_worker("none")
+
+    # a source with no mark is not read, as an empty one or any other: the scan has no answer yet
+    await wait_for_event_async(lambda: one.hellos[before:] or None, what="the next worker's hello")
+    assert one.hellos[before]["scan"] != "ok" and one.hellos[before]["entries"] == []
+    assert source_files(one, chain.FAULTED) == (b"", None, False)
+    one.release_barrier()
+    await one.at_hold(chain.FAULTED)
+    await one.recorded({chain.FAULTED: "live"})
+    await one.finish(chain.FAULTED)
+
+    await outcomes(one, {chain.FAULTED: "succeeded"})
+    source, mark, _ = source_files(one, chain.FAULTED)
+    status = os.stat(engine_records.source_path(str(one.run_dir(chain.FAULTED)), 1))
+    assert (mark["device"], mark["inode"]) == (str(status.st_dev), str(status.st_ino))
+    assert (mark["length"], mark["count"]) == (len(source), chain.SCRIPTS[chain.FAULTED]["events"])
+    assert one.rows("SELECT seq FROM events ORDER BY seq") == [(1,), (2,)]
+    one_engine_each_and_no_hold(one, chain.FAULTED)
+
+
+async def between_an_engines_own_source_and_zero_mark(one: Obliged, port: int) -> None:
+    """The engine itself dies there, and no other may write its mark: the two are atomic.
+
+    A source without its mark counts for nothing: whatever reads the run finds just what it finds of
+    an engine that died with neither. With both made, the same death settles the run at 0 events.
+    """
+    neither, both = chain.HEALTHY, "run-3"
+    for run, step, files in (
+        (chain.FAULTED, "mark", (b"", None, False)),
+        (neither, "source", (None, None, False)),
+    ):
+        engine = await engine_stopped(one, run, step)
+        assert source_files(one, run) == files
+        kill_engine(*engine)
+        await wait_for_event_async(
+            lambda run=run: launcher_state(one, run)["state"] != "starting" or None, what=f"{run}'s child to end"
+        )
+    one.kill_worker()
+    before = len(one.hellos)
+    await one.restart_worker()
+    await wait_for_event_async(lambda: len(one.causes()) >= 2 or None, what="the holds")
+
+    await one.admin("submit", run=both, payload={"events": 1, "hold_at": 0, "hold_timeout": 120}, node="node-a")
+    await wait_for_event_async(
+        lambda: next((r for r in one.records() if (r["run"], r["state"]) == (both, "live")), None),
+        what="the engine with both to be live",
+    )
+    source, mark, identified = source_files(one, both)
+    assert (source, mark["length"], mark["count"], identified) == (b"", 0, 0, True)
+    kill_engine(*spawned_engine(one, both))
+    await outcomes(one, {both: "failed"})
+
+    hello = one.hellos[before]
+    assert hello["scan"] == "ok"
+
+    def seen(run: str) -> dict[str, Any]:
+        """All that the launcher, the worker, its hello and the catalogue have of `run`, less what
+        its assignment frame told it apart by."""
+        names = {"assignment", "run", "job", "generation", "payload", "sha256"}
+        assignment = one.assignment(run)
+        [record] = [r for r in one.records() if r["run"] == run]
+        return {
+            "launcher": {k: v for k, v in launcher_state(one, run).items() if k not in names},
+            "lock": read_lock(one.run_dir(run)),
+            "record": {k: v for k, v in record.items() if k not in names},
+            "hello": [
+                {k: v for k, v in entry.items() if k not in names}
+                for entry in hello["entries"]
+                if entry["assignment"] == assignment
+            ],
+            "events": one.rows(f"SELECT * FROM events WHERE run_id = '{run}'"),
+            "causes": [cause for held, cause in one.causes() if held == run],
+            "engines": (one.asked(run), one.spawned(run), len(one.oracle(run, "start"))),
+        }
+
+    half = seen(chain.FAULTED)
+    assert half == seen(neither)
+    assert len(half["hello"]) == 1 and half["events"] == []
+    assert (half["causes"], half["engines"]) == (["launch_ambiguous"], (1, 1, 1))
+    assert hello["evidence"] == [] and "evidence" not in one.types  # nothing of a history cut short
+    assert source_files(one, chain.FAULTED) == (b"", None, False)
+
+    [completion] = [r["completion"] for r in one.records() if r["run"] == both]
+    assert (completion["outcome"], completion["final"]) == ("failed", 0)
+    assert {run for run, _ in one.causes()} == {chain.FAULTED, neither}
+    assert one.rows("SELECT * FROM stop") == []
 
 
 async def between_the_rows_of_a_launcher_start(one: Obliged, port: int) -> None:
@@ -930,6 +1040,7 @@ PAIRS = {
     "evidence-write": between_an_evidence_write_and_its_report,
     "probe-and-second-read": between_a_probe_and_its_second_read,
     "source-and-zero-mark": between_a_source_and_its_zero_mark,
+    "source-and-zero-mark-engine-killed": between_an_engines_own_source_and_zero_mark,
     "multi-entry-launcher-start": between_the_rows_of_a_launcher_start,
     "multi-entry-worker-start": between_the_entries_of_a_worker_start,
 }
