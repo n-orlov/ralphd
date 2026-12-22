@@ -19,10 +19,14 @@ from urllib.parse import urlsplit
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 
+from ralphd.dist.protocol.clock import Clock
+
 SCHEMES: tuple[str, ...] = ("ws", "wss")
 # the bound on a frame the controller receives; one above it ends the link. A worker bounds none: an
 # assignment carries its payload whole, and a frame refused for its size would only be sent again
 MAX_FRAME_BYTES = 1 << 20
+# the close code of a connection refused with a reason (policy violation)
+REFUSED_CODE = 1008
 
 TRANSPORT_REFUSALS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
 
@@ -120,6 +124,18 @@ def abort(connection: ClientConnection | ServerConnection) -> None:
     connection.transport.abort()
 
 
+async def refuse(
+    connection: ClientConnection | ServerConnection, reason: str, *, clock: Clock, deadline: float
+) -> None:
+    """Close with `reason` as the close reason; a peer that has not answered the close within
+    `deadline` seconds is aborted."""
+    timer = clock.call_later(deadline, lambda: abort(connection))
+    try:
+        await connection.close(REFUSED_CODE, reason)
+    finally:
+        timer.cancel()
+
+
 async def recv_text(connection: ClientConnection | ServerConnection) -> str:
     """The next frame as text. A binary frame aborts the transport and is refused.
 
@@ -139,5 +155,5 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 
 __all__ = [
     "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS", "Server", "TransportRefusal", "abort", "check_context",
-    "check_url", "dial", "listen", "recv_text", "send_text",
+    "check_url", "dial", "listen", "recv_text", "refuse", "send_text",
 ]

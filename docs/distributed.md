@@ -629,6 +629,75 @@ otherwise. A command entry is its id, state (`begin`, `done`, `unfinished`, `unr
 epoch, assignment, kind, canonical arguments; `null` only when unreadable) and reply (answer, result and
 evidence source; of `done` alone).
 
+An assignment entry's `sha256` is that of the payload bytes the record holds when the manifest is built,
+never the digest the record stores (`payload_digest_check`). A manifest says each thing once: an entry
+repeated byte for byte, or a command entry carried byte for byte twice by one entry or by two entries of
+different assignments, is an envelope failure.
+
+### Record equality
+
+`ralphd.dist.protocol.equality` holds the one comparison of each record kind (`record_equality`), made on
+canonical bytes: an assignment on its id, run, job, epoch, node, installation, catalogue id, issue
+generation and payload digest; a command binding on run, epoch, assignment, kind and canonical arguments;
+a completion tuple on every field.
+
+### The manifest transition
+
+`ralphd.dist.controller.manifest_transition` judges a `hello` in one ledger transition, against the
+catalogue as it stood before it, in these steps.
+
+1. **Admission**, in this order. A refusal changes nothing and keeps the node's live link.
+   - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
+     once. Otherwise the connection ends.
+   - A protocol version this build cannot drive, or a reserved or unknown type, is refused with the
+     frame's reason.
+   - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a trace, a
+     row of the disconnect history.
+   - A registered name with another identity is refused `identity_mismatch`, whatever its attempt
+     (`impostor_refused`).
+   - A hello with no bound catalogue and any entry is refused `unbound_manifest`
+     (`first_binding_needs_empty_manifest`).
+   - An attempt not above the installation's last accepted one is dropped (`drop_superseded_hello`).
+   - While the stop stands it is refused `stopped` (`stop_admission`).
+
+   Past these the hello supersedes the node's live link and its attempt becomes the last accepted,
+   whatever follows (`failed_scan_counts_attempt`). A digest that does not verify then withdraws the node:
+   the link ends and no cause is read from the manifest (`manifest_digest_check`).
+2. **Header stop evidence**: another catalogue id is `catalogue_mismatch`; a generation above the
+   catalogue's is `gen_ahead`; a watermark above the committed position (0 for a run and epoch with none)
+   is `watermark_ahead`; a logged evidence entry whose kind is a stop cause is that cause.
+3. **A failed scan**, after step 2 (`header_before_withdrawal`): the link ends, no entry is read and the
+   node is not eligible (`withdraw_on_failed_scan`).
+4. **Entry stop evidence**. An assignment entry that the catalogue lacks or has differently, a future
+   epoch included, is `unknown_assignment`. This covers every entry stamped with this catalogue's id and
+   every entry of a worker bound to it; so does an orphan command entry of such a worker whose assignment
+   the catalogue lacks. A command binding, an orphan entry's included, that the catalogue lacks or has
+   differently is `unknown_binding`. Every cause of steps 2 and 4 commits in the one stop
+   (`stop_records_every_cause`), and nothing else of the manifest does.
+5. **The manifest against itself** (`manifest_self_consistent`), in any entry order. A conflict holds the
+   run, for the reporting installation:
+
+   | The manifest says | Hold |
+   |---|---|
+   | one assignment in entries with different tuples | `completion_conflict` |
+   | one assignment in entries that differ in anything else (a record both unfinished and finished) | `execution_mismatch` |
+   | one command id with two contents (two results) | `command_conflict` |
+   | an orphan command entry of an assignment that also has a record | `execution_mismatch` |
+   | two lock entries of one run dir | `execution_mismatch` |
+   | two unfinished records of a run, or one below the run's highest epoch in the manifest | `execution_mismatch` |
+   | buffered events of a (run, epoch) that leave a gap above the watermark | `execution_mismatch` |
+
+The holds commit with the transition.
+
+### Links
+
+Each link has an id the controller chooses. A hello that passes admission ends the transport of the
+node's earlier link and takes its place; it is not eligible for work until a welcome. A withdrawn hello,
+and one that proves a stop, ends its own link too. A refusal closes the websocket with code 1008 and the
+refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
+close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
+history. Nothing but the `hello` is read from a link before its welcome.
+
 ### The compatibility table
 
 `ralphd.dist.controller.compat.judge` decides each assignment entry by its record, launcher state and
@@ -707,6 +776,28 @@ Nothing is created or sent.
 | 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
+
+### Hello refusals
+
+Nothing is applied or superseded, and the live link is kept.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 33 | a registered name with another identity | `identity_mismatch` |
+| 33 | an unregistered name | `node_unknown`, in the disconnect history alone |
+| 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
+
+### Stop causes a hello raises
+
+Each ends the hello's link before any welcome.
+
+| Row | Evidence | Stop cause |
+|---|---|---|
+| 11 | a worker generation above the catalogue's | `gen_ahead` |
+| 12 | an assignment of this catalogue unknown, different or at a future epoch | `unknown_assignment` |
+| 13 | a watermark beyond what is committed | `watermark_ahead` |
+| 14 | a command binding, an orphan entry's included, unknown or different | `unknown_binding` |
+| 15 | another catalogue id | `catalogue_mismatch` |
 
 ## Known limits (F.3)
 

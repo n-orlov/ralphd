@@ -6,7 +6,9 @@ outside its own process is handed in by name, so `__main__` wires the real parts
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
+from typing import Any
 
 from ralphd.dist.protocol.clock import Clock
 
@@ -17,6 +19,8 @@ class NodeLink:
 
     link: int
     eligible: bool
+    attempt: int | None = None  # of the hello that opened it
+    connection: Any = None
 
 
 class Controller:
@@ -25,3 +29,4 @@ class Controller:
         It has no default, so a composition that forgets it fails instead of running on real time."""
         self.clock = clock
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
+        self.link_ids = itertools.count(1)

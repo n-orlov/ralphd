@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ralphd.dist.controller import admin_server
+from ralphd.dist.controller import admin_server, links
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import RunLock, try_lock_file
@@ -153,13 +153,10 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
     return conn
 
 
-async def _no_frames_yet(connection: Any) -> None:
-    transport.abort(connection)  # nothing is sent before a hello, and none is admitted yet
-
-
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
     """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
-    async with transport.listen(_no_frames_yet, config["listen_host"], config["listen_port"]) as listener:
+    handler = functools.partial(links.serve_link, controller, ledger, config["heartbeat_deadline"])
+    async with transport.listen(handler, config["listen_host"], config["listen_port"]) as listener:
         served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
         async with await admin_server.serve(served, config["admin_socket"]) as admin:
             host, port = next(iter(listener.sockets)).getsockname()[:2]

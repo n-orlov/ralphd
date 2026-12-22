@@ -1,0 +1,284 @@
+"""The manifest transition (PRD P.7): what a `hello` changes, in one ledger transition.
+
+`apply_hello` decodes the message and judges it against the catalogue as it stood before:
+
+1. **hello admission**, in order, each refusal changing nothing: the envelope decodes (else the
+   connection ends); an unregistered name is refused ``node_unknown``; another identity
+   ``identity_mismatch`` [``impostor_refused``]; an unbound hello with entries ``unbound_manifest``
+   [``first_binding_needs_empty_manifest``]; an attempt not above the last accepted is dropped
+   [``drop_superseded_hello``]; while the stop stands it is refused ``stopped``
+   [``stop_admission``]. Past these the hello supersedes the node's live link and its attempt
+   becomes the last accepted, whatever follows [``failed_scan_counts_attempt``]. A digest that does
+   not verify then withdraws the node, and no cause is read from the manifest
+   [``manifest_digest_check``].
+2. **header stop evidence**: another catalogue id, a generation or a watermark ahead of the
+   catalogue's, logged evidence of a stop cause.
+3. **a failed scan**, after step 2 [``header_before_withdrawal``]: nothing more applies and the node
+   is not eligible [``withdraw_on_failed_scan``].
+4. **entry stop evidence**: an assignment or a command binding the catalogue lacks or has
+   differently. Every stop cause of steps 2 and 4 commits together
+   [``stop_records_every_cause``], and nothing else.
+5. **the manifest against itself** [``manifest_self_consistent``]: a conflict holds the run.
+
+The holds commit with the transition (step 10 for the causes of step 5).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
+from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_causes, stop_writes
+from ralphd.dist.protocol import codec, equality, frames, seam
+from ralphd.dist.protocol.causes import STOP_CAUSES
+from ralphd.dist.protocol.manifest import COMPLETE_STATES, decode_manifest, digest_verifies, entry_commands
+
+# unreadable: the connection ends. refused, dropped: nothing changes, the live link is kept.
+# withdrawn, stopped, admitted: the hello supersedes the node's live link.
+OUTCOMES: tuple[str, ...] = ("unreadable", "refused", "dropped", "withdrawn", "stopped", "admitted")
+_SUPERSEDING = frozenset({"withdrawn", "stopped", "admitted"})
+
+NODE_UNKNOWN = "node_unknown"
+IDENTITY_MISMATCH = "identity_mismatch"
+UNBOUND_MANIFEST = "unbound_manifest"
+STOPPED = "stopped"
+# the refusals of this module; a hello the schema refuses carries the frames module's own
+REFUSAL_REASONS: tuple[str, ...] = (NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST)
+
+
+@dataclass(frozen=True)
+class Admission:
+    """What a `hello` came to. `manifest` is the decoded one, None when it did not decode."""
+
+    outcome: str  # one of OUTCOMES
+    reason: str = ""  # why it was refused or withdrawn
+    manifest: Mapping[str, Any] | None = None
+
+    @property
+    def supersedes(self) -> bool:
+        return self.outcome in _SUPERSEDING
+
+
+def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
+    """Judge one `hello` and commit, in one transition, all it calls for."""
+    try:
+        if not isinstance(message, str):
+            return Admission("unreadable")
+        frame = frames.decode_frame(message, sender=frames.WORKER)
+        if frame.type != "hello":
+            return Admission("unreadable")
+        manifest = decode_manifest(frame.fields)
+    except codec.CodecError:
+        return Admission("unreadable")
+    except frames.FrameRefusal as refusal:
+        return Admission("refused", refusal.reason)
+    found: list[Admission] = []
+
+    def decide(view: View) -> Decision:
+        outcome, reason, writes = _judge(view, frame.fields, manifest)
+        found.append(Admission(outcome, reason, manifest))
+        return Decision(writes)
+
+    ledger.transition(decide)
+    return found[0]
+
+
+def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) -> tuple[str, str, list[Write]]:
+    # 1. admission
+    row = view.one("SELECT installation FROM nodes WHERE name = ?", (manifest["name"],))
+    if row is None:
+        return "refused", NODE_UNKNOWN, []
+    installation = row[0]
+    if manifest["identity"] != installation and seam.enabled("impostor_refused"):
+        return "refused", IDENTITY_MISMATCH, []
+    if manifest["catalogue"] is None and manifest["entries"] and seam.enabled("first_binding_needs_empty_manifest"):
+        return "refused", UNBOUND_MANIFEST, []
+    last = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (installation,))
+    if last is not None and manifest["attempt"] <= last[0] and seam.enabled("drop_superseded_hello"):
+        return "dropped", "", []
+    if stop_causes(view) and seam.enabled("stop_admission"):
+        return "refused", STOPPED, []
+
+    verified = digest_verifies(hello)
+    writes: list[Write] = []
+    if (verified and manifest["scan"] == "ok") or seam.enabled("failed_scan_counts_attempt"):
+        writes.append(
+            Write(
+                "INSERT INTO connection_attempts (installation, attempt) VALUES (?, ?)"
+                " ON CONFLICT (installation) DO UPDATE SET attempt = MAX(attempt, excluded.attempt)",
+                (installation, manifest["attempt"]),
+            )
+        )
+    if not verified:
+        return "withdrawn", "bad_digest", writes
+
+    failed = manifest["scan"] == "failed" and seam.enabled("withdraw_on_failed_scan")
+    if failed and not seam.enabled("header_before_withdrawal"):
+        return "withdrawn", "failed_scan", writes
+    stops = header_stop_causes(view, manifest)  # 2
+    if not failed:  # 3: a failed scan's entries are never read
+        stops += entry_stop_causes(view, manifest)  # 4
+    if stops:
+        if not seam.enabled("stop_records_every_cause"):
+            stops = [one for one in stops if one.cause == stops[0].cause]
+        return "stopped", "", writes + stop_writes(view, stops)
+    if failed:
+        return "withdrawn", "failed_scan", writes
+
+    holds: list[HoldCause] = []
+    if seam.enabled("manifest_self_consistent"):
+        holds = self_conflicts(manifest, installation)  # 5
+    held, _ = hold_writes(view, holds)  # 10
+    return "admitted", "", writes + held
+
+
+def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause]:
+    """P.7 step 2."""
+    found: list[StopCause] = []
+
+    def stop(cause: str, **evidence: Any) -> None:
+        found.append(StopCause(cause, {"node": manifest["name"], "installation": manifest["identity"], **evidence}))
+
+    if manifest["catalogue"] is not None and manifest["catalogue"] != view.catalogue_id:
+        stop("catalogue_mismatch", catalogue=manifest["catalogue"])
+    if manifest["generation"] is not None and manifest["generation"] > view.generation:
+        stop("gen_ahead", generation=manifest["generation"], committed=view.generation)
+    for mark in manifest["watermarks"]:
+        row = view.one("SELECT cursor FROM event_cursors WHERE run_id = ? AND epoch = ?", (mark["run"], mark["epoch"]))
+        committed = 0 if row is None else row[0]
+        if mark["position"] > committed:
+            stop("watermark_ahead", **mark, committed=committed)
+    for logged in manifest["evidence"]:
+        if logged["kind"] in STOP_CAUSES:
+            stop(logged["kind"], logged=logged["id"], body=logged["body"])
+    return found
+
+
+def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause]:
+    """P.7 step 4. An entry is of this catalogue when it is stamped with it, or when the worker that
+    reports it is bound to it; a worker bound to another is `catalogue_mismatch`'s."""
+    found: list[StopCause] = []
+    ours = view.catalogue_id
+
+    def stop(cause: str, **evidence: Any) -> None:
+        found.append(StopCause(cause, {"node": manifest["name"], "installation": manifest["identity"], **evidence}))
+
+    for entry in manifest["entries"]:
+        if entry["entry"] == "assignment":
+            if ours in (entry["catalogue"], manifest["catalogue"]):
+                known = _assignment(view, entry["assignment"])
+                if known is None or not equality.same_assignment(entry, known):
+                    stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"], epoch=entry["epoch"])
+        elif entry["entry"] == "orphan_command":
+            if manifest["catalogue"] == ours and _assignment(view, entry["assignment"]) is None:
+                stop("unknown_assignment", assignment=entry["assignment"], run=entry["run"])
+        for command in entry_commands(entry):
+            binding = command["binding"]
+            if binding is None:  # unreadable: nothing to compare (command_unproven is step 7's)
+                continue
+            row = view.one(
+                "SELECT run_id, epoch, assignment_id, kind, arguments FROM command_bindings WHERE command_id = ?",
+                (command["command"],),
+            )
+            if row is None or not equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True))):
+                stop("unknown_binding", command=command["command"], binding=binding)
+    return found
+
+
+def _assignment(view: View, assignment: str) -> dict[str, Any] | None:
+    """The catalogue's assignment by the names a manifest entry carries."""
+    row = view.one(
+        "SELECT assignment_id, run_id, job_id, epoch, node, installation, catalogue_id, issue_generation,"
+        " payload_sha256 FROM assignments WHERE assignment_id = ?",
+        (assignment,),
+    )
+    return None if row is None else dict(zip(equality.ASSIGNMENT_FIELDS, row, strict=True))
+
+
+def self_conflicts(manifest: Mapping[str, Any], installation: str) -> list[HoldCause]:
+    """P.7 step 5: the holds the manifest calls for by contradicting itself, the same causes in any
+    entry order.
+
+    Entries of one assignment that carry different tuples hold `completion_conflict`, ones that
+    differ in anything else `execution_mismatch`; one command id twice holds `command_conflict`.
+    Two lock entries of a run dir, a run with two unfinished records or one below its highest epoch,
+    and buffered events that leave a gap above the watermark hold `execution_mismatch`.
+    """
+    records: dict[str, list[Mapping[str, Any]]] = {}
+    orphans: list[Mapping[str, Any]] = []
+    locks: dict[str, int] = {}
+    commands: dict[str, list[tuple[bytes, str]]] = {}  # id -> (content, run) of each occurrence
+    for entry in manifest["entries"]:
+        if entry["entry"] == "assignment":
+            records.setdefault(entry["assignment"], []).append(entry)
+        elif entry["entry"] == "lock":
+            locks[entry["run"]] = locks.get(entry["run"], 0) + 1
+        else:
+            orphans.append(entry)
+        for command in entry_commands(entry):
+            commands.setdefault(command["command"], []).append((codec.canonical_dumps(command), entry["run"]))
+
+    found: list[HoldCause] = []
+
+    def hold(run: str, cause: str, **evidence: Any) -> None:
+        found.append(HoldCause(run, cause, {"node": manifest["name"], **evidence}, installation))
+
+    contradicted: set[str] = set()  # command ids with two contents
+    for command, seen in sorted(commands.items()):
+        if len({content for content, _ in seen}) > 1:
+            contradicted.add(command)
+            for run in sorted({run for _, run in seen}):
+                hold(run, "command_conflict", command=command)
+
+    for assignment, entries in sorted(records.items()):
+        if len(entries) == 1:
+            continue
+        tuples = {codec.canonical_dumps(e["completion"]) for e in entries if e["completion"] is not None}
+        rest = {
+            codec.canonical_dumps({k: v for k, v in e.items() if k not in ("completion", "commands")}) for e in entries
+        }
+        explained = len(tuples) > 1 or any(c["command"] in contradicted for e in entries for c in e["commands"])
+        for run in sorted({e["run"] for e in entries}):
+            if len(tuples) > 1:
+                hold(run, "completion_conflict", assignment=assignment)
+            if len(rest) > 1 or not explained:
+                hold(run, "execution_mismatch", assignment=assignment, check="assignment_repeated")
+
+    for orphan in orphans:
+        for entry in records.get(orphan["assignment"], ()):
+            for run in sorted({entry["run"], orphan["run"]}):
+                hold(run, "execution_mismatch", assignment=orphan["assignment"], check="orphan_with_record")
+
+    for run, count in sorted(locks.items()):
+        if count > 1:
+            hold(run, "execution_mismatch", check="lock_entries")
+
+    by_run: dict[str, list[Mapping[str, Any]]] = {}
+    for entries in records.values():
+        for entry in entries:
+            by_run.setdefault(entry["run"], []).append(entry)
+    for run, entries in sorted(by_run.items()):
+        highest = max(e["epoch"] for e in entries)
+        unfinished = [e for e in entries if e["state"] not in COMPLETE_STATES]
+        if len({e["assignment"] for e in unfinished}) > 1 or any(e["epoch"] < highest for e in unfinished):
+            hold(run, "execution_mismatch", check="unfinished_records")
+
+    watermarks: dict[tuple[str, int], int] = {}
+    for mark in manifest["watermarks"]:
+        key = (mark["run"], mark["epoch"])
+        watermarks[key] = max(mark["position"], watermarks.get(key, 0))
+    ranges: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    for run, entries in by_run.items():
+        for e in entries:
+            if e["buffered"] is not None:
+                ranges.setdefault((run, e["epoch"]), []).append((e["buffered"]["first"], e["buffered"]["last"]))
+    for (run, epoch), spans in sorted(ranges.items()):
+        reached = watermarks.get((run, epoch), 0)
+        for first, last in sorted(spans):
+            if first > reached + 1:
+                hold(run, "execution_mismatch", check="buffered_gap", epoch=epoch, missing=reached + 1)
+                break
+            reached = max(reached, last)
+    return found

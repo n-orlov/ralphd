@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, frames, seam
+from ralphd.dist.protocol import equality, frames, seam
 
 # the launcher states under which no engine of the assignment has run as far as the launcher knows
 _NO_ENGINE: tuple[str, ...] = ("none", "starting", "cancelled", "refused")
@@ -66,11 +66,6 @@ def tuple_agrees(completion: Mapping[str, Any], launcher: Mapping[str, Any]) -> 
     return isinstance(mark, Mapping) and type(mark.get("count")) is int and mark["count"] == completion["final"]
 
 
-def _same_tuple(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
-    # canonical bytes: a tuple's evidence may nest too deeply for `==`
-    return codec.canonical_dumps(dict(one)) == codec.canonical_dumps(dict(other))
-
-
 def _is_free(lock: Mapping[str, Any], epoch: int) -> bool:
     if lock["reading"] == "free":
         return True
@@ -95,7 +90,7 @@ def judge(entry: Mapping[str, Any], standing: Standing) -> Judged:
     if (
         completion is not None
         and standing.completion is not None
-        and not _same_tuple(completion, standing.completion)
+        and not equality.same_tuple(completion, standing.completion)
         and seam.enabled("first_tuple_final")
     ):
         return Judged(5, "completion_conflict")

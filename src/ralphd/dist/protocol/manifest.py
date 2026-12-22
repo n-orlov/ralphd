@@ -16,10 +16,15 @@ The frame schema (``ralphd.dist.protocol.frames``) leaves evidence and entries o
 `decode_manifest` types them, with the codec's refusals: an unknown or missing field, a bad number or
 a value that does not fit is a `CodecError`.
 
-In an assignment entry, `sha256` is the digest recomputed from the record's payload bytes (P.1), and
+In an assignment entry, `sha256` is the digest recomputed from the record's payload bytes (P.1,
+`record_digest`), and
 `lock` is how the worker read the run's lock, one of `LOCK_KINDS`: `free`, `own` (the engine of this
 assignment), `other` (another identified engine of the run), `other_root` (an engine of another run
 root) or `unidentified`. The three identified readings name their `holder`.
+
+A manifest says each thing once: an entry repeated byte for byte, or a command entry that two
+entries of different assignments (or one entry twice) carry byte for byte, is an envelope failure.
+A repeat that differs is the manifest contradicting itself, which the controller judges (P.7 step 5).
 """
 
 from __future__ import annotations
@@ -130,15 +135,50 @@ def decode_entry(value: Any) -> dict[str, Any]:
     return entry
 
 
+def entry_commands(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The command entries one manifest entry carries."""
+    if entry["entry"] == "assignment":
+        return entry["commands"]
+    return [entry["command"]] if entry["entry"] == "orphan_command" else []
+
+
+def _check_repeats(entries: list[Mapping[str, Any]]) -> None:
+    seen: set[bytes] = set()
+    carried: dict[bytes, object] = {}  # each command entry's bytes -> the assignment that carried it
+    for index, entry in enumerate(entries):
+        data = codec.canonical_dumps(entry)
+        if data in seen:
+            raise CodecError("repeated_entry", f"entry {index}")
+        seen.add(data)
+        # duplicate entries of one assignment may carry one command entry: they conflict themselves
+        owner = entry["assignment"] if entry["entry"] == "assignment" else index
+        within: set[bytes] = set()
+        for command in entry_commands(entry):
+            data = codec.canonical_dumps(command)
+            if data in within or carried.setdefault(data, owner) != owner:
+                raise CodecError("repeated_entry", f"a command entry of entry {index}")
+            within.add(data)
+
+
 def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:
     """The fields of a decoded `hello` with its watermarks, evidence and entries typed."""
     one_of(SCAN_RESULTS).check(hello["scan"])
-    return {
+    manifest = {
         **hello,
         "watermarks": array_of(object_of(_WATERMARK)).check(hello["watermarks"]),
         "evidence": array_of(object_of(_EVIDENCE)).check(hello["evidence"]),
         "entries": array_of(Field("entry", decode_entry)).check(hello["entries"]),
     }
+    _check_repeats(manifest["entries"])
+    return manifest
+
+
+def record_digest(payload: bytes, stored: str) -> str:
+    """An assignment entry's `sha256`: of the payload bytes the record holds now, never of what the
+    record says their digest is [``payload_digest_check``]."""
+    if not seam.enabled("payload_digest_check"):
+        return stored
+    return hashlib.sha256(payload).hexdigest()
 
 
 def manifest_digest(hello: Mapping[str, Any]) -> str:
