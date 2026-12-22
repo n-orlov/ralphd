@@ -5104,7 +5104,11 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   none at all when another writer of the files -- a review runner start, a contract re-ask, a contract
   ladder's thread, tracked per run directory by `_review_channel_writer` -- was alive while the start
   ran, `_ReviewWriterWindow`; a cancelled petition re-ask's runner keeps running, so this is what keeps
-  its late draft out) -- and
+  its late draft out. Each writer also holds a lease file in `review-writers/` naming its engine
+  process and the hat process groups its runner spawned (`runner.CHILD_SPAWNED`), so an engine
+  started after its predecessor died mid-review still counts the hat that predecessor left running,
+  in its own session, as a live writer: `_foreign_review_writer_leases` drops such a lease only once
+  every group it names is gone) -- and
   `_review_findings(accepted=True)` reads only bytes matching that digest (the copy, else the unchanged live file) for the cure pass,
   curability, the phase ladder, the phase record and the mid-plan cure; with none it derives no cure. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only

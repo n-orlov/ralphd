@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -212,6 +213,28 @@ class IterationResult:
     @property
     def mentioned_verified_not_last(self) -> bool:
         return VERIFIED in (self.final_text or "") and not self.saw_verified
+
+
+# PRD v0.43 A.2.1: told the process group of every agent child a runner
+# spawns, while it is set (`note_child_spawned`). The engine sets it around a
+# review runner start, so the lease it keeps on disk for that writer of the
+# review findings files names the hat process that may outlive the engine
+# (`start_new_session` puts it in a session of its own).
+CHILD_SPAWNED: contextvars.ContextVar = contextvars.ContextVar(
+    "ralphd_child_spawned", default=None)
+
+
+def note_child_spawned(pgid: int) -> None:
+    """Hand `pgid` -- the process group of an agent child just spawned -- to
+    the hook `CHILD_SPAWNED` holds, if any. A failing hook is logged, never
+    raised into the run."""
+    hook = CHILD_SPAWNED.get()
+    if hook is None:
+        return
+    try:
+        hook(pgid)
+    except Exception:  # noqa: BLE001 - bookkeeping must not fail the run
+        log.warning("could not record a spawned agent child", exc_info=True)
 
 
 def _kill_child(pid: int, sig: int) -> None:
@@ -436,6 +459,8 @@ class _ChildProcessRunner:
             # child's real uid).
             **agent_child_kwargs(),
         )
+        # `start_new_session=True`: the child leads its own group.
+        note_child_spawned(self._proc.pid)
         try:
             try:
                 self._proc.stdin.write(prompt.encode())

@@ -90,6 +90,7 @@ from .runner import (
     AgentRunner,
     ClaudeCodeRunner,
     CodexRunner,
+    CHILD_SPAWNED,
     IterationResult,
     PiRunner,
     last_nonblank_line,
@@ -156,10 +157,65 @@ class _ReviewWriterRegistry:
     def __init__(self) -> None:
         self.writers: set[int] = set()
         self.windows: set[_ReviewWriterWindow] = set()
+        # Serialises this process's lease files (`REVIEW_WRITERS_DIRNAME`).
+        self.lease_lock = threading.Lock()
 
 
 _REVIEW_WRITER_REGISTRIES: dict[str, _ReviewWriterRegistry] = {}
 _REVIEW_WRITER_SEQ = itertools.count(1)
+# PRD v0.43 A.2.1: names this engine process in the lease files it keeps for
+# its writers of the review findings files, so a supervisor started afresh
+# over the same run directory -- even one given the same pid -- tells a lease
+# its predecessor left from one of its own.
+_REVIEW_WRITER_PROCESS = f"{os.getpid()}-{os.urandom(8).hex()}"
+
+
+def _process_alive(pid) -> bool:
+    """Whether a process `pid` exists (one that cannot be signalled still
+    does). Not an int: unknown, so alive."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _process_group_alive(pgid) -> bool:
+    """Whether a process of group `pgid` that can still write exists: one
+    exists, and `/proc` does not show every member of the group as a zombie
+    (a group of which `/proc` shows no member at all, or no `/proc`, counts
+    as alive). Not an int: unknown, so alive."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
+        return True
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return True
+    zombies = 0
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(fields) < 3 or fields[2] != str(pgid):
+            continue
+        if fields[0] not in ("Z", "X"):
+            return True
+        zombies += 1
+    return zombies == 0
 
 
 def _review_writer_registry(run_root) -> _ReviewWriterRegistry:
@@ -17149,7 +17205,7 @@ class LoopSupervisor:
         # channel -- a cancelled dispatch's runner still unwinding, say --
         # was alive meanwhile. A ladder cut short by a cancel starts no
         # further re-ask and puts nothing back after it has unwound.
-        ladder_writer = self._review_channel_writer()
+        ladder_writer = self._review_channel_writer(spawns=False)
         ladder_token = ladder_writer.__enter__()
         ladder_done = [False]
         ladder_lock = threading.Lock()
@@ -17859,6 +17915,8 @@ class LoopSupervisor:
         writers for one runner start or re-ask (`_ReviewWriterWindow`)."""
         registry = _review_writer_registry(self.run.root)
         window = _ReviewWriterWindow(registry.writers, exclude)
+        if self._foreign_review_writer_leases():
+            window.foreign = True
         registry.windows.add(window)
         return window
 
@@ -17869,16 +17927,116 @@ class LoopSupervisor:
             return True
         registry = _review_writer_registry(self.run.root)
         registry.windows.discard(window)
-        return window.foreign or bool(
-            registry.writers - window.own - window.exclude)
+        return (window.foreign
+                or bool(registry.writers - window.own - window.exclude)
+                or self._foreign_review_writer_leases())
+
+    # PRD v0.43 A.2.1: where each live writer of the review findings files
+    # keeps a lease on disk (`_review_channel_writer`): the engine process
+    # it belongs to and the process groups of the hat children it spawned.
+    # The registry above is one process's; a lease outlives that process, so
+    # a supervisor started afresh after its predecessor died mid-dispatch
+    # still sees the hat that predecessor left running (each runs in a
+    # session of its own) as a writer whose files are not its dispatches'.
+    REVIEW_WRITERS_DIRNAME = "review-writers"
+
+    def _review_writer_lease_path(self, token: int) -> Path:
+        return (self.run.artifacts_dir / self.REVIEW_WRITERS_DIRNAME
+                / f"{_REVIEW_WRITER_PROCESS}-{token}.json")
+
+    def _write_review_writer_lease(self, token: int, *, spawns: bool,
+                                   children: list[int]) -> None:
+        path = self._review_writer_lease_path(token)
+        registry = _review_writer_registry(self.run.root)
+        with registry.lease_lock:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(path, {
+                    "process": _REVIEW_WRITER_PROCESS, "pid": os.getpid(),
+                    "token": token, "spawns": spawns,
+                    "children": list(children)})
+            except OSError:
+                log.warning("could not write review writer lease %s", path,
+                            exc_info=True)
+
+    def _drop_review_writer_lease(self, path: Path) -> None:
+        registry = _review_writer_registry(self.run.root)
+        with registry.lease_lock:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                return
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+
+    def _foreign_review_writer_leases(self) -> bool:
+        """Whether a lease (`REVIEW_WRITERS_DIRNAME`) names a writer of the
+        review findings files that may still write them and is none of this
+        process's: one of another live engine process; one an engine that
+        died left for a hat start whose spawned process groups are not all
+        gone -- or that recorded none, so the engine cannot tell whether a
+        hat outlived it; one that cannot be read. A lease known dead -- a
+        dead engine's ladder thread (it spawns nothing), a dead engine's hat
+        start whose recorded groups are all gone, one of this process no
+        writer of it holds -- is removed. Unreadable lease directory: True."""
+        base = self.run.artifacts_dir / self.REVIEW_WRITERS_DIRNAME
+        registry = _review_writer_registry(self.run.root)
+        try:
+            entries = sorted(base.iterdir())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        foreign = False
+        for path in entries:
+            if path.name.endswith(".tmp"):
+                continue
+            try:
+                lease = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                foreign = True
+                continue
+            if not isinstance(lease, dict):
+                foreign = True
+                continue
+            if lease.get("process") == _REVIEW_WRITER_PROCESS:
+                if lease.get("token") not in registry.writers:
+                    self._drop_review_writer_lease(path)
+                continue
+            pid = lease.get("pid")
+            owner_alive = pid != os.getpid() and _process_alive(pid)
+            if owner_alive:
+                foreign = True
+                continue
+            children = lease.get("children")
+            if lease.get("spawns") is False:
+                dead = True
+            elif isinstance(children, list) and children:
+                dead = not any(_process_group_alive(c) for c in children)
+            else:
+                dead = False
+            if dead:
+                self._drop_review_writer_lease(path)
+            else:
+                foreign = True
+        return foreign
 
     @contextlib.contextmanager
-    def _review_channel_writer(self, window: _ReviewWriterWindow | None = None):
+    def _review_channel_writer(self, window: _ReviewWriterWindow | None = None,
+                               *, spawns: bool = True):
         """PRD v0.43 A.2.1: one writer of the review findings channel is
         alive for the body -- a review runner start, a contract re-ask, or a
-        contract ladder's thread (`window` names the window it belongs to).
-        Every other open window is marked foreign: a file that changes while
-        this writer runs may be this writer's. Yields the writer's token."""
+        contract ladder's thread (`window` names the window it belongs to;
+        `spawns=False` for the thread, which starts no hat itself). Every
+        other open window is marked foreign: a file that changes while this
+        writer runs may be this writer's. The writer also holds a lease on
+        disk for the body (`REVIEW_WRITERS_DIRNAME`), naming each hat process
+        group the runner spawns (`runner.CHILD_SPAWNED`), so a later engine
+        process sees it if this one dies first. Yields the writer's token."""
         registry = _review_writer_registry(self.run.root)
         token = next(_REVIEW_WRITER_SEQ)
         if window is not None:
@@ -17887,10 +18045,27 @@ class LoopSupervisor:
             if token not in other.own:
                 other.foreign = True
         registry.writers.add(token)
+        children: list[int] = []
+        self._write_review_writer_lease(token, spawns=spawns,
+                                        children=children)
+
+        def spawned(pgid: int) -> None:
+            children.append(pgid)
+            self._write_review_writer_lease(token, spawns=spawns,
+                                            children=children)
+
+        hook = CHILD_SPAWNED.set(spawned) if spawns else None
         try:
             yield token
         finally:
+            if hook is not None:
+                try:
+                    CHILD_SPAWNED.reset(hook)
+                except ValueError:
+                    pass
             registry.writers.discard(token)
+            self._drop_review_writer_lease(
+                self._review_writer_lease_path(token))
 
     def _review_channel_fingerprint(self) -> dict | str:
         """PRD v0.43 A.2.1: the review findings files as they stand, as
