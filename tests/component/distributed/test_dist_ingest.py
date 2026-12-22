@@ -8,8 +8,11 @@ launcher's reading is made from the engine's identity record, as the launcher ma
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import hashlib
+import io
+import mmap
 import os
 import sqlite3
 import sys
@@ -251,10 +254,65 @@ async def test_bytes_past_the_mark_are_left_for_a_later_read(rig) -> None:
     assert rig.buffered() == [1] and rig.reports() == []
 
 
-def bytes_read() -> int:
-    """How many bytes this process has asked the kernel for and got, by any call."""
-    with open("/proc/self/io", encoding="ascii") as handle:
-        return int(dict(line.split(": ") for line in handle)["rchar"])
+@contextlib.contextmanager
+def reads_of(path: str):
+    """The length of each read this process makes of the file at `path`, by any of the calls that
+    read a descriptor; a file object or a mapping over it, whose reads cannot be counted, is refused.
+    Counted here, for a kernel need not keep per-process read counters."""
+    wanted = os.stat(path)
+    taken: list[int] = []
+
+    def is_it(file) -> bool:
+        try:
+            found = os.stat(file)  # a path or a descriptor
+        except (OSError, TypeError, ValueError):
+            return False
+        return (found.st_dev, found.st_ino) == (wanted.st_dev, wanted.st_ino)
+
+    def counted(real):
+        def read(fd, *args):
+            got = real(fd, *args)
+            if is_it(fd):
+                taken.append(got if isinstance(got, int) else len(got))
+            return got
+
+        return read
+
+    def refused(real):
+        def call(*args, **kwargs):
+            file = args[0] if args else kwargs.get("file")
+            assert not is_it(file), "the source is read by a call whose bytes are not counted"
+            return real(*args, **kwargs)
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("read", "pread", "readv", "preadv"):
+            patch.setattr(os, name, counted(getattr(os, name)))
+        for module in (builtins, io):  # `open`, `Path.read_bytes` and `os.fdopen` among them
+            patch.setattr(module, "open", refused(module.open))
+        patch.setattr(mmap, "mmap", refused(mmap.mmap))
+        yield taken
+
+
+def test_every_way_of_reading_the_source_is_counted_or_refused(tmp_path) -> None:
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    with reads_of(str(source)) as taken:
+        fd = os.open(source, os.O_RDONLY)
+        try:
+            os.pread(fd, 4, 0)
+            os.read(fd, 3)
+            os.readv(fd, [bytearray(2)])
+            os.preadv(fd, [bytearray(1)], 0)
+            for way in (source.read_bytes, lambda: open(source, "rb"), lambda: os.fdopen(fd, "rb")):
+                with pytest.raises(AssertionError, match="not counted"):
+                    way()
+            with pytest.raises(AssertionError, match="not counted"):
+                mmap.mmap(fd, 0, prot=mmap.PROT_READ)
+        finally:
+            os.close(fd)
+    assert taken == [4, 3, 2, 1]
 
 
 @pytest.mark.parametrize("ingested", [0, 1], ids=["the_first_read", "a_later_read"])
@@ -271,10 +329,10 @@ async def test_no_byte_past_the_mark_is_read(rig, ingested: int) -> None:
     tail = b"x" * (8 << 20)
     rig.append(tail)
 
-    before = bytes_read()
-    await rig.ingestor.ingest()
+    with reads_of(rig.source()) as taken:
+        await rig.ingestor.ingest()
 
-    assert bytes_read() - before < len(tail)
+    assert 0 < sum(taken) <= marked
     assert fs.furthest == marked
     assert rig.buffered() == list(range(1, ingested + 2)) and rig.reports() == []
 
