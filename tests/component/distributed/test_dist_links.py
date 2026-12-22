@@ -11,6 +11,7 @@ import asyncio
 import errno
 import os
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -157,11 +158,14 @@ class Wire:
         [message] = sent
         return message
 
-    async def connect(self) -> None:
-        """A new link: hello, welcome and what the controller queues after it."""
+    async def connect(self, alter: Callable[[str], str] | None = None) -> None:
+        """A new link: hello, welcome and what the controller queues after it. With `alter`, the
+        `hello` reaches the controller as that returns it."""
         if self.session is not None:
             self.session.close()
         message = await self.hello()
+        if alter is not None:
+            message = alter(message)
         self.connection = Connection()
         admission, link = links.accept_hello(self.controller, self.ledger, message, self.connection)
         assert admission.outcome == "admitted", admission

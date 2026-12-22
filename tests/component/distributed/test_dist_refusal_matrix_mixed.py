@@ -1,8 +1,13 @@
-"""D.3 row 37's pure part: one injected manifest saying several things at once, through P.7 steps 1-12.
+"""D.3 row 37: one manifest saying several things at once, through P.7 steps 1-12.
 
-A worker's `hello` goes into a real ledger on a real catalogue holding assignments that were sent to
+In the pure cases, a worker's `hello` goes into a real ledger on a real catalogue holding assignments that were sent to
 node-a (``ralphd.testing.distfake.manifests``). Each case states the whole outcome: the stop or every
 hold, and everything the catalogue gained from the ordinary entries, in both orders of the entries.
+
+The ``reconnect`` cases are a real worker's own `hello` on its next link, its engines ended with
+nothing of that delivered. It is altered on the way where a worker holding one record of each
+assignment cannot say it: a second entry of run-1's assignment with another tuple, and, for every
+stop cause at once, another catalogue's id in the header.
 """
 
 from __future__ import annotations
@@ -10,6 +15,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import partial
 
 import pytest
 
@@ -17,9 +23,11 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import links
 from ralphd.dist.controller.ledger import Decision, Ledger, Write
 from ralphd.dist.controller.manifest_transition import apply_hello
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import OBSERVATION_KIND
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
@@ -31,6 +39,14 @@ from ralphd.testing.distfake.manifests import (
     finished_entry,
     hello,
     launcher,
+)
+from tests.component.distributed.test_dist_links import (
+    Answering,
+    Connection,
+    Wire,
+    assigned,
+    changed,
+    decoded,
 )
 
 pytestmark = pytest.mark.component
@@ -395,10 +411,128 @@ CASES = {
 }
 
 
+# --- row 37 after a real reconnect -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def answering(tmp_path):
+    one = Answering(tmp_path)
+    yield one
+    one.close()
+
+
+def second_tuple(hello: str, order: int, *, catalogue_id: str | None = None) -> str:
+    """The `hello` with a second entry of run-1's assignment whose history ends one event later, its
+    entries in `order`; `catalogue_id` replaces the header's."""
+    fields = decoded(hello)
+    [first] = [one for one in fields["entries"] if one["entry"] == "assignment" and one["run"] == "run-1"]
+    tup = first["completion"]
+    second = {**first, "completion": {**tup, "final": tup["final"] + 1}, "commands": []}  # no command id twice
+    fields["entries"] = [*fields["entries"], second][::order]
+    if catalogue_id is not None:
+        fields["catalogue"] = catalogue_id
+    fields["digest"] = manifests.manifest_digest(fields)
+    return codec.canonical_dumps(fields).decode()
+
+
+def committed_state(wire: Wire) -> list:
+    """What a stop leaves as it was."""
+    tables = ("jobs", "assignments", "events", "event_cursors", "completion_pending", "verdicts", "command_bindings")
+    return [wire.rows(f"SELECT * FROM {table} ORDER BY 1, 2") for table in tables]
+
+
+async def reconnect_with_two_tuples(wire: Wire, order: int) -> None:
+    wire.reads_launcher = True
+    await assigned(wire, "run-1", "run-2")
+    for run in ("run-1", "run-2"):
+        wire.engine(run, 3)
+        wire.end(run)
+    await wire.ingest()
+    wire.take_up()  # the events and both tuples are lost with their link
+
+    await wire.connect(alter=partial(second_tuple, order=order))
+
+    # the second tuple also ends past the launcher's final mark
+    held = [("run-1", "completion_conflict"), ("run-1", "completion_unproven")]
+    assert wire.rows("SELECT run_id, cause FROM holds ORDER BY run_id, cause") == held
+    assert wire.rows("SELECT * FROM stop") == []
+    assert wire.rows("SELECT run_id, outcome, final_position FROM completion_pending") == [("run-2", "succeeded", 3)]
+
+    await wire.pump()
+
+    assert wire.rows("SELECT run_id, outcome, final_position FROM verdicts") == [("run-2", "succeeded", 3)]
+    assert (wire.committed("run-1"), wire.committed("run-2")) == ([], [1, 2, 3])
+    assert wire.rows("SELECT run_id FROM completion_pending WHERE run_id = 'run-1'") == []
+    assert {run for (run,) in wire.rows("SELECT run_id FROM holds")} == {"run-1"}
+
+
+async def every_other_stop_cause(wire: Answering) -> None:
+    """Leave node-a's worker with a watermark ahead on run-1, a command binding and an assignment the
+    catalogue never made."""
+    await wire.ingest()
+    for message in wire.take_up():
+        assert wire.give_up(message)
+        if decoded(message)["type"] == "events":
+            break  # only event 1 is committed
+    [ack] = frames_of(wire.take_down(), "event_ack")
+    await wire.give_down(changed(ack, position=3))
+    wire.bind_command("c-1", "run-1")
+    [command] = frames_of(wire.take_down(), "command")
+    await wire.give_down(changed(command, command="c-9"))
+    await wire.submit("run-3")
+    [frame] = frames_of(wire.take_down(), "assignment")
+    await wire.give_down(changed(frame, assignment="as-9"))
+
+
+def frames_of(messages: list[str], kind: str) -> list[str]:
+    return [message for message in messages if decoded(message)["type"] == kind]
+
+
+async def reconnect_with_a_generation_ahead(wire: Answering, order: int, *, every_cause: bool = False) -> None:
+    """The two tuples' manifest, which alone holds run-1, from a worker that also has stop causes."""
+    wire.reads_launcher = True
+    await wire.submit("run-1", "run-2")
+    await wire.connect()
+    ahead = wire.ledger.read(lambda view: view.generation) + 1000
+    wire.down[0] = changed(wire.down[0], generation=ahead)  # the welcome
+    await wire.pump()
+    wire.engine("run-1", 3)
+    if every_cause:
+        await every_other_stop_cause(wire)
+    wire.engine("run-2", 3)
+    for run in ("run-1", "run-2"):
+        wire.end(run)
+    await wire.ingest()
+    wire.take_up()
+    hello = second_tuple(await wire.hello(), order, catalogue_id="cat-other" if every_cause else None)
+    assert decoded(hello)["generation"] == ahead > wire.ledger.read(lambda view: view.generation)
+    before = committed_state(wire)
+
+    connection = Connection()
+    admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
+
+    assert (admission.outcome, link) == ("stopped", None)
+    [(causes,)] = wire.rows("SELECT cause FROM stop")
+    assert sorted(causes.split(",")) == sorted(STOP_CAUSES if every_cause else ["gen_ahead"])
+    assert wire.rows("SELECT * FROM holds") == []
+    assert connection.sent == [] and not wire.linked  # no welcome
+    assert committed_state(wire) == before
+
+
+RECONNECTED = {
+    "reconnect_two_tuples": reconnect_with_two_tuples,
+    "reconnect_a_generation_ahead_and_a_hold_cause": reconnect_with_a_generation_ahead,
+    "reconnect_every_stop_cause_and_a_hold_cause": partial(reconnect_with_a_generation_ahead, every_cause=True),
+}
+
+
 @pytest.mark.parametrize("order", [1, -1], ids=["forward", "backward"])
-@pytest.mark.parametrize("case", CASES)
-def test_mixed_manifest(world, case: str, order: int) -> None:
-    one = CASES[case]
+@pytest.mark.parametrize("case", [*CASES, *RECONNECTED])
+async def test_mixed_manifest(request, case: str, order: int) -> None:
+    if case in RECONNECTED:
+        await RECONNECTED[case](request.getfixturevalue("answering"), order)
+        return
+    world, one = request.getfixturevalue("world"), CASES[case]
     for step, *arguments in one.before:
         getattr(world, step)(*arguments)
     before = world.state()
