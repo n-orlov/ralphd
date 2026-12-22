@@ -74,6 +74,7 @@ from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
 from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND, PREDECESSOR_KIND
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake.arrivals import assert_delivered, hello_id
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.launcher_answers import holder, reply
 from tests.component.distributed.test_dist_commands_controller import Commanding, commanding  # noqa: F401  (a fixture)
@@ -93,6 +94,7 @@ from tests.component.distributed.test_dist_links import (
     wire,
 )
 from tests.component.distributed.test_dist_redelivery_processes import _default_sigint
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 from tests.component.distributed.test_dist_refusal_matrix_mixed import FREE, lock_entry
 from tests.event_wait import wait_bound, wait_for_event
 
@@ -290,6 +292,7 @@ async def test_hold_history_unavailable(tmp_path, name: str) -> None:
 
         assert [body["case"] for body in rig.reports()] == [one.case]
         [(frame, kind)] = rig.sent
+        assert_delivered(link=frame.link, number=frame.number, type="evidence")
         assert (frame.type, frame["body"]["case"], kind) == ("evidence", one.case, "contradiction")
         assert rig.holds() == LOST
         assert rig.buffered() == verified and rig.cursors() == cursors
@@ -344,6 +347,7 @@ async def test_hold_history_conflict(wire, name: str) -> None:
     for frame in frames:
         assert wire.give_up(forged if frame == third else frame)
 
+    assert_delivered(forged)
     down = wire.take_down()
     dispositions = {
         done["number"]: done["disposition"] for ack in of_type(down, "link_ack") for done in ack["dispositions"]
@@ -434,30 +438,34 @@ def redigested(hello: str, change: Callable[[dict], None]) -> str:
     return codec.canonical_dumps(fields).decode()
 
 
-def admit(wire: Wire, hello: str) -> None:
+def admit(wire: Wire, hello: str) -> str:
+    """Deliver `hello`, which is admitted; the hello."""
     admission, _ = links.accept_hello(wire.controller, wire.ledger, hello, Connection())
     assert admission.outcome == "admitted", admission
+    return hello
 
 
-async def second_tuple_frame(wire: Wire) -> None:
+async def second_tuple_frame(wire: Wire) -> str:
     events, finished = await completed(wire)
     for frame in [*events, finished]:
         assert wire.give_up(frame)
     assert wire.rows(VERDICTS) == [("run-1", "succeeded", 3)]
-    assert wire.give_up(other_tuple(finished, number=decoded(finished)["number"] + 1, outcome="failed"))
+    second = other_tuple(finished, number=decoded(finished)["number"] + 1, outcome="failed")
+    assert wire.give_up(second)
+    return second
 
 
-async def second_tuple_manifest(wire: Wire) -> None:
+async def second_tuple_manifest(wire: Wire) -> str:
     await completed(wire)
     admit(wire, await wire.hello())  # the tuple, its events uncommitted: pending
 
     def fail(entry: dict) -> None:
         entry["completion"]["outcome"] = entry["launcher"]["outcome"] = "failed"
 
-    admit(wire, redigested(await wire.hello(), fail))
+    return admit(wire, redigested(await wire.hello(), fail))
 
 
-async def second_tuple_beside_a_live_launcher(wire: Wire) -> None:
+async def second_tuple_beside_a_live_launcher(wire: Wire) -> str:
     await completed(wire)
     admit(wire, await wire.hello())
 
@@ -465,17 +473,19 @@ async def second_tuple_beside_a_live_launcher(wire: Wire) -> None:
         entry["completion"]["outcome"] = "failed"
         entry["launcher"] = manifests.launcher("live")
 
-    admit(wire, redigested(await wire.hello(), contradict))
+    return admit(wire, redigested(await wire.hello(), contradict))
 
 
-async def final_below_committed(wire: Wire) -> None:
+async def final_below_committed(wire: Wire) -> str:
     events, finished = await completed(wire)
     for frame in events:
         assert wire.give_up(frame)
-    assert wire.give_up(other_tuple(finished, final=2))
+    short = other_tuple(finished, final=2)
+    assert wire.give_up(short)
+    return short
 
 
-async def final_below_advertised(wire: Wire) -> None:
+async def final_below_advertised(wire: Wire) -> str:
     """A new link's `hello` lists events 1 to 3 as buffered; a `finished` frame on it, the events not
     there yet, says the history ends at 2."""
     wire.reads_launcher = True
@@ -491,6 +501,7 @@ async def final_below_advertised(wire: Wire) -> None:
         launcher=manifests.launcher("exited", outcome="succeeded", evidence="record", mark={"count": 2}),
     )
     assert wire.give_up(frame.decode())
+    return frame.decode()
 
 
 class Completion(NamedTuple):
@@ -523,8 +534,9 @@ COMPLETIONS = {
 async def test_hold_completion_conflict(wire, name: str) -> None:
     one = COMPLETIONS[name]
 
-    await one.deliver(wire)
+    sent = await one.deliver(wire)
 
+    assert_delivered(sent)
     assert wire.rows(HOLDS) == [("run-1", cause) for cause in one.causes]
     assert wire.rows(PENDING) == [("run-1", *found) for found in one.pending]
     assert wire.rows(VERDICTS) == ([("run-1", "succeeded", 3)] if one.verdict else [])
@@ -591,12 +603,12 @@ async def test_hold_completion_unproven(wire, name: str, delivery: str) -> None:
         history = list(range(1, len(events) + 1))
         fields = decoded(finished)
         if name == "another_id":
-            forged = changed(finished, run="run-9")
+            sent = changed(finished, run="run-9")
         else:
-            forged = changed(
+            sent = changed(
                 finished, tuple={**fields["tuple"], **one.tup}, launcher={**fields["launcher"], **one.launcher}
             )
-        assert wire.give_up(forged)
+        assert wire.give_up(sent)
     else:
 
         def alter(entry: dict) -> None:
@@ -607,8 +619,9 @@ async def test_hold_completion_unproven(wire, name: str, delivery: str) -> None:
                 entry["lock"] = {"reading": "own", "holder": holder}
                 causes.append("execution_mismatch")
 
-        admit(wire, redigested(await wire.hello(), alter))
+        sent = admit(wire, redigested(await wire.hello(), alter))
 
+    assert_delivered(sent)
     assert sorted(wire.rows(HOLDS)) == [("run-1", cause) for cause in causes]
     assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
     assert wire.committed() == history
@@ -648,8 +661,9 @@ async def test_hold_rolled_back_record(wire, name: str) -> None:
     record.write_bytes(earlier)
     wire.records = WorkerRecords(wire.records.state_dir)
     assert wire.records.assignments()[0]["state"] == "live"
-    admit(wire, await wire.hello())
+    sent = admit(wire, await wire.hello())
 
+    assert_delivered(sent)
     assert wire.rows(HOLDS) == [("run-1", one.cause)]
     assert wire.rows(PENDING) == [("run-1", "succeeded", 3)]
     assert wire.rows(VERDICTS) == one.verdicts and wire.committed() == before
@@ -692,6 +706,7 @@ async def test_hold_command_unproven(answering, damage: Callable[[Path], None]) 
     await answering.interval()
     await answering.pump()
 
+    assert_delivered(correlation=hello_id("node-a", answering.attempt))
     assert answering.rows(HOLDS) == [("run-1", "command_unproven")]
     assert [decoded(message)["type"] for message in sent] == ["welcome"]
     assert answering.rows(ANSWERS) == [("c-1", None)] and answering.rows("SELECT * FROM stop") == []
@@ -712,10 +727,12 @@ async def test_hold_command_conflict(answering, delivery: str) -> None:
     assert committed[0][1] is not None and answering.rows(HOLDS) == []
 
     if delivery == "manifest":
-        admit(answering, await answering.hello())
+        assert_delivered(admit(answering, await answering.hello()))
     else:
         answering.take_down()
-        assert answering.give_up(changed(result, number=decoded(result)["number"] + 1, **other))
+        again = changed(result, number=decoded(result)["number"] + 1, **other)
+        assert answering.give_up(again)
+        assert_delivered(again)
         [ack] = of_type(answering.take_down(), "link_ack")
         assert [done["disposition"] for done in ack["dispositions"]] == ["refused"]
 
@@ -854,6 +871,8 @@ async def test_hold_unknown_run(wire, locks) -> None:
     await wire.connect()
     await wire.pump()
 
+    delivered = assert_delivered(correlation=hello_id("node-a", wire.attempt))
+    assert [one["run"] for one in delivered["entries"]] == ["run-9"]
     assert wire.rows(HOLDS) == [("run-9", "unknown_run")] and wire.rows(STOP) == []
     jobs = wire.rows("SELECT * FROM jobs")
     line = codec.canonical_dumps({"verb": "submit", "run": "run-9", "payload": {}, "node": None})
@@ -864,41 +883,43 @@ async def test_hold_unknown_run(wire, locks) -> None:
     assert wire.rows(DELIVERY) == [("run-1", "accepted")]
 
 
-async def entry_of_node_a(wire: Wire) -> None:
+async def entry_of_node_a(wire: Wire) -> str:
     await emitted(wire)
     fields = decoded(await wire.hello())
     assert [one["assignment"] for one in fields["entries"]] == [assignment_of(wire, "run-1")]
     fields.update(name="node-b", identity="inst-b", attempt=1)
     fields["digest"] = manifests.manifest_digest(fields)
-    admit(wire, codec.canonical_dumps(fields).decode())
+    return admit(wire, codec.canonical_dumps(fields).decode())
 
 
-async def from_node_b(wire: Wire, frame: str) -> None:
+async def from_node_b(wire: Wire, frame: str) -> str:
     """node-a's worker's `frame`, on node-b's link."""
     link = await node_b_link(wire)
     forged = changed(frame, link=link.link, attempt=link.attempt, number=1)
     assert links.receive(wire.controller, wire.ledger, "node-b", "inst-b", forged)
+    return forged
 
 
-async def event_of_node_a(wire: Wire) -> None:
+async def event_of_node_a(wire: Wire) -> str:
     await emitted(wire)
-    await from_node_b(wire, wire.take_up()[0])
+    return await from_node_b(wire, wire.take_up()[0])
 
 
-async def tuple_of_node_a(wire: Wire) -> None:
+async def tuple_of_node_a(wire: Wire) -> str:
     _, finished = await completed(wire)
-    await from_node_b(wire, finished)
+    return await from_node_b(wire, finished)
 
 
-async def result_of_node_a(wire: Answering) -> None:
-    await from_node_b(wire, await answer_sent(wire))
+async def result_of_node_a(wire: Answering) -> str:
+    return await from_node_b(wire, await answer_sent(wire))
 
 
 @pytest.mark.parametrize("deliver", [entry_of_node_a, event_of_node_a, tuple_of_node_a, result_of_node_a])
 async def test_hold_conflicting_copy(answering, deliver: Callable) -> None:
     """Another installation's link carries what node-a's worker said of its own run."""
-    await deliver(answering)
+    sent = await deliver(answering)
 
+    assert_delivered(sent)
     assert answering.rows(HOLDS) == [("run-1", "conflicting_copy")] and answering.rows(STOP) == []
     assert answering.committed() == []
     assert answering.rows(PENDING) == [] and answering.rows(VERDICTS) == []
@@ -925,6 +946,7 @@ async def test_hold_conflicting_copy_of_a_lock_holder(wire, locks, whose: str) -
     assert (entry["run"], entry["lock"]["holder"]["assignment"]) == ("run-1", assignment_of(wire, other))
     await wire.connect()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     assert wire.rows(HOLDS) == [("run-1", "conflicting_copy")] and wire.rows(STOP) == []
 
 
@@ -1017,6 +1039,8 @@ async def test_hold_foreign_lock_holder(wire, locks, name: str) -> None:
         assert (entry["run"], entry["lock"]) == ("run-1", {"reading": "unidentified", "holder": None})
         await wire.connect()
 
+        delivered = assert_delivered(correlation=hello_id("node-a", wire.attempt))
+        assert [(one["run"], one["lock"]["reading"]) for one in delivered["entries"]] == [("run-1", "unidentified")]
         assert wire.rows(HOLDS) == [("run-1", one.cause)] and wire.rows(STOP) == []
         assert wire.rows(VERDICTS) == before
 
@@ -1049,6 +1073,7 @@ async def test_second_root_engine_is_conflicting_copy(wire, locks, tmp_path) -> 
     seam.reset_hits()
     await wire.connect()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     assert wire.rows(HOLDS) == [("run-1", "conflicting_copy")] and wire.rows(STOP) == []
     assert seam.hits()["other_root_is_copy"] > 0
 
@@ -1121,6 +1146,7 @@ async def test_hold_holder_record_missing(answering, guard: str) -> None:
         await answering.connect()
         await answering.pump()
 
+        assert_delivered(correlation=hello_id("node-a", answering.attempt))
         assert answering.rows(HOLDS) == [("run-1", "holder_record_missing")] and answering.rows(STOP) == []
         [(evidence,)] = answering.rows("SELECT evidence FROM holds")
         assert one.named in codec.decode(evidence)
@@ -1376,6 +1402,8 @@ async def test_hold_launch_ambiguous(wire, launching, name: str) -> None:
         await wire.ingest()
         await wire.pump()
 
+        delivered = assert_delivered(correlation=hello_id("node-a", wire.attempt))
+        assert [one["launcher"]["state"] for one in delivered["entries"]] == [state]
         assert wire.rows(HOLDS) == [("run-1", "launch_ambiguous")] and wire.rows(STOP) == []
         assert wire.rows(PENDING) == [] and wire.rows(VERDICTS) == []
         wire.records = WorkerRecords(wire.records.state_dir)
@@ -1485,6 +1513,7 @@ async def test_hold_execution_mismatch(wire, record: str, state: str, lock: str)
 
     await wire.connect()
 
+    assert_delivered(correlation=hello_id("node-a", wire.attempt))
     causes = {"execution_mismatch"}
     # a tuple is still checked (P.7 step 9): only the reading it was built from agrees with it
     if one.record == "finished" and state != "exited" or one.record == "never_started" and state != "refused":
@@ -1539,9 +1568,11 @@ async def refuses_the_resume(
 
     await wire.give_down(frame)
     sent = [decoded(message) for message in wire.up]
+    [reported_by] = [message for message in wire.up if "number" in decoded(message)]
     assert await wire.session.launches.start_pending()
     await wire.pump()
 
+    assert_delivered(reported_by)
     assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == []
     [report] = [one for one in sent if "number" in one]  # no `accepted`
     assert (report["type"], report["kind"]) == ("evidence", "stale_epoch_live")
@@ -1575,6 +1606,7 @@ async def test_hold_stale_epoch_live(wire, launching, locks, name: str) -> None:
         wire.records = WorkerRecords(wire.records.state_dir)
         await wire.connect()
         await wire.pump()
+        assert_delivered(correlation=hello_id("node-a", wire.attempt))
         assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == []
         assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
         return
@@ -1713,6 +1745,7 @@ async def test_hold_persists(commanding, cause: str) -> None:
     one = RAISED[cause]
     one.before(commanding)
     await commanding.connect(one.node, one.entries, **one.header)
+    assert_delivered(correlation=hello_id(one.node, commanding.attempt))
     held = commanding.rows(HOLD_ROWS)
     assert [row[:2] for row in held] == [(one.run, cause)] and commanding.rows(STOP) == []
     later = healthy(one.later)
@@ -1755,6 +1788,7 @@ async def hold_run_1(wire: Wire) -> None:
     hello = manifests.hello([lock_entry("run-1")], name="node-b", identity="inst-b", generation=1)
     admission, _ = links.accept_hello(wire.controller, wire.ledger, hello, Connection())
     assert admission.outcome == "admitted", admission
+    assert_delivered(hello)
     assert wire.rows(HOLDS) == [("run-1", "conflicting_copy" if given else "unknown_run")]
     seam.reset_hits()
 

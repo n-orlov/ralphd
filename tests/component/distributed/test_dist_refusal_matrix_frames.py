@@ -31,6 +31,7 @@ from ralphd.dist.launcher.launcher import state_path
 from ralphd.dist.protocol import codec, frames, seam, transport
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.arrivals import assert_delivered, hello_id, note
 from tests.component.distributed.test_dist_completion import restart_controller
 from tests.component.distributed.test_dist_links import (
     Connection,
@@ -40,6 +41,7 @@ from tests.component.distributed.test_dist_links import (
     decoded,
     of_type,
 )
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 from tests.component.distributed.test_dist_refusal_matrix_holds import completed
 from tests.component.distributed.test_dist_resume_history import (
     DIFFERS,
@@ -82,11 +84,17 @@ def hold(controller, *runs: str) -> None:
     controller.ledger.transition(lambda view: Decision(hold_writes(view, causes)[0]))
 
 
+def heard_the_worker(controller) -> None:
+    """The restarted worker's hello, its one report of its `pending` records, reached the controller."""
+    assert_delivered(correlation=hello_id("node-a", controller.hellos[0]["attempt"]))
+
+
 async def run_held(node, controller) -> None:  # noqa: F811
     # run-3 is not held: its start, handed out after the others would have been, shows they were not
     hold(controller, "run-1", "run-2")
     async with controller.listening() as url, node.running(url):
         await wait_for_event_async(lambda: starts(node) or None, what="the healthy run's start")
+    heard_the_worker(controller)
     assert starts(node) == ["a-3"]
 
 
@@ -95,6 +103,7 @@ async def controller_stopped(node, controller) -> None:  # noqa: F811
     controller.ledger.transition(lambda view: Decision(stop_writes(view, stop)))
     async with controller.listening() as url, node.running(url):
         await node.backoff()
+    heard_the_worker(controller)
     assert [(one.outcome, one.reason) for one in controller.admissions] == [("refused", "stopped")]
     assert starts(node) == []
 
@@ -105,6 +114,7 @@ async def node_withdrawn(node, controller) -> None:  # noqa: F811
     (watermarks / "no-record").write_bytes(b"")  # the scan fails: its hello is a header only
     async with controller.listening() as url, node.running(url):
         await node.backoff()
+    heard_the_worker(controller)
     assert [(one.outcome, one.reason) for one in controller.admissions] == [("withdrawn", "failed_scan")]
     assert not controller.eligible() and starts(node) == []
 
@@ -115,12 +125,14 @@ async def before_reconciliation(node, controller) -> None:  # noqa: F811
     async def take_the_hello(connection) -> None:
         """A controller that has the manifest and has not answered it."""
         heard.append(await connection.recv())
+        note(heard[-1])
         await connection.wait_closed()
 
     async with transport.listen(take_the_hello, "127.0.0.1", 0) as server:
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         async with node.running(url):
             await wait_for_event_async(lambda: heard or None, what="the hello")
+            assert_delivered(heard[0], type="hello", name="node-a")
             assert starts(node) == []
         for connection in list(server.connections):
             transport.abort(connection)
@@ -175,6 +187,7 @@ async def superseded_link_frame_of_the_worker(wire: Resumable) -> None:
     # the event it would commit, and one that would hold the run
     for frame in (late, changed(late, events=[unequal])):
         assert wire.give_up(frame)
+        assert_delivered(frame)
 
     assert catalogue(wire) == before and wire.take_down() == [] and wire.linked
     assert delivered(wire, of_this_link(wire, late)) == "applied"  # the link alone made the difference
@@ -192,6 +205,7 @@ async def superseded_link_frame_of_the_controller(wire: Resumable) -> None:
 
     await wire.give_down(late)
 
+    assert_delivered(late)
     assert wire.records.command("c-1") is None and wire.records.assignments() == records
     assert wire.take_up() == []
     for message in rest:
@@ -212,8 +226,10 @@ async def older_attempts_hello(wire: Resumable) -> None:
         fields["digest"] = manifests.manifest_digest(fields)
         return codec.canonical_dumps(fields).decode()
 
-    admission, link = links.accept_hello(wire.controller, wire.ledger, late(), Connection())
+    old_dial = late()
+    admission, link = links.accept_hello(wire.controller, wire.ledger, old_dial, Connection())
 
+    assert_delivered(old_dial)
     assert (admission.outcome, link) == ("dropped", None)
     assert wire.controller.links["node-a"] is live_link and catalogue(wire) == before
     assert wire.rows("SELECT * FROM connection_attempts") == attempts
@@ -233,6 +249,7 @@ async def exact_duplicate_of_an_applied_frame(wire: Resumable) -> None:
 
     assert wire.give_up(sent)
 
+    assert_delivered(sent, times=2)
     assert of_type(wire.take_down(), "link_ack") == [ack] and catalogue(wire) == before and wire.linked
 
 
@@ -275,8 +292,10 @@ def settled_frame(kind: str, *, resumed: bool, equal: bool):
         same, other = SETTLED[kind]
         build = EQUAL[same] if equal else DIFFERS[other].frame
 
-        disposition = delivered(wire, of_this_link(wire, build(history, result)))
+        frame = of_this_link(wire, build(history, result))
+        disposition = delivered(wire, frame)
 
+        assert_delivered(frame)
         if equal:
             assert disposition == "applied" and catalogue(wire) == before
             return
@@ -295,6 +314,7 @@ def older_epochs_command(kind: str, answer: str):
 
         result = await answer_first(wire, history)
 
+        assert_delivered(history.command)
         assert (decoded(result)["answer"], decoded(result)["epoch"]) == (answer, 1)
         assert wire.records.command("c-1")["reply"]["answer"] == answer  # durable
         assert answer_of(wire) == (1, answer) and wire.rows(HOLDS) == []
@@ -317,6 +337,7 @@ async def older_epochs_assignment(wire: Resumable) -> None:
     with pytest.raises(Unacceptable, match="older epoch"):
         await wire.give_down(frame)
 
+    assert_delivered(frame)
     assert wire.records.assignments() == records and catalogue(wire) == before
     assert of_type(wire.up, "accepted") == []
     nothing_applied(wire)
@@ -394,17 +415,21 @@ async def welcomed(connection, controller, *, attempt: int) -> frames.Frame:
     return welcome
 
 
-async def withdrawn_hello(controller, url: str, link, welcome: frames.Frame, name: str) -> None:
+async def withdrawn_hello(controller, url: str, link, welcome: frames.Frame, name: str) -> str:
     """A newer hello supersedes the live link, its attempt counts, and its own link ends."""
     fields, reason = WITHDRAWN_HELLOS[name]
     async with transport.dial(url) as newer:
-        await transport.send_text(newer, manifests.hello(attempt=2, **fields))
-        assert await closed_with(newer) == ""  # cut: no welcome and no refusal reason
+        sent = manifests.hello(attempt=2, **fields)
+        await transport.send_text(newer, sent)
+        closed = await closed_with(newer)
+    assert_delivered(sent)
+    assert closed == ""  # cut: no welcome and no refusal reason
     last = controller.admissions[-1]
     assert (last.outcome, last.reason, last.welcome) == ("withdrawn", reason, None)
+    return sent
 
 
-async def unequal_frame(controller, url: str, link, welcome: frames.Frame, name: str) -> None:
+async def unequal_frame(controller, url: str, link, welcome: frames.Frame, name: str) -> str:
     """Other bytes under an applied number: they would commit an event, and they end the link."""
     of_run_1 = {"run": "run-1", "epoch": 1, "assignment": "a-1", "number": 1}
     header = {"link": welcome.link, "attempt": welcome.attempt}
@@ -412,7 +437,9 @@ async def unequal_frame(controller, url: str, link, welcome: frames.Frame, name:
     ack = await received(link)
     assert (ack.type, ack["dispositions"]) == ("link_ack", [{"number": 1, "disposition": "applied"}])
     events = [{"seq": 1, "content": {}}]
-    await transport.send_text(link, frames.encode_frame("events", **header, **of_run_1, events=events).decode())
+    sent = frames.encode_frame("events", **header, **of_run_1, events=events).decode()
+    await transport.send_text(link, sent)
+    return sent
 
 
 @pytest.mark.parametrize("name", [*WITHDRAWN_HELLOS, "unequal_frame"])
@@ -424,9 +451,11 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
             welcome = await welcomed(link, controller, attempt=1)
             before = run_state(controller)
 
-            await report(controller, url, link, welcome, name)
+            sent = await report(controller, url, link, welcome, name)
 
-            assert await closed_with(link) == ""
+            closed = await closed_with(link)
+            assert_delivered(sent)
+            assert closed == ""
             await wait_for_event_async(lambda: not controller.controller.links or None, what="no link")
         assert not controller.eligible() and run_state(controller) == before
         attempts = controller.ledger.read(lambda view: view.rows("SELECT * FROM connection_attempts"))
@@ -489,8 +518,12 @@ async def test_refuse_impostor_hello(controller, name: str) -> None:
         before = kept()
 
         async with transport.dial(url) as other:
-            await transport.send_text(other, manifests.hello(**fields))
-            assert await closed_with(other) == reason
+            sent = manifests.hello(**fields)
+            await transport.send_text(other, sent)
+            closed = await closed_with(other)
+
+        assert_delivered(sent)
+        assert closed == reason
 
         last = controller.admissions[-1]
         assert (last.outcome, last.reason, last.supersedes) == ("refused", reason, False)
@@ -536,8 +569,10 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
     )
     before = run_state(wire)
 
-    reply = await admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+    request = codec.canonical_dumps({"verb": "resume", "run": "run-1"})
+    reply = await admin.handle(request)
 
+    assert_delivered(request)
     assert reply == {"ok": False, "status": 409, "reason": "not_settled"}
     assert run_state(wire) == before
     assert seam.hits()["resume_needs_verdict"] > 0
@@ -564,7 +599,9 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
 
 
 def classified(wire: Wire, message: str | bytes) -> str:
-    return assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", message).kind
+    kind = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", message).kind
+    assert_delivered(message)
+    return kind
 
 
 def superseded(frame: str) -> str:
@@ -603,7 +640,9 @@ async def stale_and_stop(wire: Wire, events: list[str], finished: str) -> None:
 async def stop_and_codec(wire: Wire, events: list[str], finished: str) -> None:
     assert classified(wire, unreadable(events[0])) == "codec"
     stand_the_stop(wire)
-    frame = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", unreadable(events[0]))
+    again = unreadable(events[0])
+    frame = assignments.receive_frame(wire.controller, wire.ledger, "node-a", "inst-a", again)
+    assert_delivered(again, times=2)
     assert (frame.kind, frame.ends_link) == ("stop", False)
 
 

@@ -23,15 +23,15 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links
+from ralphd.dist.controller import links, manifest_transition
 from ralphd.dist.controller.ledger import Decision, Ledger, Write
-from ralphd.dist.controller.manifest_transition import apply_hello
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import OBSERVATION_KIND
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.arrivals import assert_delivered, hello_id
 from ralphd.testing.distfake.manifests import (
     assignment_entry,
     command_entry,
@@ -48,6 +48,7 @@ from tests.component.distributed.test_dist_links import (
     changed,
     decoded,
 )
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 
 pytestmark = pytest.mark.component
 
@@ -63,7 +64,7 @@ class World:
         self.ledger = Ledger(self.conn, die=pytest.fail)
 
     def send(self, message: str):
-        return apply_hello(self.ledger, message)
+        return manifest_transition.apply_hello(self.ledger, message)
 
     def rows(self, sql: str):
         return self.ledger.read(lambda view: view.rows(sql))
@@ -452,6 +453,8 @@ async def reconnect_with_two_tuples(wire: Wire, order: int) -> None:
 
     await wire.connect(alter=partial(second_tuple, order=order))
 
+    delivered = assert_delivered(correlation=hello_id("node-a", wire.attempt))
+    assert [one["run"] for one in delivered["entries"]].count("run-1") == 2
     # the second tuple also ends past the launcher's final mark
     held = [("run-1", "completion_conflict"), ("run-1", "completion_unproven")]
     assert wire.rows("SELECT run_id, cause FROM holds ORDER BY run_id, cause") == held
@@ -511,6 +514,7 @@ async def reconnect_with_a_generation_ahead(wire: Answering, order: int, *, ever
     connection = Connection()
     admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
 
+    assert_delivered(hello)
     assert (admission.outcome, link) == ("stopped", None)
     [(causes,)] = wire.rows("SELECT cause FROM stop")
     assert sorted(causes.split(",")) == sorted(STOP_CAUSES if every_cause else ["gen_ahead"])
@@ -537,8 +541,10 @@ async def test_mixed_manifest(request, case: str, order: int) -> None:
         getattr(world, step)(*arguments)
     before = world.state()
 
-    admission = world.send(hello(one.entries[::order], **one.header))
+    message = hello(one.entries[::order], **one.header)
+    admission = world.send(message)
 
+    assert_delivered(message)
     assert admission.outcome == ("stopped" if one.stop else "admitted")
     assert world.stop == one.stop
     assert world.holds == one.holds

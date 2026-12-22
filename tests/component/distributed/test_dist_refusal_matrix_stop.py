@@ -32,6 +32,7 @@ from ralphd.dist.controller import admin_server, links
 from ralphd.dist.protocol import codec, equality, manifest, seam
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake.arrivals import assert_delivered
 from tests.component.distributed.test_dist_completion import restart_controller
 from tests.component.distributed.test_dist_links import (
     Answering,
@@ -43,6 +44,7 @@ from tests.component.distributed.test_dist_links import (
     of_type,
     wire,
 )
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 from tests.component.distributed.test_dist_refusal_matrix_holds import asked
 
 pytestmark = pytest.mark.component
@@ -81,6 +83,7 @@ async def stops(wire: Wire, hello: str, cause: str) -> dict:
 
     _, connection = await dial(wire, hello)
 
+    assert_delivered(hello)
     [(causes, evidence)] = wire.rows("SELECT cause, evidence FROM stop")
     assert causes == cause
     assert connection.sent == [] and not wire.linked  # no welcome
@@ -240,14 +243,16 @@ async def test_stop_on_unknown_command_binding(answering, name: str) -> None:
     leave, kind, command = UNKNOWN_BINDINGS[name]
     [frame] = await answering.told(("c-1", "run-1"))
     await leave(answering, frame)
-    report = decoded(await answering.hello())
+    hello = await answering.hello()
+    report = decoded(hello)
     assert [entry["entry"] for entry in report["entries"]] == [kind]
     refusals = [one for one in report["evidence"] if one["kind"] == manifest.BINDING_REFUSAL_KIND]
     assert len(refusals) == (name == "refused_delivery")
     before = catalogue(answering)
 
-    _, connection = await dial(answering)
+    _, connection = await dial(answering, hello)
 
+    assert_delivered(hello)
     [(cause, evidence)] = answering.rows("SELECT cause, evidence FROM stop")
     assert cause == "unknown_binding"
     recorded = codec.decode(evidence)["unknown_binding"]
@@ -271,8 +276,10 @@ async def test_stop_on_unknown_command_binding_of_a_result(answering, changes: d
     [result] = [message for message in answering.take_up() if decoded(message)["type"] == "result"]
     before = catalogue(answering)
 
-    assert answering.give_up(changed(result, **changes))
+    sent = changed(result, **changes)
+    assert answering.give_up(sent)
 
+    assert_delivered(sent)
     [ack] = of_type(answering.take_down(), "link_ack")
     assert [done["disposition"] for done in ack["dispositions"]] == ["refused"]
     assert answering.rows("SELECT cause FROM stop") == [("unknown_binding",)]
@@ -290,8 +297,10 @@ async def test_stop_on_watermark_ahead(wire) -> None:
     assert wire.watermark() == 3
     before = catalogue(wire)
 
-    _, connection = await dial(wire)
+    hello = await wire.hello()
+    _, connection = await dial(wire, hello)
 
+    assert_delivered(hello)
     [(cause, evidence)] = wire.rows("SELECT cause, evidence FROM stop")
     assert cause == "watermark_ahead"
     recorded = codec.decode(evidence)["watermark_ahead"]
@@ -431,6 +440,7 @@ async def test_stop_is_terminal(answering, tmp_path, cause: str) -> None:
     try:
         await working(other)
         await dial(answering, hello)
+        assert_delivered(hello)
         assert answering.rows("SELECT cause FROM stop") == [(cause,)]
         seam.reset_hits()
 

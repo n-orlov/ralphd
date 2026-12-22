@@ -24,6 +24,7 @@ from ralphd.dist.protocol import codec, manifest, seam
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from tests.component.distributed.test_dist_links import Connection, Wire, assigned, decoded
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 from tests.component.distributed.test_dist_refusal_matrix_holds import (  # noqa: F401  (fixtures too)
     HOLDS,
     Launching,

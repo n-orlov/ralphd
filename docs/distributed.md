@@ -1369,6 +1369,11 @@ Each start refusal, wire refusal, hold cause and stop cause is named here with t
 raises it and what it leaves unchanged. A stop is catalogue-wide and terminal; a hold is per-run and
 permanent; nothing in the package clears either. A stop takes precedence over holds.
 
+The tests of rows 11 to 38 name their evidence as delivered (`ralphd.testing.distfake.arrivals`: by
+link and number, or by correlation id) before they assert what it refused, and
+`tests/component/distributed/test_dist_refusal_matrix_fixtures.py` reads their source to hold them to
+it.
+
 ### Start refusals
 
 Each leaves the catalogue, its `-wal` and its `-shm` byte for byte as they were, creates nothing but the

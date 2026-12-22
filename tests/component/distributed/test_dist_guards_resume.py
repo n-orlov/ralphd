@@ -19,6 +19,7 @@ needs.require_websockets()
 
 from ralphd.dist.protocol import codec, seam
 from tests.component.distributed.test_dist_links import Wire, decoded
+from tests.component.distributed.test_dist_refusal_matrix_fixtures import deliveries  # noqa: F401  (autouse)
 from tests.component.distributed.test_dist_refusal_matrix_holds import (  # noqa: F401  (fixtures)
     HOLDS,
     STOP,
