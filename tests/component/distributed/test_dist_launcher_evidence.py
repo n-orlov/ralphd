@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -560,6 +561,50 @@ def test_an_adopted_engine_with_its_exit_record_still_holding_the_lock_is_waited
     assert about(ask(launcher)) == ("live", None)
     holder.release()
     assert about(ask(launcher)) == ("exited", None)
+
+
+PF_EXITING = 0x4  # of /proc/<pid>/stat's flags, the seventh field from the state on
+
+
+def exiting(monkeypatch, pid: int) -> None:
+    """From now on `/proc` shows the process as one on its way out does: it says so, and it shows no
+    descriptor, while the kernel may still hold the lock taken on one."""
+    stat = engine_records._proc_stat
+
+    def leaving(asked: int):
+        fields = stat(asked)
+        if asked == pid and fields is not None:
+            fields[6] = b"%d" % (int(fields[6]) | PF_EXITING)
+        return fields
+
+    monkeypatch.setattr(engine_records, "_proc_stat", leaving)
+    monkeypatch.setattr(launcher_module, "process_holds_lock", lambda asked, run_dir: False)
+
+
+def test_an_adopted_engine_on_its_way_out_is_waited_for(node, monkeypatch) -> None:
+    """A process that is exiting gives up its descriptors before the kernel releases their locks: the
+    lock it still holds is not another's."""
+    _, child = node.live()
+    launcher = node.open()
+    exiting(monkeypatch, child.pid)
+
+    assert ask(launcher) == {"ok": True, "state": "live", "reason": None, **NOTHING, **held()}
+
+    monkeypatch.undo()
+    child.die()
+    assert ask(launcher) == ambiguous("no_exit_record")
+
+
+def test_a_process_reads_as_exiting_once_it_is_on_its_way_out() -> None:
+    process = stand_in()
+    try:
+        assert not engine_records.proc_exiting(process.pid)
+        process.kill()
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # ended, not yet reaped
+        assert engine_records.proc_exiting(process.pid)
+    finally:
+        end_process(process)
+    assert not engine_records.proc_exiting(process.pid)
 
 
 @pytest.mark.parametrize("status", [0, -signal.SIGKILL])

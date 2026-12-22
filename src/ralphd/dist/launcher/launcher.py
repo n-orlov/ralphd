@@ -397,12 +397,18 @@ class Launcher:
         return {"lock": reading.value, "holder": None}
 
     def _engine_on_lock(self, run_dir: str) -> dict[str, Any] | None:
-        """The run dir's identity record, when the process it names holds the run's lock now."""
+        """The run dir's identity record, when the process it names holds the run's lock now.
+
+        Ask it of a lock that reads held. A process on its way out is taken to hold it still: it shows
+        no descriptor before the kernel has released the lock.
+        """
         try:
             identity = self._identity(run_dir)
         except UnreadableRecord:
             return None
-        if identity is None or not process_holds_lock(identity["pid"], run_dir):
+        if identity is None or not (
+            process_holds_lock(identity["pid"], run_dir) or engine_records.proc_exiting(identity["pid"])
+        ):
             return None
         # asked last: with the identity's start time still, the pid was that process's all along
         return identity if engine_records.proc_running(identity["pid"], identity["start_time"]) else None

@@ -429,7 +429,9 @@ stays. The launcher reads under the same per-run serialization as its decisions.
 Whose lock it is, `/proc` shows: a process holds it when one of its own descriptors carries the
 exclusive lock on that file. The launcher and its engines run as the same user. A process whose
 descriptors cannot be looked at is not shown to hold the lock, and an adopted engine is then
-`ambiguous`.
+`ambiguous`. The one exception is a process on its way out: it shows no descriptor any more before the
+kernel has released the lock, so the run's identified process, while it exits, is taken to hold a lock
+that reads held, and is looked at again.
 
 ### The engine's records
 

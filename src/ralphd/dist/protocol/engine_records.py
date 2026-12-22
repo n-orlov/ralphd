@@ -199,6 +199,19 @@ def proc_start_time(pid: int) -> int | None:
     return None if fields is None else int(fields[19])
 
 
+# PF_EXITING of the kernel's task flags
+_EXITING = 0x4
+
+
+def proc_exiting(pid: int) -> bool:
+    """Whether the process of that pid is on its way out or has ended and is not reaped.
+
+    On its way out it shows no descriptor any more, and a lock taken on one may not be released yet.
+    """
+    fields = _proc_stat(pid)
+    return fields is not None and bool(int(fields[6]) & _EXITING)
+
+
 def proc_running(pid: int, start_time: int) -> bool:
     """Whether the process of that pid and start time has not ended. A zombie has: it holds no lock."""
     fields = _proc_stat(pid)
