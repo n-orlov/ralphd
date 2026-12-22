@@ -520,7 +520,8 @@ launch.
   ending not yet covered is handed out even when its line lies before the offset.
 - Only complete lines are read; a half line at the end is left for the next look. A line
   that is not a JSON object, has no positive integer `id` or no string `type`, or is longer
-  than 1 MiB is skipped and counted.
+  than 1 MiB is skipped and counted. JSON is meant strictly: `NaN`, `Infinity`, a byte order
+  mark and bytes that are not UTF-8 make a line a bad one.
 - `events.jsonl`, `host.json` and `operator-termination.json` are opened without following
   a symlink and only as regular files; anything else counts as missing, and so does one of
   the last two over 1 MiB. The engine never rotates or rewrites the record.
@@ -535,7 +536,9 @@ launch.
 **Event ids** are `ev-` plus the first 24 hexadecimal characters of a SHA-256: for a line,
 over the run (state directory and id) and the line's bytes; for an ending, over the run and
 the launch's id. So an id is the same at every read and differs for one run id in two
-state directories.
+state directories. An event's **time** is settled at its first read, from its `ts` or, when
+that is no time with a zone or lies in the future, from the clock; it stays the same while
+the event waits, also when the time in `ts` has passed since.
 
 Run ids are `adjective-animal-HHMM` by default (`gen_run_id()`) or supplied with
 `--run-id`. `ralphctl runs` is a scan of `runs/*/status.json`, newest first, with live

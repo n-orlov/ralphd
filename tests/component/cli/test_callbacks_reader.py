@@ -116,6 +116,10 @@ BAD_LINES = {
     "a text id": '{"id": "1", "type": "task", "newStatus": "failed"}',
     "no type": '{"id": 1, "newStatus": "failed"}',
     "a type that is no text": '{"id": 1, "type": 7}',
+    "NaN": line(3)[:-1] + ', "x": NaN}',
+    "Infinity": line(3)[:-1] + ', "x": [Infinity]}',
+    "minus Infinity": line(3)[:-1] + ', "x": {"y": -Infinity}}',
+    "a byte order mark": "\ufeff" + line(3),
     "nested too deep": '{"a": ' * 100_000,
     "a number too long": '{"id": ' + "9" * 10_000 + ', "type": "task"}',
 }
@@ -130,8 +134,10 @@ def test_a_bad_line_is_skipped_and_counted(record, bad):
     assert reading.position.offset == record.path.stat().st_size
 
 
-def test_a_line_that_is_not_utf_8_is_skipped(record):
-    record.path.write_bytes(b'{"id": 1, "type": "task", "x": "\xff"}\n'
+@pytest.mark.parametrize("text", [b"\xff", b"\xed\xa0\x80"],
+                         ids=["no UTF-8 byte", "an encoded surrogate"])
+def test_a_line_that_is_not_utf_8_is_skipped(record, text):
+    record.path.write_bytes(line(1, x="?").encode().replace(b"?", text) + b"\n"
                             + line(2).encode() + b"\n")
     reading = record.read()
     assert tasks(reading) == ["002"]
@@ -259,7 +265,7 @@ def test_a_document_is_read_only_from_a_small_regular_file(tmp_path):
     assert read_document(path) is not None
     path.write_text('{"p": "%s"}' % ("x" * (MAX_BYTES - frame + 1)))
     assert read_document(path) is None
-    for text in ("[1]", "half {"):
+    for text in ("[1]", "half {", '{"a": NaN}'):
         path.write_text(text)
         assert read_document(path) is None
 
@@ -462,6 +468,26 @@ def test_the_time_of_the_first_read_is_kept(record):
     later = record.read(launches=two, first_seen=seen, now=NOW + timedelta(hours=1))
     assert [e.time for e in later.events] == [e.time for e in first.events]
     assert [e.time for e in first.events] == [SEEN, TS, SEEN]
+
+
+@pytest.mark.parametrize("ts", ["2026-01-02T03:04:06Z", "2026-01-02T04:00:00Z"])
+def test_a_time_that_was_in_the_future_at_the_first_read_never_replaces_it(record, ts):
+    record.write(line(1, ts=ts), state(2))
+    one = [{**ONE_LAUNCH[0], "ending": {"reason": "stopped", "time": ts}}]
+    seen = {}
+    first = record.read(launches=one, first_seen=seen)
+    later = record.read(launches=one, first_seen=seen, now=NOW + timedelta(hours=1))
+    assert [e.time for e in first.events] == [SEEN, SEEN]
+    assert later.events == first.events
+
+
+def test_a_time_that_was_handed_out_outlasts_a_clock_set_back(record):
+    record.write(line(1))
+    seen = {}
+    first = record.read(first_seen=seen)
+    later = record.read(first_seen=seen, now=NOW - timedelta(hours=1))
+    assert first.events[0].time == TS
+    assert later.events == first.events
 
 
 def test_the_entry_names_the_run_and_a_state_directory_that_is_not_the_default(

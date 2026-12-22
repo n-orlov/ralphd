@@ -196,10 +196,18 @@ def read_document(path: Path) -> dict[str, Any] | None:
         if handle is None:
             return None
         data = handle.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        return None
+    return None if len(data) > MAX_BYTES else _json_object(data)
+
+
+def _no_json(token: str) -> None:
+    raise ValueError(f"{token} is not JSON")
+
+
+def _json_object(data: bytes) -> dict[str, Any] | None:
+    """The JSON object `data` is, or None. `json.loads` alone would also take
+    `NaN`, `Infinity` and bytes that are not UTF-8."""
     try:
-        document = json.loads(data)
+        document = json.loads(data.decode("utf-8"), parse_constant=_no_json)
     except (ValueError, RecursionError):
         return None
     return document if isinstance(document, dict) else None
@@ -261,11 +269,8 @@ def _event(content: bytes | None) -> dict | None:
     """The line's event, or None for a line that is skipped."""
     if content is None:
         return None
-    try:
-        event = json.loads(content)
-    except (ValueError, RecursionError):
-        return None
-    if (not isinstance(event, dict) or type(event.get("id")) is not int
+    event = _json_object(content)
+    if (event is None or type(event.get("id")) is not int
             or event["id"] < 1 or not isinstance(event.get("type"), str)):
         return None
     return event
@@ -371,8 +376,9 @@ def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
     launch.
 
     `start` is the registration's start position, read from again when the
-    record was cut. `first_seen` keeps, by event id, the time given to a line
-    without a usable one, so pass the same mapping at every look."""
+    record was cut. `first_seen` keeps, by event id, the time an event was given
+    when it was first read, so that it stays the same while the event waits:
+    pass the same mapping at every look."""
     now = datetime.now(UTC) if now is None else now
     first_seen = {} if first_seen is None else first_seen
     directory = Path(run.state_dir) / "runs" / run.run_id
@@ -408,8 +414,9 @@ def _read(run: Run, handle: BinaryIO | None, size: int, first: str | None,
     offset, last, skipped = position.offset, position.line, 0
 
     def timed(event_id: str, value: Any) -> str:
-        return (_checked_time(value, now)
-                or first_seen.setdefault(event_id, _format_time(now)))
+        # kept also when a source time that lay in the future has passed since
+        return first_seen.setdefault(
+            event_id, _checked_time(value, now) or _format_time(now))
 
     def add_stored(before: int | None) -> None:
         for index, ending in endings.stored_before(before):

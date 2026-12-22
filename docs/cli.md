@@ -5528,7 +5528,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events` | the wake-ups; each run's stay in the order of its record |
 | `events[].id` | `ev-` plus 24 hexadecimal characters; the same whenever the event is delivered again, and different for one run id in two state directories |
 | `events[].run` | the run id |
-| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future, the time at which it was first read |
+| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read; it does not change while the event waits |
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
 | `events[].task` | the failed task's id, only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`; else find it with `ralphctl tasks` |
