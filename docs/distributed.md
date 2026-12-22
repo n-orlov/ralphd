@@ -354,7 +354,10 @@ codec decodes and its launch argument fits in one argument of a process. A spawn
 A request that is refused changes no state: `bad_request` (not a request of the wire), `bad_run` (a
 run id that is not one directory name, or starts with a dot), `assignment_mismatch` (the id's record
 names another run or epoch), `marker_missing` (no readable run-root marker, so nothing can start) and
-`io_error`.
+`io_error` (the disk failed). A state whose write or sync failed is never answered, even when its file
+can be read: the state before it stands, `query` reports that one, and a retry decides again. A spawn
+that failed with its `ambiguous` unwritten therefore stays `starting`. A launcher that opens a run root
+syncs the records it finds before it answers with one.
 
 ## The refusal and hold matrix (D.3)
 

@@ -300,9 +300,11 @@ class Disk:
         self.steps: list[tuple[str, str | None, LockState]] = []
         self.synced: list[tuple[str, list[str]]] = []  # each directory synced, and its entries then
         self.failing: str | None = None  # the step that fails instead of happening
-        self._fsync, self._rename = os.fsync, os.rename
+        self.kept = False  # whether a file that is to be unlinked stays, the unlink failing
+        self._fsync, self._rename, self._unlink = os.fsync, os.rename, os.unlink
         monkeypatch.setattr(os, "fsync", self.fsync)
         monkeypatch.setattr(os, "rename", self.rename)
+        monkeypatch.setattr(os, "unlink", self.unlink)
 
     def note(self, step: str, state: str | None = None) -> None:
         self.steps.append((step, state, read_lock(self.run_dir)))
@@ -326,6 +328,11 @@ class Disk:
             self._fsync(fd)
         if os.path.isdir(path):
             self.synced.append((path, os.listdir(path)))
+
+    def unlink(self, path: str, **kwargs) -> None:
+        if self.kept:
+            raise OSError(errno.EROFS, "unlink")
+        self._unlink(path, **kwargs)
 
     def rename(self, source: str, target: str) -> None:
         self._rename(source, target)
@@ -374,19 +381,95 @@ def test_ambiguous_is_durable_when_it_is_answered(root, monkeypatch, request_: d
         assert disk.steps == durable_write("ambiguous", LockState.HELD)
 
 
+@pytest.mark.parametrize("kept", [False, True], ids=["taken-back", "left-in-place"])
 @pytest.mark.parametrize("step", ["sync record", "sync directory"])
-@pytest.mark.parametrize("request_", [start(), start(payload="x"), end()], ids=["start", "invalid", "cancel"])
-def test_a_state_that_could_not_be_synced_is_no_answer_and_spawns_nothing(
-    root, monkeypatch, request_: dict, step: str
+@pytest.mark.parametrize(
+    "request_, state, lock",
+    [
+        (start(), "starting", LockState.FREE),
+        (start(payload="x"), "refused", LockState.FREE),
+        (end("cancel"), "cancelled", LockState.FREE),
+        (end("stop"), "cancelled", LockState.FREE),
+        (start(), "ambiguous", LockState.HELD),
+        (end("cancel"), "ambiguous", LockState.HELD),
+    ],
+    ids=["start", "invalid", "cancel", "stop", "start-held", "cancel-held"],
+)
+def test_a_state_that_could_not_be_synced_is_never_answered(
+    root, monkeypatch, request_: dict, state: str, lock: LockState, step: str, kept: bool
 ) -> None:
     spawns = Spawns(root)
     launcher = open_launcher(root, spawn=spawns)
+    holder = try_lock(root / "run-1") if lock is LockState.HELD else None
     disk = Disk(root, monkeypatch)
-    disk.failing = step
+    disk.failing, disk.kept = step, kept
 
-    assert launcher.handle(request_) == refused("io_error")
+    # while the disk fails, no retry and no query finds the state the first request left behind
+    for _ in range(2):
+        assert launcher.handle(request_) == refused("io_error")
+        assert launcher.handle(query()) == reply("none")
+        assert spawns.argvs == [] and read_lock(root / "run-1") is lock
 
-    assert spawns.argvs == [] and read_lock(root / "run-1") is LockState.FREE
+    # once it works, the retry decides again and answers with a record it made durable itself
+    disk.failing = None
+    disk.steps.clear()
+    assert launcher.handle(request_)["state"] == state
+    assert disk.steps == durable_write(state, LockState.HELD)
+    assert launcher.handle(query())["state"] == state
+    assert len(spawns.argvs) == (state == "starting")
+    if holder is not None:
+        holder.release()
+
+
+def test_another_request_decides_after_a_state_that_could_not_be_synced(root, monkeypatch) -> None:
+    spawns = Spawns(root)
+    launcher = open_launcher(root, spawn=spawns)
+    disk = Disk(root, monkeypatch)
+    disk.failing, disk.kept = "sync directory", True
+    assert launcher.handle(start()) == refused("io_error")
+
+    disk.failing = None
+    assert launcher.handle(end()) == reply("cancelled")
+    assert launcher.handle(start()) == reply("cancelled")
+    launcher.close()
+    assert open_launcher(root, spawn=spawns).handle(start()) == reply("cancelled")
+    assert spawns.argvs == []
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["taken-back", "left-in-place"])
+def test_a_later_launcher_answers_only_with_a_record_it_synced(root, monkeypatch, kept: bool) -> None:
+    launcher = open_launcher(root)
+    disk = Disk(root, monkeypatch)
+    disk.failing, disk.kept = "sync directory", kept
+    assert launcher.handle(end()) == refused("io_error")
+    launcher.close()
+
+    with pytest.raises(OSError):
+        open_launcher(root)
+    assert disk.steps[-1][0] == "rename"  # no sync of the directory has succeeded
+
+    disk.failing = None  # and the failed open left the run root to be taken
+    assert open_launcher(root).handle(query()) == reply("cancelled" if kept else "none")
+    assert disk.steps[-1][0] == "sync directory"
+
+
+def test_a_failed_spawn_whose_record_could_not_be_synced_stays_starting(root, monkeypatch) -> None:
+    disk = Disk(root, monkeypatch)
+    calls = []
+
+    def fail(argv):
+        calls.append(argv)
+        disk.failing = "sync directory"
+        raise FileNotFoundError(argv[0])
+
+    launcher = open_launcher(root, spawn=fail)
+    assert launcher.handle(start()) == refused("io_error")
+    assert launcher.handle(query()) == launcher.handle(start()) == reply("starting")
+
+    disk.failing = None
+    launcher.close()
+    assert open_launcher(root, spawn=fail).handle(start()) == reply("starting")
+    assert len(calls) == 1
 
 
 def test_the_directories_of_the_records_are_durable_once_the_launcher_is_open(root, monkeypatch) -> None:

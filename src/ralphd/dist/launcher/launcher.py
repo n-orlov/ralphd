@@ -21,6 +21,10 @@ recorded state is not decided again. From ``none``:
 A never-started decision (``cancelled``, ``refused``) holds the run's lock until its record is
 durable [`lock_held_across_decision`].
 
+A state whose write fails is not the assignment's state, even when its file can be read: the request
+is refused ``io_error``, the state before it stands, and the next request decides from there. A
+launcher syncs the records it finds when it opens, before it answers with one.
+
 A payload is one JSON object the codec decodes, whose launch argument fits in one argument of a
 process.
 
@@ -30,6 +34,7 @@ of a run's requests.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import subprocess
@@ -127,6 +132,8 @@ class Launcher:
         self.fs = fs
         self.spawn = spawn
         self.children: dict[str, Any] = {}  # assignment id -> what `spawn` returned for it
+        # assignment id -> its state still, where the write of a new one failed
+        self._standing: dict[str, dict[str, Any] | None] = {}
         self._lock: RunLock | None = None
 
     def open(self) -> None:
@@ -135,11 +142,17 @@ class Launcher:
         lock = try_lock_file(os.path.join(self.run_root, LOCK_FILE))
         if lock is None:
             raise LauncherRefused("launcher_locked", self.run_root)
+        try:
+            states = os.path.join(self.run_root, STATE_DIR)
+            self.fs.make_dir(states)
+            parents = (os.path.dirname(states), self.run_root, os.path.dirname(self.run_root))
+            for directory in (states, *parents):  # `states`: a record renamed but not yet synced
+                self.fs.fsync_dir(directory)
+        except BaseException:
+            lock.release()
+            raise
+        self._standing.clear()
         self._lock = lock
-        states = os.path.join(self.run_root, STATE_DIR)
-        self.fs.make_dir(states)
-        for directory in (os.path.dirname(states), self.run_root, os.path.dirname(self.run_root)):
-            self.fs.fsync_dir(directory)
 
     def close(self) -> None:
         """Give the run root up. Engines run on."""
@@ -165,9 +178,7 @@ class Launcher:
         if not _is_run_id(run):
             raise LauncherRefused("bad_run", run)
         try:
-            record = read_record(state_path(self.run_root, assignment), RECORD_FIELDS, self.fs)
-            if record is not None and record["assignment"] != assignment:
-                raise UnreadableRecord(state_path(self.run_root, assignment), "other_assignment")
+            record = self._read(assignment)
         except UnreadableRecord:  # never defaulted, never written over
             return {"ok": True, "state": "unreadable", "reason": None}
         if record is not None:
@@ -186,9 +197,41 @@ class Launcher:
     def _run_dir(self, run: str) -> str:
         return os.path.join(self.run_root, run)
 
-    def _write(self, about: Mapping[str, Any], state: str, reason: str | None = None) -> dict[str, Any]:
+    def _read(self, assignment: str) -> dict[str, Any] | None:
+        if assignment in self._standing:
+            return self._standing[assignment]
+        path = state_path(self.run_root, assignment)
+        record = read_record(path, RECORD_FIELDS, self.fs)
+        if record is not None and record["assignment"] != assignment:
+            raise UnreadableRecord(path, "other_assignment")
+        return record
+
+    def _write(
+        self,
+        about: Mapping[str, Any],
+        state: str,
+        reason: str | None = None,
+        *,
+        former: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record a new state in place of `former`, which stands when the write fails."""
+        assignment = about["assignment"]
+        path = state_path(self.run_root, assignment)
         record = {**about, "state": state, "reason": reason}
-        write_record(state_path(self.run_root, about["assignment"]), record, self.fs)
+        try:
+            write_record(path, record, self.fs)
+        except OSError:
+            # the new record may be in place and not durable: no request reads it, and it is taken
+            # back for the next launcher, when the disk allows
+            self._standing[assignment] = former
+            with contextlib.suppress(OSError):
+                if former is None:
+                    self.fs.unlink(path)
+                    self.fs.fsync_dir(os.path.dirname(path))
+                else:
+                    write_record(path, former, self.fs)
+            raise
+        self._standing.pop(assignment, None)
         return record
 
     def _marker(self) -> str:
@@ -220,18 +263,20 @@ class Launcher:
             if seam.enabled("starting_before_spawn"):
                 record = self._write(about, "starting")
                 self.fs.unlock(lock)  # the engine takes it
-                return self._spawn(about, argument) or record
+                return self._spawn(about, argument, record) or record
             self.fs.unlock(lock)
-            return self._spawn(about, argument) or self._write(about, "starting")
+            return self._spawn(about, argument, None) or self._write(about, "starting")
         finally:
             self.fs.unlock(lock)
 
-    def _spawn(self, about: dict[str, Any], argument: str) -> dict[str, Any] | None:
+    def _spawn(
+        self, about: dict[str, Any], argument: str, former: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
         """Spawn the engine. The record to answer with when there is none, else ``None``."""
         try:
             child = self.spawn([*self.engine_command, argument])
         except OSError:
-            return self._write(about, "ambiguous", "spawn_failed")
+            return self._write(about, "ambiguous", "spawn_failed", former=former)
         self.children[about["assignment"]] = child
         return None
 
