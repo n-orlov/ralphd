@@ -1144,10 +1144,13 @@ def test_a_hold_a_killed_adjudication_left_is_released_before_the_run_resumes(
     assert _listed(cure) == [str(accepted[0] / "2" / "accepted_probe.py")]
 
 
-def _two_reask_final_review(tmp_path, first_reask):
+def _two_reask_final_review(tmp_path, first_reask, channel=None,
+                            prompts=None):
     """A final review claims `verified` beside its blocker at position 2, so
-    the ladder re-asks: re-ask 1 runs `first_reask(directory)` and answers
-    prose (discarded), re-ask 2 answers a valid rejection (accepted)."""
+    the ladder re-asks: re-ask 1 runs `first_reask(directory)` (and
+    `channel(sup)`, when given) and answers prose (discarded), re-ask 2
+    answers a valid rejection (accepted) without writing anything.
+    `prompts` collects the re-ask prompts."""
     sup = _supervisor(tmp_path / "run")
     sup._approach = 1
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
@@ -1159,8 +1162,12 @@ def _two_reask_final_review(tmp_path, first_reask):
     async def review(prompt, transcript, **kw):
         if REASK in prompt:
             reasks.append(_probe_dir(prompt))
+            if prompts is not None:
+                prompts.append(prompt)
             if len(reasks) == 1:
                 first_reask(reasks[-1])
+                if channel is not None:
+                    channel(sup)
                 return _result("a draft with no payload")
             return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
         first.append(_probe_dir(prompt))
@@ -1261,3 +1268,161 @@ def test_a_probe_an_accepted_repair_moves_stays_with_its_finding_through_a_park_
     assert cure["title"] == "requirement A"
     assert _listed(cure) == [str(accepted / "2" / "a_probe.py")]
     assert str(original) not in json.dumps(cure)
+
+
+def _insert_a_blocker_ahead(sup):
+    """A discarded re-ask's corrected list: a new blocker at position 2
+    pushes the original blocker to 3."""
+    findings.write_findings_json(sup.run.findings_json_file, [
+        _finding("residual", "rule R", curable=False),
+        _finding("blocking", "rule X"),
+        _finding("blocking", "rule B")])
+
+
+def test_a_discarded_reask_cannot_change_which_findings_the_accepted_cure_reads(
+        tmp_path):
+    """Review's case: re-ask 1 inserts a blocker at position 2, moves the
+    original blocker to 3 (and its probe to `3/`), and is discarded; re-ask
+    2 answers a valid rejection without rewriting the findings. The engine
+    acts on re-ask 2's reply over the ORIGINAL findings: one cure, for the
+    original blocker, with its own probe -- none for the discarded
+    blocker."""
+    def move_probe(directory):
+        (directory / "2" / "accepted_probe.py").rename(
+            _drop(directory, 3, "placeholder.py").parent / "accepted_probe.py")
+        (directory / "3" / "placeholder.py").unlink()
+
+    prompts: list[str] = []
+    sup, (original,), (discarded, accepted) = _two_reask_final_review(
+        tmp_path, move_probe, channel=_insert_a_blocker_ahead,
+        prompts=prompts)
+    assert all("put back as your original reply wrote them" in p
+               for p in prompts)
+    on_disk = findings.read_findings_json(sup.run.findings_json_file)
+    assert [f["clause"] for f in on_disk] == ["rule R", "rule B"]
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted / "2" / "accepted_probe.py")]
+    assert "rule X" not in json.dumps(sup.run.read_tasks())
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_discarded_reask_that_deletes_the_findings_cannot_empty_the_cure(
+        tmp_path):
+    """The same rule, the other way: a discarded re-ask that removes both
+    findings files takes nothing from the accepted reply, which still cures
+    the original blocker with its probe."""
+    def delete(sup):
+        sup.run.findings_json_file.unlink()
+        sup.run.findings_file.unlink(missing_ok=True)
+
+    sup, _first, (_discarded, accepted) = _two_reask_final_review(
+        tmp_path, lambda d: None, channel=delete)
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted / "2" / "accepted_probe.py")]
+
+
+def test_an_exhausted_ladder_ends_on_the_original_replys_findings(tmp_path):
+    """Every re-ask fails and each rewrites both findings files: the engine
+    acts on the original reply, so the files it leaves are the original's
+    (a file the original did not write is removed), and no snapshot stays
+    behind."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    sup.run.findings_file.unlink(missing_ok=True)
+    reasks: list[int] = []
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            reasks.append(1)
+            findings.write_findings_json(sup.run.findings_json_file,
+                                         [_finding("blocking", "draft")])
+            sup.run.findings_file.write_text("# a draft\n")
+            return _result("no payload again")
+        findings.write_findings_json(sup.run.findings_json_file,
+                                     [_finding("blocking", "rule A")])
+        return _result("no payload")
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    original_text: list[str] = []
+
+    async def one_pass():
+        dispatched = await sup._run_one_review_dispatch()
+        original_text.append(sup.run.findings_json_file.read_text())
+        return await sup._review_contract_ladder(dispatched)
+
+    _bounded(one_pass())
+    assert reasks
+    assert sup.run.findings_json_file.read_text() == original_text[0]
+    assert not sup.run.findings_file.exists()
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_repaired_ladder_keeps_the_accepted_reasks_own_findings(tmp_path):
+    """The accepted re-ask's own rewrite is what the engine acts on: it is
+    kept (the snapshot is dropped, not put back)."""
+    sup = _supervisor(tmp_path / "run")
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt:
+            findings.write_findings_json(sup.run.findings_json_file, [
+                _finding("blocking", "rule C")])
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        findings.write_findings_json(sup.run.findings_json_file, [
+            _finding("blocking", "rule A")])
+        return _result(json.dumps({"verdict": "verified"}))
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._step_review())
+    (cure,) = _cures(sup)
+    assert cure["title"] == "rule C"
+    assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+def test_a_ladder_killed_mid_reask_is_put_back_before_the_run_resumes(
+        tmp_path, monkeypatch):
+    """A process killed while a re-ask runs leaves the original's snapshot
+    on disk and the findings as the unfinished re-ask wrote them. The next
+    engine episode puts the original's findings back before it resumes."""
+    sup = _adjudicating_run(tmp_path, "Task 1: thing 1")
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    step = _accepted_review(sup, items, {2: "accepted_probe.py"}, accepted)
+
+    async def review(prompt, transcript, **kw):
+        return step(prompt)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    before = sup.run.findings_json_file.read_text()
+    sup._snapshot_review_channel(sup.REVIEW_REASK_ORIGIN_DIRNAME)
+    _insert_a_blocker_ahead(sup)
+
+    from tests.conftest import make_supervisor
+    fresh = make_supervisor(
+        tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
+        run_root="run", workspace="workspace", status={"state": "running"},
+        max_approaches=3, iterations=10)
+    seen: list[str] = []
+
+    def resume_point():
+        seen.append(fresh.run.findings_json_file.read_text())
+        raise _StopAtResume
+
+    monkeypatch.setattr(fresh, "_resume_point", resume_point)
+    try:
+        _bounded(fresh._run_job_core())
+    except _StopAtResume:
+        pass
+    assert seen == [before]
+    assert not (fresh.run.artifacts_dir / "review-reask-origin").exists()
+    fresh._approach = 1
+    fresh._take_cure_pass(1)
+    (cure,) = _cures(fresh)
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted[0] / "2" / "accepted_probe.py")]

@@ -16966,6 +16966,14 @@ class LoopSupervisor:
         origin = self._review_probe_last
         probes = {"chain": [origin[0]] if origin else [],
                   "answering": origin[0] if origin else None}
+        # The same rule for the findings channel: every re-ask starts from
+        # the findings files the ORIGINAL reply wrote (snapshot here, on
+        # disk so a kill mid-ladder is put back at the next engine start),
+        # never from what a discarded re-ask left there, and an exhausted
+        # ladder -- which acts on the original reply -- ends on them too.
+        origin_channel = self.REVIEW_REASK_ORIGIN_DIRNAME
+        self._snapshot_review_channel(origin_channel)
+        answered_by_reask = [False]
 
         def reask_probe_section() -> str:
             if origin is None:
@@ -16980,9 +16988,11 @@ class LoopSupervisor:
 
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
             probes["answering"] = origin[0] if origin else None
+            answered_by_reask[0] = attempt > 0
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
+            self._restore_review_channel(origin_channel, keep=True)
             raw, _usage = asyncio.run_coroutine_threadsafe(
                 self._ask_contract_fix("review", prior_errors or [],
                                        final_text=result.final_text,
@@ -16991,14 +17001,26 @@ class LoopSupervisor:
             replies.append(raw or "")
             return last_nonblank_line(raw)
 
-        enforcement = await asyncio.to_thread(
-            contract_enforcement.enforce_contract,
-            "review", respond,
-            max_retries=self.cfg.contract_retry_max,
-            state=self.run,
-            extra_validate=extra_validate,
-            schema=transitions.MIDRUN_REVIEW_SCHEMA if mid_run else None,
-        )
+        try:
+            enforcement = await asyncio.to_thread(
+                contract_enforcement.enforce_contract,
+                "review", respond,
+                max_retries=self.cfg.contract_retry_max,
+                state=self.run,
+                extra_validate=extra_validate,
+                schema=transitions.MIDRUN_REVIEW_SCHEMA if mid_run else None,
+            )
+        except BaseException:
+            self._restore_review_channel(origin_channel)
+            raise
+        if enforcement.ok and answered_by_reask[0]:
+            # A repaired ladder acts on the answering re-ask's reply, which
+            # started from the original's files and wrote over them as it
+            # chose: keep them.
+            shutil.rmtree(self.run.artifacts_dir / origin_channel,
+                          ignore_errors=True)
+        else:
+            self._restore_review_channel(origin_channel)
         if origin is not None and not origin[1]:
             # The accepted attempt is the one whose reply the engine acts on:
             # the answering re-ask's on a repaired ladder, the original's on
@@ -17421,6 +17443,12 @@ class LoopSupervisor:
     # findings channel lives while the episode runs (`_hold_review_channel`).
     REVIEW_CHANNEL_HOLD_DIRNAME = "review-channel-hold"
     REVIEW_CHANNEL_HOLD_MANIFEST = "held.json"
+    # PRD v0.43 A.2.1: the review findings files as the ORIGINAL dispatch
+    # wrote them, kept while its contract ladder re-asks
+    # (`_review_contract_ladder`): put back before every re-ask and after an
+    # exhausted ladder, so a discarded re-ask's findings list never reaches
+    # the next re-ask's validation or a finding-derived cure.
+    REVIEW_REASK_ORIGIN_DIRNAME = "review-reask-origin"
 
     def _review_channel_hold_files(self) -> dict[str, Path]:
         return {"findings.md": self.run.findings_file,
@@ -17437,7 +17465,14 @@ class LoopSupervisor:
         findings or positions a later cure reads. A hold already on disk is
         one a killed episode left: it is released first, never overwritten."""
         self._release_review_channel()
-        hold = self.run.artifacts_dir / self.REVIEW_CHANNEL_HOLD_DIRNAME
+        self._snapshot_review_channel(self.REVIEW_CHANNEL_HOLD_DIRNAME)
+
+    def _snapshot_review_channel(self, dirname: str) -> None:
+        """Copy the review findings files into `<artifacts>/<dirname>/`, the
+        manifest (which files existed) written last -- the shared body of
+        `_hold_review_channel` and the contract ladder's origin snapshot
+        (`REVIEW_REASK_ORIGIN_DIRNAME`)."""
+        hold = self.run.artifacts_dir / dirname
         held: list[str] = []
         try:
             hold.mkdir(parents=True, exist_ok=True)
@@ -17456,8 +17491,20 @@ class LoopSupervisor:
         hold on disk (no petition-only episode in flight, or a hold whose
         manifest was never written) changes nothing. Called when the episode
         ends and once per engine episode before it resumes, so a hold a
-        killed process left is released before anything reads the channel."""
-        hold = self.run.artifacts_dir / self.REVIEW_CHANNEL_HOLD_DIRNAME
+        killed process left is released before anything reads the channel.
+        A contract ladder's origin snapshot a killed process left is put
+        back first (`_restore_review_channel`), so the outer petition-only
+        hold, when there is one, has the last word."""
+        self._restore_review_channel(self.REVIEW_REASK_ORIGIN_DIRNAME)
+        self._restore_review_channel(self.REVIEW_CHANNEL_HOLD_DIRNAME)
+
+    def _restore_review_channel(self, dirname: str, *,
+                                keep: bool = False) -> None:
+        """Put the review findings files `_snapshot_review_channel(dirname)`
+        copied back -- a file that did not exist then is removed -- and drop
+        the snapshot unless `keep`. No snapshot on disk (or one whose
+        manifest was never written, which is dropped) changes nothing."""
+        hold = self.run.artifacts_dir / dirname
         manifest = hold / self.REVIEW_CHANNEL_HOLD_MANIFEST
         try:
             held = json.loads(manifest.read_text()).get("held") or []
@@ -17473,7 +17520,8 @@ class LoopSupervisor:
                     path.unlink(missing_ok=True)
         except OSError:
             return
-        shutil.rmtree(hold, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(hold, ignore_errors=True)
 
     def _record_review_probe_latest(self, attempt: str | None) -> None:
         """Persist `attempt` as the accepted review-probe attempt."""
@@ -17534,9 +17582,13 @@ class LoopSupervisor:
         elif reask:
             text += (
                 "- This directory starts as a copy of the probes saved for "
-                "your original reply. If your corrected `findings` list "
-                "moves a finding to another position, move its probe to "
-                "the matching `<n>/`; writing here is not workspace work.\n")
+                "your original reply, and the review findings files are put "
+                "back as your original reply wrote them before this reply "
+                "runs: nothing an earlier corrected reply wrote is kept. If "
+                "your corrected `findings` list moves a finding to another "
+                "position, rewrite `review-findings.json` and move its probe "
+                "to the matching `<n>/`; writing here is not workspace "
+                "work.\n")
         return text
 
     def _review_unjudged_at_budget_end(self, approach: int) -> tuple:

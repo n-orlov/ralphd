@@ -5089,7 +5089,8 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
   when `validationAttempts` is above zero, so a first or reopened verify carries none.
 - **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start, and each
-  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the original reply's probes, never a discarded re-ask's), gets a
+  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the original reply's probes, never a discarded re-ask's,
+  and with the original's findings files put back from `review-reask-origin/` before each re-ask and after an exhausted ladder), gets a
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
   one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A
   petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
