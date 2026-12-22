@@ -94,8 +94,10 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
             Write(
                 "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
-                " VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'sent')",
-                (assignment, run, job, node, row[0], view.catalogue_id, generation, payload, digest),
+                # the epoch is numbered as it is written: 1, since no assignment was found above
+                " VALUES (?, ?, ?, (SELECT COALESCE(MAX(epoch), 0) + 1 FROM assignments WHERE run_id = ?),"
+                " ?, ?, ?, ?, ?, ?, 'sent')",
+                (assignment, run, job, run, node, row[0], view.catalogue_id, generation, payload, digest),
             ),
             Write("DELETE FROM queue WHERE job_id = ?", (job,)),
         ]

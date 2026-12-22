@@ -882,7 +882,11 @@ stop and the link) and its hand-off to that queue happen under the ledger lock w
 **Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
 submission and after each welcome, in one ledger transition that creates the run, the assignment (epoch
 1, delivery `sent`) and takes the job off the queue. That commit is the point of no return; the
-`assignment` frame follows it, never the other way round. A job goes to the node it named, or to the
+`assignment` frame follows it, never the other way round. A controller killed before that commit leaves
+the job queued and nothing else, and its next start dispatches it at a welcome. One killed after it, the
+acceptance recorded or not, leaves that one assignment: the next welcome resends it, same id and payload,
+while the worker reports it `pending` or, still `sent`, lacks it, and the launcher's idempotent start
+keeps it to one engine. A job goes to the node it named, or to the
 first eligible node by name. It stays queued while that node has no welcomed link, while its run is held
 (`hold_admission`) or belongs to another job (`owner_check`), and while the stop stands. A run is
 dispatched once: a later assignment is a resume. Its owner, node and installation never change.

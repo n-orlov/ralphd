@@ -9,7 +9,9 @@ only notes what it is asked.
 
 from __future__ import annotations
 
+import functools
 import sqlite3
+import threading
 
 import pytest
 
@@ -18,8 +20,8 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import assignments, links
-from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Decision, Ledger
+from ralphd.dist.controller.controller import Controller, NodeLink
+from ralphd.dist.controller.ledger import Decision, Ledger, Write
 from ralphd.dist.controller.stop_holds import HoldCause, hold_writes
 from ralphd.dist.protocol import seam
 from ralphd.dist.store import catalogue as store
@@ -29,6 +31,8 @@ from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed.test_dist_ledger import Watched
+from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
@@ -93,17 +97,25 @@ class Restarted:
 
 
 @pytest.fixture
-def worker(tmp_path):
+def seeded(tmp_path):
+    """The seeded catalogue's path and node-a's restarted worker over its ledger."""
     path = tmp_path / "catalogue.db"
     path.touch()
     store.create_catalogue(path, manifests.CATALOGUE).close()
     conn = sqlite3.connect(path, isolation_level=None)
     manifests.seed_catalogue(conn)  # all accepted: the two the worker has no record of hold their runs
     conn.close()
-    conn = store.open_connection(path)
+    # as a controller start opens it: the ledger's lock, not the opening thread, serializes its use
+    conn = store.open_connection(path, connect=functools.partial(sqlite3.connect, check_same_thread=False))
     seam.reset_hits()
-    yield Restarted(tmp_path, Ledger(conn, die=pytest.fail))
+    yield path, Restarted(tmp_path, Ledger(conn, die=pytest.fail))
     conn.close()
+
+
+@pytest.fixture
+def worker(seeded):
+    path, one = seeded
+    yield one
     assert consistency.classify_with_consistency(path).ok
 
 
@@ -166,3 +178,63 @@ def test_guard_impostor_refused(worker, variant: str) -> None:
     assert (admission.outcome, admission.reason, taken) == ("refused", "identity_mismatch", None)
     assert worker.controller.links["node-a"].link == link and not genuine.cut
     assert seam.hits()["impostor_refused"] > 0
+
+
+@pytest.mark.parametrize("variant", ["dispatch_race"])
+def test_guard_ledger_atomic(seeded, monkeypatch, variant: str) -> None:
+    """J4: the welcome's dispatch runs while the submit's is between its check and its commit."""
+    path, worker = seeded
+    ledger, controller = worker.ledger, worker.controller
+    run = "run-4"  # queued, and nothing assigned
+    ledger.transition(
+        lambda view: Decision([
+            Write(
+                "INSERT INTO jobs VALUES ('job-4', ?, ?, 'node-a', ?, 1)", (manifests.PAYLOAD, manifests.SHA, run)
+            ),
+            Write("INSERT INTO queue (job_id, node) VALUES ('job-4', 'node-a')"),
+        ])
+    )
+    controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1)
+
+    checked, release = threading.Event(), threading.Event()
+    moved = threading.Event()  # the second one waits for the lock, or has committed
+    real = assignments._assign
+    order: list[str] = []
+
+    def held(view, eligible):
+        decision = real(view, eligible)
+        order.append(threading.current_thread().name)
+        if threading.current_thread().name == "submit":
+            checked.set()
+            assert release.wait(wait_bound())
+        return decision
+
+    monkeypatch.setattr(assignments, "_assign", held)
+    Watched(ledger).waiting.append(moved)
+    failed: list[BaseException] = []
+
+    def dispatch(ended: threading.Event) -> None:
+        try:
+            assignments.dispatch(controller, ledger)
+        except BaseException as exc:  # pytest.fail of the ledger's `die` too
+            failed.append(exc)
+        finally:
+            ended.set()
+
+    first = threading.Thread(target=dispatch, args=(checked,), name="submit")
+    second = threading.Thread(target=dispatch, args=(moved,), name="welcome")
+    first.start()
+    assert checked.wait(wait_bound())
+    second.start()
+    assert moved.wait(wait_bound())
+    release.set()
+    for thread in (first, second):
+        thread.join(wait_bound())
+        assert not thread.is_alive()
+
+    assert failed == [] and order == ["submit", "welcome"]
+    epochs = ledger.read(lambda view: view.rows("SELECT epoch FROM assignments WHERE run_id = ? ORDER BY epoch", (run,)))
+    assert epochs == [(1,)], "J4: a later epoch was issued with no verdict of its predecessor"
+    assert controller.links["node-a"].outbox.qsize() == 1
+    assert consistency.classify_with_consistency(path).ok
+    assert seam.hits()["ledger_atomic"] > 0
