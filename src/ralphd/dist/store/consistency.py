@@ -43,8 +43,8 @@ Relations (:data:`RELATIONS`):
 ``verdict_history_final``
     a verdict's committed history (count and cursor) equals its final.
 ``bindings``
-    a command binding is on an existing assignment of its own run and epoch, with canonical
-    arguments, and an answer is none or text.
+    a command binding is on an existing assignment of its own run and epoch, made after that was
+    issued, with canonical arguments, and an answer is none or text.
 ``pins``
     a run's node and installation are its assignments' (a run never moves), its pin is registered,
     and a job's requested node is the run's.
@@ -59,11 +59,11 @@ Relations (:data:`RELATIONS`):
 ``hold_cause``
     every hold names a hold cause and has evidence.
 ``held_run_frozen``
-    a hold blocks its run (P.13, P.9): no assignment of a held run is issued, and no verdict of it is
-    committed, at or after the generation of any of its holds.
+    a hold blocks its run (P.13, P.9): no assignment of a held run is issued, no command bound to it
+    and no verdict of it committed, at or after the generation of any of its holds.
 ``stopped_catalogue_frozen``
     the stop is terminal (P.13): from its generation on the ledger records evidence only, so no job,
-    run, node registration, assignment or verdict carries a generation at or above the stop's. Holds
+    run, node registration, assignment, command binding or verdict carries one at or above it. Holds
     are evidence and may still be raised, each with the ownerless, unpinned run row that a hold of an
     unknown run commits beside itself: such a run without a hold of its own generation is no evidence.
 
@@ -178,6 +178,7 @@ _TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
         "assignment_id": (_S, False, 0),
         "kind": (_S, False, 0),
         "arguments": (_S, False, 0),
+        "bound_generation": (_I, False, 1),
         "answer": (_S, True, 0),
     },
     "events": {"run_id": (_S, False, 0), "epoch": (_I, False, 1), "seq": (_I, False, 1), "content": (_S, False, 0)},
@@ -227,6 +228,7 @@ _GENERATIONS: Mapping[str, str] = {
     "runs": "created_generation",
     "nodes": "registered_generation",
     "assignments": "issue_generation",
+    "command_bindings": "bound_generation",
     "verdicts": "committed_generation",
     "holds": "generation",
     "stop": "generation",
@@ -619,6 +621,8 @@ def _check_bindings(data: Mapping[str, list[dict[str, Any]]], by_id: Mapping[str
         assignment = by_id.get(b["assignment_id"])
         if assignment is not None and (assignment["run_id"], assignment["epoch"]) != (b["run_id"], b["epoch"]):
             out.add("bindings", f"{ident} is not the run and epoch of assignment {b['assignment_id']}")
+        if assignment is not None and b["bound_generation"] <= assignment["issue_generation"]:
+            out.add("bindings", f"{ident} was bound before its assignment was issued")
         if not b["kind"]:
             out.add("bindings", f"{ident} has no kind")
         try:
@@ -649,7 +653,8 @@ def _check_frozen(data: Mapping[str, list[dict[str, Any]]], runs: Mapping[str, A
     for h in data["holds"]:
         if h["run_id"] not in held or h["generation"] < held[h["run_id"]]["generation"]:
             held[h["run_id"]] = h
-    for table, column in (("assignments", "issue_generation"), ("verdicts", "committed_generation")):
+    for table in ("assignments", "command_bindings", "verdicts"):
+        column = _GENERATIONS[table]
         for r in data[table]:
             h = held.get(r["run_id"])
             if h is not None and r[column] >= h["generation"]:

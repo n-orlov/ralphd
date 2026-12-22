@@ -444,7 +444,7 @@ def abort_bound(wire: Wire) -> None:
     """An abort bound to run-1's assignment, after which its launch authority is never sent again."""
     [assignment] = wire.rows("SELECT assignment_id FROM assignments")[0]
     wire.controlling.write(
-        "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', NULL)", (assignment,)
+        "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', 9, NULL)", (assignment,)
     )
 
 

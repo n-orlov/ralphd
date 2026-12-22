@@ -53,7 +53,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
-| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the `generation` as the frame is chosen |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the binding commit's `generation` |
 | `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
 | `accepted` | worker | yes | run, epoch, assignment |
 | `live` | worker | yes | run, epoch, assignment |
@@ -70,10 +70,9 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 
 Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
 acknowledged. Every frame a commit causes carries that commit's `generation` (`welcome`,
-`assignment` and `resend` the issue generation, `command` and `lookup` the catalogue's as the frame is
-chosen, which is no lower than the binding's commit, `evidence_ack` and `event_ack` the recording
-commit's). A command's `arguments` are the binding's canonical bytes as
-text and pass the same codec in the frame as in the store: a float form, a duplicate key, a
+`assignment` and `resend` the issue generation, `command` and `lookup` the binding commit's, however
+late they are sent, `evidence_ack` and `event_ack` the recording commit's). A command's `arguments`
+are the binding's canonical bytes as text and pass the same codec in the frame as in the store: a float form, a duplicate key, a
 non-finite number or bytes that are not their own canonical form fail the codec. A field a schema
 types as nullable (a tuple's `evidence`, the launcher's outcome, evidence and mark) decodes whatever
 its value, present but `null`, a number or an unknown word, and is judged by its own rule, never as
@@ -212,7 +211,8 @@ never repairs it. The start path's classification (below) runs before the first 
 
 One SQLite table per P.1 record: `catalogue_meta` (the one row holding the catalogue id chosen at
 `--init`, the schema version and the generation, +1 per commit), `runs`, `jobs`, `queue`, `nodes`,
-`assignments`, `command_bindings`, `events`, `event_cursors` (each (run, epoch)'s committed position),
+`assignments`, `command_bindings` (each with the generation of the commit that made it), `events`,
+`event_cursors` (each (run, epoch)'s committed position),
 `advertised_seqs` (the highest buffered seq a manifest listed per (run, epoch)), `completion_pending`,
 `verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
 installation), `run_summaries` and `node_disconnects` (the per-node disconnect history).
@@ -303,14 +303,14 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `completion_pending_tuple` | a `completion_pending` row holds a valid tuple of its own assignment (the codec's form rule), its columns equal the tuple, its final is not below the committed position, and a never-started tuple has no events |
 | `verdict_tuple` | the same for a verdict, equal to the assignment's pending tuple when both exist, committed after the assignment was issued |
 | `verdict_history_final` | a verdict's committed events and cursor both equal its final |
-| `bindings` | a command binding is on an existing assignment of its own run and epoch, has a kind and canonical arguments, and its answer is none or non-empty |
+| `bindings` | a command binding is on an existing assignment of its own run and epoch, was made after that was issued, has a kind and canonical arguments, and its answer is none or non-empty |
 | `pins` | a run's node and installation are set together, registered together, and are those of every assignment of the run and of its job's requested node (a run never moves) |
 | `registrations` | one name per identity; each assignment's node is registered with its installation and before the assignment was issued; each connection attempt and hold installation is registered |
 | `owners` | a run's owner is the job of every assignment of the run, that job names the run, and no second job names it |
 | `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
 | `hold_cause` | every hold has evidence and a hold cause |
-| `held_run_frozen` | no assignment of a held run is issued, and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
-| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
+| `held_run_frozen` | no assignment of a held run is issued, no command bound to it and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
+| `stopped_catalogue_frozen` | no job, run, node registration, assignment, command binding or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
 
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
@@ -1142,7 +1142,8 @@ the stop, under the run's hold and, for a command that is no abort, while the ru
 and welcomed (`command_refused_offline`): nothing is bound.
 
 The frame is chosen as it is sent, under the ledger lock (`command_state_at_send`), and goes to the
-binding's installation alone:
+binding's installation alone. Either type carries the generation of the commit that made the binding,
+whatever has been committed since:
 
 | Binding | Run | Sent |
 |---|---|---|

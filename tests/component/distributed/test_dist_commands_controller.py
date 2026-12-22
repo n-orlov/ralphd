@@ -66,6 +66,10 @@ class Commanding:
 
     async def connect(self, node: str = "node-a", entries=None, **header) -> list[tuple]:
         """A new link of `node`: hello, welcome and what the controller queues after it, returned."""
+        await self.relink(node, entries, **header)
+        return self.sent(node)
+
+    async def relink(self, node: str = "node-a", entries=None, **header) -> None:
         self.attempt += 1
         if entries is None:
             entries = [manifests.assignment_entry(n) for n in (1, 2, 3)] if node == "node-a" else []
@@ -77,7 +81,6 @@ class Commanding:
         assert admission.outcome == "admitted", admission
         await links.admit(self.controller, self.ledger, admission, link, connection)
         self.numbered[node] = 0
-        return self.sent(node)
 
     def disconnect(self, node: str = "node-a") -> None:
         links.end_link(self.controller, self.ledger, node, self.controller.links[node].link, "closed")
@@ -197,7 +200,7 @@ async def test_a_new_command_is_bound_to_the_current_assignment_and_sent(command
         "command": "c-1", "run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note",
         "arguments": '{"a":"x","b":[1,2]}',
     }
-    assert frame["generation"] == commanding.generation()  # the binding's commit, nothing since
+    assert frame["generation"] == commanding.generation()  # the binding's commit, the last one
     assert consistency.classify_with_consistency(commanding.path).ok
     assert not task.done()
     assert commanding.result(result={"count": 1})
@@ -382,6 +385,29 @@ async def test_each_welcome_delivers_the_unanswered_bindings_of_its_installation
     assert await commanding.connect("node-b") == []
     # in the order they were bound, the answered one left out
     assert await commanding.connect() == [("command", "c-2"), ("command", "c-1")]
+
+
+@pytest.mark.parametrize(
+    ("entry", "sent"),
+    [(manifests.assignment_entry, "command"), (manifests.finished_entry, "lookup")],
+    ids=["command", "lookup"],
+)
+async def test_a_binding_sent_again_carries_the_generation_of_its_own_commit(commanding, entry, sent) -> None:
+    await commanding.connect()
+    await commanding.asking("c-1")
+    bound = commanding.generation()
+    await commanding.asking("c-2", run="run-2")
+    first = commanding.taken()
+    assert [(frame["command"], frame["generation"]) for frame in first] == [("c-1", bound), ("c-2", bound + 1)]
+
+    commanding.disconnect()  # a commit of its own, as the hello after it is
+    await commanding.relink(entries=[entry(1), *map(manifests.assignment_entry, (2, 3))])
+
+    assert commanding.generation() > bound + 2
+    again = commanding.taken()
+    assert [(frame.type, frame["command"], frame["generation"]) for frame in again] == [
+        (sent, "c-1", bound), ("command", "c-2", bound + 1)
+    ]
 
 
 async def test_a_command_follows_the_resend_of_its_assignment(commanding) -> None:

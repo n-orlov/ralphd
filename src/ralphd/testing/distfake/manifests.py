@@ -39,7 +39,7 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), de
             (f"a-{n}", f"run-{n}", f"job-{n}", CATALOGUE, PAYLOAD, SHA, delivery),
         )
     for command in bindings:
-        conn.execute("INSERT INTO command_bindings VALUES (?, 'run-1', 1, 'a-1', 'note', '{}', NULL)", (command,))
+        conn.execute("INSERT INTO command_bindings VALUES (?, 'run-1', 1, 'a-1', 'note', '{}', 3, NULL)", (command,))
     conn.execute("UPDATE catalogue_meta SET generation = 5")
 
 

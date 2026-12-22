@@ -12,8 +12,8 @@ number from 1 in the order of the sender's durable changes. Link acks, event ack
 queries and heartbeats carry no number and are never acknowledged.
 
 Generation. Every frame a ledger commit causes carries that commit's `generation` (P.3): `welcome`,
-`assignment` and `resend` (the issue generation), `command` and `lookup` (the catalogue's as the frame
-is chosen, no lower than the binding commit's), the `evidence_ack` and the `event_ack`.
+`assignment` and `resend` (the issue generation), `command` and `lookup` (the binding commit's, however
+late they are sent), the `evidence_ack` and the `event_ack`.
 
 Arguments. A `command` or `lookup` carries the binding's canonical argument bytes as text, decoded
 through `codec.decode_arguments`: a float form, a duplicate key, a non-finite number or bytes that
@@ -194,7 +194,7 @@ _COMMAND_FIELDS: dict[str, Field] = {
     "assignment": STR,
     "kind": STR,
     "arguments": ARGUMENTS,  # the binding's canonical argument bytes, as text
-    "generation": POS,  # as the frame is chosen: at least the binding's commit
+    "generation": POS,  # the binding commit's
 }
 _RUN_EPOCH_ASSIGNMENT: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR}
 

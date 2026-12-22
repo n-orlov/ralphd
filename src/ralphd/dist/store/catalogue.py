@@ -209,6 +209,7 @@ _SCHEMA_V1: tuple[str, ...] = (
         assignment_id TEXT NOT NULL REFERENCES assignments (assignment_id),
         kind TEXT NOT NULL,
         arguments TEXT NOT NULL,
+        bound_generation INTEGER NOT NULL CHECK (bound_generation >= 1),
         answer TEXT
     ) STRICT""",
     """CREATE TABLE events (

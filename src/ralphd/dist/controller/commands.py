@@ -11,9 +11,9 @@ and, for a command that is no abort, while its node has no welcomed link
 What a binding's installation is sent is chosen as it is sent, under the ledger lock
 [``command_state_at_send``]: nothing when it is answered, or its run is held, or the stop stands;
 ``command`` while its assignment has authority (the run's latest epoch, no verdict); ``lookup`` once
-that has ended. `hand_out` sends a binding when it is made and, for every unanswered one of an
-installation (`deliveries`), at each welcome of it. A frame is retransmitted only while it would
-still be chosen.
+that has ended. Either carries the generation of the binding's own commit, however late it is sent.
+`hand_out` sends a binding when it is made and, for every unanswered one of an installation
+(`deliveries`), at each welcome of it. A frame is retransmitted only while it would still be chosen.
 
 A request waits for its binding's answer for the controller's request timeout (`answered`), and
 `wake` releases those whose answer a transition has committed.
@@ -42,14 +42,16 @@ MAX_COMMAND_BYTES = 256 * 1024
 
 
 def binding(view: View, command: str) -> dict[str, Any] | None:
-    """The binding of a command id with its answer record, ``None`` when the id is unbound."""
+    """The binding of a command id, with the generation of its commit and its answer record; ``None``
+    when the id is unbound."""
     row = view.one(
-        "SELECT run_id, epoch, assignment_id, kind, arguments, answer FROM command_bindings WHERE command_id = ?",
+        "SELECT run_id, epoch, assignment_id, kind, arguments, bound_generation, answer"
+        " FROM command_bindings WHERE command_id = ?",
         (command,),
     )
     if row is None:
         return None
-    return dict(zip((*equality.BINDING_FIELDS, "answer"), row, strict=True))
+    return dict(zip((*equality.BINDING_FIELDS, "generation", "answer"), row, strict=True))
 
 
 # ---- binding ------------------------------------------------------------------------------------
@@ -81,8 +83,9 @@ def _bind(view: View, controller: Controller, command: str, run: str, kind: str,
         [
             Write(
                 "INSERT OR REPLACE INTO command_bindings"
-                " (command_id, run_id, epoch, assignment_id, kind, arguments, answer) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                (command, run, epoch, assignment, kind, arguments),
+                " (command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (command, run, epoch, assignment, kind, arguments, view.next_generation),
             )
         ],
         [command],
@@ -158,7 +161,7 @@ def hand_out(controller: Controller, ledger: Ledger, command: str) -> None:
             link,
             frame_type,
             partial(_still, node=node, command=command, frame_type=frame_type),
-            {"command": command, **fields, "generation": view.generation},
+            {"command": command, **fields, "generation": bound["generation"]},
         )
 
     ledger.read(queue)

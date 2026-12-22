@@ -280,7 +280,7 @@ async def test_a_welcome_reissues_what_may_be_lost(controlling) -> None:
 
 
 ENDED = "INSERT INTO verdicts VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)"
-ABORT = "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', NULL)"
+ABORT = "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', 9, NULL)"
 
 
 @pytest.mark.parametrize(

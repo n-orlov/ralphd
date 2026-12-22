@@ -112,14 +112,14 @@ def world(tmp_path):
     conn = sqlite3.connect(path, isolation_level=None)
     manifests.seed_catalogue(conn, bindings=("c-1",), delivery="sent")
     for n in (2, 3):
-        conn.execute("INSERT INTO command_bindings VALUES (?, ?, 1, ?, 'note', '{}', NULL)", (f"c-{n}", f"run-{n}", f"a-{n}"))
+        conn.execute("INSERT INTO command_bindings VALUES (?, ?, 1, ?, 'note', '{}', 3, NULL)", (f"c-{n}", f"run-{n}", f"a-{n}"))
     conn.execute("INSERT INTO jobs VALUES ('job-4', ?, ?, 'node-b', 'run-4', 1)", (manifests.PAYLOAD, manifests.SHA))
     conn.execute("INSERT INTO runs VALUES ('run-4', 'job-4', 'node-b', 'inst-b', 1)")
     conn.execute(
         "INSERT INTO assignments VALUES ('a-4', 'run-4', 'job-4', 1, 'node-b', 'inst-b', ?, 2, ?, ?, 'sent')",
         (manifests.CATALOGUE, manifests.PAYLOAD, manifests.SHA),
     )
-    conn.execute("INSERT INTO command_bindings VALUES ('c-4', 'run-4', 1, 'a-4', 'note', '{}', NULL)")
+    conn.execute("INSERT INTO command_bindings VALUES ('c-4', 'run-4', 1, 'a-4', 'note', '{}', 3, NULL)")
     conn.close()
     one = World(path)
     yield one
