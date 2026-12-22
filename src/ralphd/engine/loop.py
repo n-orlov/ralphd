@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -124,6 +126,54 @@ from .state import (
 )
 
 log = logging.getLogger("ralphd.loop")
+
+
+class _ReviewWriterWindow:
+    """PRD v0.43 A.2.1: the span of one review runner start (or one contract
+    re-ask of a finding-producing review) whose findings-file writes the
+    engine may credit to it. `foreign` turns true when any other writer of
+    the review findings channel -- another review runner start, a contract
+    re-ask, a contract ladder's thread -- was alive when the window opened or
+    started while it was open (`LoopSupervisor._review_channel_writer`): the
+    files that changed in the window may then be that writer's, so they are
+    nobody's verified findings. `own` holds the tokens of the window's own
+    writers; `exclude` those of a writer that is the window's own caller (a
+    re-ask's ladder thread)."""
+
+    def __init__(self, live: set, exclude: frozenset = frozenset()):
+        self.own: set[int] = set()
+        self.exclude = exclude
+        self.foreign = bool(live - exclude)
+
+
+class _ReviewWriterRegistry:
+    """PRD v0.43 A.2.1: the live writers of one run directory's review
+    findings files, by token, and the open `_ReviewWriterWindow`s watching
+    them. One per run directory per process (`_review_writer_registry`), so
+    a supervisor started afresh over the same run directory still sees a
+    writer an earlier one left running."""
+
+    def __init__(self) -> None:
+        self.writers: set[int] = set()
+        self.windows: set[_ReviewWriterWindow] = set()
+
+
+_REVIEW_WRITER_REGISTRIES: dict[str, _ReviewWriterRegistry] = {}
+_REVIEW_WRITER_SEQ = itertools.count(1)
+
+
+def _review_writer_registry(run_root) -> _ReviewWriterRegistry:
+    key = os.path.realpath(run_root)
+    registry = _REVIEW_WRITER_REGISTRIES.get(key)
+    if registry is None:
+        registry = _REVIEW_WRITER_REGISTRIES[key] = _ReviewWriterRegistry()
+    return registry
+
+
+# The re-ask window (`_ReviewWriterWindow`) the current task's contract
+# re-ask runner start belongs to (`_review_contract_ladder_core`).
+_REVIEW_REASK_WINDOW: contextvars.ContextVar = contextvars.ContextVar(
+    "ralphd_review_reask_window", default=None)
 
 
 class _SpendCapSpent(BaseException):
@@ -691,6 +741,10 @@ class LoopSupervisor:
         # (`_settle_review_dispatch_channel`; None outside one).
         self._review_channel_at_start: dict | str | None = None
         self._review_dispatch_supplied: dict[str, bytes] | str | None = None
+        # PRD v0.43 A.2.1: the window (`_ReviewWriterWindow`) of the latest
+        # finding-producing review runner start, closed when its dispatch is
+        # settled (`_settle_review_dispatch_channel`).
+        self._review_dispatch_window: _ReviewWriterWindow | None = None
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -4337,6 +4391,10 @@ class LoopSupervisor:
                 {} if legacy and not isinstance(fingerprint, str)
                 else fingerprint)
             self._review_dispatch_supplied = None
+            # ... and which other writers of the findings files were alive
+            # while it ran (`_ReviewWriterWindow`).
+            self._close_review_window(self._review_dispatch_window)
+            self._review_dispatch_window = self._open_review_window()
         elif phase == "review":
             self._review_probe_last = None
         prompt = self.build_prompt(phase, extra, prompt_name=prompt_name)
@@ -4464,14 +4522,21 @@ class LoopSupervisor:
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
             extension_kw.update(self._billing_basis_kw(bundle.harness, model))
+            # PRD v0.43 A.2.1: a review runner start is a writer of the
+            # review findings files while it runs (`_review_channel_writer`).
+            writer = (self._review_channel_writer(
+                          self._review_dispatch_window
+                          if self._review_probe_dispatch else None)
+                      if phase == "review" else contextlib.nullcontext())
             async with self._condition_polls_beside():
-                result = await runner.run(
-                    prompt, itdir / "output.jsonl", model=model,
-                    thinking=bundle.thinking, effort=bundle.effort,
-                    timeout_s=timeout,
-                    extra_env=current_env(),
-                    startup_timeout_s=startup_timeout_s,
-                    **extension_kw)
+                with writer:
+                    result = await runner.run(
+                        prompt, itdir / "output.jsonl", model=model,
+                        thinking=bundle.thinking, effort=bundle.effort,
+                        timeout_s=timeout,
+                        extra_env=current_env(),
+                        startup_timeout_s=startup_timeout_s,
+                        **extension_kw)
         except BaseException as exc:
             # THE CONTAINMENT BOUNDARY for an iteration (task 011, #28).
             #
@@ -11558,12 +11623,17 @@ class LoopSupervisor:
         if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
         kw.update(self._billing_basis_kw(harness, model))
+        # PRD v0.43 A.2.1: a review-hat side call (a contract re-ask) is a
+        # writer of the review findings files while it runs.
+        writer = (self._review_channel_writer(_REVIEW_REASK_WINDOW.get())
+                  if model_hat == "review" else contextlib.nullcontext())
         async with self._condition_polls_beside():
-            result = await runner.run(
-                prompt, transcript, model=model,
-                timeout_s=(self.cfg.router_timeout_s if timeout_s is None
-                           else timeout_s),
-                extra_env=current_env(), **kw)
+            with writer:
+                result = await runner.run(
+                    prompt, transcript, model=model,
+                    timeout_s=(self.cfg.router_timeout_s if timeout_s is None
+                               else timeout_s),
+                    extra_env=current_env(), **kw)
         if result.usage:
             self._stamp_billing(result.usage, harness, model)
             self._accumulate_usage(result.usage, phase=usage_phase, model=model)
@@ -16674,6 +16744,11 @@ class LoopSupervisor:
                 and not self._review_interrupted(out)):
             accepted = self._review_ladder_accepted
             if accepted is None:
+                # The engine acts on the original reply as it stands: its
+                # findings are the files its dispatch itself supplied
+                # (`_settle_review_dispatch_channel`), never the sidecar.
+                accepted = self._review_dispatch_supplied
+            if accepted is None:
                 self._record_accepted_review_findings()
             elif isinstance(accepted, str):
                 self._record_accepted_review_findings(unavailable=accepted)
@@ -17066,45 +17141,115 @@ class LoopSupervisor:
             return self._review_probe_dir_context(
                 attempt, reask=True, petition_only=origin[1])
 
+        # PRD v0.43 A.2.1: the ladder's thread is a writer of the findings
+        # files (it puts the origin back before each re-ask) until it has
+        # returned, and each re-ask runs in a window of its own
+        # (`_ReviewWriterWindow`) that stays open until the thread is done,
+        # so its files are credited to it only when no other writer of the
+        # channel -- a cancelled dispatch's runner still unwinding, say --
+        # was alive meanwhile. A ladder cut short by a cancel starts no
+        # further re-ask and puts nothing back after it has unwound.
+        ladder_writer = self._review_channel_writer()
+        ladder_token = ladder_writer.__enter__()
+        ladder_done = [False]
+        ladder_lock = threading.Lock()
+        cancelled = [False]
+        ladder_started = [False]
+        reask_window: list[_ReviewWriterWindow | None] = [None]
+
+        def end_ladder_writer() -> None:
+            if not ladder_done[0]:
+                ladder_done[0] = True
+                ladder_writer.__exit__(None, None, None)
+
+        async def reask(prior_errors: list[str]) -> tuple[str, dict]:
+            if cancelled[0]:
+                raise asyncio.CancelledError
+            self._close_review_window(reask_window[0])
+            window = self._open_review_window(
+                exclude=frozenset({ladder_token}))
+            reask_window[0] = window
+            _REVIEW_REASK_WINDOW.set(window)
+            last_restore_ok[0] = self._put_back_review_channel(origin_bytes)
+            return await self._ask_contract_fix(
+                "review", prior_errors, final_text=result.final_text,
+                prompt_suffix=reask_probe_section)
+
         def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
+            if cancelled[0]:
+                raise asyncio.CancelledError
             probes["answering"] = origin[0] if origin else None
             answered_by_reask[0] = attempt > 0
             if attempt == 0:
                 replies.append(result.final_text or "")
                 return first_attempt_text
-            last_restore_ok[0] = self._put_back_review_channel(origin_bytes)
             raw, _usage = asyncio.run_coroutine_threadsafe(
-                self._ask_contract_fix("review", prior_errors or [],
-                                       final_text=result.final_text,
-                                       prompt_suffix=reask_probe_section),
-                event_loop).result()
+                reask(prior_errors or []), event_loop).result()
             replies.append(raw or "")
             return last_nonblank_line(raw)
 
+        def run_ladder():
+            with ladder_lock:
+                ladder_started[0] = not cancelled[0]
+            try:
+                if not ladder_started[0]:
+                    raise asyncio.CancelledError
+                return contract_enforcement.enforce_contract(
+                    "review", respond,
+                    max_retries=self.cfg.contract_retry_max,
+                    state=self.run,
+                    extra_validate=extra_validate,
+                    schema=(transitions.MIDRUN_REVIEW_SCHEMA if mid_run
+                            else None),
+                )
+            finally:
+                try:
+                    event_loop.call_soon_threadsafe(end_ladder_writer)
+                except RuntimeError:
+                    # The event loop is closed: nothing else runs on it.
+                    end_ladder_writer()
+
         try:
-            enforcement = await asyncio.to_thread(
-                contract_enforcement.enforce_contract,
-                "review", respond,
-                max_retries=self.cfg.contract_retry_max,
-                state=self.run,
-                extra_validate=extra_validate,
-                schema=transitions.MIDRUN_REVIEW_SCHEMA if mid_run else None,
-            )
+            enforcement = await asyncio.to_thread(run_ladder)
         except BaseException:
+            # Cut short (a cancel): the thread starts no further re-ask. A
+            # re-ask already running ends on its own, and until it -- and
+            # the thread awaiting it -- has, it stays a live writer of the
+            # findings files, so no dispatch running meanwhile is credited
+            # with what it writes.
+            with ladder_lock:
+                cancelled[0] = True
+                never_started = not ladder_started[0]
+            if never_started:
+                end_ladder_writer()
+            self._close_review_window(reask_window[0])
             self._end_review_reask_origin(origin_bytes, origin_channel)
             raise
+        end_ladder_writer()
+        reask_shared = self._close_review_window(reask_window[0])
         if enforcement.ok and answered_by_reask[0]:
             # A repaired ladder acts on the answering re-ask's reply, which
             # started from the original's files and wrote over them as it
             # chose: keep them -- unless they could not be put back (and
             # read back) before it ran, when what the sidecar holds may be
-            # a discarded reply's.
+            # a discarded reply's, or another writer of the files was alive
+            # while it ran, when they may be that writer's.
             shutil.rmtree(self.run.artifacts_dir / origin_channel,
                           ignore_errors=True)
-            self._review_ladder_accepted = (
-                None if last_restore_ok[0] else
+            accepted: dict[str, bytes] | str = (
                 "the review findings files could not be put back before the "
-                "re-ask whose reply was accepted ran")
+                "re-ask whose reply was accepted ran"
+                if not last_restore_ok[0] else
+                "another writer of the review findings files was alive "
+                "while the re-ask whose reply was accepted ran"
+                if reask_shared else {})
+            if not isinstance(accepted, str):
+                try:
+                    accepted = self._read_review_channel_bytes()
+                except OSError as exc:
+                    accepted = ("the review findings files could not be read: "
+                                f"{exc}")
+            self._review_ladder_accepted = accepted
         else:
             self._end_review_reask_origin(origin_bytes, origin_channel)
             self._review_ladder_accepted = origin_bytes
@@ -17708,6 +17853,45 @@ class LoopSupervisor:
                 continue
         return out
 
+    def _open_review_window(
+            self, exclude: frozenset = frozenset()) -> _ReviewWriterWindow:
+        """PRD v0.43 A.2.1: start watching the review findings channel's
+        writers for one runner start or re-ask (`_ReviewWriterWindow`)."""
+        registry = _review_writer_registry(self.run.root)
+        window = _ReviewWriterWindow(registry.writers, exclude)
+        registry.windows.add(window)
+        return window
+
+    def _close_review_window(self, window: _ReviewWriterWindow | None) -> bool:
+        """Stop watching `window`; whether a writer other than its own was
+        alive at any moment while it was open (True for no window)."""
+        if window is None:
+            return True
+        registry = _review_writer_registry(self.run.root)
+        registry.windows.discard(window)
+        return window.foreign or bool(
+            registry.writers - window.own - window.exclude)
+
+    @contextlib.contextmanager
+    def _review_channel_writer(self, window: _ReviewWriterWindow | None = None):
+        """PRD v0.43 A.2.1: one writer of the review findings channel is
+        alive for the body -- a review runner start, a contract re-ask, or a
+        contract ladder's thread (`window` names the window it belongs to).
+        Every other open window is marked foreign: a file that changes while
+        this writer runs may be this writer's. Yields the writer's token."""
+        registry = _review_writer_registry(self.run.root)
+        token = next(_REVIEW_WRITER_SEQ)
+        if window is not None:
+            window.own.add(token)
+        for other in registry.windows:
+            if token not in other.own:
+                other.foreign = True
+        registry.writers.add(token)
+        try:
+            yield token
+        finally:
+            registry.writers.discard(token)
+
     def _review_channel_fingerprint(self) -> dict | str:
         """PRD v0.43 A.2.1: the review findings files as they stand, as
         `{name: (identity, bytes)}` -- identity being the device, inode,
@@ -17751,15 +17935,26 @@ class LoopSupervisor:
         wrote while unwinding, a killed process), so it is removed from the
         sidecar and is never recorded as the accepted findings. A dispatch
         that wrote none has supplied no findings, and no finding-derived cure
-        follows from it. When the files cannot be read, before or after, the
-        engine holds no verified findings for it: none are accepted."""
+        follows from it. When the files cannot be read, before or after, or
+        another writer of them was alive at any moment while that start ran
+        (`_ReviewWriterWindow`: a cancelled petition re-ask's runner still
+        running, say), the engine holds no verified findings for it: none
+        are accepted."""
         before = self._review_channel_at_start
         after = self._review_channel_fingerprint()
-        if isinstance(before, str) or before is None or isinstance(after, str):
+        window, self._review_dispatch_window = (
+            self._review_dispatch_window, None)
+        shared = self._close_review_window(window)
+        if (isinstance(before, str) or before is None or isinstance(after, str)
+                or shared):
             reason = (after if isinstance(after, str) else
                       before if isinstance(before, str) else
                       "the review findings files were not read when the "
-                      "accepted dispatch started")
+                      "accepted dispatch started" if before is None else
+                      "another writer of the review findings files (a "
+                      "cancelled or still-running review runner or contract "
+                      "re-ask) was alive while the accepted dispatch ran, so "
+                      "the files it changed are not known to be its own")
             self._review_dispatch_supplied = reason
             self._record_accepted_review_findings(unavailable=reason)
             return

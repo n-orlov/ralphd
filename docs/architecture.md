@@ -5100,7 +5100,11 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   of the bytes, into `review-accepted/` when a finding-producing review's reply is settled -- only
   the files that dispatch's own last runner start wrote (`_settle_review_dispatch_channel` compares
   each file's bytes and identity with `_review_channel_fingerprint`'s, taken as the start began, and
-  removes a file left untouched, so a rejection that writes no findings supplies none) -- and
+  removes a file left untouched, so a rejection that writes no findings supplies none; and it records
+  none at all when another writer of the files -- a review runner start, a contract re-ask, a contract
+  ladder's thread, tracked per run directory by `_review_channel_writer` -- was alive while the start
+  ran, `_ReviewWriterWindow`; a cancelled petition re-ask's runner keeps running, so this is what keeps
+  its late draft out) -- and
   `_review_findings(accepted=True)` reads only bytes matching that digest (the copy, else the unchanged live file) for the cure pass,
   curability, the phase ladder, the phase record and the mid-plan cure; with none it derives no cure. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only

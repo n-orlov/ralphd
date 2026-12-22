@@ -20,12 +20,13 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import findings, petitions, state
+from ralphd.engine import findings, loop as engine_loop, petitions, state
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.component.judges.test_phase_gate_cure import (
     _seeded_sup, _two_findings)
 from tests.conftest import supervisor_factory
+from tests.event_wait import wait_for_event_async
 
 _supervisor = supervisor_factory(
     run_id="review-probes", cfg_defaults=False, status={"state": "running"},
@@ -2415,3 +2416,253 @@ def test_after_a_phase_review_cleared_the_findings_an_interrupted_draft_supplies
     assert len(calls) == 2
     assert _cures(sup) == []
     assert "draft after a clear" not in json.dumps(sup.run.read_tasks())
+
+
+# -- no dispatch is credited with what another live writer may have written ---
+# PRD v0.43 A.2.1 (operator steer 009): a cancelled petition re-ask's runner
+# is not stopped by the cancel -- it is scheduled on its own -- and may write
+# the shared findings files while the next ordinary review runs. While any
+# other writer of those files (a review runner start, a contract re-ask, a
+# contract ladder's thread) is alive, what changes in them is not known to be
+# the accepted dispatch's own, so it supplies no finding-derived cure.
+
+def _still_running_reask(write, *, reply=None):
+    """A fake hat that answers a petition dispatch in prose, then -- in its
+    contract re-ask -- keeps running after the engine cancels the episode,
+    calls `write(sup, prompt)` once the next ordinary review has started,
+    and returns `reply` (a valid adjudication when not given). `events`
+    carries `reask_started`, `ordinary_started` and `reask_done`."""
+    events: dict = {}
+    reasks: list[Path] = []
+
+    async def adjudication(sup, prompt, obligation):
+        if REASK in prompt:
+            reasks.append(_probe_dir(prompt))
+            events["reask_started"].set()
+            await events["ordinary_started"].wait()
+            write(sup, prompt)
+            events["reask_done"].set()
+            return _result(reply if reply is not None
+                           else json.dumps({"verdict": "adjudicated"}))
+        return _result("I confirm the petition, in prose only")
+
+    return adjudication, events, reasks
+
+
+async def _cancel_the_running_episode(sup, events):
+    for name in ("reask_started", "ordinary_started", "reask_done"):
+        events[name] = asyncio.Event()
+    episode = asyncio.ensure_future(
+        sup._maybe_run_midrun_adjudication_episode())
+    await asyncio.wait_for(events["reask_started"].wait(), 10)
+    episode.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await episode
+
+
+async def _fresh_started_here(tmp_path, monkeypatch):
+    """`_fresh_started`, on the event loop already running -- the one the
+    earlier supervisor's still-running runner lives on."""
+    from tests.conftest import make_supervisor
+    fresh = make_supervisor(
+        tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
+        run_root="run", workspace="workspace", status={"state": "running"},
+        max_approaches=3, iterations=10)
+
+    def resume_point():
+        raise _StopAtResume
+
+    monkeypatch.setattr(fresh, "_resume_point", resume_point)
+    try:
+        await fresh._run_job_core()
+    except _StopAtResume:
+        pass
+    return fresh
+
+
+def _late_draft(sup, prompt):
+    findings.write_findings_json(sup.run.findings_json_file, [
+        _finding("blocking", "late petition draft")])
+    _drop(_probe_dir(prompt), 1, "late_draft_probe.py")
+
+
+def _no_finding_cures(sup) -> list[str]:
+    return [t["title"] for t in _cures(sup) if not t.get("remedyFor")]
+
+
+async def _the_cancelled_ladder_returned(sup, reasks):
+    """Wait until the cancelled petition ladder's thread has returned (no
+    writer of the run's findings files is left alive), or -- an engine that
+    lets that ladder carry on -- until it has started a second re-ask."""
+    registry = getattr(engine_loop, "_review_writer_registry", None)
+
+    def returned():
+        if len(reasks) >= 2:
+            return True
+        if registry is None:
+            return None
+        return None if registry(sup.run.root).writers else True
+
+    await wait_for_event_async(
+        returned, what="the cancelled petition ladder's thread returned")
+
+
+@pytest.mark.parametrize("restart", [False, True],
+                         ids=["in-process", "restart"])
+def test_a_still_running_cancelled_petition_reask_cannot_supply_findings_to_the_next_rejection(
+        tmp_path, monkeypatch, restart):
+    """Verify's case at ca4509bf3: the episode is cancelled while its re-ask
+    runs; that runner writes a draft after the next ordinary review started
+    (on a supervisor started afresh over the run directory, in the restart
+    case), and that review rejects without writing findings. The draft is
+    not this dispatch's: no finding-derived cure, no draft probe listed."""
+    adjudication, events, reasks = _still_running_reask(_late_draft)
+    sup, accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    starts: list[Path] = []
+
+    async def ordinary(prompt, transcript, **kw):
+        starts.append(_probe_dir(prompt))
+        events["ordinary_started"].set()
+        await events["reask_done"].wait()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    async def drive():
+        await _cancel_the_running_episode(sup, events)
+        judge = (await _fresh_started_here(tmp_path, monkeypatch)
+                 if restart else sup)
+        judge._approach = 1
+        judge.runner.run = ordinary  # type: ignore[method-assign]
+        await judge._step_review()
+        return judge
+
+    judge = _bounded(drive())
+    (reask,) = reasks
+    (start,) = starts
+    assert (reask / "1" / "late_draft_probe.py").is_file()
+    assert len({accepted_dir, reask, start}) == 3
+    assert _no_finding_cures(judge) == []
+    dumped = json.dumps(judge.run.read_tasks())
+    assert "late petition draft" not in dumped
+    assert "late_draft_probe" not in dumped
+    assert judge._review_findings(accepted=True) is None
+
+
+def test_a_rejection_that_writes_findings_beside_a_still_running_reask_derives_no_cure(
+        tmp_path):
+    """The same rule when the ordinary review does write findings: the
+    still-running re-ask writes its draft after them, while that review runs.
+    Which writer's bytes the files hold is not known, so neither list is the
+    accepted dispatch's verified findings and no finding-derived cure is
+    built from either."""
+    adjudication, events, _reasks = _still_running_reask(_late_draft)
+    sup, _accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+
+    async def ordinary(prompt, transcript, **kw):
+        findings.write_findings_json(sup.run.findings_json_file, [
+            _finding("blocking", "ordinary blocker")])
+        _drop(_probe_dir(prompt), 1, "ordinary_probe.py")
+        events["ordinary_started"].set()
+        await events["reask_done"].wait()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    async def drive():
+        await _cancel_the_running_episode(sup, events)
+        sup._approach = 1
+        sup.runner.run = ordinary  # type: ignore[method-assign]
+        await sup._step_review()
+
+    _bounded(drive())
+    assert _no_finding_cures(sup) == []
+    assert "late petition draft" not in json.dumps(sup.run.read_tasks())
+    assert sup._review_findings(accepted=True) is None
+
+
+def test_a_still_running_reask_cannot_supply_findings_to_a_repaired_contract_reask(
+        tmp_path):
+    """The same rule one step later: the ordinary review replies in prose
+    and writes nothing; while its own contract re-ask runs, the cancelled
+    petition re-ask writes its draft; the contract re-ask answers a valid
+    rejection without writing findings. The repaired ladder's files are not
+    known to be its re-ask's, so no finding-derived cure is built."""
+    adjudication, events, _reasks = _still_running_reask(_late_draft)
+    sup, _accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    calls: list[str] = []
+
+    async def ordinary(prompt, transcript, **kw):
+        if REASK in prompt:
+            calls.append("reask")
+            events["ordinary_started"].set()
+            await events["reask_done"].wait()
+            return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+        calls.append("dispatch")
+        return _result("I reject this approach, in prose only")
+
+    async def drive():
+        await _cancel_the_running_episode(sup, events)
+        sup._approach = 1
+        sup.runner.run = ordinary  # type: ignore[method-assign]
+        await sup._step_review()
+
+    _bounded(drive())
+    assert calls == ["dispatch", "reask"]
+    assert _no_finding_cures(sup) == []
+    assert "late petition draft" not in json.dumps(sup.run.read_tasks())
+
+
+def test_a_cancelled_petition_ladder_starts_no_further_reask(tmp_path):
+    """A ladder cut short by a cancel starts no further re-ask, so nothing
+    it puts back or dispatches later can land in another dispatch's files:
+    the still-running re-ask returns another invalid reply after the next
+    ordinary review has begun, and no second petition re-ask follows."""
+    adjudication, events, reasks = _still_running_reask(
+        lambda sup, prompt: None, reply="still prose, no contract payload")
+    sup, _accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+
+    async def ordinary(prompt, transcript, **kw):
+        events["ordinary_started"].set()
+        await events["reask_done"].wait()
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    async def drive():
+        await _cancel_the_running_episode(sup, events)
+        sup._approach = 1
+        sup.runner.run = ordinary  # type: ignore[method-assign]
+        await sup._step_review()
+        await _the_cancelled_ladder_returned(sup, reasks)
+
+    _bounded(drive())
+    assert len(reasks) == 1
+    assert _no_finding_cures(sup) == []
+
+
+def test_once_the_cancelled_reask_has_ended_the_next_review_is_credited_again(
+        tmp_path):
+    """The rule never outlives the writer: after the still-running re-ask
+    has written its draft and returned, the next ordinary review writes its
+    own blocker and probe, and the cure is built from exactly those, with
+    the draft left out."""
+    adjudication, events, reasks = _still_running_reask(_late_draft)
+    sup, _accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    starts: list[Path] = []
+
+    async def ordinary(prompt, transcript, **kw):
+        starts.append(_probe_dir(prompt))
+        findings.write_findings_json(sup.run.findings_json_file, [
+            _finding("blocking", "own blocker")])
+        _drop(starts[-1], 1, "own_probe.py")
+        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
+
+    async def drive():
+        await _cancel_the_running_episode(sup, events)
+        events["ordinary_started"].set()
+        await asyncio.wait_for(events["reask_done"].wait(), 10)
+        await _the_cancelled_ladder_returned(sup, reasks)
+        sup._approach = 1
+        sup.runner.run = ordinary  # type: ignore[method-assign]
+        await sup._step_review()
+
+    _bounded(drive())
+    (cure,) = [t for t in _cures(sup) if not t.get("remedyFor")]
+    assert cure["title"] == "own blocker"
+    assert _listed(cure) == [str(starts[0] / "1" / "own_probe.py")]
+    assert "late petition draft" not in json.dumps(sup.run.read_tasks())
