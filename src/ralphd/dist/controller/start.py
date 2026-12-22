@@ -1,0 +1,218 @@
+"""How the controller starts (PRD Decision 8, P.14, D.3 rows 1-10).
+
+``python -m ralphd.dist.controller [--init] <config>``.
+
+The configuration is one JSON object: ``listen_host`` and ``listen_port`` (where workers connect),
+``catalogue`` (the catalogue file), ``admin_socket`` (an absolute path) and ``heartbeat_interval`` and
+``heartbeat_deadline`` (whole seconds).
+
+Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
+for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
+start classifies a private copy of the catalogue and only then, having passed every row, opens it,
+runs the migrations and opens its listener and admin socket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+import sys
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.lock import RunLock, try_lock_file
+from ralphd.dist.protocol import codec, transport
+from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.protocol.durable import REAL
+from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import classify as cls
+from ralphd.dist.store.consistency import classify_with_consistency
+
+EXIT_REFUSED = 1
+EXIT_BAD_CONFIG = 2
+
+LOCK_SUFFIX = ".lock"
+
+CONTROLLER_LOCKED = "controller_locked"
+ALREADY_INITIALISED = "already_initialised"
+# the refusals of this module; the classifier's and the consistency check's are their own
+REFUSAL_REASONS: tuple[str, ...] = (CONTROLLER_LOCKED, ALREADY_INITIALISED)
+
+CONFIG_FIELDS: dict[str, codec.Field] = {
+    "listen_host": codec.STR,
+    "listen_port": codec.UINT,
+    "catalogue": codec.STR,
+    "admin_socket": codec.STR,
+    "heartbeat_interval": codec.POS,
+    "heartbeat_deadline": codec.POS,
+}
+
+Serve = Callable[[Controller, dict[str, Any], sqlite3.Connection], Awaitable[None]]
+
+
+class BadConfig(Exception):
+    """The configuration cannot be used."""
+
+
+class StartRefused(Exception):
+    """The controller does not start; `reason` is the stable word for why."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def load_config(path: str) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as handle:
+            config = codec.decode_object(handle.read(), CONFIG_FIELDS)
+    except (OSError, codec.CodecError) as exc:
+        raise BadConfig(str(exc)) from None
+    for name in ("listen_host", "catalogue", "admin_socket"):
+        if not config[name] or "\0" in config[name]:
+            raise BadConfig(f"{name} is a non-empty string")
+    if not os.path.isabs(config["admin_socket"]):
+        raise BadConfig("admin_socket is an absolute path")
+    if config["listen_port"] > 65535:
+        raise BadConfig("listen_port is at most 65535")
+    return config
+
+
+def lock_file(catalogue: str) -> str:
+    """``<catalogue>.lock``. A trailing separator, which the path rule refuses, does not move it."""
+    return (catalogue.rstrip(os.sep) or catalogue) + LOCK_SUFFIX
+
+
+def take_lock(catalogue: str) -> RunLock:
+    """The controller lock, or ``controller_locked``; `OSError` when the lock file cannot be opened."""
+    lock = try_lock_file(lock_file(catalogue))
+    if lock is None:
+        raise StartRefused(CONTROLLER_LOCKED, f"another process holds {lock_file(catalogue)}")
+    return lock
+
+
+def _exists(path: str) -> bool:
+    return os.path.lexists(path)
+
+
+def init_catalogue(catalogue: str, *, connect: store.Connect = sqlite3.connect) -> str:
+    """``--init``'s step under the lock: create the file with ``O_EXCL`` and return its fresh id.
+
+    A file or a ``-wal`` already there is ``already_initialised`` and nothing is touched. A creation
+    that fails part-way leaves what it wrote: no later start repairs it, and ``--init`` refuses it.
+    """
+    try:
+        cls.check_path(catalogue)
+    except cls._Refused as refused:
+        raise StartRefused(refused.reason, refused.detail) from None
+    if _exists(catalogue) or _exists(f"{catalogue}-wal"):
+        raise StartRefused(ALREADY_INITIALISED, "the catalogue file or its -wal exists")
+    try:
+        try:
+            os.close(os.open(catalogue, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
+        except FileExistsError:
+            raise StartRefused(ALREADY_INITIALISED, "the catalogue file exists") from None
+        new_id = uuid.uuid4().hex
+        store.create_catalogue(catalogue, new_id, connect=connect).close()
+        REAL.fsync_dir(os.path.dirname(catalogue))
+    except (store.CatalogueUnsupported, store.MigrationFailed) as exc:
+        raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+    except (OSError, sqlite3.Error) as exc:
+        raise StartRefused(cls.UNREADABLE, f"cannot create the catalogue: {exc}") from None
+    return new_id
+
+
+def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
+    """An ordinary start's step under the lock: classify a private copy, then open and migrate.
+
+    `seams` are the classifier's (`connect`, `copier`). A refusal leaves the catalogue, its ``-wal``
+    and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed.
+    """
+    verdict = classify_with_consistency(catalogue, **seams)
+    if verdict.reason is not None:
+        raise StartRefused(verdict.reason, verdict.detail)
+    try:
+        conn = store.open_connection(catalogue, connect=seams.get("connect", sqlite3.connect))
+        try:
+            store.migrate(conn)
+        except BaseException:
+            conn.close()
+            raise
+    except (store.CatalogueUnsupported, store.MigrationFailed) as exc:
+        raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+    return conn
+
+
+async def _no_frames_yet(connection: Any) -> None:
+    transport.abort(connection)  # nothing is sent before a hello, and none is admitted yet
+
+
+async def _no_verbs_yet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    writer.close()
+
+
+async def serve_forever(controller: Controller, config: dict[str, Any], catalogue: sqlite3.Connection) -> None:
+    """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
+    async with transport.listen(_no_frames_yet, config["listen_host"], config["listen_port"]) as listener:
+        admin = await asyncio.start_unix_server(_no_verbs_yet, path=config["admin_socket"], start_serving=False)
+        async with admin:
+            os.chmod(config["admin_socket"], 0o600)  # before the socket listens
+            await admin.start_serving()
+            host, port = next(iter(listener.sockets)).getsockname()[:2]
+            print(f"controller: listening on {host}:{port}", flush=True)
+            await admin.serve_forever()
+
+
+def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
+    try:
+        lock = take_lock(catalogue)
+    except OSError as exc:
+        # no lock, so no start either way: say what is wrong with the catalogue when it has a reason
+        reason = cls.classify(catalogue).reason or cls.UNREADABLE
+        raise StartRefused(reason, f"cannot take the controller lock: {exc}") from None
+    with lock:
+        conn = open_catalogue(catalogue, **seams)
+        try:
+            asyncio.run(serve(Controller(clock=SystemClock()), config, conn))
+        finally:
+            conn.close()
+
+
+def _init(catalogue: str, seams: dict[str, Any]) -> None:
+    try:
+        lock = take_lock(catalogue)
+    except OSError as exc:
+        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
+    with lock:
+        new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
+    print(new_id, flush=True)
+
+
+def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
+    """Run one form of the command; `serve` and the classifier's `seams` are a test's to replace."""
+    init = argv[:1] == ["--init"]
+    rest = argv[1:] if init else argv
+    if len(rest) != 1:
+        print("usage: python -m ralphd.dist.controller [--init] <config>", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    try:
+        config = load_config(rest[0])
+    except BadConfig as exc:
+        print(f"controller: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
+    try:
+        if init:
+            _init(config["catalogue"], seams)
+        else:
+            _start(config["catalogue"], config, serve, seams)
+    except StartRefused as exc:
+        print(f"controller: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except OSError as exc:  # the listener or the admin socket
+        print(f"controller: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    return 0

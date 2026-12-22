@@ -146,6 +146,31 @@ part-way is rolled back whole, the catalogue stays at the previous version with 
 the earlier migrations stay applied. A file at a version newer than the build knows is
 `catalogue_unsupported` and untouched.
 
+### Creating the catalogue and starting on it
+
+`python -m ralphd.dist.controller [--init] <config>` reads one JSON object: `listen_host` and `listen_port`
+(where workers connect), `catalogue` (the catalogue file), `admin_socket` (an absolute path) and
+`heartbeat_interval` and `heartbeat_deadline` (whole seconds). A configuration that cannot be used exits 2.
+A refusal prints `controller: <reason>: <detail>` on standard error and exits 1.
+
+Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
+life; the kernel drops it when the process dies. A second controller, and an `--init` beside a running one,
+is refused `controller_locked` before it looks at the catalogue. The lock file is the one thing a refused
+command leaves behind. When it cannot be opened at all (no such directory), nothing starts and nothing is
+created: an ordinary start gives the file's own reason from the classification below, `--init`
+`catalogue_unreadable`.
+
+`--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
+(`catalogue_path_unsupported`) and an existing file or `-wal` (`already_initialised`), then creates the file
+with `O_EXCL`, mode `0600`, writes a fresh catalogue id and every migration, syncs the directory and
+prints the id. A creation cut short leaves what it wrote: no start repairs it (the classification refuses
+it) and a further `--init` is `already_initialised`.
+
+An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
+runs the consistency check on it; only a file that passes both is then opened and migrated, and only after
+that does the controller open its worker listener and its admin socket (mode `0600`, set before it
+listens), and print the address it listens on. Nothing is sent to a worker before its `hello`.
+
 ### Classifying a supplied file
 
 `ralphd.dist.store.classify` classifies the file an ordinary start was given, before any ordinary open,
@@ -453,6 +478,24 @@ lock was held.
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that
 raises it and what it leaves unchanged. A stop is catalogue-wide and terminal; a hold is per-run and
 permanent; nothing in the package clears either. A stop takes precedence over holds.
+
+### Start refusals
+
+Each leaves the catalogue, its `-wal` and its `-shm` byte for byte as they were, creates nothing but the
+controller's lock file, and opens no listener or socket.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 1 | `--init` with an existing file or only its `-wal` | `already_initialised` |
+| 2 | ordinary start, no file | `catalogue_missing` |
+| 3 | zero length, or SQLite without the schema or id | `catalogue_empty` |
+| 4 | not SQLite, truncated, failing `integrity_check`, or invalid metadata | `catalogue_corrupt` |
+| 5 | an I/O error on the file or its `-wal` | `catalogue_unreadable` |
+| 6 | a relation of the consistency check fails | `catalogue_inconsistent` |
+| 7 | a schema newer than this build | `catalogue_too_new` |
+| 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
+| 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
+| 10 | the controller lock is held | `controller_locked` |
 
 ## Known limits (F.3)
 
