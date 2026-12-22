@@ -4,6 +4,8 @@ The lock is the ``flock``, never the file's existence: the kernel drops it when 
 killed engine leaves the file behind and no lock. Nothing here blocks, and nothing here removes the
 file.
 
+One more lock lives here: a worker holds `try_lock_directory` on its state directory for its life.
+
 * `try_lock` takes it exclusively. This is the take an engine keeps for its life and a launcher holds
   across a never-started decision.
 * `read_lock` says whether it is free or held and never takes it that way. It asks with a momentary
@@ -98,6 +100,19 @@ def try_lock_file(path: str) -> RunLock | None:
         if not taken:
             os.close(fd)
     return RunLock(path, fd) if taken else None
+
+
+def try_lock_directory(path: str | os.PathLike[str]) -> RunLock | None:
+    """Take the exclusive `flock` of the directory at `path` itself, creating nothing; ``None`` when
+    another holds it. `OSError` when there is no such directory."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    taken = False
+    try:
+        taken = _flock(fd, fcntl.LOCK_EX)
+    finally:
+        if not taken:
+            os.close(fd)
+    return RunLock(os.fspath(path), fd) if taken else None
 
 
 def read_lock(run_dir: str | os.PathLike[str]) -> LockState:

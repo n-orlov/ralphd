@@ -65,6 +65,10 @@ class Filesystem:
         """A new owner-only file at `path`, open for appending; `FileExistsError` otherwise."""
         return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
 
+    def open_append(self, path: str) -> int:
+        """The file already at `path`, open for appending; a symlink is refused."""
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+
     def create_temp(self, directory: str, name: str) -> tuple[int, str]:
         """A new owner-only temporary file beside the record `name`: its descriptor and path."""
         return tempfile.mkstemp(prefix=f".{name}.", suffix=_TEMP_SUFFIX, dir=directory)

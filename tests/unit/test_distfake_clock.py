@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import types
 
@@ -160,7 +161,11 @@ def test_a_nan_delay_is_refused():
     assert clock.next_deadline() is None
 
 
-@pytest.mark.parametrize("component", [Controller, Worker])
+# the worker's other parts are stand-ins: only its clock is at work here
+COMPONENTS = [Controller, pytest.param(functools.partial(Worker, store=None), id="Worker")]
+
+
+@pytest.mark.parametrize("component", COMPONENTS)
 async def test_the_controller_and_the_worker_run_on_the_clock_they_are_constructed_with(component):
     clock, other = FakeClock(start=100.0), FakeClock()
     built, bystander = component(clock=clock), component(clock=other)
@@ -180,7 +185,7 @@ async def test_the_controller_and_the_worker_run_on_the_clock_they_are_construct
     assert bystander.clock.monotonic() == 3600.0
 
 
-@pytest.mark.parametrize("component", [Controller, Worker])
+@pytest.mark.parametrize("component", COMPONENTS)
 def test_a_controller_or_worker_built_without_a_clock_is_an_error(component):
     with pytest.raises(TypeError, match="clock"):
         component()

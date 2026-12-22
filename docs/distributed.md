@@ -485,6 +485,46 @@ the state directory hold, the temporary file of a cut-short write apart; one of 
 listed counts as holding one. A refused start creates and sends nothing. A start that passes opens no
 link yet.
 
+One worker runs per state directory (`worker_locked`): before it reads anything a start takes an
+exclusive `flock` on the state directory itself and holds it for the life of the process, so the kernel
+frees it when the process dies. A second start is refused `worker_locked`.
+
+### The worker's records
+
+`ralphd.dist.worker.records.WorkerRecords` is the only writer of what a worker records about work. A
+write is durable when it returns, and one that finds its record already there syncs its directory again
+before it says so. A restarted worker syncs what it finds before it relies on it. No record is deleted.
+
+| Under the state directory | Holds |
+|---|---|
+| `binding.json` | the bound catalogue id and the highest generation seen; a binding never changes to another catalogue, and the generation a frame carries is kept with the write the frame causes |
+| `attempt.json` | the connection attempt number, incremented durably before each dial |
+| `assignments/<h>.json` | one assignment record (`<h>`: SHA-256 of the assignment id): the frame's tuple and payload, the state, its completion tuple and the reason of a never-started one |
+| `commands/<h>.key`, `commands/<h>.json` | (`<h>`: SHA-256 of the command id) the id with its run and assignment, written first; then its log, `begin`, `done` or `unfinished`, with the full binding and, for `done`, the answer, result and evidence source |
+| `evidence/<id>.json` | one observation, ids from 1 and never reused, marked acknowledged by its `evidence_ack` |
+| `events/<r>.<epoch>.jsonl` | (`<r>`: SHA-256 of the run id) the event buffer: one line per event with its seq, source device and inode, start and end offsets, line hash and verified chain |
+| `watermarks/<r>.<epoch>.json` | the position the controller committed for that run and epoch |
+
+An assignment record moves `pending` → `live` → `finished`, `pending` → `finished` (an exit seen before
+`live`) or `pending` → `never_started`, and never back: `finished` and `never_started` hold their tuple
+for good, and the same frame again returns the record as it stands. A command log moves `begin` → `done`
+or `unfinished`; a negative answer is written `done` without a `begin`. A write that would change a
+record otherwise is refused and leaves it as it stands.
+
+Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event. A torn
+last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
+offset. A position the controller committed moves the watermark, never down, and trims the buffer up to
+it, its last record always kept.
+
+One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
+query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
+write waits, then runs in the order it was asked.
+
+A record that cannot be read is never defaulted. A command whose log is torn, or does not fit its key,
+is an `unreadable` entry, which the controller holds `command_unproven`. An unreadable assignment
+record, evidence entry or watermark, a command that cannot be named, a buffer line before the last that
+cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
+
 ### The launcher
 
 `ralphd.dist.launcher` is the one process on a node that starts engines; an engine is never the

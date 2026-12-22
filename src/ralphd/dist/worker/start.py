@@ -14,7 +14,8 @@ refuses before it has created or sent anything.
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
 seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment records, the command
-log, the evidence log, the event buffer and the welcome watermarks.
+log, the evidence log, the event buffer and the welcome watermarks
+(``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
 """
 
 from __future__ import annotations
@@ -24,13 +25,22 @@ import contextlib
 import os
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.dist.lock import try_lock_directory
+from ralphd.dist.protocol import codec, engine_records, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_temporary, read_record
+from ralphd.dist.worker.records import (  # noqa: F401  (the directory names are this layout's too)
+    ASSIGNMENTS_DIR,
+    BINDING_FIELDS,
+    BINDING_FILE,
+    COMMANDS_DIR,
+    ENTRY_DIRS,
+    WorkerRecords,
+)
 from ralphd.dist.worker.worker import Worker
 
 EXIT_REFUSED = 1
@@ -40,23 +50,11 @@ ALREADY_INITIALISED = "already_initialised"
 MISSING = "installation_missing"
 MISMATCH = "installation_mismatch"
 INCONSISTENT = "installation_inconsistent"
-REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT)
+LOCKED = "worker_locked"
+REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED)
 
 IDENTITY_FILE = "installation.json"
-BINDING_FILE = "binding.json"
-ASSIGNMENTS_DIR = "assignments"
-COMMANDS_DIR = "commands"
-EVIDENCE_DIR = "evidence"
-EVENTS_DIR = "events"
-WATERMARKS_DIR = "watermarks"
-# the records and logs: while no catalogue is bound, none of them holds anything
-ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR)
-
 IDENTITY_FIELDS = engine_records.RUN_ROOT_MARKER_FIELDS  # the marker is the identity, written twice
-BINDING_FIELDS: dict[str, codec.Field] = {
-    "catalogue": codec.nullable(codec.STR),
-    "generation": codec.nullable(codec.UINT),
-}
 
 _PATHS = ("state_dir", "run_root", "launcher_socket")
 CONFIG_FIELDS: dict[str, codec.Field] = {
@@ -222,6 +220,26 @@ def check_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) 
     return Installation(identity, None, None if binding is None else binding["generation"])
 
 
+@contextlib.contextmanager
+def sole_worker(state_dir: str) -> Iterator[None]:
+    """Hold the state directory for this process: one worker per state directory (``worker_locked``).
+
+    A state directory that is not there is left to `check_installation` to refuse.
+    """
+    try:
+        lock = try_lock_directory(state_dir)
+    except (FileNotFoundError, NotADirectoryError):
+        yield
+        return
+    if lock is None and seam.enabled("worker_locked"):
+        raise StartRefused(LOCKED, "another worker runs on this state directory")
+    try:
+        yield
+    finally:
+        if lock is not None:
+            lock.release()
+
+
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled. It opens no link and sends nothing."""
     print(f"worker: installation {installation.identity} checked", flush=True)
@@ -244,8 +262,10 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
         if init:
             print(init_installation(config["state_dir"], config["run_root"]), flush=True)
         else:
-            installation = check_installation(config["state_dir"], config["run_root"])
-            asyncio.run(serve(Worker(clock=SystemClock()), config, installation))
+            with sole_worker(config["state_dir"]):
+                installation = check_installation(config["state_dir"], config["run_root"])
+                worker = Worker(clock=SystemClock(), store=WorkerRecords(config["state_dir"]))
+                asyncio.run(serve(worker, config, installation))
     except StartRefused as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED

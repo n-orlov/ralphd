@@ -49,6 +49,12 @@ class RecordingFilesystem(Filesystem):
         self.ops.append(Op("create", path))
         return fd
 
+    def open_append(self, path: str) -> int:
+        fd = super().open_append(path)
+        self._open[fd] = path
+        self.ops.append(Op("open_append", path))
+        return fd
+
     def create_temp(self, directory: str, name: str) -> tuple[int, str]:
         fd, path = super().create_temp(directory, name)
         self._open[fd] = path
