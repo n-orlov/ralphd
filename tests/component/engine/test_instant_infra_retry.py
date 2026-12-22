@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import time
 
 import pytest
 
@@ -29,7 +28,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
-from tests.conftest import supervisor_factory
+from tests.conftest import ScriptedRunner, make_supervisor, supervisor_factory
 from tests.flowlib import wait_engine_exit
 
 __all__ = ["engine_factory"]
@@ -379,27 +378,36 @@ def test_instant_refused_connection_recovers_and_the_job_completes(engine_factor
     assert [m["faultClass"] for m in metas] == [None, "infra", "infra", None, None]
 
 
-def test_broken_credentials_still_fail_fast_not_after_the_outage_budget(
-        engine_factory):
+def test_broken_credentials_still_fail_fast_not_after_the_outage_budget(tmp_path):
     # The missing-credential shape, on the DEFAULT 4h outage budget (task
     # 010, B.4: the backoff schedule is the shared launcher's all-zero one --
     # the carve-out, not the schedule and not the budget, is what stops this
     # run, and the schedule's own seconds were never the subject here): the
-    # run must be over in seconds. Every attempt fails identically and
+    # run must be over at once. Every attempt fails identically and
     # instantly.
-    started = time.monotonic()
-    e = engine_factory(
-        job={"on_complete": "exit", "max_approaches": 3, "iterations": 30},
-        stub_env={"STUB_INSTANT_FAIL_COUNT": "10"})
-    assert wait_engine_exit(e, timeout=60) == 1
-    elapsed = time.monotonic() - started
-    assert elapsed < 30, f"failed fast? took {elapsed:.1f}s (4h outage budget)"
+    #
+    # Driven through the whole job loop (run_job) on scripted attempts that
+    # report a 0.6 s duration, not through a spawned engine and stub: the
+    # engine decides "instant" from the attempt's own measured wall time
+    # (< INSTANT_FAILURE_MAX_DURATION_S), so a loaded agent that took longer
+    # than 5 s to start the stub turned the third identical failure into an
+    # ordinary one (five planning iterations, main build 120). The scripted
+    # attempt makes the duration the test's input, as the unit half does.
+    sup = make_supervisor(
+        tmp_path, ScriptedRunner({"planning": [lambda _sup, _prompt: _instant_crash()]}),
+        run_id="broken-credentials", on_complete="exit", max_approaches=3,
+        iterations=30, infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=14_400.0)
+    sup.runner.sup = sup
 
-    status = json.loads((e.run_dir / "status.json").read_text())
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+
+    assert state == "aborted"
+    status = sup.run.read_status()
     assert status["state"] == "aborted"
     assert "credential" in status["reason"].lower()
     assert status["approach"] == 1, "no approach burned on a broken environment"
     # Exactly MAX_CONSECUTIVE_INSTANT_FAILURES attempts, all of them planning.
-    iters = sorted((e.run_dir / "iterations").iterdir())
+    iters = sorted((sup.run.root / "iterations").iterdir())
     assert [json.loads((d / "meta.json").read_text())["phase"] for d in iters] == \
         ["planning"] * 3
