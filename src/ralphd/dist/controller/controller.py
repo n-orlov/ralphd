@@ -8,10 +8,23 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.clock import Clock, Timer
+from ralphd.dist.protocol.ordering import Inbound
+
+# seconds between retransmissions when the composition names no interval
+RETRANSMIT_INTERVAL = 5
+
+
+@dataclass(frozen=True)
+class Sent:
+    """A numbered frame not yet acknowledged: its bytes and its send-time check (of a ledger view)."""
+
+    text: str
+    still: Callable[[Any], bool]
 
 
 @dataclass
@@ -25,12 +38,17 @@ class NodeLink:
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
     outbox: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    unacked: dict[int, Sent] = field(default_factory=dict)  # by link number
+    timer: Timer | None = None  # of the next retransmission
+    inbound: Inbound = field(default_factory=Inbound)  # the worker's numbered frames
 
 
 class Controller:
-    def __init__(self, *, clock: Clock) -> None:
+    def __init__(self, *, clock: Clock, retransmit_interval: float = RETRANSMIT_INTERVAL) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
-        It has no default, so a composition that forgets it fails instead of running on real time."""
+        It has no default, so a composition that forgets it fails instead of running on real time.
+        `retransmit_interval` is how often an unacknowledged numbered frame is sent again."""
         self.clock = clock
+        self.retransmit_interval = retransmit_interval
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
         self.link_ids = itertools.count(1)

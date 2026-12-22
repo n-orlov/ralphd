@@ -96,7 +96,8 @@ async def test_a_submitted_job_is_recorded_accepted_and_started(world, monkeypat
 
     def receiving(*arguments):
         # what the worker held durably when the controller got its `accepted`
-        at_accepted.extend(record["state"] for record in node.records.assignments())
+        if codec.decode(arguments[-1])["type"] == "accepted":
+            at_accepted.extend(record["state"] for record in node.records.assignments())
         return receive(*arguments)
 
     monkeypatch.setattr(assignments, "receive_frame", receiving)
@@ -397,11 +398,14 @@ class Working:
             store=self.records, request=self.request, clock=self.clock, delay=backoff(1, 4)
         )
         self.session = Session(
-            store=self.records, launches=self.launches, send=self.send, node="node-a", identity="inst-a"
+            store=self.records, launches=self.launches, send=self.send, node="node-a", identity="inst-a",
+            clock=FakeClock(), retransmit_interval=5,  # no link acks here: its own clock
         )
 
     async def send(self, message: str) -> None:
         frame = frames.decode_frame(message, sender=frames.WORKER)
+        if not frame.numbered:
+            return  # the link's own acks
         record = self.records.assignment(frame["assignment"])
         self.happened.append((frame.type, frame["number"], record and record["state"]))
 

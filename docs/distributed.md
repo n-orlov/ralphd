@@ -699,8 +699,10 @@ answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming 
 `catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,
 durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
 installation or catalogue, with a payload that does not match its digest or that contradicts the record,
-changes no record and ends the link, as does a frame before the welcome. The other frame types are not
-handled yet.
+changes no record and ends the link, as does a frame before the welcome. The `command`, `lookup` and
+`evidence_ack` frames are acknowledged on the link and not handled yet. The welcome's committed positions
+move the watermarks. How the frames are ordered, acknowledged and repeated, and how events are sent, is
+under Links below.
 
 **Launch authority** (`ralphd.dist.worker.launch`) comes from those two frames alone and is kept in
 memory: it is lost when the worker exits, and a restarted worker starts no `pending` record by itself
@@ -910,12 +912,38 @@ and one that proves a stop, ends its own link too. A refusal closes the websocke
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted` and an `evidence` report of unavailable history are handled so far; any other ends the link.
+`accepted`, `events`, an `evidence` report of unavailable history, `link_ack`, `nack`, `position_query`
+and `heartbeat` are handled so far; any other ends the link.
 
-A link numbers the frames it queues from 1 and sends them in that order, after the welcome. A frame's
-final check against the live catalogue (the assignment, its node's installation, its verdict, a hold, the
-stop and the link) and its hand-off to that queue happen under the ledger lock with no commit between
-(`send_revalidates`).
+**Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
+that order. A frame's final check against the live catalogue (the assignment, its node's installation,
+its verdict, a hold, the stop and the link) and its hand-off to that queue happen under the ledger lock
+with no commit between (`send_revalidates`). The receiver (`ralphd.dist.protocol.ordering`) applies only
+the next number, *h*+1. It keeps a higher one until the gap fills and answers it with a `nack` naming the
+first missing number. A number that arrives again must be byte for byte what arrived first, else the link
+ends (`link_order`); a repeat of an applied one is acknowledged again. Each applied frame is answered by
+a `link_ack` with its disposition, `applied` or `refused`. A refused frame, of a held run or under the
+stop, advances the order like any other (`dispose_refused_frames`), so it never blocks another run's.
+
+**Retransmission.** A sender keeps each numbered frame until its `link_ack` and sends it again, byte for
+byte the same, on the same link each retransmit interval: the worker's is `retransmit_interval`, the
+controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. Before the controller
+repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one that would now not be sent, its
+assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
+repeated and the controller ends the link (`end_link_on_dead_frame`). The next `hello` shows whether it
+landed, and the frames behind it are sent again on the new link as far as they still may be.
+
+**Events** (`ralphd.dist.worker.session`). The worker sends the buffered events past the watermark, one to
+an `events` frame, reading each line back from the source at the offsets its record keeps and checking its
+hash; a line it cannot read back is reported as unavailable history. At most 32 event frames are
+unacknowledged at once (the window *W*). An event stays buffered until an `event_ack` covers it, and only
+an `event_ack` or a welcome position moves the watermark. An event whose frame was applied and is not yet
+covered has left the window, and the worker asks after it with a `position_query` each interval
+(`event_ack_recovery`); a refused one stays buffered, is not asked after, and is sent again only on a
+later link, from the welcome's position. The controller sends the committed position in an `event_ack`
+after applying events, and in answer to a `position_query` of the installation's own assignment. A query
+changes nothing, so it is answered under a hold and under the stop too. The controller does not commit
+events yet: an applied `events` frame is acknowledged and the position it reports stays as it was.
 
 ### Dispatch and launch resends
 

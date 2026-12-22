@@ -174,7 +174,8 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     with lock:
         conn = open_catalogue(catalogue, **seams)
         try:
-            asyncio.run(serve(Controller(clock=SystemClock()), config, Ledger(conn)))
+            controller = Controller(clock=SystemClock(), retransmit_interval=config["heartbeat_interval"])
+            asyncio.run(serve(controller, config, Ledger(conn)))
         finally:
             conn.close()
 

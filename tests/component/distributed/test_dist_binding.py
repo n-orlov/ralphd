@@ -237,11 +237,14 @@ class Welcomed:
 
     def link(self) -> Session:
         return Session(
-            store=self.records, launches=self.launches, send=self.send, node="node-a", identity="inst-a"
+            store=self.records, launches=self.launches, send=self.send, node="node-a", identity="inst-a",
+            clock=FakeClock(), retransmit_interval=5,
         )
 
     async def send(self, message: str) -> None:
-        self.sent.append(codec.decode(message)["type"])
+        kind = codec.decode(message)["type"]
+        if kind in frames.NUMBERED_TYPES:  # not the link's own acks
+            self.sent.append(kind)
 
     async def request(self, message) -> dict:
         return {"ok": True, "state": "starting", "reason": None}

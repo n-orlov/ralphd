@@ -124,7 +124,8 @@ class Rig:
         if admission.outcome == "admitted":
             await links.welcome(self.controller, admission, link, connection)
             self.session = Session(
-                store=self.records, launches=None, send=self.receive, node="node-a", identity="inst-a"
+                store=self.records, launches=None, send=self.receive, node="node-a", identity="inst-a",
+                clock=FakeClock(), retransmit_interval=5,
             )
             await self.session.handle(welcomes[0])
         return admission.outcome

@@ -17,6 +17,8 @@ A history that is **unavailable** is never taken short: nothing more of it is bu
 report, one of `CASES`, goes to the evidence log and from there to the controller, on the live link
 at once and in every `hello` until it is acknowledged. The controller holds the run
 ``history_unavailable``.
+
+`read_event` reads one buffered event back to send it (``ralphd.dist.worker.session``).
 """
 
 from __future__ import annotations
@@ -159,6 +161,36 @@ def read_history(
     return records, found
 
 
+def read_event(run_dir: str, event: Mapping[str, Any], fs: Filesystem = REAL) -> Any:
+    """The content of one buffered event, read back from its source at the offsets its record keeps.
+
+    `HistoryUnavailable` when the source no longer gives that line.
+    """
+    try:
+        fd, status = fs.open_read(engine_records.source_path(run_dir, event["epoch"]))
+    except FileNotFoundError:
+        raise HistoryUnavailable("source_missing") from None
+    except (OSError, UnreadableRecord):
+        raise HistoryUnavailable("unreadable") from None
+    try:
+        if (str(status.st_dev), str(status.st_ino)) != (event["device"], event["inode"]):
+            raise HistoryUnavailable("source_replaced")
+        if status.st_size < event["end"]:
+            raise HistoryUnavailable("shorter_than_offset")
+        try:
+            line = fs.read_range(fd, event["start"], event["end"])
+        except OSError:
+            raise HistoryUnavailable("unreadable") from None
+    finally:
+        os.close(fd)
+    if hashlib.sha256(line).hexdigest() != event["sha256"]:
+        raise HistoryUnavailable("hash_differs")
+    try:
+        return codec.decode(line)
+    except codec.CodecError:
+        raise HistoryUnavailable("unreadable") from None
+
+
 class Ingestor:
     def __init__(
         self,
@@ -168,12 +200,15 @@ class Ingestor:
         report: Report,
         run_root: str | os.PathLike[str],
         clock: Clock,
+        buffered: Callable[[], Awaitable[None]] | None = None,
         fs: Filesystem = REAL,
     ) -> None:
-        """`fs` reads the engines' files."""
+        """`fs` reads the engines' files. `buffered` is told after each look, for the link to send
+        what there now is."""
         self.store = store
         self.query = query
         self.report = report
+        self.buffered = buffered
         self.run_root = os.fspath(run_root)
         self.clock = clock
         self.fs = fs
@@ -220,6 +255,8 @@ class Ingestor:
             return True
         for entry in reports:
             await self.report(entry)
+        if self.buffered is not None:
+            await self.buffered()
         return again
 
     def _reports(self) -> list[dict[str, Any]]:

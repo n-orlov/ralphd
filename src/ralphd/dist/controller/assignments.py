@@ -14,7 +14,8 @@ unheld, no stop, no verdict [``resend_only_if_assignable``] and no abort bound
 is neither sent nor resent [``epoch_check``].
 
 `hand_out` checks a frame against the live catalogue and queues it on the node's link under the
-ledger lock, with no commit between [``send_revalidates``].
+ledger lock, with no commit between [``send_revalidates``]; the same check runs again before each
+retransmission (``ralphd.dist.controller.delivery``).
 
 `receive_frame` classifies a worker's frame. A frame of any type that names an assignment the
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
@@ -26,9 +27,10 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
-from ralphd.dist.controller import classification
+from ralphd.dist.controller import classification, delivery
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import history_holds
@@ -136,13 +138,17 @@ def _barred(view: View, assigned: Mapping[str, Any]) -> bool:
     )
 
 
-def _may_resend(view: View, assigned: Mapping[str, Any]) -> bool:
+def _abort_bars(view: View, assigned: Mapping[str, Any]) -> bool:
+    """Whether an abort is bound, after which launch authority is never sent again
+    [``abort_bars_launch``]."""
     abort = view.one(
         "SELECT 1 FROM command_bindings WHERE assignment_id = ? AND kind = 'abort'", (assigned["assignment"],)
     )
-    if abort is not None and seam.enabled("abort_bars_launch"):
-        return False
-    if _superseded(view, assigned):
+    return abort is not None and seam.enabled("abort_bars_launch")
+
+
+def _may_resend(view: View, assigned: Mapping[str, Any]) -> bool:
+    if _abort_bars(view, assigned) or _superseded(view, assigned):
         return False
     return not (_barred(view, assigned) and seam.enabled("resend_only_if_assignable"))
 
@@ -159,9 +165,9 @@ def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
         "SELECT assignment_id, delivery FROM assignments WHERE installation = ? ORDER BY run_id, epoch",
         (manifest["identity"],),
     )
-    for assignment, delivery in rows:
+    for assignment, delivered in rows:
         state = reported.get(assignment)
-        if state == "pending" or (state is None and delivery == "sent"):
+        if state == "pending" or (state is None and delivered == "sent"):
             assigned = _row(view, assignment)
             if assigned is not None and _may_resend(view, assigned):
                 chosen.append(assignment)
@@ -181,6 +187,12 @@ def _sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> 
     return not (_superseded(view, assigned) or _barred(view, assigned))
 
 
+def _still(view: View, node: str, assignment: str, kind: str) -> bool:
+    """A retransmission's check: the frame's own, and it sends launch authority again."""
+    assigned = _row(view, assignment)
+    return assigned is not None and _sendable(view, node, assigned, kind) and not _abort_bars(view, assigned)
+
+
 def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str, kind: str) -> None:
     """Queue the `kind` frame of an assignment on the node's link, if it has a welcomed one."""
 
@@ -193,11 +205,15 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
             return
         fields = {name: assigned[name] for name in _FIELDS}
         fields["payload"] = bytes(fields["payload"]).decode("utf-8")
-        message = frames.encode_frame(
-            kind, link=link.link, attempt=link.attempt, number=link.numbered + 1, **fields
+        delivery.send_numbered(
+            controller,
+            ledger,
+            node,
+            link,
+            kind,
+            partial(_still, node=node, assignment=assignment, kind=kind),
+            fields,
         )
-        link.numbered += 1
-        link.outbox.put_nowait(message.decode("utf-8"))
 
     ledger.read(queue)
 
@@ -215,9 +231,13 @@ def _history(frame: frames.Frame) -> dict[str, Any] | None:
         return None
 
 
+# the unnumbered worker frames, which only the link's own bookkeeping answers
+_CONTROL = frozenset({"link_ack", "nack", "position_query", "heartbeat"})
+
+
 def handles(frame: frames.Frame) -> bool:
     """Whether a worker's frame is one this controller acts on; any other ends its link."""
-    return frame.type == "accepted" or _history(frame) is not None
+    return frame.type in ("accepted", "events") or frame.type in _CONTROL or _history(frame) is not None
 
 
 def highest_epoch(view: View, run: str) -> int:
@@ -250,7 +270,7 @@ def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` alone
-    applies, and a report of unavailable history holds."""
+    writes anything when ordinary, and a report of unavailable history holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -266,7 +286,7 @@ def receive_frame(
         history = _history(frame)
         if history is not None:
             return history_holds(view, node, installation, history)
-        if frame.type != "accepted":
+        if frame.type not in ("accepted", "events"):
             return []
         assigned = _row(view, frame["assignment"])
         if assigned is None:

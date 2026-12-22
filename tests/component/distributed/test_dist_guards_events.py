@@ -1,8 +1,10 @@
-"""F.2 rows of history and ingestion: each scenario passes on the real code and reaches its guard.
+"""F.2 rows of history, ingestion and links: each scenario passes on the real code and reaches its
+guard.
 
-A fake engine stops between two of its durable writes, as a death there would leave them, and the
-worker's real ingestion reads what is left and reports to a real controller
-(``tests.component.distributed.test_dist_ingest.Rig``).
+In the ingestion rows a fake engine stops between two of its durable writes, as a death there would
+leave them, and the worker's real ingestion reads what is left and reports to a real controller
+(``tests.component.distributed.test_dist_ingest.Rig``). The link rows move the real controller's and
+worker's frames by hand (``tests.component.distributed.test_dist_links.Wire``).
 """
 
 from __future__ import annotations
@@ -13,9 +15,11 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import links
 from ralphd.dist.protocol import engine_records, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from tests.component.distributed.test_dist_ingest import WatchedReads, rig_at
+from tests.component.distributed.test_dist_links import DELIVERY, Connection, Wire
 
 pytestmark = pytest.mark.component
 
@@ -88,3 +92,53 @@ async def test_guard_source_before_identity(rig, variant: str) -> None:
     assert rig.holds() == [], "J5: a hold with no evidence: the history was only not there yet"
     assert rig.reports() == [] and rig.buffered() == []
     assert seam.hits()["source_before_identity"] > 0
+
+
+@pytest.fixture
+def wire(tmp_path):
+    seam.reset_hits()
+    one = Wire(tmp_path)
+    yield one
+    one.close()
+
+
+@pytest.mark.parametrize("variant", ["older_link"])
+async def test_guard_drop_superseded_hello(wire, variant: str) -> None:
+    """J5: the hello of an older connection, scanned before the assignment reached the worker, arrives
+    after the newer link's worker accepted it."""
+    await wire.submit("run-1")
+    older = await wire.hello()
+    await wire.connect()
+    await wire.pump()
+    newest = wire.controller.links["node-a"]
+
+    admission, _ = links.accept_hello(wire.controller, wire.ledger, older, Connection())
+
+    assert wire.rows("SELECT run_id, cause FROM holds") == [], "J5: an older connection's manifest raised a hold"
+    assert admission.outcome == "dropped"
+    assert wire.controller.links["node-a"] is newest and not wire.connection.cut
+    assert seam.hits()["drop_superseded_hello"] > 0
+
+
+@pytest.mark.parametrize("variant", ["invalid_frame"])
+async def test_guard_end_link_on_dead_frame(wire, variant: str) -> None:
+    """Drain: run-1's assignment frame is lost and its run is held, so that number can never be sent
+    again; run-2's assignment is behind it on the same link."""
+    await wire.submit("run-1", "run-2")
+    await wire.connect()
+    welcome, _, second = wire.take_down()  # the first is lost
+    await wire.give_down(welcome)
+    await wire.give_down(second)
+    wire.controlling.hold("run-1")
+
+    for _ in range(5):
+        await wire.pump()
+        if not wire.linked:
+            await wire.connect()
+        await wire.interval()
+
+    assert wire.rows(DELIVERY) == [("run-1", "sent"), ("run-2", "accepted")], (
+        "drain: run-2's assignment never reached its worker"
+    )
+    assert [one["run"] for one in wire.records.assignments()] == ["run-2"]
+    assert seam.hits()["end_link_on_dead_frame"] > 0

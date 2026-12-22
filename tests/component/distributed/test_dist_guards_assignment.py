@@ -90,7 +90,8 @@ class Restarted:
             pass
 
         session = Session(
-            store=self.records, launches=self.launches, send=answer, node="node-a", identity="inst-a"
+            store=self.records, launches=self.launches, send=answer, node="node-a", identity="inst-a",
+            clock=FakeClock(), retransmit_interval=5,
         )
         for message in sent:
             await session.handle(message)

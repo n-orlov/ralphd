@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from ralphd.dist.protocol import transport
 from ralphd.dist.protocol.clock import Clock
@@ -21,8 +21,19 @@ _ENDED = (*transport.LINK_ERRORS, transport.TransportRefusal, Unacceptable)
 
 # `handle(message)`: one frame of the link
 Handle = Callable[[str], Awaitable[None]]
+
+
+class Linked(Protocol):
+    """What holds one link's end of the protocol (``ralphd.dist.worker.session.Session``)."""
+
+    async def handle(self, message: str) -> None: ...
+
+    def close(self) -> None:
+        """The link is over: send nothing more on it."""
+
+
 # `session(send)`: what handles the frames of a new link that `send` writes to
-NewSession = Callable[[Callable[[str], Awaitable[None]]], Handle]
+NewSession = Callable[[Callable[[str], Awaitable[None]]], Linked]
 
 
 def backoff(base: float, ceiling: float) -> Callable[[int], float]:
@@ -88,7 +99,11 @@ async def stay_linked(scanner: Scanner, config: dict[str, Any], session: NewSess
         while True:
             try:
                 link = await greet(scanner, dial, delay=delay)
-                failures = 0 if await link.serve(session(link.send)) else failures + 1
+                linked = session(link.send)
+                try:
+                    failures = 0 if await link.serve(linked.handle) else failures + 1
+                finally:
+                    linked.close()
             except _ENDED as exc:
                 print(f"worker: link failed: {exc}", file=sys.stderr, flush=True)
                 failures += 1

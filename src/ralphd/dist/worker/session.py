@@ -1,28 +1,60 @@
-"""The frames of one link from the controller (PRD P.2 line 2, P.4).
+"""One link from the controller, at the worker's end (PRD P.2 line 2, P.4, P.11).
 
-The first is the `welcome`: the worker writes its catalogue id and generation durably before it
+The first frame is the `welcome`: the worker writes its catalogue id and generation durably before it
 applies or answers anything [``welcome_binding``], and one bound to another catalogue ends the link
-[``welcome_catalogue_check``]. An `assignment` or `resend` is then handled in this order: the ``pending`` record,
-durable; ``accepted``; launch authority, and with it the launcher's start
-(``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are read and let go.
+[``welcome_catalogue_check``]. The welcome's committed positions move the watermarks, and the events
+buffered past them are sent.
+
+The controller's numbered frames are applied in number order (``ralphd.dist.protocol.ordering``) and
+each is acknowledged by a link ack. An `assignment` or `resend` is handled in this order: the
+``pending`` record, durable; ``accepted``; launch authority, and with it the launcher's start
+(``ralphd.dist.worker.launch``). Frames of the types nothing here handles yet are acknowledged and let
+go.
+
+The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
+sending it again, byte for byte the same, each retransmit interval. `publish` sends the buffered
+events, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
+buffered until an event ack covers it, which alone moves the watermark. One whose frame was applied
+and is not yet covered is asked after with a position query each interval [``event_ack_recovery``];
+one whose frame was refused is not asked after and is sent again only on a later link.
 
 A frame that does not decode, comes before the welcome, is not for this installation or cannot be
-recorded is `Unacceptable`: it changes no record and ends the link.
+recorded is `Unacceptable`: it changes no record and ends the link. So does a number that arrives
+again with other bytes.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import sys
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, frames, manifest, seam
+from ralphd.dist.protocol import codec, frames, manifest, seam, transport
+from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.protocol.ordering import Inbound, LinkOrderBroken
+from ralphd.dist.worker.ingest import HistoryUnavailable
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
+
+# W: the most event frames a link carries unacknowledged
+EVENT_WINDOW = 32
+
+# `read_event(record)`: the content of one buffered event, or `HistoryUnavailable`
+ReadEvent = Callable[[Mapping[str, Any]], Any]
 
 
 class Unacceptable(Exception):
     """A frame the worker does not act on; the link it came over ends."""
+
+
+@dataclass(frozen=True)
+class _Unacked:
+    text: str
+    event: tuple[str, int, int] | None  # run, epoch and seq of an `events` frame
 
 
 class Session:
@@ -34,33 +66,68 @@ class Session:
         send: Callable[[str], Awaitable[None]],
         node: str,
         identity: str,
+        clock: Clock,
+        retransmit_interval: float,
+        read_event: ReadEvent | None = None,
+        handled: Callable[[], None] = lambda: None,
+        window: int = EVENT_WINDOW,
     ) -> None:
-        """One link's, `send` writing to it; `node` and `identity` are this installation's."""
+        """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
+        `read_event` no event is sent. `handled` is told after each frame."""
         self.store = store
         self.launches = launches
         self.send = send
         self.node = node
         self.identity = identity
+        self.clock = clock
+        self.retransmit_interval = retransmit_interval
+        self.read_event = read_event
+        self.handled = handled
+        self.window = window
         self._link: tuple[int, int] | None = None  # link id and attempt, of the welcome
         self._catalogue: str | None = None  # the welcome's
         self._number = 0  # of the last numbered frame sent
+        self._unacked: dict[int, _Unacked] = {}  # by number
+        self._inbound = Inbound()
         self._reported: set[int] = set()  # the evidence entries sent on this link
+        self._sent: dict[tuple[str, int], int] = {}  # the last seq sent on this link
+        self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
+        self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
+        self._publishing = asyncio.Lock()
+        self._timer: Timer | None = None
+        self._again: set[asyncio.Task[None]] = set()
+        self._closed = False
 
     async def handle(self, message: str) -> None:
         try:
             frame = frames.decode_frame(message, sender=frames.CONTROLLER)
             if frame.type == "welcome":
                 await self._welcome(frame)
-                return
-            if self._link is None:
+            elif self._link is None:
                 raise Unacceptable(f"a {frame.type} frame before the welcome")
-            if (frame.link, frame.attempt) != self._link:
+            elif (frame.link, frame.attempt) != self._link:
                 return  # of another link: dropped
-            if frame.type in ("assignment", "resend"):
-                await self._assigned(frame)
-        except (codec.CodecError, frames.FrameRefusal, RecordConflict, ScanFailed, UnreadableRecord) as exc:
+            elif frame.numbered:
+                await self._numbered(frame, message)
+            elif frame.type == "link_ack":
+                await self._link_acked(frame)
+            elif frame.type == "event_ack":
+                await self._event_acked(frame)
+            elif frame.type == "nack" and frame["missing"] in self._unacked:
+                await self.send(self._unacked[frame["missing"]].text)
+        except (
+            codec.CodecError, frames.FrameRefusal, LinkOrderBroken, RecordConflict, ScanFailed, UnreadableRecord
+        ) as exc:
             # an unreadable record is left as it is: the next scan meets it and fails
             raise Unacceptable(str(exc)) from None
+        self.handled()
+
+    def close(self) -> None:
+        """The link is over: nothing more is sent on it."""
+        self._closed = True
+        self._arm()
+        for task in self._again:
+            task.cancel()
 
     async def report(self, entry: Mapping[str, Any]) -> None:
         """Send one logged evidence entry on this link, once; nothing before the welcome."""
@@ -69,13 +136,99 @@ class Session:
         self._reported.add(entry["id"])
         await self._send_numbered("evidence", **{name: entry[name] for name in ("id", "kind", "body")})
 
-    async def _send_numbered(self, frame_type: str, **fields: Any) -> None:
-        """The next numbered frame of this welcomed link; its number is taken as it is handed over."""
+    async def publish(self) -> None:
+        """Send the buffered events that were not sent on this link and that no event ack covers, as
+        far as the window allows. Nothing before the welcome."""
+        if self._link is None or self.read_event is None:
+            return
+        async with self._publishing:
+            try:
+                for record in self.store.assignments():
+                    await self._publish(record)
+            except (ScanFailed, UnreadableRecord, OSError) as exc:
+                print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
+
+    async def _publish(self, record: Mapping[str, Any]) -> None:
+        run, epoch, assignment = record["run"], record["epoch"], record["assignment"]
+        key = (run, epoch)
+        if key in self._lost:
+            return
+        after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
+        for event in self.store.buffer(run, epoch):
+            if event["seq"] <= after:
+                continue
+            if sum(one.event is not None for one in self._unacked.values()) >= self.window:
+                return
+            try:
+                content = self.read_event(event)
+            except HistoryUnavailable as lost:
+                self._lost.add(key)
+                body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
+                found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
+                await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
+                return
+            self._sent[key] = event["seq"]
+            await self._send_numbered(
+                "events",
+                carries=(run, epoch, event["seq"]),
+                run=run,
+                epoch=epoch,
+                assignment=assignment,
+                events=[{"seq": event["seq"], "content": content}],
+            )
+
+    async def _send_numbered(
+        self, frame_type: str, *, carries: tuple[str, int, int] | None = None, **fields: Any
+    ) -> None:
+        """The next numbered frame of this welcomed link; its number is taken as it is handed over,
+        and the frame is kept until its link ack."""
         assert self._link is not None
         link, attempt = self._link
         self._number += 1
         message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
-        await self.send(message.decode("utf-8"))
+        text = message.decode("utf-8")
+        self._unacked[self._number] = _Unacked(text, carries)
+        self._arm()
+        await self.send(text)
+
+    async def _send(self, frame_type: str, **fields: Any) -> None:
+        """One unnumbered frame."""
+        assert self._link is not None
+        link, attempt = self._link
+        await self.send(frames.encode_frame(frame_type, link=link, attempt=attempt, **fields).decode("utf-8"))
+
+    # ---- retransmission ----------------------------------------------------------------------------
+
+    def _waiting(self) -> bool:
+        """Whether there is anything to say again at the next interval."""
+        return bool(self._unacked) or (bool(self._uncovered) and seam.enabled("event_ack_recovery"))
+
+    def _arm(self) -> None:
+        if self._closed or not self._waiting():
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+        elif self._timer is None:
+            self._timer = self.clock.call_later(self.retransmit_interval, self._interval)
+
+    def _interval(self) -> None:
+        self._timer = None
+        self._arm()
+        task = asyncio.ensure_future(self._repeat())
+        self._again.add(task)
+        task.add_done_callback(self._again.discard)
+
+    async def _repeat(self) -> None:
+        # a link that ended carries nothing: the next one starts from its welcome
+        with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
+            for number in sorted(self._unacked):
+                if number in self._unacked:
+                    await self.send(self._unacked[number].text)
+            if seam.enabled("event_ack_recovery"):
+                for run, epoch in sorted(self._uncovered):
+                    await self._send("position_query", run=run, epoch=epoch)
+
+    # ---- the controller's frames ------------------------------------------------------------------
 
     async def _welcome(self, frame: frames.Frame) -> None:
         if self._link is not None:
@@ -87,8 +240,53 @@ class Session:
                 raise Unacceptable(f"catalogue_mismatch: bound to {bound}, welcomed by {catalogue}")
         elif seam.enabled("welcome_binding"):
             await self.store.bind(catalogue, frame["generation"])
+        for one in frame["positions"]:
+            await self._committed(one["run"], one["epoch"], one["position"], frame["generation"])
         self._catalogue = catalogue
         self._link = (frame.link, frame.attempt)
+        await self.publish()
+
+    async def _numbered(self, frame: frames.Frame, message: str) -> None:
+        again = self._inbound.offer(frame.number, message)
+        acks = [] if again is None else [{"number": frame.number, "disposition": again}]
+        while (ready := self._inbound.next()) is not None:
+            number, text = ready
+            await self._apply(frames.decode_frame(text, sender=frames.CONTROLLER))
+            self._inbound.done(number, "applied")
+            acks.append({"number": number, "disposition": "applied"})
+        if self._inbound.missing is not None:
+            await self._send("nack", missing=self._inbound.missing)
+        if acks:
+            await self._send("link_ack", dispositions=acks)
+
+    async def _apply(self, frame: frames.Frame) -> None:
+        if frame.type in ("assignment", "resend"):
+            await self._assigned(frame)
+
+    async def _link_acked(self, frame: frames.Frame) -> None:
+        for one in frame["dispositions"]:
+            sent = self._unacked.pop(one["number"], None)
+            if sent is None or sent.event is None or one["disposition"] != "applied":
+                continue  # a refused event leaves the window and is not asked after
+            run, epoch, seq = sent.event
+            if seq > self.store.watermark(run, epoch):
+                self._uncovered.setdefault((run, epoch), set()).add(seq)
+        self._arm()
+        await self.publish()
+
+    async def _event_acked(self, frame: frames.Frame) -> None:
+        await self._committed(frame["run"], frame["epoch"], frame["position"], frame["generation"])
+        self._arm()
+
+    async def _committed(self, run: str, epoch: int, position: int, generation: int) -> None:
+        """A position the controller says it committed: the watermark moves to it, never down."""
+        if position > 0:
+            await self.store.move_watermark(run, epoch, position, generation)
+        waiting = {seq for seq in self._uncovered.get((run, epoch), ()) if seq > position}
+        if waiting:
+            self._uncovered[run, epoch] = waiting
+        else:
+            self._uncovered.pop((run, epoch), None)
 
     async def _assigned(self, frame: frames.Frame) -> None:
         if (frame["node"], frame["installation"]) != (self.node, self.identity):
