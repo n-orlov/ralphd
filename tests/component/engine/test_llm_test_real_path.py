@@ -27,7 +27,9 @@ import yaml
 from tests.conftest import _resolve_engine, call_ralphctl_in_process
 
 REPO = Path(__file__).resolve().parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
+# the recording stub, with the image's own entrypoint (which forwards its arguments to
+# `ralphd-engine`) modelled: `llm test` gives `docker run` no `--entrypoint` (E.1)
+STUB_DOCKER = REPO / "tests" / "stub-docker-entrypoint" / "docker"
 STUB_PI_DIR = REPO / "tests" / "stub-pi"
 STUB_CLAUDE = REPO / "tests" / "stub-claude" / "claude"
 FAKE_OAUTH = "sk-ant-oat01-FAKE-FOR-TESTS-ONLY"
@@ -100,7 +102,7 @@ def test_a_healthy_pair_prints_ok_and_pings_through_the_runner(ctl):
     assert "--rm" in argv and "-i" in argv and "-d" not in argv
     assert argv[argv.index("--user") + 1] == "1000"
     assert argv[argv.index("--label") + 1] == "ralphd.llm-test=acme"
-    assert argv[argv.index("--entrypoint") + 1] == "ralphd-engine"
+    assert "--entrypoint" not in argv  # the image's entrypoint forwards the args (E.1)
     assert "ACME_KEY=acme-literal-value" in argv
     assert argv[argv.index("--llm-ping") - 1] == PINNED_IMAGE
     assert _ping_args(argv) == ["--llm-ping", "--harness", "pi", "--model", "acme/m1"]
@@ -276,8 +278,7 @@ def test_the_host_profile_stages_the_pi_dir_as_start_does(ctl, tmp_path, monkeyp
     assert provider["headers"] == {"X-Ticket": "T-1"}
     (argv,) = ctl.runs()
     targets = sorted(argv[i + 1].split(":")[1] for i, a in enumerate(argv) if a == "-v")
-    assert targets == ["/home/agent/.pi/agent/models.json",
-                       "/home/agent/.pi/agent/settings.json"]
+    assert targets == ["/config"]
     assert not any(Path(argv[i + 1].split(":")[0]).exists()
                    for i, a in enumerate(argv) if a == "-v")
     assert _ping_args(argv) == ["--llm-ping", "--harness", "pi"]

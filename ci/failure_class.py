@@ -30,6 +30,10 @@ where <class> is `infrastructure` or `test`, and <case> names why. The infrastru
                           under the step (a result or coverage file that could not be written)
     environment-error     the log names another environment error (`Input/output error`, `Read-only file system`,
                           `Disk quota exceeded`, `Too many open files in system`) and no test case failed
+    name-resolution-failed  the log carries a failed name lookup (`Temporary failure in name resolution`, `Name or
+                          service not known`, `Could not resolve host`, `getaddrinfo ENOTFOUND`, `getaddrinfo
+                          EAI_AGAIN`, `nodename nor servname provided`, `Failed to resolve`) and no test case
+                          failed: the node's network failed under the step
     shard-infrastructure  a mutation shard stopped on another infrastructure failure of its node (its
                           `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no
                           test case failed
@@ -139,6 +143,12 @@ NO_SPACE = ("No space left on device",)
 # the words of their errno: the storage failed, the file system went read-only, a quota or the file table ran out.
 ENVIRONMENT_ERROR = ("Input/output error", "Read-only file system", "Disk quota exceeded",
                      "Too many open files in system")
+# What a failed name lookup prints (glibc, curl, node, macOS, pip/urllib3): the node's network, never the code under
+# test, so a stage that would otherwise be a test failure with no failed test case is infrastructure.
+NAME_RESOLUTION = (
+    "Temporary failure in name resolution", "Name or service not known", "Could not resolve host",
+    "getaddrinfo ENOTFOUND", "getaddrinfo EAI_AGAIN", "nodename nor servname provided", "Failed to resolve",
+)
 # Every lane runs pytest with `--max-worker-restart=2` (ci/jenkins-tier.sh, ci/verify_task.py, ci/mutation.py).
 MAX_WORKER_RESTART = 2
 # xdist's crash record: the whole text of the junit error it writes for the test a dead worker was running.
@@ -393,6 +403,9 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
         if hit:
             return infra("wheelhouse-failed", f"the wheelhouse could not be used ({hit.strip()!r})")
         if kind == "lint":
+            hit = _hit(seen, NAME_RESOLUTION)
+            if hit:
+                return infra("name-resolution-failed", f"a name lookup failed on this node ({hit.strip()!r})")
             return test("test-failure", "the lint lane failed (it writes no junit)"
                         + (f", exit status {status}" if status is not None else ""))
         if bound:
@@ -404,6 +417,9 @@ def classify(*, status: int | None, junit: Junit, log: str, error: str, kind: st
                 "no readable junit file" if junit.unreadable == junit.files else "a junit file with no test case")
         return infra("no-junit", f"the try left {what}"
                      + (f", exit status {status}" if status is not None else ""))
+    hit = _hit(seen, NAME_RESOLUTION)
+    if hit:
+        return infra("name-resolution-failed", f"a name lookup failed on this node ({hit.strip()!r})")
     return test("test-failure", "the step failed after the tests ran, none of them failed"
                 + (f" (exit status {status})" if status is not None else ""))
 

@@ -657,12 +657,12 @@ def test_llm_test_docker_ping_invocation_shape(ctl):
     assert argv[argv.index("--user") + 1] == "1000"
     label_i = argv.index("--label")
     assert argv[label_i + 1] == "ralphd.llm-test=acme"
-    ep_i = argv.index("--entrypoint")
-    assert argv[ep_i + 1] == "ralphd-engine"
+    # through the image's own entrypoint (which forwards the arguments), never
+    # a bypass of it (E.1)
+    assert "--entrypoint" not in argv
     assert "ACME_KEY=top-secret-value" in env_vars(argv)
     mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
-    assert [m.split(":", 1)[1] for m in mounts] == [
-        "/home/agent/.pi/agent/models.json:ro"]
+    assert [m.split(":", 1)[1] for m in mounts] == ["/config:ro"]
     assert argv[argv.index("--llm-ping") - 1] == "ralphd:pinned"
     assert argv[argv.index("--llm-ping"):] == [
         "--llm-ping", "--harness", "pi", "--model", "acme/big-model"]

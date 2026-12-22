@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from .config import OVERLAY_DIR
+from .providers import ENDPOINT_NOT_CONFIGURED, anthropic_endpoint_model
 
 
 def _env_path() -> Path:
@@ -112,8 +113,83 @@ def _tier_leaf_ref(leaf: object, fallback_ref: str | None) -> str | None:
     return fallback_ref
 
 
+def check_ref_route(harness: str, ref: str | None, decls: dict | None = None,
+                    *, where: str = "the model",
+                    anthropic: dict | None = None) -> None:
+    """The harness half of the route check, for one ref: a claude-code ref must
+    be `anthropic/*`; a codex ref must be OpenAI-family -- its provider
+    declares `wire: openai-responses` (`decls`), else the `"openai"` substring
+    decides. `check_hat_routes` applies it to every hat and tier rung, and
+    `ralphctl llm test` to the one pair it pings, so a run and a ping route
+    the same. Any other harness, and an empty ref, pass.
+
+    E.6: a claude-code ref that is a key of the profile's `anthropic_compatible`
+    `models` (`anthropic`, the persisted block) routes to that endpoint and is
+    accepted whatever its provider is spelled like; every other claude-code
+    ref still has to be `anthropic/*`."""
+    from .config import _model_family
+    if not ref:
+        return
+    key = _provider_key(ref)
+    if harness == "claude-code":
+        if anthropic_endpoint_model(anthropic, ref) is not None:
+            return
+        if key != "anthropic":
+            raise UnroutableHatModel(
+                f"{where} runs on the claude-code harness but is "
+                f"configured with model {ref!r}, whose provider "
+                f"{key!r} is not 'anthropic'; the claude-code harness "
+                f"only serves anthropic models")
+    elif harness == "codex":
+        if _model_family(ref, decls) != "openai":
+            raise UnroutableHatModel(
+                f"{where} runs on the codex harness but is "
+                f"configured with model {ref!r}, whose provider "
+                f"{key!r} is not an OpenAI-family route (declare "
+                f"`wire: openai-responses` on the provider to route "
+                f"it); the codex harness only serves OpenAI-family "
+                f"models")
+
+
+def check_declared_settings(harness: str, ref: str | None, decls: dict | None,
+                            env: Mapping[str, str] | None, *,
+                            where: str = "the model",
+                            anthropic: dict | None = None) -> None:
+    """E.3's preflight, for one ref: a codex ref whose provider declares
+    `base_url_env`/`token_env` (`decls`) needs both variables set (non-empty)
+    in `env`, the environment the hat's child would inherit. Raises
+    `UnroutableHatModel` naming the first unset one -- the codex wrapper would
+    refuse that dispatch (`codex_gateway_not_configured`), so a run refuses it
+    at start and `ralphctl llm test` before it pings. Undeclared names (the
+    harness's defaults), any other harness and an empty ref pass, as in 0.42.
+
+    E.6: a claude-code ref that is a key of the `anthropic_compatible` block
+    (`anthropic`) needs the block's endpoint and token variables set in `env`;
+    a missing one is refused here, never routed to the subscription."""
+    from .providers import declared_env_names, provider_of
+    if harness == "claude-code" and ref and anthropic_endpoint_model(anthropic, ref):
+        for name in (anthropic["baseUrlEnv"], anthropic["tokenEnv"]):
+            if not (env or {}).get(name):
+                raise UnroutableHatModel(
+                    f"{where} runs on the claude-code harness with model {ref!r}, "
+                    f"which the profile's anthropic_compatible block routes to its "
+                    f"endpoint, and {name} is not set; it does not fall back to "
+                    f"the subscription ({ENDPOINT_NOT_CONFIGURED})")
+        return
+    if harness != "codex" or not ref:
+        return
+    for name in declared_env_names(decls, ref):
+        if name and not (env or {}).get(name):
+            raise UnroutableHatModel(
+                f"{where} runs on the codex harness with model {ref!r}, "
+                f"whose provider {provider_of(ref)!r} declares the variable "
+                f"{name}, and {name} is not set; the codex harness does not "
+                f"start without it (codex_gateway_not_configured)")
+
+
 def check_hat_routes(cfg, *, home: Path,
-                     builtin_providers: Iterable[str] = ()) -> None:
+                     builtin_providers: Iterable[str] = (),
+                     env: Mapping[str, str] | None = None) -> None:
     """Task 009 (PRD requirement D, #60 pillar 4), widened by task 005
     (#68) to every configured tier rung, not just each hat's plain
     `model_for` answer: before iteration 1, resolve every
@@ -150,11 +226,25 @@ def check_hat_routes(cfg, *, home: Path,
     module deliberately leaves to `loop.py` alone (see `_tier_leaf_ref`
     above).
 
+    E.3: a codex hat's ref is OpenAI-family when its provider declares
+    `wire: openai-responses` (`cfg.provider_decls`, read from the run's
+    persisted `llm-wiring.json`), and by the `"openai"` substring otherwise.
+    With `env` (the environment a hat's child inherits), a codex rung whose
+    provider declares `base_url_env`/`token_env` also needs both set there
+    (`check_declared_settings`); `None` skips that preflight.
+
+    E.6: a claude-code hat or rung whose ref is a key of the profile's
+    `anthropic_compatible` `models` (`cfg.anthropic_compatible`) is routable,
+    and with `env` its endpoint and token variables must be set; every other
+    claude-code ref still has to be `anthropic/*`.
+
     `home` is required and keyword-only -- no ambient `$HOME` fallback --
     same refusal as `provider_keys()` itself (a caller that omits it gets
     a `TypeError` before `provider_keys()` ever reads a filesystem path).
     """
-    from .config import MODEL_HATS, _model_family
+    from .config import MODEL_HATS
+    decls = getattr(cfg, "provider_decls", None) or {}
+    anthropic = getattr(cfg, "anthropic_compatible", None) or {}
     available = provider_keys(home=home)
     builtin = set(builtin_providers)
     # With nothing declared (no models.json providers, no builtins) the pi
@@ -167,21 +257,12 @@ def check_hat_routes(cfg, *, home: Path,
             return
         key = _provider_key(ref)
         where = f"hat {hat!r}" + (f" tier {tier!r}" if tier else "")
-        if cfg.harness_for(hat) == "claude-code":
-            if key != "anthropic":
-                raise UnroutableHatModel(
-                    f"{where} runs on the claude-code harness but is "
-                    f"configured with model {ref!r}, whose provider "
-                    f"{key!r} is not 'anthropic'; the claude-code harness "
-                    f"only serves anthropic models")
-            return
-        if cfg.harness_for(hat) == "codex":
-            if _model_family(ref) != "openai":
-                raise UnroutableHatModel(
-                    f"{where} runs on the codex harness but is "
-                    f"configured with model {ref!r}, whose provider "
-                    f"{key!r} is not an OpenAI-family route; the codex "
-                    f"harness only serves OpenAI-family models")
+        harness = cfg.harness_for(hat)
+        if harness in ("claude-code", "codex"):
+            check_ref_route(harness, ref, decls, where=where, anthropic=anthropic)
+            if env is not None:
+                check_declared_settings(harness, ref, decls, env, where=where,
+                                        anthropic=anthropic)
             return
         if pi_checked and key not in routable:
             raise UnroutableHatModel(

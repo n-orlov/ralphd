@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # never reaches the image's config (history, ENV or LABEL). The hidden lockfile, which
 # records where each package came from, is left behind with the stage.
 FROM system AS npm-packages
-ARG PI_VERSION=0.84.1
+ARG PI_VERSION=1.10.0
 ARG CODEX_VERSION=0.171.0
 ARG PLAYWRIGHT_CLI_VERSION=0.1.14
 ARG NPM_REGISTRY=https://registry.npmjs.org

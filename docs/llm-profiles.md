@@ -26,6 +26,10 @@ billing:                            # optional (#298): who pays for this profile
   basis: chargeback                 # metered|subscription|chargeback|free [default: metered]
 builtin_providers: [anthropic]      # optional: providers pi serves without a models.json
                                     # entry; the start-time route check accepts them
+models:                             # optional (E.5): per-model settings
+  provider/model-id:
+    effort_map: {max: high}         # thinking level -> the provider's string; see
+                                    # "Remapping a model's effort levels"
 
 env:                                # env vars set in the container
   SOME_API_KEY: "literal-value"     # literal … # pragma: allowlist secret
@@ -102,17 +106,23 @@ Resolution rules:
   provider's quote, then `pricing:`, then the built-in table);
   `subscription`/`free` report `$0` and keep the would-be price apart as the
   list-equivalent, for those rows only. Fallbacks: no block means payer = the
-  profile name and basis = `metered`, and a `harness: claude-code` profile is
-  always `subscription` (any other basis is a `ProfileError`). A `harness:
+  profile name and basis = `metered`, and a `harness: claude-code` profile on
+  a subscription route is always `subscription` (any other basis is a
+  `ProfileError`); one whose default `model` its `anthropic_compatible` block
+  maps bills that block's basis instead (see "Claude Code on an
+  Anthropic-compatible endpoint" below). A `harness:
   codex` profile bills `metered` by default and refuses `subscription` (a
   `ProfileError`, and `ralphctl start --billing-basis subscription` exits `2`
   with `--billing-basis 'subscription' contradicts harness 'codex'`); a codex
   hat is always stamped `metered` unless the profile labels it `chargeback`
   or `free`, with the profile's payer. In a mixed run
   a `pi` hat under a `claude-code` profile is stamped with the profile name
-  and `metered`, and a `claude-code` hat under any other profile (or `--llm
-  host`) with the registry `config.yaml`'s `billing.subscription_payer`
-  (default `claude-code subscription`). Several profiles may share one payer
+  and `metered`, and a `claude-code` hat on a subscription route under any
+  other profile (or `--llm host`) with the registry `config.yaml`'s
+  `billing.subscription_payer` (default `claude-code subscription`) and
+  `subscription`; a `claude-code` hat whose resolved model the profile's
+  `anthropic_compatible` block maps is stamped with the profile's own payer
+  and the block's basis instead, whatever the profile's harness. Several profiles may share one payer
   label; their rows merge. `--llm host` takes payer and basis from the
   registry `config.yaml`'s `billing:` block (default `host models.json`,
   `metered`), and `--llm none` is never grouped. `ralphctl start
@@ -265,6 +275,35 @@ fronts. Key rotation mid-run: re-resolve the profile on the host (`ralphctl
 llm show gateway` prints it redacted) and push the fresh key with
 `PUT /config/llm`.
 
+### OpenAI-compatible gateways without the `developer` role
+
+pi 1.10.0 (the version the image pins as `PI_VERSION`) sends the system prompt of a
+**reasoning** model over an `openai-completions` provider with the `developer` role instead
+of `system`. It does so by default for the `openai` provider and for a base URL on
+`api.openai.com`; many OpenAI-compatible gateways reject that role with a 400. Declare it
+per model with pi's own `compat` block, and pi sends `system` instead:
+
+```yaml
+description: OpenAI-compatible gateway that has no developer role
+model: acme-gw/reasoner
+pi:
+  providers:
+    acme-gw:
+      baseUrl: https://llm.example.invalid/v1
+      api: openai-completions
+      apiKey: ${env:ACME_GW_KEY}
+      models:
+        - id: reasoner
+          name: Reasoner
+          reasoning: true
+          compat:
+            supportsDeveloperRole: false   # send `system`, never `developer`
+```
+
+`compat` is passed through to pi unchanged (`pi.providers` is merged verbatim), and a
+model's value overrides the provider's own. `ralphctl llm test <profile>` pings the model
+through the same path a run uses, so it shows the rejection before a run does.
+
 ### Worked cross-family example: one gateway, two model families, one bearer token
 
 `pi.providers` is a map, so nothing above is limited to one provider per profile.
@@ -397,7 +436,8 @@ gateway, keep the gateway profile (`harness: pi`), put
 Such a mixed run reports two payers (#298): the gateway profile's own
 `billing:` for its pi hats, and the registry `config.yaml`'s
 `billing.subscription_payer` (default `claude-code subscription`) for the
-`claude-code` hats, which always bill `subscription`. With `--llm claude-sub`
+`claude-code` hats, which bill `subscription` unless their model is opted into an
+`anthropic_compatible` endpoint. With `--llm claude-sub`
 and a `review=pi` hat as above, review is stamped `claude-sub` and
 `metered`; to show the gateway's own label instead, start on the gateway
 profile and move the subscription hats with `--harness-for HAT=claude-code`. A
@@ -467,9 +507,15 @@ ralphctl llm test claude-sub --hats --template mixed \
   --harness-for review=pi --model-for review=aigw-openai/some-model
 ```
 
-With `--hats`, the merged job is also checked as `start` checks it, with or
-without `--no-ping`: a `claude-code` hat whose model is not `anthropic/*` is
-refused with `start`'s message and exit `1` before any container runs.
+Plain or with `--hats`, what it pings is first checked as `start` checks a
+run, with or without `--no-ping`: a `claude-code` hat whose model is neither
+`anthropic/*` nor a key of the profile's `anthropic_compatible` `models`, or a
+`codex` hat whose model is not an OpenAI-family route, is refused with
+`start`'s message and exit `1` before any container runs. A `claude-code` hat
+on a mapped model passes only when the profile env sets both of the block's
+`base_url_env` and `token_env` variables; with either unset it is refused the
+same way (`claude_code_endpoint_not_configured`), never sent to the
+subscription.
 
 A gateway that resolves only on the host (a tailnet or VPN name) cannot be
 reached from the default docker bridge, and the ping fails `infra` with
@@ -523,6 +569,109 @@ An unset or unmapped level falls back to `medium`. The tier step-down of a
 codex hat's verify tier works unchanged on this table: whatever level the
 stepped-down rung carries maps to one of the three values.
 
+## Claude Code on an Anthropic-compatible endpoint (`anthropic_compatible`)
+
+By default every `claude-code` hat runs on the Claude subscription, with
+`CLAUDE_CODE_OAUTH_TOKEN`. A profile can opt chosen models into an
+Anthropic-compatible endpoint instead:
+
+```yaml
+anthropic_compatible:
+  base_url_env: EXAMPLE_ANTHROPIC_ENDPOINT   # names of variables, never values
+  token_env: EXAMPLE_ANTHROPIC_CRED
+  billing: metered                           # metered | chargeback
+  models:                                    # ralphd ref -> the endpoint's model name
+    example/glm-x: glm-x-endpoint-name
+```
+
+Routing is by model. A `claude-code` hat whose resolved model ref (after tier
+resolution) is a key of `models` is an opted-in hat: its Claude Code child gets
+`ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` from the two declared variables,
+runs the endpoint's model name, and never receives `CLAUDE_CODE_OAUTH_TOKEN`.
+Every other `claude-code` hat, an unmapped `anthropic/*` ref included, keeps the
+subscription exactly as before, so one job can mix both, and a tier override
+moves a hat on or off the endpoint with its model. The route check accepts a
+mapped ref whatever its provider is spelled like and still refuses every other
+non-`anthropic/*` ref on `claude-code`.
+
+An opted-in hat fails closed. A missing or empty endpoint or token variable
+refuses `start` (and `llm test`) naming the variable, and a dispatch that still
+finds one unset ends with `claude_code_endpoint_not_configured`, a `refused`
+fault (the `cc-endpoint` family); it never falls back to the subscription. The
+two names must be valid variable names, differ, not be names ralphd reserves and
+not collide with a provider block's `base_url_env`/`token_env`; `billing` and a
+non-empty `models` are required. The token's value is redacted whatever its
+variable is called and is kept out of every other hat's child environment,
+except a hat whose own route reads that same variable (a `codex` hat on the
+default gateway, when `token_env` is `AWS_BEARER_TOKEN_BEDROCK`). A declared
+name that another harness also reads or strips still feeds the opted-in hat. The
+block is persisted in the run's `llm-wiring.json` (`anthropicCompatible`), so
+`resume` keeps it; a profile without the block changes nothing.
+
+**Billing is decided per hat and model, not per harness.** An opted-in hat bills
+the block's `billing` basis (`metered` or `chargeback`) under the profile's own
+payer; every other `claude-code` hat stays `subscription` under the same payer
+(or `subscription_payer` when the profile is not a `claude-code` one). So a job
+can mix bases, a hat whose tiers cross a mapped and an unmapped model is stamped
+per dispatch by the model that tier resolved to, and the router's and the
+contract re-ask's side calls are stamped by their own model. A hat with any tier
+rung on the subscription still counts as potentially notional in a spend cap's
+display. The profile's own `billing.basis` follows its default `model`: when that
+model is a key of `models` the profile bills the block's basis (the default, and
+the only basis it accepts); otherwise `subscription` as before, and `ralphctl
+start` applies the same rule to `--model` and `--billing-basis`.
+
+The SDK's `total_cost_usd` is a list price, not what the endpoint charges, so
+for an opted-in hat it is counted in none of `costUSD`, `costDerivedUSD` and
+`listEquivalentUSD`. The cost is derived once per message from the operator's
+`pricing:` rate for the **ralphd ref** (never the endpoint's model name, which
+has no rate of its own) and is recorded as unknown, never as free, when the map
+has none; a route declared `free:` is a priced `$0`. Provider spend caps and the
+per-provider counters use the ralphd ref's provider, and the provider the wrapper
+stamps on the call's messages is that provider too, not a fixed `anthropic`.
+A spend cap holds an opted-in call to that derived cost message by message and
+can stop it mid-stream; a subscription call is watched exactly as without the
+block, on its folded `$0` until the SDK's list price arrives in the final result.
+An opted-in call reports no subscription rate-limit window: it neither feeds nor
+is held by the subscription's pre-start preempt report.
+
+## Remapping a model's effort levels (`effort_map`)
+
+A provider may accept other effort strings than the harness tables send, or may
+accept a level (`max`) that a table has no row for. A profile's top-level
+`models:` mapping lets one model entry say what its provider accepts. The key is
+the model ref a hat runs on, and `effort_map` maps ralphd's thinking levels
+(`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to the provider's
+strings:
+
+```yaml
+models:
+  example/model-a:
+    effort_map:
+      max: high          # the provider has no `max`
+      xhigh: high
+```
+
+After a hat's model and level are resolved (tier, then hat, then the job default,
+including a tier's own model and the one-step-lower level `tiers.lower_bundle`
+gives a retry), the map of the model the dispatch actually runs on wins over the
+harness's own table for that level:
+
+| Harness | What the mapped string becomes |
+|---------|--------------------------------|
+| `pi` | the `--thinking` argument |
+| `claude-code` | the SDK's `effort` option |
+| `codex` | `model_reasoning_effort`, sent as written |
+
+A level the map does not name behaves as without a map (`CODEX_EFFORT_TABLE`,
+`EFFORT_TABLE`, pi's own level), and a model with no entry is unchanged. A tier
+override to another model uses that model's map, not the hat's default model's.
+A map is validated when the profile resolves: a key that is not a thinking level,
+a value that is not a non-empty string, or an `effort_map` that is not a non-empty
+mapping is a `ProfileError` at `start`. `ralphctl` persists the maps in the run's
+`llm-wiring.json` (`models`), so `resume` keeps them. An entry without
+`effort_map` declares nothing here.
+
 ## Codex through an OpenAI gateway
 
 A hat on the `codex` harness runs the Codex CLI against an OpenAI-shaped AI
@@ -558,6 +707,88 @@ a `message_end` of `stopReason` `error` whose `errorMessage` begins
 classifier reports it as a configuration fault (the `codex-gateway` refusal
 family): use an OpenAI-gateway LLM profile for the hat. A model on any other
 route is refused earlier, at the route check.
+
+**A declared wire and declared variable names.** A provider block under
+`pi.providers.<name>` may declare, beside what pi reads (the same three keys are
+also accepted in a block under the profile's own top-level `providers.<name>`,
+shown after the bullets):
+
+```yaml
+env:
+  EXAMPLE_ENDPOINT: ${env:EXAMPLE_ENDPOINT}
+  EXAMPLE_CRED: ${env:EXAMPLE_CRED}
+pi:
+  providers:
+    example:
+      baseUrl: https://example.invalid/v1
+      api: openai-responses
+      apiKey: ${env:EXAMPLE_CRED}
+      wire: openai-responses     # this provider speaks the OpenAI Responses wire
+      base_url_env: EXAMPLE_ENDPOINT
+      token_env: EXAMPLE_CRED
+      models:
+        - id: qwen-x
+```
+
+- `wire: openai-responses` makes a codex hat on `example/qwen-x` routable although
+  the ref has no `openai` in it, and gives the hat an OpenAI-shaped thinking bundle
+  (`effort`). The route check and `JobConfig.bundle_for` use the declared wire
+  when there is one and the `openai` substring of the ref only as the fallback, so a
+  ref on an undeclared provider is refused (or shaped) exactly as before.
+- `base_url_env` and `token_env` name the variables that hold the endpoint and the
+  bearer token. The codex wrapper uses them in place of `AIGW_OPENAI_BASE_URL` and
+  `AWS_BEARER_TOKEN_BEDROCK` (the token's name becomes the config's `env_key`), keeps
+  them through its environment scrub, and when either is missing it does not start
+  `codex` (`codex_gateway_not_configured`, naming the declared variable).
+- Each name must be a valid environment variable name (letters, digits and `_`, not
+  starting with a digit, the whole string: a trailing newline or space is refused),
+  the two must differ, and neither may be a name ralphd
+  reserves (`RALPHD_*`, `PATH`, `HOME`, `CLAUDE_CODE_OAUTH_TOKEN` and the like). A
+  declaration that breaks a rule is a `ProfileError` naming the provider.
+- The same three keys may instead sit under a top-level `providers:` map of the
+  profile, which leaves `pi.providers` for what pi reads:
+
+  ```yaml
+  providers:
+    example:
+      wire: openai-responses
+      base_url_env: EXAMPLE_ENDPOINT
+      token_env: EXAMPLE_CRED
+  ```
+
+  Both spellings are supported YAML inputs and resolve through the same
+  validation and routing. A provider named in both has the union of its keys, and a
+  key set to two different values is a `ProfileError`. A top-level block that
+  declares any of the three carries nothing else (`baseUrl`, `models` and the rest
+  stay under `pi.providers`). Anything else under `providers:` (a block that
+  declares none of the three, or a `providers:` value that is not a mapping) is
+  ignored unread, as in 0.42: a `${env:}`, `${file:}` or `${cmd:}` reference in it
+  is never resolved, so it cannot fail the profile, and a `${cmd:}` there never
+  runs. `provider_decls`
+  is not a YAML key: it is what the resolved profile calls the validated result
+  internally, `{provider: {wire, baseUrlEnv, tokenEnv}}`, and it is what lands in
+  `llm-wiring.json` as `providers`.
+- The three keys are ralphd's: they are removed from the `models.json` pi reads. They
+  are persisted in the run's `llm-wiring.json` (`providers`: `wire`, `baseUrlEnv`,
+  `tokenEnv`, names only), so `resume`, `resume --llm-header` and a plain resume
+  after it, the engine's route check and `llm test` all route from the one record.
+  A profile with none of them writes no `providers` key.
+- The declared token's value is masked wherever the engine redacts, whatever its
+  variable is called (the redactor's name pattern need not match), and no hat's
+  child environment holds a token a provider declares for another provider: a codex
+  or pi hat keeps only its own provider's, a claude-code hat none. This holds from
+  the process the engine spawns, not only from the CLI it runs: the codex wrapper
+  starts without `CLAUDE_CODE_OAUTH_TOKEN` or the rest of what it strips, and, on a
+  provider that declares its own names, without `AIGW_OPENAI_BASE_URL` and
+  `AWS_BEARER_TOKEN_BEDROCK`; the claude-code wrapper starts without
+  `AWS_BEARER_TOKEN_BEDROCK`.
+- A codex hat whose provider declares `base_url_env` or `token_env` is refused at
+  start (and on every resume) when that variable is not set in the engine's
+  environment, naming it, so the run never dispatches a hat its wrapper would refuse.
+- `ralphctl llm test` resolves the same declarations: plain or with `--hats`, it
+  refuses a ref the run's route check would refuse and a declared variable the
+  profile env does not set, and the ping container gets the declarations staged
+  beside the pi config, so the ping uses the route and variables a run uses.
 
 Profile headers (a profile's `headers:`, a provider's own, and `--llm-header`
 ones) reach `codex` the same way the token does. A header value can be a

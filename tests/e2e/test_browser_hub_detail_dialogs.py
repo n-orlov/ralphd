@@ -103,6 +103,8 @@ def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw)
                           ).strip('"') == "Browse artifacts"
 
         # -- the reflect report ---------------------------------------------
+        # D.1: this asserts the raw (0.42) view, which the viewer chooses
+        pw.eval_js("(localStorage.setItem('ralphd.preview.mode', 'raw'), 'ok')")
         pw.click('button.artifact-item[data-artifact-key="report"]')
         body = _wait_for(pw, "document.querySelector('.text-dialog').textContent",
                          "artifact:  reflection/report.md")
@@ -830,7 +832,11 @@ def test_run_detail_opens_the_cost_dialog_from_the_cost_cell(tmp_path, pw):
 # The recording stub `docker` (tests/stub-docker/docker): the hub's delete goes
 # through the CLI's real removal sequence, and this test is about the browser
 # half -- it must not talk to a real daemon to prove that a row disappears.
-STUB_DOCKER = Path(__file__).parent.parent / "stub-docker" / "docker"
+# `docker_strict` wraps it so that a name it does not hold is answered the way
+# Docker answers it (its own missing-object line on stderr): E.2's strict
+# container reading takes nothing less as proof a container is absent, and the
+# hub refuses a delete (409 DELETE_REFUSED_CONTAINER_UNKNOWN) when it is undecided.
+STUB_DOCKER = Path(__file__).parent.parent / "stub-docker" / "docker_strict"
 
 _DIALOG_COUNT = "document.querySelectorAll('dialog').length"
 _DELETE_BUTTONS = "document.querySelectorAll('button.delete-run').length"

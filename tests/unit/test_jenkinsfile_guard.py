@@ -1673,3 +1673,112 @@ def test_the_registry_push_check_rejects_a_broken_pipeline(name, target, old, ne
         assert old in images, name
         images = images.replace(old, new, 1)
     assert registry_push_problems(jf, images), name
+
+
+# --- bounded workspace and build history (B.1) ---------------------------------------------------------------
+# An images build keeps no checkout on the agent (onNode's finally removes its own workspace and that
+# workspace's @tmp), and every job's builds are kept by age: 14 days, with a branch other than main of the
+# root job keeping at most 10 builds. The reports the root job publishes keep only the last build's copy.
+
+MUTATION_JENKINSFILE = REPO / "ci" / "mutation.Jenkinsfile"
+
+
+def _def_body(code: str, name: str) -> str:
+    m = re.search(r"\ndef " + re.escape(name) + r"\([^)]*\) \{", code)
+    return code[m.start():_close_of(code, m.end() - 1) + 1] if m else ""
+
+
+def _discarder(jf: str) -> str:
+    m = re.search(r"buildDiscarder\(logRotator\(([^\n]*)\)\)", _raw_code(jf))
+    return m.group(1) if m else ""
+
+
+def workspace_and_history_problems(jf: str, images_jf: str, mutation_jf: str) -> list[str]:
+    problems = []
+    on_node = _def_body(_raw_code(images_jf), "onNode")
+    clean = _def_body(_raw_code(images_jf), "cleanJobWorkspace")
+    try_shape = re.search(r"\n  node\(label\) \{\n    try \{\n(.*)\n    \} finally \{\n      cleanJobWorkspace\(\)\n    \}\n  \}\n\}",
+                           on_node, flags=re.S)
+    if not try_shape:
+        problems.append("onNode's node block is not a try whose finally runs cleanJobWorkspace")
+    elif "body()" not in try_shape.group(1) or "checkout(" not in try_shape.group(1):
+        problems.append("onNode's try does not hold the checkout and the body")
+    if not clean:
+        problems.append("the images job has no cleanJobWorkspace")
+    else:
+        tmp_open = re.search(r"\bdir\(pwd\(tmp: true\)\) \{", clean)
+        tmp_scope = clean[tmp_open.start():_close_of(clean, tmp_open.end() - 1) + 1] if tmp_open else ""
+        if "deleteDir()" not in tmp_scope:
+            problems.append("cleanJobWorkspace does not delete its workspace's @tmp (no deleteDir() in dir(pwd(tmp: true)))")
+        if "deleteDir()" not in clean.replace(tmp_scope, "", 1):
+            problems.append("cleanJobWorkspace does not delete its own workspace (no deleteDir() outside the @tmp block)")
+        if re.search(r"\bdir\((?!pwd\(tmp: true\))", clean) or "rm -rf" in clean or "deleteDir(" in clean.replace("deleteDir()", ""):
+            problems.append("cleanJobWorkspace removes something other than its own workspace and @tmp")
+        if "FlowInterruptedException" not in clean:
+            problems.append("cleanJobWorkspace swallows an abort")
+    for name, text in (("Jenkinsfile", jf), ("ci/images.Jenkinsfile", images_jf), ("ci/mutation.Jenkinsfile", mutation_jf)):
+        d = _discarder(text)
+        if "daysToKeepStr: '14'" not in d:
+            problems.append(f"{name}: the build discarder does not keep by age, 14 days")
+    root = _discarder(jf)
+    if "numToKeepStr: env.BRANCH_NAME == 'main' ? '' : '10'" not in root:
+        problems.append("the root job's non-main branches do not keep at most 10 builds (main keeps none by count)")
+    for name in (images_jf, mutation_jf):
+        if "numToKeepStr" in _discarder(name):
+            problems.append("a job other than the root keeps builds by count")
+    code = _raw_code(jf)
+    reports = re.findall(r"publishHTML\(\[[^\]]*\]\)", code)
+    if len(reports) != 2:
+        problems.append("the root job does not publish its two HTML reports")
+    for r in reports:
+        if "keepAll: false" not in r:
+            problems.append("a published report keeps every build's copy: " + r.split(",")[0])
+    return problems
+
+
+def test_the_images_job_cleans_its_workspace_and_every_job_bounds_its_history():
+    assert workspace_and_history_problems(
+        JENKINSFILE.read_text(), IMAGES_JENKINSFILE.read_text(), MUTATION_JENKINSFILE.read_text()) == []
+
+
+@pytest.mark.parametrize("name,target,old,new", [
+    ("cleanup-dropped", "images", "    } finally {\n      cleanJobWorkspace()\n    }\n  }\n}",
+     "    } finally {\n    }\n  }\n}"),
+    ("cleanup-not-in-finally", "images", "    } finally {\n      cleanJobWorkspace()\n    }\n  }\n}",
+     "    }\n    cleanJobWorkspace()\n  }\n}"),
+    ("tmp-kept", "images", "    dir(pwd(tmp: true)) {\n      deleteDir()\n    }\n", ""),
+    ("tmp-delete-dropped", "images", "    dir(pwd(tmp: true)) {\n      deleteDir()\n    }\n",
+     "    dir(pwd(tmp: true)) {\n    }\n"),
+    ("workspace-kept", "images", "    deleteDir()\n    dir(pwd(tmp: true)) {\n", "    dir(pwd(tmp: true)) {\n"),
+    ("workspace-delete-moved-into-tmp", "images", "    deleteDir()\n    dir(pwd(tmp: true)) {\n      deleteDir()\n",
+     "    dir(pwd(tmp: true)) {\n      deleteDir()\n      deleteDir()\n"),
+    ("deletes-the-parent", "images", "    dir(pwd(tmp: true)) {\n", "    dir('..') {\n"),
+    ("cleanup-abort-swallowed", "images",
+     "== 'FlowInterruptedException') {\n      throw err\n    }\n    echo 'workspace cleanup",
+     "== 'SomethingElse') {\n      throw err\n    }\n    echo 'workspace cleanup"),
+    ("images-count-only", "images", "daysToKeepStr: '14'", "numToKeepStr: '30'"),
+    ("images-wrong-age", "images", "daysToKeepStr: '14'", "daysToKeepStr: '30'"),
+    ("mutation-count-only", "mutation", "daysToKeepStr: '14'", "numToKeepStr: '50'"),
+    ("root-count-only", "jf", "daysToKeepStr: '14', ", ""),
+    ("root-no-branch-limit", "jf", "numToKeepStr: env.BRANCH_NAME == 'main' ? '' : '10'", "numToKeepStr: ''"),
+    ("root-branch-limit-20", "jf", "? '' : '10'", "? '' : '20'"),
+    ("report-keeps-all", "jf", "reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',\n                       keepAll: false",
+     "reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',\n                       keepAll: true"),
+])
+def test_the_workspace_and_history_check_rejects_a_broken_job(name, target, old, new):
+    texts = {"jf": JENKINSFILE.read_text(), "images": IMAGES_JENKINSFILE.read_text(),
+             "mutation": MUTATION_JENKINSFILE.read_text()}
+    assert old in texts[target], name
+    texts[target] = texts[target].replace(old, new, 1)
+    assert workspace_and_history_problems(texts["jf"], texts["images"], texts["mutation"]), name
+
+
+def test_the_workspace_and_history_check_fails_on_the_0_42_files():
+    jf, images, mutation = (JENKINSFILE.read_text(), IMAGES_JENKINSFILE.read_text(), MUTATION_JENKINSFILE.read_text())
+    jf = jf.replace("logRotator(daysToKeepStr: '14', numToKeepStr: env.BRANCH_NAME == 'main' ? '' : '10')",
+                    "logRotator(numToKeepStr: '30')").replace("keepAll: false", "keepAll: true")
+    images = images.replace("logRotator(daysToKeepStr: '14')", "logRotator(numToKeepStr: '30')").replace(
+        "    } finally {\n      cleanJobWorkspace()\n    }\n  }\n}", "    } finally {\n    }\n  }\n}")
+    mutation = mutation.replace("logRotator(daysToKeepStr: '14')", "logRotator(numToKeepStr: '50')")
+    problems = workspace_and_history_problems(jf, images, mutation)
+    assert len(problems) >= 6

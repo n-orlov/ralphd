@@ -147,6 +147,14 @@ def test_the_modal_navigates_a_directory_searches_with_q_and_pages_past_limit():
     assert "offset=200" in out["afterNext"]
 
 
+# D.1: a `.md` file is rendered (tests/e2e/test_browser_hub_markdown_preview.py), so the plain-text
+# preview is proven on a `.txt` entry.
+_TXT_PAGE = {**_PAGE, "entries": [
+    _PAGE["entries"][0],
+    {"path": "a.txt", "name": "a.txt", "kind": "text", "size": 5, "sizeDisplay": "5 B", "key": None, "title": ""},
+    _PAGE["entries"][2]]}
+
+
 def test_a_file_preview_is_one_fetch_of_that_file_with_text_and_a_truncation_notice():
     view = {"kind": "text", "content": "hello <b>x</b>", "truncated": True,
             "truncationNotice": "(preview truncated: the first 1.0 MiB of 3.0 MiB)",
@@ -154,16 +162,16 @@ def test_a_file_preview_is_one_fetch_of_that_file_with_text_and_a_truncation_not
     out = _run("""
       const dlg = await api.openArtifactBrowser('r');
       const before = calls.length;
-      byClass(dlg, 'artifact-row-open').find((b) => b.attributes['data-file'] === 'a.md').click();
+      byClass(dlg, 'artifact-row-open').find((b) => b.attributes['data-file'] === 'a.txt').click();
       await new Promise((r) => setImmediate(r));
       const pre = byClass(dlg, 'artifact-preview-text')[0];
       console.log(JSON.stringify({fetches: calls.slice(before),
         pre: pre ? text(pre) : null,
         notice: byClass(dlg, 'artifact-truncated').map(text),
         iframes: find(dlg, (n) => n.tag === 'iframe').length}));
-    """, responses=[{"match": "/artifacts/a.md", "body": view},
-                    {"match": "/artifacts?", "body": _PAGE}])
-    assert out["fetches"] == ["/api/runs/r/artifacts/a.md"]
+    """, responses=[{"match": "/artifacts/a.txt", "body": view},
+                    {"match": "/artifacts?", "body": _TXT_PAGE}])
+    assert out["fetches"] == ["/api/runs/r/artifacts/a.txt"]
     assert out["pre"] == "hello <b>x</b>"          # a text node, never markup
     assert out["notice"] == [view["truncationNotice"]]
     assert out["iframes"] == 0

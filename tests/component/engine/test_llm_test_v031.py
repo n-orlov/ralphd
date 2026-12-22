@@ -1,7 +1,7 @@
 """v0.31 #286: `ralphctl llm test` resolves and judges as `start` does.
 
 (a) `--hats` runs the engine's claude-code route check, with or without
-    `--no-ping`; (b) a claude-code 404 / `model_not_found` ping is `refused`, as
+    `--no-ping`, and plain `llm test` runs it on its one pair (E.3); (b) a claude-code 404 / `model_not_found` ping is `refused`, as
     in a run (pi's text-only 404 keeps `infra`, as in a run);
 (c) `--network` is resolved with `start`'s precedence and reaches the ping
 container; (d) a runner that exits non-zero shows a scrubbed tail of its
@@ -87,9 +87,46 @@ def test_harness_for_flag_reaches_the_route_check(ctl):
     assert "hat 'verify' runs on the claude-code harness" in res.stderr
 
 
-def test_the_route_check_only_applies_with_hats(ctl):
+# E.3 (v0.43) replaces `test_the_route_check_only_applies_with_hats`, which
+# pinned the 0.42 gap: plain `llm test` now checks its one pair as a run does.
+
+def _engine_refusal(harness: str, ref: str) -> str:
+    from ralphd.engine.llm import UnroutableHatModel, check_ref_route
+
+    with pytest.raises(UnroutableHatModel) as exc:
+        check_ref_route(harness, ref, where="the model")
+    return str(exc.value)
+
+
+def test_plain_llm_test_refuses_a_pair_the_runs_route_check_refuses(ctl):
     ctl.write_profile("sub", {"description": "sub", "harness": "claude-code",
                               "model": "acme/m1"})
+    res = ctl.run("llm", "test", "sub", "--no-ping")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "resolves OK" not in res.stdout
+    assert _engine_refusal("claude-code", "acme/m1") in res.stderr
+    assert not ctl.runs()
+
+
+def test_plain_llm_test_refuses_before_any_ping_container_runs(ctl):
+    ctl.write_profile("sub", {"description": "sub", "harness": "claude-code",
+                              "model": "acme/m1"})
+    res = ctl.run("llm", "test", "sub", "--image", PINNED_IMAGE)
+    assert res.returncode == 1
+    assert _engine_refusal("claude-code", "acme/m1") in res.stderr
+    assert not ctl.runs()
+
+
+def test_plain_llm_test_checks_the_harness_flag_pair(ctl):
+    ctl.write_profile("acme", {"description": "acme", "model": "acme/m1"})
+    res = ctl.run("llm", "test", "acme", "--no-ping", "--harness", "codex")
+    assert res.returncode == 1
+    assert _engine_refusal("codex", "acme/m1") in res.stderr
+
+
+def test_plain_llm_test_passes_a_pair_the_runs_route_check_routes(ctl):
+    ctl.write_profile("sub", {"description": "sub", "harness": "claude-code",
+                              "model": "anthropic/claude-sonnet-5"})
     res = ctl.run("llm", "test", "sub", "--no-ping")
     assert res.returncode == 0, res.stderr
     assert "resolves OK" in res.stdout
@@ -146,7 +183,7 @@ def test_network_flag_reaches_the_ping_container(ctl):
     assert res.returncode == 0, res.stderr
     (argv,) = ctl.runs()
     assert _network_of(argv) == "host"
-    assert argv.index("--network") < argv.index("--entrypoint")
+    assert argv.index("--network") < argv.index(PINNED_IMAGE)
 
 
 @pytest.mark.parametrize("template_net, registry_net, flag, expected", [

@@ -261,3 +261,59 @@ def test_a_pre_wave_cure_with_no_cured_when_renders_it_as_unknown(tmp_path):
             "### Diff range", 1)[0]
         assert "`cured_when`: unknown" in section, name
         assert "None" not in section, name
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.43 A.2 (prompts): the previous pass's cures that carried reviewer
+# probes are listed, and review runs their committed regression tests first.
+# ---------------------------------------------------------------------------
+
+PROBE_HEADING = "### Reviewer probes of the previous pass's cures"
+
+
+def _pass_with_probes(tmp_path, probed: list[int]):
+    root = tmp_path / "run"
+    sup = _supervisor(root, approach=1)
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
+    _init_git_repo(sup.workspace)
+    blocking = [_finding("requirement C.1", "evidence one", "cure one"),
+                _finding("requirement C.2", "evidence two", "cure two")]
+    findings.write_findings_json(sup.run.findings_json_file, blocking)
+    inserted = sup._take_cure_pass(1)
+    doc = sup.run.read_tasks()
+    paths = {}
+    for i in probed:
+        task = next(t for t in doc["tasks"] if t["id"] == inserted[i])
+        paths[inserted[i]] = [f"/run/ralphd/artifacts/review-probes/0001/{i + 1}/test_probe_{i}.py"]
+        task["reviewProbes"] = paths[inserted[i]]
+    sup.run.write_tasks(doc)
+    _commit(sup.workspace, "fix.txt")
+    return sup, inserted, paths
+
+
+def test_the_confirmation_prompt_lists_probed_cures_and_runs_their_tests_first(tmp_path):
+    sup, inserted, paths = _pass_with_probes(tmp_path, [0])
+    prompt = sup.build_prompt("review", extra=sup._confirmation_review_context())
+    flat = " ".join(prompt.split())
+
+    assert PROBE_HEADING in prompt
+    section = prompt[prompt.index(PROBE_HEADING):prompt.index("### Check these three")]
+    assert f"`{inserted[0]}`" in section
+    assert paths[inserted[0]][0] in section
+    # the cure without probes is not listed there
+    assert f"`{inserted[1]}`" not in section
+    assert "Before you write any new probe" in flat
+    assert "committed tests in the project's own test layout and run them with its own test runner" in flat
+    # the committed tests run before the checks, which come after the section
+    assert prompt.index(PROBE_HEADING) < prompt.index("### Check these three")
+    assert "docs/testing.md" not in prompt
+    assert "verify-task" not in prompt
+
+
+def test_the_confirmation_prompt_of_a_pass_without_probes_has_no_probe_section(tmp_path):
+    sup, _inserted, _paths = _pass_with_probes(tmp_path, [])
+    prompt = sup.build_prompt("review", extra=sup._confirmation_review_context())
+
+    assert SECTION_HEADING in prompt
+    assert PROBE_HEADING not in prompt
+    assert "Before you write any new probe" not in prompt

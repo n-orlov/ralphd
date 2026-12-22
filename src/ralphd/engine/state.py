@@ -967,7 +967,8 @@ INPUT_QUESTION_KINDS = ("findings", "secret", "petition_hold",
                         "verified_unchanged", "dead_end")
 INPUT_TRIGGERS = ("incurable", "reviewer_escalation", "cure_rounds_spent",
                   "commit_secret", "petition_hold", "verified_unchanged",
-                  "dead_end")
+                  "dead_end", "last_cure_pass")
+LAST_CURE_PASS_TRIGGER = "last_cure_pass"
 INPUT_JUDGES = ("review", "verdict_gate")
 # What the engine does when `expiresAt` passes with no answer (PRD E.3).
 INPUT_ON_TIMEOUT_CURE_NOW = "cure_now"
@@ -1326,15 +1327,16 @@ def input_question_findings(blocking: list[dict]) -> list[dict]:
 def input_on_timeout(trigger: str, cure_rounds_left: int, approach: int,
                      max_approaches: int, all_curable: bool = True) -> str:
     """What the engine does when the input timeout fires on a park (PRD E.3):
-    a reviewer escalation with cure rounds left on this approach cures now
-    from the remaining allowance; every other findings park moves to the next
+    a reviewer escalation, or the `last_cure_pass` confirmation (v0.43 A.8),
+    with cure rounds left on this approach cures now from the remaining
+    allowance and grants none; every other findings park moves to the next
     approach, or -- with none left -- holds `exhausted` (`approaches`). The
     timeout acts as an answer that accepts every finding, and an answer that
     cures is refused for a finding that is `curable: false` (cure rounds
     cannot fix it), so an escalation over such a finding takes the
     next-approach row instead."""
-    if (trigger == "reviewer_escalation" and cure_rounds_left > 0
-            and all_curable):
+    if (trigger in ("reviewer_escalation", LAST_CURE_PASS_TRIGGER)
+            and cure_rounds_left > 0 and all_curable):
         return INPUT_ON_TIMEOUT_CURE_NOW
     if approach < max_approaches:
         return INPUT_ON_TIMEOUT_NEXT_APPROACH
@@ -1656,7 +1658,10 @@ TERMINATION_CLASSES: tuple[str, ...] = (TERMINATION_CLASS_OPERATOR,
 # operator with no way to resolve. Written by `LoopSupervisor.
 # _step_verdict_gate` on every gate rejection (`_gate_rejection_ending`),
 # before the cure/replan/tail edge that rejection takes; overwritten by each
-# later gate rejection; absent for a run that has never had one.
+# later gate rejection; absent for a run that has never had one. A final
+# `last_cure_pass` park (v0.43 A.8) clears it until its round starts
+# (`CURE_TAKEN`) or a cut allowance replaces it by the spent park
+# (`CURE_UNAVAILABLE`).
 GATE_REJECTION_ENDING_MERITS = "rejected_on_the_merits"
 GATE_REJECTION_ENDING_CURE_TAKEN = "rejected_cure_taken"
 GATE_REJECTION_ENDING_CURE_UNAVAILABLE = "rejected_cure_unavailable"
@@ -4175,6 +4180,145 @@ def _depends_on_claimed_refusal(task_id: str, status: str) -> str:
         "reach a terminal status (or be skipped) on its own.")
 
 
+# PRD v0.43 A.6: a single resolver or steer `task-insert` that `supersedes`
+# exactly one `failed` or `petitioned` task takes over that task's dependents.
+# The engine names the re-pointed ids once the edit is accepted.
+DEPENDENTS_REPOINTED_EVENT = "task.dependents_repointed"
+REPLACEMENT_REPOINT_SOURCES = ("steer-replacement", "resolver-replacement")
+REPOINTABLE_DONOR_STATUSES: tuple[str, ...] = ("failed", "petitioned")
+
+
+def replacement_donor_id(data: dict, task: dict) -> str | None:
+    """The one task `task` (a task being inserted) supersedes, when it
+    supersedes exactly one and that task is `failed` or `petitioned` in
+    `data`; else `None` (nothing to re-point)."""
+    supersedes = task.get("supersedes")
+    if not isinstance(supersedes, list):
+        return None
+    ids = {str(s) for s in supersedes if s not in (None, "")}
+    if len(ids) != 1:
+        return None
+    donor_id = next(iter(ids))
+    donor = next((t for t in data.get("tasks") or []
+                  if isinstance(t, dict) and str(t.get("id")) == donor_id),
+                 None)
+    if donor is None or donor.get("status") not in REPOINTABLE_DONOR_STATUSES:
+        return None
+    return donor_id
+
+
+def repointed_depends_on(depends: list, donor_id: str,
+                         successor_id: str) -> list[str]:
+    """`depends` with `donor_id` swapped for `successor_id` (once)."""
+    out = [str(d) for d in depends if str(d) != donor_id]
+    if successor_id not in out:
+        out.append(successor_id)
+    return out
+
+
+def replacement_dependents(data: dict, donor_id: str) -> list[dict]:
+    """Every task of `data` whose `dependsOn` names `donor_id`, in plan order."""
+    return [t for t in data.get("tasks") or []
+            if isinstance(t, dict)
+            and donor_id in [str(d) for d in t.get("dependsOn") or []]]
+
+
+def replacement_repoint_errors(data: dict, task: dict, donor_id: str
+                               ) -> list[str]:
+    """Why re-pointing the dependents of `donor_id` onto `task` (the task
+    being inserted) must refuse the insert: a dependent the picker has
+    already claimed, a `dependsOn` cycle through `task`, or a dependency on
+    a later phase than the dependent's own. Empty means it may proceed.
+    Reads only."""
+    tasks = data.get("tasks") or []
+    successor_id = str(task.get("id"))
+    dependents = replacement_dependents(data, donor_id)
+    errors: list[str] = []
+    if donor_id in [str(d) for d in task.get("dependsOn") or []]:
+        # the inserted task waits on the task it replaces: re-pointing it
+        # like every other dependent would make it depend on itself.
+        errors.append(
+            f"re-pointing {donor_id} onto {successor_id} would make task "
+            f"{successor_id} depend on itself (a dependsOn cycle)")
+    for dep in dependents:
+        if dep.get("status") in TASK_CLAIMED_STATUSES:
+            errors.append(
+                f"re-pointing {donor_id} onto {successor_id}: "
+                + _depends_on_claimed_refusal(str(dep.get("id")),
+                                              str(dep.get("status"))))
+    edges = {str(t.get("id")): [str(d) for d in t.get("dependsOn") or []]
+             for t in tasks if isinstance(t, dict)}
+    ancestors: set[str] = set()
+    stack = [str(d) for d in task.get("dependsOn") or []]
+    while stack:
+        node = stack.pop()
+        if node in ancestors:
+            continue
+        ancestors.add(node)
+        stack.extend(edges.get(node, []))
+    for dep in dependents:
+        if str(dep.get("id")) in ancestors:
+            errors.append(
+                f"re-pointing {donor_id} onto {successor_id} would make task "
+                f"{dep.get('id')} and {successor_id} depend on each other "
+                "(a dependsOn cycle)")
+    if plan_phase_ids(data):
+        requested = task.get("phase")
+        phase = (requested if requested in plan_phase_ids(data)
+                 else earliest_open_phase_id(data))
+        own = _phase_index(data, phase)
+        for dep in dependents:
+            dep_index = _phase_index(data, dep.get("phase") if isinstance(
+                dep.get("phase"), str) else None)
+            if own is not None and dep_index is not None and own > dep_index:
+                errors.append(
+                    f"re-pointing {donor_id} onto {successor_id}: task "
+                    f"{dep.get('id')} (phase {dep.get('phase')!r}) would "
+                    f"depend on a task in the later phase {phase!r}")
+    return errors
+
+
+def emit_replacement_repoints(run: "RunDir", successor_id: str,
+                              donor_id: str, changed: list[tuple[str, list,
+                              list]], *, source: str) -> None:
+    """The audit of an accepted re-point: one `task.dependency_repointed`
+    per dependent (`changed`: `(task id, old dependsOn, new dependsOn)`),
+    then `task.dependents_repointed` naming them all. Nothing when empty."""
+    for tid, old, new in changed:
+        run.emit(DEPENDENCY_REPOINTED_EVENT, taskId=tid,
+                 removed=sorted(set(old) - set(new)),
+                 added=sorted(set(new) - set(old)), dependsOn=list(new),
+                 reason=(f"task {successor_id} supersedes {donor_id} "
+                         f"and takes over its dependents"),
+                 source=source)
+    if changed:
+        run.emit(DEPENDENTS_REPOINTED_EVENT, successor=successor_id,
+                 superseded=donor_id, taskIds=[c[0] for c in changed],
+                 source=source)
+
+
+def apply_replacement_repoints(run: "RunDir", successor_id: str,
+                               donor_id: str, *, source: str) -> list[str]:
+    """After a steer `task-insert` of `successor_id` landed: swap `donor_id`
+    for it in every dependent's `dependsOn`, in one `tasks.json` write, and
+    emit the audit. Returns the re-pointed ids."""
+    data = run.read_tasks()
+    changed: list[tuple[str, list, list]] = []
+    for t in replacement_dependents(data, donor_id):
+        if (t.get("status") in TASK_CLAIMED_STATUSES
+                or str(t.get("id")) == successor_id):
+            continue
+        old = [str(d) for d in t.get("dependsOn") or []]
+        new = repointed_depends_on(old, donor_id, successor_id)
+        t["dependsOn"] = new
+        changed.append((str(t.get("id")), old, new))
+    if changed:
+        run.write_tasks(data)
+        emit_replacement_repoints(run, successor_id, donor_id, changed,
+                                  source=source)
+    return [c[0] for c in changed]
+
+
 def steer_task_update(run: "RunDir", task_id: str, changes: dict,
                       vigilant: bool, *, justification: str | None = None
                       ) -> dict:
@@ -5523,6 +5667,45 @@ def task_effective_tier(task: dict) -> str:
     return task_baseline_tier(task)
 
 
+# The hub payload's `{task id: format_task_tier(task)}` map (D.2), beside `tasks`.
+TASK_TIER_DISPLAY_FIELD = "taskTierDisplay"
+TASK_LADDER_SPENT_MARKER = "ladder spent"
+TASK_LADDER_SPENT_TITLE = (
+    "this task already ran at the top tier (`hard`) and was still rejected, "
+    "so the tier ladder has nowhere left to escalate to")
+
+
+def format_task_tier(task: dict) -> dict:
+    """PRD v0.43 D.2: the hub's tier wording for one task, decided here so the
+    page only places text nodes (the `taskStatusText` discipline).
+
+    `text` is the effective tier, or `baseline -> effective` (with an arrow)
+    when escalation moved it off the baseline; a record with no recognised
+    `tier` reads `normal` (`task_baseline_tier`'s own degrade rule).
+    `marker`/`markerTitle` are the `ladder spent` pill and its explanation,
+    empty unless the record carries `tierLadderExhausted`. `lines` are the
+    task dialog's own lines: baseline, effective tier and the exhausted flag.
+    Read-only; never writes the record."""
+    baseline = task_baseline_tier(task)
+    effective = task_effective_tier(task)
+    exhausted = bool(isinstance(task, dict)
+                     and task.get(TASK_TIER_LADDER_EXHAUSTED_FIELD) is True)
+    text = effective if baseline == effective else f"{baseline} \u2192 {effective}"
+    return {
+        "text": text,
+        "baseline": baseline,
+        "effective": effective,
+        "ladderExhausted": exhausted,
+        "marker": TASK_LADDER_SPENT_MARKER if exhausted else "",
+        "markerTitle": TASK_LADDER_SPENT_TITLE if exhausted else "",
+        "lines": [
+            f"baseline tier: {baseline}",
+            f"effective tier: {effective}",
+            f"tier ladder exhausted: {'yes' if exhausted else 'no'}",
+        ],
+    }
+
+
 def task_row_effective_tier(tasks: list) -> str | None:
     """Task 019 (#68 requirement G, hub row): the highest effective tier ANY
     task in `tasks` currently sits at (task 014's escalation ladder,
@@ -6221,6 +6404,168 @@ def review_cure_root_id(tasks: list, task: dict,
     return root_cure_task_id(tasks, tid, current_pass_ids)
 
 
+# PRD v0.43 A.4: a task that supersedes a review cure carries that cure's
+# `cured_when`; the event names both tasks once the edit is accepted.
+CURE_CRITERIA_CARRIED_EVENT = "cure.criteria_carried"
+
+
+def cure_root_cured_when(run_root: Path, tasks: list,
+                         root_id: str) -> str | None:
+    """PRD v0.43 A.4: the `cured_when` of the root cure task `root_id` as the
+    cure pass recorded it (`cure-lineage.json`), else the root task's own
+    criteria when it carries one, else `None` (unknown). What
+    `LoopSupervisor._cure_replacement_lineage` has always rendered, shared
+    so the carry and the prompts read one value."""
+    cured_when = None
+    for p in read_cure_lineage(run_root)["passes"]:
+        payload = (p.get("findings") or {}).get(root_id) \
+            if isinstance(p, dict) else None
+        if isinstance(payload, dict):
+            cured_when = payload.get("curedWhen") or cured_when
+    if isinstance(cured_when, str) and cured_when.strip():
+        return cured_when
+    root = next((t for t in tasks if isinstance(t, dict)
+                 and t.get("id") == root_id), None)
+    crit = root.get("successCriteria") if isinstance(root, dict) else None
+    if (isinstance(crit, str) and crit.strip()
+            and crit != CURE_CRITERIA_WITHOUT_CURED_WHEN):
+        return crit
+    return None
+
+
+def cure_ruling_for(task_id: str, amendments: list | None, approach,
+                    applied_reopens=()) -> dict | None:
+    """PRD v0.43 A.4: the LATEST operator ruling that replaced or waived the
+    criteria of `task_id` -- a `replace` or `waive` entry, or a `reopen` one
+    the engine applied -- recorded in `approach` (an entry stamped with
+    another approach never counts; an unstamped one is read as this
+    approach). `None` when there is none."""
+    applied = set(applied_reopens)
+    chosen = None
+    for entry in amendments or []:
+        if str(entry.get("taskId")) != str(task_id):
+            continue
+        mode = entry.get("mode")
+        if mode == AMENDMENT_MODE_REOPEN:
+            if str(entry.get("file")) not in applied:
+                continue
+        elif mode not in (AMENDMENT_MODE_REPLACE, AMENDMENT_MODE_WAIVE):
+            continue
+        if entry.get("approach") is not None and entry["approach"] != approach:
+            continue
+        chosen = entry
+    return chosen
+
+
+def cure_replacement_chain_ids(tasks: list, task_id: str,
+                               current_pass_ids=None) -> list[str]:
+    """PRD v0.43 A.4: the ids from `task_id` (first) to the NEAREST
+    review-cure-origin task it replaces (last), along `supersedes` only --
+    `[task_id]` when `task_id` is itself a review-cure-origin task. Unlike
+    `review_cure_lineage_ids` it never follows `reopensCureTaskId`: a cure
+    that reopens an earlier pass's finding carries its own, later
+    `cured_when`, so the clause a substitute inherits is THAT cure's, never
+    the historical root's. The first link is resolved against
+    `current_pass_ids` exactly as `is_review_cure` resolves it."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    task = by_id.get(task_id)
+    if not isinstance(task, dict) or is_review_cure_origin(task):
+        return [task_id]
+    chain = review_cure_supersedes_chain(tasks, task, current_pass_ids)
+    return [task_id, *(str(t.get("id")) for t in chain or [])]
+
+
+def effective_cure_criteria(run_root: Path, tasks: list, task_id: str, *,
+                            amendments: list | None, approach,
+                            applied_reopens=(), current_pass_ids=None
+                            ) -> dict | None:
+    """PRD v0.43 A.4: the rule a cure (`is_review_cure`) `task_id` is held to,
+    or `None` when `task_id` is no cure. Walks the replacement chain from
+    `task_id` up to the nearest review-cure-origin task it replaces
+    (`cure_replacement_chain_ids`: `supersedes` only, so two hops are
+    followed, but a reopened earlier pass's cure is not) and takes the
+    NEAREST operator ruling on it (`cure_ruling_for`); with none, the rule is
+    that cure's own `cured_when`.
+
+    Returns `{"rootId", "original", "ruling", "rule", "waived"}`: `rootId` is
+    that nearest cure, `original` its `cured_when` (`None` when unknown),
+    `ruling` the entry or
+    `None`, `rule` the text to hold the work to (`None` for a waived
+    obligation or an unknown `cured_when`), `waived` true for a `waive`
+    ruling."""
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    task = by_id.get(task_id)
+    if task is None or not is_review_cure(tasks, task, current_pass_ids):
+        return None
+    path = cure_replacement_chain_ids(tasks, task_id, current_pass_ids)
+    root_id = path[-1]
+    original = cure_root_cured_when(run_root, tasks, root_id)
+    ruling = None
+    for tid in path:
+        ruling = cure_ruling_for(tid, amendments, approach, applied_reopens)
+        if ruling is not None:
+            break
+    if ruling is None:
+        return {"rootId": root_id, "original": original, "ruling": None,
+                "rule": original, "waived": False}
+    waived = ruling.get("mode") == AMENDMENT_MODE_WAIVE
+    text = str(ruling.get("text") or "").strip()
+    return {"rootId": root_id, "original": original, "ruling": ruling,
+            "rule": None if waived or not text else text, "waived": waived}
+
+
+def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
+                        amendments: list | None, approach,
+                        applied_reopens=(), current_pass_ids=None
+                        ) -> list[dict]:
+    """PRD v0.43 A.4: when the inserted `task` supersedes an `is_review_cure`
+    task, append the cure's effective rule (`effective_cure_criteria`: the
+    operator ruling's version along the replacement chain, otherwise the
+    `cured_when` of the nearest review cure that chain reaches -- the
+    superseded cure's own, never a reopened earlier pass's -- nothing for a
+    waived cure) to its
+    `successCriteria` IN PLACE, unless that text is already verbatim in it.
+    Returns one `{"taskId", "supersedes", "rootId", "clause", "ruling"}` per
+    clause appended (the data of the `cure.criteria_carried` events the
+    caller emits once the insert is accepted), `[]` when nothing was."""
+    carried: list[dict] = []
+    superseded = task.get("supersedes")
+    criteria = task.get("successCriteria")
+    # An insert that names no criteria at all (a steer `task-insert` may
+    # omit the key, or send `null`) still carries the cure's rule: it
+    # becomes the whole of its criteria. Any other non-string shape is left
+    # to the lint / the tool's own validation to refuse.
+    if criteria is None:
+        criteria = ""
+    if not isinstance(superseded, list) or not isinstance(criteria, str):
+        return carried
+    for sid in superseded:
+        if not isinstance(sid, str):
+            continue
+        eff = effective_cure_criteria(
+            run_root, tasks, sid, amendments=amendments, approach=approach,
+            applied_reopens=applied_reopens, current_pass_ids=current_pass_ids)
+        if eff is None or not eff["rule"]:
+            continue
+        clause = eff["rule"].strip()
+        if clause in criteria:
+            continue
+        base = criteria.rstrip()
+        sep = " " if base[-1:] in (".", "!", "?", ";") else "; "
+        criteria = f"{base}{sep}{clause}" if base else clause
+        record = {"taskId": task.get("id"), "supersedes": sid,
+                  "rootId": eff["rootId"], "clause": clause}
+        # `ruling` names the operator ruling file the clause came from, and
+        # is ABSENT (never null) when the clause is the root's own
+        # `cured_when` (SPEC.md's event table).
+        if eff["ruling"] is not None and eff["ruling"].get("file"):
+            record["ruling"] = eff["ruling"]["file"]
+        carried.append(record)
+    if carried:
+        task["successCriteria"] = criteria
+    return carried
+
+
 # A cure task built from a finding that carries no `cured_when` (a
 # hand-built fixture, or a finding recorded before `cured_when` existed)
 # still needs a non-empty criterion. It is this fixed sentence, never text
@@ -6247,6 +6592,137 @@ def _cure_task_description(finding: dict) -> str:
     evidence = str(finding.get("evidence") or "").strip()
     parts = [p for p in (clause, evidence) if p]
     return " -- ".join(parts) if parts else "resolve the review finding"
+
+
+# PRD v0.43 A.2: the reviewer's probes. Each review dispatch gets a fresh
+# attempt id and the directory `<artifacts>/review-probes/<attempt>/`; review
+# copies a proving probe into `<attempt dir>/<n>/` for the finding at 1-based
+# position `n` of the findings list it writes. A cure built from that finding
+# lists the regular files under that directory in its `description`, beneath
+# `REVIEW_PROBES_HEADING`, and records the same paths in `reviewProbes` so a
+# replacement (and the prompts built for either) read them without parsing
+# prose. None of this touches `FINDING_SCHEMA`: the position is the index in
+# the list the engine already holds.
+REVIEW_PROBES_DIRNAME = "review-probes"
+REVIEW_PROBES_HEADING = "### Reviewer probes"
+REVIEW_PROBES_LATEST_FILE = "latest"
+TASK_REVIEW_PROBES_KEY = "reviewProbes"
+_PROBE_ATTEMPT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def review_probe_attempt_dir(artifacts_dir: Path, attempt: str) -> Path:
+    """The probe directory of review dispatch `attempt` under `artifacts_dir`
+    (not created)."""
+    return Path(artifacts_dir) / REVIEW_PROBES_DIRNAME / str(attempt)
+
+
+def review_probe_files(artifacts_dir: Path, attempt: object,
+                       position: object) -> list[Path]:
+    """The regular files beneath `<attempt dir>/<position>/`, sorted, or `[]`
+    for a missing or empty directory, an attempt id or position that is not a
+    well-formed one (the id comes off disk), and anything that is not a
+    regular file: symlinks and special files are never listed, and a symlinked
+    directory is not descended into."""
+    if (not isinstance(attempt, str) or not _PROBE_ATTEMPT_RE.match(attempt)
+            or isinstance(position, bool) or not isinstance(position, int)
+            or position < 1):
+        return []
+    base = review_probe_attempt_dir(artifacts_dir, attempt) / str(position)
+    found: list[Path] = []
+    try:
+        if base.is_symlink() or not base.is_dir():
+            return []
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = Path(dirpath) / name
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                except OSError:
+                    continue
+                found.append(path)
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def reviewer_probes_section(paths: list[str]) -> str:
+    """The `### Reviewer probes` block a cure description carries for `paths`
+    (`''` for none)."""
+    if not paths:
+        return ""
+    return (f"{REVIEW_PROBES_HEADING}\n\n"
+            + "\n".join(f"- {p}" for p in paths))
+
+
+def finding_positions(full: list, subset: list) -> list[int | None]:
+    """The 1-based position in `full` of each element of `subset`, found by
+    identity first and, for an element that was copied on the way (a record
+    read back from disk), by equality among the positions not yet taken;
+    `None` for an element `full` does not hold. `subset` keeps `full`'s order
+    (a filter of it), so the walk never goes backwards."""
+    taken: set[int] = set()
+    out: list[int | None] = []
+    for item in subset:
+        pos = next((i for i, f in enumerate(full)
+                    if i not in taken and f is item), None)
+        if pos is None:
+            pos = next((i for i, f in enumerate(full)
+                        if i not in taken and f == item), None)
+        if pos is None:
+            out.append(None)
+        else:
+            taken.add(pos)
+            out.append(pos + 1)
+    return out
+
+
+def attach_review_probes(task: dict, paths: list[str]) -> None:
+    """Record `paths` on a cure `task` (`reviewProbes`) and list them in its
+    `description` under `### Reviewer probes`, once: paths the description
+    already names are not repeated, and the section is not duplicated."""
+    if not paths:
+        return
+    have = [p for p in task.get(TASK_REVIEW_PROBES_KEY) or []
+            if isinstance(p, str)]
+    merged = have + [p for p in paths if p not in have]
+    task[TASK_REVIEW_PROBES_KEY] = merged
+    description = str(task.get("description") or "")
+    new = [p for p in merged if f"- {p}" not in description]
+    if not new:
+        return
+    if REVIEW_PROBES_HEADING in description:
+        task["description"] = description.rstrip() + "\n" + "\n".join(
+            f"- {p}" for p in new)
+    else:
+        task["description"] = ((description.rstrip() + "\n\n")
+                               if description.strip() else "") + (
+            reviewer_probes_section(new))
+
+
+def carry_review_probes(tasks: list, task: dict) -> list[str]:
+    """PRD v0.43 A.2: a replacement of a review cure inherits that cure's
+    probes. For every id in the inserted `task`'s `supersedes` that names a
+    task carrying `reviewProbes`, those paths are attached to `task`
+    (`attach_review_probes`), in place; returns the paths attached. Nothing
+    else about `task` changes, and a predecessor with no probes adds
+    nothing."""
+    superseded = task.get("supersedes")
+    if not isinstance(superseded, list):
+        return []
+    by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    carried: list[str] = []
+    for sid in superseded:
+        prior = by_id.get(sid)
+        if not isinstance(prior, dict):
+            continue
+        paths = [p for p in prior.get(TASK_REVIEW_PROBES_KEY) or []
+                 if isinstance(p, str)]
+        carried.extend(p for p in paths if p not in carried)
+    if carried:
+        attach_review_probes(task, carried)
+    return carried
 
 
 def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
@@ -6867,10 +7343,18 @@ def _repair_cure_task_criteria(run: "RunDir", task: dict) -> None:
     A `cured_when` within the bound, and one whose overrun has no lossless
     fold, both leave `successCriteria` exactly as `cure_task_from_finding`
     built it -- `repair_criteria` returns `None` and this is a no-op.
+
+    PRD v0.43 A.6 (#351): a REMEDY cure (`remedyFor` set) has its criteria
+    counted by the remedy's own shared parser, `petitions.parse_remedy_
+    clauses` (`marked_lists=True`), so a marked list -- one clause per item
+    -- is never re-split at an item's internal punctuation. An ordinary
+    finding's cure keeps the prose bound `lint_proposal` applies.
     """
     old = task.get("successCriteria")
+    remedy_for = task.get("remedyFor")
     repaired = plan_ingestion.repair_criteria(
-        old, lints=("clause-count-overrun",))
+        old, lints=("clause-count-overrun",),
+        marked_lists=isinstance(remedy_for, str) and bool(remedy_for.strip()))
     if repaired is None:
         return
     lints, new = repaired
@@ -7032,7 +7516,9 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                       pre_cure_head: str | None = None,
                       pass_kind: str = "granted",
                       phase: str | None = None,
-                      pre_cure_repo_heads: dict | None = None) -> list:
+                      pre_cure_repo_heads: dict | None = None,
+                      probe_attempt: str | None = None,
+                      probe_positions: list | None = None) -> list:
     """Task 009 (PRD requirement C.1, #141; cured under task 006, C.1
     finding 4): append exactly one cure task per entry of `blocking` (in
     finding order) to `tasks.json` and return exactly one id per entry.
@@ -7282,6 +7768,15 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     freeze task (`freeze_id is None`) leaves this a no-op, same as the
     list-position splice already does in that case.
 
+    PRD v0.43 requirement A.2: `probe_attempt` names the review dispatch
+    whose verdict `blocking` came from and `probe_positions` gives, aligned
+    with `blocking`, each finding's 1-based position in the findings list
+    that dispatch wrote (`None` where unknown). A cure built from a finding
+    whose directory `<artifacts>/review-probes/<attempt>/<position>/` holds
+    regular files lists them under `### Reviewer probes` in its
+    `description` and in `reviewProbes`; no files, no section, no key. Both
+    parameters absent leaves every cure exactly as before.
+
     PRD v0.37 requirement A.4: on a PHASED plan every task this call
     appends (a cure task, and a fresh re-take task) carries a `phase`, and
     a plan without `phases` never gets the key. `phase` names the phase of
@@ -7326,10 +7821,41 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     # wrote, not a later engine-side repair of it.
     pass_findings: dict = {}
     lineage_phase: str | None = None
+    # PRD v0.43 A.6 requirement 3: a remedy's marked list longer than the
+    # clause bound arrives as consecutive findings carrying `chain_part`/
+    # `chain_parts` (`petitions.refuted_remedy_cure_findings`). Each part's
+    # cure task depends on the one built just before it; the lineage is
+    # recorded under every cure task's own phase. Those keys are ENGINE-
+    # owned: they are honoured only on the engine's own remedy insertion
+    # (`pass_kind="remedy"`, whose findings `refuted_remedy_cure_findings`
+    # builds from scratch), never on a reviewer's or a peer gate's finding,
+    # where the findings reader already names them as ignored keys.
+    engine_remedy_pass = pass_kind == "remedy"
+    previous_cure_id: str | None = None
+    cure_phases: dict = {}
     for index, finding in enumerate(blocking, start=1):
         new_task = cure_task_from_finding(approach, index, finding)
         new_task["id"] = _unique_task_id(new_task["id"], existing_ids)
         cure_task_id = new_task["id"]
+        chain_part = finding.get("chain_part")
+        chain_parts = finding.get("chain_parts")
+        in_chain = (engine_remedy_pass
+                    and isinstance(chain_part, int)
+                    and isinstance(chain_parts, int)
+                    and not isinstance(chain_part, bool)
+                    and chain_parts > 1 and 1 <= chain_part <= chain_parts)
+        if in_chain:
+            new_task["title"] = (
+                f"{new_task['title']} (part {chain_part} of {chain_parts})")
+            if chain_part > 1 and previous_cure_id is not None:
+                new_task["dependsOn"] = [previous_cure_id]
+        previous_cure_id = cure_task_id
+        if (probe_attempt and probe_positions is not None
+                and index <= len(probe_positions)):
+            attach_review_probes(new_task, [
+                str(p) for p in review_probe_files(
+                    run.artifacts_dir, probe_attempt,
+                    probe_positions[index - 1])])
         pass_findings[cure_task_id] = {
             "clause": str(finding.get("clause") or ""),
             "curedWhen": (finding.get("cured_when")
@@ -7348,6 +7874,7 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
             cure_phase = (_task_phase(tasks, finding.get("petitioned_task_id"))
                           or phase or phase_ids[-1])
             new_task["phase"] = cure_phase
+            cure_phases[cure_task_id] = cure_phase
             if lineage_phase is None and (
                     pass_kind != "granted" or phase is not None):
                 # PRD v0.37 D.4: the pass's lineage entry carries `planPhase`
@@ -7399,12 +7926,35 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         # it off (only REJECTED edges emit). Scanning `evidence` alone costs
         # defect 4 nothing: it plants the one id it wants re-pointed there
         # itself, as `"(petition REFUTED for task <id>)"`, under the same
-        # obligation match that failed the task in the first place.
+        # obligation match that failed the task in the first place. Since
+        # PRD v0.43 A.6 the engine's own remedy pass goes one step further
+        # and reads no prose at all (see just below).
         scan_keys = (("evidence",) if finding.get("remedy_for")
                      else ("clause", "evidence"))
-        for failed_id in _failed_task_ids_named_in(
+        if engine_remedy_pass:
+            # PRD v0.43 A.6: the engine's own remedy insertion knows its
+            # donor -- the `failed` task whose filed obligation the
+            # refutation matched (`petitioned_task_id`) -- so it redirects
+            # THAT task's dependents and no other's. Scanning the preamble
+            # would hand a different donor's dependents to this remedy
+            # whenever the judge's prose names that task, which in a
+            # verdict refuting two petitions sends them to the wrong chain.
+            # No matched donor, no redirect.
+            donor = finding.get("petitioned_task_id")
+            redirect_ids = [
+                t.get("id") for t in tasks
+                if isinstance(t, dict) and isinstance(donor, str)
+                and t.get("id") == donor and t.get("status") == "failed"]
+        else:
+            redirect_ids = _failed_task_ids_named_in(
                 " ".join(str(finding.get(key) or "")
-                         for key in scan_keys), tasks):
+                         for key in scan_keys), tasks)
+        # A chain redirects ONCE, onto its last part: the first part (and
+        # any between) must not take the dependents, or they would run
+        # after part 1 alone.
+        if in_chain and chain_part < chain_parts:
+            redirect_ids = []
+        for failed_id in redirect_ids:
             _repoint_dependents_onto_cure_task(
                 run, tasks, failed_id, cure_task_id)
 
@@ -7650,11 +8200,24 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
         # a `pre_cure_head` (a non-git workspace still gets a record, with
         # `preCureHead: null` -- the identical optionality `preCureHeads`
         # already gives that same caller-supplied value).
-        record_cure_pass_lineage(run.root, approach=approach,
-                                 pre_cure_head=pre_cure_head,
-                                 findings_by_cure_task_id=pass_findings,
-                                 kind=pass_kind, plan_phase=lineage_phase,
-                                 pre_cure_repo_heads=pre_cure_repo_heads)
+        if pass_kind == "remedy" and len(set(cure_phases.values())) > 1:
+            # PRD v0.43 A.6 requirement 3: remedies of different donor
+            # phases in one verdict each keep their own phase's lineage
+            # entry, not the first one's phase for the whole batch.
+            for entry_phase in dict.fromkeys(cure_phases.values()):
+                record_cure_pass_lineage(
+                    run.root, approach=approach, pre_cure_head=pre_cure_head,
+                    findings_by_cure_task_id={
+                        cid: found for cid, found in pass_findings.items()
+                        if cure_phases.get(cid) == entry_phase},
+                    kind=pass_kind, plan_phase=entry_phase,
+                    pre_cure_repo_heads=pre_cure_repo_heads)
+        else:
+            record_cure_pass_lineage(
+                run.root, approach=approach, pre_cure_head=pre_cure_head,
+                findings_by_cure_task_id=pass_findings,
+                kind=pass_kind, plan_phase=lineage_phase,
+                pre_cure_repo_heads=pre_cure_repo_heads)
     return inserted
 
 
@@ -9124,7 +9687,9 @@ def record_cure_pass_lineage(run_root: Path, *, approach: int,
     passes carry none. Readers filter on it (`_latest_granted_cure_pass`).
 
     Called once per granted cure pass, from `insert_cure_tasks` itself
-    (never from its two callers directly) -- so a THIRD caller of `insert_
+    (never from its two callers directly; a remedy insertion whose cures
+    sit in more than one plan phase calls it once per donor phase, PRD
+    v0.43 A.6) -- so a THIRD caller of `insert_
     cure_tasks` (`LoopSupervisor._insert_refuted_remedy_tasks`, #209 defect
     4) also gets a lineage entry for its own remedy-derived cure task, with
     no special case needed here beyond the `kind` tag above: a remedy

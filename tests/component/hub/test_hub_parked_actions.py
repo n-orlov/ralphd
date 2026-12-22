@@ -131,6 +131,13 @@ async function main() {
   const box = makeBox();
   renderParkedPanel(box, input.runId, input.pq);
   const card = box.children[0];
+  // v0.43 A.8: a number the test did not choose is whatever the panel itself
+  // rendered into the field (`"1"` on every trigger but `last_cure_pass`,
+  // where the default action sends no number and the field is blank).
+  const renderedRounds = card ? find(card, (n) => n.attrs && n.attrs.id === 'parked-cure-rounds') : null;
+  if (renderedRounds && input.cureRounds === undefined) {
+    document.__els['parked-cure-rounds'] = { value: String(renderedRounds.attrs.value ?? '1') };
+  }
   const checkboxes = card ? findAll(card, 'input').filter((n) => n.attrs.type === 'checkbox') : [];
   const textInputs = card ? findAll(card, 'input').filter((n) => n.attrs.type === 'text') : [];
   const textareas = card ? findAll(card, 'textarea') : [];
@@ -561,6 +568,27 @@ def test_answer_with_no_note_posts_no_note_key():
     out = _run(_PQ_MID, click="submit",
                responses=[{"ok": True, "body": {"outcome": "cure"}}])
     assert _posted(out)[1] == {"cureRounds": 1}
+
+
+_PQ_LAST_ROUND = dict(_PQ, inputQuestion=dict(
+    _PQ_MID["inputQuestion"], trigger="last_cure_pass", cureRoundsUsed=1,
+    cureRoundsAllowed=2, onTimeout="cure_now"))
+
+
+def test_the_cure_action_on_a_last_cure_pass_question_sends_no_number_of_rounds():
+    """v0.43 A.8: the hub's default (cure) action on the `last_cure_pass`
+    trigger posts an answer with NO `cureRounds`, so the engine starts the one
+    round that is left and grants none."""
+    out = _run(_PQ_LAST_ROUND, click="submit",
+               responses=[{"ok": True, "body": {"outcome": "cure"}}])
+    assert _posted(out) == (_ANSWER, {})
+    assert "grants no further round" in out["cardText"]
+
+
+def test_a_number_typed_on_a_last_cure_pass_question_is_still_sent():
+    out = _run(_PQ_LAST_ROUND, cureRounds="2", click="submit",
+               responses=[{"ok": True, "body": {"outcome": "cure"}}])
+    assert _posted(out)[1] == {"cureRounds": 2}
 
 
 def test_answer_posts_the_cure_rounds_the_operator_chose():

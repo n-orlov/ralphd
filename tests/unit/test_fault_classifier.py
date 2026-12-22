@@ -456,6 +456,9 @@ _REFUSAL_TEXT_CASES = [
      "cc-root"),
     ("cc-cli-missing", "claude_code_cli_not_found: /usr/bin/claude",
      "cc-cli-missing"),
+    ("cc-endpoint", "claude_code_endpoint_not_configured: EXAMPLE_ANTHROPIC_CRED is "
+                    "not set; the model is routed to the profile's endpoint",
+     "cc-endpoint"),
     ("codex-gateway-url", "codex_gateway_not_configured: AIGW_OPENAI_BASE_URL is not "
                           "set; the codex harness needs an OpenAI-gateway LLM profile",
      "codex-gateway"),

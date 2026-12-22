@@ -191,6 +191,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `verify` | verify | engine only (spend cap) | `replan` | `stagnation_exhausted` |
 | `review` | review | both | `worker` | `steering_pending_at_verified` |
 | `review` | review | both | `worker` | `review_cure_pending_at_verified` |
+| `review` | review | both | `worker` | `form_reverify_pending_at_verified` |
 | `review` | review | both | `finishing` | `verified` |
 | `review` | review | both | `replan` | `rejected_approach_left` |
 | `review` | review | both | `cure` | `rejected_curable_pass_available` |
@@ -305,6 +306,7 @@ stateDiagram-v2
     worker --> finishing : unschedulable_task_graph
     review --> worker : steering_pending_at_verified
     review --> worker : review_cure_pending_at_verified
+    review --> worker : form_reverify_pending_at_verified
     review --> finishing : verified
     review --> replan : rejected_approach_left
     review --> cure : rejected_curable_pass_available
@@ -1409,8 +1411,10 @@ re-asked forever just because it stays open). The episode reuses
 `_review_verdict(..., mid_run=True)` for the ENGINE side effect an ordinary
 review iteration already applies from the identical `petition_adjudications`
 payload field -- CONFIRMED entries persist at run scope
-(`petitions.record_confirmed_adjudications`), REFUTED entries move the
-matching `petitioned` task straight to `failed` carrying the remedy, and a
+(`petitions.record_confirmed_adjudications`), REFUTED entries with a `substance` remedy move the
+matching `petitioned` task straight to `failed` carrying the remedy (a `form`
+remedy leaves it `petitioned` with a pending re-verification the worker loop
+runs next, PRD v0.43 A.7), and a
 REFUTED `substance` remedy ALSO becomes one cure task through
 `state.insert_cure_tasks`, the same call review's own cure pass makes
 (`LoopSupervisor._insert_refuted_remedy_tasks`, #209 defect 4) -- and,
@@ -1425,8 +1429,29 @@ The substance remedy's own text is required to carry a case-insensitive
 v0.28 requirement C.1/C.2, #276): everything before that marker becomes
 the inserted cure task's `description` alone, and everything after it --
 bounded at `_REMEDY_MAX_CLAUSES` (5) checkable clauses, the same bound
-`cured_when` is held to -- becomes its `successCriteria` verbatim. A
-remedy with no marker, or whose criteria past the marker overrun that
+`cured_when` is held to -- becomes its `successCriteria`. Which clauses
+that text holds is decided by one parser, `petitions.parse_remedy_clauses`
+(PRD v0.43 A.6, #351): a marked list (every non-blank line opening with
+`<digits>.`, `<digits>)`, `-` or `*` plus content) is one clause per line
+and is stored as its own lines, markers as written, blank lines dropped;
+other text is split by the prose parser and stored with its clauses joined
+by `; `, or as written when that join would itself read as a marked item,
+so the stored criterion parses back to the same clauses at the cure
+criteria repair. A marked list longer than that bound is not refused: it
+is cut into parts of at most five items (`refuted_remedy_cure_findings`
+yields one finding per part, carrying `chain_part`/`chain_parts`) and
+`state.insert_cure_tasks` inserts them in one write as consecutive cure
+tasks, each depending on the one before it, each titled `(part i of n)`
+and keeping `remedyFor`, the petitioned task's phase and a lineage entry
+under that phase (remedies of different phases in one verdict record one
+entry per phase); the petitioned task's dependents are re-pointed once,
+onto the last part of its own chain, and sweep and freeze edges attach to
+every part as for any cure pass. The re-point follows the donor the
+refutation matched (`petitioned_task_id`), never task ids the remedy's
+prose happens to name, and `chain_part`/`chain_parts` count only on this
+engine-built remedy insertion: on a reviewer's or a peer gate's finding
+they are ignored keys and chain nothing. A
+remedy with no marker, or whose PROSE criteria past the marker overrun that
 bound, is refused on the review contract ladder by name
 (`transitions.review_remedy_errors`, the exact sibling of `review_cured_
 when_errors` for an overlong `cured_when`) rather than silently truncated,
@@ -1482,8 +1507,9 @@ that put the ancestor into `petitioned` is exactly what
 `_maybe_run_midrun_adjudication_episode` settles the next time it runs
 (before the next `pending_verify` hand-off): CONFIRMED leaves the ancestor
 exactly where it is (still `petitioned`, dependents still held, an operator
-ruling is the next move); REFUTED moves the ancestor to `failed` with the
-remedy attached, which -- being a `failed` status, not `petitioned` -- now
+ruling is the next move); REFUTED with a `substance` remedy moves the ancestor to `failed` with the
+remedy attached (a `form` remedy leaves it `petitioned` until its re-verification
+decides it), which -- being a `failed` status, not `petitioned` -- now
 DOES fall under the ordinary dead/doomed fixpoint, so every task that was
 merely held on it becomes properly doomed -- except that for a `substance`
 remedy the ENGINE now does the re-pointing itself (#209 defect 4): the same
@@ -1501,6 +1527,17 @@ A held dependent is therefore never
 permanently stuck: either the ancestor resolves and the hold lifts, or it
 fails and the hold becomes an actionable doom -- with, where the refutation
 named work, a replacement task already carrying its dependents.
+
+A replacement the resolver or the steer hat inserts is the third such path
+(v0.43 A.6): an edit that inserts exactly one task that `supersedes` exactly
+one `failed` or `petitioned` task has the dependents of that task re-pointed
+onto the inserted task by the engine, before the edit is checked
+(`LoopSupervisor._repoint_resolver_replacement` for a resolver batch, once, as a
+whole; `SteerToolBroker.repoint_replacement` for one steer `task-insert`). The
+edit is refused as a whole when that would touch an `in-progress` or
+`validation-failed` dependent, close a cycle or add a later-phase edge; an edit
+inserting several tasks that supersede the same task is not re-pointed, and the
+lint refuses it naming every dependent it leaves on that task.
 
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 
@@ -2078,7 +2115,7 @@ it calls `query()` with:
 | `mcp_servers` | `{"ralphd": <in-process SDK server>}` when the hat has tools, else empty |
 | `max_turns` | unset; the iteration timeout is the only bound |
 | `system_prompt` | the hat-tool naming line and the skills index, or empty when there is neither |
-| effort | the `EFFORT_TABLE` row for `thinking or effort` |
+| effort | the model's own `effort_map` string for `thinking or effort` (E.5) when it maps that level, else the `EFFORT_TABLE` row |
 
 **Bundled skills.** The CLI ships skills of its own (`deep-research`,
 `code-review`, `schedule`, ...). With the `Skill` tool not offered they never
@@ -2198,8 +2235,9 @@ provider (the LLM profile's headers and `--llm-header` ones, for example
   verbatim (`aigw-openai/openai.gpt-6.1-sol` gives `openai.gpt-6.1-sol`),
   `model_provider = "aigw"`, `service_tier = "auto"`, `model_reasoning_effort`
   from `CODEX_EFFORT_TABLE`, `web_search = "disabled"`.
-- `[model_providers.aigw]`: `name`, `base_url` (from `AIGW_OPENAI_BASE_URL`),
-  `env_key = "AWS_BEARER_TOKEN_BEDROCK"`, `wire_api = "responses"`,
+- `[model_providers.aigw]`: `name`, `base_url` (from `AIGW_OPENAI_BASE_URL`, or the
+  provider's declared `base_url_env`),
+  `env_key = "AWS_BEARER_TOKEN_BEDROCK"` (or the declared `token_env`), `wire_api = "responses"`,
   `request_max_retries` and `stream_max_retries` both 2, so the engine's fault
   ladder owns retrying, and `[model_providers.aigw.env_http_headers]`, which maps each header
   name of the `headers` map to the environment variable
@@ -2230,10 +2268,19 @@ claude-code gateway routing (`ANTHROPIC_*` credentials and routing,
 `CLAUDE_CODE_*`, `CLAUDE_CONFIG_DIR`, `CLAUDECODE`, `CLAUDE_EFFORT`,
 `CLAUDE_PID`), and the control-plane variables
 `_ChildProcessRunner._child_env` strips for every harness are already gone. It
-keeps `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL`, and sets
-`CODEX_HOME` to the scratch directory.
+keeps `AWS_BEARER_TOKEN_BEDROCK` and `AIGW_OPENAI_BASE_URL` (or the declared
+`base_url_env` / `token_env` the runner put in `wrapper.json`), and sets
+`CODEX_HOME` to the scratch directory; when the provider declares its own names
+the gateway defaults are another route's and are removed too
+(`strip_for_codex`). The runner applies the same `strip_for_codex` to the
+wrapper's own environment before spawning it, so the wrapper process never holds
+`CLAUDE_CODE_OAUTH_TOKEN` or another stripped variable either, and removes any
+token another provider declares from the codex and pi children's environments,
+and every declared token (and `AWS_BEARER_TOKEN_BEDROCK`) from a claude-code
+child's.
 
-When `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` is absent the wrapper
+When `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` (or a declared
+variable) is absent the wrapper
 does not start `codex` and ends in-band with a `message_end` of
 `stopReason: "error"` whose `errorMessage` begins `codex_gateway_not_configured`
 and names the missing variable, never a value. `engine/faults.py` classifies
@@ -2942,13 +2989,15 @@ including the REFUTED petition remedy a run-ending review inserts under
 requirement D.2, gets the same "settled is not done" protection one level
 over; since PRD v0.42 A.2 the test is `state.is_review_cure`, so a task of any
 origin whose `supersedes` chain reaches a review-cure task of the current cure
-pass is outstanding too). When it names
+pass is outstanding too; and, PRD v0.43 A.7, a `petitioned` task with a
+pending form re-verification). When it names
 anything, the verdict is discarded and the run defers exactly once back to
-`worker` through whichever of the two declared deferral edges names the
+`worker` through whichever of the three declared deferral edges names the
 blocker being acted on -- `steering_pending_at_verified` while anything on
 the steering side is outstanding, `review_cure_pending_at_verified` when a
-non-terminal cure task is the whole of what is left
-(`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
+non-terminal cure task is the whole of what is left,
+`form_reverify_pending_at_verified` when only a pending form re-verification is
+left (`LoopSupervisor._pending_at_verified_guard` is the single choice site, so
 the event log never records one blocker under the other's name); the
 ordinary dispatch loop then routes an unsettled message to the `steer` hat
 at absolute top priority (which consumes it only on a clean exit) or leaves
@@ -4713,7 +4762,9 @@ Three deliberate details:
   (`model_not_found`, only with the structured `http_status` a `claude-code`
   runner reports, so pi's text-only gateway 404 stays `infra`, in a run and in
   `llm test`), and the `claude-code` harness's own pre-flight
-  refusals `cc-version`, `cc-cli-missing` and `cc-root`, and the `codex`
+  refusals `cc-version`, `cc-cli-missing`, `cc-root` and `cc-endpoint`
+  (`claude_code_endpoint_not_configured`: an opted-in hat's endpoint or token
+  variable is unset), and the `codex`
   harness's `codex-gateway` (`codex_gateway_not_configured`), `codex-version`
   (`codex_version_too_old`) and `codex-cli-missing` (`codex_cli_not_found`). `matched_refusal()`
   needs a provider family to come with an HTTP 400, 401, 403 or 404 (the
@@ -5028,6 +5079,61 @@ warning naming the command and the sha or range, under each read's own unchanged
 for the commit scan's git reads and the changed-paths diff (`_workspace_diff_paths`), 10 seconds
 for the head readers (`rev-parse HEAD`), the workspace fingerprint's `ls-files` and the
 clean-tree `status --porcelain` check.
+
+## 12b. v0.43: converging cures, accurate cleanup and declared routes
+
+The v0.43 work is described where each part lives; this is the map of the engine seams, with
+the specification in SPEC.md and the operator surface in docs/cli.md.
+
+- **A.1 verify is told why it rejected.** `LoopSupervisor._verify_task_extra` adds the previous
+  rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
+  when `validationAttempts` is above zero, so a first or reopened verify carries none.
+- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start gets a
+  fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
+  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
+  keeps its original position through filtering, phase records and input parks, so a cure lists only
+  its own files (`reviewProbes`, in its description); a replacement inherits them
+  (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to
+  commit, run or re-run them. `FINDING_SCHEMA` is unchanged.
+- **A.3 the project's gate runs before the confirmation.** `pre_review_gate_cmd` (`start
+  --pre-review-gate`) runs a granted cure pass's gate once its cures settle, before any sweep, phase
+  review or confirmation dispatch (`engine/pre_review_gate.py`, `status.json`'s `preReviewGate`). A
+  first failure inserts one gate-repair task, checked by an engine rerun of the gate rather than by verify.
+  The pass itself is charged as a cure round when it is granted, as before; the gate and the repair task
+  add no charge on top and leave the pass's lineage and counters alone. Unset, nothing changes.
+- **A.4 a substitute carries the cure's `cured_when`.** A resolver or steer insert that supersedes a
+  review cure is normalised before the amendment check and the lint, so the effective clause (the
+  operator ruling's, or none when waived) travels down the replacement chain
+  (`cure.criteria_carried`), and the worker and verify prompts name the historical criteria apart from the
+  ruling's rule.
+- **A.5 a phased plan has no mid-plan review.** The episode is suppressed per approach
+  (`mid_plan_review.suppressed_phased`, once across restarts); phase and final reviews are untouched.
+- **A.6 a replacement takes over its predecessor's dependents.** See the third path above; the
+  remedy parser `petitions.parse_remedy_clauses` is the one reader at validation, insertion and criteria
+  repair, and a long marked list becomes a dependency-chained series of cures.
+- **A.7 a form remedy is re-verified, not failed.** A refuted petition with a `form` remedy leaves the
+  task `petitioned` with an engine-only pending re-verification (`formReverify`), which one engine-run
+  verify turns into `validated` or `failed` before holds, phase dispatch or success
+  (`transitions.ENGINE_FORM_REVERIFY_EXITS`).
+- **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
+  `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
+  shared allowance is left; an otherwise-curing answer with no number of rounds, or the timeout,
+  starts that round and grants none, and a waiver or replan answer keeps its usual outcome. A
+  mid-plan review and a run with the operator pause disabled are never intercepted.
+- **B.1, C.1-C.3 CI.** `ci/images.Jenkinsfile` cleans only its allocated workspace and `@tmp`, the CI jobs
+  keep age-bounded history, `ci/failure_class.py` reads a failed name lookup as infrastructure, a
+  target-mode shard plan may split a module by node, and the named timing tests wait on events through
+  `tests/event_wait.py` (docs/ci.md, docs/testing.md).
+- **D.1, D.2 the hub.** Markdown and JSON previews are built by DOM construction from an allowlist, never
+  by assigning untrusted text as HTML; the task table's tier pill is worded server-side
+  (`state.format_task_tier`, the `taskTierDisplay` map) and placed as text nodes.
+- **E.1-E.7 providers.** `ralphctl llm test` stages a writable pi config as a run does; `rm` and `status`
+  tell an absent, exited, running and unknown job container apart and record a scrubbed startup failure
+  tail; a provider block declares `wire`, `base_url_env` and `token_env` (`providers.
+  resolve_profile_providers`, persisted in `llm-wiring.json`); the image pins `PI_VERSION` 1.10.0; a
+  model's `effort_map` outranks the harness tables; a `claude-code` model mapped by `anthropic_compatible`
+  routes to its endpoint and is billed per hat and model (`JobConfig.billing_for(harness, model)`); a
+  subscription route does not warn about `$0` quotes (docs/llm-profiles.md).
 
 ## 12. Lexical-only pins (v0.17, G.6, #130; first cut)
 

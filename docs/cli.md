@@ -81,7 +81,9 @@ ralphctl start --prd <file|-> [options]
 | `--reflect` | off | run one extra `reflect` iteration after the job reaches a terminal state, writing a report + suggested prompt/skill diff to `artifacts/reflection/` (never touches the workspace or run state). That one attempt gets its own timeout floor (`REFLECT_TAIL_TIMEOUT_S`, 600s, still capped by `--iteration-timeout`) instead of the plain 60s floor every other phase gets once `--timeout` has already elapsed -- requirement C (#72): reflect is the run's own post-mortem and a deadline that has already ended the job must not starve the one attempt left to write it down. See [SPEC.md](../SPEC.md) §4.5 |
 | `--peer-plan-review` | off | opt-in peer plan-review gate (task 018, PRD requirement K, #101): a peer model approves or objects to the plan before `worker` starts, bounded by `peer_plan_review_max_revisions` revision round trips. Written to the run's `job.yaml` as `peer_plan_review` and visible in `GET /config` (`flags.peerPlanReview`); no `resume` equivalent -- like `--vigilant`/`--reflect`, it is a `start`-time choice only, replayed unchanged by `job.yaml` on every later `resume` |
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (task 020, PRD requirement L, #101): a second, independent peer model re-verifies completed work before terminal success. Written to the run's `job.yaml` as `peer_verdict_gate` and visible in `GET /config` (`flags.peerVerdictGate`); no `resume` equivalent, for the same reason `--peer-plan-review` has none |
-| `--mid-plan-review` | off | opt-in mid-plan review episode (task 022, PRD requirement K.2, #169): once per approach, once a declared fraction (`loop.MID_PLAN_REVIEW_FRACTION`) of the plan has already reached terminal-success, run one review iteration scoped to those requirements, opening a cure task per blocking finding through the existing cure machinery (`state.insert_cure_tasks`, the same path an ordinary review's own cure pass takes). Written to the run's `job.yaml` as `mid_plan_review` and visible in `GET /config` (`flags.midPlanReview`); no `resume` equivalent, for the same reason the two peer gates above have none |
+| `--mid-plan-review` | off | opt-in mid-plan review episode (task 022, PRD requirement K.2, #169): once per approach, once a declared fraction (`loop.MID_PLAN_REVIEW_FRACTION`) of the plan has already reached terminal-success, run one review iteration scoped to those requirements, opening a cure task per blocking finding through the existing cure machinery (`state.insert_cure_tasks`, the same path an ordinary review's own cure pass takes). Written to the run's `job.yaml` as `mid_plan_review` and visible in `GET /config` (`flags.midPlanReview`); no `resume` equivalent, for the same reason the two peer gates above have none. On a phased plan (one that declares `phases`) it has no effect: the phase review judges the same work, so the episode never runs and the engine emits `mid_plan_review.suppressed_phased` once per phased approach (with the flag on or off), once across a restart |
+| `--confirm-last-cure-pass` | off | ask the operator before the last cure round (v0.43 requirement A.8; job.yaml `confirm_last_cure_pass`, visible in `GET /config` as `flags.confirmLastCurePass`; no `resume` equivalent). With it on, a rejection from review or the peer verdict gate, at phase or final scope, that the rejection ladder would cure parks the run in `awaiting_input` instead when exactly one round is left of the approach's cure allowance (review's and the gate's passes share it): `inputQuestion.trigger` is `last_cure_pass`, and the question names the blocking findings and says this is the last round. The ladder's other steps keep their priority (a waiver, a reviewer escalation, an incurable finding, a spent allowance and a spent budget never reach it), and a mid-plan review and a run started with `--no-operator-input-needed-pause` are never intercepted. Answers: `ralphctl answer <run>` with no `--cure-rounds` (and no `--approaches`), like the input timeout, starts that last round from the existing allowance and grants none; `--cure-rounds K` keeps its ordinary meaning (add K rounds, cure); `--cure-rounds 0` and `--approaches +N` replan as at any park; waiving every finding is a pass; the hub's cure action sends no number of rounds on this trigger. The allowance is checked again at the answer and at the timeout: a budget change while parked that left no round replaces the question with the ordinary spent-rounds park (a fresh timer, whose expiry then takes the next-approach or exhaustion outcome) |
+| `--pre-review-gate CMD` | unset | run the project's own strict gate (lint, complexity, coverage) before the confirmation review (v0.43 requirement A.3; job.yaml `pre_review_gate_cmd`, visible in `GET /config` as `flags.preReviewGateCmd`; no `resume` equivalent). The engine runs `CMD` with `/bin/sh -c` in the workspace, as the agent user with the agent's scrubbed environment, once a granted cure pass of the final review, a phase review or the peer verdict gate has settled: its cure tasks and their replacements are `validated` (vigilant) or `completed` (otherwise); a reopened sweep and a retake are not waited for, and a mid-plan review or a petition remedy never runs it. It runs at the top of the worker pass. Until it ends, what the pass reopened (a sweep, a retake), every sweep task, a phase review that would be dispatched first and the confirmation review wait for it. A cure that a replacement supersedes, or one that was skipped, is no longer waited for; through a chain of replacements only the newest link is waited for, and a split cure's children are waited for in its place. A cure left `failed` with nothing to replace it never settles: no gate is run past it and neither the confirmation review, a phase review nor the held work is dispatched; the pass parks like an unreachable plan, naming the cure, until the plan is repaired (an accepted replacement validated in vigilant mode, completed otherwise); held work blocked behind the failed cure keeps it parked, and an answer that leaves the plan as it was parks it again rather than replanning. The same holds for a replacement that still reads `pending` but depends, directly or through other tasks, on a different cure left `failed` (or `skipped`) with nothing to replace it: it cannot move, so the park names that cure (`validation_exhausted` when it ran out of validation attempts), and once a repair makes it reachable the gate runs once, after every surviving cure and replacement has settled and before the reopened sweep and the confirmation. A task deferred behind other tasks (`untilTasks`) that also carries a time bound or an `until` command is not blocked by a dead task it waits behind: the pass waits for that release instead of parking, and the gate runs once the released task settles; a deferral that waits on the dead task alone parks the pass naming it. Its timeout is the iteration cap or the job's remaining time, whichever is less; its output is scrubbed by the engine's secret redaction. The run emits `pre_review_gate.passed` or `pre_review_gate.failed` (exit status, `timedOut`, and on a failure the last 4,000 characters of output); the first failure of a pass inserts ONE repair task (not a review cure: no cure pass is charged and the pass's lineage and counters stand) whose description carries the exit status and the last 4,000 characters of output and asks the worker to make the gate pass. Once the worker completes it the engine reruns the gate instead of verify, in either mode: exit 0 validates the task, anything else completes it with the failure in its notes and no validation retry. A failed rerun inserts and parks nothing and releases the hold; the confirmation review's prompt then carries the exit status and the last 4,000 characters of output under `## Pre-review gate failed`. An abort ends the gate like an iteration, and a resume that finds it still running (or inside the rerun) runs it again; a rerun that had already ended has its recorded result applied instead, and a repair task recorded but not yet inserted is inserted, so a stopped engine never runs a third gate or releases the hold ahead of the repair. It is no iteration, and the gate and its repair add no cure-pass charge: the granted pass counts as its cure round as before. Unset, nothing changes |
 | `--input-timeout MINUTES` | template `input_timeout`, else the registry's `input_timeout_min`, else `60` | the input timeout: how long a run parked in `awaiting_input` waits for `ralphctl answer` before the engine takes the park's timeout outcome (see `ralphctl answer` below). `0` = never; a negative value exits `2`. Written to the run's `job.yaml` as `input_timeout_min` (always explicit); `ralphctl budget <run> --input-timeout N|+N` changes it live |
 | `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A: what the run does at a dead end. `resolve` (default) hands it to the resolver; `pause` parks `unreachable` and `validation_exhausted` in `awaiting_input` for you (`no_selectable` and `stagnation` behave as on 0.40 under `pause`; under `resolve` the resolver sees them first, its `escalate` reply parks the run on a `dead_end` question, and, when it has nothing to offer or its budget is spent, they follow the 0.40 replan). Written to job.yaml as `dead_end` with `dead_end_source` (`default`, `template`, `flag`, `resume`); an unknown value exits 2 naming the choices. `ralphctl resume <run> --dead-end resolve\|pause` changes it, and `ralphctl status` shows it (`dead end:  pause (source flag)`) once something set it (a run on the default prints no such line and has no `deadEndSetting` key under `--json`), with the dead end in progress, if any. `ralphctl status --json` carries how many times the resolver was dispatched as `deadEndResolutions` (`{run, tasks}`, v0.41 B.6; the budgets are `dead_end_resolutions`, default 6, and `dead_end_resolutions_per_task`, default 2, and a spent one escalates the next dead end to you without dispatching the resolver) |
 | `--no-operator-input-needed-pause` | on (this is the disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable blocking finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with review's park key on `pauseReason` (SPEC.md §5.2's identifier table spells it), so an operator can answer it (`ralphctl answer <run-id>`; a ruling recorded with `ralphctl rule` does not answer it and a bare `ralphctl unpause` is refused) before that spend happens. This flag resolves the park at once with the outcome an unanswered park takes (archive and replan while an approach is left, else the `exhausted` (`approaches`) hold). The SAME flag also gates the peer verdict gate's own mirror (v0.27 requirement C.1, task 008; widened by cure task 002, this wave, to every blocking-set shape): a `verdict_gate` rejection parks with the gate's park key on `pauseReason` when a blocking finding is incurable or the current approach's cure rounds (`cure_pass_ceiling` plus any `budget --cure-passes` top-up, shared with review) are already spent -- whether the rejection's blocking findings are all curable, mixed, or all non-curable -- disabled by this same flag. Written to the run's `job.yaml` as `operator_input_needed_pause` (always an explicit `true`/`false`, unlike the two peer gates) and visible in `GET /config` (`flags.operatorInputNeededPause`); a `--template`'s own `operator_input_needed_pause:` key (SPEC.md §6.7) supplies the default when the flag is absent; no `resume` equivalent, for the same reason `--peer-plan-review`/`--peer-verdict-gate` have none |
@@ -99,7 +101,7 @@ ralphctl start --prd <file|-> [options]
 | `--review-clone-protocol <command>` | unset | the command line -- a workspace-relative script, plus any arguments it needs -- the `review` and `verdict_gate` hats run inside their disposable clone to prove that clone is what they are measuring, in place of the Python `pip install -e .` plus `__file__` assertion those prompts otherwise spell out (#208). A product with no `pyproject.toml` cannot satisfy that recipe, so a hat honouring its prompt measures nothing and rejects `curable: false` on every approach; naming the product's own equivalent here authorizes it at launch, where it is auditable, instead of through a mid-run `ralphctl amend --wave`. **The value is the command the hat runs, as written** (#265): the whole string is rendered **verbatim** into the `## Disposable-clone protocol (operator-authorized)` block -- the engine introduces no shell, performs no argv parsing on it and invents no quoting convention, so a script that itself requires an argument can be named through this same flag exactly as it is invoked anywhere else. Worked example: a Go product's `ci/review.sh` requires at least one argument and exits 2 with none, so `--review-clone-protocol 'ci/review.sh smoke'` names it complete with the argument it needs, and the hat sees `` `ci/review.sh smoke` `` in its prompt unchanged. A bare path with no arguments (the only shape used before #265) renders exactly as it always has. Written to the run's `job.yaml` as `review_clone_protocol` (so `resume` replays it) exactly like `--notifier-url` above, and when the flag is absent it falls back to the `--template`'s own `review_clone_protocol:` key (one of the template scalar fields, see "Templates" below); a key hand-added to a started run's own `job.yaml` reaches the config the same way. No registry-wide level (`ralphctl config`): the command is a property of one product's repository, not a fleet-wide default. The engine neither runs nor validates it -- it renders it into every hat's prompt as above, and the judging hat requires exit 0 before citing any measurement from that clone. Unset leaves the prompts' Python recipe as the protocol, so an existing run is unaffected |
 | `--llm <profile>` | `host` | LLM profile ([llm-profiles.md](llm-profiles.md)); falls back to the registry's `default_llm_profile` (`ralphctl config`) if set
 | `--billing-payer TEXT` | the `--llm` profile's `billing.payer` | who pays for this run's tokens, a free-text label (#298) written into the run's `job.yaml` `billing` block and shown by `ralphctl cost`/`status` and the hub's by-payer table. Falls back to the profile's `billing:` block (for `--llm host`, the registry `config.yaml`'s `billing:` mapping, see "Who pays" below), then to the profile name (`host models.json` for host). A blank value, or one holding a control character such as a newline, exits `2`; so does either billing flag with `--llm none` |
-| `--billing-basis metered\|subscription\|chargeback\|free` | the profile's `billing.basis`, else `metered` | how those tokens are billed (#298): `metered`/`chargeback` report the priced cost, `subscription`/`free` report `$0` with the list price apart as the list-equivalent. The `claude-code` harness always bills `subscription`, so a different basis on a `claude-code` profile exits `2`; a `codex` profile bills `metered` and `subscription` on it exits `2` too |
+| `--billing-basis metered\|subscription\|chargeback\|free` | the profile's `billing.basis`, else `metered` | how those tokens are billed (#298): `metered`/`chargeback` report the priced cost, `subscription`/`free` report `$0` with the list price apart as the list-equivalent. The `claude-code` harness bills `subscription`, so a different basis on a `claude-code` profile exits `2` -- unless the job's model is a key of the profile's `anthropic_compatible` `models`, which bills that block's basis (any other `--billing-basis` exits `2`); a `codex` profile bills `metered` and `subscription` on it exits `2` too |
 | `--llm-env KEY=VAL` | — | ad-hoc env additions to the LLM config (repeatable) |
 | `--llm-header NAME:VALUE` | none | set this HTTP header on every provider of the resolved pi config (`NAME=VALUE` also accepted; repeatable; a same-named header the profile already carries -- whether set per-provider or via the profile's own top-level `headers:` shorthand (#177) -- is overridden, others are kept; `${env:}`/`${file:}`/`${cmd:}` resolve on the host); falls back to a `--template`'s own `llm_header:` list (task 045, #177) — see [llm-profiles.md](llm-profiles.md) for the full flag > template > per-provider profile headers > top-level profile `headers:` precedence, and the `ralphctl resume` section below for `resume --llm-header`'s override |
 | `--forward-env NAME\|PREFIX_*` | — | forward host env var(s) into the container, by exact name or prefix glob (repeatable). Required for any non-standard vars — see [llm-profiles.md](llm-profiles.md) |
@@ -565,6 +567,45 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
 
+A run dir whose engine never wrote a `status.json` is a run that died at
+startup, and `status` says so instead of "not found" (v0.43 E.2). It asks docker
+about the job container through the strict reading `rm` uses (**absent** only on
+docker's explicit missing-container response for that name, as the whole of its
+error output — a refusal that merely quotes the phrase is **unknown**; **exited**, **running**, and
+**unknown** for a daemon that cannot say). An **exited** container reports
+`state: startup_failed` with its exit code and the last 50 lines of its log,
+scrubbed with the run's own secret map before any line is selected or split: `status`
+asks docker for the whole log (never `docker logs --tail`, which would cut it before
+the scrub), its two streams are scrubbed as docker returned them with line ends
+normalised to LF on each joined text (never stream by stream, so a CR ending one
+stream and an LF opening the other read as one line break, in whichever order the
+join puts the two streams), each stream alone and the two
+joined every supported way (stdout-then-stderr with and without a line break
+between, and the same the other way round), before any edge is trimmed. What every
+reading masks is carried back as source spans (the exact characters of the original
+stdout and stderr, reported by the redactor as it masks, never worked out afterwards by
+comparing the masked text with the original, and covering every occurrence of a
+registered value, also one that overlaps another value or itself) and the spans are united: a line is hidden when any span of any
+reading touches it and shown whole otherwise, so a line that only sits beside a
+credential in one reading (stdout's last line, no final line break, running on into
+the credential that opens stderr) stays (and every untouched line is shown, however
+long the log and however far apart two masked stretches sit), and only then are the
+last 50 lines taken (a secret that spans line breaks is masked whole, leading whitespace and all,
+even when it opens the stderr stream, runs from the end of stdout into stderr, has
+its CRLF split between the two, was written with CRLF or sits just
+before the last 50 lines, and each of its lines on its own when the log docker kept
+itself begins inside it); they are recorded in the run dir as
+`startup-failure.json` the first time `status` sees them, and later calls reuse
+the record without asking docker for the log again. An **absent** container
+reports `startup_failed` with no log (or the one already recorded). A **running**
+one reports `starting` and an **unknown** one `unknown`, neither claiming a
+failure; an inspect answer that is not valid UTF-8 is malformed and reads as
+**unknown** for `status` and `rm` alike. `--json` carries `startupContainer` (the four-state reading) and
+`startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
+`null` exit code when none exists). A `status.json` that exists but cannot be
+read, decoded as UTF-8 or parsed is a different error (exit `3`: "unreadable or malformed") from a
+run dir that does not exist ("not found").
+
 The `state:` line names up to two markers, space-separated after the raw
 state word, whenever they apply (issue #269). The first is the pause
 marker (the same one `ralphctl runs` and the hub run list render): `⏸ parked for input` marks an `awaiting_input` run: the engine is asking the operator about findings (a bare `ralphctl unpause` is refused, naming `ralphctl answer`). `⏸ held on <reason> escalation` marks a run directory written by 0.35 that was holding on an incurable-finding escalation — a pause kept in memory only, so its `state`
@@ -739,7 +780,12 @@ run is live or not dangling). Task 026 added the `"unknown"` reading: with no
 it says so instead of reporting docker's own `"absent"` answer ("looked, found
 no such container") for a container nothing ever looked at — `status` still
 exits 0 and renders the run from disk, `containerGone` stays `false`, and the
-human warning reads "has unknown liveness (no docker client here to ask)". `containerGone` keeps its original narrower meaning — `true`
+human warning reads "has unknown liveness (no docker client here to ask)". The
+same `"unknown"` reading (E.2) covers a docker client that ran but got no answer
+for the container — an unreachable daemon, a permission refusal, a malformed
+reply: only docker's own missing-container response is `"absent"`, so
+`containerGone` stays `false` and the warning reads "has unknown liveness
+(docker did not answer the inspect)". `containerGone` keeps its original narrower meaning — `true`
 only for the vanished-container case — so a machine consumer written against
 v0.6 reads the same value it always did; `dangling` is the field to ask about
 the condition `doctor`/`repair`/auto-resume act on.
@@ -1526,7 +1572,7 @@ reconstructed by knowing `engine/faults.py`' table by heart and grepping
   family means, the pattern, and the exact substring it matched in the error.
   For a `refused` fault it is the row of `REFUSED_SIGNATURES` that matched,
   printed the same way (`extra-usage` · `invalid-request` · `authentication` ·
-  `permission` · `not-found` · `model-not-found` · `cc-version` · `cc-cli-missing` · `cc-root` · `codex-gateway` · `codex-version` · `codex-cli-missing`):
+  `permission` · `not-found` · `model-not-found` · `cc-version` · `cc-cli-missing` · `cc-root` · `cc-endpoint` · `codex-gateway` · `codex-version` · `codex-cli-missing`):
   `signature: authentication -- the provider rejected the credentials
   (pattern authentication_(?:error|failed), matched "authentication_error")`.
   `(no signature matched)` for a work fault or a watchdog kill — never a guess.
@@ -2147,7 +2193,7 @@ the park will take:
 
 | Park | Outcome (`input.timed_out` `outcome`) |
 |------|---------|
-| `reviewer_escalation`, cure rounds left on this approach, every blocking finding curable | `cure_now`: no round is added, the run cures now from the remaining allowance on the same approach (no jump to a new approach) |
+| `reviewer_escalation` or `last_cure_pass`, cure rounds left on this approach, every blocking finding curable | `cure_now`: no round is added, the run cures now from the remaining allowance on the same approach (no jump to a new approach) |
 | `cure_rounds_spent` or `incurable`, an approach left (a reviewer escalation over a `curable: false` finding also takes this row, since cure rounds cannot fix it) | `next_approach`: archive and replan the next approach over the same tree, as `ralphctl answer <run> --cure-rounds 0` does |
 | `cure_rounds_spent` or `incurable`, no approach left | `exhausted_approaches`: the run holds `exhausted` with `exhaustedBudget: approaches`; `ralphctl resume <run> --approaches +1` continues it |
 | `secret` | never expires: `expiresAt` is `null` whatever the setting |
@@ -2166,6 +2212,8 @@ A park a plan phase's gate raised (the phase review or its peer gate, SPEC.md
 that phase: `--cure-rounds K` (K >= 1) cures the accepted findings in that
 phase, waiving every blocking finding sets its gate `passed`, and
 `--cure-rounds 0` archives the approach and replans.
+
+A `last_cure_pass` park (`--confirm-last-cure-pass`, table above) is answered the same way, with one difference: `ralphctl answer <run>` with no `--cure-rounds` starts the one round that is left and grants none, because the question asked for exactly that.
 
 `--no-operator-input-needed-pause` (job.yaml `operator_input_needed_pause:
 false`) means the timeout fires at the moment of the park: the run never waits
@@ -2383,7 +2431,9 @@ loads the run's authoritative task record and asks the engine's own legality
 check (`engine.state.task_status_change_refusal`, the same function the
 engine applies at apply time): the transition table, the operator-ruling exits
 (`petitioned -> validated` and `petitioned -> skipped`, legal in both the base
-and the vigilant table only as an operator ruling), the `failed -> skipped`
+and the vigilant table only as an operator ruling; the engine's own form
+re-verification verdict and supersession skip are not rulings and are never
+recorded through `--status`), the `failed -> skipped`
 justification rule, and the un-reopen guard, which an operator ruling on a task
 a cure pass re-opened (`preCureStatuses` in `status.json`) is exempt from
 (`pending -> validated`). An illegal ruling exits `2` with the engine's own
@@ -2862,11 +2912,25 @@ it deletes only when the run's recorded state is terminal (`succeeded`,
 (v0.36 requirement G — the budget hold has no iteration in flight at all,
 so it is accepted like a stopped run; plain `rm` gives it no refusal of its own
 either, only the generic container-still-exists one). Anything else —
-`starting`/`running`, an unrecognized state, or a `status.json` that is
-missing or unreadable — exits `5` with
+`starting`/`running` or an unrecognized state — exits `5` with
 "job still running (state: …) — `abort` first, then `rm --force`" and touches
 nothing at all: no container is removed and neither directory is deleted.
 Killing a live job stays explicit (`abort`, or `stop --force`).
+
+`rm` asks docker about the job container through the same strict reading
+`status` uses, and tells four states apart: **absent** (docker answered that no
+such container exists — the only evidence of absence), **exited**, **running**,
+and **unknown** (no docker client, an unreachable or refusing daemon, a
+malformed answer). A run dir with **no `status.json`** is a run whose engine
+died before writing one: with an exited container, `rm --force` removes the
+container through `stop`'s teardown and then the run; with an absent container,
+`rm --force` removes the run. A running container is refused (`5`) unless the recorded state is terminal
+(`on_complete: idle` keeps a finished run's container up on purpose), an
+unknown one always is,
+as is a `status.json` that exists but cannot be read, decoded or parsed — a missing file
+and a corrupt one are different things — and as is a container docker will not
+remove (the run is then kept, with its state). A recorded state other than the
+ones above, on a container that exists, is refused exactly as before.
 
 The reflect unwind's `finishing` state (task 012, #56; a settled verdict not
 yet written as a terminal state, sorted between `running` and `succeeded` in
@@ -2878,7 +2942,9 @@ container-still-exists refusal, and regardless of whether a container record
 exists (a crashed-mid-unwind run dir with no container left still gets the
 accurate reason rather than silently becoming plain-`rm`-deletable).
 `--force`'s terminal-state guard is deliberately widened to accept
-`finishing`, matching the hub's `ui_server.deletion_refusal` reasoning for the
+`finishing` (and `exhausted`) once the container has stopped — while the
+container is still running, a non-terminal run is refused with "job container
+is still running (state: …)" and nothing is touched (E.2) — matching the hub's `ui_server.deletion_refusal` reasoning for the
 same state (task 013): the verdict is already settled, so this is exactly the
 case `--force` exists to let an operator past — it costs nothing extra beyond
 what `--force` already costs for a terminal run (the container is stopped via
@@ -3404,7 +3470,10 @@ unreadable `${file:}`, failing `${cmd:}`) exits `1` with the same diagnostic
 `test <profile>` first resolves the profile on the host exactly like `start`
 (same exit codes: `3` unknown name, `1` unresolvable reference, unredacted
 since nothing is printed) -- no docker needed for this part. It resolves the
-env, mounts, `pi:` fragment and headers, `harness:` and `builtin_providers:`;
+env, mounts, `pi:` fragment and headers, `harness:` and `builtin_providers:`
+and the provider declarations (`wire`, `base_url_env`, `token_env`: staged as
+`llm-wiring.json` beside the pi config, so the ping routes as a run does; the
+route check, plain or with `--hats`, applies them);
 for `host` it stages the host's `~/.pi/agent` files with `!command` apiKeys
 resolved, as `start --llm host` does. If resolution succeeds and a docker
 daemon answers `docker version`, it pings every distinct (harness, model)
@@ -3412,9 +3481,12 @@ pair the run would use, each through the runner an iteration uses, in a
 throwaway container from the run image, as the agent uid:
 
 ```
-docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> \
-  --entrypoint ralphd-engine <image> --llm-ping --harness <h> [--model <m>]
+docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
 ```
+
+The command goes through the image's entrypoint, which forwards its arguments to the engine.
+The pi config is staged in a host directory mounted at `/config`, as a run's is, and the
+entrypoint copies it into an agent-owned, writable `~/.pi/agent`, so pi can write `auth.json`.
 
 Each pair is judged by its `IterationResult`, not the container's exit
 status, so an in-band provider error fails it. The output is one line per
@@ -3427,7 +3499,8 @@ ok  codex  aigw-openai/openai.gpt-5.6-sol
 ```
 
 A `codex` pair builds the same `CodexRunner` an iteration uses, so a ping
-without `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` fails as `refused:
+without `AIGW_OPENAI_BASE_URL` or `AWS_BEARER_TOKEN_BEDROCK` (or the provider's declared
+variable) fails as `refused:
 codex_gateway_not_configured: ...`, a Codex CLI below `CODEX_MIN_VERSION` as
 `codex_version_too_old`, and a missing one as `codex_cli_not_found`.
 
@@ -3457,17 +3530,27 @@ error is `model_not_found` is `refused`, as `not_found_error` is; a pi gateway
 | `--harness-for HAT=NAME` | none | as on `start`; repeatable; needs `--hats` |
 | `--no-ping` | off | resolve only; skip the container ping even when docker answers |
 
-With `--hats`, the merged job also goes through the route check `start` runs
-before iteration 1, before the ping and with or without `--no-ping`: a
-`claude-code` hat whose model or tier reference is not `anthropic/*` is
-refused with `start`'s message and exit `1`, and no container runs
-(`hat 'planning' runs on the claude-code harness but is configured with model
-'X', whose provider 'Y' is not 'anthropic'; ...`). A `codex` hat whose reference is not an OpenAI-family route is refused the
-same way (`... the codex harness only serves OpenAI-family models`). Only
-those rules apply:
-the pi provider-key rule reads the staged `~/.pi/agent/models.json`, which
-`llm test` stages only when it pings. Without `--hats` there is no route
-check.
+Before the ping and with or without `--no-ping`, every pair goes through the
+route check `start` runs before iteration 1: with `--hats` the merged job,
+without it the one pair (the profile's model on its harness, or on
+`--harness`). A `claude-code` hat whose model or tier reference is neither
+`anthropic/*` nor a key of the profile's `anthropic_compatible` `models` (E.6)
+is refused with `start`'s message and exit `1`, and no container runs (`hat
+'planning' runs on the claude-code harness but is configured with model 'X',
+whose provider 'Y' is not 'anthropic'; ...`; without `--hats` the message
+begins `the model runs on ...`). A reference the block maps passes whatever its
+provider is spelled like, but only when the profile env sets both of the
+block's `base_url_env` and `token_env` variables; an unset one is refused the
+same way (`... which the profile's anthropic_compatible block routes to its
+endpoint, and X is not set; it does not fall back to the subscription
+(claude_code_endpoint_not_configured)`). A `codex` hat whose reference is not
+an OpenAI-family route (the provider's declared `wire`, else `openai` in the
+ref) is refused the same way (`... the codex harness only serves OpenAI-family
+models`). A `codex` hat whose provider declares `base_url_env` or `token_env`
+is refused when the profile env does not set that variable, as a run's start
+refuses it (`... declares the variable X, and X is not set; ...`). Only those
+rules apply: the pi provider-key rule reads the staged
+`~/.pi/agent/models.json`, which `llm test` stages only when it pings.
 
 When docker isn't reachable (or `--no-ping` is given), the ping is skipped
 and resolution success alone is reported (exit `0`).
@@ -3771,9 +3854,12 @@ its provisioning line (the hub shows it in the `harness` column of its
 provisioning table), for example `worker    anthropic/claude-sonnet-5  [claude-code]`;
 each tier rung line (`worker.hard`, ...) carries the same `[harness]` suffix,
 the hat's, since a tier has no harness of its own.
-A `claude-code` hat must use an `anthropic/*` model ref (or none); the engine
-refuses any other ref at start with exit `5`, naming the hat, the tier, the ref
-and the harness.
+A `claude-code` hat must use an `anthropic/*` model ref (or none), or an explicit
+ref mapped by the profile's `anthropic_compatible` `models`: a mapped ref passes
+whatever its prefix when both the declared endpoint and token variables are set,
+and fails closed (`claude_code_endpoint_not_configured`) when either is unset. The
+engine refuses any other (unmapped non-`anthropic/`) ref at start with exit `5`,
+naming the hat, the tier, the ref and the harness.
 
 #### Per-(hat, tier) override table (`model_tiers:`, task 002)
 
@@ -4089,7 +4175,9 @@ Set `basis: subscription` when the host's `models.json` logs in with a
 subscription OAuth, so its traffic reports `$0` with a list-equivalent. The
 block is validated at every `start`, whatever `--llm` says; an unknown key or
 basis, or a blank label, exits `2`. `subscription_payer` applies to every
-named profile too: a `claude-code` hat always bills the subscription, so a
+named profile too: a `claude-code` hat bills the subscription (unless its model is
+opted into an `anthropic_compatible` endpoint, which bills the profile's own
+payer on the block's basis), so a
 `claude-code` hat in a run on a gateway profile is stamped with this label.
 `--llm none` writes no `billing` and is never grouped; giving
 `--billing-payer`/`--billing-basis` with it exits `2`. Like `pricing`, the
@@ -4839,7 +4927,17 @@ JSON endpoints served under `/api/`:
   the section's "Browse artifacts" button opens a modal over the listing below
   (directory navigation, a name search backed by `q`, paging, a preview pane
   and a download link per file; an html file previews in an `<iframe sandbox>`
-  with no `allow-scripts` and no `allow-same-origin`).
+  with no `allow-scripts` and no `allow-same-origin`, and a markdown file
+  renders as an allowlisted DOM built by the page's own renderer, never as
+  injected HTML: relative links open the target artifact, relative images load
+  through the raw route, and raw HTML, other schemes and paths outside the
+  artifacts root show as text; see SPEC.md §12 "Markdown previews"; a
+  `.json` file renders as a coloured token tree and a `.jsonl` file one tree
+  per line, staying raw when truncated, over 256 KiB or invalid; see "JSON
+  previews"; a rendered/raw toggle, remembered in the browser's
+  `localStorage`, switches either preview, and the PRD, markdown state-document
+  and reflection-report dialogs, to the plain text; `job.yaml` is always plain
+  text; see "Rendered/raw toggle").
 - `GET /api/runs/<id>/artifacts?offset=&limit=&q=&dir=&top=` and `GET
   /api/runs/<id>/artifacts/<path>` — what the job left behind in `artifacts/`,
   for the hub's **Artifacts** panel and its dialogs (issue #18.3, #294). The
@@ -5094,6 +5192,12 @@ JSON endpoints served under `/api/`:
   id that is not the plain name of a directory directly under
   `<registry>/runs/`, e.g. a percent-encoded `..` — answers `404`.
 
+  Once the state gate passes, the job container is read the way `rm` reads it
+  (v0.43 E.2): a container docker neither shows nor reports missing (an
+  unreachable or refusing daemon) answers `409` "cannot tell whether this run's
+  container exists …" with nothing deleted, and a container docker will not
+  remove answers `500` with the run kept.
+
   Which of the two answers a run would get is also *published*, as
   `deletable`/`deleteRefusal` on `GET /api/runs`' rows and on
   `GET /api/runs/<id>` (task 031, above), so the hub's delete button is
@@ -5216,6 +5320,16 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   run-detail payload (`tasks`), so no extra request is made, and the same
   text-nodes-only discipline applies: criteria are agent-authored prose full
   of backticks, `<` and fenced snippets.
+  Between status and title the table has a **tier** column (PRD v0.43 D.2): a
+  pill with the task's effective tier, `normal → hard` when escalation moved it
+  off the baseline, and a `ladder spent` marker (its title explains that the
+  task already ran at the top tier and was still rejected) once
+  `tierLadderExhausted` is set; a task with no `tier` reads `normal`. The words
+  come from the server (the payload's `taskTierDisplay` map, the same on an archived
+  approach's table); the page only places text nodes. Under 700px the column
+  hides and the same pill shows inside the status cell, so the table never
+  scrolls sideways. The task dialog lists `baseline tier:`, `effective tier:`
+  and `tier ladder exhausted:`.
   A **failed** row carries a second pill naming which kind of failed it is
   (task 025, issue #33: `requirement-unmet` or `validation-exhausted`, also on
   the row as `data-failure-kind`), and its dialog's `status:` line reads

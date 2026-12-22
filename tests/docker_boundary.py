@@ -60,6 +60,9 @@ class FakeDocker:
         self.exit_code = "0"                  # what `inspect --format {{.State.ExitCode}}` answers
         self.logs_out = ""                    # what `docker logs` prints on stdout
         self.logs_err = ""                    # ... and on stderr
+        self.inspect_error: str | bytes | None = None  # a daemon that refuses every inspect with this stderr
+        self.running_reply: str | bytes | None = None  # what `inspect --format {{.State.Running}}` prints for a known container, whatever its state
+        self.rm_error: str | None = None      # `docker rm` exits 1 with this stderr (the container stays)
 
     def canary_runs(self) -> list[str]:
         """Every start of the PATH canary `docker`, by any process."""
@@ -74,8 +77,23 @@ class FakeDocker:
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
         out, rc = self._answer(argv)
-        err = self.logs_err if argv[:1] == ["logs"] else ""
+        err = self._tail(argv, self.logs_err) if argv[:1] == ["logs"] else ""
+        if rc and argv[:1] == ["inspect"]:
+            # What a daemon says for a name it has no container by (or why it will not look).
+            err = self.inspect_error or f"Error response from daemon: No such object: {argv[-1]}"
+        if rc and argv[:1] == ["rm"]:
+            err = self.rm_error or ""
         return subprocess.CompletedProcess([DOCKER_NAME, *argv], rc, out, err)
+
+    @staticmethod
+    def _tail(argv: list[str], stream):
+        """A `docker logs` stream as docker selects it: only its last N lines under `--tail N`,
+        the whole stream without it."""
+        if "--tail" not in argv or not isinstance(stream, str):
+            return stream
+        n = int(argv[argv.index("--tail") + 1])
+        lines = stream.splitlines(keepends=True)
+        return "".join(lines[-n:]) if n > 0 else ""
 
     def has_image(self, ref: str) -> bool:
         return self.images is None or ref in self.images
@@ -99,14 +117,18 @@ class FakeDocker:
         if cmd == "run":
             return ("f" * 64 + "\n", 0) if "-d" in argv else ("", 0)
         if cmd == "inspect":
+            if self.inspect_error is not None:
+                return "", 1
             if "--format" not in argv:
                 return ("", 0) if argv[-1] in self.records else ("", 1)
             fmt, name = argv[argv.index("--format") + 1], argv[-1]
             if fmt == "{{.State.Running}}":
-                known = self.live | self.exited
+                known = self.live | self.exited | self.records
+                if self.running_reply is not None and name in known:
+                    return self.running_reply, 0
                 return (("true\n" if name in self.live else "false\n"), 0) if name in known else ("", 1)
             if fmt == "{{.State.ExitCode}}":
-                return (f"{self.exit_code}\n", 0) if name in self.live | self.exited else ("", 1)
+                return (f"{self.exit_code}\n", 0) if name in self.live | self.exited | self.records else ("", 1)
             if fmt == "{{.Image}}":
                 runs = [c for c in self.calls if c[:1] == ["run"]]
                 return (self.image_id(runs[-1][-1]) + "\n", 0) if runs else ("", 1)
@@ -122,7 +144,9 @@ class FakeDocker:
         if cmd == "ps":
             return "".join(f"{i}\n" for i in self.listed), 0
         if cmd == "logs":
-            return self.logs_out, 0
+            return self._tail(argv, self.logs_out), 0
+        if cmd == "rm" and self.rm_error is not None:
+            return "", 1
         if cmd in ("rm", "stop", "kill", "network", "volume"):
             return "", 0
         raise AssertionError(f"FakeDocker does not answer `docker {' '.join(argv)}`")
@@ -312,7 +336,10 @@ def fake_docker_installed(monkeypatch, tmp: Path):
 
     def sh(cmd, **kw):
         if cmd and cmd[0] == cli_main.DOCKER:
-            return fake(list(cmd[1:]))
+            # Through the product's own decoder, as `sh` reads a real client: an answer set as
+            # bytes (`running_reply`, `inspect_error`) is decoded exactly as real output would be.
+            return cli_main.decoded_process(
+                fake(list(cmd[1:])), keep_line_ends=kw.get("keep_line_ends", False))
         return real_sh(cmd, **kw)
 
     monkeypatch.setenv("PATH", f"{_canary_bin(fake, tmp)}{os.pathsep}{os.environ.get('PATH', '')}")

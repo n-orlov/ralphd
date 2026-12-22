@@ -247,3 +247,42 @@ def test_the_wrapper_script_hands_its_arguments_to_the_recipe(tmp_path):
                           env={**os.environ, "PYTHON": os.sys.executable})
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines()[0] == "areas touched: cli"
+
+
+# --- a module split across shards (C.2 rollout, stage 1) -------------------------------------------
+
+SPLIT_MODULE = "tests/component/cli/test_big.py"
+SPLIT_PLAN = {"selections": {
+    "unit": {"shards": [{"id": "unit-01", "modules": ["tests/unit/test_a.py"]}]},
+    "component": {
+        "module_seconds": {SPLIT_MODULE: 300.0, "tests/component/cli/test_a.py": 10.0},
+        "node_seconds": {f"{SPLIT_MODULE}::test_one": 150.0, f"{SPLIT_MODULE}::test_two[x-1]": 150.0},
+        "shards": [
+            {"id": "component-01", "modules": [], "nodes": [f"{SPLIT_MODULE}::test_one"]},
+            {"id": "component-02", "modules": ["tests/component/cli/test_a.py"],
+             "nodes": [f"{SPLIT_MODULE}::test_two[x-1]"]}]}}}
+
+
+def test_a_module_split_across_two_shards_is_selected_once_and_is_not_unplanned(tmp_path):
+    _plant(tmp_path, "tests/unit/test_a.py", SPLIT_MODULE, "tests/component/cli/test_a.py")
+    chosen = vt.select(SPLIT_PLAN, ["src/ralphd/cli/main.py"], TABLE, tmp_path)
+    assert "unplanned" not in chosen["component"]
+    assert chosen["component"] == {"component-01": [SPLIT_MODULE],
+                                   "component-02": ["tests/component/cli/test_a.py"]}
+    listed = [m for group in chosen["component"].values() for m in group]
+    assert len(listed) == len(set(listed))
+    assert [a for a in vt.pytest_args(chosen, 8) if a == SPLIT_MODULE] == [SPLIT_MODULE]
+
+
+def test_a_module_listed_in_two_shards_reaches_pytest_once(tmp_path):
+    chosen = {"areas": ["cli"], "unit": [], "component": {"component-01": [SPLIT_MODULE],
+                                                          "component-02": [SPLIT_MODULE]}}
+    assert vt.pytest_args(chosen, 8).count(SPLIT_MODULE) == 1
+
+
+def test_an_old_whole_module_plan_selects_as_before(tmp_path):
+    _plant(tmp_path, "tests/unit/test_a.py", "tests/component/cli/test_a.py",
+           "tests/component/cli/test_c.py")
+    chosen = vt.select(PLANTED_PLAN, ["src/ralphd/cli/main.py"], TABLE, tmp_path)
+    assert chosen["component"] == {"component-01": ["tests/component/cli/test_a.py"],
+                                   "component-02": ["tests/component/cli/test_c.py"]}

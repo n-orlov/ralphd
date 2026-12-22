@@ -48,7 +48,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_bound, wait_for_event
 
 # ---------------------------------------------------------------------------
 # 1. the declared task-status table -- enumerable successors, both variants
@@ -551,6 +551,11 @@ def test_no_status_change_while_a_long_running_hat_executes(tmp_path, registered
 
     handler_started = threading.Event()
     handler_finished = threading.Event()
+    # The overlap is a handshake, not a race against the clock: the hat
+    # holds until the sampler has read the plan once while it is in
+    # flight, then runs on for SLEEP_S while the sampler keeps reading.
+    sampled_in_flight = threading.Event()
+    step_done = threading.Event()
     SLEEP_S = 0.35
 
     class _SlowAgent:
@@ -559,6 +564,7 @@ def test_no_status_change_while_a_long_running_hat_executes(tmp_path, registered
 
         async def run(self, prompt, transcript, **kw):
             handler_started.set()
+            sampled_in_flight.wait(wait_bound())
             time.sleep(SLEEP_S)
             r = IterationResult(exit_code=0)
             r.final_text = ('reporting\n' +
@@ -574,18 +580,27 @@ def test_no_status_change_while_a_long_running_hat_executes(tmp_path, registered
     samples: list[str] = []
 
     def sample_loop():
-        if not handler_started.wait(scaled(2.0)):
+        # wait for the hat to start (or the step to end without it), however
+        # long a loaded host takes the supervisor to get there
+        if not wait_for_event(
+                lambda: (True if handler_started.is_set()
+                         else False if step_done.is_set() else None),
+                what="the hat to start"):
             return
         while not handler_finished.is_set():
             doc = run.read_tasks()
             samples.append(doc["tasks"][0]["status"])
+            sampled_in_flight.set()
             time.sleep(0.01)
 
     sampler = threading.Thread(target=sample_loop)
     sampler.start()
 
     edges = (tr.T("planning", "task019_status_reported"),)
-    outcome = asyncio.run(sup._step_generic_hat(STATUS_STATE, edges))
+    try:
+        outcome = asyncio.run(sup._step_generic_hat(STATUS_STATE, edges))
+    finally:
+        step_done.set()
     sampler.join(scaled(2.0))
 
     assert samples, "sampler never observed the hat in flight -- test did not overlap"

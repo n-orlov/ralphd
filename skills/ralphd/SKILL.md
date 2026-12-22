@@ -130,6 +130,14 @@ ralphctl start --prd PRD.md --workspace ~/Projects/thing \
   stale example may show.
 - **`--network host`** whenever the LLM gateway or any dependency resolves only
   through split-horizon DNS. Harmless otherwise.
+- **Optional review gates.** `--pre-review-gate CMD` runs the project's own strict
+  gate (lint, complexity, coverage) after a cure pass and before the confirmation
+  review; one failure inserts a repair task. The granted pass counts as its cure round
+  as before; the gate and the repair task charge no extra round.
+  `--confirm-last-cure-pass` parks the run in `awaiting_input` (`trigger:
+  last_cure_pass`) before the last cure round of a phase or final review, so the
+  operator answers with `ralphctl answer`. `--mid-plan-review` does nothing on a
+  phased plan (`mid_plan_review.suppressed_phased` is logged once).
 - **`--allow-docker`** mounts the host docker socket: root-equivalent host
   access. Only for a PRD you trust, and only when the work genuinely needs
   sibling containers.

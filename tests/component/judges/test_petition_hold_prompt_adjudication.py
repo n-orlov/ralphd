@@ -242,39 +242,61 @@ def test_paused_declares_the_petition_hold_resume_edge():
         "paused", vigilant=False)
 
 
-def test_a_refuted_outcome_fails_the_task_and_does_not_park(tmp_path):
-    """A REFUTED adjudication of the held task moves it to `failed` with its
-    remedy. The petition hold is gone (the blocker id is unchanged, but it is
-    now a failed dependency, not a petitioned one), so the run re-selects in
-    the same pass instead of parking on a hold that no longer exists. What
-    the failed task is a `validation_exhausted` dead end (v0.41 C, SPEC
-    §4.6): the resolver is dispatched first, and when it escalates the run
-    parks as a `dead_end`, never as a `petition_hold`, and never reviews.
-    (The unreachable kind it leaves behind is covered by
-    tests/component/engine/test_dead_end_triggers.py.)"""
+def _verified(task_id: str):
+    def step(sup, prompt):
+        return _ok({"task_id": task_id, "verdict": "verified"})
+    return step
+
+
+def _rejected(task_id: str, reason: str):
+    def step(sup, prompt):
+        return _ok({"task_id": task_id, "verdict": "rejected",
+                    "reason": reason})
+    return step
+
+
+def test_a_refuted_form_outcome_is_reverified_and_does_not_park(tmp_path):
+    """PRD v0.43 A.7 (replaces `test_a_refuted_outcome_fails_the_task_and_
+    does_not_park`, which pinned `form -> failed -> dead_end` park): a REFUTED
+    `form` adjudication of the held task leaves it `petitioned` with a
+    pending re-verification. The loop re-selects in the same pass and runs
+    that one verify BEFORE the hold check can park it; the verify passes, the
+    task is `validated`, its remedy is exactly one debt row, and only then are
+    its dependents selected. The run never parks."""
     sup = _supervisor(tmp_path)
     remedy = "rewrite criterion 2 so it names an existing sha"
+    seen: list = []
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([{"obligation": OBLIGATION,
                             "adjudication": "REFUTED",
                             "remedy_type": "form",
                             "remedy": remedy}])],
-        "worker": [_no_task_worker],
-        # v0.41 C: the exhausted task goes to the resolver first; this one escalates, so the run parks as before
-        "resolver": [lambda sup, prompt: _ok(
-            {"escalate": {"question": "cannot be replanned"}})]}))
-    snapshot = _park_recorder(sup)
+        "verify": [_verified(HELD)],
+        "worker": [_completing_worker(seen)]}))
+    _park_recorder(sup)         # a regression parks (and fails) at once
 
-    with pytest.raises(_Parked):
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
 
-    assert snapshot["inputQuestion"]["kind"] == "dead_end", snapshot
-    assert snapshot["inputQuestion"]["deadEndKind"] == "validation_exhausted"
-    assert snapshot.get("pauseReason") != "petition_hold"
-    held = next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == HELD)
-    assert held["status"] == "failed"
-    assert remedy in json.dumps(held)
-    assert runner.phases_seen.count("review") == 1, runner.phases_seen
+    assert runner.phases_seen[:3] == ["review", "verify", "worker"], \
+        runner.phases_seen
+    assert runner.phases_seen.count("review") == 1
+    assert runner.phases_seen.count("verify") == 1
+    # the dependents were selectable only after the verdict
+    assert seen[0]["claimed"] == [DEP_A] and seen[0]["held"] == "validated"
+    tasks = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
+    assert tasks[HELD]["status"] == "validated"
+    assert "formReverify" not in tasks[HELD]
+    debt = sup.run.read_debt()
+    assert [(d["taskId"], d["clause"], d["suggested"]) for d in debt] == [
+        (HELD, OBLIGATION, remedy)]
+    events = [json.loads(x) for x in
+              (sup.run.root / "events.jsonl").read_text().splitlines() if x.strip()]
+    assert not any(e.get("type") == "input.parked" for e in events)
+    # the verify prompt carries the remedy, and says it is not a criterion
+    verify_prompt = runner.prompts[runner.phases_seen.index("verify")]
+    assert "## Form remedy recorded by review" in verify_prompt
+    assert remedy in verify_prompt
+    assert "NOT a criterion" in verify_prompt
 
 
 def test_a_reopen_of_the_held_petitioned_task_releases_the_park_without_an_answer(

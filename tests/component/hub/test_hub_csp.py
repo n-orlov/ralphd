@@ -59,6 +59,33 @@ def _seed_run_with_artifact(tmp_path: Path, run_id="csp-run") -> Path:
 # ------------------------------------------------------------------ policy shape
 
 
+# The 0.42 policy, spelled out. D.1 renders markdown and JSON in the page, and the
+# rule is that it does so under the SAME policy: the safety is the DOM builder, not
+# a loosened CSP. A change to `HUB_CSP` fails here and has to be argued for.
+HUB_CSP_0_42 = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self'; "
+    "connect-src 'self'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+
+
+def test_hub_csp_equals_its_0_42_value():
+    assert HUB_CSP == HUB_CSP_0_42
+
+
+def test_the_runtime_dependencies_equal_their_0_42_list():
+    """D.1: the markdown renderer is in-repo, so the package gains no runtime dependency."""
+    import tomllib
+    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    deps = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
+    assert deps == ["fastapi>=0.110", "uvicorn>=0.29", "pyyaml>=6.0"]
+
+
 def test_the_policy_carries_no_unsafe_inline():
     assert "unsafe-inline" not in HUB_CSP
     assert "unsafe-eval" not in HUB_CSP

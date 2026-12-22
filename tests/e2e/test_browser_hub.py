@@ -112,11 +112,17 @@ class Pw:
     def __init__(self, session: str):
         self.session = session
         self._last_url: str | None = None
+        # playwright-cli keeps its session registry per $HOME. The suite's hermetic fixture gives every
+        # test its own HOME, so a module-scoped session driven from a later test would answer "is not
+        # open", be reopened as a second daemon, and its close would reach none of them (steer 003).
+        # Every command of this session therefore runs under the HOME it was created under.
+        home = os.environ.get("HOME")
+        self._pinned = {"HOME": home} if home else {}
 
     def run(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
         cmd = ["playwright-cli", f"-s={self.session}", *args]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(timeout),
-                              env=playwright_env())
+                              env=playwright_env() | self._pinned)
 
     def _run(self, *args: str, timeout: int = 30, _retry: bool = True) -> subprocess.CompletedProcess:
         """`run()` plus the bounded, one-shot session-health reopen above."""

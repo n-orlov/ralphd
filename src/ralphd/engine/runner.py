@@ -31,11 +31,18 @@ from .. import (
 from ..harness.codex import header_env as codex_header_env
 from ..harness.codex_normalise import CODEX_RAW_ENVELOPE_TYPE, CODEX_STDERR_ENVELOPE_TYPE
 from ..harness.codex_normalise import is_traffic as codex_is_traffic
+from ..harness import codex as codex_harness
 from ..harness.normalise import RAW_ENVELOPE_TYPE, RAW_TRAFFIC_KINDS
 from . import spend_caps, state
 from .config import CONTROL_PLANE_ENV_VARS
 from .pricing import OPERATOR_TABLE, PricingSource
 from .privsep import agent_child_kwargs
+from .providers import (
+    ENDPOINT_NOT_CONFIGURED, anthropic_endpoint_model, anthropic_token_names,
+    declared_env_names, declared_token_names, effort_map_for, mapped_effort,
+    other_token_names, provider_of, read_anthropic_compatible, read_declarations,
+    read_model_settings,
+)
 from .redact import MIN_SECRET_LEN, scrub_text
 from .skills import ambient_home, link_skills, skill_description, verify_placement_and_report
 
@@ -174,6 +181,10 @@ class IterationResult:
     # because its running cost reached a spend cap (`spend_caps.SpendWatch`).
     # It took the `iteration_timeout_s` kill path, so `timed_out` is set too.
     spend_interrupted: bool = False
+    # E.7: the billing basis the hat's call is stamped with, told to the runner
+    # before it accounts a message (`_accumulate_cost`), because the loop only
+    # stamps it afterwards. None when the run carries no `billing`.
+    billing_basis: str | None = None
 
     @property
     def last_line(self) -> str:
@@ -257,7 +268,8 @@ class AgentRunner(Protocol):
                   hat_tools: list | None = None,
                   spend_watch: spend_caps.SpendWatch | None = None,
                   cwd: Path | None = None,
-                  no_tools: bool = False
+                  no_tools: bool = False,
+                  billing_basis: str | None = None
                   ) -> IterationResult: ...
 
 
@@ -298,6 +310,52 @@ class _ChildProcessRunner:
         # v0.39 (#321, C): the caps of the iteration in flight, None when the
         # hat carries none (every iteration of a run with no caps).
         self._spend_watch: spend_caps.SpendWatch | None = None
+        # E.3: values this runner's child may have seen that the engine's own
+        # map might not name (a declared token held in a variable whose name
+        # the redactor's pattern does not match); scrubbed with the live map.
+        self._extra_secrets: dict[str, str] = {}
+
+    def _declarations(self) -> dict[str, dict]:
+        """The provider declarations (E.3) of this run's persisted LLM wiring,
+        `{}` when there are none or the runner has no config dir (a ping)."""
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        # The module attribute, read at call time: a test (or an entry point)
+        # that repoints `config.CONFIG_DIR` repoints this read too.
+        from . import config as engine_config
+        return read_declarations(Path(cfg or engine_config.CONFIG_DIR))
+
+    def _anthropic_compatible(self) -> dict:
+        """E.6: the profile's `anthropic_compatible` block from the run's
+        persisted LLM wiring, `{}` without one (or without a config dir)."""
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        from . import config as engine_config
+        return read_anthropic_compatible(Path(cfg or engine_config.CONFIG_DIR))
+
+    def _effort_map(self, model: str | None) -> dict[str, str]:
+        """E.5: the `effort_map` the profile declares for `model`, the model
+        this dispatch actually runs on (after tier, hat and job resolution),
+        `{}` when it declares none or the runner has no config dir."""
+        if not model:
+            return {}
+        cfg = self._config_dir() if callable(getattr(self, "_config_dir", None)) \
+            else getattr(self, "_config_dir", None)
+        from . import config as engine_config
+        return effort_map_for(
+            read_model_settings(Path(cfg or engine_config.CONFIG_DIR)), model)
+
+    @staticmethod
+    def _declared_secret_map(names, env: dict) -> dict[str, str]:
+        """`value -> label` for each of the variables `names` that is set to a
+        value long enough to be a secret in `env` (the child's environment
+        before anything was removed from it)."""
+        out = {}
+        for name in sorted(names):
+            value = env.get(name)
+            if value and len(value) >= MIN_SECRET_LEN:
+                out[value] = f"env:{name}"
+        return out
 
     @property
     def running(self) -> bool:
@@ -648,7 +706,7 @@ class _ChildProcessRunner:
         # known secret value before it ever touches disk --
         # scanning above uses the raw bytes so sentinel/usage
         # extraction is unaffected either way.
-        scrubbed = scrub_text(raw.decode(errors="replace"))
+        scrubbed = scrub_text(raw.decode(errors="replace"), self._extra_secrets)
         # Writes, flushes, feeds and provenance-stamps the
         # line, checking first that nothing but this very
         # writer has touched the transcript since its own
@@ -727,6 +785,7 @@ class PiRunner(_ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `hat_tools` is the `AgentRunner` slot for a harness that wires
         # ralphd's hat tools itself; pi receives them as `extensions`
@@ -754,15 +813,33 @@ class PiRunner(_ChildProcessRunner):
         # is never silently overridden by a stray Anthropic-shaped level,
         # and is never left with NO flag either: its own value still reaches
         # pi, just composed from its own field.
-        if thinking:
+        # E.5: the model's own `effort_map` wins over the level itself.
+        mapped = mapped_effort(self._effort_map(model), thinking, effort)
+        if mapped:
+            cmd += ["--thinking", mapped]
+        elif thinking:
             cmd += ["--thinking", thinking]
         elif effort:
             cmd += ["--thinking", effort]
         if no_tools:
             cmd += ["--no-tools"]
         env = self._child_env(extra_env)
+        # E.3: a pi hat sees only the token its own model's provider declares;
+        # every declared token's value is still scrubbed from what it writes.
+        decls = self._declarations()
+        # E.6: nor the token of an Anthropic-compatible endpoint, which only a
+        # claude-code hat routed to it ever gets.
+        # A variable the hat's own provider declares as its token stays.
+        anthropic_tokens = anthropic_token_names(self._anthropic_compatible())
+        self._extra_secrets = self._declared_secret_map(
+            declared_token_names(decls) | anthropic_tokens, env)
+        _, own_token = declared_env_names(decls, model)
+        for name in (other_token_names(decls, model) | anthropic_tokens) - (
+                {own_token} if own_token else set()):
+            env.pop(name, None)
         return await self._run_child(cmd, env, prompt, transcript,
-                                     IterationResult(), timeout_s,
+                                     IterationResult(billing_basis=billing_basis),
+                                     timeout_s,
                                      startup_timeout_s, model=model,
                                      spend_watch=spend_watch, cwd=cwd)
 
@@ -833,9 +910,15 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
     def __init__(self, workspace: Path, python_bin: str = sys.executable, *,
                  run=None, config_dir=None,
                  home_fn: Callable[[], Path] | None = None,
-                 pricing: PricingSource | None = None):
+                 pricing: PricingSource | None = None,
+                 endpoint_pricing: PricingSource | None = None):
         super().__init__(workspace, pricing=pricing)
         self.python_bin = python_bin
+        # E.6: the rate source an opted-in endpoint call is metered and capped
+        # by. The loop passes the run's own source here and never as `pricing`,
+        # so a subscription call in a run is watched as it was without the
+        # block (no rate table mid-stream).
+        self._endpoint_pricing = endpoint_pricing
         self._run_dir = run
         self._config_dir = config_dir
         self._home_fn = home_fn
@@ -845,6 +928,10 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         self._last_rate_limit: dict | None = None
         # The SDK result's `total_cost_usd` for the call in flight.
         self.sdk_total_cost_usd: float | None = None
+        # E.6: True while the call in flight is routed to the profile's
+        # Anthropic-compatible endpoint (its model is a key of the block's
+        # `models`): its cost is not the subscription's.
+        self._endpoint_route = False
         self._raw_path: Path | None = None
 
     # -- pre-spawn ---------------------------------------------------------
@@ -880,11 +967,18 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
-        result = IterationResult(harness=self.harness,
-                                 rate_limit=self._last_rate_limit)
+        # E.6: an opted-in call (the resolved model is a key of the profile's
+        # `anthropic_compatible` models) is not on the subscription, so it
+        # neither carries nor reports the subscription's rate-limit window.
+        endpoint = self._anthropic_compatible()
+        self._endpoint_route = anthropic_endpoint_model(endpoint, model) is not None
+        result = IterationResult(
+            harness=self.harness, billing_basis=billing_basis,
+            rate_limit=None if self._endpoint_route else self._last_rate_limit)
         if self._child_uid() == 0:
             result.error_message = (
                 f"{CLAUDE_CODE_ROOT_REFUSAL}: the claude-code wrapper never runs "
@@ -906,10 +1000,18 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             cli_model = model
             if cli_model and cli_model.startswith(_ANTHROPIC_PREFIX):
                 cli_model = cli_model[len(_ANTHROPIC_PREFIX):]
+            # E.6: a hat whose resolved model is a key of the profile's
+            # `anthropic_compatible` models runs on that endpoint, under the
+            # endpoint's own model name; every other hat is unchanged.
+            endpoint_model = anthropic_endpoint_model(endpoint, model)
+            if endpoint_model:
+                cli_model = endpoint_model
             wrapper_cfg = {
                 "model": cli_model,
                 "thinking": thinking,
                 "effort": effort,
+                **({"effort_map": emap}
+                   if (emap := self._effort_map(model)) else {}),
                 "workspace": os.path.abspath(cwd or self.workspace),
                 "no_tools": bool(no_tools),
                 "config_dir": str(config_dir),
@@ -917,12 +1019,60 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 "run_root": run_root,
                 "skills": skills,
                 "stderr_log": str(scratch / "stderr.log"),
+                **({"anthropic_endpoint": True,
+                    "provider": provider_of(model) or "anthropic"}
+                   if endpoint_model else {}),
             }
             cfg_path = scratch / "wrapper.json"
             cfg_path.write_text(json.dumps(wrapper_cfg, indent=2) + "\n")
             cmd = [self.python_bin, "-m", CLAUDE_CODE_WRAPPER_MODULE,
                    "--config", str(cfg_path)]
             env = self._child_env(extra_env)
+            # E.3: a claude-code hat never sees a token a provider declares
+            # for another harness; each one's value is still scrubbed from
+            # everything this runner writes.
+            decls = self._declarations()
+            declared = declared_token_names(decls)
+            endpoint_vars = anthropic_token_names(endpoint)
+            self._extra_secrets = self._declared_secret_map(
+                declared | endpoint_vars, env)
+            # E.6: the endpoint's declared values are read BEFORE anything is
+            # stripped, so a declared name that is also another harness's
+            # token (the codex default `AWS_BEARER_TOKEN_BEDROCK`, a
+            # provider's `token_env`) still reaches the endpoint route.
+            base_value = env.get(endpoint["baseUrlEnv"]) if endpoint_model else None
+            token_value = env.get(endpoint["tokenEnv"]) if endpoint_model else None
+            # ... nor the codex gateway's default token, which the wrapper
+            # would strip before spawning the CLI anyway.
+            for name in declared | {codex_harness.TOKEN_ENV}:
+                env.pop(name, None)
+            if endpoint_model:
+                # E.6: the endpoint route. The declared variables become the
+                # CLI's `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, and the
+                # subscription's OAuth token never reaches this child. A
+                # missing one refuses the dispatch: no fallback to the
+                # subscription.
+                for name in (endpoint["baseUrlEnv"], endpoint["tokenEnv"]):
+                    env.pop(name, None)
+                env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+                env.pop("ANTHROPIC_BASE_URL", None)
+                env.pop("ANTHROPIC_AUTH_TOKEN", None)
+                absent = [n for n, v in ((endpoint["baseUrlEnv"], base_value),
+                                         (endpoint["tokenEnv"], token_value)) if not v]
+                if absent:
+                    result.error_message = (
+                        f"{ENDPOINT_NOT_CONFIGURED}: {', '.join(absent)} "
+                        f"{'is' if len(absent) == 1 else 'are'} not set; the model "
+                        f"{model!r} is routed to the profile's Anthropic-compatible "
+                        f"endpoint and does not fall back to the subscription")
+                    return result
+                env["ANTHROPIC_BASE_URL"] = base_value
+                env["ANTHROPIC_AUTH_TOKEN"] = token_value
+            else:
+                # An ordinary hat never sees the endpoint's token or URL.
+                for name in endpoint_vars | (
+                        {endpoint["baseUrlEnv"]} if endpoint else set()):
+                    env.pop(name, None)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
             self._raw_path = transcript.with_name(transcript.stem + ".claude.jsonl")
@@ -964,7 +1114,8 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                 self._absorb_raw(payload, result)
                 raw_path = self._raw_path or transcript.with_name(
                     transcript.stem + ".claude.jsonl")
-                line = scrub_text(json.dumps(payload, ensure_ascii=False))
+                line = scrub_text(json.dumps(payload, ensure_ascii=False),
+                                  self._extra_secrets)
                 with open(raw_path, "a") as fh:
                     fh.write(line + "\n")
                 return payload.get("kind") in RAW_TRAFFIC_KINDS
@@ -985,15 +1136,37 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
                       pricing: PricingSource | None = None,
                       model: str | None = None) -> None:
         """Subscription cost: `costUSD` stays `0.0` whatever the message's own
-        figures say, and `pricing` is never consulted."""
+        figures say, and `pricing` is never consulted.
+
+        E.6: a call routed to the profile's Anthropic-compatible endpoint is
+        metered instead: the operator's rate for the ralphd ref (`model`, never
+        the endpoint's own model name) gives its cost once, and a ref without
+        one is recorded as unknown. The SDK's `total_cost_usd` is a list price
+        and counts nowhere."""
+        if self._endpoint_route:
+            _account_operator_rated(usage, result, pricing, model,
+                                    derive_builtin=False)
+            return
         self._mark_subscription(result)
         result.usage["costUSD"] = round(result.usage.get("costUSD", 0.0) + 0.0, 6)
+
+    def _scan_message_end(self, msg: dict, result: IterationResult,
+                          pricing: PricingSource | None,
+                          model: str | None) -> None:
+        """E.6: a call on the Anthropic-compatible endpoint is accounted and
+        held to its caps through `endpoint_pricing` (the run's resolved source,
+        which the loop hands only for that route); every other call goes
+        through `pricing` exactly as before the opt-in existed."""
+        if self._endpoint_route and self._endpoint_pricing is not None:
+            pricing = self._endpoint_pricing
+        super()._scan_message_end(msg, result, pricing, model)
 
     def _absorb_raw(self, payload: dict, result: IterationResult) -> None:
         kind = payload.get("kind")
         if kind == "RateLimitEvent":
             info = payload.get("rate_limit_info")
-            if isinstance(info, dict):
+            # E.6: an endpoint call reports no subscription window.
+            if isinstance(info, dict) and not self._endpoint_route:
                 self._last_rate_limit = info
                 result.rate_limit = info
                 result.rate_limit_fresh = True
@@ -1004,6 +1177,10 @@ class ClaudeCodeRunner(_SkillLinker, _ChildProcessRunner):
             cost = payload.get("total_cost_usd")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool):
                 self.sdk_total_cost_usd = float(cost)
+                if self._endpoint_route:
+                    # E.6: a list price on an endpoint that bills something
+                    # else; kept on the runner, counted in no bucket.
+                    return
                 # The SDK's list price for this call: shown apart, never
                 # folded into `costUSD`.
                 self._mark_subscription(result)
@@ -1140,8 +1317,12 @@ def _accumulate_cost(usage: dict, result: IterationResult,
     result.usage["costPriced"] = False
     if zero_quote:
         result.usage["costZeroQuoted"] = True
-        log.warning("cost: %s (model=%s, %d tokens)",
-                    state.COST_ZERO_QUOTE_NOTICE, model or "unknown", billed)
+        # E.7: on a subscription route a $0 quote is the expected price, so
+        # the anomaly notice is not given; every other basis warns as before.
+        if result.billing_basis != state.COST_BASIS_SUBSCRIPTION:
+            log.warning("cost: %s (model=%s, %d tokens)",
+                        state.COST_ZERO_QUOTE_NOTICE, model or "unknown",
+                        billed)
     derived = pricing.derive(usage, model) if pricing else None
     if derived is None:
         result.usage["costDerived"] = False
@@ -1149,6 +1330,34 @@ def _accumulate_cost(usage: dict, result: IterationResult,
         result.usage["costDerivedUSD"] = round(
             result.usage.get("costDerivedUSD", 0.0) + derived, 6)
         result.usage.setdefault("costDerived", True)
+
+
+def _account_operator_rated(usage: dict, result: IterationResult,
+                            pricing: PricingSource | None, model: str | None,
+                            *, derive_builtin: bool = True) -> None:
+    """Metered cost of one message that quotes no price (codex; a claude-code
+    call on an Anthropic-compatible endpoint, E.6): `costBasis` is `metered`;
+    a rate in the operator's `pricing:` map for `model` gives `costUSD`
+    (`costPriced`), a route the operator declared `free:` is a priced `$0`,
+    and anything else is unpriced, never free: with `derive_builtin` a rate
+    only a built-in table knows is derived (`costDerivedUSD`); without it
+    the tokens are recorded as an unknown cost."""
+    result.usage["costBasis"] = state.COST_BASIS_METERED
+    billed = sum(int(usage.get(k) or 0) for k in state.COST_TOKEN_KEYS)
+    if billed and pricing is not None:
+        amount = None
+        if pricing.is_free(model):
+            amount = 0.0
+            result.usage["costFree"] = True
+        elif pricing.table_for(model) == OPERATOR_TABLE:
+            amount = pricing.derive(usage, model)
+        if amount is not None:
+            result.usage["costUSD"] = round(
+                result.usage.get("costUSD", 0) + amount, 6)
+            result.usage.setdefault("costPriced", True)
+            return
+    _accumulate_cost(usage, result, pricing=pricing if derive_builtin else None,
+                     model=model)
 
 
 # The wrapper module `CodexRunner` spawns.
@@ -1236,10 +1445,12 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         spend_watch: spend_caps.SpendWatch | None = None,
         cwd: Path | None = None,
         no_tools: bool = False,
+        billing_basis: str | None = None,
     ) -> IterationResult:
         # `extensions` are pi's `-e` files; this harness wires hat tools
         # from `hat_tools` instead, so it ignores them.
-        result = IterationResult(harness=self.harness)
+        result = IterationResult(harness=self.harness,
+                                 billing_basis=billing_basis)
         # Absolute: the wrapper runs with the workspace as its cwd.
         scratch = Path(os.path.abspath(
             transcript.with_name(transcript.stem + ".codex-scratch")))
@@ -1261,14 +1472,22 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
                 header_values[var]: f"codex-header:{name}"
                 for name, var in header_names.items()
                 if len(header_values[var]) >= MIN_SECRET_LEN}
+            # E.3: the variable names the model's provider declares for its
+            # endpoint and token (None: the codex harness's defaults).
+            decls = self._declarations()
+            base_env, token_env = declared_env_names(decls, model)
             wrapper_cfg = {
                 "model": model,
                 "thinking": thinking,
                 "effort": effort,
+                **({"effort_map": emap}
+                   if (emap := self._effort_map(model)) else {}),
                 "workspace": os.path.abspath(cwd or self.workspace),
                 "no_tools": bool(no_tools),
                 "codex_home": str(codex_home),
                 "headers": header_names,
+                **({"base_url_env": base_env} if base_env else {}),
+                **({"token_env": token_env} if token_env else {}),
                 "hat_tools": tool_names,
                 "run_root": run_root,
                 "skills": skills,
@@ -1279,6 +1498,24 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
             cmd = [self.python_bin, "-m", CODEX_WRAPPER_MODULE,
                    "--config", str(cfg_path)]
             env = self._child_env(extra_env)
+            # E.3: a token another provider declares stays out of this hat's
+            # env; only the model's own declared token (and endpoint) reach it.
+            if token_env:
+                self._header_secrets.update(
+                    self._declared_secret_map({token_env}, env))
+            # E.6: nor the Anthropic-compatible endpoint's token -- unless it
+            # is the very variable this hat's own route reads.
+            hidden = (other_token_names(decls, model) | anthropic_token_names(
+                self._anthropic_compatible())) - {token_env or codex_harness.TOKEN_ENV}
+            self._header_secrets.update(self._declared_secret_map(hidden, env))
+            for name in hidden:
+                env.pop(name, None)
+            # ... and what the wrapper strips before it spawns `codex` (the
+            # Claude OAuth token, other routing variables, the gateway
+            # defaults when the provider declares its own names) never reaches
+            # the wrapper process either.
+            codex_harness.strip_for_codex(env, base_env or codex_harness.BASE_URL_ENV,
+                                          token_env or codex_harness.TOKEN_ENV)
             env.update(header_values)
             if tool_names and run_root:
                 env["RALPHD_HAT_TOOLS_RUN"] = run_root
@@ -1305,21 +1542,7 @@ class CodexRunner(_SkillLinker, _ChildProcessRunner):
         (`costPriced: false`, no `costUSD`), never free; a route the operator
         declared `free:` is a priced `$0`. `costBasis` is `metered`; the payer
         is stamped by the loop from `billing_for("codex")`."""
-        result.usage["costBasis"] = state.COST_BASIS_METERED
-        billed = sum(int(usage.get(k) or 0) for k in state.COST_TOKEN_KEYS)
-        if billed and pricing is not None:
-            amount = None
-            if pricing.is_free(model):
-                amount = 0.0
-                result.usage["costFree"] = True
-            elif pricing.table_for(model) == OPERATOR_TABLE:
-                amount = pricing.derive(usage, model)
-            if amount is not None:
-                result.usage["costUSD"] = round(
-                    result.usage.get("costUSD", 0) + amount, 6)
-                result.usage.setdefault("costPriced", True)
-                return
-        _accumulate_cost(usage, result, pricing=pricing, model=model)
+        _account_operator_rated(usage, result, pricing, model)
 
     def _after_child(self, pgid: int, result: IterationResult) -> None:
         """When the ladder or an interrupt ended the iteration, SIGKILL

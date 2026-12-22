@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -49,6 +50,7 @@ from . import hat_tools
 from . import ladder
 from . import petitions
 from . import plan_ingestion
+from . import pre_review_gate
 from . import prd_brief
 from . import resolver as resolver_mod
 from . import privsep
@@ -180,6 +182,8 @@ WAIVER_PROMPT_PHASES = frozenset({"review", "verdict_gate", "planning"})
 STEERING_ECHO_HEADING = "## Recent operator messages (read-only context)"
 STEERING_ECHO_MAX_MESSAGES = 5
 STEERING_ECHO_MAX_BODY_CHARS = 2000
+# PRD v0.43 A.1: the most of a prior rejection's notes a verify prompt carries.
+VERIFY_PRIOR_NOTES_LIMIT = 4000
 
 # Task 034 (operator-inserted): the STEERING LEDGER's own prompt section --
 # carried in EVERY hat's prompt by `build_prompt`, exactly like the
@@ -390,6 +394,11 @@ class LoopSupervisor:
         self.runner = PiRunner(workspace, pricing=pricing)
         # #329: the seam an `until.cmd` poll goes through (tests script it).
         self._poll_runner = deferral_poll.run_poll
+        # PRD v0.43 A.3: the seam the pre-review gate command goes through
+        # (same signature and result as the poll's; tests script it), and
+        # the bell `_record_abort` rings to end a gate that is running.
+        self._gate_runner = deferral_poll.run_poll
+        self._pre_review_gate_abort = asyncio.Event()
         # v0.39 (#321): the chain an unpriced iteration on a capped hat is
         # counted through (`spend_caps.counted_spend`).
         self._pricing = pricing
@@ -402,9 +411,14 @@ class LoopSupervisor:
         # iteration's own Claude Code config dir.
         self._runners: dict[str, AgentRunner] = {
             "pi": self.runner,
+            # E.6: a claude-code call on the profile's Anthropic-compatible
+            # endpoint is metered and capped from the same resolved source, by
+            # the rate the operator quotes for its ralphd ref; a subscription
+            # call never consults it (no `pricing=`: unchanged without the
+            # opt-in, mid-stream cap watch included).
             "claude-code": ClaudeCodeRunner(
                 workspace, run=run, config_dir=lambda: CONFIG_DIR,
-                home_fn=ambient_home),
+                home_fn=ambient_home, endpoint_pricing=pricing),
             # Codex quotes no price: it is metered from the same resolved
             # source pi's unpriced calls use.
             "codex": CodexRunner(
@@ -541,6 +555,13 @@ class LoopSupervisor:
         # `_dispatch_dead_end_resolver`).
         self._stagnation_episode = 0
         self._stagnation_resolved_episodes: set[tuple] = set()
+        # PRD v0.43 A.4: `cure.criteria_carried` records a resolver edit's
+        # normalisation produced, with the task dict they were appended to, until accepted.
+        self._resolver_carried: list[tuple[dict, list[dict]]] = []
+        # PRD v0.43 A.6: the same memory for the dependents a resolver
+        # insert's normalisation re-pointed: (inserted task dict, donor id,
+        # [(dependent id, old dependsOn, new dependsOn)]).
+        self._resolver_repointed: list[tuple[dict, str, list]] = []
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -643,6 +664,15 @@ class LoopSupervisor:
         # this process performs, atomically, rather than prompt advice the
         # hat may or may not follow.
         self._review_tool_broker: hat_tools.SteerToolBroker | None = None
+        # PRD v0.43 A.2: the probe attempt id of the review runner start in
+        # flight; the accepted one is persisted in
+        # `<artifacts>/review-probes/latest`. `_review_probe_dispatch` is set
+        # by the review dispatches whose findings can become cures (the
+        # final/phase review and the mid-plan review): each runner start
+        # they make -- including an infrastructure retry of the same
+        # iteration -- takes a fresh attempt (`_run_iteration_once`).
+        self._review_probe_attempt: str | None = None
+        self._review_probe_dispatch = False
         # Task 018 (requirement E, #60 pillar 2): sequence number for this
         # process's own router transcripts (`artifacts/router/NNNN.jsonl`) --
         # a plain counter, not an iteration slot: router calls are NEVER
@@ -2065,6 +2095,17 @@ class LoopSupervisor:
             approaches=approaches, stored_waivers=self.run.waiver_entries(),
             approach=approach, max_approaches=int(self.cfg.max_approaches))
         judge = str((question or {}).get("judge") or "review")
+        if (plan.outcome == answering.OUTCOME_CURE and plan.cure_rounds == 0
+                and self._replace_cut_last_cure_pass_question(question)):
+            # PRD v0.43 A.8 item 4: an answer that grants no round, on a
+            # last-round question whose allowance was cut while it was
+            # parked, starts nothing: the spent-rounds park replaced it.
+            raise answering.AnswerRefused(
+                "the cure allowance was cut while this last-round question "
+                "was parked, so no cure round is left to start; the "
+                "question is now the ordinary spent-rounds park (answer it "
+                "with `--cure-rounds K` to add K rounds and cure, or "
+                "`--cure-rounds 0` to replan)")
         if (plan.outcome == answering.OUTCOME_VERIFIED and judge == "review"
                 and not (isinstance(question, dict)
                          and question.get("planPhase"))):
@@ -2114,6 +2155,11 @@ class LoopSupervisor:
         }
         if isinstance(question, dict) and question.get("planPhase"):
             record["planPhase"] = question["planPhase"]
+        if (isinstance(question, dict) and question.get("trigger")
+                == ladder.TRIGGER_LAST_CURE_PASS):
+            # v0.43 A.8: the carry-out of a cure from this park records the
+            # cure edge on a peer-gate rejection (`gateRejectionEnding`).
+            record["trigger"] = ladder.TRIGGER_LAST_CURE_PASS
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2288,7 +2334,9 @@ class LoopSupervisor:
             return (self._review_verified_edge(approach) if judge == "review"
                     else self._verdict_gate_approved_edge())
         if outcome == answering.OUTCOME_CURE:
-            return self._rejection_cure_outcome(judge, approach)
+            return self._rejection_cure_outcome(
+                judge, approach, last_round=(
+                    record.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS))
         # (the dispatch loop moves on from `paused` by the edge returned, so
         # `paused -> cure` / `paused -> replan` are declared in the table)
         signatures = self.run.read_status().get("rejectionSignatures") or {}
@@ -2555,6 +2603,7 @@ class LoopSupervisor:
         # deferred-wait attempt (if the run somehow had one, which an
         # ending run never does) clears it before racing its own timer.
         self._deferred_wake.set()
+        self._pre_review_gate_abort.set()
         self._interrupt_runners()
 
     # -- prompts -----------------------------------------------------------
@@ -3365,7 +3414,7 @@ class LoopSupervisor:
         retry_max = self.cfg.infra_retry_max  # None == no explicit attempt cap
         budget = self._outage_budget_for(phase)
         while True:
-            preempt = self._rate_limit_preempt_report(phase)
+            preempt = self._rate_limit_preempt_report(phase, tier)
             if preempt is not None:
                 # v0.30 F.4: the last report says this harness's window is
                 # nearly spent. Do not start what will be cut: wait for that
@@ -3915,7 +3964,8 @@ class LoopSupervisor:
             self._notify(text)
         return "abort"
 
-    def _rate_limit_preempt_report(self, phase: str) -> tuple[str, dict] | None:
+    def _rate_limit_preempt_report(self, phase: str, tier: str | None = None
+                                   ) -> tuple[str, dict] | None:
         """`(harness, report)` when `phase` is about to start on the
         `claude-code` harness and the run's last rate-limit report for it is
         `allowed_warning` at or above `cfg.rate_limit_preempt_utilization`
@@ -3924,6 +3974,10 @@ class LoopSupervisor:
         a report whose window has already reset."""
         harness = self.cfg.harness_for(phase)
         if harness != CLAUDE_CODE_HARNESS:
+            return None
+        # E.6: a hat on the profile's Anthropic-compatible endpoint is not on
+        # the subscription whose window the report describes.
+        if self.cfg.endpoint_route(harness, self._dispatch_bundle(phase, tier)[1].model):
             return None
         info = self._rate_limit_state.get(harness)
         if not isinstance(info, dict) or info.get("status") != "allowed_warning":
@@ -4249,6 +4303,12 @@ class LoopSupervisor:
         model = bundle.model
         pending = (self.run.pending_steering()
                    if phase in STEERING_ACTIONABLE_PHASES else [])
+        if phase == "review" and self._review_probe_dispatch:
+            # PRD v0.43 A.2: a fresh probe attempt per runner start, so an
+            # infrastructure retry that reuses this iteration's prompt context
+            # never shares a directory with the attempt that crashed.
+            self._begin_review_probe_attempt()
+            extra = extra + self._review_probe_dir_context()
         prompt = self.build_prompt(phase, extra, prompt_name=prompt_name)
         (itdir / "prompt.md").write_text(prompt)
 
@@ -4373,6 +4433,7 @@ class LoopSupervisor:
             if watch := self._spend_watch_for(phase, model=model):
                 extension_kw["spend_watch"] = watch
             runner = self._runner_for(bundle.harness)
+            extension_kw.update(self._billing_basis_kw(bundle.harness, model))
             async with self._condition_polls_beside():
                 result = await runner.run(
                     prompt, itdir / "output.jsonl", model=model,
@@ -4516,7 +4577,7 @@ class LoopSupervisor:
         # broken seconds ago" from "the job ended for its own reasons".
         self._last_fault_class = fault_class
         self._last_fault_error = result.error_message or ""
-        self._stamp_billing(result.usage, bundle.harness)
+        self._stamp_billing(result.usage, bundle.harness, model)
         meta.update(endedAt=utcnow(), exitCode=result.exit_code,
                     interrupted=result.interrupted, timedOut=result.timed_out,
                     noTrafficTimeout=result.no_traffic_timeout,
@@ -4537,7 +4598,11 @@ class LoopSupervisor:
         if rate_limit is not None:
             meta.update(rateLimit=rate_limit,
                         rateLimitFresh=bool(getattr(result, "rate_limit_fresh", False)))
-            self._rate_limit_state[getattr(result, "harness", "pi")] = rate_limit
+            # E.6: an opted-in dispatch (claude-code on the profile's
+            # Anthropic-compatible endpoint) reports no subscription window,
+            # so it never feeds the preempt report.
+            if not self.cfg.endpoint_route(bundle.harness, model):
+                self._rate_limit_state[getattr(result, "harness", "pi")] = rate_limit
         if getattr(result, "output_truncated", False):
             # Optional: only a truncated, text-free final reply records it,
             # so `ralphctl fault` re-derives `output_truncated` from meta.json.
@@ -4759,12 +4824,26 @@ class LoopSupervisor:
         state.accumulate_payer_usage(total, usage, model=model)
         self.run.update_status(usage=total)
 
-    def _stamp_billing(self, usage: dict, harness: str) -> None:
+    def _billing_basis_kw(self, harness: str, model: str | None) -> dict:
+        """E.7: the effective billing basis of a call, as the `runner.run`
+        keyword that tells the runner before it accounts a message. Empty for
+        a run without `billing`, so such a call is exactly what it was."""
+        pb = self.cfg.billing_for(harness, model)
+        return {"billing_basis": pb[1]} if pb else {}
+
+    def _stamp_billing(self, usage: dict, harness: str,
+                       model: str | None = None) -> None:
         """#298: stamp `payer`/`basis` onto one iteration's usage, copied
         from job.yaml's `billing` at call time. A run without `billing`
         (every pre-0.32.1 run, and `--llm none`) stays unstamped and keeps
-        the legacy layout."""
-        pb = self.cfg.billing_for(harness)
+        the legacy layout.
+
+        E.6: `model` is the ref the call ran on (after tier resolution); a
+        claude-code call on a model the profile's `anthropic_compatible` block
+        maps is stamped with the block's basis, every other call as before.
+        Every caller passes it, the router's and the contract re-ask's side
+        calls included."""
+        pb = self.cfg.billing_for(harness, model)
         if pb:
             state.stamp_billing(usage, *pb)
 
@@ -7440,7 +7519,9 @@ class LoopSupervisor:
         broker = hat_tools.SteerToolBroker(
             self.run, vigilant=bool(self.cfg.vigilant),
             steering=tuple(p.name for p in self.run.pending_steering()),
-            notifier_url=self.cfg.notifier_url)
+            notifier_url=self.cfg.notifier_url,
+            carry_cure_criteria=self._carry_cure_criteria,
+            repoint_replacement=True)
         broker.place()
         self._steer_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
@@ -9882,20 +9963,27 @@ class LoopSupervisor:
                       or self.run.read_tasks()).get("tasks") or []
         replaced = self._cure_replacement_lineage(cure_tasks, task)
         if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
+            # PRD v0.43 A.4: an operator ruling on the root's `cured_when`
+            # decides which rule every directive below names -- the
+            # ruling's version (`replace`), or none at all (`waive`): a
+            # waived cure is never told to test the historical text.
+            ruling = (replaced.get("ruling") if replaced is not None
+                      else self._cure_ruling(cure_tasks, task))
             if replaced is not None:
                 block += (
                     "\n## Fixing a review finding\n\n"
                     "This task REPLACES review-cure task "
                     f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
                     "a cure whatever its own origin. Its **successCriteria** "
-                    "above stay authoritative; the root finding's own "
-                    "`cured_when` is the broken RULE review named, and its "
-                    "probe history is what verify already rejected:\n\n"
-                    + self._cure_replacement_lineage_text(replaced) +
-                    "\nFix the CAUSE `cured_when` names, not just whatever "
-                    "narrow symptom the finding's own examples happened to "
-                    "hit.\n\n")
-            else:
+                    "above stay authoritative; "
+                    + (self._cure_ruling_lead(ruling) if ruling is not None
+                       else "the root finding's own `cured_when` is the "
+                            "broken RULE review named")
+                    + ", and its probe history is what verify already "
+                    "rejected:\n\n"
+                    + self._cure_replacement_lineage_text(replaced) + "\n"
+                    + self._cure_fix_cause_line(ruling) + "\n")
+            elif ruling is None:
                 block += (
                     "\n## Fixing a review finding\n\n"
                     "This task is engine-inserted output from a REFUTED "
@@ -9906,23 +9994,19 @@ class LoopSupervisor:
                     "CAUSE `cured_when` names, not just whatever narrow "
                     "symptom the finding's own examples happened to hit."
                     "\n\n")
-            block += (
-                "Before you report complete: write and pass at least two "
-                "cases of the SAME rule that the finding did not list, "
-                "beside (not instead of) the finding's own examples -- a "
-                "fix that only covers the cases the finding already named "
-                "is a narrower fix, not a cure.\n\n"
-                "If satisfying `cured_when` as written turns out to "
-                "conflict with something else, petition (see 'Declaring a "
-                "structured impossibility petition on a single obligation' "
-                "above) rather than shipping a narrower fix that quietly "
-                "dodges the conflict.\n\n"
-                "A cure is not complete while you know of a case "
-                "`cured_when` rejects: if your own closing message would "
-                "say \"Known gap: ...\" about a case the rule covers, do "
-                "NOT report complete -- fix that case, split the task, or "
-                "petition. The verifier rejects such a completion at once "
-                "on your own disclosure.\n")
+            else:
+                block += (
+                    "\n## Fixing a review finding\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above were built from the "
+                    "finding's own `cured_when`, and "
+                    + self._cure_ruling_lead(ruling) + " (PRD v0.43 A.4):"
+                    "\n\n"
+                    + self._cure_ruling_text(ruling) + "\n"
+                    + self._cure_fix_cause_line(ruling) + "\n")
+            block += self._cure_worker_directives(ruling)
+            block += self._cure_probes_worker_directive(task)
         if isinstance(spent_budget, dict):
             block += (
                 "\n## Progress budget exhausted (PRD requirement B.1, #156)\n\n"
@@ -11439,6 +11523,7 @@ class LoopSupervisor:
         kw = dict(runner_kw or {})
         if watch := self._spend_watch_for(spend_phase, model=model):
             kw["spend_watch"] = watch
+        kw.update(self._billing_basis_kw(harness, model))
         async with self._condition_polls_beside():
             result = await runner.run(
                 prompt, transcript, model=model,
@@ -11446,7 +11531,7 @@ class LoopSupervisor:
                            else timeout_s),
                 extra_env=current_env(), **kw)
         if result.usage:
-            self._stamp_billing(result.usage, harness)
+            self._stamp_billing(result.usage, harness, model)
             self._accumulate_usage(result.usage, phase=usage_phase, model=model)
             self._record_iteration_spend(
                 self._spend_approach(), spend_phase, model, result.usage,
@@ -12301,6 +12386,13 @@ class LoopSupervisor:
     def _verdict_gate_approved_edge(self) -> tuple:
         """The peer gate's success edge (also taken when the ladder treats a
         rejection whose blocking findings are all waived as approved)."""
+        # PRD v0.43 A.7: review's VERIFIED edge already held the run for
+        # every eligible form re-verification before the gate was
+        # dispatched, and the gate records none, but a newer decision (a
+        # waiver, an operator status ruling, a validated successor) may
+        # have landed while the gate ran: cancel such stale records before
+        # success, so none is left persisted behind it.
+        self._form_reverify_outstanding()
         self._advance("verdict_gate", "finishing", "verdict_gate_approved")
         self.run.emit("signal", signal="VERIFIED")
         self._finish("succeeded", self._review_success_verdict_label(),
@@ -12529,15 +12621,15 @@ class LoopSupervisor:
         entry is skipped rather than crashing the rejection site that
         consults this.
 
-        This is the quantity `self.cfg.cure_pass_ceiling` bounds. A
-        per-approach comparison could not make A.2's claim true: a run
-        that replans keeps starting approaches whose own counter reads
-        `0`, so cure -> reject -> replan -> cure could run for as many
-        approaches as the run had budget for. Bounding the RUN-WIDE total
-        means the cure channel stops granting passes once the ceiling is
-        spent, whichever approach and whichever channel the next
-        rejection arrives on, and the run then takes the ordinary
-        replan/finish edges to a terminal state.
+        The bound is per approach, not run-wide (PRD v0.43 A.8): this total
+        is a count for reporting, and nothing reads it as a ceiling.
+        `self.cfg.cure_pass_ceiling` (plus an operator's top-ups) is the
+        allowance of ONE approach, drawn on by review's and the peer gate's
+        passes together (`_cure_pass_ceiling_spent`, `_cure_rounds_allowed`).
+        A run that replans starts the next approach back at the base
+        allowance, so the run-wide total can exceed the ceiling by as many
+        approaches as the run has budget for; the approach budget
+        (`max_approaches`), not this total, ends that.
         """
         status = self.run.read_status()
         total = 0
@@ -12675,6 +12767,7 @@ class LoopSupervisor:
         self.run.emit("approach.gate_cure_pass", approach=approach,
                       curePasses=new_count, taskIds=inserted,
                       findings=blocking)
+        self._register_pre_review_gate(approach, "verdict_gate", inserted)
 
     def _gate_operator_input_needed_escalation_text(
         self, approach: int, blocking: list[dict], replan_available: bool,
@@ -13098,6 +13191,7 @@ class LoopSupervisor:
         # PRD v0.37 requirement C.2: a phase-scoped peer gate carries the
         # same `## Phase review` section the phase review's prompt does ('' on
         # a final peer gate, so its prompt is unchanged).
+        extra += self._pre_review_gate_failed_context()
         extra += self._phase_review_context()
         # PRD v0.37 requirement E.1: the FINAL peer gate on a phased plan
         # reads the earlier phase verdicts too ('' on a phase-scoped gate).
@@ -13597,6 +13691,13 @@ class LoopSupervisor:
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
         self._clear_dead_end()
+        # PRD v0.43 A.5: a phased approach says once (deduped on disk, so
+        # never again after a restart) that it has no mid-plan review, on
+        # entry to the worker state -- vigilant or not, flag on or off.
+        # The vigilant verify seam's `_maybe_run_mid_plan_review_episode`
+        # makes the same deduped call; a non-vigilant run never reaches it.
+        if state.plan_phase_ids(self.run.read_tasks()):
+            self._emit_mid_plan_review_suppressed_phased(approach)
         # v0.41 A: set when the no-progress guard fires, so the `stagnation`
         # dead end is detected after the loop even when the guard fired on
         # the last iteration the budget allows.
@@ -13677,9 +13778,33 @@ class LoopSupervisor:
             if self.run.pending_steering():
                 self._advance("worker", "steer", "steering_pending")
                 return ("advance", "steer", "steering_pending")
+            # PRD v0.43 A.7: a pending form re-verification (a REFUTED
+            # petition whose remedy is `form`) is the engine's own business
+            # and runs first -- before a phase is dispatched, before a task
+            # is selected, before the petition hold below can see its task
+            # as held, and before any success can be reached through review.
+            if await self._reverify_pending_form_remedies():
+                continue
+            # PRD v0.43 A.3: a settled cure pass's pre-review gate runs
+            # before a phase review is dispatched and before a task (a
+            # reopened sweep included) is selected.
+            if await self._run_pre_review_gate_if_due():
+                continue
             # PRD v0.37 requirement B.5: a due phase before the last is
             # reviewed at the top of the pass, before a task is selected.
+            # PRD v0.43 A.3: never past a pre-review gate record that has
+            # not ended -- the phase review is that pass's confirmation. A
+            # due phase whose pass still has a cure that can move (a fresh
+            # validation-exhausted one waits for the dead-end handling
+            # below: a replacement is a surviving task the gate waits for)
+            # is held; otherwise nothing of the pass can move any more and
+            # the gate runs now (forced), then the phase review.
             due_phase = self._due_phase_for_review()
+            if due_phase is not None and self._pre_review_gate_holding():
+                if self._pre_review_gate_cures_can_move():
+                    due_phase = None
+                elif self._park_pre_review_gate_stuck():
+                    continue
             if due_phase is not None:
                 outcome = await self._run_phase_review(due_phase)
                 if outcome is not None:
@@ -13710,10 +13835,33 @@ class LoopSupervisor:
             # read as "progress" for the stagnation counter just because
             # the claim moved.
             settled_petitioned = self._settled_petitioned_ids(tasks_before)
+            # PRD v0.43 A.3: an open pre-review gate record keeps what its
+            # pass reopened (a sweep, a retake, an evidence record) and
+            # every sweep out of selection until the episode ends. The
+            # scheduler sees a held task under a status no step selects and
+            # no dependency accepts, so the rest of the plan reads as before.
+            gate_held = self._pre_review_gate_held(
+                tasks_before.get("tasks", []))
+            sched_tasks = [
+                ({**t, "status": "held-by-pre-review-gate"}
+                 if isinstance(t, dict) and str(t.get("id")) in gate_held
+                 else t)
+                for t in tasks_before.get("tasks", [])]
             selected = scheduler.select_next_task(
-                tasks_before.get("tasks", []),
+                sched_tasks,
                 phases=tasks_before.get("phases"),
                 settled=settled_petitioned)
+            if (selected is None and self._pre_review_gate_holding()
+                    and self._park_pre_review_gate_stuck()):
+                # nothing is selectable past the hold and a cure of the pass
+                # can move no further (`_park_pre_review_gate_stuck` parks
+                # only then): the gate is not run past it and the held work
+                # stays held -- also when that work is itself blocked by the
+                # failed cure, so no other dead-end check (nor a stagnating
+                # no-task dispatch) gets to end the pass. The pass ends in a
+                # park, and the same park is raised again after an answer
+                # that left the plan as it was.
+                continue
             # Task 002 (#278 B.1/B.4/B.7): the router is asked for the
             # pending-step pick, and ONLY the pending-step pick -- never
             # the validation-failed or in-progress steps just above
@@ -13732,7 +13880,7 @@ class LoopSupervisor:
                     and selected.get("status", "pending") == "pending"
                     and self.cfg.route_task_selection):
                 pending_candidates = scheduler.pending_candidates(
-                    tasks_before.get("tasks", []),
+                    sched_tasks,
                     phases=tasks_before.get("phases"),
                     settled=settled_petitioned)
                 if len(pending_candidates) >= 2:
@@ -13976,6 +14124,12 @@ class LoopSupervisor:
                     episode_ran = (
                         await self._maybe_run_midrun_adjudication_episode())
                     if episode_ran:
+                        # PRD v0.43 A.7: a REFUTED `form` remedy left its
+                        # task petitioned with a pending re-verification --
+                        # the top of the next pass runs it, so this is
+                        # never parked as a hold.
+                        if self._form_reverify_outstanding():
+                            continue
                         after_doc = self.run.read_tasks()
                         after_blocked = state.task_blocked_by_chain(
                             after_doc.get("tasks", []),
@@ -15307,9 +15461,12 @@ class LoopSupervisor:
                 # what B.3/B.4 (tasks 005/006) pin next -- never this
                 # method's job again.
                 tasks_after = self._relabel_vigilant_claims(tasks_after)
+                # PRD v0.43 A.3: a gate repair task is checked by the
+                # engine's own rerun of the gate, never by verify
                 pending_verify = [
                     t for t in tasks_after.get("tasks", [])
                     if t.get("status") == "awaiting-validation"
+                    and not pre_review_gate.is_repair_task(t)
                 ]
                 if pending_verify:
                     # Task 005 PART 2 (requirement A.2, #114): the bounded
@@ -15770,6 +15927,20 @@ class LoopSupervisor:
         # handling instead (the resolver, or a park), and the worker loop
         # then re-reads the plan from the top.
         if await self._leave_for_unreachable(self.run.read_tasks()):
+            return ("advance", "worker", "no_verdict_yet")
+        # PRD v0.43 A.3: no exit reaches a confirmation review (or a phase
+        # review) past a gate record that has not ended. A record whose
+        # cures have settled runs its gate now; one with a cure that ended
+        # unsettled (failed, with no replacement) runs no gate and
+        # dispatches no confirmation: the pass parks, like an unreachable
+        # plan, and the worker loop is re-entered once the operator
+        # answers.
+        if await self._run_pre_review_gate_if_due():
+            return ("advance", "worker", "no_verdict_yet")
+        if self._park_pre_review_gate_stuck():
+            await self._hold_dead_end_park()
+            return ("advance", "worker", "no_verdict_yet")
+        if self._pre_review_gate_holding():
             return ("advance", "worker", "no_verdict_yet")
         open_gate = self._open_gate_before_last()
         if open_gate is not None:
@@ -17121,12 +17292,15 @@ class LoopSupervisor:
             # the state this attempt saw.
             self._record_review_dispatch_key(
                 self._approach, self._review_state_key())
+        self._review_probe_dispatch = True
         try:
             return await self.run_iteration(
                 "review", extra=extra,
                 tier=state.run_level_verify_tier())
         finally:
             self._judge_retry_step_down = False
+            self._review_probe_dispatch = False
+            self._review_probe_attempt = None
             serving.cancel()
             try:
                 await serving
@@ -17134,6 +17308,67 @@ class LoopSupervisor:
                 pass
             broker.serve_once()
             self._review_tool_broker = None
+
+    def _begin_review_probe_attempt(self) -> str:
+        """PRD v0.43 A.2: a fresh attempt id for the review runner start about
+        to run -- one per start, so an infrastructure retry of the same
+        iteration (`_run_iteration_with_infra_retry`, which reuses the
+        prompt context) and a re-dispatch after an interrupted attempt each
+        get their own -- never reused (random, and checked against the probe
+        directories already on disk), so a crashed attempt's files are never
+        where the accepted verdict's probes are read. Persisted as the
+        one-line file `<artifacts>/review-probes/latest`: the result a
+        dispatch returns is its last runner start's, so the attempt whose
+        findings sidecar the engine then acts on is the latest one started,
+        and that survives a restart. Neither a status key nor an event is added: the
+        unchanged-run guards pin both for a run with no phases. Its directory
+        is created here."""
+        base = self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
+        while True:
+            attempt = secrets.token_hex(6)
+            if not (base / attempt).exists():
+                break
+        try:
+            (base / attempt).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._review_probe_attempt = attempt
+        try:
+            state.atomic_write(base / state.REVIEW_PROBES_LATEST_FILE,
+                               attempt + "\n")
+        except OSError:
+            pass
+        return attempt
+
+    def _accepted_review_probe_attempt(self) -> str | None:
+        """The attempt id of the review dispatch whose verdict the engine is
+        acting on: the latest one dispatched, read from the `latest` file so
+        it holds across a restart."""
+        path = (self.run.artifacts_dir / state.REVIEW_PROBES_DIRNAME
+                / state.REVIEW_PROBES_LATEST_FILE)
+        try:
+            attempt = path.read_text().strip()
+        except OSError:
+            return None
+        return attempt or None
+
+    def _review_probe_dir_context(self) -> str:
+        """PRD v0.43 A.2: the `## Reviewer probes` section of a review
+        dispatch's prompt -- the probe directory of THIS attempt. Empty
+        outside a dispatch."""
+        attempt = self._review_probe_attempt
+        if not attempt:
+            return ""
+        directory = state.review_probe_attempt_dir(
+            self.run.artifacts_dir, attempt)
+        return (
+            "\n## Reviewer probes\n\n"
+            f"- Probe directory for this review: `{directory}/`\n"
+            "- For each blocking, curable finding you proved with a probe "
+            "test, copy that test into `<probe directory>/<n>/`, where `<n>` "
+            "is the finding's 1-based position in the `findings` list you "
+            "write to `review-findings.json`. Copy the file as it ran; do "
+            "not write one for a finding you did not probe.\n")
 
     def _review_unjudged_at_budget_end(self, approach: int) -> tuple:
         """Requirement A (#72): budget/wall clock ran out while review
@@ -17233,6 +17468,14 @@ class LoopSupervisor:
         text naming what never got to run).
         """
         verdict = checkpoint.get("verdict")
+        if verdict == "verified":
+            # PRD v0.43 A.7: this early-verdict success edge asks the same
+            # form re-verification question the ordinary VERIFIED edge does
+            # (`_terminal_success_blockers`), so a stale record is cancelled
+            # and an eligible one defers success here too.
+            deferred = self._provisional_verified_form_deferral(approach)
+            if deferred is not None:
+                return deferred
         # Task cure-01-05 (H.2/H.3/H.7, #264): the checkpoint conclusion has
         # two distinct causes now -- budget/wall clock genuinely spent
         # (task 026's original case), or the full `iteration_timeout_s`
@@ -17297,6 +17540,53 @@ class LoopSupervisor:
             "patch": provisional_patch,
         }
         return ("tail",)
+
+    def _provisional_verified_form_deferral(self, approach: int) -> tuple | None:
+        """PRD v0.43 A.7: the form re-verification question on the early-
+        verdict success edge (`_conclude_on_provisional_verdict`), which
+        otherwise reaches `succeeded` without `_terminal_success_blockers`.
+
+        `_form_reverify_outstanding()` cancels every record a newer decision
+        made ineligible (a waiver or CONFIRMED adjudication recorded after
+        the REFUTED(form), an operator status ruling, a validated successor):
+        the decision stands, the record is removed, one cancellation event,
+        no verify, no debt. `None` then lets the conclusion go on. A record
+        still eligible defers success exactly as the ordinary VERIFIED edge
+        does -- back to `worker` on the declared `form_reverify_pending_at_
+        verified` edge, whose next pass runs the re-verification first (or
+        ends the run on a spent budget, never as `succeeded`)."""
+        pending = self._form_reverify_outstanding()
+        if not pending:
+            return None
+        # The checkpoint conclusion did not happen: its one-shot cause flag
+        # must not leak into a later conclusion in this episode.
+        self._review_checkpoint_timeout_not_budget = False
+        self._drop_review_checkpoint_before_form_reverify()
+        ids = ", ".join(str(t.get("id", "?")) for t in pending)
+        blocker = (f"petitioned task(s) ({ids}) await their form "
+                   "re-verification (a REFUTED petition with a `form` remedy)")
+        guard = "form_reverify_pending_at_verified"
+        self._record_deferred_verified_key(approach, [blocker])
+        self.run.emit(
+            "log", level="warning",
+            message=("early VERIFIED verdict deferring: " + blocker
+                     + " -- routing back to worker so the re-verification "
+                       "runs before the run can go terminal-succeeded"))
+        self._advance("review", "worker", guard)
+        return ("advance", "worker", guard)
+
+    def _drop_review_checkpoint_before_form_reverify(self) -> None:
+        """PRD v0.43 A.7: a VERIFIED deferred for a pending form
+        re-verification judged the plan BEFORE that verify's verdict, which
+        may yet fail the task. Its early-verdict checkpoint (`record-
+        verdict`) is removed with the deferral, so a later review cut short
+        at budget end cannot conclude the run `succeeded` on it after the
+        re-verification has decided the task: only a review asked after the
+        verdict may conclude the run."""
+        try:
+            self.run.review_early_verdict_file.unlink()
+        except FileNotFoundError:
+            pass
 
     def _deadline_beat_verdict_patch(self) -> dict:
         """status.json patch (requirement B, #72) for the ONE terminal
@@ -17746,6 +18036,12 @@ class LoopSupervisor:
             "reason": (payload or {}).get("reason"),
             "iteration": iteration,
             "startHead": start_head, "headReviewed": head_reviewed}
+        if judge != "verdict_gate":
+            # PRD v0.43 A.2: the review attempt whose verdict this record
+            # holds; a cure taken from a park after a restart reads it back.
+            attempt = self._accepted_review_probe_attempt()
+            if attempt:
+                record["probeAttempt"] = attempt
         atomic_write_json(d / f"{stem}.json", record, any_depth=True)
         (d / f"{stem}.md").write_text(md_text)
         rel = Path("artifacts") / "phase-reviews"
@@ -18019,7 +18315,8 @@ class LoopSupervisor:
             reviewer_escalation=self._review_reviewer_requested_operator_gate(
                 payload),
             rounds_spent=self._cure_pass_ceiling_spent(approach))
-        return decision, blocking
+        # PRD v0.43 A.8: the phase scope asks too (`confirm_last_cure_pass`).
+        return self._confirm_last_cure_pass(decision, approach), blocking
 
     def _phase_cure_candidate(self, judge: str,
                               payload: dict | None) -> list[dict] | None:
@@ -18043,10 +18340,15 @@ class LoopSupervisor:
         count. The phase is due again once its cure tasks are terminal, and
         that re-review is a confirmation review of this phase's pass."""
         approach = self._approach
+        cured = self._unwaived(blocking)
+        probe_attempt, probe_positions = (
+            self._phase_record_probe_info(pid, cured) if judge == "review"
+            else (None, None))
         inserted = state.insert_cure_tasks(
-            self.run, approach, self._unwaived(blocking),
+            self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(), phase=pid,
-            pre_cure_repo_heads=self._pre_cure_repo_heads())
+            pre_cure_repo_heads=self._pre_cure_repo_heads(),
+            probe_attempt=probe_attempt, probe_positions=probe_positions)
         key = "curePasses" if judge == "review" else "gateCurePasses"
         status = self.run.read_status()
         counter = dict(status.get(key) or {})
@@ -18075,6 +18377,8 @@ class LoopSupervisor:
                       approach=approach, round=round_, judge=judge,
                       blockingFindings=len(blocking), taskIds=inserted,
                       **extra)
+        self._register_pre_review_gate(
+            approach, judge, inserted, plan_phase=pid)
         return inserted
 
     def _phase_pass_blockers(self, pid: str) -> list[str]:
@@ -18102,6 +18406,11 @@ class LoopSupervisor:
             ids = ", ".join(str(t.get("id", "?")) for t in cure)
             blockers.append(f"review-cure-origin task(s) ({ids}) of phase "
                             f"{pid} are not terminal")
+        form_pending = self._form_reverify_outstanding(phase=pid)
+        if form_pending:
+            ids = ", ".join(str(t.get("id", "?")) for t in form_pending)
+            blockers.append(f"petitioned task(s) ({ids}) of phase {pid} await "
+                            "their form re-verification")
         return blockers
 
     async def _run_phase_peer_gate(
@@ -18233,22 +18542,28 @@ class LoopSupervisor:
             # a cure goes on as the worker pass that is already running
             return None if taken[:2] == ("advance", "worker") else taken
         replan_available = approach < self.cfg.max_approaches
-        text = (
-            f"Run {self.cfg.run_id} approach {approach}: the "
-            f"{judge.replace('_', ' ')} of plan phase `{pid}` (round "
-            f"{round_}) rejected the phase, and the run is parked in "
-            "awaiting_input instead of curing it (a blocking finding is "
-            "incurable, the reviewer raised the operator gate, or this "
-            "approach's cure rounds are spent). An unanswered park would "
-            + ("replan a fresh approach" if replan_available else
-               "end the run with no approach left (held as exhausted: "
-               "approaches)")
-            + "; " + self._answer_escalation_sentences())
+        last_round = decision.trigger == ladder.TRIGGER_LAST_CURE_PASS
+        if last_round:
+            text = self._last_cure_pass_text(
+                judge, approach, blocking, plan_phase=pid)
+        else:
+            text = (
+                f"Run {self.cfg.run_id} approach {approach}: the "
+                f"{judge.replace('_', ' ')} of plan phase `{pid}` (round "
+                f"{round_}) rejected the phase, and the run is parked in "
+                "awaiting_input instead of curing it (a blocking finding is "
+                "incurable, the reviewer raised the operator gate, or this "
+                "approach's cure rounds are spent). An unanswered park would "
+                + ("replan a fresh approach" if replan_available else
+                   "end the run with no approach left (held as exhausted: "
+                   "approaches)")
+                + "; " + self._answer_escalation_sentences())
         self.run.emit(
             "operator_escalation", approach=approach,
             reason=self.PHASE_GATE_PARK_REASON, planPhase=pid, findings=blocking,
             replanAvailable=replan_available, escalation=text,
-            nextStepIfUnanswered=(state.NEXT_STEP_ARCHIVE_AND_REPLAN
+            nextStepIfUnanswered=(state.NEXT_STEP_CURE_PASS if last_round
+                                  else state.NEXT_STEP_ARCHIVE_AND_REPLAN
                                   if replan_available
                                   else state.NEXT_STEP_FINISH),
             **self._escalation_preview_fields(approach, {}))
@@ -18278,6 +18593,38 @@ class LoopSupervisor:
             return [f for f in record.get("findings") or []
                     if isinstance(f, dict) and f.get("severity") == "blocking"]
         return []
+
+    def _latest_phase_record(self, pid: str, judge: str) -> dict | None:
+        """The parsed latest `artifacts/phase-reviews/<phase>-r<round>-
+        <judge>.json` record of phase `pid`, or `None`."""
+        data = self.run.read_tasks()
+        phase = state.phase_entry(data, pid) or {}
+        suffix = f"-{judge}.json"
+        for rel in reversed(phase.get("records") or []):
+            if not str(rel).endswith(suffix):
+                continue
+            try:
+                record = json.loads((self.run.root / rel).read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict):
+                return record
+        return None
+
+    def _phase_record_probe_info(
+            self, pid: str, cured: list[dict]
+    ) -> tuple[str | None, list[int | None] | None]:
+        """PRD v0.43 A.2: `(attempt, positions)` for the findings `cured` of
+        phase `pid`'s latest review record: the review attempt that produced
+        the record's verdict (`probeAttempt`, written beside the findings so a
+        park resumed after a restart still has it) and each finding's 1-based
+        position in the record's full findings list. `(None, None)` when
+        there is no such record or it names no attempt."""
+        record = self._latest_phase_record(pid, "review")
+        if record is None or not isinstance(record.get("probeAttempt"), str):
+            return None, None
+        full = [f for f in record.get("findings") or []]
+        return record["probeAttempt"], state.finding_positions(full, cured)
 
     def _phase_parked_round(self, pid: str) -> int:
         data = self.run.read_tasks()
@@ -18607,6 +18954,8 @@ class LoopSupervisor:
             # a different blocker would lie in the event log).
             guard = self._pending_at_verified_guard()
             self._record_deferred_verified_key(approach, blockers)
+            if self._form_reverify_outstanding():
+                self._drop_review_checkpoint_before_form_reverify()
             self.run.emit(
                 "log", level="warning",
                 message=("VERIFIED verdict deferring: "
@@ -18711,16 +19060,28 @@ class LoopSupervisor:
             budget_left=True, blocking=blocking, waivers=waivers,
             incurable=not curable, reviewer_escalation=reviewer_escalation,
             rounds_spent=rounds_spent)
+        # PRD v0.43 A.8: a cure with one round left asks the operator first
+        # (`confirm_last_cure_pass`); every other step is untouched.
+        decision = self._confirm_last_cure_pass(decision, approach)
+        last_round = decision.trigger == ladder.TRIGGER_LAST_CURE_PASS
         if not review:
-            self.run.update_status(gateRejectionEnding=self._gate_rejection_ending(
-                approach, decision.step == ladder.STEP_CURE))
+            # A `last_cure_pass` park has taken no edge yet and its round is
+            # not spent: the field is cleared until the answer or the
+            # timeout starts that round (`rejected_cure_taken`) or a cut
+            # allowance makes it the spent-rounds park.
+            self.run.update_status(gateRejectionEnding=(
+                None if last_round else self._gate_rejection_ending(
+                    approach, decision.step == ladder.STEP_CURE)))
         if decision.step == ladder.STEP_PARK:
             if not self.cfg.operator_input_needed_pause:
                 return self._input_timeout_at_park(
                     judge, approach, decision.trigger, blocking=blocking,
                     signature=signature)
             replan_available = approach < self.cfg.max_approaches
-            if review:
+            if last_round:
+                self._pause_and_escalate_last_cure_pass(
+                    judge, approach, findings_list, signature=signature)
+            elif review:
                 self._pause_and_escalate_operator_input_needed(
                     approach, findings_list, replan_available, signature,
                     cure_preview=cure_preview, trigger=decision.trigger,
@@ -18734,13 +19095,20 @@ class LoopSupervisor:
             return ("advance", "paused", park_reason)
         return self._rejection_cure_outcome(judge, approach)
 
-    def _rejection_cure_outcome(self, judge: str, approach: int) -> tuple:
+    def _rejection_cure_outcome(self, judge: str, approach: int, *,
+                                last_round: bool = False) -> tuple:
         """Ladder step 5: insert the cure tasks, count one round, go to the
-        worker over the SAME, unarchived approach."""
+        worker over the SAME, unarchived approach. `last_round`: the round
+        starts from a `last_cure_pass` park (A.8), by an answer or the
+        timeout, so a peer-gate rejection's `gateRejectionEnding` -- cleared
+        at that park -- now records the cure edge it took."""
         if judge == "review":
             self._take_cure_pass(approach)
             edge = "rejected_curable_pass_available"
         else:
+            if last_round:
+                self.run.update_status(
+                    gateRejectionEnding=state.GATE_REJECTION_ENDING_CURE_TAKEN)
             self._take_gate_cure_pass(approach)
             edge = "verdict_gate_rejected_curable_pass_available"
         self._advance(judge, "cure", edge)
@@ -18818,7 +19186,9 @@ class LoopSupervisor:
                 f"outcome taken: {self._timeout_outcome_sentence(question)}",
             ]))
         if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
-            return self._rejection_cure_outcome(judge, approach)
+            return self._rejection_cure_outcome(
+                judge, approach, last_round=(
+                    question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS))
         return self._archive_and_replan_outcome(
             judge, approach, signature,
             note=(f"every approach is spent ({approach}/"
@@ -18970,6 +19340,12 @@ class LoopSupervisor:
         if (opening.get("state") == AWAITING_INPUT_STATE
                 and isinstance(opening.get("inputQuestion"), dict)):
             if await self._wait_for_answer_or_expiry():
+                if self._replace_cut_last_cure_pass_question(
+                        self.run.read_status().get("inputQuestion")):
+                    # A.8 item 4: no round is left any more, so the expiry of
+                    # the last-round question is not a cure: the spent-rounds
+                    # park that replaced it runs its own timer.
+                    return await self._step_paused()
                 if phase_park:
                     return await self._carry_out_phase_input_timeout()
                 return self._carry_out_input_timeout()
@@ -19333,6 +19709,160 @@ class LoopSupervisor:
         return (self._cure_rounds_used(approach)
                 >= self._cure_rounds_allowed(approach))
 
+    # -- PRD v0.43 A.8: ask the operator before the last cure round -----------
+
+    def _last_cure_pass_due(self, approach: int) -> bool:
+        """True when `confirm_last_cure_pass` is on, the run can park for the
+        operator (`operator_input_needed_pause`), and exactly ONE round is
+        left of `approach`'s live allowance after the shared usage (review's
+        `curePasses` plus the peer gate's `gateCurePasses`). A mid-plan review
+        never asks: it does not climb the ladder."""
+        return (bool(getattr(self.cfg, "confirm_last_cure_pass", False))
+                and bool(self.cfg.operator_input_needed_pause)
+                and self._cure_rounds_allowed(approach)
+                - self._cure_rounds_used(approach) == 1)
+
+    def _confirm_last_cure_pass(self, decision: ladder.Decision,
+                                approach: int) -> ladder.Decision:
+        """A.8 item 2: the ladder's `STEP_CURE` of a review or peer-gate
+        rejection at phase or final scope becomes a park with the trigger
+        `last_cure_pass` when `_last_cure_pass_due`. Applied AFTER
+        `ladder.decide`, so a waiver, an escalation, a park the ladder already
+        makes and an exhausted budget keep their priority."""
+        if (decision.step == ladder.STEP_CURE
+                and self._last_cure_pass_due(approach)):
+            return ladder.Decision(ladder.STEP_PARK,
+                                   ladder.TRIGGER_LAST_CURE_PASS)
+        return decision
+
+    def _last_cure_pass_text(self, judge: str, approach: int,
+                             blocking: list[dict], *,
+                             plan_phase: str | None = None) -> str:
+        """The question of a `last_cure_pass` park: it names the blocking
+        findings and says this is the last cure round."""
+        used = self._cure_rounds_used(approach)
+        allowed = self._cure_rounds_allowed(approach)
+        scope = (f" of plan phase `{plan_phase}`" if plan_phase else "")
+        lines = [
+            f"Run {self.cfg.run_id} approach {approach}: the "
+            f"{judge.replace('_', ' ')}{scope} rejected the work with "
+            f"{len(blocking)} blocking finding(s) the engine would cure now. "
+            f"This is the last cure round of this approach ({used} of "
+            f"{allowed} cure rounds used). Blocking findings:"]
+        for index, finding in enumerate(blocking, start=1):
+            evidence = " ".join(str(finding.get("evidence") or "").split())
+            if len(evidence) > 300:
+                evidence = evidence[:297] + "..."
+            lines.append(f"  F{index} [{finding.get('clause')}]: {evidence}")
+        run_id = self.cfg.run_id
+        lines.append(
+            f"Answer `ralphctl answer {run_id}` to start this last round "
+            "(it grants no further round; the input timeout does the same), "
+            f"`ralphctl answer {run_id} --cure-rounds K` to add K rounds and "
+            f"cure, `ralphctl answer {run_id} --waive <fid>` to waive a "
+            f"finding, or `ralphctl answer {run_id} --cure-rounds 0` to "
+            "archive this approach and replan.")
+        return "\n".join(lines)
+
+    def _pause_and_escalate_last_cure_pass(
+            self, judge: str, approach: int, findings_list: list[dict] | None,
+            *, signature: str | None = None,
+    ) -> None:
+        """The final-scope park of A.8 (review or peer gate): the escalation
+        text, `operator_escalation`, the `awaiting_input` park with trigger
+        `last_cure_pass`, and the park notification. The pause reason is the
+        one the judge's ordinary findings park uses, so a restart resumes into
+        the same judge. A review park records the rejection's `signature`
+        (`rejectionSignatures`) exactly as the ordinary review park does, so
+        an operator ruling filed while parked (`RunDir.add_ruling`) is scoped
+        to this rejection."""
+        review = judge == "review"
+        if review:
+            self._record_rejection_signature(approach, signature)
+        reason = ("operator_input_needed" if review
+                  else "verdict_gate_operator_input_needed")
+        blocking = [f for f in (findings_list or [])
+                    if f.get("severity") == "blocking"]
+        text = self._last_cure_pass_text(judge, approach, blocking)
+        self.run.emit(
+            "operator_escalation", approach=approach, reason=reason,
+            findings=blocking,
+            replanAvailable=approach < self.cfg.max_approaches,
+            escalation=text, nextStepIfUnanswered=state.NEXT_STEP_CURE_PASS,
+            **self._escalation_preview_fields(approach, {}))
+        self._park_for_input(
+            reason=reason, judge=judge, trigger=ladder.TRIGGER_LAST_CURE_PASS,
+            blocking=blocking, approach=approach,
+            unruled_petitions=(self._review_unruled_petitions
+                               if review else None))
+        self._notify_input_event(text)
+
+    def _replace_cut_last_cure_pass_question(
+            self, question: object) -> dict | None:
+        """A.8 item 4: the allowance is checked again at an answer and at the
+        timeout. When a budget change while parked left no round, the
+        `last_cure_pass` question is replaced by the ordinary spent-rounds
+        park (trigger `cure_rounds_spent`, a fresh `parkedAt` and expiry, so
+        its own expiry takes the next-approach or exhaustion rule). Returns
+        the replacement, or `None` when the question is not a
+        `last_cure_pass` one or a round is still left."""
+        if (not isinstance(question, dict)
+                or question.get("trigger") != ladder.TRIGGER_LAST_CURE_PASS):
+            return None
+        approach = int(question.get("approach") or self._current_approach())
+        used = self._cure_rounds_used(approach)
+        allowed = self._cure_rounds_allowed(approach)
+        if allowed - used >= 1:
+            return None
+        replacement = dict(question)
+        replacement.pop("reminderSentAt", None)
+        replacement.update(
+            trigger="cure_rounds_spent", cureRoundsUsed=used,
+            cureRoundsAllowed=allowed,
+            parkedAt=state.utc_from_epoch(self._now_epoch()))
+        replacement["expiresAt"] = state.input_expires_at(
+            replacement, getattr(self.cfg, "input_timeout_min", None))
+        findings_in = [f for f in question.get("findings") or []
+                       if isinstance(f, dict)]
+        replacement["onTimeout"] = state.input_on_timeout(
+            "cure_rounds_spent", allowed - used, approach,
+            int(self.cfg.max_approaches),
+            all(f.get("curable") is True for f in findings_in))
+        self.run.update_status(inputQuestion=replacement)
+        if (question.get("judge") == "verdict_gate"
+                and not question.get("planPhase")):
+            # the final peer-gate rejection is now the curable, rounds-spent
+            # case its ordinary park records
+            self.run.update_status(
+                gateRejectionEnding=state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
+        replan_available = approach < self.cfg.max_approaches
+        text = (
+            f"Run {self.cfg.run_id} approach {approach}: the cure allowance "
+            "changed while the last-round question was parked and no cure "
+            f"round is left ({used} of {allowed} used), so the question is "
+            "now the ordinary spent-rounds park. An unanswered park would "
+            + ("replan a fresh approach" if replan_available else
+               "end the run with no approach left (held as exhausted: "
+               "approaches)")
+            + "; " + self._answer_escalation_sentences())
+        self.run.emit(
+            "operator_escalation", approach=approach,
+            reason=self.run.read_status().get("pauseReason"),
+            findings=[{"severity": f.get("severity", "blocking"),
+                       "clause": f.get("clause"), "evidence": f.get("text"),
+                       "curable": f.get("curable")} for f in findings_in],
+            replanAvailable=replan_available, escalation=text,
+            nextStepIfUnanswered=(state.NEXT_STEP_ARCHIVE_AND_REPLAN
+                                  if replan_available
+                                  else state.NEXT_STEP_FINISH),
+            **({"planPhase": question["planPhase"]}
+               if question.get("planPhase") else {}),
+            **self._escalation_preview_fields(approach, {}))
+        self.run.emit("input.parked", **{k: v for k, v in replacement.items()
+                                         if k != "parkedAt"})
+        self._notify_input_event(text)
+        return replacement
+
     def _review_rejection_curable_findings(self, approach: int) -> bool:
         """Cure task cure-01-05 (PRD v0.27 requirement C.4, DoD 3): the
         STRUCTURAL half of `_review_rejection_curable_ignoring_ceiling` --
@@ -19486,7 +20016,8 @@ class LoopSupervisor:
                 if ladder.clause_key(f.get("clause")) not in waived]
         return kept or blocking
 
-    def _take_cure_pass(self, approach: int) -> list[str]:
+    def _take_cure_pass(self, approach: int, *,
+                        mid_run: bool = False) -> list[str]:
         """Task 009 (requirement C.1, #141): the consequence of taking the
         cure-pass edge -- append one cure task per blocking finding to
         THIS approach's `tasks.json` (`state.insert_cure_tasks`),
@@ -19518,10 +20049,13 @@ class LoopSupervisor:
         """
         findings_list = self._review_findings() or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
+        cured = self._unwaived(blocking)
         inserted = state.insert_cure_tasks(
-            self.run, approach, self._unwaived(blocking),
+            self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(),
-            pre_cure_repo_heads=self._pre_cure_repo_heads())
+            pre_cure_repo_heads=self._pre_cure_repo_heads(),
+            probe_attempt=self._accepted_review_probe_attempt(),
+            probe_positions=state.finding_positions(findings_list, cured))
         status = self.run.read_status()
         cure_passes = dict(status.get("curePasses") or {})
         new_count = self._cure_passes_for_approach(approach) + 1
@@ -19535,6 +20069,9 @@ class LoopSupervisor:
                       curePasses=new_count, taskIds=inserted,
                       findings=blocking, blockingBefore=blocking_before,
                       blockingAfter=blocking_after, passNumber=new_count)
+        if not mid_run:
+            # PRD v0.43 A.3: a mid-plan review's pass never runs the gate.
+            self._register_pre_review_gate(approach, "review", inserted)
         return inserted
 
     def _review_rejection_signature(
@@ -20580,6 +21117,12 @@ class LoopSupervisor:
             blockers.append(
                 f"review-cure-origin task(s) ({ids}) are not terminal "
                 "(the engine-inserted remedy is not `done`)")
+        form_pending = self._form_reverify_outstanding()
+        if form_pending:
+            ids = ", ".join(str(t.get("id", "?")) for t in form_pending)
+            blockers.append(
+                f"petitioned task(s) ({ids}) await their form "
+                "re-verification (a REFUTED petition with a `form` remedy)")
         return blockers
 
     def _unsettled_steering_names(self) -> list[str]:
@@ -20625,10 +21168,15 @@ class LoopSupervisor:
         review-cure blocker that remains. One blocker per deferral, always
         the one being acted on.
         """
-        if (self._review_cure_origin_outstanding()
-                and not self._unsettled_steering_names()
-                and not self._steering_origin_outstanding()):
+        steering_side = (self._unsettled_steering_names()
+                         or self._steering_origin_outstanding())
+        if self._review_cure_origin_outstanding() and not steering_side:
             return "review_cure_pending_at_verified"
+        # PRD v0.43 A.7: a pending form re-verification is the whole of what
+        # is left -- its own declared edge, never borrowed from another.
+        if (not steering_side and not self._review_cure_origin_outstanding()
+                and self._form_reverify_outstanding()):
+            return "form_reverify_pending_at_verified"
         return "steering_pending_at_verified"
 
     def _steering_origin_outstanding(self) -> list[dict]:
@@ -20702,19 +21250,8 @@ class LoopSupervisor:
             str(task.get("id")), current)
         root_id = lineage[-1]
         by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
-        cured_when = None
-        for p in state.read_cure_lineage(self.run.root)["passes"]:
-            payload = (p.get("findings") or {}).get(root_id) \
-                if isinstance(p, dict) else None
-            if isinstance(payload, dict):
-                cured_when = payload.get("curedWhen") or cured_when
-        root = by_id.get(root_id)
-        if not (isinstance(cured_when, str) and cured_when.strip()):
-            crit = root.get("successCriteria") if isinstance(root, dict) else None
-            cured_when = (
-                crit if isinstance(crit, str) and crit.strip()
-                and crit != state.CURE_CRITERIA_WITHOUT_CURED_WHEN
-                else "unknown")
+        cured_when = state.cure_root_cured_when(
+            self.run.root, tasks, root_id) or "unknown"
         events = state.read_events(self.run.root,
                                    types=(resolver_mod.REJECTED_EVENT,))
         # every task on the lineage after this one -- replacements, the
@@ -20732,14 +21269,203 @@ class LoopSupervisor:
                                 "attempt": r.get("attempt"),
                                 "reason": str(r.get("reason") or "")[:800]})
         return {"rootId": root_id, "curedWhen": cured_when,
-                "history": history}
+                "history": history,
+                "ruling": self._cure_ruling(tasks, task)}
+
+    def _cure_ruling(self, tasks: list, task: dict) -> dict | None:
+        """PRD v0.43 A.4: the operator ruling that replaced or waived the
+        `cured_when` of the cure `task` descends from, as `{"file", "mode",
+        "cureId", "original", "rule", "waived"}` -- `cureId` the nearest
+        review cure on `task`'s replacement chain
+        (`state.cure_replacement_chain_ids`), `original` its `cured_when`
+        (now historical), `rule` the ruling's text (`None` when waived) --
+        or `None` when no ruling bears on it (or `task` is no cure)."""
+        tasks = (tasks if any(isinstance(t, dict)
+                              and t.get("id") == task.get("id")
+                              for t in tasks) else [*tasks, task])
+        eff = state.effective_cure_criteria(
+            self.run.root, tasks, str(task.get("id")),
+            **self._cure_criteria_kwargs())
+        if eff is None or eff["ruling"] is None:
+            return None
+        return {"file": eff["ruling"].get("file"),
+                "mode": eff["ruling"].get("mode"),
+                "cureId": eff["rootId"],
+                "original": eff["original"] or "unknown",
+                "rule": eff["rule"], "waived": eff["waived"]}
+
+    @staticmethod
+    def _cure_ruling_text(ruling: dict) -> str:
+        """The lines that present a root cure's original `cured_when` as
+        HISTORICAL and the operator ruling's version (or none, when waived)
+        as the rule, for a worker or verify prompt."""
+        lines = [
+            f"- **original `cured_when` of cure `"
+            f"{ruling.get('cureId') or 'unknown'}` (HISTORICAL, no longer the "
+            f"rule -- operator ruling `{ruling['file']}` "
+            f"(mode {ruling['mode']}) "
+            f"{'waived' if ruling['waived'] else 'replaced'} it)**: "
+            f"{ruling['original']}\n"]
+        if ruling["waived"]:
+            lines.append(
+                "- **the rule now**: none -- the operator waived this "
+                "cure's `cured_when`; hold the work to the criteria above "
+                "and to nothing the historical text adds\n")
+        else:
+            lines.append(
+                f"- **the rule now** (the ruling's version): "
+                f"{ruling['rule']}\n")
+        return "".join(lines)
+
+    @staticmethod
+    def _cure_ruling_lead(ruling: dict) -> str:
+        """The clause that tells a worker or verifier an operator ruling,
+        not the root's original `cured_when`, now decides the rule."""
+        if ruling["waived"]:
+            return ("an operator ruling WAIVED the root finding's own "
+                    "`cured_when`, so no review rule binds this cure any "
+                    "more")
+        return ("an operator ruling REPLACED the root finding's own "
+                "`cured_when`, so the rule is the ruling's version, not "
+                "the original")
+
+    @staticmethod
+    def _cure_fix_cause_line(ruling: dict | None) -> str:
+        """The worker's "fix the cause" line, naming the rule in force:
+        `cured_when` with no ruling, the ruling's version when it replaced
+        it, and nothing when it waived it."""
+        if ruling is None:
+            return ("Fix the CAUSE `cured_when` names, not just whatever "
+                    "narrow symptom the finding's own examples happened to "
+                    "hit.\n")
+        if ruling["waived"]:
+            return ""
+        return ("Fix the CAUSE the ruling's rule names, not just whatever "
+                "narrow symptom the finding's own examples happened to "
+                "hit.\n")
+
+    @staticmethod
+    def _cure_worker_directives(ruling: dict | None) -> str:
+        """PRD v0.43 A.4: the worker's closing cure directives. With no
+        ruling they name `cured_when` (the text every 0.42 prompt carried);
+        with a `replace` ruling they name the ruling's version and never the
+        historical text; with a `waive` ruling there is no rule left, so the
+        worker is told NOT to write, test or petition cases of the waived
+        text and is held to the task's remaining criteria."""
+        if ruling is not None and ruling["waived"]:
+            return (
+                "Because the operator waived this cure's `cured_when`, "
+                "there is no review rule left to generalise: do NOT write "
+                "cases of the historical `cured_when`, do NOT test the work "
+                "against it and do NOT petition it -- wherever that waived "
+                "text appears, including in the criteria above, it is no "
+                "obligation. Finish the task against the rest of its "
+                "**successCriteria**; it is still not complete while you "
+                "know of a case those remaining criteria reject.\n")
+        rule = ("`cured_when`" if ruling is None
+                else "the ruling's rule (not the historical `cured_when`)")
+        short = "`cured_when`" if ruling is None else "the ruling's rule"
+        return (
+            "Before you report complete: write and pass at least two "
+            "cases of the SAME rule that the finding did not list, "
+            "beside (not instead of) the finding's own examples -- a "
+            "fix that only covers the cases the finding already named "
+            "is a narrower fix, not a cure.\n\n"
+            f"If satisfying {rule} as written turns out to "
+            "conflict with something else, petition (see 'Declaring a "
+            "structured impossibility petition on a single obligation' "
+            "above) rather than shipping a narrower fix that quietly "
+            "dodges the conflict.\n\n"
+            "A cure is not complete while you know of a case "
+            f"{short} rejects: if your own closing message would "
+            "say \"Known gap: ...\" about a case the rule covers, do "
+            "NOT report complete -- fix that case, split the task, or "
+            "petition. The verifier rejects such a completion at once "
+            "on your own disclosure.\n")
+
+    @staticmethod
+    def _cure_probe_paths(task: object) -> list[str]:
+        """PRD v0.43 A.2: the reviewer's probe paths a cure task carries
+        (`reviewProbes`, set by `state.attach_review_probes`); `[]` for a
+        task without any."""
+        if not isinstance(task, dict):
+            return []
+        return [p for p in task.get(state.TASK_REVIEW_PROBES_KEY) or []
+                if isinstance(p, str) and p]
+
+    @classmethod
+    def _cure_probes_worker_directive(cls, task: object) -> str:
+        """PRD v0.43 A.2: the worker's probe step for a cure whose
+        description carries `### Reviewer probes`: commit them as regression
+        tests, rewriting one that asserts more than the PRD requires. The
+        project's own layout and runner are never named here -- a hat prompt
+        does not assume this repository's. Empty for a cure with no probes."""
+        if not cls._cure_probe_paths(task):
+            return ""
+        return (
+            "\n### Reviewer probes: commit them as regression tests\n\n"
+            "This cure's description lists the reviewer's own probes under "
+            f"`{state.REVIEW_PROBES_HEADING}`: tests review ran to prove "
+            "the finding. Commit them as regression tests, in the "
+            "project's own test layout and with its own test runner, "
+            "beside the fix (adapt a probe's imports and fixtures to that "
+            "layout; the probe files themselves stay where review put "
+            "them). If a probe asserts behaviour the PRD does not require, "
+            "do not commit it as written: rewrite it to assert what the "
+            "PRD does require, and say so in the commit message.\n")
+
+    @classmethod
+    def _cure_probes_verify_directive(cls, task: object) -> str:
+        """PRD v0.43 A.2: the verifier's probe step for a cure carrying
+        reviewer probes: run the regression tests the worker committed from
+        them. Empty for a cure with no probes."""
+        if not cls._cure_probe_paths(task):
+            return ""
+        return (
+            "\nThis cure's description lists the reviewer's probes under "
+            f"`{state.REVIEW_PROBES_HEADING}`. Run the regression tests the "
+            "worker committed from them, with the project's own test "
+            "runner: a probe that was never committed as a test, or a "
+            "committed test that fails, is a reason to reject. A probe the "
+            "worker rewrote because it asserted behaviour the PRD does not "
+            "require is fine when the commit message says so.\n")
+
+    @staticmethod
+    def _cure_verify_directive(ruling: dict | None) -> str:
+        """PRD v0.43 A.4: the verifier's closing cure step -- construct a
+        case of the rule in force (`cured_when`, or the `replace` ruling's
+        version) and reject if it fails; for a `waive` ruling, construct no
+        case of the waived text and never reject on it."""
+        if ruling is not None and ruling["waived"]:
+            return (
+                "The operator waived this cure's `cured_when`: do NOT "
+                "construct or run cases of the historical text and do NOT "
+                "reject on it -- wherever that waived text appears, "
+                "including in the criteria above, it is no obligation. "
+                "Validate the task against the rest of its "
+                "**successCriteria**.\n")
+        rule = ("the rule `cured_when` states" if ruling is None
+                else "the rule the operator ruling states (not the "
+                     "historical `cured_when`)")
+        return (
+            "Before you validate: try at least one case of the SAME "
+            "rule that is NOT taken from the finding's own evidence and "
+            "NOT taken from any test the worker added -- construct it "
+            f"yourself from {rule}. If that case "
+            "still fails, the cause is not fixed even though the "
+            "finding's own examples and the worker's own tests pass --"
+            " reject.\n")
 
     @staticmethod
     def _cure_replacement_lineage_text(lineage: dict) -> str:
         """The lines `_cure_replacement_lineage` renders into a worker or
         verify prompt: root id, `cured_when`, probe history."""
-        lines = [f"- **root cure task**: `{lineage['rootId']}`\n",
-                 f"- **root `cured_when`**: {lineage['curedWhen']}\n"]
+        ruling = lineage.get("ruling")
+        lines = [f"- **root cure task**: `{lineage['rootId']}`\n"]
+        if ruling is None:
+            lines.append(f"- **root `cured_when`**: {lineage['curedWhen']}\n")
+        else:
+            lines.append(LoopSupervisor._cure_ruling_text(ruling))
         if lineage["history"]:
             lines.append("- **probe history** (recorded verify rejections):\n")
             for h in lineage["history"]:
@@ -21378,11 +22104,17 @@ class LoopSupervisor:
             return shape
         edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
         if isinstance(edit, dict):
+            # PRD v0.43 A.4: normalise first, in place, so the lint and the
+            # amendment-backing check below (and the application later) all
+            # see the same edit.
+            self._normalize_resolver_edit(edit)
             errors = resolver_mod.lint_plan_edit(
                 edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
-            if errors:
-                return errors
-            return resolver_mod.amendment_backing(
+            # Both checks report together: a lint refusal never hides the
+            # breach of an operator ruling the same edit commits (v0.43 A.6
+            # lints a dependent moved off a covered task, the same move the
+            # ruling check names).
+            return errors + resolver_mod.amendment_backing(
                 edit, self._covering_amendments(task_ids),
                 self.run.read_tasks())[1]
         filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
@@ -21447,6 +22179,8 @@ class LoopSupervisor:
         dead end follows its fallback. A spent budget escalates without
         dispatching the hat."""
         ids = sorted(str(t) for t in task_ids)
+        self._resolver_carried = []
+        self._resolver_repointed = []
         if self._resolver_budget_spent(ids):
             await self._escalate_dead_end(kind, ids, "budget")
             return None
@@ -21500,6 +22234,9 @@ class LoopSupervisor:
         the usual `task` events and `dead_end.resolved`. The edit is linted
         again against the plan as it stands now; a refusal at this point is
         a contract break and writes nothing."""
+        # PRD v0.43 A.4: idempotent -- the contract check already normalised
+        # this edit; what it carried is read from `_resolver_carried`.
+        self._normalize_resolver_edit(plan_edit)
         doc, summary, events, errors = resolver_mod.apply_through_steer(
             self.run, plan_edit, vigilant=bool(self.cfg.vigilant))
         if errors:
@@ -21518,6 +22255,14 @@ class LoopSupervisor:
         for event_type, fields in events:
             self.run.emit(event_type, **fields)
         self._emit_task_changes()
+        for record in self._take_resolver_carried(plan_edit, summary["inserted"]):
+            self.run.emit(state.CURE_CRITERIA_CARRIED_EVENT,
+                          source=resolver_mod.ORIGIN, **record)
+        for successor, donor, changed in self._take_resolver_repointed(
+                plan_edit, summary["inserted"]):
+            state.emit_replacement_repoints(
+                self.run, successor, donor, changed,
+                source=state.REPLACEMENT_REPOINT_SOURCES[1])
         self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
                       action=transitions.RESOLVER_ACTION_PLAN_EDIT,
                       taskIds=list(ids), approach=self._approach,
@@ -21527,6 +22272,143 @@ class LoopSupervisor:
                          if plan_edit.get("reason") else {}),
                       **({"amendments": backed} if backed else {}))
         return "edited"
+
+    def _cure_criteria_kwargs(self) -> dict:
+        """What `state.carry_cure_criteria` reads beside the plan: the
+        operator's rulings (`CONFIG_DIR`'s amendments), this approach, the
+        `--reopen` rulings the engine applied and the current cure pass."""
+        return {"amendments": state.amendment_entries(CONFIG_DIR),
+                "approach": self._approach,
+                "applied_reopens": state.reopen_applied_files(self.run.root),
+                "current_pass_ids": self._current_pass_cure_ids()}
+
+    def _carry_cure_criteria(self, task: dict) -> list[dict]:
+        """PRD v0.43 A.4: append the effective `cured_when` of every review
+        cure `task` supersedes to its `successCriteria`, in place
+        (`state.carry_cure_criteria`); returns the records the caller emits
+        as `cure.criteria_carried` once the insert is accepted. Writes
+        nothing itself."""
+        tasks = self.run.read_tasks().get("tasks") or []
+        # PRD v0.43 A.2: a replacement of a cure also inherits its probes.
+        state.carry_review_probes(tasks, task)
+        return state.carry_cure_criteria(
+            self.run.root, tasks, task, **self._cure_criteria_kwargs())
+
+    def _normalize_resolver_edit(self, plan_edit: dict) -> None:
+        """PRD v0.43 A.4: `_carry_cure_criteria` for every `task-insert` of a
+        resolver `plan_edit`, in place. What it appended is remembered with
+        the very task dict it was appended to (`_resolver_carried`), so a
+        second, idempotent call over the same edit appends nothing and
+        forgets nothing, and a refused attempt's records never reach a later
+        payload (`_take_resolver_carried`)."""
+        for op in plan_edit.get("operations") or []:
+            if not (isinstance(op, dict) and op.get("op") == "task-insert"
+                    and isinstance(op.get("task"), dict)):
+                continue
+            records = self._carry_cure_criteria(op["task"])
+            if records:
+                self._resolver_carried.append((op["task"], records))
+        self._repoint_resolver_replacement(plan_edit)
+
+    def _repoint_resolver_replacement(self, plan_edit: dict) -> None:
+        """PRD v0.43 A.6: when `plan_edit` inserts exactly one task that
+        `supersedes` exactly one `failed` or `petitioned` task, append one
+        `task-update` per dependent of that task, swapping it for the
+        inserted task, so the amendment-backing check, the lint and the
+        application all see the normalised edit. A dependent the edit
+        already re-points (its explicit `dependsOn` update no longer names
+        the superseded task) is left as the resolver wrote it -- and the
+        lint refuses the edit when that update names no task superseding
+        it, since the dependent would then run before any replacement
+        validates; an explicit `dependsOn` update that still names it (an
+        unrelated edge added, say) is swapped in place, so the update keeps
+        its other edges and the dependent still moves; a second call adds
+        nothing. A re-point the lint must refuse (a claimed
+        dependent, a cycle -- including the inserted task's own `dependsOn`
+        naming the task it supersedes -- or a later phase) is added all the
+        same: the lint's own error names the task. Several
+        superseding inserts re-point nothing (the lint names the dependents
+        they leave on the superseded task)."""
+        ops = plan_edit.get("operations") or []
+        inserts = [op["task"] for op in ops
+                   if isinstance(op, dict) and op.get("op") == "task-insert"
+                   and isinstance(op.get("task"), dict)
+                   and op["task"].get("supersedes")]
+        if len(inserts) != 1:
+            return
+        new = inserts[0]
+        data = self.run.read_tasks()
+        donor = state.replacement_donor_id(data, new)
+        if donor is None or new.get("id") in (None, ""):
+            return
+        successor = str(new["id"])
+        own = new.get("dependsOn")
+        if isinstance(own, list) and donor in [str(d) for d in own]:
+            # The replacement waiting on the task it replaces is re-pointed
+            # like any dependent -- onto itself, which the lint refuses as
+            # a self-dependency, refusing the whole edit.
+            new["dependsOn"] = state.repointed_depends_on(own, donor,
+                                                          successor)
+        explicit: dict[str, list[dict]] = {}
+        for op in ops:
+            if (isinstance(op, dict) and op.get("op") == "task-update"
+                    and isinstance(op.get("changes"), dict)
+                    and "dependsOn" in op["changes"]):
+                explicit.setdefault(str(op.get("taskId")), []).append(op)
+        changed: list[tuple[str, list, list]] = []
+        for dep in state.replacement_dependents(data, donor):
+            tid = str(dep.get("id"))
+            old = [str(d) for d in dep.get("dependsOn") or []]
+            if tid in explicit:
+                # The resolver's own update wins where it already drops the
+                # donor (the lint refuses it unless it names a task that
+                # supersedes the donor); where it still names it, the donor
+                # edge is swapped inside that update (the last one is what
+                # lands).
+                last = explicit[tid][-1]["changes"]
+                written = last.get("dependsOn")
+                if not (isinstance(written, list)
+                        and donor in [str(d) for d in written]):
+                    continue
+                fresh = state.repointed_depends_on(written, donor, successor)
+                last["dependsOn"] = fresh
+            else:
+                fresh = state.repointed_depends_on(old, donor, successor)
+                ops.append({"op": "task-update", "taskId": tid,
+                            "changes": {"dependsOn": fresh}})
+            changed.append((tid, old, fresh))
+        if changed:
+            plan_edit["operations"] = ops
+            self._resolver_repointed.append((new, donor, changed))
+
+    def _take_resolver_repointed(self, plan_edit: dict, inserted: list[str]
+                                 ) -> list[tuple[str, str, list]]:
+        """`(successor, donor, changed)` for the accepted `plan_edit`'s
+        re-pointed insert; the whole memory is dropped either way."""
+        kept, self._resolver_repointed = self._resolver_repointed, []
+        live = [op["task"] for op in plan_edit.get("operations") or []
+                if isinstance(op, dict) and op.get("op") == "task-insert"
+                and isinstance(op.get("task"), dict)
+                and str(op["task"].get("id")) in set(map(str, inserted))]
+        return [(str(task["id"]), donor, changed)
+                for task, donor, changed in kept
+                if any(task is t for t in live)]
+
+    def _take_resolver_carried(self, plan_edit: dict,
+                               inserted: list[str]) -> list[dict]:
+        """The records `_normalize_resolver_edit` kept for the inserts of
+        the accepted `plan_edit`; the whole memory is dropped either way (a
+        refused edit emits nothing)."""
+        carried, self._resolver_carried = self._resolver_carried, []
+        tasks = [op["task"] for op in plan_edit.get("operations") or []
+                 if isinstance(op, dict) and op.get("op") == "task-insert"
+                 and isinstance(op.get("task"), dict)
+                 and str(op["task"].get("id")) in set(map(str, inserted))]
+        out: list[dict] = []
+        for task, records in carried:
+            if any(task is t for t in tasks):
+                out.extend(records)
+        return out
 
     async def _resolver_petition(self, kind: str, ids: list[str],
                                  body: dict) -> str | None:
@@ -21873,13 +22755,17 @@ class LoopSupervisor:
 
     def _unsettled_petition_obligations(self, tasks_doc: dict) -> list[str]:
         """The obligation of every unsettled `petitioned` task of
-        `tasks_doc`, in plan order."""
+        `tasks_doc`, in plan order. A task whose petition review already
+        REFUTED with a `form` remedy (PRD v0.43 A.7) carries a pending form
+        re-verification and is not listed: it was ruled on, and the engine's
+        own verify decides it, so review is not put it again."""
         settled = self._settled_petitioned_ids(tasks_doc)
         return [
             petitions.task_petition_obligation(t)
             for t in tasks_doc.get("tasks") or []
             if isinstance(t, dict)
             and t.get("status") == state.TASK_STATUS_PETITIONED
+            and petitions.pending_form_reverify(t) is None
             and not state.task_dependency_satisfied(
                 t.get("id"), state.TASK_STATUS_PETITIONED, settled)]
 
@@ -21948,10 +22834,10 @@ class LoopSupervisor:
         `engine.petitions.apply_refuted_petition_adjudications` -- read
         the CURRENT `tasks.json`, apply any REFUTED entries in
         `adjudications` to it (mutating any matching `petitioned` task to
-        `failed`, remedy recorded on `validationNotes` -- for a
-        `remedy_type: "form"` entry too, which ALSO records the remedy as a
-        debt item; a REFUTED petition never validates the task, v0.38
-        #306/#320), and persist + announce the
+        `failed`, remedy recorded on `validationNotes`; a `remedy_type:
+        "form"` entry instead leaves the task `petitioned` with a pending
+        form re-verification, PRD v0.43 A.7, see `_reverify_pending_form_remedies`),
+        and persist + announce the
         change exactly like any other engine-driven task-status move
         (`_emit_task_changes`, the same seam `_verify_task`'s own
         exhaustion routing uses). A no-op call touches neither the file
@@ -21959,10 +22845,11 @@ class LoopSupervisor:
         entirely when nothing changed, so a review pass with no REFUTED
         entries never perturbs `tasks.json`'s mtime.
 
-        Returns the ids of every task this call moved to `failed` (both
-        remedy types), same as the petitions-module function it wraps; a
-        `"form"`-routed task's remedy is also in the debt ledger
-        (`self.run.read_debt()`).
+        Returns the ids of every task this call moved to `failed` (the
+        `substance` type only), same as the petitions-module function it
+        wraps; a `"form"`-routed task is not in that list -- it stays
+        `petitioned` with `petitions.FORM_REVERIFY_KEY` recorded, and its
+        remedy reaches the debt ledger only when its re-verification passes.
 
         Task 007 (requirement B, #114): ALSO calls `petitions.
         record_refuted_adjudications` -- unconditionally, before the
@@ -21974,30 +22861,741 @@ class LoopSupervisor:
         moves the task off its ordinary status). A no-op call (nothing
         REFUTED) records nothing, exactly like the tasks.json half.
 
-        Task 008 (requirement A.4, #155): `form_debt` collects any
-        `"form"`-classified remedy's debt-shaped note, keyed by task id,
-        as `petitions.apply_refuted_petition_adjudications` mutates
-        `tasks_doc` -- recorded through `self.run.record_debt`, the ONE
-        write path task 006 already gives the debt ledger, AFTER
-        `tasks.json` is written back (so a debt entry never outlives the
-        task-status write that motivated it) and counted alongside
-        `changed` for whether anything needs writing/announcing at all --
-        a call with only `"form"`-routed matches still persists
-        `tasks.json` and still emits task changes.
+        PRD v0.43 A.7: `form_pending` collects the ids of the tasks that
+        gained a pending form re-verification; it counts alongside
+        `changed` for whether anything needs writing/announcing at all, so a
+        call with only `"form"`-routed matches still persists `tasks.json`.
+        A `petitioned` task already settled (a waiver, a CONFIRMED
+        adjudication) gets none: the newer decision stands.
         """
         if not adjudications:
             return []
         petitions.record_refuted_adjudications(self.run, adjudications)
         tasks_doc = self.run.read_tasks()
-        form_debt: dict[str, list[dict]] = {}
+        form_pending: list = []
         changed = petitions.apply_refuted_petition_adjudications(
-            tasks_doc, adjudications, form_debt=form_debt)
-        if changed or form_debt:
+            tasks_doc, adjudications, form_pending=form_pending,
+            settled=self._settled_petitioned_ids(tasks_doc))
+        if changed or form_pending:
             self.run.write_tasks(tasks_doc)
             self._emit_task_changes()
-        for task_id, notes in form_debt.items():
-            self.run.record_debt(task_id, notes)
+        for task_id in form_pending:
+            self.run.emit(petitions.FORM_REVERIFY_RECORDED_EVENT, taskId=task_id)
         return changed
+
+    def _form_reverify_cancel_reason(self, tasks_doc: dict,
+                                     task_id: str) -> str | None:
+        """PRD v0.43 A.7: why the pending form re-verification recorded on
+        `task_id` may no longer be run or applied, `None` while it is still
+        eligible: the task is gone or no longer `petitioned` (an operator
+        status ruling or reopen, an engine supersession already moved it),
+        carries no record, is now settled (a waiver or a CONFIRMED
+        adjudication) or a `validated` task now names it in `supersedes`.
+        The newer decision stands in every such case."""
+        tasks = tasks_doc.get("tasks") or []
+        task = next((t for t in tasks if isinstance(t, dict)
+                     and str(t.get("id")) == str(task_id)), None)
+        if task is None:
+            return "task_gone"
+        if petitions.pending_form_reverify(task) is None:
+            return "not_pending"
+        status = task.get("status", "pending")
+        if status != state.TASK_STATUS_PETITIONED:
+            return f"status_{status}"
+        if str(task_id) in self._settled_petitioned_ids(tasks_doc):
+            return "settled"
+        if state.validated_successor_of(tasks, task_id) is not None:
+            return "superseded"
+        return None
+
+    def _cancel_form_reverify(self, task_id: str, reason: str) -> None:
+        """Drop the pending record from `task_id` (its status and every other
+        field stay as they are) and say why on `petition.form_reverify_
+        cancelled`. Never touches a task that carries no record."""
+        data = self.run.read_tasks()
+        for t in data.get("tasks") or []:
+            if (isinstance(t, dict) and str(t.get("id")) == str(task_id)
+                    and petitions.FORM_REVERIFY_KEY in t):
+                t.pop(petitions.FORM_REVERIFY_KEY, None)
+                self.run.write_tasks(data)
+                self.run.emit(petitions.FORM_REVERIFY_CANCELLED_EVENT,
+                              taskId=str(task_id), reason=reason)
+                return
+
+    def _form_reverify_outstanding(self, phase: str | None = None) -> list[dict]:
+        """PRD v0.43 A.7: the `petitioned` tasks with a pending, still
+        eligible form re-verification (restricted to plan phase `phase` when
+        given), in plan order. Until each one's verdict a task satisfies no
+        dependency, and no phase or final success may be reached: this is
+        the blocker `_terminal_success_blockers` and `_phase_pass_blockers`
+        read.
+
+        A record a newer decision made ineligible (a waiver or CONFIRMED
+        adjudication recorded after the REFUTED(form) landed, an operator
+        status ruling, a validated successor) is not merely left out of the
+        answer: it is cancelled here (`_cancel_form_reverify`: the record is
+        removed, the newer decision stands, exactly one
+        `petition.form_reverify_cancelled` event, no verify, no debt), so a
+        final or phase success that asks this question never leaves a
+        stale record persisted behind it."""
+        data = self.run.read_tasks()
+        out = []
+        stale: list[tuple[str, str]] = []
+        for t in data.get("tasks") or []:
+            if (not isinstance(t, dict)
+                    or petitions.pending_form_reverify(t) is None
+                    or t.get("id") in (None, "")):
+                continue
+            reason = self._form_reverify_cancel_reason(data, t["id"])
+            if reason is not None:
+                stale.append((str(t["id"]), reason))
+                continue
+            if phase is not None and t.get("phase") != phase:
+                continue
+            out.append(t)
+        for tid, reason in stale:
+            self._cancel_form_reverify(tid, reason)
+        return out
+
+    def _register_pre_review_gate(self, approach: int, judge: str,
+                                  inserted, *,
+                                  plan_phase: str | None = None) -> None:
+        """PRD v0.43 A.3: open the gate record of a GRANTED cure pass of the
+        final review, a phase review or the peer verdict gate, called by the
+        three places that take one (never by a mid-plan review's pass or a
+        petition remedy). Nothing is recorded when `pre_review_gate_cmd` is
+        unset, so such a run's status.json is what it always was.
+
+        `inserted` is all `state.insert_cure_tasks` returned, which also
+        names the sweeps, retakes and evidence records the pass reopened;
+        the record lists only the pass's cure tasks (`pre_review_gate.
+        pass_cure_task_ids`), so the gate runs once THEY settle and before
+        any of the reopened work is selected."""
+        if not self.cfg.pre_review_gate_cmd or not inserted:
+            return
+        cures = pre_review_gate.pass_cure_task_ids(
+            inserted, state.read_cure_lineage(self.run.root)["passes"],
+            approach=approach)
+        if not cures:
+            return
+        gates, _ = pre_review_gate.register(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=approach, judge=judge, plan_phase=plan_phase,
+            cure_task_ids=cures, held_task_ids=inserted)
+        self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
+
+    def _pre_review_gate_due(self) -> str | None:
+        """The pass id of the first gate record of this approach that has not
+        ended (`pending`, or `running` in a run that stopped inside it) whose
+        surviving cure tasks and replacements have all settled, else `None`.
+        A pass with a cure still unsettled is never due: there is no forcing
+        a gate past it (`_park_pre_review_gate_stuck`)."""
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        if not isinstance(gates, dict) or not gates:
+            return None
+        tasks = self.run.read_tasks().get("tasks") or []
+        for pass_id in pre_review_gate.open_records(
+                gates, approach=self._current_approach()):
+            if gates[pass_id].get("repairTaskId"):
+                # the first run failed: the episode is the repair task's
+                # and the engine's rerun, due once the worker is done with
+                # the task (or the task can no longer be done)
+                if not self._gate_repair_waiting(tasks, gates[pass_id]):
+                    return pass_id
+            elif pre_review_gate.settled(
+                    tasks, gates[pass_id], vigilant=self.cfg.vigilant):
+                return pass_id
+        return None
+
+    # A repair task in one of these statuses is still the worker's: the
+    # gate's rerun waits for it. Past them (`completed`, or the vigilant
+    # `awaiting-validation`) the rerun is due; anything else is a task that
+    # can no longer be done.
+    _GATE_REPAIR_WAITING_STATUSES = ("pending", "in-progress",
+                                     "validation-failed")
+
+    def _gate_repair_waiting(self, tasks: list, entry: dict) -> bool:
+        """True while the repair task `entry` names is still the worker's."""
+        rid = str(entry.get("repairTaskId"))
+        task = next((t for t in tasks if isinstance(t, dict)
+                     and str(t.get("id")) == rid), None)
+        return (task is not None and task.get("status", "pending")
+                in self._GATE_REPAIR_WAITING_STATUSES)
+
+    def _pre_review_gate_holding(self) -> bool:
+        """PRD v0.43 A.3: True while a gate record of this approach has not
+        ended. Until its episode ends no phase review and no confirmation
+        review is dispatched, and `_pre_review_gate_held` keeps the pass's
+        reopened work out of selection. Always False with no
+        `pre_review_gate_cmd`."""
+        if not self.cfg.pre_review_gate_cmd:
+            return False
+        return bool(pre_review_gate.open_records(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach()))
+
+    # A cure task in one of these statuses can still move on its own: the
+    # worker or its verifier is still to act on it (a deferred `pending`
+    # task included, which the deferral wait picks up again).
+    _GATE_CURE_MOVING_STATUSES = ("pending", "in-progress", "validation-failed",
+                                  "awaiting-validation")
+
+    def _pre_review_gate_cures_can_move(self) -> bool:
+        """PRD v0.43 A.3: True while a surviving cure task (or replacement)
+        of an open gate record can still move (`_pre_review_gate_progress`).
+        False means the pass's cures will move no further (a cure left
+        `failed` with nothing to replace it, or a replacement blocked behind
+        one): the gate is not run past them (`_park_pre_review_gate_stuck`)."""
+        return self._pre_review_gate_progress()[0]
+
+    def _pre_review_gate_progress(self) -> tuple[bool, list[str]]:
+        """PRD v0.43 A.3: `(can move, stuck ids)` over the surviving cures
+        and replacements of this approach's open gate records.
+
+        A survivor can still move when it is `failed` with `failureKind:
+        validation-exhausted` and that dead end has not been detected on
+        this approach yet -- its handling (`_detect_validation_exhausted`)
+        may still replace it, and the gate waits for a replacement like any
+        surviving task -- or when it is in one of
+        `_GATE_CURE_MOVING_STATUSES` and every dead (`failed`/`skipped`)
+        root it depends on, directly or through a chain of other tasks
+        (`state.task_blocked_by_chain`), can still move in the same sense.
+        A replacement that depends on a different cure which ran out of
+        attempts and was already handled with nothing to replace it can
+        therefore move no further, however `pending` it reads. The chain is
+        read over `_deferral_graph_view`, the graph `_unreachable_task_ids`
+        reads: an edge an `untilTasks` deferral added does not block while
+        that deferral still has a release of its own (a `deferredUntil`
+        bound or an `until.cmd` poll), so a dead task on such an edge leaves
+        the survivor movable -- the deferral wait releases it -- and parks
+        nothing.
+
+        While any survivor can move the result is `(True, [])`: a gate that
+        cannot run yet is waiting, not stuck. Otherwise the stuck ids are
+        what the park names, in plan order: each unsettled survivor that
+        cannot move on its own, and the dead roots blocking each survivor
+        that would otherwise move (the exhausted cure, not only the
+        replacement waiting on it)."""
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        doc = self.run.read_tasks()
+        tasks = doc.get("tasks") or []
+        records = pre_review_gate.open_records(
+            gates, approach=self._current_approach())
+        if not records:
+            return False, []
+        seen = self._dead_end_seen_exhausted()
+        by_id = {str(t.get("id")): t for t in tasks
+                 if isinstance(t, dict) and t.get("id") not in (None, "")}
+        order = {tid: i for i, tid in enumerate(by_id)}
+        done = ("validated",) if self.cfg.vigilant else (
+            "completed", "validated")
+
+        def may_be_replaced(t: dict) -> bool:
+            return (t.get("status") == "failed"
+                    and t.get("failureKind")
+                    == TASK_FAILURE_VALIDATION_EXHAUSTED
+                    and (self._approach, str(t.get("id"))) not in seen)
+
+        chain: dict | None = None
+        stuck: set[str] = set()
+        for pass_id in records:
+            if (gates[pass_id].get("repairTaskId")
+                    and self._gate_repair_waiting(tasks, gates[pass_id])):
+                # the gate's repair task is the worker's to do
+                return True, []
+            for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
+                status = t.get("status", "pending")
+                if status in done:
+                    continue
+                if may_be_replaced(t):
+                    return True, []
+                if status not in self._GATE_CURE_MOVING_STATUSES:
+                    stuck.add(str(t["id"]))
+                    continue
+                if chain is None:
+                    # the graph as dead-end detection reads it: an edge a
+                    # deferral added does not block while that deferral
+                    # still has a release trigger of its own
+                    chain = state.task_blocked_by_chain(
+                        self._deferral_graph_view(doc).get("tasks") or [],
+                        settled=self._settled_petitioned_ids(doc))
+                dead = [r for r in chain.get(str(t["id"]), [])
+                        if by_id.get(r, {}).get("status")
+                        in state.TASK_DEPENDENCY_DEAD_STATUSES
+                        and not may_be_replaced(by_id[r])]
+                if not dead:
+                    return True, []
+                stuck.update(dead)
+        return False, sorted(stuck, key=lambda tid: order.get(tid, len(order)))
+
+    def _pre_review_gate_stuck_ids(self) -> list[str]:
+        """PRD v0.43 A.3: what the park of a stuck gate pass names
+        (`_pre_review_gate_progress`): the surviving cures (and
+        replacements) of this approach's open gate records that are
+        unsettled and can move no further -- a cure left `failed` with
+        nothing to replace it, say -- and the dead roots a blocked survivor
+        waits on, in plan order. Empty with no `pre_review_gate_cmd`, with
+        no open record, and while any surviving cure can still move."""
+        if not self.cfg.pre_review_gate_cmd:
+            return []
+        return self._pre_review_gate_progress()[1]
+
+    def _park_pre_review_gate_stuck(self) -> bool:
+        """PRD v0.43 A.3: the pass of an open gate record ends here when one
+        of its cures (or replacements) is unsettled and can move no further.
+        The gate is not run and no confirmation (the phase review, or the
+        final review the worker loop would leave for) is dispatched: like an
+        unreachable plan it is never reviewed, so the run parks for the
+        operator with a dead-end question naming those tasks
+        (`validation_exhausted` for a cure that ran out of attempts,
+        `unreachable` otherwise). The record stays open, so a repaired plan
+        (a replacement that settles) runs the gate before the confirmation,
+        and a plan that is still stuck parks again. Returns True when it
+        parked (the caller re-enters the worker loop), False when nothing is
+        stuck -- also every pass of a run with no `pre_review_gate_cmd`."""
+        stuck = self._pre_review_gate_stuck_ids()
+        if not stuck:
+            return False
+        by_id = {str(t.get("id")): t
+                 for t in self.run.read_tasks().get("tasks") or []
+                 if isinstance(t, dict)}
+        exhausted = any(
+            by_id.get(tid, {}).get("failureKind")
+            == TASK_FAILURE_VALIDATION_EXHAUSTED for tid in stuck)
+        kind = (dead_end_mod.KIND_VALIDATION_EXHAUSTED if exhausted
+                else dead_end_mod.KIND_UNREACHABLE)
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=stuck,
+                      approach=self._approach, preReviewGate=True)
+        self._set_dead_end_state(kind, stuck, dead_end_mod.STATE_ESCALATED)
+        self._park_for_dead_end(kind, stuck)
+        return True
+
+    def _pre_review_gate_held(self, tasks: list) -> frozenset:
+        """The pending task ids an open gate record keeps out of selection
+        (`pre_review_gate.held_task_ids`); empty with no
+        `pre_review_gate_cmd`."""
+        if not self.cfg.pre_review_gate_cmd:
+            return frozenset()
+        return pre_review_gate.held_task_ids(
+            tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach())
+
+    def _set_pre_review_gate(self, pass_id: str, *, drop=(),
+                             **fields) -> dict:
+        status = self.run.read_status()
+        gates = {k: (dict(v) if isinstance(v, dict) else v)
+                 for k, v in (status.get(pre_review_gate.STATUS_KEY)
+                              or {}).items()}
+        gates[pass_id].update(fields)
+        for key in drop:
+            gates[pass_id].pop(key, None)
+        self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
+        return gates[pass_id]
+
+    async def _run_pre_review_gate_if_due(self) -> bool:
+        """PRD v0.43 A.3: run the project's gate (`pre_review_gate_cmd`) for
+        the first eligible pass whose cure tasks have settled, and end its
+        episode. Called at the top of every `_step_worker` pass, ahead of the
+        phase dispatch and of task selection (so a reopened sweep, or a phase
+        review that would be dispatched first, waits for the gate), and
+        once more where the worker loop leaves for review. Returns True when
+        the pass has to be re-read (the gate ran or an abort ended it), False
+        when nothing was due, which is also every pass of a run with no
+        `pre_review_gate_cmd`.
+
+        The command runs in the workspace as the agent user with its scrubbed
+        environment (`deferral_poll.run_poll`, the seam `_gate_runner`), for
+        at most `min(iteration_timeout_s, the job's remaining time)`. The
+        record is `running` while it does, and `passed` (exit 0) when it
+        ends well, with the matching event. Anything else (a timeout
+        included: `exitStatus` null) is a failure, with `pre_review_gate.
+        failed`: the FIRST failure of a pass inserts ONE repair task
+        (`_insert_gate_repair_task`, no review cure) and leaves the record
+        open in `repair`, still holding the confirmation. Once the worker
+        completes that task the engine reruns the gate in place of verify,
+        in either mode (`_decide_gate_repair`): exit 0 validates the task
+        and passes the pass; anything else completes it with the failure in
+        its notes, inserts and parks nothing, and ends the record `failed`,
+        releasing the hold -- the confirmation review's prompt then carries
+        the failure (`_pre_review_gate_failed_context`). An abort ends a run
+        like an iteration: the command is killed, nothing is recorded as an
+        outcome and the record stays `running`, so the resumed run runs the
+        gate (or the rerun) again. A stop between two writes of the episode
+        resumes to the same end: the record is always written before the
+        plan (`_reconcile_gate_repairs`, `_finish_gate_rerun`). It is no
+        iteration and no cure pass: no counter moves.
+
+        Only a pass whose surviving cures and replacements have ALL settled
+        is run. A cure that ends `failed` with nothing to replace it never
+        settles, and no gate is run (nor confirmation dispatched) past it:
+        the pass is parked instead (`_park_pre_review_gate_stuck`)."""
+        if not self.cfg.pre_review_gate_cmd:
+            return False
+        self._reconcile_gate_repairs()
+        pass_id = self._pre_review_gate_due()
+        if pass_id is None:
+            return False
+        entry = self._pre_review_gate_record(pass_id)
+        repair_id = entry.get("repairTaskId")
+        rerun = entry.get(pre_review_gate.RERUN_RESULT_KEY)
+        if repair_id and isinstance(rerun, dict):
+            # a run stopped after the rerun ended but before its verdict
+            # was applied: apply the recorded result, never run it again
+            self._finish_gate_rerun(pass_id, entry, rerun)
+            return True
+        repair = (self._gate_repair_task(str(repair_id))
+                  if repair_id else None)
+        if repair_id and (repair is None or repair.get("status") not in (
+                "completed", "awaiting-validation")):
+            # the repair task was skipped, failed or replaced: it can no
+            # longer be done, so there is nothing to rerun against. The
+            # episode ends on the first run's failure, which the record
+            # still holds, and the pass carries on to its confirmation.
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_FAILED)
+            return True
+        entry = self._set_pre_review_gate(
+            pass_id, state=pre_review_gate.STATE_RUNNING)
+        bound = max(0.0, min(float(self.cfg.iteration_timeout_s),
+                             self.deadline - time.monotonic()))
+        self._pre_review_gate_abort.clear()
+        runner = asyncio.ensure_future(self._gate_runner(
+            self.cfg.pre_review_gate_cmd, cwd=self.workspace, bound_s=bound,
+            extra_env=current_env()))
+        bell = asyncio.ensure_future(self._pre_review_gate_abort.wait())
+        try:
+            await asyncio.wait({runner, bell},
+                               return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            runner.cancel()
+            bell.cancel()
+            raise
+        bell.cancel()
+        if not runner.done():
+            runner.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await runner
+            return True
+        try:
+            result = runner.result()
+        except Exception as exc:  # a broken runner is a gate that failed
+            result = deferral_poll.PollResult(
+                None, False, f"gate runner failed: {exc!r}")
+        if self._abort_reason is not None:
+            return True
+        tail = pre_review_gate.output_tail(result.output)
+        timed_out = bool(result.timed_out)
+        if repair_id:
+            # the engine's own rerun decides the repair task, in place of
+            # verify and in either mode. Its result is recorded FIRST, so a
+            # run stopped before the verdict lands applies this result on
+            # resume instead of losing it or running the gate a third time.
+            rerun = {"exitStatus": result.exit_code, "timedOut": timed_out,
+                     "outputTail": tail}
+            entry = self._set_pre_review_gate(
+                pass_id, **{pre_review_gate.RERUN_RESULT_KEY: rerun})
+            self._finish_gate_rerun(pass_id, entry, rerun)
+            return True
+        ended = self._gate_event_fields(pass_id, entry,
+                                        result.exit_code, timed_out)
+        if result.exit_code == 0 and not timed_out:
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_PASSED, exitStatus=0,
+                timedOut=False, drop=("outputTail",))
+            self.run.emit(pre_review_gate.EVENT_PASSED, **ended)
+            return True
+        # the first failure of the pass: one repair task, checked by the
+        # rerun of the gate. The record names the task BEFORE it lands, so
+        # a run stopped between the two finds the record in `repair` (never
+        # a record that would run the gate again as a first run) and
+        # inserts the task it names (`_reconcile_gate_repairs`).
+        repair_id = f"{pre_review_gate.REPAIR_ID_PREFIX}{pass_id}"
+        self._set_pre_review_gate(
+            pass_id, state=pre_review_gate.STATE_REPAIR,
+            repairTaskId=repair_id, exitStatus=result.exit_code,
+            timedOut=timed_out, outputTail=tail)
+        self._insert_gate_repair_task(pass_id, entry, result.exit_code,
+                                      timed_out, tail)
+        self.run.emit(pre_review_gate.EVENT_FAILED, outputTail=tail,
+                      repairTaskId=repair_id, **ended)
+        return True
+
+    def _gate_event_fields(self, pass_id: str, entry: dict, exit_status,
+                           timed_out: bool) -> dict:
+        ended = {"approach": entry.get("approach"), "passId": pass_id,
+                 "judge": entry.get("judge"), "exitStatus": exit_status,
+                 "timedOut": bool(timed_out)}
+        if entry.get("planPhase") is not None:
+            ended["planPhase"] = entry["planPhase"]
+        return ended
+
+    def _finish_gate_rerun(self, pass_id: str, entry: dict,
+                           rerun: dict) -> None:
+        """PRD v0.43 A.3: apply the recorded result of the engine's rerun
+        (the record's `rerunResult`) -- the repair task's verdict
+        (`_decide_gate_repair`, idempotent), then the record's end state and
+        its event. Exit 0 validates the task and passes the pass; anything
+        else completes it with the failure in its notes, inserts and parks
+        nothing, and ends the record `failed`, releasing the hold. Called
+        right after the rerun and again by a resumed run that stopped
+        anywhere between the result's write and the end state's."""
+        repair_id = str(entry.get("repairTaskId"))
+        exit_status = rerun.get("exitStatus")
+        timed_out = bool(rerun.get("timedOut"))
+        tail = str(rerun.get("outputTail") or "")
+        passed = exit_status == 0 and not timed_out
+        self._decide_gate_repair(repair_id, passed=passed,
+                                 exit_status=exit_status,
+                                 timed_out=timed_out, tail=tail)
+        ended = self._gate_event_fields(pass_id, entry, exit_status,
+                                        timed_out)
+        ended["repairTaskId"] = repair_id
+        ended["rerun"] = True
+        drop = (pre_review_gate.RERUN_RESULT_KEY,)
+        if passed:
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_PASSED, exitStatus=0,
+                timedOut=False, drop=drop + ("outputTail",))
+            self.run.emit(pre_review_gate.EVENT_PASSED, **ended)
+        else:
+            # a failed rerun inserts nothing and parks nothing: the hold is
+            # released and the confirmation review is told
+            self._set_pre_review_gate(
+                pass_id, state=pre_review_gate.STATE_FAILED,
+                exitStatus=exit_status, timedOut=timed_out,
+                outputTail=tail, drop=drop)
+            self.run.emit(pre_review_gate.EVENT_FAILED, outputTail=tail,
+                          **ended)
+
+    def _reconcile_gate_repairs(self) -> None:
+        """PRD v0.43 A.3: make each open gate record of this approach and
+        the plan agree about its repair task after a stop between their two
+        writes. A record naming a `repairTaskId` the plan does not hold (the
+        record is written first) gets that task inserted from the failure
+        it recorded; a record naming none while the plan holds a repair task
+        for its pass (`gateRepairFor`) takes that task over and waits in
+        `repair` -- the gate is never run as a first run past an existing
+        repair task, so a resumed run never releases the hold ahead of it.
+        The engine never deletes a task, so an absent repair task is one a
+        stopped run had not inserted yet."""
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        pass_ids = pre_review_gate.open_records(
+            gates, approach=self._current_approach())
+        if not pass_ids:
+            return
+        tasks = [t for t in self.run.read_tasks().get("tasks") or []
+                 if isinstance(t, dict)]
+        ids = {str(t.get("id")) for t in tasks}
+        for pass_id in pass_ids:
+            entry = gates[pass_id]
+            rid = entry.get("repairTaskId")
+            if rid:
+                if str(rid) not in ids:
+                    self._insert_gate_repair_task(
+                        pass_id, entry, entry.get("exitStatus"),
+                        bool(entry.get("timedOut")),
+                        str(entry.get("outputTail") or ""))
+                continue
+            orphan = next((t for t in tasks
+                           if pre_review_gate.is_repair_task(t)
+                           and t.get(pre_review_gate.REPAIR_KEY) == pass_id),
+                          None)
+            if orphan is not None:
+                self._set_pre_review_gate(
+                    pass_id, state=pre_review_gate.STATE_REPAIR,
+                    repairTaskId=str(orphan["id"]))
+
+    def _pre_review_gate_record(self, pass_id: str) -> dict:
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY) or {}
+        return dict(gates.get(pass_id) or {})
+
+    def _gate_repair_task(self, task_id: str) -> dict | None:
+        return next((t for t in self.run.read_tasks().get("tasks") or []
+                     if isinstance(t, dict) and str(t.get("id")) == task_id),
+                    None)
+
+    def _insert_gate_repair_task(self, pass_id: str, entry: dict,
+                                 exit_status, timed_out: bool,
+                                 tail: str) -> str:
+        """PRD v0.43 A.3: append the pass's ONE repair task (`pre_review_
+        gate.repair_task`) to the plan and return its id. It is no review
+        cure: no lineage entry, no cure pass charged, no counter moved. On a
+        phased plan it joins the phase the pass belongs to (the last phase
+        for a final or peer-gate pass). An id already in the plan is
+        reused, so a resumed run never inserts a second one."""
+        data = self.run.read_tasks()
+        tasks = data.setdefault("tasks", [])
+        rid = f"{pre_review_gate.REPAIR_ID_PREFIX}{pass_id}"
+        if any(isinstance(t, dict) and str(t.get("id")) == rid
+               for t in tasks):
+            return rid
+        phase = None
+        if state.plan_phase_ids(data):
+            phase = entry.get("planPhase") or state.last_phase_id(data)
+        tasks.append(pre_review_gate.repair_task(
+            pass_id, cmd=str(self.cfg.pre_review_gate_cmd),
+            exit_status=exit_status, timed_out=bool(timed_out),
+            output_tail=tail, phase=phase))
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+        return rid
+
+    def _decide_gate_repair(self, task_id: str, *, passed: bool,
+                            exit_status, timed_out: bool,
+                            tail: str) -> None:
+        """PRD v0.43 A.3: the rerun's verdict on the repair task, the
+        engine-only transition `transitions.ENGINE_GATE_RERUN_EXITS`: exit 0
+        validates it; anything else completes it with the failure in its
+        notes and no validation retry (the vigilant `awaiting-validation`
+        claim is never verified). Idempotent, so a resumed run that
+        applies a recorded rerun result again changes nothing twice."""
+        data = self.run.read_tasks()
+        t = next((x for x in data.get("tasks") or []
+                  if isinstance(x, dict) and str(x.get("id")) == task_id),
+                 None)
+        if t is None:
+            return
+        target = "validated" if passed else "completed"
+        if not transitions.is_legal_task_status_transition(
+                t.get("status", "pending"), target, self.cfg.vigilant,
+                gate_rerun=True):
+            return
+        note = (None if passed else pre_review_gate.repair_note(
+            exit_status, bool(timed_out), tail))
+        notes = t.get("notes") if isinstance(t.get("notes"), str) else ""
+        if t.get("status") == target and (note is None or note in notes):
+            return
+        t["status"] = target
+        if note is not None and note not in notes:
+            t["notes"] = (f"{t['notes']}\n{note}"
+                          if isinstance(t.get("notes"), str) and t["notes"]
+                          else note)
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+
+    def _pre_review_gate_failed_context(self) -> str:
+        """PRD v0.43 A.3: the `## Pre-review gate failed` section of the
+        confirmation review's prompt -- the exit status and the last 4,000
+        characters of the output of the gate's last run -- when the newest
+        gate record of the scope under review (the phase of a phase-scoped
+        review or peer gate, else the final scope) ended `failed`. Built from
+        `status.json`, so a resumed run builds the same text. Empty with no
+        `pre_review_gate_cmd` and for every scope with no failed record."""
+        if not self.cfg.pre_review_gate_cmd:
+            return ""
+        scope = self._phase_review_scope
+        entry = pre_review_gate.failed_for_review(
+            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            approach=self._current_approach(),
+            plan_phase=scope["planPhase"] if scope else None)
+        return pre_review_gate.review_section(entry) if entry else ""
+
+    async def _reverify_pending_form_remedies(self) -> bool:
+        """PRD v0.43 A.7 requirement 1: run every pending form
+        re-verification, in plan order -- the engine's own business, run at
+        the top of a `_step_worker` pass before the petition hold check,
+        before any phase dispatch and before a task is selected, in either
+        mode and whatever the task's earlier validation attempts. Each is
+        ONE independent verify episode (`_verify_task(..., form_remedy=)`).
+        A record that is no longer eligible (`_form_reverify_cancel_reason`)
+        is cancelled instead, and the newer decision stands. A verifier
+        that reaches no verdict leaves the record pending, and the next pass
+        runs it again (the budget bounds that). Returns True when anything
+        was run or cancelled, so the caller re-reads the plan."""
+        data = self.run.read_tasks()
+        pending = [t for t in data.get("tasks") or []
+                   if isinstance(t, dict) and t.get("id") not in (None, "")
+                   and petitions.pending_form_reverify(t) is not None]
+        acted = False
+        for t in pending:
+            tid = str(t["id"])
+            data = self.run.read_tasks()
+            reason = self._form_reverify_cancel_reason(data, tid)
+            if reason is not None:
+                self._cancel_form_reverify(tid, reason)
+                acted = True
+                continue
+            if not self.budget_left():
+                break
+            await self._gate()
+            fresh = next(x for x in data.get("tasks") or []
+                         if isinstance(x, dict) and str(x.get("id")) == tid)
+            await self._verify_task(
+                fresh, form_remedy=petitions.pending_form_reverify(fresh))
+            acted = True
+        return acted
+
+    def _decide_form_reverify(self, task_id: str, *, passed: bool,
+                              payload: dict | None,
+                              contract_errors: list[str]) -> bool:
+        """PRD v0.43 A.7 requirement 2: apply one form re-verification's
+        verdict to its task, the engine-only transition
+        (`transitions.ENGINE_FORM_REVERIFY_EXITS`). Eligibility is checked
+        AGAIN here, against the plan as it is now: a settlement,
+        supersession or operator status ruling that landed while the verify
+        ran cancels the record and the newer decision stands (returns
+        False). A pass writes `petitioned -> validated` and records the
+        remedy as ONE residual debt row; a rejection writes `petitioned ->
+        failed` with the verify's own notes and no retry.
+
+        The operator rulings recorded since this worker pass began (a
+        `--status` or `--reopen` ruling, a petition supersession) are
+        applied FIRST, through the same `_apply_operator_status_rulings` the
+        step boundary calls: the boundary ran before the verify was
+        dispatched, so without this a ruling recorded while the verify ran
+        would only be read at the next boundary, after the verdict had
+        already moved the task. Applied here, the ruling moves the task off
+        `petitioned` and the eligibility check below cancels the record."""
+        self._apply_operator_status_rulings()
+        data = self.run.read_tasks()
+        reason = self._form_reverify_cancel_reason(data, task_id)
+        if reason is not None:
+            self._cancel_form_reverify(task_id, reason)
+            return False
+        target = "validated" if passed else "failed"
+        t = next(x for x in data.get("tasks") or []
+                 if isinstance(x, dict) and str(x.get("id")) == str(task_id))
+        record = petitions.pending_form_reverify(t) or {}
+        if not transitions.is_legal_task_status_transition(
+                t.get("status", "pending"), target, self.cfg.vigilant,
+                form_reverify=True):
+            return False
+        t.pop(petitions.FORM_REVERIFY_KEY, None)
+        t["status"] = target
+        notes = (payload or {}).get("notes")
+        notes = notes if isinstance(notes, list) else None
+        why = ""
+        if passed:
+            if notes is not None:
+                t["verifyNotes"] = notes
+        else:
+            if contract_errors:
+                why = ("Verifier's final reply carried no valid 'verify' "
+                       "contract payload for this task, so the run treats "
+                       "it as a negative verdict: " + "; ".join(contract_errors))
+            else:
+                why = (payload or {}).get("reason", "").strip() or (
+                    "Verifier ran to completion and reported verdict: "
+                    "\"rejected\" with no reason given.")
+            t["validationNotes"] = why
+            t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
+        self.run.write_tasks(data)
+        self._emit_task_changes()
+        self.run.emit(petitions.FORM_REVERIFY_DECIDED_EVENT,
+                      taskId=str(task_id), outcome=target)
+        if passed:
+            self.run.record_debt(
+                str(task_id),
+                [petitions.form_reverify_debt_note(record)] + (notes or []))
+            self._reconcile_pre_cure_heads(str(task_id))
+            self.run.emit("signal", signal="taskVerified", taskId=str(task_id))
+            log.info("task %s re-verified after a REFUTED form remedy",
+                     task_id)
+        else:
+            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=str(task_id),
+                          attempt=int(t.get("validationAttempts") or 0),
+                          reason=why)
+        return True
 
     def _insert_refuted_remedy_tasks(self, adjudications) -> list[str]:
         """#209 defect 4: the write-back half of `engine.petitions.refuted_
@@ -23394,8 +24992,10 @@ class LoopSupervisor:
         (`petitions.record_confirmed_adjudications`, surviving
         `_archive_approach` exactly as an ordinary review's CONFIRMED call
         does -- that file is never one of the three paths that method
-        copies away), REFUTED entries move any matching `petitioned` task
-        straight to `failed` carrying the remedy
+        copies away), REFUTED entries with a `substance` remedy move any
+        matching `petitioned` task straight to `failed` carrying the remedy
+        and a `form` remedy leaves it `petitioned` with a pending form
+        re-verification (PRD v0.43 A.7, `_reverify_pending_form_remedies`)
         (`petitions.apply_refuted_petition_adjudications`, via this
         class's own `_apply_refuted_petition_adjudications`), and -- since
         #209 defect 4 -- a `substance` remedy ALSO becomes one cure task on
@@ -23513,12 +25113,19 @@ class LoopSupervisor:
             "is produced (rerun a command differently, restate something "
             "already true, adjust process); `substance` (the default if "
             "omitted) when the remedy actually requires a different "
-            "deliverable. A `form` remedy fails the petitioned task with "
-            "the remedy recorded as a debt item and builds no cure task; "
-            "a REFUTED petition never validates a task. A `substance` "
+            "deliverable. A `form` remedy does NOT fail the petitioned task "
+            "and builds no cure task: the engine re-verifies that task once "
+            "against its own criteria (your remedy is advice for that "
+            "verify, never a criterion); if it passes, the task is "
+            "validated and your remedy is recorded as one residual debt "
+            "item, and if it rejects, the task fails. Your adjudication "
+            "alone never validates a task. A `substance` "
             "remedy fails the petitioned task AND "
-            "becomes ONE cure task built from your remedy text, with every "
-            "dependent of the failed task re-pointed onto it -- so write a "
+            "becomes a cure task built from your remedy text (ONE task, or "
+            "a chain of tasks of at most 5 criteria each when you write "
+            "more than 5 criteria as a marked list), with every "
+            "dependent of the failed task re-pointed onto it -- onto the "
+            "last task of a chain -- so write a "
             "`substance` remedy as WORK whose completion is checkable (the "
             "end state that will be true once it is done), and classify a "
             "remedy that changes no deliverable as `form` instead. "
@@ -23564,6 +25171,20 @@ class LoopSupervisor:
         episodes[str(approach)] = True
         self.run.update_status(midPlanReviewEpisodes=episodes)
 
+    def _emit_mid_plan_review_suppressed_phased(self, approach: int) -> None:
+        """PRD v0.43 A.5: say once per approach, across restarts, that the
+        opted-in mid-plan review is suppressed because the plan declares
+        phases. The marker is `status.json`'s
+        `midPlanReviewSuppressedPhased[str(approach)]`, written before the
+        event so a crash between the two never repeats it on resume."""
+        status = self.run.read_status()
+        marked = dict(status.get("midPlanReviewSuppressedPhased") or {})
+        if marked.get(str(approach)):
+            return
+        marked[str(approach)] = True
+        self.run.update_status(midPlanReviewSuppressedPhased=marked)
+        self.run.emit("mid_plan_review.suppressed_phased", approach=approach)
+
     def _mid_plan_review_validated_tasks(self, tasks_doc: dict) -> list[dict]:
         """Task 022 (PRD requirement K.2, #169): the requirements this
         approach's mid-plan review episode is scoped to -- every task that
@@ -23586,6 +25207,12 @@ class LoopSupervisor:
         has already reached terminal-success -- `False` for an empty plan
         (nothing to scope a review to).
         """
+        if state.plan_phase_ids(tasks_doc):
+            # PRD v0.43 A.5: a phased plan has no mid-plan review -- the
+            # phase review that follows judges the same work, and both
+            # could charge a cure round. `mid_plan_review` never changes
+            # this.
+            return False
         tasks = [t for t in tasks_doc.get("tasks", []) if isinstance(t, dict)]
         if not tasks:
             return False
@@ -23652,8 +25279,11 @@ class LoopSupervisor:
         state -- `transitions.TABLE`/`table_for` are untouched by this
         method, exactly as they are by the petition-adjudication episode.
         `self.cfg.mid_plan_review` is OFF by default (PRD's own "no
-        existing job's cost changes"), so this is a no-op the moment it is
-        called on a run that never opted in -- the FIRST line below.
+        existing job's cost changes"), so on a run that never opted in this
+        dispatches nothing -- the flag check below. Only the PRD v0.43 A.5
+        phased-plan check runs ahead of it, and it dispatches nothing
+        either: it emits `mid_plan_review.suppressed_phased` once per
+        approach, flag on or off.
 
         Deduped per approach via `_mid_plan_review_done_for_approach`/
         `_record_mid_plan_review_done`, disk-backed so a resumed process
@@ -23667,6 +25297,14 @@ class LoopSupervisor:
         that the marker lands at dispatch) false across exactly that
         interruption.
         """
+        # PRD v0.43 A.5: a phased plan has no mid-plan review whatever
+        # `mid_plan_review` says, and the engine says so once per approach
+        # (once across a restart) -- checked before the opt-in flag, so a
+        # phased approach emits its one `mid_plan_review.suppressed_phased`
+        # with the flag on or off. Emitting dispatches no iteration.
+        if state.plan_phase_ids(self.run.read_tasks()):
+            self._emit_mid_plan_review_suppressed_phased(self._approach)
+            return
         if not self.cfg.mid_plan_review:
             return
         if not self.budget_left():
@@ -23697,9 +25335,16 @@ class LoopSupervisor:
         self.run.emit("phase", phase="review", approach=approach,
                       midPlanReview=True)
         self._record_mid_plan_review_done(approach)
-        result = await self.run_iteration(
-            "review", extra=self._mid_plan_review_extra(validated_tasks),
-            tier=state.run_level_verify_tier())
+        # PRD v0.43 A.2: the mid-plan review's blocking findings become cures
+        # too, so its dispatch gets a probe directory like any other review.
+        self._review_probe_dispatch = True
+        try:
+            result = await self.run_iteration(
+                "review", extra=self._mid_plan_review_extra(validated_tasks),
+                tier=state.run_level_verify_tier())
+        finally:
+            self._review_probe_dispatch = False
+            self._review_probe_attempt = None
         if result is None:
             return
         result = await self._review_contract_ladder(result, mid_run=True)
@@ -23731,7 +25376,7 @@ class LoopSupervisor:
         # clause set into `cureBlocking[approach]` (both read back by the
         # NEXT rejection's own admission check, ordinary or mid-plan
         # alike), emitting its own `approach.cure_pass` event.
-        inserted = self._take_cure_pass(approach)
+        inserted = self._take_cure_pass(approach, mid_run=True)
         self.run.emit(
             "approach.mid_plan_review_cure", approach=approach,
             taskIds=inserted, findings=blocking, admitted=True)
@@ -24199,6 +25844,7 @@ class LoopSupervisor:
                     f"{payload.get('clause', '')!r}, `cured_when`: "
                     f"{_confirmation_cured_when(payload)}\n")
         lines.append(f"\n### Diff range\n\n{diff_range}\n\n")
+        lines.append(self._confirmation_probe_tests_context(findings_by_id))
         lines.append(
             "### Check these three things, in this order\n\n"
             "1. each finding listed above is closed at the level of its "
@@ -24229,6 +25875,35 @@ class LoopSupervisor:
             "`clause`/`evidence` text does not, on its own, claim either "
             "exception -- only the explicit field does.\n")
         return "".join(lines)
+
+    def _confirmation_probe_tests_context(self, findings_by_id: dict) -> str:
+        """PRD v0.43 A.2: the confirmation review's list of the previous
+        pass's cure tasks that carried reviewer probes, and the instruction
+        to run their committed regression tests before writing new probes.
+        Read off `tasks.json` (`reviewProbes`); '' when none of the listed
+        cures had probes."""
+        try:
+            tasks = self.run.read_tasks().get("tasks") or []
+        except (OSError, ValueError):
+            return ""
+        by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+        rows = []
+        for cure_task_id in findings_by_id:
+            paths = self._cure_probe_paths(by_id.get(cure_task_id))
+            if paths:
+                rows.append(f"- `{cure_task_id}`: "
+                            + ", ".join(f"`{p}`" for p in paths) + "\n")
+        if not rows:
+            return ""
+        return (
+            "### Reviewer probes of the previous pass's cures\n\n"
+            "These cure tasks carried the reviewer probes listed beside "
+            "them; their workers were told to commit them as regression "
+            "tests. Before you write any new probe, find those committed "
+            "tests in the project's own test layout and run them with its "
+            "own test runner. A failing one is a finding on that cure's "
+            "rule; a probe that was never committed as a test is a gap "
+            "to report.\n\n" + "".join(rows) + "\n")
 
     def _review_extra_context(self) -> str:
         """Everything appended to a review-phase prompt beyond the PRD and
@@ -24266,6 +25941,7 @@ class LoopSupervisor:
                 self._duplicate_petitions_review_context() +
                 self._petition_adjudications_tamper_context() +
                 self._confirmation_review_context() +
+                self._pre_review_gate_failed_context() +
                 self._phase_review_context() +
                 self._earlier_phase_reviews_context())
 
@@ -24427,7 +26103,8 @@ class LoopSupervisor:
         self._emit_task_changes()
         return False
 
-    def _verify_task_extra(self, task: dict) -> str:
+    def _verify_task_extra(self, task: dict,
+                           form_remedy: dict | None = None) -> str:
         """Build the `extra` text `_verify_task` folds into the per-task
         verify prompt (`build_prompt("verify", extra=..., prompt_name=
         "task-verify")`), factored out of `_verify_task` itself so it can be
@@ -24461,6 +26138,45 @@ class LoopSupervisor:
         ))
         # PRD v0.42 A.4: what the worker said last, carried as text only.
         extra += self._worker_final_message_context(tid)
+        # PRD v0.43 A.7: the one form re-verification of a REFUTED petition.
+        # The remedy is review's advice about how the deliverable is
+        # produced; the task's own criteria stay the only thing judged.
+        if form_remedy is not None:
+            extra += (
+                "\n## Form remedy recorded by review\n\n"
+                "Review REFUTED this task's impossibility petition and "
+                "classified its remedy as `form`: it changes no deliverable, "
+                "only how one is produced or described. This is ONE "
+                "independent re-verification of the task against its own "
+                "**successCriteria** above, at the current head of the "
+                "workspace.\n\n"
+                f"- **obligation**: {form_remedy.get('obligation') or ''}\n"
+                f"- **remedy**: {form_remedy.get('remedy') or ''}\n\n"
+                "The remedy is NOT a criterion: do not reject the task "
+                "because the remedy has not been carried out, and do not add "
+                "it to the criteria. Judge only the **successCriteria**; "
+                "report `verified` when they hold and `rejected` with the "
+                "unmet clause when they do not.\n")
+        # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
+        # the previous verify rejected the task (the notes the engine wrote
+        # at that rejection), so it re-checks that ground first. Absent at
+        # `validationAttempts == 0` -- a first verify, or a reopened task
+        # whose counter was reset while its old notes remain -- so the
+        # heading's presence is the signal. The notes are capped at their
+        # last VERIFY_PRIOR_NOTES_LIMIT characters (the tail holds the
+        # verdict's reasons), with a marker when something was cut.
+        if attempts:
+            notes = str(task.get("validationNotes") or "")
+            cut = len(notes) > VERIFY_PRIOR_NOTES_LIMIT
+            if cut:
+                notes = notes[-VERIFY_PRIOR_NOTES_LIMIT:]
+            extra += (
+                "\n## Why the previous verify rejected this task\n\n"
+                f"- **validationAttempts**: {attempts}\n"
+                "- **validationNotes**: "
+                + ("[earlier text cut: showing the last "
+                   f"{VERIFY_PRIOR_NOTES_LIMIT} characters] " if cut else "")
+                + notes + "\n")
         # Task 003 (PRD requirement A.3): a `review-cure`-origin task
         # (`state.is_review_cure_origin`) has a `successCriteria` that IS a
         # review finding's own `cured_when` verbatim -- the broken RULE
@@ -24481,18 +26197,25 @@ class LoopSupervisor:
         cure_tasks = self.run.read_tasks().get("tasks") or []
         if state.is_review_cure(cure_tasks, task, self._current_pass_cure_ids()):
             replaced = self._cure_replacement_lineage(cure_tasks, task)
+            # PRD v0.43 A.4: the rule the check below constructs cases of is
+            # the operator ruling's version when one bears on the root, and
+            # there is none to check when the ruling waived it.
+            ruling = (replaced.get("ruling") if replaced is not None
+                      else self._cure_ruling(cure_tasks, task))
             if replaced is not None:
                 extra += (
                     "\n## Checking the rule, not just the listed cases\n\n"
                     "This task REPLACES review-cure task "
                     f"`{replaced['rootId']}` (`state.is_review_cure`): it is "
                     "a cure whatever its own origin. Its **successCriteria** "
-                    "above stay authoritative; the root finding's own "
-                    "`cured_when` is the broken RULE review named, and its "
-                    "probe history is what an earlier verify already "
-                    "rejected:\n\n"
+                    "above stay authoritative; "
+                    + (self._cure_ruling_lead(ruling) if ruling is not None
+                       else "the root finding's own `cured_when` is the "
+                            "broken RULE review named")
+                    + ", and its probe history is what an earlier verify "
+                    "already rejected:\n\n"
                     + self._cure_replacement_lineage_text(replaced) + "\n")
-            else:
+            elif ruling is None:
                 extra += (
                     "\n## Checking the rule, not just the listed cases\n\n"
                     "This task is engine-inserted output from a REFUTED "
@@ -24500,15 +26223,18 @@ class LoopSupervisor:
                     "**successCriteria** above IS the finding's own "
                     "`cured_when` -- the broken RULE review named, not a "
                     "checklist of the finding's own probe cases.\n\n")
-            extra += (
-                "Before you validate: try at least one case of the SAME "
-                "rule that is NOT taken from the finding's own evidence and "
-                "NOT taken from any test the worker added -- construct it "
-                "yourself from the rule `cured_when` states. If that case "
-                "still fails, the cause is not fixed even though the "
-                "finding's own examples and the worker's own tests pass --"
-                " reject.\n"
-            )
+            else:
+                extra += (
+                    "\n## Checking the rule, not just the listed cases\n\n"
+                    "This task is engine-inserted output from a REFUTED "
+                    "review finding (`state.is_review_cure_origin`): its "
+                    "**successCriteria** above were built from the "
+                    "finding's own `cured_when`, and "
+                    + self._cure_ruling_lead(ruling) + " (PRD v0.43 A.4):"
+                    "\n\n"
+                    + self._cure_ruling_text(ruling) + "\n")
+            extra += self._cure_verify_directive(ruling)
+            extra += self._cure_probes_verify_directive(task)
         # Task 004 (#121, requirement A.4): task-verify.md step 4 tells the
         # verifier to recognise the LAST available attempt from
         # `validationAttempts` itself -- name that condition explicitly here
@@ -24525,7 +26251,8 @@ class LoopSupervisor:
             )
         return extra
 
-    async def _verify_task(self, task: dict) -> bool:
+    async def _verify_task(self, task: dict,
+                           form_remedy: dict | None = None) -> bool:
         """Run one verify iteration (with bounded retry on transient agent/
         provider errors) for a newly-completed task.
 
@@ -24555,8 +26282,10 @@ class LoopSupervisor:
         adjudication it needed could never arrive -- the actual defect,
         E.1-E.5, was that the filing was silently dropped BEFORE this
         seam ever saw it). Adding petition awareness here on top of that
-        seam would either duplicate what it already decides (REFUTED ->
-        `failed`, bypassing verify; CONFIRMED -> a residual review, not
+        seam would either duplicate what it already decides (REFUTED with a
+        `substance` remedy -> `failed`, bypassing verify; REFUTED with a
+        `form` remedy -> one engine-run call here with `form_remedy=`, PRD
+        v0.43 A.7; CONFIRMED -> a residual review, not
         verify, accounts for) or let an unsettled worker claim soften
         verify's own judgment -- exactly what this method's "trusting
         nothing the worker wrote about its own work" doctrine forbids.
@@ -24587,10 +26316,11 @@ class LoopSupervisor:
         # cause. It fails as validation-exhausted, the same label the
         # ordinary exhaustion branch below writes, so `_unresolved_
         # failures` routes it to review.
-        if task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT:
+        if (form_remedy is None
+                and task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT):
             return self._fail_verify_skipped_exhausted(tid)
         attempts = task.get("validationAttempts", 0)
-        extra = self._verify_task_extra(task)
+        extra = self._verify_task_extra(task, form_remedy=form_remedy)
 
         result: IterationResult | None = None
         verified = False
@@ -24668,6 +26398,12 @@ class LoopSupervisor:
                 else:
                     meta["verifyOutcome"] = "fail"
                 atomic_write_json(meta_path, meta)
+
+            if verified and form_remedy is not None:
+                # PRD v0.43 A.7: the form re-verification's own verdict --
+                # a different transition from the ordinary one below.
+                return self._decide_form_reverify(
+                    tid, passed=True, payload=payload, contract_errors=[])
 
             if verified:
                 # Task 020 (requirement F bullet 4, folding the retired
@@ -24756,6 +26492,14 @@ class LoopSupervisor:
                     f"verify iteration for task {tid} {what}; leaving task "
                     "status, validationAttempts and validationNotes "
                     "unchanged (not a validation failure)"))
+            return False
+
+        if form_remedy is not None:
+            # PRD v0.43 A.7: a rejecting form re-verification fails the task
+            # with that verify's notes; no attempt is counted, no retry.
+            self._decide_form_reverify(
+                tid, passed=False, payload=payload,
+                contract_errors=contract_errors)
             return False
 
         # Verification failed with an explicit (non-error) verdict miss: a
@@ -24975,7 +26719,10 @@ class LoopSupervisor:
         """
         changed = False
         for t in tasks_data.get("tasks", []):
-            if t.get("status") == "completed":
+            # a gate repair task rests at `completed` when the engine's
+            # rerun of the gate did not pass: it is never verified
+            if (t.get("status") == "completed"
+                    and not pre_review_gate.is_repair_task(t)):
                 t["status"] = "awaiting-validation"
                 changed = True
         if changed:

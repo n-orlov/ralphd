@@ -443,7 +443,7 @@ def _drift(heading: str, old: str, new: str):
 WHY = Clause("spec-1.why-cites-names-the-code-has", (SPEC,), _why,
              _drift("## 1. ", "classify_fault", "classify_gone"))
 STACK = Clause("spec-2.stack-states-what-the-project-declares", (SPEC,), _stack,
-               _drift("## 2. ", "0.84.1", "0.84.2"))
+               _drift("## 2. ", "1.10.0", "1.10.1"))
 MODULE_MAP = Clause("spec-3.5.module-map-lists-every-module", (SPEC,), _module_map,
                     _drift("### 3.5 ", "`src/ralphd/engine/ladder.py`", "`src/ralphd/engine/ladder_x.py`"))
 TESTING = Clause("spec-14.testing-states-layers-and-no-counts", (SPEC,), _testing,

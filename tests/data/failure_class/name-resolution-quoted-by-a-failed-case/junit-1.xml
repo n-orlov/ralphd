@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" tests="2" failures="1"><testcase classname="tests.unit.test_a" name="test_one" time="0.01"></testcase><testcase classname="tests.unit.test_a" name="test_lookup" time="0.01"><failure message="AssertionError: assert 'Could not resolve host' not in out">def test_lookup():
+&gt;  assert 'Could not resolve host' not in out
+E  AssertionError</failure></testcase></testsuite></testsuites>

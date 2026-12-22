@@ -359,6 +359,71 @@ def test_effort_mapping(tmp_path, monkeypatch, thinking, effort, want_effort,
     assert obs["thinking"] == want_thinking
 
 
+# -- E.5: a model's effort_map ---------------------------------------------------
+
+EMAP_A, EMAP_B = "example/model-a", "example/model-b"
+
+
+def _emap_effort(tmp_path, monkeypatch, maps, *, model, thinking=None, effort=None):
+    """The `effort` option the wrapper hands the CLI for `model` when the run's
+    wiring carries `maps` (`{ref: {level: string}}`)."""
+    observe = _stub_env(monkeypatch, tmp_path)
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "llm-wiring.json").write_text(json.dumps({
+        "mode": "demo", "env": {}, "mounts": [],
+        "models": {r: {"effortMap": m} for r, m in maps.items()}}))
+    result = _run(_runner(tmp_path, config_dir=cfg_dir), tmp_path, model=model,
+                  thinking=thinking, effort=effort)
+    assert result.exit_code == 0, result.error_message
+    return _obs(observe)["effort"]
+
+
+def _emap_bundle(tier):
+    from ralphd.engine import tiers
+    from ralphd.engine.config import JobConfig
+    cfg = JobConfig(
+        model=EMAP_A, thinking_overrides={"worker": "max"},
+        model_tiers={"worker": {"trivial": {"model": EMAP_B, "thinking": "max"}}})
+    return tiers.resolve_bundle("worker", tier, tiers.default_host_map(cfg))
+
+
+def test_a_map_sending_max_to_high_reaches_the_claude_code_effort(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="max") == "high"
+
+
+def test_claude_code_max_without_a_map_sets_no_effort(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {}, model=EMAP_A, thinking="max") is None
+
+
+def test_an_unmapped_level_keeps_its_effort_table_row(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="low") == "low"
+    assert _emap_effort(tmp_path / "x", monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="minimal") == "low"
+
+
+def test_a_map_wins_over_the_effort_table_row(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"xhigh": "turbo"}},
+                        model=EMAP_A, effort="xhigh") == "turbo"
+
+
+def test_a_tier_override_to_another_model_uses_that_models_claude_map(tmp_path, monkeypatch):
+    from ralphd.engine import tiers
+    maps = {EMAP_A: {"max": "low"}, EMAP_B: {"max": "high"}}
+    trivial, normal = _emap_bundle("trivial"), _emap_bundle("normal")
+    assert (trivial.model, normal.model) == (EMAP_B, EMAP_A)
+    assert _emap_effort(tmp_path / "b", monkeypatch, maps, model=trivial.model,
+                        thinking=trivial.thinking, effort=trivial.effort) == "high"
+    assert _emap_effort(tmp_path / "a", monkeypatch, maps, model=normal.model,
+                        thinking=normal.thinking, effort=normal.effort) == "low"
+    lowered = tiers.lower_bundle(trivial)
+    assert _emap_effort(tmp_path / "l", monkeypatch,
+                        {EMAP_B: {"xhigh": "medium"}}, model=lowered.model,
+                        thinking=lowered.thinking, effort=lowered.effort) == "medium"
+
+
 # -- the ladder ------------------------------------------------------------------
 
 def test_timeout_kills_the_group(tmp_path, monkeypatch):

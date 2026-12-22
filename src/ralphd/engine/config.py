@@ -14,6 +14,8 @@ import yaml
 from . import privsep
 from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
+from .providers import (WIRE_OPENAI_RESPONSES, anthropic_endpoint_model, declared_wire,
+                        read_anthropic_compatible, read_declarations)
 
 log = logging.getLogger("ralphd.config")
 
@@ -165,8 +167,14 @@ def normalize_price_strategy(value: object) -> str:
     return DEFAULT_PRICE_STRATEGY
 
 
-def normalize_billing(value: object) -> dict | None:
+def normalize_billing(value: object, *, model: str | None = None,
+                      anthropic_compatible: dict | None = None) -> dict | None:
     """Coerce a job.yaml `billing:` value to its canonical dict (#298).
+
+    `model` and `anthropic_compatible` (E.6) are the job's default model and
+    the profile's endpoint block: a claude-code job whose default model is
+    mapped by the block bills the block's basis rather than `subscription`, so
+    that basis is kept (a different one is repaired to it).
 
     Never raises: only a non-mapping degrades to `None` (a legacy, unstamped
     run); every other defect is repaired with a warning, so a typo never
@@ -203,7 +211,8 @@ def normalize_billing(value: object) -> dict | None:
                     value.get("basis"), "|".join(BILLING_BASES),
                     DEFAULT_BILLING_BASIS)
         basis = DEFAULT_BILLING_BASIS
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    forced = (forced_basis(harness, model, anthropic_compatible)
+              or endpoint_basis(anthropic_compatible, harness, model))
     if forced and basis != forced:
         log.warning("billing basis %r contradicts harness %r (always %r) -- "
                     "using %r", basis, harness, forced, forced)
@@ -393,6 +402,31 @@ HARNESS_FORCED_BASIS: dict[str, str] = {CLAUDE_CODE_HARNESS: "subscription"}
 # repaired to `metered` by `normalize_billing` and `JobConfig.billing_for`.
 HARNESS_REFUSED_BASES: dict[str, tuple[str, ...]] = {
     CODEX_HARNESS: ("subscription",)}
+def endpoint_basis(anthropic_compatible: dict | None, harness: str,
+                   model: str | None) -> str | None:
+    """E.6: the billing basis (`metered` or `chargeback`) of a claude-code hat
+    routed to the profile's Anthropic-compatible endpoint, None for every
+    other hat. The route is decided by the model a hat actually runs on: a
+    `harness` of claude-code and a resolved `model` that is a key of the
+    block's `models`."""
+    if harness != CLAUDE_CODE_HARNESS or not anthropic_compatible:
+        return None
+    if anthropic_endpoint_model(anthropic_compatible, model) is None:
+        return None
+    return anthropic_compatible.get("billing")
+
+
+def forced_basis(harness: str, model: str | None = None,
+                 anthropic_compatible: dict | None = None) -> str | None:
+    """`HARNESS_FORCED_BASIS` for `harness`, decided per hat and model (E.6):
+    a claude-code hat on a model the profile's `anthropic_compatible` block
+    maps is not forced to `subscription` (its route bills the block's basis);
+    every other hat is exactly as before."""
+    if endpoint_basis(anthropic_compatible, harness, model):
+        return None
+    return HARNESS_FORCED_BASIS.get(harness)
+
+
 # Derived from the harness name so no vendor/product name is spelled here;
 # the operator renames it through the registry `billing:` knob.
 DEFAULT_SUBSCRIPTION_PAYER = f"{CLAUDE_CODE_HARNESS} subscription"
@@ -434,7 +468,7 @@ DEFAULT_HAT_MODEL_REF: str | None = None
 UNRECOGNISED_HAT_FALLBACK = "planning"
 
 
-def _model_family(ref: str | None) -> str:
+def _model_family(ref: str | None, decls: dict | None = None) -> str:
     """Coarse model-family classifier for requirement C's provider-shaped
     thinking bundle (task 007). Looks at the ref text itself (a pi
     `provider/model` string, e.g. `amazon-bedrock/eu.anthropic.claude-opus-5`
@@ -447,9 +481,16 @@ def _model_family(ref: str | None) -> str:
     `"native"` for every other family, including Anthropic/Bedrock -- the
     vocabulary `pi --thinking` already speaks natively, so there is nothing
     to translate for them.
+
+    E.3: a provider that declares `wire: openai-responses` (`decls`, the
+    persisted provider declarations, see `providers.py`) is `"openai"` whatever
+    its ref is spelled like; the `"openai"` substring is only the fallback for
+    a provider that declares no wire.
     """
     if not ref:
         return "native"
+    if declared_wire(decls, ref) == WIRE_OPENAI_RESPONSES:
+        return "openai"
     return "openai" if "openai" in ref.lower() else "native"
 
 
@@ -517,6 +558,23 @@ class JobConfig:
     # `0` = never. The default lives in `state.DEFAULT_INPUT_TIMEOUT_MIN`
     # alone; `60` here only mirrors it for a dataclass default.
     input_timeout_min: float = 60
+    # PRD v0.43 A.8: ask the operator before the last cure round. OFF by
+    # default (nothing changes). When True, a review or peer-gate rejection at
+    # phase or final scope whose ladder step is a cure, with exactly one round
+    # left of the approach's shared allowance, parks `awaiting_input` with the
+    # trigger `last_cure_pass` instead of starting the round on its own.
+    # `ralphctl start --confirm-last-cure-pass` writes it to job.yaml. A
+    # mid-plan review and a run with `operator_input_needed_pause: false` are
+    # never intercepted.
+    confirm_last_cure_pass: bool = False
+    # PRD v0.43 A.3: the project's own strict gate (lint, complexity,
+    # coverage), a shell command run in the workspace as the agent user once
+    # a granted cure pass of the final review, a phase review or the peer
+    # verdict gate has settled, BEFORE the confirmation review is dispatched.
+    # Unset by default: nothing changes. `ralphctl start --pre-review-gate
+    # CMD` writes it to job.yaml. A mid-plan review and a petition remedy
+    # never run it.
+    pre_review_gate_cmd: str | None = None
     # Task 018 (PRD requirement K, #101): the opt-in peer plan-review gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no third
     # argument) is byte-identical to today's table whenever this stays
@@ -951,6 +1009,18 @@ class JobConfig:
     # read from job.yaml alone; empty (the default, and what a run with no caps
     # writes) means no cap, no check and no new event.
     spend_caps: dict = field(default_factory=dict)
+    # E.3: the provider declarations (`wire`, endpoint/token variable names) a
+    # profile carries, `{provider: {wire?, baseUrlEnv?, tokenEnv?}}`
+    # (`engine/providers.py`). Never written to job.yaml: `load()` fills it
+    # from the run's persisted `llm-wiring.json`, so a resume routes like the
+    # start did; empty (the default) leaves every route as it was.
+    provider_decls: dict = field(default_factory=dict)
+    # E.6: the profile's `anthropic_compatible` block (`baseUrlEnv`, `tokenEnv`,
+    # `billing`, `models`), loaded like `provider_decls`: never from job.yaml.
+    # A claude-code hat whose resolved model is a key of `models` routes to the
+    # endpoint; empty (the default) leaves every claude-code hat on the
+    # subscription.
+    anthropic_compatible: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
 
     def _validate_judge_retry_max(self) -> None:
@@ -965,7 +1035,9 @@ class JobConfig:
         # strategy that a downstream `== "aws"` check would silently treat as
         # "not aws" with no warning.
         self.price_strategy = normalize_price_strategy(self.price_strategy)
-        self.billing = normalize_billing(self.billing)
+        self.billing = normalize_billing(
+            self.billing, model=self.model,
+            anthropic_compatible=self.anthropic_compatible)
         if self.spend_caps:
             from .spend_caps import normalize_recorded
             self.spend_caps = normalize_recorded(self.spend_caps)
@@ -1018,7 +1090,14 @@ class JobConfig:
         raw = _migrate_legacy_model_config(raw)
         known = {f for f in cls.__dataclass_fields__ if f != "extra"}
         kwargs = {k: v for k, v in raw.items() if k in known}
-        cfg = cls(**kwargs, extra={k: v for k, v in raw.items() if k not in known})
+        kwargs.pop("provider_decls", None)  # never from job.yaml (see the field)
+        kwargs.pop("anthropic_compatible", None)  # nor this one
+        # The block is read before the config is built: `billing` is
+        # normalised against it (E.6).
+        endpoint_block = read_anthropic_compatible(path.parent)
+        cfg = cls(**kwargs, anthropic_compatible=endpoint_block,
+                  extra={k: v for k, v in raw.items() if k not in known})
+        cfg.provider_decls = read_declarations(path.parent)
         if tok := os.environ.get("RALPHD_API_TOKEN"):
             cfg.api_token = tok
         if tok := os.environ.get("RALPHD_CONTROL_TOKEN"):
@@ -1115,6 +1194,8 @@ class JobConfig:
                 # without reading job.yaml.
                 "operatorInputNeededPause": self.operator_input_needed_pause,
                 "inputTimeoutMin": self.input_timeout_min,
+                "confirmLastCurePass": self.confirm_last_cure_pass,
+                "preReviewGateCmd": self.pre_review_gate_cmd,
                 # Task 022 (PRD requirement K.2, #169): surfaced the same
                 # way the two peer gates above are -- an operator can see
                 # whether this run would ever run a scoped mid-plan review
@@ -1272,14 +1353,23 @@ class JobConfig:
             return self.harness_for("review")
         return table.get(key) or DEFAULT_HARNESS
 
-    def billing_for(self, harness: str) -> tuple[str, str] | None:
+    def billing_for(self, harness: str,
+                    model: str | None = None) -> tuple[str, str] | None:
         """#298: the `(payer, basis)` stamped on a `harness` hat's usage, or
         `None` for a legacy / `--llm none` run (never stamped). The
         claude-code runner always bills the subscription, so a hat on it under
-        a non-claude-code profile is stamped with `subscription_payer`."""
+        a non-claude-code profile is stamped with `subscription_payer`.
+
+        E.6: decided per hat and model. A claude-code hat whose resolved
+        `model` is mapped by the profile's `anthropic_compatible` block runs on
+        that endpoint: it is stamped with the profile's own payer and the
+        block's basis. Without `model` (or an unmapped one) nothing changes."""
         b = self.billing
         if not b:
             return None
+        endpoint = endpoint_basis(self.anthropic_compatible, harness, model)
+        if endpoint:
+            return (b["payer"], endpoint)
         forced = HARNESS_FORCED_BASIS.get(harness)
         if forced:
             return (b["payer"] if b["harness"] == harness
@@ -1289,6 +1379,12 @@ class JobConfig:
                 return (b["payer"], DEFAULT_BILLING_BASIS)
             return (b["payer"], b["basis"])
         return (b["profile"] or BILLING_UNLABELLED_PAYER, DEFAULT_BILLING_BASIS)
+
+    def endpoint_route(self, harness: str, model: str | None) -> bool:
+        """E.6: True when a `harness` hat running on `model` is an opted-in
+        claude-code hat (its route is the profile's Anthropic-compatible
+        endpoint, not the subscription)."""
+        return endpoint_basis(self.anthropic_compatible, harness, model) is not None
 
     def bundle_for(self, phase: str) -> HatBundle:
         """Task 007 (PRD requirement C): the (model, thinking) bundle
@@ -1330,7 +1426,7 @@ class JobConfig:
         if isinstance(override, dict):
             return HatBundle(model=model, thinking=override.get("thinking"),
                               effort=override.get("effort"), harness=harness)
-        if _model_family(model) == "openai":
+        if _model_family(model, self.provider_decls) == "openai":
             return HatBundle(model=model, effort=override, harness=harness)
         return HatBundle(model=model, thinking=override, harness=harness)
 

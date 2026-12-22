@@ -309,6 +309,11 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # above (this one whenever the review-cure blocker is what is
         # outstanding and nothing on the steering side is).
         T("worker", "review_cure_pending_at_verified"),
+        # PRD v0.43 A.7: a VERIFIED verdict discarded while a `petitioned`
+        # task still carries a pending form re-verification (a REFUTED
+        # petition with a `form` remedy); the worker loop runs that one
+        # verify before anything else, then review is asked again.
+        T("worker", "form_reverify_pending_at_verified"),
         # the run's one success edge.
         T("finishing", "verified"),
         # rejected, and an approach is still available — replan.
@@ -735,6 +740,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # pending_at_verified` just above, since this check runs entirely
         # on the VERIFIED branch, ahead of the peer verdict gate itself.
         T("worker", "review_cure_pending_at_verified"),
+        T("worker", "form_reverify_pending_at_verified"),
         T("verdict_gate", "verified_peer_verdict_gate_enabled"),
         # v0.36 requirement B: a review verified after the run's budget was
         # spent holds `exhausted` (the ladder's first step) rather than
@@ -1399,6 +1405,30 @@ ENGINE_SUPERSESSION_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
+# PRD v0.43 A.7: the two exits out of `petitioned` the ENGINE takes for a task
+# that carries a pending form re-verification (`petitions.FORM_REVERIFY_KEY`):
+# `validated` when that one verify passes, `failed` when it rejects.
+# `LoopSupervisor._reverify_pending_form_remedies` is the only caller, and only for a
+# task whose record still holds the pending marker and is still eligible. Like
+# the exits above they are not in `TASK_STATUS_TABLE`: a hat's own report of
+# the move stays refused, in both variants.
+ENGINE_FORM_REVERIFY_EXITS: dict[str, tuple[str, ...]] = {
+    "petitioned": ("validated", "failed"),
+}
+
+
+# PRD v0.43 A.3: the exits the ENGINE takes for a gate repair task
+# (`pre_review_gate.repair_task`) when its own rerun of the gate decides it,
+# in place of verify and in either mode: `validated` on exit 0, `completed`
+# (with the failure in the task's notes) otherwise. Like the exits above they
+# are not in `TASK_STATUS_TABLE`: a hat's own report of the move stays
+# refused.
+ENGINE_GATE_RERUN_EXITS: dict[str, tuple[str, ...]] = {
+    "completed": ("validated",),
+    "awaiting-validation": ("validated", "completed"),
+}
+
+
 # v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
 # path back to `pending` out of these two statuses. It is deliberately not an
 # edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
@@ -1437,7 +1467,9 @@ def legal_next_task_statuses(status: str, vigilant: bool) -> tuple[str, ...]:
 
 def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
                                     *, operator_ruling: bool = False,
-                                    engine_supersession: bool = False) -> bool:
+                                    engine_supersession: bool = False,
+                                    form_reverify: bool = False,
+                                    gate_rerun: bool = False) -> bool:
     """True iff moving a task from `current` to `target` is legal in this
     variant. A no-op (`current == target`) is always legal -- it is not a
     move at all, and a hat re-stating the status it already holds is not a
@@ -1449,13 +1481,27 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
 
     `engine_supersession` (v0.42 B.1): True only for the engine's own
     `petitioned -> skipped` move for a petition a `validated` task
-    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it."""
+    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it.
+
+    `form_reverify` (PRD v0.43 A.7): True only for the engine's own verdict on
+    a task with a pending form re-verification (`ENGINE_FORM_REVERIFY_EXITS`:
+    `petitioned -> validated` on a pass, `petitioned -> failed` on a
+    rejection). A hat report never sets it.
+
+    `gate_rerun` (PRD v0.43 A.3): True only for the engine's own verdict on a
+    gate repair task after its rerun of the gate (`ENGINE_GATE_RERUN_EXITS`).
+    A hat report never sets it."""
     if current == target:
         return True
     if operator_ruling and target in OPERATOR_TASK_STATUS_EXITS.get(current, ()):
         return True
     if (engine_supersession
             and target in ENGINE_SUPERSESSION_EXITS.get(current, ())):
+        return True
+    if (form_reverify
+            and target in ENGINE_FORM_REVERIFY_EXITS.get(current, ())):
+        return True
+    if gate_rerun and target in ENGINE_GATE_RERUN_EXITS.get(current, ()):
         return True
     return target in legal_next_task_statuses(current, vigilant)
 
@@ -2828,9 +2874,10 @@ def review_remedy_errors(payload: Any) -> list[str]:
     """PRD v0.28 requirement C.2 (#276): errors in every REFUTED,
     `substance`-remedy entry of `payload['petition_adjudications']` whose
     `remedy` text either carries no case-insensitive `Done when:`/`Cured
-    when:` marker at all, or whose text AFTER the marker folds to more
-    than `petitions._REMEDY_MAX_CLAUSES` checkable clauses
-    (`petitions.remedy_marker_fold`) -- refused on review's own contract
+    when:` marker at all, or whose PROSE text AFTER the marker folds to
+    more than `petitions._REMEDY_MAX_CLAUSES` checkable clauses
+    (`petitions.remedy_marker_parse`; PRD v0.43 A.6: a MARKED list may
+    run longer and is inserted as chained cure tasks) -- refused on review's own contract
     ladder with a message naming the rule, the SAME ladder (and the same
     shape of message) `review_cured_when_errors` above refuses an
     overlong `cured_when` on, and -- unlike that sibling's #209 defect 1
@@ -2882,25 +2929,33 @@ def _remedy_item_errors(item: Any) -> list[str]:
     label = (obligation.strip()
              if isinstance(obligation, str) and obligation.strip()
              else "(unlabeled obligation)")
-    fold = petitions.remedy_marker_fold(remedy)
+    fold = petitions.remedy_marker_parse(remedy)
     if fold is None:
         return [
             f"petition {label!r}: a REFUTED substance remedy requires "
             "a case-insensitive 'Done when:'/'Cured when:' marker -- "
             "the criteria a remedy cure task's successCriteria is "
             "folded from (PRD v0.28 requirement C.1, #276)"]
-    _preamble, clauses = fold
+    _preamble, parsed = fold
+    clauses = parsed.clauses
+    if parsed.empty_item:
+        return [
+            f"petition {label!r}: REFUTED remedy's criteria carry a list "
+            "item with no content after its marker (PRD v0.43 requirement "
+            "A.6, #351)"]
     if not clauses:
         return [
             f"petition {label!r}: REFUTED remedy's done-list marker "
             "is followed by no checkable criteria at all (PRD v0.28 "
             "requirement C.1, #276)"]
-    if len(clauses) > petitions._REMEDY_MAX_CLAUSES:
+    if len(clauses) > petitions._REMEDY_MAX_CLAUSES and not parsed.marked:
         return [
             f"petition {label!r}: REFUTED remedy's criteria after the "
             f"done-list marker carry {len(clauses)} checkable clauses, "
             f"past the ~{petitions._REMEDY_MAX_CLAUSES}-clause bound "
-            "(PRD v0.28 requirement C.2, #276)"]
+            "(PRD v0.28 requirement C.2, #276); only a marked list "
+            "(`1.`, `1)`, `-` or `*` on every line) may run longer, and it "
+            "is split into chained cure tasks (PRD v0.43 A.6)"]
     return []
 
 

@@ -22,7 +22,6 @@ tests/component/cli/test_cli_repair.py
 tests/component/cli/test_cli_resume.py
 tests/component/cli/test_cli_resume_env_wiring.py
 tests/component/cli/test_cli_resume_llm_wiring.py
-tests/component/cli/test_cli_rm_force.py
 tests/component/cli/test_cli_rubric_status.py
 tests/component/cli/test_cli_start_dead_container_report.py
 tests/component/cli/test_cli_start_nodetach.py

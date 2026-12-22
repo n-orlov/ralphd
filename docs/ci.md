@@ -404,6 +404,7 @@ tool steps do. The cases:
 | `infrastructure` | `disk-budget-exceeded` | a mutation shard stopped itself for its disk (the cause its own stop line names: `disk budget exceeded`, see "The mutation job"), or its disk check failed before it started, and no test case failed |
 | `infrastructure` | `no-space` | the log says `No space left on device` and no test case failed: the node's disk filled under the step (a result or coverage file that could not be written). A test case that failed with those words in its message (an assertion that quotes them) is a `test-failure`, unless the try is a mutation shard's exit 75 with its own stop line (below), whose cause the shard took from what its pass raised. Quoted text is not wholly inert: the accepted residuals (a failed case's quoted text may change the subclass inside `test`, a quoted test banner may win over a shard's stop line, a forged machine-error line in a test's message may be read as the machine's) are named in "The mutation job" |
 | `infrastructure` | `environment-error` | the log names another environment error (`Input/output error`, `Read-only file system`, `Disk quota exceeded`, `Too many open files in system`) and no test case failed: the node's storage failed under the step. A test case that failed with those words in its message is a `test-failure`, with the same exception and residuals as `no-space` |
+| `infrastructure` | `name-resolution-failed` | the log carries a failed name lookup (`Temporary failure in name resolution`, `Name or service not known`, `Could not resolve host`, `getaddrinfo ENOTFOUND`, `getaddrinfo EAI_AGAIN`, `nodename nor servname provided`, `Failed to resolve`) and no test case failed (a lint lane included): the node's network failed under the step. A test case that failed with those words in its message is a `test-failure`, a `test-timeout` or `test-crash` is never reread, and a try that would be another infrastructure case keeps that case |
 | `infrastructure` | `shard-infrastructure` | a mutation shard stopped on another infrastructure failure of its node (its `mutation.py: infrastructure failure` line, such as the memory-stall watchdog's) and no test case failed. When no test case failed and the log holds that stop line, the last one (the shard prints it as it exits, after everything its tests wrote) decides the case from the cause it names first, and a shard that exited 75 with that line is classed by it before its log is read for anything else (a `+++ Timeout +++` title or `[gwN] node down` lines a test printed or quoted included): `disk budget exceeded` is `disk-budget-exceeded`, `no space left on device` is `no-space`, the other environment errors' words are `environment-error`, anything else `shard-infrastructure`; another line of the log that quotes a different error (a failed case's assertion) does not change the cause the line names, though a quoted test banner in another failed case may win over the stop line (an accepted residual, see "The mutation job") |
 | `test` | `test-timeout` | a test ran past `--timeout`: a `test-timeout` record of the session in the junit (a worker that thread-method pytest-timeout ended, however many at once), or a failed test case whose junit message is pytest-timeout's own `Timeout (>Ns) from pytest-timeout.` (its `signal` method), or, only when the try left no session evidence (no junit, as when a thread-method timeout ends a run without xdist, or a lane that did not load the plugin), a log line that is wholly pytest-timeout's `+++ Timeout +++` title around its stack dump, unless the try is a mutation shard's exit 75 with its own stop line (above) or the junit holds a failed test case that is not an xdist crash record: the title is pytest-timeout's only where it took its pytest down (no junit) or its worker (a crash record), so beside an ordinary failed case it is that case's own text (a transcript it compared, what it printed, its message printed whole by the short test summary on CI) and the try is that case's `test-failure` (a failed case's quoted text may still change the subclass inside `test`, an accepted residual named in "The mutation job"; the try stays `test`). Where the junit holds the session's evidence the log is not read for timeouts at all: a warning or a test's output that quotes `+ Timeout +` or `from pytest-timeout` never keeps workers the node lost past the limit from being `infrastructure` |
 | `test` | `test-crash` | a worker died running a test and nothing says it was the node: within `--max-worker-restart`, or one test that ends its worker on every run, or a lane that did not load the plugin |
@@ -1439,8 +1440,8 @@ console carries the fallback line and the build is green on the public indexes.
 
 ## The shard plan
 
-The shard plan cuts the `unit`, `component` and `e2e and gate` selections into whole-module
-shards from recorded durations. The Gate stage runs one shard stage per plan shard (above), reading
+The shard plan cuts the `unit`, `component` and `e2e and gate` selections into shards of whole
+modules, or of test nodes for a module longer than the target, from recorded durations. The Gate stage runs one shard stage per plan shard (above), reading
 the plan through `ci/jenkins-plan.sh`, which takes its target and count values from the `SHARD_TARGET_SECONDS`
 and `SHARD_COUNT` parameters. The cut is the checked-in
 [`ci/shard-plan.json`](../ci/shard-plan.json), written by
@@ -1448,14 +1449,20 @@ and `SHARD_COUNT` parameters. The cut is the checked-in
 `pytest -m` expression, the label parameter its shards' `node()` takes
 (`AGENT_LABEL`, and `DOCKER_AGENT_LABEL` for `e2e-gate`, whose shards carry
 `needs_docker_label: true`), the recorded seconds of each module (what a re-cut at another target or
-count starts from), and the shards: an id, the recorded seconds and the module paths.
-A module is never split. The e2e gate's `inseparable` list names any gate module the L2 harness
+count starts from), and the shards: an id, the recorded seconds and the module paths. A module
+recorded above the target is cut by node, in target mode only: each of its shards lists the node ids
+it runs in `nodes` (a parameterised id as pytest takes it), and the selection's `node_seconds` holds the
+recorded seconds of every node of such a module and of every module above half the target, so a re-cut at
+a smaller target can split a module the plan holds whole. A split module's nodes share shards only with
+modules of the same resource class, and a module that is not split keeps its class. The module's
+aggregate stays in `module_seconds`. An explicit count cuts whole modules, as the extended plan does. The e2e gate's `inseparable` list names any gate module the L2 harness
 cannot run apart from another, with the reason; it is empty because each gate module runs in
 its own pytest session on its own stack (`e2e_gate_inseparable` in the plan says why).
 
 **How many shards.** The count is derived, never fixed: modules are placed longest first into
-shards of at most a target duration of recorded test time (default 240 s), and a module longer
-than the target is a shard of its own. Two values change that, as a flag of the script or as
+shards of at most a target duration of recorded test time (default 240 s); a module longer than the
+target is packed by node, its nodes in as few shards as their time needs, and only a single node
+longer than the target is a shard of its own (and fails the guard). Two values change that, as a flag of the script or as
 an environment value (the Jenkins parameter of the same name reaches the script as one):
 
 | value | flag | effect |
@@ -1465,8 +1472,13 @@ an environment value (the Jenkins parameter of the same name reaches the script 
 
 A flag beats the environment, and a count beats a target. When a build sets either value to a cut the
 plan was not written with, `ci/shard_plan.py --emit` and `--shard <id>` cut the same modules again over the
-recorded seconds the plan holds, so a smaller target gives more, shorter shard stages with no change to the
-tree. Recorded time is the sum of a node's
+recorded seconds the plan holds (and its node seconds, for a target), so a smaller target gives more,
+shorter shard stages with no change to the tree. A module above the new target whose node seconds the plan
+does not hold stays whole. The plan a build resolves to is checked as the plan's own cut is: `--emit` and
+`--shard` run the checks that need no collection on it (a node or module placed twice, a class, and in
+target mode a node recorded above the target, named, and any other shard above it) and exit 1 listing the
+problems instead of printing a stage list, and `--check` runs the whole guard on it. A target the plan cannot
+meet is therefore refused, not run: regenerate the plan at that target. Recorded time is the sum of a node's
 junit `time`, as the build measured it (under `-n 4`, so it runs ahead of wall time). A node
 the durations never saw counts 0.1 s.
 
@@ -1511,10 +1523,13 @@ the planner's own.
 
 **The guard.** `tests/component/docs/test_shard_plan.py` compares the plan with the node set of
 that collection for the three selections. It fails on a collected node whose module is in no
-shard, on a module in two shards, and on a planned module that collects nothing any more. The
-same module proves the cut over a checked-in fixture of junit durations: a smaller target gives
-more shards, an explicit count overrides the target, no module is split, and no shard exceeds
-the target unless it is one module longer than the target.
+shard, on a module in two shards, and on a planned module that collects nothing any more. For a
+module cut by node it fails on a collected node in no shard or in two, on a planned node that is no
+longer collected (the node set changed: regenerate), on a shard that mixes a split module's nodes with a
+module of another resource class, and, in target mode, on a node recorded above the target (named) and on
+any other shard above it. The same module proves the cut over a checked-in fixture of junit durations: a
+smaller target gives more shards, an explicit count overrides the target, a module longer than the target
+is split by node with each node in one shard, and no shard exceeds the target.
 
 ## Reports
 
@@ -1615,6 +1630,14 @@ wheelhouse mounted read-only.
   report in the last completed build; those links open on the tailnet only.
 - **Artifacts**: the CI summary, the JUnit files, `allure-history/` and the
   timeout evidence.
+- **Build history**: the root, images and mutation jobs keep their builds by age
+  (`buildDiscarder(logRotator(daysToKeepStr: '14'))`); a branch other than `main` of the root job also keeps at
+  most 10 builds (`main` has no count limit). The root job's two `publishHTML` reports use `keepAll: false`, so
+  only the last build's copy of each stays on the controller; the archived artifacts are unchanged.
+- **Images job workspace**: `onNode` in `ci/images.Jenkinsfile` runs its checkout and body in a `try` whose
+  `finally` runs `cleanJobWorkspace`: it hands the workspace back (`ci/jenkins-reap.sh`) and deletes that
+  workspace and its `@tmp` sibling, never another job's workspace or the per-agent wheelhouse. An abort passes
+  through; any other cleanup failure is logged and the build goes on.
 
 ## Bounds, timeouts and aborts
 
@@ -1700,7 +1723,7 @@ file listed passes, a file the gate mostly covers passes, and the half boundary.
 against a mutated fixture: the stages and the parallel Gate, each lane's
 map entry, command and timeout, each tier's commands and inner bounds
 (`ci/jenkins-tier.sh`), that the bounds fit their lanes, the nightly cron,
-`EXTENDED`, the reports, the badges, `notifyTelegram` last in
+`EXTENDED`, the reports, the badges, the images job's workspace cleanup, the 14-day and 10-build discarders and `keepAll: false`, `notifyTelegram` last in
 cleanup, the README badge block, and that the images are built in Prepare through `ImageSet`
 by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the gate's shape, each
 check against a planted bad file: a shard stage written by hand and not generated from the plan, a

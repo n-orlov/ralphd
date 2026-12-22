@@ -55,6 +55,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -564,6 +565,22 @@ class SteerToolBroker:
     # "steer" for the steer hat (unchanged default), "worker" for the
     # worker hat's own narrower broker.
     source: str = "steer"
+    # PRD v0.43 A.4: the steer hat's broker carries a superseded review
+    # cure's `cured_when` onto a `task-insert` before it is applied.
+    # `LoopSupervisor` passes a callable that normalises the task dict in
+    # place and returns one record per clause appended; the broker emits
+    # `cure.criteria_carried` for each only once the insert landed. `None`
+    # (every other broker, the resolver's staged one included -- a resolver
+    # batch is normalised once, as a whole, before it reaches the broker)
+    # carries nothing.
+    carry_cure_criteria: "Callable[[dict], list[dict]] | None" = None
+    # PRD v0.43 A.6: the steer hat's broker re-points the dependents of the
+    # one `failed`/`petitioned` task a `task-insert` supersedes onto the
+    # inserted task, refusing the insert when that would touch a claimed
+    # task, close a cycle or add a later-phase dependency. A resolver batch
+    # is normalised once as a whole (`LoopSupervisor._normalize_resolver_
+    # edit`), so its staged broker leaves this off and never re-does it.
+    repoint_replacement: bool = False
 
     def wired_tools(self) -> dict[str, dict]:
         """This broker's own tool set -- `STEER_WIRED_TOOLS` unless `tools`
@@ -634,8 +651,32 @@ class SteerToolBroker:
                 if not isinstance(task, dict) or not task.get("id"):
                     return {"ok": False, "detail": None,
                             "error": 'task-insert needs {"task": {"id": ...}}'}
+                donor_id = None
+                if self.repoint_replacement:
+                    snapshot = self.run.read_tasks()
+                    donor_id = state_module.replacement_donor_id(snapshot, task)
+                    if donor_id is not None:
+                        refused = state_module.replacement_repoint_errors(
+                            snapshot, task, donor_id)
+                        if refused:
+                            return {"ok": False, "detail": {
+                                        "inserted": False,
+                                        "taskId": task.get("id")},
+                                    "error": "; ".join(refused)}
+                carried = (self.carry_cure_criteria(task)
+                           if self.carry_cure_criteria is not None else [])
                 result = state_module.STEER_HAT_TOOLS["task-insert"](
                     self.run, task)
+                if result.get("inserted") and donor_id is not None:
+                    result["repointed"] = (
+                        state_module.apply_replacement_repoints(
+                            self.run, str(task["id"]), donor_id,
+                            source=state_module.REPLACEMENT_REPOINT_SOURCES[0]))
+                if result.get("inserted"):
+                    for record in carried:
+                        self.run.emit(
+                            state_module.CURE_CRITERIA_CARRIED_EVENT,
+                            source=self.source, **record)
                 return {"ok": bool(result.get("inserted")), "detail": result,
                         "error": result.get("reason")}
             if tool == "task-update":
