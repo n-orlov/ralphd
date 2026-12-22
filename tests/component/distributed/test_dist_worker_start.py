@@ -78,6 +78,7 @@ class Node:
         self.identity = identity
         self.records = WorkerRecords(self.state)
         self.clock = FakeClock()
+        self.backoffs = self.awaited = 0  # the link's backoffs entered, and those `backoff` has seen
         self.asked: list[dict] = []
         self.launchers: list[Launcher] = []
         self.launcher = self.open_launcher(self.run_root)
@@ -131,7 +132,7 @@ class Node:
     async def running(self, url: str):
         """The start sequence of the checked installation, until the block ends."""
         installation = worker_start.check_installation(str(self.state), str(self.run_root))
-        worker = Worker(clock=self.clock, store=self.records, jitter=lambda: 0.0)  # whole backoffs
+        worker = Worker(clock=self.clock, store=self.records, jitter=self.jitter)
         task = asyncio.ensure_future(worker_start.serve_forever(worker, self.config(url), installation))
         try:
             yield task
@@ -140,15 +141,26 @@ class Node:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    def jitter(self) -> float:
+        """No part off a backoff. The link draws it as it goes to sleep, with nothing awaited between,
+        so a draw says that sleep's timer is armed."""
+        self.backoffs += 1
+        return 0.0
+
     async def backoff(self) -> float:
-        """Wait for the worker to be backing off, and say for how long."""
+        """Wait for the worker to be backing off, and say for how long. An ingestion's pause is a
+        timer too, so a near deadline alone does not say the link is asleep."""
 
         def wait() -> float | None:
+            if self.backoffs == self.awaited:
+                return None
             due = self.clock.next_deadline()
             left = None if due is None else due - self.clock.monotonic()
             return left if left is not None and left <= 4 else None  # not a link's own deadlines
 
-        return await wait_for_event_async(wait, what="the worker to back off")
+        left = await wait_for_event_async(wait, what="the worker to back off")
+        self.awaited = self.backoffs
+        return left
 
 
 @pytest.fixture
@@ -386,7 +398,7 @@ async def test_a_launcher_on_another_run_root_is_asked_nothing_and_the_node_is_n
     break_it(node)
 
     async with node.launching(), controller.listening() as url:
-        worker = Worker(clock=node.clock, store=node.records, jitter=lambda: 0.0)
+        worker = Worker(clock=node.clock, store=node.records, jitter=node.jitter)
         task = asyncio.ensure_future(worker_start.serve_forever(worker, node.config(url), installation))
         try:
             assert await node.backoff() == 1
