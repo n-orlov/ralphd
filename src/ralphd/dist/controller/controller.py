@@ -17,6 +17,8 @@ from ralphd.dist.protocol.ordering import Inbound
 
 # seconds between retransmissions when the composition names no interval
 RETRANSMIT_INTERVAL = 5
+# seconds a command request waits for its answer before it is told ``pending``
+REQUEST_TIMEOUT = 30
 
 
 @dataclass(frozen=True)
@@ -45,11 +47,21 @@ class NodeLink:
 
 
 class Controller:
-    def __init__(self, *, clock: Clock, retransmit_interval: float = RETRANSMIT_INTERVAL) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Clock,
+        retransmit_interval: float = RETRANSMIT_INTERVAL,
+        request_timeout: float = REQUEST_TIMEOUT,
+    ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
         It has no default, so a composition that forgets it fails instead of running on real time.
-        `retransmit_interval` is how often an unacknowledged numbered frame is sent again."""
+        `retransmit_interval` is how often an unacknowledged numbered frame is sent again, and
+        `request_timeout` how long a command request waits for its answer."""
         self.clock = clock
         self.retransmit_interval = retransmit_interval
+        self.request_timeout = request_timeout
+        # the requests waiting for a command's answer, by command id
+        self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
         self.link_ids = itertools.count(1)

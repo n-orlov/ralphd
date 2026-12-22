@@ -22,7 +22,8 @@ catalogue lacks, or an epoch it never issued for the run, is stop evidence (``un
 An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. A ``live`` frame is judged as an
 ``accepted`` one is and writes nothing: no catalogue field records that an engine runs. An ``events``
 frame applies as ``ralphd.dist.controller.events`` says, or holds its run, and a ``finished`` one as
-``ralphd.dist.controller.completion`` says. An ``evidence`` frame
+``ralphd.dist.controller.completion`` says. A ``result`` gives the binding it answers its answer
+(``ralphd.dist.controller.commands``), if it has none yet. An ``evidence`` frame
 reporting an unavailable history, or a position the worker refused, holds its run.
 """
 
@@ -53,7 +54,7 @@ _FIELDS = (
 )
 
 
-def _row(view: View, assignment: str) -> dict[str, Any] | None:
+def assignment_row(view: View, assignment: str) -> dict[str, Any] | None:
     row = view.one(f"SELECT {_COLUMNS} FROM assignments WHERE assignment_id = ?", (assignment,))  # noqa: S608
     if row is None:
         return None
@@ -123,7 +124,7 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
 # ---- launch authority ---------------------------------------------------------------------------
 
 
-def _superseded(view: View, assigned: Mapping[str, Any]) -> bool:
+def superseded(view: View, assigned: Mapping[str, Any]) -> bool:
     """Whether the run has an assignment of a later epoch, which ends this one's authority
     [``epoch_check``]."""
     later = view.one(
@@ -151,7 +152,7 @@ def _abort_bars(view: View, assigned: Mapping[str, Any]) -> bool:
 
 
 def _may_resend(view: View, assigned: Mapping[str, Any]) -> bool:
-    if _abort_bars(view, assigned) or _superseded(view, assigned):
+    if _abort_bars(view, assigned) or superseded(view, assigned):
         return False
     return not (_barred(view, assigned) and seam.enabled("resend_only_if_assignable"))
 
@@ -171,7 +172,7 @@ def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
     for assignment, delivered in rows:
         state = reported.get(assignment)
         if state == "pending" or (state is None and delivered == "sent"):
-            assigned = _row(view, assignment)
+            assigned = assignment_row(view, assignment)
             if assigned is not None and _may_resend(view, assigned):
                 chosen.append(assignment)
     return chosen
@@ -180,20 +181,25 @@ def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
 # ---- sends --------------------------------------------------------------------------------------
 
 
-def _sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> bool:
-    """A frame's final check: the assignment is this node's installation's, and still to be given."""
+def of_node(view: View, node: str, assigned: Mapping[str, Any]) -> bool:
+    """Whether the assignment is of the installation registered as `node`."""
     row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
-    if row is None or (assigned["node"], assigned["installation"]) != (node, row[0]):
+    return row is not None and (assigned["node"], assigned["installation"]) == (node, row[0])
+
+
+def sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> bool:
+    """A frame's final check: the assignment is this node's installation's, and still to be given."""
+    if not of_node(view, node, assigned):
         return False
     if kind == RESEND:
         return _may_resend(view, assigned)
-    return not (_superseded(view, assigned) or _barred(view, assigned))
+    return not (superseded(view, assigned) or _barred(view, assigned))
 
 
 def _still(view: View, node: str, assignment: str, kind: str) -> bool:
     """A retransmission's check: the frame's own, and it sends launch authority again."""
-    assigned = _row(view, assignment)
-    return assigned is not None and _sendable(view, node, assigned, kind) and not _abort_bars(view, assigned)
+    assigned = assignment_row(view, assignment)
+    return assigned is not None and sendable(view, node, assigned, kind) and not _abort_bars(view, assigned)
 
 
 def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str, kind: str) -> None:
@@ -201,10 +207,10 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
 
     def queue(view: View) -> None:
         link = controller.links.get(node)
-        assigned = _row(view, assignment)
+        assigned = assignment_row(view, assignment)
         if link is None or not link.eligible or assigned is None:
             return
-        if seam.enabled("send_revalidates") and not _sendable(view, node, assigned, kind):
+        if seam.enabled("send_revalidates") and not sendable(view, node, assigned, kind):
             return
         fields = {name: assigned[name] for name in _FIELDS}
         fields["payload"] = bytes(fields["payload"]).decode("utf-8")
@@ -248,7 +254,7 @@ _CONTROL = frozenset({"link_ack", "nack", "position_query", "heartbeat"})
 
 def handles(frame: frames.Frame) -> bool:
     """Whether a worker's frame is one this controller acts on; any other ends its link."""
-    handled = ("accepted", "live", "events", "finished")
+    handled = ("accepted", "live", "events", "finished", "result")
     return frame.type in handled or frame.type in _CONTROL or _report(frame) is not None
 
 
@@ -271,7 +277,7 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
     highest = highest_epoch(view, run)
     if assignment is None:  # a position query: the run and the epoch are all it names
         return evidence if epoch > highest else None
-    assigned = _row(view, assignment)
+    assigned = assignment_row(view, assignment)
     if assigned is None or epoch > highest_epoch(view, assigned["run"]):
         return evidence
     # a run with no assignment beside a known one is that assignment's contradiction, not an epoch's
@@ -281,7 +287,7 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
 def _finished_holds(view: View, node: str, installation: str, frame: frames.Frame) -> list[HoldCause]:
     """What a `finished` frame holds: its tuple's assignment's run, whosever the frame is."""
     tup = frame["tuple"]
-    assigned = _row(view, tup["assignment"])
+    assigned = assignment_row(view, tup["assignment"])
     if assigned is None:
         return []
     run, epoch = assigned["run"], assigned["epoch"]
@@ -308,7 +314,7 @@ def _finished_holds(view: View, node: str, installation: str, frame: frames.Fram
 def _finished_writes(view: View, frame: frames.Frame) -> list[Write]:
     """The completion, and the verdict if due, of a `finished` frame that found no cause."""
     tup = frame["tuple"]
-    assigned = _row(view, tup["assignment"])
+    assigned = assignment_row(view, tup["assignment"])
     if assigned is None:
         return []
     run, epoch = assigned["run"], assigned["epoch"]
@@ -322,12 +328,35 @@ def _finished_writes(view: View, frame: frames.Frame) -> list[Write]:
     )
 
 
+def _result_binding(view: View, frame: frames.Frame) -> tuple[Any, ...] | None:
+    """The answer the catalogue keeps of the binding a `result` frame answers, as a row of one column,
+    ``None`` when the frame's id is not bound to its run, epoch and assignment."""
+    return view.one(
+        "SELECT answer FROM command_bindings"
+        " WHERE command_id = ? AND run_id = ? AND epoch = ? AND assignment_id = ?",
+        (frame["command"], frame["run"], frame["epoch"], frame["assignment"]),
+    )
+
+
+def _result_writes(view: View, frame: frames.Frame) -> list[Write]:
+    """The answer of a `result` frame whose binding has none."""
+    bound = _result_binding(view, frame)
+    if bound is None or bound[0] is not None:
+        return []
+    return [
+        Write(
+            "UPDATE command_bindings SET answer = ? WHERE command_id = ?",
+            (equality.answer_record(frame.fields), frame["command"]),
+        )
+    ]
+
+
 def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted``,
-    ``events`` and ``finished`` write when ordinary, ``live`` writing nothing, and a report in an
-    ``evidence`` frame holds."""
+    ``events``, ``finished`` and ``result`` write when ordinary, ``live`` writing nothing, and a report
+    in an ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -346,9 +375,9 @@ def receive_frame(
             return held_by(view, node, installation, report)
         if frame.type == "finished":
             return _finished_holds(view, node, installation, frame)
-        if frame.type not in ("accepted", "live", "events"):
+        if frame.type not in ("accepted", "live", "events", "result"):
             return []
-        assigned = _row(view, frame["assignment"])
+        assigned = assignment_row(view, frame["assignment"])
         if assigned is None:
             return []
         evidence = {"node": node, "assignment": frame["assignment"], "frame": frame.type}
@@ -367,7 +396,10 @@ def receive_frame(
         if frame.type == "finished":
             first = completion.committed_tuple(view, frame["tuple"]["assignment"])
             return first is not None and equality.same_tuple(first, frame["tuple"])
-        assigned = None if frame.type != "accepted" else _row(view, frame["assignment"])
+        if frame.type == "result":
+            bound = _result_binding(view, frame)
+            return bound is not None and bound[0] == equality.answer_record(frame.fields)
+        assigned = None if frame.type != "accepted" else assignment_row(view, frame["assignment"])
         return assigned is not None and assigned["delivery"] == "accepted"
 
     def ordinary(view: View, frame: frames.Frame) -> Decision:
@@ -375,6 +407,8 @@ def receive_frame(
             return Decision(events.commit_writes(view, frame))
         if frame.type == "finished":
             return Decision(_finished_writes(view, frame))
+        if frame.type == "result":
+            return Decision(_result_writes(view, frame))
         if frame.type != "accepted":
             return Decision()
         return Decision([

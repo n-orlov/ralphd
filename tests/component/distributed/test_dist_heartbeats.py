@@ -21,7 +21,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import assignments, links
+from ralphd.dist.controller import assignments, commands, links
 from ralphd.dist.controller import start as controller_start
 from ralphd.dist.protocol import codec, frames, transport
 from ralphd.dist.worker import link as worker_link
@@ -86,6 +86,7 @@ def node(tmp_path):
 @pytest.fixture
 def controller(tmp_path, monkeypatch, node):
     monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
+    monkeypatch.setattr(commands, "deliveries", lambda view, installation: [])
     one = Admitting(tmp_path, monkeypatch)
     one.controller.clock = node.clock
     yield one

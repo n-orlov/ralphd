@@ -22,7 +22,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from ralphd.dist.controller import assignments, delivery, manifest_transition
+from ralphd.dist.controller import assignments, commands, delivery, manifest_transition
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.delivery import end_link, record_disconnect
@@ -42,6 +42,7 @@ def accept_hello(
     not eligible: that is the welcome's to grant.
     """
     admission = manifest_transition.apply_hello(ledger, message)
+    commands.wake(controller, ledger)  # a manifest may have brought answers
     if admission.reason == manifest_transition.NODE_UNKNOWN:
         record_disconnect(
             controller, ledger, admission.manifest["name"], next(controller.link_ids), "closed"
@@ -79,8 +80,9 @@ async def welcome(controller: Controller, admission: Admission, link: int, conne
 async def admit(
     controller: Controller, ledger: Ledger, admission: Admission, link: int, connection: Any
 ) -> asyncio.Queue[str] | None:
-    """Welcome an admitted hello, then queue the launch resends it calls for and whatever queued work
-    the node can take. The link's queue to send from, None when the link is no longer the node's."""
+    """Welcome an admitted hello, then queue the launch resends it calls for, the command or lookup of
+    each unanswered binding of its installation and whatever queued work the node can take. The link's
+    queue to send from, None when the link is no longer the node's."""
     manifest = admission.manifest
     # chosen with the welcome, and checked again as each is queued after it
     resends = ledger.read(lambda view: assignments.resends_for(view, manifest))
@@ -90,6 +92,9 @@ async def admit(
         return None
     for assignment in resends:
         assignments.hand_out(controller, ledger, manifest["name"], assignment, assignments.RESEND)
+    # after the resends: in link order a command follows the assignment it is bound to
+    for command in ledger.read(lambda view: commands.deliveries(view, manifest["identity"])):
+        commands.hand_out(controller, ledger, command)
     assignments.dispatch(controller, ledger)
     return current.outbox
 
@@ -108,6 +113,12 @@ def receive(controller: Controller, ledger: Ledger, node: str, installation: str
     is then classified, and is acknowledged with its disposition; a refused one advances the order too
     [``dispose_refused_frames``]. Every other frame is classified as it arrives.
     """
+    kept = _take(controller, ledger, node, installation, message)
+    commands.wake(controller, ledger)  # a `result` may have brought an answer
+    return kept
+
+
+def _take(controller: Controller, ledger: Ledger, node: str, installation: str, message: str) -> bool:
     link = controller.links.get(node)
     frame = _decoded(message)
     if link is None or frame is None or not frame.numbered or (frame.link, frame.attempt) != (link.link, link.attempt):
@@ -209,7 +220,7 @@ async def serve_link(
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome (`admit`), and a heartbeat
     is queued each `interval` seconds (none without one). A connection silent for `deadline` seconds
-    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, ``finished``, an
+    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an
     ``evidence`` report (unavailable history, a refused position) and the link's own unnumbered
     ones are handled (``assignments.handles``): any other ends the link.
     """

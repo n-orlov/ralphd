@@ -158,6 +158,9 @@ async def welcomed(connection, controller, *, attempt: int) -> frames.Frame:
     welcome = await received(connection)
     assert (welcome.type, welcome.attempt) == ("welcome", attempt)
     await controller.welcomed()
+    # the seeded bindings are unanswered, so each welcome delivers them
+    delivered = [await received(connection) for _ in ("c-1", "c-2")]
+    assert [(frame.type, frame["command"]) for frame in delivered] == [("command", "c-1"), ("command", "c-2")]
     return welcome
 
 

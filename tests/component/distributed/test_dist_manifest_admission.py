@@ -674,10 +674,10 @@ async def listening(world):
 
 async def closed_with(connection) -> str:
     """The reason the controller ended the connection with, "" when it gave none. A welcomed one may
-    be sent its launch resends first."""
+    be sent its launch resends and unanswered commands first."""
     with pytest.raises(ConnectionClosed) as ended:
         while True:
-            assert codec.decode(await asyncio.wait_for(connection.recv(), wait_bound()))["type"] == "resend"
+            assert codec.decode(await asyncio.wait_for(connection.recv(), wait_bound()))["type"] in ("resend", "command")
     return "" if ended.value.rcvd is None else ended.value.rcvd.reason
 
 

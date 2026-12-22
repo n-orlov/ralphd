@@ -53,7 +53,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
-| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the binding commit's `generation` |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the `generation` as the frame is chosen |
 | `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
 | `accepted` | worker | yes | run, epoch, assignment |
 | `live` | worker | yes | run, epoch, assignment |
@@ -70,8 +70,9 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 
 Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
 acknowledged. Every frame a commit causes carries that commit's `generation` (`welcome`,
-`assignment` and `resend` the issue generation, `command` and `lookup` the binding's, `evidence_ack`
-and `event_ack` the recording commit's). A command's `arguments` are the binding's canonical bytes as
+`assignment` and `resend` the issue generation, `command` and `lookup` the catalogue's as the frame is
+chosen, which is no lower than the binding's commit, `evidence_ack` and `event_ack` the recording
+commit's). A command's `arguments` are the binding's canonical bytes as
 text and pass the same codec in the frame as in the store: a float form, a duplicate key, a
 non-finite number or bytes that are not their own canonical form fail the codec. A field a schema
 types as nullable (a tuple's `evidence`, the launcher's outcome, evidence and mark) decodes whatever
@@ -131,6 +132,7 @@ lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to
 |---|---|---|
 | `register` | `node`, `identity` | `node` |
 | `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
+| `command` | `id`, `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
 | `runs` | `limit?`, `cursor?` | `items`, `cursor` |
 | `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
@@ -168,15 +170,22 @@ too.
 `backup` takes the online backup below to the new absolute path, while the controller goes on committing.
 A bad target is `backup_target`; a copy that fails is `backup_failed`.
 
-While the stop stands the verbs that mutate, `register` and `submit`, are refused `stopped`
+`command` sends a command to a run's engine under an id the client chooses ("Commands" below). An empty
+`id` or `kind`, the kind `abort`, arguments that are not an object, or an id, kind and canonical
+arguments of over 256 KiB together are `bad_request`. A new id of a run with no assignment is
+`not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
+anything else `command_id_reused`. The reply waits for the answer up to the controller's request timeout,
+30 seconds; other connections are served meanwhile.
+
+While the stop stands the verbs that mutate, `register`, `submit` and a `command` with a new id, are refused `stopped`
 (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
 
 | Status | Reasons |
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
-| 409 | `node_registered`, `identity_registered`, `run_owned`, `held` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned` |
 | 500 | `backup_failed` |
-| 503 | `stopped` |
+| 503 | `stopped`, `node_unreachable` |
 
 ## The catalogue schema and migrations
 
@@ -1023,7 +1032,7 @@ refusal reason as the close reason (a dropped hello gives `dropped`); a peer tha
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
 frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted`, `live`, `events`, `finished`, an `evidence` report of unavailable history or of a refused
+`accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history or of a refused
 position, `link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
@@ -1121,6 +1130,34 @@ lost: a `resend` for each of the installation's assignments that its manifest re
 each one still `sent` that the manifest lacks, provided it is assignable now: its run's latest epoch, not
 held, no stop and no verdict (`resend_only_if_assignable`), and no abort bound (`abort_bars_launch`).
 Authority already delivered is not recalled.
+
+### Commands
+
+`ralphd.dist.controller.commands` holds the controller's side. A client's id is bound once, in one
+transition, to the run, the epoch and id of the run's current assignment, the kind and the canonical
+arguments (`id_bound_once`). A request with a bound id is checked before anything else: with the same run,
+kind and arguments it is a retry of that binding, whatever has happened since to the run or its node, and
+with anything else it is refused `command_id_reused`, no worker being contacted. A new id is refused under
+the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
+and welcomed (`command_refused_offline`): nothing is bound.
+
+The frame is chosen as it is sent, under the ledger lock (`command_state_at_send`), and goes to the
+binding's installation alone:
+
+| Binding | Run | Sent |
+|---|---|---|
+| answered | any | nothing |
+| unanswered, its assignment the run's latest and with no verdict | no hold, no stop | `command` |
+| unanswered, its assignment settled or resumed past | no hold, no stop | `lookup` |
+| unanswered | held, or the stop | nothing; it stays unanswered |
+
+A binding is sent when it is made, and every unanswered one of an installation again at each welcome of
+it, in the order they were bound and after that welcome's resends. An unacknowledged frame is repeated only
+while it would still be chosen; otherwise the link ends, and the next welcome chooses again.
+
+The first `result` naming a binding's id, run, epoch and assignment, or the reply a manifest carries,
+becomes its answer, for good, and releases the requests waiting for it. A request that no answer reaches
+within the request timeout is told `pending`; the binding stands, and a later request with the id reads it.
 
 ### The compatibility table
 

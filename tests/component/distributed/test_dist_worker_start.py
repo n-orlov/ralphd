@@ -24,7 +24,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import assignments, links
+from ralphd.dist.controller import assignments, commands, links
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
@@ -212,6 +212,7 @@ class Admitting:
 def controller(tmp_path, monkeypatch):
     # it admits and welcomes and hands out nothing: what a start does by itself is what shows
     monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
+    monkeypatch.setattr(commands, "deliveries", lambda view, installation: [])
     one = Admitting(tmp_path, monkeypatch)
     yield one
     one.conn.close()

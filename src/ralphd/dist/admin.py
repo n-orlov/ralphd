@@ -28,6 +28,7 @@ EXIT_NO_ANSWER = 2
 VERB_FIELDS: dict[str, tuple[dict[str, codec.Field], dict[str, codec.Field]]] = {
     "register": ({"node": codec.STR, "identity": codec.STR}, {}),
     "submit": ({"run": codec.STR, "payload": codec.ANY}, {"node": codec.nullable(codec.STR)}),
+    "command": ({"id": codec.STR, "run": codec.STR, "kind": codec.STR, "arguments": codec.ANY}, {}),
     "runs": ({}, {"limit": codec.ANY, "cursor": codec.ANY}),
     "jobs": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
     "assignments": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
@@ -52,6 +53,9 @@ STATUS: dict[str, int] = {
     "identity_registered": 409,
     "run_owned": 409,
     "held": 409,
+    "command_id_reused": 409,
+    "not_assigned": 409,
+    "node_unreachable": 503,
     "backup_failed": 500,
     "stopped": 503,
 }

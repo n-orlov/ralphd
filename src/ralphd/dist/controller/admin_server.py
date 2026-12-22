@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments
+from ralphd.dist.controller import assignments, commands
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -47,6 +47,7 @@ class Admin:
         self._verbs: dict[str, Callable[[Arguments], Awaitable[Arguments]]] = {
             "register": self._register,
             "submit": self._submit,
+            "command": self._command,
             "runs": functools.partial(self._list, "runs"),
             "jobs": functools.partial(self._list, "jobs"),
             "assignments": functools.partial(self._list, "assignments"),
@@ -119,6 +120,21 @@ class Admin:
         self.ledger.transition(decide)
         assignments.dispatch(self.controller, self.ledger)
         return {"job": job, "run": run}
+
+    async def _command(self, arguments: Arguments) -> Arguments:
+        command, run, kind = arguments["id"], arguments["run"], arguments["kind"]
+        # an abort is its own verb, with its own admission
+        if not command or not kind or kind == commands.ABORT:
+            raise admin.Refused("bad_request", "id and kind are non-empty, and kind is no abort")
+        if not engine_records.is_run_id(run):
+            raise admin.Refused("bad_run")
+        if not isinstance(arguments["arguments"], dict):
+            raise admin.Refused("bad_request", "arguments is an object")
+        data = codec.canonical_arguments(arguments["arguments"])
+        if len(data) + len(command.encode()) + len(kind.encode()) > commands.MAX_COMMAND_BYTES:
+            raise admin.Refused("bad_request", "id, kind and arguments are too long for a frame")
+        commands.request(self.controller, self.ledger, command, run, kind, data.decode())
+        return commands.reply(command, await commands.answered(self.controller, self.ledger, command))
 
     async def _list(self, kind: str, arguments: Arguments) -> Arguments:
         page = self.ledger.read(
