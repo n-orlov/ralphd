@@ -37,6 +37,7 @@ from ralphd.engine import runner as runner_mod
 from ralphd.engine import spend_caps, state
 from ralphd.engine.config import MODEL_HATS, JobConfig
 from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.pricing import PricingMap
 from ralphd.engine.runner import ClaudeCodeRunner
 from ralphd.engine.state import RunDir
 from ralphd.harness.normalise import RAW_ENVELOPE_TYPE
@@ -135,6 +136,9 @@ class _Rig:
             status={"state": "running"}, iterations=20, max_approaches=2,
             vigilant=False, on_complete="exit", infra_retry_backoff_s=[0.0],
             infra_retry_backoff_max_s=0.0, infra_outage_budget_s=1000.0,
+            # its backoffs are instant and its clock stands still, so the outage
+            # budget is never spent: one attempt is the bound of a failing iteration
+            infra_retry_max=1,
             harnesses={h: "claude-code" for h in MODEL_HATS},
             billing=dict(BILLING), anthropic_compatible=dict(block or {}),
             pricing=pricing, **{"model": MAPPED, **cfg})
@@ -461,3 +465,73 @@ def test_a_capped_subscription_hat_is_watched_as_before_the_opt_in(
     assert usage["listEquivalentUSD"] == pytest.approx(0.5)
     assert rig.runner.sdk_total_cost_usd == pytest.approx(0.5)   # the result was read
     assert rig.sup.run.read_spend()["overall"]["worker"] == pytest.approx(0.5)
+
+
+
+# -- the rig's own disk: an iteration the engine fails ends, it is never retried without end --
+
+class RetriedWithoutEnd(BaseException):
+    """The guard's stop: the loop retried a failing iteration past any bound a rig sets.
+    A BaseException, so the loop's own `except Exception` cannot take it for an infra fault."""
+
+
+RETRY_GUARD = 25
+
+
+def guard_infra_retries(monkeypatch, sup: LoopSupervisor) -> list[str]:
+    """Count the infra-faulted attempts `sup` refunds (one per retry of a failing
+    iteration) and stop the test with RetriedWithoutEnd past RETRY_GUARD of them, so a
+    rig that retries without end fails at once instead of running to the test's time
+    bound. Returns the count's log."""
+    refunds: list[str] = []
+    original = sup._refund_iteration
+
+    def counted(kind: str) -> None:
+        if kind == "infra":
+            refunds.append(kind)
+            if len(refunds) > RETRY_GUARD:
+                raise RetriedWithoutEnd(f"{len(refunds)} infra-faulted attempts")
+        original(kind)
+
+    monkeypatch.setattr(sup, "_refund_iteration", counted)
+    return refunds
+
+
+def break_function(monkeypatch, owner, name: str) -> None:
+    """Make `owner.name` raise a TypeError, what a mutant of it often does."""
+    def broken(*_args, **_kw):
+        raise TypeError(f"{name} is broken")
+
+    monkeypatch.setattr(owner, name, broken)
+
+
+def iterations_on_disk(sup: LoopSupervisor) -> list[str]:
+    return sorted(p.name for p in (sup.run.root / "iterations").iterdir())
+
+
+@pytest.mark.parametrize("owner,name,call", [
+    (spend_caps.SpendWatch, "observe", _subscription_call),
+    (spend_caps, "running_spend", _subscription_call),
+    (PricingMap, "derive", _endpoint_call),
+], ids=["spend-watch-observe", "running-spend", "pricing-derive"])
+def test_an_iteration_the_engine_fails_ends_at_once_and_writes_one_iteration(
+        tmp_path, monkeypatch, owner, name, call):
+    # The rig answers every backoff at once and its clock stands still, so its
+    # outage budget is never spent: unbounded, an engine failure inside a capped
+    # call (the spend watch, the running spend or the derived price raising, as a
+    # mutant of them does) is retried until the test's own time bound, writing an
+    # iteration directory per attempt. A mutant of SpendWatch.observe held over
+    # 0.5 GiB in one mutant run that way, and six such runs at once stopped mutation
+    # build 66's spend shards on their disk budget. The rig bounds its retries, so
+    # the iteration ends on its first failure with one iteration on disk.
+    break_function(monkeypatch, owner, name)
+    rig = _Rig(tmp_path, monkeypatch, [call()],
+               spend_caps=_caps(overall={"worker": 1.0}))
+    refunds = guard_infra_retries(monkeypatch, rig.sup)
+    try:
+        rig.iterate()
+    except RetriedWithoutEnd as stop:
+        pytest.fail(f"the rig retried the failing iteration without end ({stop})")
+    assert refunds == ["infra"]
+    assert iterations_on_disk(rig.sup) == ["0001"]
+    assert f"{name} is broken" in (rig.sup._abort_reason or "")
