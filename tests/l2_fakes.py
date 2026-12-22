@@ -12,6 +12,8 @@ from ralphd.testing.l2.placement import Placement
 
 VALUE_FLAGS = {"--name", "--network", "--network-alias", "--memory", "--label", "--mount",
                "-p", "-e", "--cpuset-cpus"}
+# An image ref's role: what follows the registry path or the local prefix, without the tag.
+LOCAL_PREFIX = "ralphd-l2-"
 
 
 class FakeDaemon:
@@ -32,6 +34,8 @@ class FakeDaemon:
         self.worker_labels: dict[str, set[str]] = {}
         self.routes: dict[str, dict] = {}       # fault proxy route name -> {port, mode, target}
         self.calls: list[dict] = []             # l2client and faultproxy calls, in order
+        self.image_volumes: dict[str, list[str]] = {}   # image role -> the VOLUMEs it declares
+        self.timeouts: list[tuple[list[str], float]] = []   # every command's subprocess bound
         self._n = 0
 
     # ---- the runner ---------------------------------------------------------------------
@@ -41,6 +45,7 @@ class FakeDaemon:
         if args[:1] == ["--host"]:
             host, args = args[1], args[2:]
         self.log.append((host, args))
+        self.timeouts.append((args, timeout))
         for pred in self.fail:
             res = pred(host, args)
             if res is not None:
@@ -67,6 +72,12 @@ class FakeDaemon:
             return Result(0, f"linux {self.arch.get(host, 'x86_64')}\n")
         if a[:2] == ["image", "inspect"]:
             ref = a[-1]
+            if "--format" in a and "Config.Volumes" in a[a.index("--format") + 1]:
+                if ref not in st["images"]:
+                    return Result(1, "", "No such image")
+                role = ref.rpartition(":")[0].rpartition("/")[2].removeprefix(LOCAL_PREFIX)
+                declared = {path: {} for path in self.image_volumes.get(role, [])}
+                return Result(0, json.dumps(declared or None) + "\n")
             if "--format" in a:
                 fmt = a[a.index("--format") + 1]
                 if ref in self.bases:
@@ -118,6 +129,12 @@ class FakeDaemon:
             return Result(0, a[-1] + "\n") if res.returncode == 0 else res
         if a[0] == "run":
             return self._run(st, a)
+        if a[0] == "create":
+            return self._run(st, a, state="created")
+        if a[0] in ("start", "stop", "restart"):
+            return self._lifecycle(st, a)
+        if a[:2] in (["network", "connect"], ["network", "disconnect"]):
+            return self._network(st, a)
         if a[0] == "port":
             return Result(0, "0.0.0.0:49153\n")
         if a[0] == "exec":
@@ -223,7 +240,7 @@ class FakeDaemon:
         table[oid] = {"labels": self._labels(a), "name": a[-1]}
         return Result(0, oid + "\n")
 
-    def _run(self, st: dict, a: list[str]) -> Result:
+    def _run(self, st: dict, a: list[str], state: str = "running") -> Result:
         i, flags, name = 1, {}, ""
         while i < len(a):
             if a[i] in VALUE_FLAGS:
@@ -235,9 +252,37 @@ class FakeDaemon:
                 break
         name = flags["--name"][0]
         oid = self._id()
+        networks = {net: set(flags.get("--network-alias", []))
+                    for net in flags.get("--network", [])}
         st["containers"][oid] = {"labels": self._labels(a), "name": name, "ref": a[i],
-                                 "flags": flags, "args": a[i + 1:]}
+                                 "flags": flags, "args": a[i + 1:], "state": state,
+                                 "networks": networks, "starts": int(state == "running")}
         return Result(0, oid + "\n")
+
+    def _lifecycle(self, st: dict, a: list[str]) -> Result:
+        """``docker start|stop|restart ID``; ``start -a`` runs a created container to its end."""
+        box = st["containers"].get(a[-1])
+        if box is None:
+            return Result(1, "", f"No such container: {a[-1]}")
+        if a[0] != "stop":
+            box["starts"] += 1
+        box["state"] = "exited" if a[0] == "stop" or "-a" in a else "running"
+        return Result(0, a[-1] + "\n")
+
+    def _network(self, st: dict, a: list[str]) -> Result:
+        """``docker network connect [--alias A] NET ID`` and ``network disconnect NET ID``."""
+        net, cid = a[-2], a[-1]
+        box = st["containers"].get(cid)
+        if box is None or net not in st["networks"]:
+            return Result(1, "", f"No such container or network: {cid} {net}")
+        name = st["networks"][net]["name"]
+        if (name in box["networks"]) == (a[1] == "connect"):
+            return Result(1, "", f"{cid}: cannot {a[1]} network {name}")
+        if a[1] == "disconnect":
+            del box["networks"][name]
+        else:
+            box["networks"][name] = {a[i + 1] for i, x in enumerate(a) if x == "--alias"}
+        return Result(0)
 
     def _ls(self, table: dict, a: list[str]) -> Result:
         want = [a[i + 1].removeprefix("label=") for i, x in enumerate(a) if x == "--filter"]

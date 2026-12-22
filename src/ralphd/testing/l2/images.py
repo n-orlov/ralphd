@@ -571,8 +571,9 @@ class ImageSet:
                 out.append(self.ensure_role(d, role))
         return out
 
-    def ensure_role(self, d: Docker, role: str, *, builder: Callable[[], Docker] | None = None
-                    ) -> dict:
+    def ensure_role(self, d: Docker, role: str, *, builder: Callable[[], Docker] | None = None,
+                    no_build: bool = False) -> dict:
+        """``no_build`` is what ``RALPHD_L2_NO_BUILD=1`` does, for this call (and its base's)."""
         item, ref = self.planned[role], self.ref(role)
         t0 = time.monotonic()
         rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
@@ -583,8 +584,8 @@ class ImageSet:
             return r
 
         if not is_heavy(role):
-            return self._ensure_top(d, role, done, builder)
-        no_build = bool(os.environ.get(NO_BUILD_ENV))
+            return self._ensure_top(d, role, done, builder, no_build)
+        no_build = no_build or bool(os.environ.get(NO_BUILD_ENV))
         publish = set() if no_build else set(self.platforms)
         local = d.ok("image", "inspect", ref)
         if local and not publish:
@@ -632,13 +633,13 @@ class ImageSet:
         return done("built", platforms=platforms, **more)
 
     def _ensure_top(self, d: Docker, role: str, done: Callable[..., dict],
-                    builder: Callable[[], Docker] | None) -> dict:
+                    builder: Callable[[], Docker] | None, no_build: bool) -> dict:
         """A thin top: built on this daemon from its heavy base (pulled from the registry, or built
         and kept here without one), natively, in seconds. Never pushed."""
         item, ref = self.planned[role], self.ref(role)
         if d.ok("image", "inspect", ref):
             return done("local")
-        self.ensure_role(d, ROLES[role]["onbase"], builder=builder)
+        self.ensure_role(d, ROLES[role]["onbase"], builder=builder, no_build=no_build)
         want = endpoint_platform(d)
         d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
               *deps_build_args(item.ctx), "-t", ref, str(item.ctx), timeout=3600)

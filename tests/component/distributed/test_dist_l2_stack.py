@@ -1,0 +1,293 @@
+"""The per-scenario L2 stack of the distributed scenarios (``DistStack``): every container, network
+and volume it makes (the one-off helper included) carries the full label set and is recorded;
+teardown by recorded id and then by label leaves nothing after success, failure and timeout, and
+says so when it cannot; with a registry it only pulls; and the next session reaps what a killed one
+left. A fake daemon answers and a hand-set clock stands for time."""
+
+from __future__ import annotations
+
+import contextlib
+import socket
+
+import pytest
+
+from ralphd.testing import l2
+from ralphd.testing.l2.docker import DockerTimeout, Result
+from ralphd.testing.l2.images import ImageSet
+from ralphd.testing.l2.placement import Placement
+from tests.l2_fakes import FakeDaemon
+
+REGISTRY = "registry.example:5000"
+OWNERSHIP = ("ralphd.ci", "ralphd.ci.owner", "ralphd.ci.created")
+NET = "l2-att-1-local"
+NO_SUCH_PID = 2**31 - 1
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Rig:
+    def __init__(self, tmp_path, registry: str | None = None):
+        self.daemon = FakeDaemon()
+        self.clock = Clock()
+        self.placement = Placement.local()
+        self.placement.registry = registry
+        wheel = tmp_path / "ralphd-0.0.0-py3-none-any.whl"
+        wheel.write_bytes(b"w")
+        self.images = ImageSet.plan(self.placement, wheel=wheel, work_dir=tmp_path / "ctx",
+                                    roles=["dist-controller", "dist-worker"], platforms=set(),
+                                    docker=self.daemon.docker_for(self.placement))
+
+    def up(self, **kw):
+        return l2.DistStack.up(self.placement, self.images, attempt=kw.pop("attempt", "att-1"),
+                               docker=self.daemon.docker_for(self.placement), clock=self.clock,
+                               cpusets={}, **kw)
+
+    def box(self, cid: str) -> dict:
+        return self.daemon.state[""]["containers"][cid]
+
+
+@pytest.fixture
+def rig(tmp_path):
+    return Rig(tmp_path)
+
+
+def run_all(stack: l2.DistStack) -> None:
+    for name in stack.roles:
+        stack.run(name, "python", "-m", "ralphd.dist.worker", "/state/config.json")
+
+
+def test_every_container_network_and_volume_has_the_full_label_set_and_is_recorded(
+        rig, monkeypatch):
+    monkeypatch.setenv("RALPHD_RUN_ID", "run-x")
+    with rig.up() as stack:
+        run_all(stack)
+        stack.helper("controller", "python", "-c", "pass")
+        helper = next(a for _, a in rig.daemon.commands("create"))
+        assert "type=volume,src=l2-att-1-controller,dst=/state" in helper, "not on the catalogue"
+        recorded = {(e["kind"] + "s", e["id"]) for e in stack.records.events
+                    if e["event"] == "stack.created"}
+        held = {(kind, oid): labels for _, kind, oid, labels in rig.daemon.objects()}
+        by_kind = {k: sum(kind == k for kind, _ in held) for k in ("containers", "networks",
+                                                                  "volumes")}
+        assert by_kind == {"containers": 4, "networks": 1, "volumes": 3}
+        assert set(held) == recorded
+        for labels in held.values():
+            assert labels["ralphd.ci"] == "att-1"
+            assert all(labels[key] for key in OWNERSHIP)
+            assert (labels["ralphd.run"], labels["ralphd.role"]) == ("run-x", "sibling")
+        # every container's network is the stack's own recorded one, under its own name
+        for name, cid in stack.ids.items():
+            assert rig.box(cid)["networks"] == {NET: {name}}
+            assert "--init" in next(a for _, a in rig.daemon.commands("run")
+                                    if stack.name(name) in a)
+        assert helper[helper.index("--network") + 1] == NET
+        assert ("networks", stack.network_id) in recorded
+        assert "type=volume,src=l2-att-1-controller,dst=/state" in rig.box(
+            stack.ids["controller"])["flags"]["--mount"]
+    assert rig.daemon.objects() == []
+
+
+def test_a_volume_an_image_declares_is_mounted_from_a_labelled_volume(rig):
+    rig.daemon.image_volumes["dist-worker"] = ["/data", "/state"]
+    with rig.up() as stack:
+        run_all(stack)
+        mounts = rig.box(stack.ids["worker-a"])["flags"]["--mount"]
+        assert mounts == ["type=volume,src=l2-att-1-worker-a,dst=/state",
+                          "type=volume,src=l2-att-1-worker-a-1,dst=/data"]
+        volumes = rig.daemon.state[""]["volumes"]
+        assert volumes["l2-att-1-worker-a-1"]["labels"]["ralphd.ci"] == "att-1"
+    assert rig.daemon.objects() == []
+
+
+def _ok(rig, stack):
+    stack.helper("controller", "true")
+
+
+def _fails(rig, stack):
+    raise AssertionError("deliberate failure in the body")
+
+
+def _command_times_out(rig, stack):
+    def hang(host, args):
+        if args[0] == "exec":
+            raise DockerTimeout("took too long")
+
+    rig.daemon.fail.append(hang)
+    stack.exec("controller", "true")
+
+
+def _deadline_passes(rig, stack):
+    rig.clock.now += 71            # deadline 100, of which 30 reserved
+    stack.exec("controller", "true")
+
+
+def _helper_outlives_the_deadline(rig, stack):
+    def slow(host, args):
+        if args[0] == "start":
+            rig.clock.now += 71
+            raise DockerTimeout("took too long")
+
+    rig.daemon.fail.append(slow)
+    stack.helper("controller", "sleep", "600")
+
+
+@pytest.mark.parametrize(("body", "error"), [
+    pytest.param(_ok, None, id="success"),
+    pytest.param(_fails, AssertionError, id="failure"),
+    pytest.param(_command_times_out, l2.StackTimeout, id="a-command-timeout"),
+    pytest.param(_deadline_passes, l2.StackTimeout, id="the-scenario-deadline"),
+    pytest.param(_helper_outlives_the_deadline, DockerTimeout, id="a-hung-helper"),
+])
+def test_nothing_labelled_is_left_however_the_scenario_ends(rig, body, error):
+    with pytest.raises(error) if error else contextlib.nullcontext(), rig.up() as stack:
+        run_all(stack)
+        body(rig, stack)
+    assert rig.daemon.objects() == []
+
+
+def test_a_bring_up_that_fails_half_way_leaves_nothing(rig):
+    rig.daemon.fail.append(lambda h, a: Result(1, "", "no space") if a[:2] == [
+        "volume", "create"] and a[-1].endswith("worker-b") else None)
+    with pytest.raises(l2.DockerError, match="no space"), rig.up():
+        pytest.fail("never up")
+    assert rig.daemon.commands("volume", "create")
+    assert rig.daemon.objects() == []
+
+
+def test_teardown_removes_by_recorded_id_first_and_then_what_only_the_label_finds(rig):
+    with rig.up() as stack:
+        run_all(stack)
+        recorded = list(stack.ids.values())
+        # made under this attempt's label but never recorded (a command cut off after it acted)
+        rig.daemon.state[""]["containers"]["unrecorded"] = {
+            "name": "unrecorded", "labels": stack.labels()}
+        mark = len(rig.daemon.log)
+    after = [a for _, a in rig.daemon.log[mark:]]
+    listing = next(i for i, a in enumerate(after) if "--filter" in a)
+    assert [a[-1] for a in after[:listing] if a[0] == "rm"] == recorded
+    assert ["rm", "-f", "-v", "unrecorded"] in after[listing:]
+    assert rig.daemon.objects() == []
+    for args in after:
+        assert "prune" not in args
+        if "rm" in args[:2]:
+            assert "--filter" not in args and not any("*" in x for x in args)
+
+
+def test_one_removal_that_times_out_does_not_keep_the_rest(rig):
+    with rig.up() as stack:
+        run_all(stack)
+        first = stack.ids["controller"]
+
+        def hang_once(host, args):
+            if args[0] == "rm" and first in args:
+                rig.daemon.fail.remove(hang_once)
+                raise DockerTimeout("took too long")
+
+        rig.daemon.fail.append(hang_once)
+    assert rig.daemon.objects() == []          # the label sweep took what the id pass could not
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["after-success", "beside-a-failure"])
+def test_a_leftover_raises_cleanup_error_and_keeps_the_earlier_failure(rig, fails):
+    earlier = AssertionError("deliberate failure in the body")
+    with pytest.raises(l2.CleanupError, match="att-1") as err, rig.up() as stack:
+        run_all(stack)
+        rig.daemon.refuse_rm = True
+        if fails:
+            raise earlier
+    assert err.value.__cause__ is (earlier if fails else None)
+    assert rig.daemon.objects()
+
+
+def test_an_endpoint_that_will_not_list_is_not_taken_for_clean(rig):
+    with pytest.raises(l2.CleanupError, match="endpoint:local"), rig.up():
+        rig.daemon.fail.append(lambda h, a: Result(1, "", "daemon gone")
+                               if a[0] == "ps" else None)
+
+
+def test_the_body_is_cut_to_the_deadline_and_teardown_keeps_its_reserve(rig):
+    with rig.up(deadline=100, reserve=30) as stack:
+        rig.clock.now += 50
+        assert stack.remaining() == 20
+        stack.run("controller", "true")
+        assert rig.daemon.timeouts[-1][1] == 20
+        rig.clock.now += 25                     # inside the reserve
+        assert stack.remaining() == 0
+        with pytest.raises(l2.StackTimeout, match="deadline"):
+            stack.run("worker-a", "true")
+        assert "unavailable" in stack.log_tail("controller")
+        mark = len(rig.daemon.timeouts)
+    bounds = [t for _, t in rig.daemon.timeouts[mark:]]
+    assert bounds and set(bounds) == {25}       # what is left of the reserve
+    assert rig.daemon.objects() == []
+    with pytest.raises(ValueError), rig.up(deadline=30, reserve=30):
+        pass
+
+
+def pushes(daemon: FakeDaemon) -> list:
+    return [a for _, a in daemon.log if a[0] == "push" or "--push" in a
+            or a[:3] == ["buildx", "imagetools", "create"]]
+
+
+def test_a_registry_miss_fails_without_a_build_or_a_push(tmp_path, monkeypatch):
+    monkeypatch.delenv("RALPHD_L2_NO_BUILD", raising=False)
+    rig = Rig(tmp_path, registry=REGISTRY)
+    with pytest.raises(RuntimeError, match="RALPHD_L2_NO_BUILD"), rig.up():
+        pytest.fail("never up")
+    assert rig.daemon.commands("pull"), "the registry was never asked"
+    assert not rig.daemon.commands("build") and not rig.daemon.commands("buildx", "build")
+    assert pushes(rig.daemon) == []
+    assert rig.daemon.objects() == []
+
+
+def test_with_a_registry_each_role_pulls_its_base_and_builds_only_its_top(tmp_path):
+    rig = Rig(tmp_path, registry=REGISTRY)
+    bases = [rig.images.ref(r) for r in ("base-controller", "base-worker")]
+    for ref in bases:
+        rig.daemon.registry[ref] = {"linux/amd64"}
+    with rig.up():
+        pass
+    assert [a[-1] for _, a in rig.daemon.commands("pull")] == bases
+    assert [a[a.index("-t") + 1] for _, a in rig.daemon.commands("build")] == [
+        rig.images.ref(r) for r in ("dist-controller", "dist-worker")]
+    assert pushes(rig.daemon) == []
+
+
+def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
+    with rig.up() as stack:
+        run_all(stack)
+        cid = stack.ids["worker-a"]
+        stack.stop("worker-a")
+        assert rig.box(cid)["state"] == "exited"
+        stack.resume("worker-a")
+        stack.restart("worker-a")
+        assert (rig.box(cid)["state"], rig.box(cid)["starts"]) == ("running", 3)
+        stack.disconnect("worker-a")
+        assert rig.box(cid)["networks"] == {}
+        stack.connect("worker-a")
+        assert rig.box(cid)["networks"] == {NET: {"worker-a"}}, "the name it was reached by"
+        acted = [a for _, a in rig.daemon.log
+                 if a[0] in ("stop", "start", "restart") or a[1:2] in (["connect"],
+                                                                       ["disconnect"])]
+        assert [a[-1] for a in acted] == [cid] * 5
+    assert rig.daemon.objects() == []
+
+
+def test_the_next_session_reaps_the_stack_a_killed_one_left(rig):
+    """The planted death is a real stack that never reached its teardown, owned by no process."""
+    killed = l2.DistStack(rig.placement, rig.images, "dead-1", clock=rig.clock,
+                          docker=rig.daemon.docker_for(rig.placement))
+    killed.owner = f"{socket.gethostname()}:{NO_SUCH_PID}"
+    killed.start()
+    run_all(killed)
+    assert len(rig.daemon.objects()) == 7
+    with rig.up() as stack:
+        assert stack.reaped["endpoint:local"] == {"containers": 3, "networks": 1, "volumes": 3}
+        assert {labels["ralphd.ci"] for *_, labels in rig.daemon.objects()} == {"att-1"}
+    assert rig.daemon.objects() == []
