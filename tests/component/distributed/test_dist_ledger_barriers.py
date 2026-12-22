@@ -144,6 +144,8 @@ class Node(Cluster):
     """node-a's processes and its controller, a child too: what is known of it is what its catalogue
     file and its admin socket say."""
 
+    module = MODULE  # the program its controller and worker processes run
+
     def __init__(self, directory: Path, identity: str, point: str) -> None:
         super().__init__(directory, None, identity, point)
         self.catalogue = str(directory / "catalogue.db")
@@ -181,7 +183,7 @@ class Node(Cluster):
         config = self.configure(port)
         with open(self.directory / "controller.log", "ab") as log:
             process = subprocess.Popen(
-                [*MODULE, "controller", str(self.directory), point, str(config)], cwd=processes.REPOSITORY,
+                [*self.module, "controller", str(self.directory), point, str(config)], cwd=processes.REPOSITORY,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
                 preexec_fn=processes._default_sigint,  # noqa: PLW1509
             )
@@ -194,7 +196,7 @@ class Node(Cluster):
     def start_worker(self, point: str) -> None:
         with open(self.directory / "worker.log", "ab") as log:
             self.worker = subprocess.Popen(
-                [*MODULE, "worker", str(self.directory), point], cwd=processes.REPOSITORY, stdin=subprocess.DEVNULL,
+                [*self.module, "worker", str(self.directory), point], cwd=processes.REPOSITORY, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=log, preexec_fn=processes._default_sigint,  # noqa: PLW1509
             )
         self.processes.append(self.worker)
@@ -257,8 +259,9 @@ class Node(Cluster):
 
 
 @contextlib.asynccontextmanager
-async def node(point: str):
-    """A registered node-a, welcomed by a controller child, with the kill point armed."""
+async def node(point: str, *, kind: type[Node] = Node, engine: list[str] = processes.MODULE):
+    """A registered node-a, welcomed by a controller child, with the kill point armed; `engine` is
+    the program its launcher starts engines from."""
     with tempfile.TemporaryDirectory(prefix="lb-") as short:  # a socket path is short
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
@@ -267,10 +270,10 @@ async def node(point: str):
         (directory / "config.json").write_bytes(codec.canonical_dumps({
             "socket": str(directory / "s"),
             "run_root": str(directory / "runs"),
-            "engine_command": [*processes.MODULE, "engine", short, "none"],
+            "engine_command": [*engine, "engine", short, "none"],
             "launch_timeout": 600,
         }))
-        one = Node(directory, identity, point)
+        one = kind(directory, identity, point)
         try:
             port = await one.start_controller(point)
             await one.admin("register", node="node-a", identity=identity)
