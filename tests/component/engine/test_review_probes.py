@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -1581,3 +1582,211 @@ def test_a_file_that_cannot_be_put_back_leaves_the_other_restored_and_the_snapsh
     sup._release_review_channel()
     assert sup.run.findings_file.read_bytes() == _NOT_UTF8
     assert not (sup.run.artifacts_dir / "review-reask-origin").exists()
+
+
+# -- the accepted review's evidence is the engine's own (A.2.1) -------------------
+#
+# A finding-derived cure reads the findings, positions and probes of the review
+# the engine accepted from the engine's own record of them, not from the shared
+# sidecar: a petition draft written into it -- by a cancelled runner still
+# unwinding after the restore, or after a restore that failed -- reaches no cure.
+
+DRAFT = _finding("blocking", "petition draft")
+
+
+def _accepted_then_petition_run(tmp_path, adjudication):
+    """The `_petition_isolation_run` setup (blocker at position 2, probe in
+    `2/`) with `adjudication(sup, prompt)` as the fake hat's answer to every
+    petition-only dispatch. Returns the supervisor and the accepted dir."""
+    obligation = "Task 1: thing 1"
+    sup = _adjudicating_run(tmp_path, obligation)
+    items = [_finding("residual", "rule R", curable=False),
+             _finding("blocking", "rule B")]
+    accepted: list[Path] = []
+    review_step = _accepted_review(sup, items, {2: "accepted_probe.py"},
+                                   accepted)
+
+    async def review(prompt, transcript, **kw):
+        if REASK in prompt or "Mid-run petition adjudication episode" in prompt:
+            return await adjudication(sup, prompt, obligation)
+        return review_step(prompt)
+
+    sup.runner.run = review  # type: ignore[method-assign]
+    _bounded(sup._run_one_review_dispatch())
+    (accepted_dir,) = accepted
+    return sup, accepted_dir
+
+
+def _assert_original_cure(sup, accepted_dir):
+    sup._approach = 1
+    sup._take_cure_pass(1)
+    (cure,) = [t for t in _cures(sup) if not t.get("remedyFor")]
+    assert cure["title"] == "rule B"
+    assert _listed(cure) == [str(accepted_dir / "2" / "accepted_probe.py")]
+    dumped = json.dumps(sup.run.read_tasks())
+    assert "petition draft" not in dumped and "draft_probe" not in dumped
+
+
+def _fresh_started(tmp_path, monkeypatch):
+    """A fresh supervisor over the same run directory, started as far as the
+    resume point."""
+    from tests.conftest import make_supervisor
+    fresh = make_supervisor(
+        tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
+        run_root="run", workspace="workspace", status={"state": "running"},
+        max_approaches=3, iterations=10)
+
+    def resume_point():
+        raise _StopAtResume
+
+    monkeypatch.setattr(fresh, "_resume_point", resume_point)
+    try:
+        _bounded(fresh._run_job_core())
+    except _StopAtResume:
+        pass
+    return fresh
+
+
+def _unwinding_reask(unwind_write):
+    """A fake hat that confirms nothing in prose, then blocks in its re-ask
+    until the engine cancels it and writes `unwind_write(sup, prompt)` while
+    it unwinds. `started` is set from inside the running loop."""
+    holder: dict = {}
+
+    async def adjudication(sup, prompt, obligation):
+        if REASK in prompt:
+            holder["started"].set()
+            try:
+                await asyncio.Future()
+            finally:
+                unwind_write(sup, prompt)
+        return _result("I confirm the petition, in prose only")
+
+    return adjudication, holder
+
+
+def _cancel_the_episode(sup, holder):
+    async def drive():
+        holder["started"] = asyncio.Event()
+        episode = asyncio.ensure_future(
+            sup._maybe_run_midrun_adjudication_episode())
+        await asyncio.wait_for(holder["started"].wait(), 10)
+        episode.cancel()
+        try:
+            await episode
+        except asyncio.CancelledError:
+            pass
+    _bounded(drive())
+
+
+def _write_the_draft(sup, prompt):
+    findings.write_findings_json(sup.run.findings_json_file,
+                                 [DRAFT, _finding("blocking", "rule B")])
+    _drop(_probe_dir(prompt), 1, "draft_probe.py")
+
+
+def test_a_cancelled_petition_reask_whose_runner_writes_while_unwinding_derives_no_cure(
+        tmp_path, monkeypatch):
+    """Verify's case: the engine cancels the petition re-ask and puts the
+    findings back at once, and the runner -- scheduled on its own -- writes a
+    draft while it unwinds, after that restore. A fresh supervisor starts
+    over the run directory; the cure is still built from the accepted
+    findings at their original positions with their original probe, and none
+    from the draft."""
+    adjudication, holder = _unwinding_reask(_write_the_draft)
+    sup, accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    _cancel_the_episode(sup, holder)
+    assert "petition draft" in sup.run.findings_json_file.read_text()
+    fresh = _fresh_started(tmp_path, monkeypatch)
+    _assert_original_cure(fresh, accepted_dir)
+
+
+def test_a_cancelled_petition_reask_whose_runner_deletes_the_findings_derives_the_same_cure(
+        tmp_path, monkeypatch):
+    """The same rule, another unwind write: the runner removes both findings
+    files. The accepted review's findings are not the sidecar's, so the cure
+    is unchanged."""
+    def delete(sup, prompt):
+        sup.run.findings_json_file.unlink(missing_ok=True)
+        sup.run.findings_file.unlink(missing_ok=True)
+
+    adjudication, holder = _unwinding_reask(delete)
+    sup, accepted_dir = _accepted_then_petition_run(tmp_path, adjudication)
+    _cancel_the_episode(sup, holder)
+    assert not sup.run.findings_json_file.exists()
+    fresh = _fresh_started(tmp_path, monkeypatch)
+    _assert_original_cure(fresh, accepted_dir)
+
+
+def _draft_adjudication(obligation_prompt_unused=None):
+    async def adjudication(sup, prompt, obligation):
+        _write_the_draft(sup, prompt)
+        return _confirming(obligation)
+    return adjudication
+
+
+def _failing_sidecar_replacement(monkeypatch, sup, times: int):
+    real = os.replace
+    left = [times]
+
+    def replace(src, dst, *a, **kw):
+        if (Path(dst) == sup.run.findings_json_file
+                and str(src).endswith(".restore.tmp") and left[0] > 0):
+            left[0] -= 1
+            raise OSError("transient failure replacing the findings sidecar")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def test_a_transient_failure_putting_the_findings_back_leaves_the_cure_on_the_accepted_ones(
+        tmp_path, monkeypatch):
+    """Verify's case: one replacement of the findings sidecar fails when the
+    petition episode ends, so the draft stays in it. The cure of the same
+    supervisor is built from the accepted findings, and so is the cure of a
+    fresh one started after the retry put the sidecar back."""
+    sup, accepted_dir = _accepted_then_petition_run(
+        tmp_path, _draft_adjudication())
+    before = sup.run.findings_json_file.read_text()
+    _failing_sidecar_replacement(monkeypatch, sup, 1)
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    assert "petition draft" in sup.run.findings_json_file.read_text()
+    assert (sup.run.artifacts_dir / "review-channel-hold").exists()
+    _assert_original_cure(sup, accepted_dir)
+    monkeypatch.undo()
+    fresh = _fresh_started(tmp_path, monkeypatch)
+    assert fresh.run.findings_json_file.read_text() == before
+
+
+def test_a_findings_sidecar_that_can_never_be_put_back_still_leaves_the_accepted_cure(
+        tmp_path, monkeypatch):
+    """The same rule when the restore keeps failing and the draft is not even
+    valid JSON: neither the cure nor the rejection's curability reads it."""
+    sup, accepted_dir = _accepted_then_petition_run(
+        tmp_path, _draft_adjudication())
+    _failing_sidecar_replacement(monkeypatch, sup, 100)
+    _bounded(sup._maybe_run_midrun_adjudication_episode())
+    sup.run.findings_json_file.write_text("{ not json")
+    assert sup._review_findings() is None
+    assert sup._review_findings(accepted=True) is not None
+    assert sup._review_rejection_curable_ignoring_ceiling(1)
+    _assert_original_cure(sup, accepted_dir)
+
+
+def test_a_phase_review_record_holds_the_accepted_findings_not_the_drafts(
+        tmp_path):
+    """The same rule at phase scope: the record a phase review writes (what a
+    park resumes the cure from) takes the accepted review's findings, even
+    with a petition draft in the sidecar when it is written."""
+    sup, _accepted_dir = _accepted_then_petition_run(
+        tmp_path, _draft_adjudication())
+    findings.write_findings_json(sup.run.findings_json_file, [DRAFT])
+    sup.run.findings_file.write_text("# the draft\n")
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [],
+                                           "phases": [{"id": "one"}]})
+    paths = sup._write_phase_review_records(
+        "one", 1, "review", verdict="rejected", payload={"reason": "no"},
+        start_head=None, head_reviewed=None, iteration=1)
+    record = json.loads((sup.run.root / paths[0]).read_text())
+    assert [f["clause"] for f in record["findings"]] == ["rule R", "rule B"]
+    assert "the draft" not in (sup.run.root / paths[1]).read_text()

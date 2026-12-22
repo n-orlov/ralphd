@@ -1263,7 +1263,8 @@ finding probes (a REFUTED `substance` remedy still inserts its remedy cure, whic
 carries no probes), so its attempts never replace the accepted attempt, and the review findings files are
 held for the episode and put back byte for byte when it ends (a hold a killed process left is released
 at the next start), so it never changes which findings or original positions a
-finding-derived cure reads. The findings schema is
+finding-derived cure reads. That also holds when the put-back fails or a cancelled runner writes after it: the engine
+records the findings the accepted review was settled with and a cure reads that record, never the live files. The findings schema is
 unchanged, and a peer verdict gate's cure carries no probes.
 
 **Pre-review gate (v0.43 A.3).** With `pre_review_gate_cmd` (`ralphctl start

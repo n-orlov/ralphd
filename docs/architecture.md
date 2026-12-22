@@ -5094,7 +5094,10 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
   one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A
   petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
-  put the review findings files back when it ends (and at the next start after a kill). A finding
+  put the review findings files back when it ends (and at the next start after a kill). A finding-derived cure does
+  not depend on that put-back: `_record_accepted_review_findings` copies the findings files into `review-accepted/` when a review's
+  reply is settled and `_review_findings(accepted=True)` reads that record for the cure pass, curability, the phase ladder and the
+  phase record. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only
   its own files (`reviewProbes`, in its description); a replacement inherits them
   (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to
