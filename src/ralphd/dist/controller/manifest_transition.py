@@ -40,6 +40,7 @@ from ralphd.dist.protocol import codec, equality, frames, seam
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import (
     COMPLETE_STATES,
+    ACK_REFUSAL_KIND,
     HISTORY_KIND,
     decode_manifest,
     digest_verifies,
@@ -210,8 +211,12 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
             )
             if row is None or not equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True))):
                 stop("unknown_binding", command=command["command"], binding=binding)
-    for logged in manifest["evidence"]:  # a report of unavailable history names an assignment too
-        if logged["kind"] == HISTORY_KIND and manifest["catalogue"] == ours:
+    for logged in manifest["evidence"]:  # a report names an assignment, or a run's epoch, too
+        if logged["kind"] == ACK_REFUSAL_KIND and manifest["catalogue"] == ours:
+            body = logged["body"]
+            if body["epoch"] > highest_epoch(view, body["run"]):
+                stop("unknown_assignment", run=body["run"], epoch=body["epoch"])
+        elif logged["kind"] == HISTORY_KIND and manifest["catalogue"] == ours:
             body = logged["body"]
             known = _assignment(view, body["assignment"])
             if (

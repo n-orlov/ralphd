@@ -701,7 +701,7 @@ durable; `accepted`; launch authority, and with it `start` to the launcher. One 
 installation or catalogue, with a payload that does not match its digest or that contradicts the record,
 changes no record and ends the link, as does a frame before the welcome. The `command`, `lookup` and
 `evidence_ack` frames are acknowledged on the link and not handled yet. The welcome's committed positions
-move the watermarks. How the frames are ordered, acknowledged and repeated, and how events are sent, is
+move the watermarks, within the bounds under "Refused positions" below. How the frames are ordered, acknowledged and repeated, and how events are sent, is
 under Links below.
 
 **Launch authority** (`ralphd.dist.worker.launch`) comes from those two frames alone and is kept in
@@ -777,6 +777,24 @@ the manifest. A report that names another installation's assignment holds that r
 one whose run or epoch is not the assignment's holds `execution_mismatch`, and one naming an assignment
 the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
 
+### Refused positions
+
+A position the controller gives the worker, in an `event_ack` or a `welcome`, is taken only when the
+worker has a record of that run and epoch and buffered an event that far; position 0 needs the record
+alone. Any other is refused at once (`ack_range_check`): no watermark moves and nothing is trimmed, and the
+link goes on. The worker logs an `ack_refusal` evidence entry, its body the run, epoch, position and case
+(`not_held` or `above_produced`), and sends it behind the frames already queued (`ack_refusal_reported`); a
+position given again is not logged again while the entry is unacknowledged.
+
+When the entry is delivered, in an `evidence` frame or a manifest, the controller holds the run
+`history_conflict`. A verdict that committed first stands, its history having been complete; the hold
+still commits and bars a resume. If the run's assignment at that epoch is another installation's the hold
+is `conflicting_copy`, and an epoch the catalogue never issued for the run is `unknown_assignment` stop
+evidence.
+
+A position the worker did produce but the controller did not commit cannot be told apart at the worker.
+It moves the watermark, and the next `hello` stops the catalogue `watermark_ahead`.
+
 ### The manifest
 
 The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node
@@ -786,7 +804,8 @@ and each unacked evidence entry as its id, kind and body) and the entries. `dige
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
 an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
 entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
-lock entry can have. One of kind `history_unavailable` is a report of unavailable history.
+lock entry can have. One of kind `history_unavailable` is a report of unavailable history, and one of kind
+`ack_refusal` a refused position.
 
 | `entry` | Fields beside it |
 |---|---|
@@ -869,8 +888,8 @@ catalogue as it stood before it, in these steps.
    compatibility table, by run and assignment. An entry stamped with another catalogue's id is compared
    with this catalogue's assignment of the same id, run and epoch, if there is one.
 7. **Locks without a record, reports, and command entries.** Each logged `history_unavailable` report
-   holds as "Ingesting events" says, one naming an unknown assignment or a future epoch having stopped
-   the controller at step 4. Each lock-only entry and each logged lock observation
+   holds as "Ingesting events" says, and each logged `ack_refusal` as "Refused positions" says, one naming
+   an unknown assignment or a future epoch having stopped the controller at step 4. Each lock-only entry and each logged lock observation
    (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
    these that fits:
 
@@ -912,8 +931,8 @@ and one that proves a stop, ends its own link too. A refusal closes the websocke
 refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted`, `events`, an `evidence` report of unavailable history, `link_ack`, `nack`, `position_query`
-and `heartbeat` are handled so far; any other ends the link.
+`accepted`, `events`, an `evidence` report of unavailable history or of a refused position, `link_ack`,
+`nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
 
 **Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
 that order. A frame's final check against the live catalogue (the assignment, its node's installation,

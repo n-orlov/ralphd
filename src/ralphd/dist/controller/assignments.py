@@ -21,7 +21,7 @@ retransmission (``ralphd.dist.controller.delivery``).
 catalogue lacks, or an epoch it never issued for the run, is stop evidence (``unknown_assignment``).
 An ``accepted`` applies: delivery moves from ``sent`` to ``accepted``. An ``events`` frame applies as
 ``ralphd.dist.controller.events`` says, or holds its run. An ``evidence`` frame reporting an
-unavailable history holds its run.
+unavailable history, or a position the worker refused, holds its run.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from typing import Any
 from ralphd.dist.controller import classification, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
-from ralphd.dist.controller.manifest_entries import history_holds
+from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, held_causes, stop_causes
 from ralphd.dist.protocol import codec, frames, manifest, seam
 
@@ -222,12 +222,20 @@ def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str,
 # ---- a worker's frames ----------------------------------------------------------------------------
 
 
-def _history(frame: frames.Frame) -> dict[str, Any] | None:
-    """The report of unavailable history an `evidence` frame carries, ``None`` when it carries none."""
-    if frame.type != "evidence" or frame["kind"] != manifest.HISTORY_KIND:
+# the reports an `evidence` frame may carry: how each body is read and what it holds
+_REPORTS = {
+    manifest.HISTORY_KIND: (manifest.decode_history, history_holds),
+    manifest.ACK_REFUSAL_KIND: (manifest.decode_ack_refusal, ack_refusal_holds),
+}
+
+
+def _report(frame: frames.Frame) -> dict[str, Any] | None:
+    """The body of the report an `evidence` frame carries, ``None`` when it carries none that reads."""
+    if frame.type != "evidence" or frame["kind"] not in _REPORTS:
         return None
+    decode, _ = _REPORTS[frame["kind"]]
     try:
-        return manifest.decode_history(frame["body"])
+        return decode(frame["body"])
     except codec.CodecError:
         return None
 
@@ -238,7 +246,7 @@ _CONTROL = frozenset({"link_ack", "nack", "position_query", "heartbeat"})
 
 def handles(frame: frames.Frame) -> bool:
     """Whether a worker's frame is one this controller acts on; any other ends its link."""
-    return frame.type in ("accepted", "events") or frame.type in _CONTROL or _history(frame) is not None
+    return frame.type in ("accepted", "events") or frame.type in _CONTROL or _report(frame) is not None
 
 
 def highest_epoch(view: View, run: str) -> int:
@@ -251,7 +259,7 @@ def _never_issued(view: View, frame: frames.Frame) -> dict[str, Any] | None:
     """What a frame of any type names that this catalogue never issued: an assignment it lacks, or an
     epoch past the latest of the assignment's run or of the run the frame names. None when the
     catalogue knows it all, or the frame names no epoch."""
-    named = _history(frame) or frame.fields.get("tuple", frame.fields)
+    named = _report(frame) or frame.fields.get("tuple", frame.fields)
     if "epoch" not in named:
         return None
     run = named["run"] if "run" in named else frame["run"]  # a tuple's run is the frame's
@@ -271,7 +279,7 @@ def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
     """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted`` and
-    ``events`` alone write anything when ordinary, and a report of unavailable history holds."""
+    ``events`` alone write anything when ordinary, and a report in an ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
         found = controller.links.get(node)
@@ -284,9 +292,10 @@ def receive_frame(
         return [StopCause("unknown_assignment", {"node": node, "installation": installation, **named})]
 
     def holds(view: View, frame: frames.Frame) -> list[HoldCause]:
-        history = _history(frame)
-        if history is not None:
-            return history_holds(view, node, installation, history)
+        report = _report(frame)
+        if report is not None:
+            _, held_by = _REPORTS[frame["kind"]]
+            return held_by(view, node, installation, report)
         if frame.type not in ("accepted", "events"):
             return []
         assigned = _row(view, frame["assignment"])

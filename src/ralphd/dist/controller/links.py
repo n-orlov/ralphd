@@ -184,8 +184,8 @@ async def serve_link(controller: Controller, ledger: Ledger, deadline: float, co
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome (`admit`). Of the worker's
-    frames ``accepted``, ``events``, an ``evidence`` report of unavailable history and the link's own
-    unnumbered ones are handled (``assignments.handles``): any other ends the link.
+    frames ``accepted``, ``events``, an ``evidence`` report (unavailable history, a refused position)
+    and the link's own unnumbered ones are handled (``assignments.handles``): any other ends the link.
     """
     try:
         message = await connection.recv()

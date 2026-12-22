@@ -35,6 +35,7 @@ from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
 from ralphd.dist.protocol import codec, equality, frames, seam
 from ralphd.dist.protocol.manifest import (
+    ACK_REFUSAL_KIND,
     COMPLETE_STATES,
     HISTORY_KIND,
     OBSERVATION_KIND,
@@ -90,6 +91,22 @@ def history_holds(view: View, node: str, installation: str, body: Mapping[str, A
         cause = "execution_mismatch"
     evidence = {"node": node, "assignment": body["assignment"], "case": body["case"]}
     return [HoldCause(known.run, cause, evidence, installation)]
+
+
+def ack_refusal_holds(view: View, node: str, installation: str, body: Mapping[str, Any]) -> list[HoldCause]:
+    """What a worker's refusal of a position (P.10), decoded, holds: the run `history_conflict`,
+    unless the run's assignment of that epoch is another installation's. An epoch the catalogue
+    never issued is stop evidence, judged apart."""
+    row = view.one(
+        "SELECT installation FROM assignments WHERE run_id = ? AND epoch = ?", (body["run"], body["epoch"])
+    )
+    if row is None:
+        return []
+    cause = "history_conflict"
+    if row[0] != installation and seam.enabled("owned_by_reporter"):
+        cause = "conflicting_copy"
+    evidence = {"node": node, "epoch": body["epoch"], "position": body["position"], "case": body["case"]}
+    return [HoldCause(body["run"], cause, evidence, installation)]
 
 
 class _Entries:
@@ -218,10 +235,12 @@ class _Entries:
             if logged["kind"] == OBSERVATION_KIND:
                 self.judge_holder(logged["body"]["run"], logged["body"]["lock"])
 
-    def judge_history(self) -> None:
+    def judge_reports(self) -> None:
+        judges = {HISTORY_KIND: history_holds, ACK_REFUSAL_KIND: ack_refusal_holds}
         for logged in self.manifest["evidence"]:
-            if logged["kind"] == HISTORY_KIND:
-                self.found += history_holds(self.view, self.manifest["name"], self.installation, logged["body"])
+            if logged["kind"] in judges:
+                judge = judges[logged["kind"]]
+                self.found += judge(self.view, self.manifest["name"], self.installation, logged["body"])
 
     def judge_commands(self) -> None:
         for entry in self.manifest["entries"]:
@@ -359,7 +378,7 @@ def judge_entries(view: View, manifest: Mapping[str, Any], conflicts: list[HoldC
     entries.judge_records()
     entries.judge_owners()
     entries.judge_locks()
-    entries.judge_history()
+    entries.judge_reports()
     entries.judge_commands()
     entries.judge_missing()
     entries.judge_own_causes()

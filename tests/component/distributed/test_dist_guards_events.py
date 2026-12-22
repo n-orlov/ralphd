@@ -165,3 +165,42 @@ async def test_guard_end_link_on_dead_frame(wire, variant: str) -> None:
     )
     assert [one["run"] for one in wire.records.assignments()] == ["run-2"]
     assert seam.hits()["end_link_on_dead_frame"] > 0
+
+
+@pytest.mark.parametrize("variant", ["ack_above"])
+async def test_guard_ack_range_check(wire, variant: str) -> None:
+    """J5: an event ack names a position past the last event the worker produced."""
+    await emitted(wire)
+    await wire.pump(lose=("event_ack",))
+    wire.take_down()
+    await wire.interval()
+    for message in wire.take_up():
+        wire.give_up(message)
+    [ack] = wire.take_down()
+
+    await wire.give_down(changed(ack, position=9))
+
+    assert (wire.watermark(), wire.buffered()) == (0, [1, 2, 3]), "J5: a position the worker never produced trimmed"
+    assert seam.hits()["ack_range_check"] > 0
+
+
+@pytest.mark.parametrize("variant", ["ack_above_holds", "welcome_position_above"])
+async def test_guard_ack_refusal_reported(wire, variant: str) -> None:
+    """J5: the refused position, of an event ack or of a welcome, holds its run."""
+    await emitted(wire)
+    for message in wire.take_up():
+        wire.give_up(message)
+    if variant == "welcome_position_above":
+        await wire.connect()
+        welcome = wire.down.popleft()
+        await wire.give_down(changed(welcome, positions=[{**decoded(welcome)["positions"][0], "position": 9}]))
+    else:
+        ack = next(one for one in wire.take_down() if decoded(one)["type"] == "event_ack")
+        await wire.give_down(changed(ack, position=9))
+
+    await wire.pump()
+
+    assert wire.rows("SELECT run_id, cause FROM holds") == [("run-1", "history_conflict")], (
+        "J5: the worker refused a position and its run was never held"
+    )
+    assert seam.hits()["ack_refusal_reported"] > 0

@@ -27,7 +27,7 @@ from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
-from ralphd.dist.protocol.manifest import HISTORY_KIND
+from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
 from ralphd.dist.worker.ingest import INGEST_PAUSE, Ingestor
@@ -127,7 +127,12 @@ class Rig:
                 store=self.records, launches=None, send=self.receive, node="node-a", identity="inst-a",
                 clock=FakeClock(), retransmit_interval=5,
             )
-            await self.session.handle(welcomes[0])
+            # the hello speaks for three records and this worker keeps one at most: only the positions
+            # of what it holds are heard, the others being ones it would refuse
+            held = {one["run"] for one in self.records.assignments()}
+            welcome = codec.decode(welcomes[0])
+            welcome["positions"] = [one for one in welcome["positions"] if one["run"] in held]
+            await self.session.handle(codec.canonical_dumps(welcome).decode())
         return admission.outcome
 
     async def receive(self, message: str) -> None:
@@ -397,13 +402,58 @@ async def test_a_report_of_another_installations_assignment_is_a_conflicting_cop
 
 @pytest.mark.parametrize(
     ("kind", "body", "handled"),
-    [(HISTORY_KIND, BODY, True), (HISTORY_KIND, {"run": "run-1"}, False), ("something_else", BODY, False)],
-    ids=["a_report", "a_malformed_one", "another_kind"],
+    [
+        (HISTORY_KIND, BODY, True),
+        (HISTORY_KIND, {"run": "run-1"}, False),
+        ("something_else", BODY, False),
+        (ACK_REFUSAL_KIND, {"run": "run-1", "epoch": 1, "position": 0, "case": "not_held"}, True),
+        (ACK_REFUSAL_KIND, BODY, False),
+    ],
+    ids=["a_report", "a_malformed_one", "another_kind", "a_refused_position", "a_malformed_refusal"],
 )
 def test_only_a_whole_report_is_a_frame_the_controller_handles(kind, body, handled) -> None:
     data = frames.encode_frame("evidence", link=1, attempt=1, number=1, id=1, kind=kind, body=body)
 
     assert assignments.handles(frames.decode_frame(data)) is handled
+
+
+REFUSED = {"run": "run-1", "epoch": 1, "position": 9, "case": "above_produced"}
+
+
+@pytest.mark.parametrize("delivery", ["frame", "hello"])
+@pytest.mark.parametrize(
+    ("change", "held", "stopped"),
+    [
+        ({}, [("run-1", "history_conflict")], False),
+        ({"epoch": 2}, [], True),
+        ({"run": "run-9"}, [], True),
+    ],
+    ids=["its_own", "future_epoch", "unknown_run"],
+)
+async def test_a_refused_position_holds_its_run(rig, delivery, change, held, stopped) -> None:
+    logged = {"id": 1, "kind": ACK_REFUSAL_KIND, "body": {**REFUSED, **change}}
+    if delivery == "hello":
+        await rig.link(evidence=(logged,))
+    else:
+        await rig.link()
+        await rig.report(logged)
+
+    assert rig.holds() == held
+    assert bool(rig.rows("SELECT * FROM stop")) is stopped
+
+
+async def test_a_position_refused_for_another_installations_assignment_is_a_conflicting_copy(rig) -> None:
+    await rig.link()
+
+    judged = assignments.receive_frame(
+        rig.controller, rig.ledger, "node-a", "inst-b",
+        frames.encode_frame(
+            "evidence", link=rig.controller.links["node-a"].link, attempt=1, number=1, id=1,
+            kind=ACK_REFUSAL_KIND, body=REFUSED,
+        ).decode(),
+    )
+
+    assert judged.kind == "contradiction" and rig.holds() == [("run-1", "conflicting_copy")]
 
 
 async def test_the_loop_looks_at_once_and_after_each_pause(rig) -> None:

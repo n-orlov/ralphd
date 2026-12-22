@@ -19,9 +19,9 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import delivery, links
-from ralphd.dist.protocol import codec, engine_records, seam
+from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import read_record
-from ralphd.dist.protocol.manifest import HISTORY_KIND
+from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND
 from ralphd.dist.worker.ingest import HistoryUnavailable, Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
@@ -660,3 +660,87 @@ async def test_a_frame_of_a_superseded_link_reaches_neither_order(wire) -> None:
     assert wire.give_up(accepted)
 
     assert wire.take_down() == [] and wire.controller.links["node-a"].inbound.applied == 0
+
+
+# ---- (4) positions the worker refuses -------------------------------------------------------------
+
+# run-1 has a record at epoch 1 and three events
+REFUSED = {
+    "above_produced": ("run-1", 1, 4, "above_produced"),
+    "another_epoch": ("run-1", 2, 0, "not_held"),
+    "another_run": ("run-2", 1, 0, "not_held"),
+}
+
+
+def position_frame(wire: Wire, via: str, run: str, epoch: int, position: int) -> str:
+    """The frame of the current link, or of the next welcome, that gives the worker `position`."""
+    if via == "welcome":
+        positions = [{"run": run, "epoch": epoch, "position": position}]
+        return changed(wire.down.popleft(), positions=positions)
+    link = wire.controller.links["node-a"]
+    return frames.encode_frame(
+        "event_ack", link=link.link, attempt=link.attempt, run=run, epoch=epoch, position=position, generation=2
+    ).decode()
+
+
+def kept(wire: Wire) -> tuple:
+    return wire.records.watermarks(), wire.buffered(), wire.records.buffer("run-2", 1)
+
+
+@pytest.mark.parametrize("via", ["event_ack", "welcome"])
+@pytest.mark.parametrize("name", REFUSED)
+async def test_a_position_that_cannot_be_the_workers_is_refused(wire, via: str, name: str) -> None:
+    run, epoch, position, case = REFUSED[name]
+    await emitted(wire)
+    if via == "welcome":
+        await wire.connect()
+    before = kept(wire)
+    queued = numbers(wire.up)
+
+    await wire.give_down(position_frame(wire, via, run, epoch, position))
+
+    assert kept(wire) == before
+    body = {"run": run, "epoch": epoch, "position": position, "case": case}
+    assert [(one["kind"], one["body"]) for one in wire.records.evidence()] == [(ACK_REFUSAL_KIND, body)]
+    [report] = of_type(wire.up, "evidence")
+    assert (report["kind"], report["body"]) == (ACK_REFUSAL_KIND, body)
+    # it takes the next number, behind the frames queued already
+    assert report["number"] == 1 + max((number for _, number in queued), default=0)
+    assert seam.hits()["ack_range_check"] > 0
+
+
+async def test_the_position_of_the_last_event_produced_is_taken(wire) -> None:
+    await emitted(wire)
+
+    await wire.give_down(position_frame(wire, "event_ack", "run-1", 1, 3))
+
+    assert (wire.watermark(), wire.buffered(), wire.records.evidence()) == (3, [3], [])
+
+
+async def test_a_position_given_again_is_logged_once(wire) -> None:
+    await emitted(wire)
+
+    for _ in range(3):
+        await wire.give_down(position_frame(wire, "event_ack", "run-1", 1, 9))
+
+    assert len(wire.records.evidence()) == 1
+    assert len(of_type(wire.up, "evidence")) == 1
+
+
+@pytest.mark.parametrize("delivery", ["frame", "hello"])
+async def test_a_delivered_refusal_holds_its_run_after_a_verdict_too(wire, delivery: str) -> None:
+    await emitted(wire)
+    await wire.pump()
+    settle(wire)
+    await wire.give_down(position_frame(wire, "event_ack", "run-1", 1, 9))
+    assert wire.rows("SELECT run_id, cause FROM holds") == []  # not before it is delivered
+
+    if delivery == "hello":
+        wire.take_up()  # the frame is lost with its link: the next hello carries the entry
+        await wire.connect()
+    else:
+        await wire.pump()
+
+    # a new hello also finds the live record beside the verdict, which is a cause of its own
+    assert ("run-1", "history_conflict") in wire.rows("SELECT run_id, cause FROM holds")
+    assert wire.rows("SELECT run_id FROM verdicts") == [("run-1",)]

@@ -18,6 +18,11 @@ buffered until an event ack covers it, which alone moves the watermark. One whos
 and is not yet covered is asked after with a position query each interval [``event_ack_recovery``];
 one whose frame was refused is not asked after and is sent again only on a later link.
 
+A position, of an event ack or a welcome, for a run and epoch the worker has no record of, or past the
+last event it buffered for them, is refused [``ack_range_check``]: nothing moves and nothing is
+trimmed. The refusal is logged as evidence and sent behind the frames already queued
+[``ack_refusal_reported``], and the link goes on.
+
 A frame that does not decode, comes before the welcome, is not for this installation or cannot be
 recorded is `Unacceptable`: it changes no record and ends the link. So does a number that arrives
 again with other bytes.
@@ -93,6 +98,7 @@ class Session:
         self._sent: dict[tuple[str, int], int] = {}  # the last seq sent on this link
         self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
+        self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
         self._publishing = asyncio.Lock()
         self._timer: Timer | None = None
         self._again: set[asyncio.Task[None]] = set()
@@ -244,6 +250,7 @@ class Session:
             await self._committed(one["run"], one["epoch"], one["position"], frame["generation"])
         self._catalogue = catalogue
         self._link = (frame.link, frame.attempt)
+        await self._report_refused()
         await self.publish()
 
     async def _numbered(self, frame: frames.Frame, message: str) -> None:
@@ -276,10 +283,15 @@ class Session:
 
     async def _event_acked(self, frame: frames.Frame) -> None:
         await self._committed(frame["run"], frame["epoch"], frame["position"], frame["generation"])
+        await self._report_refused()
         self._arm()
 
     async def _committed(self, run: str, epoch: int, position: int, generation: int) -> None:
-        """A position the controller says it committed: the watermark moves to it, never down."""
+        """A position the controller says it committed: the watermark moves to it, never down. One
+        that cannot be of this worker's history is refused."""
+        if seam.enabled("ack_range_check") and (case := self._out_of_range(run, epoch, position)) is not None:
+            await self._refuse_position(run, epoch, position, generation, case)
+            return
         if position > 0:
             await self.store.move_watermark(run, epoch, position, generation)
         waiting = {seq for seq in self._uncovered.get((run, epoch), ()) if seq > position}
@@ -287,6 +299,31 @@ class Session:
             self._uncovered[run, epoch] = waiting
         else:
             self._uncovered.pop((run, epoch), None)
+
+    def _out_of_range(self, run: str, epoch: int, position: int) -> str | None:
+        """Why `position` cannot be a committed one of this worker's (run, epoch), ``None`` when it
+        can: it has a record of them, and it produced an event that far."""
+        if not any((one["run"], one["epoch"]) == (run, epoch) for one in self.store.assignments()):
+            return "not_held"
+        buffered = self.store.buffer(run, epoch)  # never trimmed of its last record
+        if position > (buffered[-1]["seq"] if buffered else 0):
+            return "above_produced"
+        return None
+
+    async def _refuse_position(self, run: str, epoch: int, position: int, generation: int, case: str) -> None:
+        await self.store.see_generation(generation)
+        if not seam.enabled("ack_refusal_reported"):
+            return
+        kind = manifest.ACK_REFUSAL_KIND
+        body = {"run": run, "epoch": epoch, "position": position, "case": case}
+        # the same position may be given again, by every position query or welcome: one entry for it
+        logged = [one["id"] for one in self.store.evidence() if one["kind"] == kind and one["body"] == body]
+        found = logged[0] if logged else await self.store.log_evidence(kind, body)
+        self._refused.append({"id": found, "kind": kind, "body": body})
+
+    async def _report_refused(self) -> None:
+        while self._refused:
+            await self.report(self._refused.pop(0))
 
     async def _assigned(self, frame: frames.Frame) -> None:
         if (frame["node"], frame["installation"]) != (self.node, self.identity):

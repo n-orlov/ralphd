@@ -121,6 +121,10 @@ _OBSERVATION: dict[str, Field] = {"run": STR, "lock": LOCK}
 # assignment and the case the worker met
 HISTORY_KIND = "history_unavailable"
 _HISTORY: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR, "case": STR}
+# the evidence kind of a position the worker refused (P.10): its body names the run, the epoch, the
+# position it was given and why it could not be one of the worker's
+ACK_REFUSAL_KIND = "ack_refusal"
+_ACK_REFUSAL: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT, "case": STR}
 _WATERMARK: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT}
 
 
@@ -148,6 +152,11 @@ def decode_history(body: Any) -> dict[str, Any]:
     return object_of(_HISTORY).check(body)
 
 
+def decode_ack_refusal(body: Any) -> dict[str, Any]:
+    """The body of an `ACK_REFUSAL_KIND` evidence entry, a manifest's or an `evidence` frame's."""
+    return object_of(_ACK_REFUSAL).check(body)
+
+
 def _evidence(value: Any) -> dict[str, Any]:
     logged = object_of(_EVIDENCE).check(value)
     if logged["kind"] == OBSERVATION_KIND:
@@ -157,6 +166,8 @@ def _evidence(value: Any) -> dict[str, Any]:
         logged = {**logged, "body": body}
     elif logged["kind"] == HISTORY_KIND:
         logged = {**logged, "body": decode_history(logged["body"])}
+    elif logged["kind"] == ACK_REFUSAL_KIND:
+        logged = {**logged, "body": decode_ack_refusal(logged["body"])}
     return logged
 
 
