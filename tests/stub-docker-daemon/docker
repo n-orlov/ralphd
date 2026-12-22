@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""The recording stub `docker` (tests/stub-docker/docker) with the daemon's missing-container answer.
+
+The stub exits 1 with nothing on stderr when `docker inspect` asks about a name it holds no
+container by. A real daemon says why: `Error response from daemon: No such object: <name>`. Since
+v0.43 E.2 that answer is the only evidence of absence the CLI accepts (a failed inspect without it
+is a container in an unknown state), so this wrapper runs the stub for `inspect` and, when the stub
+failed silently, writes the daemon's line for the name asked about. Every other command, and every
+inspect the stub answered or explained itself, goes through unchanged. The stub's bytes stay pinned
+(tests/component/engine/test_stub_shims.py).
+"""
+import os
+import subprocess
+import sys
+
+STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stub-docker", "docker")
+
+argv = sys.argv[1:]
+if argv[:1] != ["inspect"]:
+    os.execv(STUB, [STUB, *argv])
+res = subprocess.run([STUB, *argv], capture_output=True, text=True)
+sys.stdout.write(res.stdout)
+err = res.stderr
+if res.returncode != 0 and not err.strip() and len(argv) > 1:
+    err = f"Error response from daemon: No such object: {argv[-1]}\n"
+sys.stderr.write(err)
+sys.exit(res.returncode)

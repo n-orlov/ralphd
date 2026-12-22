@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import state
 from tests.conftest import supervisor_factory
 
@@ -398,3 +400,192 @@ def test_a_replacement_of_a_later_pass_resolves_through_history_to_the_root(
         assert "pass-2 probe: 0b01 still lexes" in prompt
     assert ("- **successCriteria**: binary literals starting 0b reject"
             in worker)
+
+
+# -- v0.43 A.4: an amend ruling over a root cure's `cured_when` ---------------
+
+RULED = "every numeric literal token rejects a leading zero in decimal only"
+HISTORICAL = "(HISTORICAL, no longer the rule"
+
+
+@pytest.fixture
+def config_dir(tmp_path, monkeypatch):
+    from ralphd.engine import loop as loop_mod
+    cfg = Path(tmp_path) / "config"
+    cfg.mkdir()
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cfg)
+    return cfg
+
+
+def _ruling(config_dir, text, *, waive=False, task="cure-01-01", approach=1):
+    return state.write_amendment(config_dir, task, text, waive=waive,
+                                 approach=approach)
+
+
+def _root(sup) -> dict:
+    return next(t for t in sup.run.read_tasks()["tasks"]
+                if t["id"] == "cure-01-01")
+
+
+def test_prompts_for_an_amended_root_cure_present_the_original_as_historical(
+        tmp_path, config_dir):
+    name = _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path)
+
+    for prompt in _built(sup, _root(sup)):
+        assert HISTORICAL in prompt and name in prompt
+        original = prompt.index(f"{HISTORICAL}")
+        assert ROOT_CURED_WHEN in prompt[original:original + 400]
+        rule = prompt.index("the rule now")
+        assert RULED in prompt[rule:rule + 200]
+
+
+def test_prompts_for_a_waived_root_cure_present_the_original_and_no_rule(
+        tmp_path, config_dir):
+    name = _ruling(config_dir, "not an obligation after all", waive=True)
+    sup = _cure_run(tmp_path)
+
+    for prompt in _built(sup, _root(sup)):
+        assert HISTORICAL in prompt and name in prompt
+        assert ROOT_CURED_WHEN in prompt
+        rule = prompt.index("the rule now")
+        assert "none -- the operator waived" in prompt[rule:rule + 120]
+        assert "not an obligation after all" not in prompt
+
+
+def test_prompts_for_a_replacement_of_an_amended_cure_present_the_ruling_as_the_rule(
+        tmp_path, config_dir):
+    _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    replacement = next(t for t in sup.run.read_tasks()["tasks"]
+                       if t["id"] == "002")
+
+    for prompt in _built(sup, replacement):
+        assert HISTORICAL in prompt and "`cure-01-01`" in prompt
+        assert "the rule now" in prompt and RULED in prompt
+        # the lineage no longer offers the original as the root's rule
+        assert f"- **root `cured_when`**: {ROOT_CURED_WHEN}" not in prompt
+
+
+def test_prompts_for_a_cure_with_no_ruling_have_no_historical_marker(
+        tmp_path, config_dir):
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    replacement = next(t for t in sup.run.read_tasks()["tasks"]
+                       if t["id"] == "002")
+
+    for task in (_root(sup), replacement):
+        for prompt in _built(sup, task):
+            assert "HISTORICAL" not in prompt
+            assert "the rule now" not in prompt
+    worker, _ = _built(sup, replacement)
+    assert f"- **root `cured_when`**: {ROOT_CURED_WHEN}" in worker
+
+
+def _cure_section(prompt: str) -> str:
+    """The cure section of a built worker or verify prompt: from its heading
+    to the next second-level heading."""
+    for heading in (SECTION_HEADING, VERIFY_HEADING):
+        if heading in prompt:
+            start = prompt.index(heading)
+            end = prompt.find("\n## ", start + len(heading))
+            return prompt[start:end if end != -1 else len(prompt)]
+    raise AssertionError("no cure section in the prompt")
+
+
+# Every directive that tells a worker or verifier to test, generalise,
+# petition or reject on the rule `cured_when` states.
+RULE_DIRECTIVES = (
+    "Fix the CAUSE `cured_when` names",
+    "at least two cases of the SAME rule",
+    "If satisfying `cured_when` as written",
+    "a case `cured_when` rejects",
+    "try at least one case of the SAME rule",
+    "from the rule `cured_when` states",
+    "If that case still fails",
+)
+WAIVED_WORKER = "do NOT write cases of the historical `cured_when`"
+WAIVED_VERIFY = "do NOT construct or run cases of the historical text"
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_a_waived_cures_prompts_never_ask_for_the_waived_text_to_be_tested(
+        tmp_path, config_dir, which):
+    """The waiver leaves no rule: neither the worker nor the verify prompt
+    may then tell the hat to generalise, test, petition or reject on the
+    historical `cured_when` -- only the 'none' rule and the instruction not
+    to test it."""
+    _ruling(config_dir, "not an obligation after all", waive=True)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for section in (worker, verify):
+        assert "the rule now**: none" in section
+        for directive in RULE_DIRECTIVES:
+            assert directive not in section, (directive, section)
+        assert "Fix the CAUSE" not in section
+    assert WAIVED_WORKER in worker and "do NOT petition it" in worker
+    assert WAIVED_VERIFY in verify and "do NOT reject on it" in verify
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_an_amended_cures_directives_name_the_rulings_rule(
+        tmp_path, config_dir, which):
+    _ruling(config_dir, RULED)
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for section in (worker, verify):
+        assert RULED in section
+        # no directive holds the work to the historical text any more
+        for directive in RULE_DIRECTIVES:
+            if "`cured_when`" in directive:
+                assert directive not in section, (directive, section)
+    assert "Fix the CAUSE the ruling's rule names" in worker
+    assert "at least two cases of the SAME rule" in worker
+    assert "If satisfying the ruling's rule (not the historical" in worker
+    assert "a case the ruling's rule rejects" in worker
+    assert ("construct it yourself from the rule the operator ruling states "
+            "(not the historical `cured_when`)") in verify
+    assert verify.rstrip().endswith("reject.")
+    assert WAIVED_WORKER not in worker and WAIVED_VERIFY not in verify
+
+
+@pytest.mark.parametrize("which", ["root", "replacement"])
+def test_an_unruled_cures_directives_still_name_cured_when(tmp_path, which):
+    sup = _cure_run(tmp_path, [_resolver_replacement()])
+    task = (_root(sup) if which == "root" else
+            next(t for t in sup.run.read_tasks()["tasks"] if t["id"] == "002"))
+
+    worker, verify = (_cure_section(p) for p in _built(sup, task))
+
+    for directive in RULE_DIRECTIVES[:4]:
+        assert directive in worker, directive
+    for directive in RULE_DIRECTIVES[4:]:
+        assert directive in verify, directive
+    assert WAIVED_WORKER not in worker and WAIVED_VERIFY not in verify
+
+
+def test_prompts_for_a_replacement_of_an_amended_reopened_cure_name_its_own_original(
+        tmp_path, config_dir):
+    """A ruling on the current pass's reopened cure `cure-02-01` makes ITS
+    `cured_when` the historical text, never the pass-1 root's: the cure a
+    replacement supersedes is the one whose clause it is held to."""
+    name = _ruling(config_dir, RULED, task="cure-02-01")
+    sup, hop2 = _two_pass_run(tmp_path)
+
+    for prompt in _built(sup, hop2):
+        assert name in prompt
+        historical = prompt.index(HISTORICAL)
+        line = prompt[prompt.rindex("\n", 0, historical):
+                      prompt.index("\n", historical)]
+        assert "cure `cure-02-01`" in line
+        assert "pass-2 cured_when of the reopened finding" in line
+        assert ROOT_CURED_WHEN not in line
+        rule = prompt.index("the rule now")
+        assert RULED in prompt[rule:rule + 200]

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import bisect
 import contextlib
 import dataclasses
 import functools
@@ -51,7 +52,6 @@ from ..engine.config import (
     DEFAULT_HARNESS,
     DEFAULT_PRICE_STRATEGY,
     DEFAULT_SUBSCRIPTION_PAYER,
-    HARNESS_FORCED_BASIS,
     HARNESS_REFUSED_BASES,
     HOST_BILLING_PAYER,
     HARNESSES,
@@ -59,14 +59,19 @@ from ..engine.config import (
     MUTATING_METHODS,
     PRICE_STRATEGIES,
     JobConfig,
+    endpoint_basis,
+    forced_basis,
 )
 from ..engine import findings
 from ..engine import petitions
 from ..engine import dead_end as dead_end_mod
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
-from ..engine.llm import UnroutableHatModel, _tier_leaf_ref, check_hat_routes
-from ..engine.redact import is_secret_name, scrub_text
+from ..engine import providers as providers_mod
+from ..engine.llm import (UnroutableHatModel, _tier_leaf_ref, check_declared_settings,
+                          check_hat_routes, check_ref_route)
+from ..engine.redact import (MIN_SECRET_LEN, is_secret_name, job_yaml_secrets,
+                             scrub_text, scrub_text_spans)
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
@@ -609,7 +614,8 @@ def out(args, obj, human: str | None = None):
         print(human if human is not None else json.dumps(obj, indent=2))
 
 
-def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+def sh(cmd: list[str], *, keep_line_ends: bool = False,
+       **kw) -> subprocess.CompletedProcess:
     """THE one call site for a docker-or-any-other-external-binary invocation
     in this file (steer 013 section 2, #183): a bare `subprocess.run` used to
     let `FileNotFoundError` escape straight past this wrapper whenever `cmd[0]`
@@ -630,13 +636,58 @@ def sh(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     A caller that could not run the command at all is handed the same shape
     of failure it already knows how to read, and `_container_liveness`'s own
     `except FileNotFoundError` (task 080) is now unreachable dead code --
-    removed there, not left as a second copy of this same catch."""
+    removed there, not left as a second copy of this same catch.
+
+    E.2: output is captured as bytes and decoded by `_decode_output` (UTF-8,
+    invalid bytes replaced), so a client answering with bytes that are not
+    UTF-8 hands its caller a malformed answer to decline, not a traceback.
+
+    `keep_line_ends=True` leaves each stream's CR and CRLF line ends as the
+    child wrote them (E.2): `_dead_container_facts` joins a container's two
+    log streams before it normalises them, because a CRLF split across the
+    two (CR ending stdout, LF opening stderr) is ONE line break of the log,
+    and translating each stream on its own reads it as two."""
+    if isinstance(kw.get("input"), str):
+        kw["input"] = kw["input"].encode("utf-8")
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, **kw)
+        res = subprocess.run(cmd, capture_output=True, **kw)
     except FileNotFoundError:
         return subprocess.CompletedProcess(
             cmd, 127, stdout="",
             stderr=f"{cmd[0]}: command not found")
+    return decoded_process(res, keep_line_ends=keep_line_ends)
+
+
+def _decode_output(data, *, keep_line_ends: bool = False) -> str:
+    """A child's captured output as text (E.2): UTF-8, with every byte that
+    is not valid UTF-8 replaced by U+FFFD rather than raised on, and line ends
+    translated exactly as `text=True` translates them. A docker client (or a
+    daemon behind it) that answers with bytes that are not UTF-8 is a
+    malformed answer, which every reader of `sh()` already knows how to
+    decline -- `_container_liveness` reads it as unknown -- never a
+    `UnicodeDecodeError` traceback out of `status` or `rm`. With
+    `keep_line_ends`, the line ends are left untranslated (see `sh`)."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    text = data.decode("utf-8", errors="replace")
+    return text if keep_line_ends else _lf_line_ends(text)
+
+
+def _lf_line_ends(text: str) -> str:
+    """`text` with CRLF and bare CR line ends translated to LF, as `text=True`
+    translates them."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def decoded_process(res: subprocess.CompletedProcess, *,
+                    keep_line_ends: bool = False) -> subprocess.CompletedProcess:
+    """`res` with its stdout and stderr decoded by `_decode_output`."""
+    return subprocess.CompletedProcess(
+        res.args, res.returncode,
+        _decode_output(res.stdout, keep_line_ends=keep_line_ends),
+        _decode_output(res.stderr, keep_line_ends=keep_line_ends))
 
 
 def docker_sock() -> str:
@@ -704,7 +755,10 @@ def _llm_wiring_path(cdir: Path) -> Path:
 def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
                       mounts: list[str], headers: dict[str, str] | None = None,
                       header_ref_names: set[str] | None = None,
-                      builtin_providers: list[str] | None = None) -> None:
+                      builtin_providers: list[str] | None = None,
+                      provider_decls: dict | None = None,
+                      model_settings: dict | None = None,
+                      anthropic_compatible: dict | None = None) -> None:
     """Persist the *resolved* env vars + extra mounts contributed by
     `--llm` wiring at `start` time (task 058, operator steering 018), and
     the resolved `--llm-header` pairs (task 045, #177), so `ralphctl
@@ -736,9 +790,25 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
     `builtin_providers` is the profile's `builtin_providers:` list, stored
     as `builtinProviders`; the engine's route check reads it. A profile
     that declares only that list still writes the file.
+
+    `provider_decls` (E.3) is the profile's per-provider declarations
+    (`wire`, `baseUrlEnv`, `tokenEnv` -- names, never values), stored as
+    `providers`; the engine, the runners and `llm test` route by it, and
+    `resume` (with or without `--llm-header`) reads it back unchanged.
+
+    `model_settings` (E.5) is the profile's `models.<ref>.effort_map` entries
+    (`{ref: {"effortMap": {...}}}`), stored as `models` and read back by the
+    runners; values are provider effort strings, never secrets.
+
+    `anthropic_compatible` (E.6) is the profile's opt-in block for claude-code
+    hats (`baseUrlEnv`, `tokenEnv`, `billing`, `models`: names and a billing
+    basis, never a value), stored as `anthropicCompatible`; the runner, the
+    route check and `resume` read it back unchanged.
     """
     path = _llm_wiring_path(cdir)
-    if not env and not mounts and not headers and not builtin_providers:
+    if (not env and not mounts and not headers and not builtin_providers
+            and not provider_decls and not model_settings
+            and not anthropic_compatible):
         # nothing --llm-wiring-specific to remember (e.g. `--llm none`, or
         # a profile/host env that set nothing) -- leave no file rather
         # than writing an empty one.
@@ -751,6 +821,13 @@ def _write_llm_wiring(cdir: Path, mode: str, env: dict[str, str],
         doc["headerRefNames"] = sorted(n for n in (header_ref_names or ()) if n in headers)
     if builtin_providers:
         doc["builtinProviders"] = list(builtin_providers)
+    if provider_decls:
+        doc["providers"] = json.loads(json.dumps(provider_decls))
+    if model_settings:
+        doc["models"] = json.loads(json.dumps(model_settings))
+    if anthropic_compatible:
+        doc[providers_mod.ANTHROPIC_COMPATIBLE_KEY] = json.loads(
+            json.dumps(anthropic_compatible))
     path.write_text(json.dumps(doc, indent=2))
     os.chmod(path, 0o600)
 
@@ -771,7 +848,11 @@ def _read_llm_wiring(cdir: Path) -> dict:
     return {"mode": doc.get("mode") or "host", "env": doc.get("env") or {},
             "mounts": doc.get("mounts") or [], "headers": headers,
             "headerRefNames": set(headers if recorded is None else recorded),
-            "builtinProviders": list(doc.get("builtinProviders") or [])}
+            "builtinProviders": list(doc.get("builtinProviders") or []),
+            "providers": providers_mod.clean_declarations(doc.get("providers")),
+            "models": providers_mod.clean_model_settings(doc.get("models")),
+            "anthropicCompatible": providers_mod.clean_anthropic_compatible(
+                doc.get(providers_mod.ANTHROPIC_COMPATIBLE_KEY))}
 
 
 def _extra_env_wiring_path(cdir: Path) -> Path:
@@ -2365,7 +2446,19 @@ def _job_billing(args, llm_profile, registry_billing: dict) -> dict | None:
         base, profile, harness = registry_billing, "host", DEFAULT_HARNESS
     payer = flag_payer.strip() if flag_payer else base["payer"]
     basis = flag_basis or base["basis"]
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    # E.6: decided per model -- a claude-code job whose default model the
+    # profile's `anthropic_compatible` block maps bills the block's basis.
+    block = (llm_profile or {}).get("anthropic_compatible") or {}
+    job_model = args.model or ((llm_profile or {}).get("model"))
+    endpoint = endpoint_basis(block, harness, job_model)
+    if flag_basis is None:
+        # `--model` may move the default on or off the endpoint's models.
+        basis = endpoint or forced_basis(harness, job_model, block) or basis
+    if endpoint and basis != endpoint:
+        die(2, f"--billing-basis {basis!r} contradicts the model {job_model!r}, "
+               f"which runs on the Anthropic-compatible endpoint and bills "
+               f"{endpoint!r}")
+    forced = forced_basis(harness, job_model, block)
     if forced and basis != forced:
         die(2, f"--billing-basis {basis!r} contradicts harness {harness!r}, "
                f"which always bills {forced!r}")
@@ -2697,6 +2790,14 @@ def cmd_start(args):
         # flag is absent, so the engine's own `JobConfig.mid_plan_review`
         # default (False) applies.
         "mid_plan_review": args.mid_plan_review,
+        # PRD v0.43 A.8: forwarded like `mid_plan_review` -- omitted from
+        # job.yaml when the flag is absent, so the engine's own
+        # `JobConfig.confirm_last_cure_pass` default (False) applies.
+        "confirm_last_cure_pass": args.confirm_last_cure_pass,
+        # PRD v0.43 A.3: forwarded like `on_complete_cmd` -- omitted from
+        # job.yaml when the flag is absent, so the engine's own
+        # `JobConfig.pre_review_gate_cmd` default (unset) applies.
+        "pre_review_gate_cmd": args.pre_review_gate,
         # Task 014 (PRD requirement A.1, #224): resolved by the
         # `_TEMPLATE_SCALAR_FIELDS` loop above (explicit flag > template's
         # own key > hard default `True`), so this is never `None` by the
@@ -2910,7 +3011,10 @@ def cmd_start(args):
             os.chmod(dest / "models.json", 0o600)
         _write_llm_wiring(cdir, args.llm, llm_profile["env"], llm_profile["mounts"],
                           wiring_headers, wiring_header_ref_names,
-                          llm_profile["builtin_providers"])
+                          llm_profile["builtin_providers"],
+                          llm_profile.get("provider_decls"),
+                          llm_profile.get("model_settings"),
+                          llm_profile.get("anthropic_compatible"))
     else:
         _write_llm_wiring(cdir, "none", {}, [])
     # Resolved `name=value` pairs from --forward-env/--llm-env/--env, in
@@ -3420,7 +3524,27 @@ CONTAINER_LIVENESS_STATES = (CONTAINER_ABSENT, CONTAINER_RUNNING,
 CONTAINER_LIVENESS_UNKNOWN = "unknown"
 
 
-def _container_liveness(name: str) -> str:
+# E.2: what `docker inspect` prints on stderr, with a non-zero exit, when the
+# daemon answered and has no container by that name ("Error response from
+# daemon: No such object: x", "Error: no such object: x" from current
+# clients, or "No such container: x" from older ones). Matched, without
+# regard to case, against the WHOLE stderr and only for the name that was
+# asked about: a refusal that merely quotes the phrase (an authorization
+# plugin echoing the request, a proxy error page) is not Docker saying the
+# container is missing.
+_MISSING_CONTAINER_TEMPLATE = (
+    r"(?:Error(?: response from daemon)?: )?No such (?:object|container): {name}")
+
+
+def _is_missing_container_answer(stderr: str, name: str) -> bool:
+    """True only when `stderr` is, in full, Docker's missing-container
+    answer for `name` (E.2)."""
+    pattern = _MISSING_CONTAINER_TEMPLATE.format(name=re.escape(name))
+    return re.fullmatch(pattern, (stderr or "").strip(),
+                        re.IGNORECASE) is not None
+
+
+def _container_liveness(name: str, *, strict: bool = False) -> str:
     """THE liveness question, in its three-valued form (task 021, #31): one
     of `CONTAINER_ABSENT` / `CONTAINER_RUNNING` / `CONTAINER_EXITED`.
 
@@ -3454,13 +3578,31 @@ def _container_liveness(name: str) -> str:
     at all means nobody looked, which is `CONTAINER_LIVENESS_UNKNOWN`. The
     two are distinguished by asking `shutil.which(DOCKER)` -- only on the
     failure path, so the ordinary docker-present reading still costs exactly
-    one docker call and no `PATH` walk."""
+    one docker call and no `PATH` walk.
+
+    E.2: `strict=True` is the reading `ralphctl rm` and the startup-failure
+    report of `status` take before deleting or declaring anything: ABSENT
+    needs Docker's explicit missing-container response for this name as the
+    whole of stderr (`_is_missing_container_answer`), and any other failed
+    or malformed inspect is UNKNOWN. `_dangling_run_entry` takes it too, so
+    `status`, `repair` and `doctor` never call a container gone on a refusal.
+    The default keeps the older readings above for the other viewers."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
     if res.returncode != 0:
-        return (CONTAINER_ABSENT if shutil.which(DOCKER)
+        if not shutil.which(DOCKER):
+            return CONTAINER_LIVENESS_UNKNOWN
+        if not strict:
+            return CONTAINER_ABSENT
+        # E.2: Docker's own missing-container answer is the only evidence of
+        # absence; an unreachable daemon, a permission refusal or any other
+        # failed inspect says nothing about the container.
+        return (CONTAINER_ABSENT
+                if _is_missing_container_answer(res.stderr, name)
                 else CONTAINER_LIVENESS_UNKNOWN)
-    return (CONTAINER_RUNNING if res.stdout.strip() == "true"
-            else CONTAINER_EXITED)
+    answer = res.stdout.strip()
+    if strict and answer not in ("true", "false"):
+        return CONTAINER_LIVENESS_UNKNOWN  # a malformed response decides nothing
+    return CONTAINER_RUNNING if answer == "true" else CONTAINER_EXITED
 
 
 # How many trailing log lines `start` shows for a container that died before
@@ -3490,10 +3632,41 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
         return
     if _container_liveness(container) != CONTAINER_EXITED:
         return
+    exit_code, tail_lines = _dead_container_facts(
+        container, _DEAD_CONTAINER_LOG_LINES)
+    print(f"ralphctl: container exited with code {exit_code} before "
+          "binding the control API", file=sys.stderr)
+    if tail_lines:
+        print("ralphctl: container log tail:", file=sys.stderr)
+        for line in tail_lines:
+            print(f"  {line}", file=sys.stderr)
+
+
+def _dead_container_facts(container: str, n_lines: int,
+                          scrub=None) -> tuple[str, list[str]]:
+    """The exit code (a string, `unknown` when docker would not say) and the
+    last `n_lines` merged log lines of an exited container. The one reader
+    behind `start`'s die-before-bind report and `status`'s startup-failure
+    record (E.2), so the two cannot disagree on what a dead container said.
+
+    `scrub`, when given, maps one reading of the log to the spans of it that
+    it masks (`_scrub_merged_streams`), and is applied to the WHOLE log -- all of it, as docker
+    keeps it, not docker's own `--tail` selection -- before it is
+    split into lines or trimmed to `n_lines` (E.2): a secret value that spans
+    a line break -- a multiline credential -- is only recognisable in the
+    unsplit text, and scrubbing line by line would leave every one of its
+    lines readable."""
     res = sh([DOCKER, "inspect", "--format", "{{.State.ExitCode}}", container])
     exit_code = res.stdout.strip() if res.returncode == 0 else "unknown"
-    logs = sh([DOCKER, "logs", "--tail", str(_DEAD_CONTAINER_LOG_LINES),
-               container])
+    # With `scrub`, docker is asked for the WHOLE log, never `--tail`: docker
+    # would select the last lines before anything here could redact them, and
+    # a cut through a multiline secret leaves fragments no whole-value match
+    # can find (E.2). The last `n_lines` are selected below, after the scrub.
+    # It is also read with its line ends as docker returned them: they are
+    # normalised once, on the joined streams (`_scrub_merged_streams`).
+    logs = (sh([DOCKER, "logs", container], keep_line_ends=True)
+            if scrub is not None
+            else sh([DOCKER, "logs", "--tail", str(n_lines), container]))
     # `docker logs` replays the container's OWN two streams onto the matching
     # two streams of its own process: a fatal message the engine wrote to
     # STDERR -- which is where a dying process writes, and the commonest
@@ -3507,17 +3680,153 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
     # Only when the call itself succeeded: a failed `docker logs` (no such
     # container) and `sh()`'s own 127 fallback both put THEIR error text on
     # stderr, which is not container output and must not be shown as such.
+    #
+    # With `scrub`, nothing trims a stream's edges before the scrub has seen
+    # the text docker returned (E.2): see `_scrub_merged_streams`.
     tail_lines: list[str] = []
     if logs.returncode == 0:
-        for stream in (logs.stdout, logs.stderr):
-            tail_lines += (stream or "").strip().splitlines()
-    tail_lines = tail_lines[-_DEAD_CONTAINER_LOG_LINES:]
-    print(f"ralphctl: container exited with code {exit_code} before "
-          "binding the control API", file=sys.stderr)
-    if tail_lines:
-        print("ralphctl: container log tail:", file=sys.stderr)
-        for line in tail_lines:
-            print(f"  {line}", file=sys.stderr)
+        streams = [(stream or "") for stream in (logs.stdout, logs.stderr)]
+        if scrub is not None:
+            merged = _scrub_merged_streams(*streams, scrub=scrub)
+        else:
+            merged = "\n".join(text for text in (stream.strip() for stream in streams)
+                               if text)
+        tail_lines = merged.splitlines()
+    return exit_code, tail_lines[-n_lines:]
+
+
+def _scrub_merged_streams(out: str, err: str, *, scrub) -> str:
+    """A dead container's stdout then stderr as one scrubbed text (E.2).
+
+    Line ends are normalised to LF -- lossless for the `splitlines()` that
+    follows -- so a value written with CRLF or bare CR matches its LF
+    spelling, and each join is normalised as ONE text, never per stream: a CR
+    ending one stream and an LF opening the other are one CRLF line break of
+    the join that puts them side by side -- stdout then stderr, or stderr then
+    stdout (a value's own CRLF the stream boundary cut in two) -- and
+    normalising each stream apart would read two line breaks where the value
+    has one. (That two-break reading is scrubbed as well.)
+    So `out` and `err` arrive with their line ends untranslated (`sh`'s
+    `keep_line_ends`). Nothing trims an edge before the scrub has seen the
+    text docker returned: a credential can open stderr (where a die-before-bind
+    writes) or run from the end of stdout into the start of stderr, and its
+    leading or trailing whitespace is part of the value.
+
+    Which join of the two streams a credential was written across is not
+    knowable, so there is no join to choose: EVERY reading is scrubbed on the
+    original text -- each stream alone, stdout then stderr as docker returned
+    them, the same with a line break between them (when stdout does not end on
+    one), and both of those with the streams the other way round (a value a
+    process began on stderr and finished on stdout) -- and what each reading
+    masked is carried back as SOURCE SPANS: the exact stretches of the original
+    stdout and stderr text, mapped through the reading's own offsets, never the
+    whole line of the reading that held them. `scrub(text)` is given a reading
+    and returns the spans of THAT text it masked, `(start, end, marker)`, as
+    the redactor itself reports them (`redact.mask_values_spans`): where each
+    mask stood is read off the masking, never worked out afterwards by
+    comparing the masked text with the original, which cannot tell where a
+    value stood when the text the scrub kept occurs again beside it. The spans of
+    all the readings are united on the one text that is displayed, stdout and
+    stderr one line apart: a displayed line is hidden when any span of any
+    reading touches it, and is shown whole otherwise -- so a line that only
+    SITS BESIDE a credential in one reading (stdout's last line, with no final
+    line break, running on into the credential that opens stderr) is not
+    hidden with it. Each run of hidden lines is replaced by one marker line
+    naming what masked it."""
+    raw = {"out": out, "err": err}
+    norm = {name: _lf_line_ends(text) for name, text in raw.items()}
+    # A CR ending one stream and an LF opening the next one in a join are ONE
+    # line break of that join, whichever stream comes first: each join is
+    # normalised as one text, never as two (`split`).
+    def split(first: str, second: str) -> bool:
+        return raw[first].endswith("\r") and raw[second].startswith("\n")
+    out_n, err_n = norm["out"], norm["err"]
+    crlf = split("out", "err")
+    err_shown = err_n[1:] if crlf else err_n    # the LF of the CRLF stdout's CR opened
+    sep = "\n" if (out_n and err_shown and not out_n.endswith("\n")) else ""
+    base = out_n + sep + err_shown
+    err_at = len(out_n) + len(sep)
+    # Where each stretch of a stream's normalised text sits in `base`:
+    # (start, end, base offset of start). An LF opening stderr that closes
+    # stdout's CR is the line break stdout's CR already is in `base`.
+    maps = {"out": [(0, len(out_n), 0)],
+            "err": ([(0, 1, len(out_n) - 1), (1, len(err_n), err_at)] if crlf
+                    else [(0, len(err_n), err_at)])}
+
+    def joined(first: str, second: str, rsep: str, drop: int):
+        head, tail = norm[first], norm[second][drop:]
+        pieces = list(maps[first])
+        shift = len(head) + len(rsep) - drop
+        for ts, te, off in maps[second]:
+            lo = max(ts, drop)
+            if lo < te:
+                pieces.append((lo + shift, te + shift, off + lo - ts))
+        return head + rsep + tail, pieces
+
+    # Each reading: its text, and where each stretch of it sits in `base`.
+    readings: list[tuple[str, list[tuple[int, int, int]]]] = [
+        (out_n, maps["out"]),
+        (err_n, maps["err"]),
+    ]
+    if out and err:
+        for first, second in (("out", "err"), ("err", "out")):
+            cut = split(first, second)
+            # the two streams as one raw text, normalised as one text
+            readings.append(joined(first, second, "", 1 if cut else 0))
+            if cut:     # ... and normalised apart (a CR, then an LF, two breaks)
+                readings.append(joined(first, second, "", 0))
+            if not norm[first].endswith("\n"):
+                readings.append(joined(first, second, "\n", 0))
+    # Two readings can hold the SAME text at different source locations --
+    # stdout and stderr identical, so each join order reads alike -- and each
+    # one's spans map back to different stretches of the streams: every
+    # reading is projected, and only the scrub of a text already seen is
+    # reused, never its mapping.
+    spans_of: dict[str, list[tuple[int, int, str]]] = {}
+    lines = base.splitlines(keepends=True)
+    starts: list[int] = []
+    at = 0
+    for line in lines:
+        starts.append(at)
+        at += len(line)
+    # The union: every displayed line any reading's masked span touches, with
+    # the markers those spans were replaced by.
+    hidden: dict[int, list[str]] = {}
+    for text, pieces in readings:
+        if not text:
+            continue
+        if text not in spans_of:
+            spans_of[text] = scrub(text)
+        for start, end, marker in spans_of[text]:
+            marks = [marker]
+            for ts, te, off in pieces:
+                lo, hi = max(start, ts), min(end, te)
+                if lo < hi:
+                    a, b = lo - ts + off, hi - ts + off
+                    # the lines [a, b) overlaps: from the one holding a to the
+                    # last one starting before b
+                    for i in range(bisect.bisect_right(starts, a) - 1,
+                                   bisect.bisect_left(starts, b)):
+                        hidden.setdefault(i, []).extend(marks)
+    result: list[str] = []
+    run: list[str] = []         # the markers of the run of hidden lines being passed
+    in_run = False
+    for i, line in enumerate(lines):
+        if i in hidden:
+            in_run = True
+            run.extend(hidden[i])
+            continue
+        if in_run:
+            result.append(" ".join(dict.fromkeys(run)) or "[REDACTED]")
+            run, in_run = [], False
+        result.append(line.rstrip("\r\n") if line.endswith(("\n", "\r")) else line)
+    if in_run:
+        result.append(" ".join(dict.fromkeys(run)) or "[REDACTED]")
+    while result and not result[0].strip():
+        result.pop(0)
+    while result and not result[-1].strip():
+        result.pop()
+    return "\n".join(result)
 
 
 def _container_running(name: str) -> bool | None:
@@ -3568,10 +3877,29 @@ _DANGLING_PHRASE = {
 }
 
 
+# E.2: an unknown container with a docker client installed is a daemon that
+# did not answer (unreachable, refusing, malformed), not a missing client.
+_DANGLING_UNANSWERED_PHRASE = {
+    "status": "has unknown liveness (docker did not answer the inspect)",
+    "state": "could not be checked (docker did not answer)",
+    "why": "docker did not answer the container inspect, so whether the "
+           "container is still running was never determined",
+}
+
+
+def _unknown_liveness_unanswered() -> bool:
+    """True when an unknown liveness came from a docker client that ran
+    (E.2's daemon refusal), False when no client resolves at all."""
+    return bool(shutil.which(DOCKER))
+
+
 def _dangling_phrase(entry: dict, key: str) -> str:
     """One wording for a `_dangling_run_entry` shape (task 021). Unknown
     liveness degrades to the absent wording -- the pre-#31 text -- rather
     than raising in a diagnostic path."""
+    if (entry.get("liveness") == CONTAINER_LIVENESS_UNKNOWN
+            and _unknown_liveness_unanswered()):
+        return _DANGLING_UNANSWERED_PHRASE[key]
     return _DANGLING_PHRASE.get(entry.get("liveness"),
                                 _DANGLING_PHRASE[CONTAINER_ABSENT])[key]
 
@@ -3811,7 +4139,8 @@ def cmd_resume(args):
         effective_ref_names = (wiring["headerRefNames"] - set(new_headers)) | new_ref_names
         _write_llm_wiring(cdir, wiring["mode"], wiring["env"], wiring["mounts"],
                           effective_headers, effective_ref_names,
-                          wiring["builtinProviders"])
+                          wiring["builtinProviders"], wiring["providers"],
+                          wiring["models"], wiring["anthropicCompatible"])
 
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read
@@ -4458,8 +4787,10 @@ def _format_container_gone_lines(run_id: str, status: dict, entry: dict,
                       f"           status.json records state {state!r}: this "
                       f"run may still be going"),
                 _ansi(tty, "1;33",
-                      f"           or may have died -- install a docker "
-                      f"client to tell which")]
+                      "           or may have died -- fix docker access to "
+                      "tell which" if _unknown_liveness_unanswered() else
+                      "           or may have died -- install a docker "
+                      "client to tell which")]
     return [_ansi(tty, "1;31",
                   f"container: {entry['container']} "
                   f"{_dangling_phrase(entry, 'status')} -- status.json still"),
@@ -4543,14 +4874,119 @@ _SIBLING_WARNING_STATES = (*TERMINAL_STATES, EXHAUSTED_STATE,
                            LEGACY_TIMED_OUT_STATE)
 
 
+# E.2: where `status` records what a container that died at startup said, the
+# first time it sees it, and how much of the log it keeps.
+STARTUP_FAILURE_FILE = "startup-failure.json"
+_STARTUP_LOG_LINES = 50
+
+
+def _startup_log_scrubber(run_id: str):
+    """The scrub `_startup_status` applies to a dead container's whole log
+    text (E.2): the run's own secret map (`job_yaml_secrets` over the run's
+    config dir) through the existing `scrub_text`, on the unsplit text so a
+    multiline value is matched across its line breaks.
+
+    The text it gets is LF-normalised, so each multiline value is also
+    registered in its LF spelling. Then, as a backstop, each line of a
+    multiline value (at least `MIN_SECRET_LEN` long) is masked on its own: the
+    log docker kept may itself begin inside such a value (its log rotation
+    drops the oldest part), or the container may have written it with other
+    line endings, and neither leaves the whole value to match. What it
+    returns for a text is the exact stretches of it those two maskings
+    replaced, from the redactor itself (`scrub_text_spans`). The log is
+    never cut by `docker logs --tail` first: `_dead_container_facts` asks for
+    all of it when it scrubs."""
+    secrets_map = job_yaml_secrets(config_root(run_id))
+    pieces: dict[str, str] = {}
+    for value, label in list(secrets_map.items()):
+        if "\n" in value or "\r" in value:
+            # The log text is LF-normalised before it is scrubbed
+            # (`_dead_container_facts`), so a CRLF value is matched by its LF form.
+            secrets_map.setdefault(
+                value.replace("\r\n", "\n").replace("\r", "\n"), label)
+            for piece in value.splitlines():
+                piece = piece.strip()
+                if len(piece) >= MIN_SECRET_LEN:
+                    pieces.setdefault(piece, f"[REDACTED:{label}]")
+
+    def scrub(text: str) -> list[tuple[int, int, str]]:
+        """The stretches of `text` the two scrubs mask, as exact offsets into it
+        (`scrub_text_spans`)."""
+        return scrub_text_spans(text, extra=secrets_map, then=pieces)[1]
+    return scrub
+
+
+def _startup_status(run_id: str) -> dict:
+    """The status document of a run dir that has no status.json (E.2),
+    decided from the job container's four states (`container_state`):
+
+    * exited -> `startup_failed` with the container's exit code and the last
+      `_STARTUP_LOG_LINES` log lines, scrubbed as one text (`_startup_log_scrubber`,
+      before the split, so a multiline secret is caught) with the run's own secret map
+      and recorded in `STARTUP_FAILURE_FILE` the first time they are seen --
+      later calls reuse the record and do not ask docker for logs again;
+    * absent -> `startup_failed` with no log (or the one already recorded);
+    * running -> `starting` (the engine has not written its state yet);
+    * unknown -> `unknown`: docker could not say, and nothing is claimed.
+    """
+    rdir = run_root(run_id)
+    liveness = container_state(run_id)
+    status: dict = {"runId": run_id, "startupContainer": liveness,
+                    "state": "unknown"}
+    recorded = _read_json(rdir / STARTUP_FAILURE_FILE)
+    if not isinstance(recorded, dict):
+        recorded = None
+    if liveness == CONTAINER_RUNNING:
+        status["state"] = "starting"
+    elif liveness in (CONTAINER_EXITED, CONTAINER_ABSENT):
+        status["state"] = "startup_failed"
+        if recorded is None and liveness == CONTAINER_EXITED:
+            exit_code, tail = _dead_container_facts(
+                job_container_name(run_id), _STARTUP_LOG_LINES,
+                scrub=_startup_log_scrubber(run_id))
+            recorded = {
+                "exitCode": exit_code,
+                "logTail": tail,
+                "recordedAt": utcnow(),
+            }
+            tmp = rdir / (STARTUP_FAILURE_FILE + ".tmp")
+            tmp.write_text(json.dumps(recorded, indent=2))
+            tmp.replace(rdir / STARTUP_FAILURE_FILE)
+        status["startupFailure"] = recorded or {"exitCode": None,
+                                                "logTail": []}
+    return status
+
+
+def _format_startup_failure_lines(status: dict) -> list[str]:
+    failure = status["startupFailure"]
+    if status.get("startupContainer") == CONTAINER_ABSENT and \
+            not failure.get("logTail") and failure.get("exitCode") is None:
+        lines = ["startup:   the engine never wrote status.json and the job "
+                 "container no longer exists (no log)"]
+    else:
+        lines = ["startup:   the engine never wrote status.json; container "
+                 f"exited with code {failure.get('exitCode')}"]
+    tail = failure.get("logTail") or []
+    if tail:
+        lines.append(f"log tail (last {len(tail)} lines):")
+        lines.extend(f"  {line}" for line in tail)
+    return lines
+
+
 def cmd_status(args):
     live = True
     try:
         status = api(args.run_id, "GET", "/status")
     except SystemExit:
         live = False
-        status = _read_json(run_root(args.run_id) / "status.json")
-        if status is None:
+        kind, status = _status_json_kind(run_root(args.run_id))
+        if kind == "missing" and run_root(args.run_id).is_dir():
+            # E.2: the run dir exists but its engine never wrote a status.json.
+            status = _startup_status(args.run_id)
+        elif kind == "corrupt":
+            die(3, f"status.json of {args.run_id} is unreadable or malformed "
+                   "(not the same as missing — `repair` can rebuild it)")
+        elif status is None:
             die(3, f"run {args.run_id} not found")
         # Task 013 (#5): the on-disk fallback publishes the same
         # health/infraWait contract GET /status guarantees (api.py setdefaults
@@ -4814,6 +5250,12 @@ def cmd_status(args):
     if container_gone is not None:
         lines.extend(_format_container_gone_lines(
             args.run_id, status, container_gone, tty))
+    if status.get("startupFailure") is not None:
+        lines.extend(_format_startup_failure_lines(status))
+    elif status.get("state") in ("starting", "unknown") \
+            and status.get("startupContainer") is not None:
+        lines.append("note:      no status.json yet; job container is "
+                     f"{status['startupContainer']}")
     lines += [
         f"verdict:   {status.get('verdict')}",
         f"duration:  {format_duration(shown_s)}  ({duration_label})",
@@ -6244,7 +6686,8 @@ def _llm_test_resolve(name: str) -> dict:
     diagnostic."""
     resolved = {"model": None, "env": {}, "mounts": [], "pi": None,
                 "pi_dir": None, "harness": DEFAULT_HARNESS,
-                "builtin_providers": []}
+                "builtin_providers": [], "provider_decls": {},
+                "anthropic_compatible": {}}
     if name == "none":
         return resolved
     if name == "host":
@@ -6265,7 +6708,9 @@ def _llm_test_resolve(name: str) -> dict:
     return {**resolved, "model": profile["model"], "env": profile["env"],
             "mounts": profile["mounts"], "pi": profile["pi"],
             "harness": profile.get("harness") or DEFAULT_HARNESS,
-            "builtin_providers": list(profile.get("builtin_providers") or [])}
+            "builtin_providers": list(profile.get("builtin_providers") or []),
+            "provider_decls": dict(profile.get("provider_decls") or {}),
+            "anthropic_compatible": dict(profile.get("anthropic_compatible") or {})}
 
 
 def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
@@ -6279,22 +6724,48 @@ def _llm_test_job(args, resolved: dict, cfg: dict, reg_cfg: dict) -> JobConfig:
             model=model,
             model_overrides=_resolve_model_table(args, cfg, reg_cfg),
             model_tiers=_resolve_model_tiers_table(args, cfg, reg_cfg),
-            harnesses=_resolve_harness_table(args, cfg, reg_cfg, resolved["harness"]))
+            harnesses=_resolve_harness_table(args, cfg, reg_cfg, resolved["harness"]),
+            provider_decls=dict(resolved.get("provider_decls") or {}),
+            anthropic_compatible=dict(resolved.get("anthropic_compatible") or {}))
     except (TypeError, ValueError) as e:
         die(2, f"llm test --hats: the merged model tables do not load: {e}")
 
 
-def _llm_test_check_routes(job: JobConfig) -> None:
+def _llm_test_check_routes(job: JobConfig, env: dict) -> None:
     """The route check `start` runs before iteration 1 (the engine's own
     `check_hat_routes`), applied to the merged `--hats` job: a claude-code hat
-    whose plain or tier ref is not `anthropic/*` is refused with the engine's
-    message and exit 1, with or without `--no-ping`. Only the claude-code rule
-    applies here -- the pi provider-key rule reads the staged
-    `~/.pi/agent/models.json`, which `llm test` does not stage until it pings
-    -- so the check runs over an empty home with no built-in providers."""
+    whose plain or tier ref is neither `anthropic/*` nor a key of the profile's
+    `anthropic_compatible` `models` (E.6; a mapped ref needs the block's
+    endpoint and token variables set in `env`), or a codex hat whose ref is
+    not an OpenAI-family route (E.3: its provider's declared `wire`, else the
+    `openai` substring), is refused with the engine's message and exit 1, with
+    or without `--no-ping`. E.3's preflight runs over `env` (the profile env
+    the ping container gets): a codex ref whose provider declares
+    `base_url_env`/`token_env` needs both set. The pi provider-key rule reads
+    the staged `~/.pi/agent/models.json`, which `llm test` does not stage until
+    it pings -- so the check runs over an empty home with no built-in
+    providers."""
     with tempfile.TemporaryDirectory(prefix="ralphd-llm-test-routes-") as home:
         try:
-            check_hat_routes(job, home=Path(home))
+            check_hat_routes(job, home=Path(home), env=env)
+        except UnroutableHatModel as e:
+            die(1, str(e))
+
+
+def _llm_test_check_pair_routes(pairs: list[tuple], resolved: dict) -> None:
+    """E.3: plain `llm test` (no `--hats`) checks its one (harness, model) pair
+    by the same rules a run's route check applies to a hat on that pair --
+    `check_ref_route` with the profile's provider declarations, then the
+    declared-setting preflight over the profile env -- with or without
+    `--no-ping`. A refusal exits 1 and no container runs."""
+    decls = resolved.get("provider_decls") or {}
+    anthropic = resolved.get("anthropic_compatible") or {}
+    for harness, model in pairs:
+        try:
+            check_ref_route(harness, model, decls, where="the model",
+                            anthropic=anthropic)
+            check_declared_settings(harness, model, decls, resolved["env"],
+                                    where="the model", anthropic=anthropic)
         except UnroutableHatModel as e:
             die(1, str(e))
 
@@ -6355,8 +6826,12 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
     """Assemble the pi config `start` would place in `/config/pi` under
     `stage` -- the host's `HOST_PI_FILES` with `!command` apiKeys resolved,
     or the profile's `pi:` fragment, `--template` `llm_header`s merged in --
-    and return the `-v` args that mount each file read-only into the agent's
-    `~/.pi/agent`."""
+    and return the `-v` args that mount `stage` read-only at `/config`, the
+    way a run mounts its config dir. `container/entrypoint.sh` copies
+    `/config/pi/*` into an agent-owned, writable `~/.pi/agent` (E.1): pi
+    writes `auth.json` there, which a per-file read-only bind mount refused.
+    Every staged file is mode 0600, owned by the agent uid when this process
+    is root."""
     dest = stage / "pi"
     dest.mkdir()
     if resolved["pi_dir"] is not None:
@@ -6374,14 +6849,28 @@ def _llm_test_stage_pi(resolved: dict, header_overrides: dict, stage: Path) -> l
         doc = llm_profiles.merge_headers_into_pi_config(
             json.loads(json.dumps(resolved["pi"])), header_overrides)
         (dest / "models.json").write_text(json.dumps(doc, indent=1))
-    mounts: list[str] = []
     _ensure_run_dir_agent_owned(stage)
     _ensure_run_dir_agent_owned(dest)
-    for f in sorted(dest.iterdir()):
+    staged = sorted(dest.iterdir())
+    for f in staged:
         os.chmod(f, 0o600)
         _ensure_run_dir_agent_owned(f)
-        mounts += ["-v", f"{f}:/home/agent/.pi/agent/{f.name}:ro"]
-    return mounts
+    # E.3: the provider declarations a run persists in `llm-wiring.json`, so
+    # the ping's runner routes and names its variables as a run does.
+    decls = resolved.get("provider_decls")
+    anthropic = resolved.get("anthropic_compatible")
+    if decls or anthropic:
+        wiring = stage / "llm-wiring.json"
+        doc = {"mode": "llm-test"}
+        if decls:
+            doc["providers"] = decls
+        if anthropic:
+            doc[providers_mod.ANTHROPIC_COMPATIBLE_KEY] = anthropic
+        wiring.write_text(json.dumps(doc))
+        os.chmod(wiring, 0o600)
+        _ensure_run_dir_agent_owned(wiring)
+        staged.append(wiring)
+    return ["-v", f"{stage}:/config:ro"] if staged else []
 
 
 def _llm_test_secrets(env: dict, pi_doc) -> dict[str, str]:
@@ -6436,8 +6925,10 @@ def _cmd_llm_test(args):
     _tdir, cfg, reg_cfg = _load_template_and_registry(args.template)
     job = _llm_test_job(args, resolved, cfg, reg_cfg) if args.hats else None
     if job is not None:
-        _llm_test_check_routes(job)
+        _llm_test_check_routes(job, resolved["env"])
     pairs = _llm_test_pairs(args, resolved, job)
+    if job is None:
+        _llm_test_check_pair_routes(pairs, resolved)
     network = _llm_test_network(args, cfg, reg_cfg)
     header_overrides: dict[str, str] = {}
     template_headers = cfg.get("llm_header") or []
@@ -6478,7 +6969,7 @@ def _cmd_llm_test(args):
                    "--user", str(privsep.DEFAULT_AGENT_UID),
                    "--label", f"ralphd.llm-test={args.name}",
                    *(["--network", network] if network else []),
-                   *env_args, *mount_args, "--entrypoint", "ralphd-engine",
+                   *env_args, *mount_args,
                    image_ref, "--llm-ping", "--harness", harness]
             if model:
                 cmd += ["--model", model]
@@ -6703,7 +7194,9 @@ def cmd_answer(args):
     and cures now, `--cure-rounds 0` archives the approach and replans the
     next (`--approaches +N` grants N approaches when none is left), and
     `--note-file` is recorded as a ruling that reaches both judges and
-    planning. Every blocking finding waived is a verdict `verified`.
+    planning. Every blocking finding waived is a verdict `verified`. On a
+    `last_cure_pass` question (`start --confirm-last-cure-pass`) an answer
+    with no `--cure-rounds` starts the one round that is left and grants none.
     """
     _require_run(args.run_id)
     body: dict = {}
@@ -7568,7 +8061,8 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
                                source="cli")
 
 
-def _teardown_container(run_id: str, reason: str) -> None:
+def _teardown_container(run_id: str, reason: str, *,
+                        stop_on_failed_removal: bool = False) -> bool:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
 
@@ -7580,15 +8074,28 @@ def _teardown_container(run_id: str, reason: str) -> None:
     `--force` removes the container while status.json may still say
     `running`, which is exactly the shape of a crashed run, and without the
     marker `doctor --fix` would restart it.
+
+    Returns whether the job container is gone (E.2). `stop` ignores it, as it
+    always did; the removal sequence passes `stop_on_failed_removal` so that
+    a container docker would not remove ends the sequence before anything
+    else is touched.
     """
     try:
         api(run_id, "POST", "/shutdown")
     except SystemExit:
         pass
     time.sleep(1)
-    sh([DOCKER, "rm", "-f", job_container_name(run_id)])
+    removal = sh([DOCKER, "rm", "-f", job_container_name(run_id)])
+    removed = (removal.returncode == 0
+               or _is_missing_container_answer(removal.stderr,
+                                               job_container_name(run_id)))
+    if not removed and stop_on_failed_removal:
+        # E.2: a container that is still there keeps the run's state; the
+        # caller reports the refusal and deletes nothing.
+        return False
     _reap_siblings(run_id)
     _record_operator_termination(run_id, "stop", reason)
+    return removed
 
 
 def cmd_stop(args):
@@ -7618,15 +8125,30 @@ def cmd_stop(args):
     out(args, {"stopped": args.run_id}, f"stopped {args.run_id} (run dir kept)")
 
 
-def container_record_exists(run_id: str) -> bool:
-    """Does docker still know a container by this run's job container name?
+def container_state(run_id: str) -> str:
+    """The run's job container, in the four states E.2 tells apart:
+    `CONTAINER_ABSENT` (Docker answered that no such container exists),
+    `CONTAINER_EXITED`, `CONTAINER_RUNNING`, or `CONTAINER_LIVENESS_UNKNOWN`
+    (no docker client, an unreachable or refusing daemon, a malformed answer:
+    nothing established anything about the container).
 
-    The one spelling of that question (task 030, #19): `ralphctl rm` asks it
-    to decide whether it must refuse or stop first, and the hub's delete
-    endpoint asks it through this same function -- so the two surfaces cannot
-    drift on the container NAME or on what "exists" means.
-    """
-    return sh([DOCKER, "inspect", job_container_name(run_id)]).returncode == 0
+    Asked through `_container_liveness` in its strict reading, so `rm`, the
+    hub's delete endpoint and `status` share one inspect path and one
+    meaning of "absent"."""
+    return _container_liveness(job_container_name(run_id), strict=True)
+
+
+def container_record_exists(run_id: str) -> bool:
+    """Does docker positively know a container by this run's job container
+    name (task 030, #19)? The boolean view of `container_state`: True for an
+    exited or running container, False for absent AND for unknown -- callers
+    that must not act on an undecided answer ask `container_state` itself,
+    as `ralphctl rm` and the hub's delete endpoint do."""
+    return container_state(run_id) in (CONTAINER_RUNNING, CONTAINER_EXITED)
+
+
+class RunRemovalError(RuntimeError):
+    """The run's job container could not be removed, so nothing was deleted."""
 
 
 def remove_run_state(run_id: str, *, container_exists: bool,
@@ -7644,17 +8166,44 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     accepts a zombie dir whose container is already gone, the hub insists on
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
+
+    E.2: a job container docker would not remove raises `RunRemovalError`
+    before any directory is touched -- a run whose container is still there
+    keeps its state.
     """
     if container_exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
         # _teardown_container.
-        _teardown_container(run_id, reason)
+        if not _teardown_container(run_id, reason,
+                                   stop_on_failed_removal=True):
+            raise RunRemovalError(
+                f"could not remove container {job_container_name(run_id)} "
+                f"— {run_id} was not deleted")
     else:
         # No container record: nothing to stop, but siblings can outlive it.
         _reap_siblings(run_id)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+
+
+def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
+    """`("ok", doc)`, `("missing", None)` or `("corrupt", None)` for a run's
+    status.json (E.2): an unreadable or malformed file is not an absent one --
+    a missing file is what a run that died before the engine wrote anything
+    leaves, a corrupt one is a record nobody may guess about."""
+    try:
+        raw = (rdir / "status.json").read_bytes()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "corrupt", None
+    try:
+        # UnicodeDecodeError is a ValueError: non-UTF-8 bytes are corrupt too.
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return "corrupt", None
+    return ("ok", doc) if isinstance(doc, dict) else ("corrupt", None)
 
 
 def cmd_rm(args):
@@ -7692,24 +8241,49 @@ def cmd_rm(args):
     run_id = args.run_id
     if not run_root(run_id).exists():
         die(3, f"run {run_id} not found")
-    state = _read_json(run_root(run_id) / "status.json", {}).get("state")
+    kind, doc = _status_json_kind(run_root(run_id))
+    state = (doc or {}).get("state")
     if state == "finishing" and not args.force:
         die(5, "run is finishing (reflect unwind in progress) — wait for it "
                "to reach a terminal state, or use `rm --force`")
-    container_exists = container_record_exists(run_id)
+    if kind == "corrupt":
+        die(5, f"status.json of {run_id} is unreadable or malformed — "
+               "refusing to delete a run whose state cannot be read "
+               "(`repair` can rebuild it)")
+    container = container_state(run_id)
+    if container == CONTAINER_LIVENESS_UNKNOWN:
+        die(5, "cannot tell whether the job container exists (docker did not "
+               "answer with the container or a missing-container response) "
+               "— refusing to delete; fix docker access and retry")
+    container_exists = container != CONTAINER_ABSENT
     if container_exists and not args.force:
         die(5, "container still exists — `stop` first (or `rm --force`)")
+    # A container that has exited under a run that never wrote status.json is
+    # an engine that died at startup: nothing is working, nothing is lost.
+    startup_died = container == CONTAINER_EXITED and kind == "missing"
     if (container_exists and state not in TERMINAL_STATES
             and state not in ("finishing", EXHAUSTED_STATE,
-                              LEGACY_TIMED_OUT_STATE)):
+                              LEGACY_TIMED_OUT_STATE)
+            and not startup_died):
         die(5, f"job still running (state: {state or 'unknown'}) — `abort` "
                "first, then `rm --force`")
+    # E.2: a RUNNING container is refused unless the recorded state is
+    # terminal (an `on_complete: idle` run keeps its container up on purpose,
+    # and its removal is unchanged). `finishing`, `exhausted` and `timed_out`
+    # are let through above only for a container that is no longer running.
+    if container == CONTAINER_RUNNING and state not in TERMINAL_STATES:
+        die(5, f"job container is still running (state: {state}) — wait for "
+               "it to reach a terminal state, or `stop` it first (`stop --force` "
+               "while it still works), then `rm --force`")
     if not args.yes and sys.stdin.isatty():
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":
             sys.exit(1)
-    remove_run_state(run_id, container_exists=container_exists,
-                     reason="stopped by operator (`ralphctl rm --force`)")
+    try:
+        remove_run_state(run_id, container_exists=container_exists,
+                         reason="stopped by operator (`ralphctl rm --force`)")
+    except RunRemovalError as exc:
+        die(5, str(exc))
     out(args, {"removed": run_id, "stoppedContainer": container_exists},
         f"stopped and removed {run_id}" if container_exists
         else f"removed {run_id}")
@@ -9518,7 +10092,10 @@ def _dangling_run_entry(run_id: str) -> dict | None:
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
     name = job_container_name(run_id)
-    liveness = _container_liveness(name)
+    # E.2: the strict reading -- only Docker's own missing-container answer
+    # makes this ABSENT (and `status`'s `containerGone` true); a refusing or
+    # unreachable daemon is UNKNOWN, worded as undecided on every surface.
+    liveness = _container_liveness(name, strict=True)
     if liveness == CONTAINER_RUNNING:
         return None
     return {"runId": run_id, "container": name, "liveness": liveness}
@@ -9746,6 +10323,28 @@ def build_parser() -> argparse.ArgumentParser:
                         "one review episode scoped to those requirements, "
                         "opening cure tasks from its findings through the "
                         "existing cure machinery")
+    # PRD v0.43 A.8: opt-in, same unset-stays-out-of-job.yaml shape as the
+    # flags above; `resume` has no equivalent (a start-time choice).
+    s.add_argument("--confirm-last-cure-pass", action="store_true",
+                   default=None,
+                   help="ask the operator before the last cure round (PRD "
+                        "v0.43 A.8): a review or peer-verdict-gate rejection "
+                        "at phase or final scope that would start the last "
+                        "round of the approach's shared cure allowance parks "
+                        "in awaiting_input (trigger last_cure_pass) instead; "
+                        "an answer with no cure-round count starts that "
+                        "round and grants none, as does the input timeout")
+    # PRD v0.43 A.3: the project's strict gate before the confirmation
+    # review; unset stays out of job.yaml, `resume` has no equivalent.
+    s.add_argument("--pre-review-gate", default=None, metavar="CMD",
+                   help="shell command run by the engine in the workspace, as "
+                        "the agent user, once a granted cure pass of the "
+                        "final review, a phase review or the peer verdict "
+                        "gate has settled and before the confirmation review "
+                        "is dispatched (PRD v0.43 A.3): the project's own "
+                        "lint/complexity/coverage gate. Its exit status is "
+                        "reported as pre_review_gate.passed/failed; unset, "
+                        "nothing runs")
     # Task 014 (PRD requirement A.1, #224): ON by default (unlike the two
     # peer gates above) -- this flag is the disable, not the enable. Left
     # unpassed, `args.operator_input_needed_pause` stays `None` and the

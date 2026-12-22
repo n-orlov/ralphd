@@ -19,7 +19,8 @@ import yaml
 from tests.conftest import call_ralphctl_in_process
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
+# v0.43 E.2: the pinned stub behind a wrapper that answers a missing container as a daemon does.
+STUB_DOCKER = REPO / "tests" / "stub-docker-daemon" / "docker"
 
 
 class Ctl:

@@ -116,8 +116,10 @@ then `succeeded`, `failed` or `aborted`. `ralphctl abort` ends a paused or parke
 `aborted`, and `ralphctl amend <run> <task> --reopen --file <ruling>` reopens a `failed` or
 `petitioned` task and releases a dead-end or petition-hold park that names it (a park that
 does not name it stays parked). Optional gates:
-`--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review`, and `--reflect` for a
-post-mortem iteration. By default a rejection that would archive the approach parks the run
+`--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review` (a phased plan has none: its phase
+reviews cover it), `--pre-review-gate CMD` (the project's own strict gate runs after a cure pass,
+before the confirmation review), `--confirm-last-cure-pass` (ask the operator before the last cure
+round), and `--reflect` for a post-mortem iteration. By default a rejection that would archive the approach parks the run
 in `awaiting_input` for an operator answer (`ralphctl answer`; a bare `unpause` is refused
 there, and a `ralphctl rule` is recorded for the judges but releases nothing). See
 [docs/architecture.md](docs/architecture.md) for the full state model.
@@ -132,7 +134,7 @@ there, and a `ralphctl rule` is recorded for the judges but releases nothing). S
   and `router`. Override with `--model-for HAT=REF` and
   `--model-for-tier HAT:TIER=REF` (tiers `trivial|normal|hard`).
 - **Harnesses.** `pi` is the default; `claude-code` drives the Claude Code SDK and
-  always bills as a subscription; `codex` runs an OpenAI-family hat on the Codex CLI. Choose per hat with `--harness-for HAT=NAME` or a
+  bills as a subscription unless a profile's `anthropic_compatible` block maps the hat's model to an endpoint; `codex` runs an OpenAI-family hat on the Codex CLI. Choose per hat with `--harness-for HAT=NAME` or a
   profile's `harness:`.
 - **Payer and basis.** `--billing-payer TEXT` and `--billing-basis
   metered|subscription|chargeback|free` override the profile's `billing:` block for

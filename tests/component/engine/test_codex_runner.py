@@ -164,6 +164,77 @@ def test_unset_level_falls_back_to_medium(tmp_path, monkeypatch):
     assert _config(obs)["model_reasoning_effort"] == "medium"
 
 
+# -- E.5: a model's effort_map ---------------------------------------------------
+
+EMAP_A, EMAP_B = "example/model-a", "example/model-b"
+
+
+def _emap_effort(tmp_path, monkeypatch, maps, *, model, thinking=None, effort=None):
+    """The `model_reasoning_effort` the config carries for `model` when the
+    run's wiring carries `maps` (`{ref: {level: string}}`)."""
+    _setup(monkeypatch, tmp_path)
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "llm-wiring.json").write_text(json.dumps({
+        "mode": "demo", "env": {}, "mounts": [],
+        "models": {r: {"effortMap": m} for r, m in maps.items()}}))
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    runner = CodexRunner(ws, home_fn=lambda: tmp_path / "home", config_dir=cfg_dir)
+    result = asyncio.run(runner.run(
+        "the prompt", tmp_path / "output.jsonl", model=model, thinking=thinking,
+        effort=effort, timeout_s=60))
+    assert not result.error_message, result.error_message
+    return _config(json.loads((tmp_path / "observed.json").read_text()))[
+        "model_reasoning_effort"]
+
+
+def _emap_bundle(tier):
+    from ralphd.engine import tiers
+    from ralphd.engine.config import JobConfig
+    cfg = JobConfig(
+        model=EMAP_A, thinking_overrides={"worker": "max"},
+        model_tiers={"worker": {"trivial": {"model": EMAP_B, "thinking": "max"}}})
+    return tiers.resolve_bundle("worker", tier, tiers.default_host_map(cfg))
+
+
+def test_a_map_sending_max_to_high_reaches_the_codex_reasoning_effort(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="max") == "high"
+
+
+def test_codex_max_without_a_map_is_the_medium_fallback(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {}, model=EMAP_A,
+                        thinking="max") == "medium"
+
+
+def test_an_unmapped_level_keeps_its_codex_table_row(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="minimal") == "low"
+    assert _emap_effort(tmp_path / "x", monkeypatch, {EMAP_A: {"max": "high"}},
+                        model=EMAP_A, thinking="xhigh") == "high"
+
+
+def test_a_map_wins_over_the_codex_table_row_and_is_sent_as_written(tmp_path, monkeypatch):
+    assert _emap_effort(tmp_path, monkeypatch, {EMAP_A: {"xhigh": "turbo"}},
+                        model=EMAP_A, effort="xhigh") == "turbo"
+
+
+def test_a_tier_override_to_another_model_uses_that_models_codex_map(tmp_path, monkeypatch):
+    from ralphd.engine import tiers
+    maps = {EMAP_A: {"max": "low"}, EMAP_B: {"max": "high"}}
+    trivial, normal = _emap_bundle("trivial"), _emap_bundle("normal")
+    assert (trivial.model, normal.model) == (EMAP_B, EMAP_A)
+    assert _emap_effort(tmp_path / "b", monkeypatch, maps, model=trivial.model,
+                        thinking=trivial.thinking, effort=trivial.effort) == "high"
+    assert _emap_effort(tmp_path / "a", monkeypatch, maps, model=normal.model,
+                        thinking=normal.thinking, effort=normal.effort) == "low"
+    lowered = tiers.lower_bundle(trivial)
+    assert _emap_effort(tmp_path / "l", monkeypatch,
+                        {EMAP_B: {"xhigh": "medium"}}, model=lowered.model,
+                        thinking=lowered.thinking, effort=lowered.effort) == "medium"
+
+
 # -- (3) the aigw provider ----------------------------------------------------
 
 def test_aigw_provider_table(one_run):

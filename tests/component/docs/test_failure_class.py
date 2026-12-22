@@ -522,3 +522,59 @@ def check_a_shards_own_stop_line_decides_its_case_whatever_else_the_log_quotes()
         "health-check-failed: ")
     assert fc.classify(status=75, junit=fc.read_junit([]), log=TITLE + "\n", error="", node_judged=True)[1].startswith(
         "test-timeout: ")
+
+
+NAME_RESOLUTION_FIXTURES = {
+    "name-resolution-temporary-failure-in-name-resolution": "Temporary failure in name resolution",
+    "name-resolution-name-or-service-not-known": "Name or service not known",
+    "name-resolution-could-not-resolve-host": "Could not resolve host",
+    "name-resolution-getaddrinfo-enotfound": "getaddrinfo ENOTFOUND",
+    "name-resolution-getaddrinfo-eai-again": "getaddrinfo EAI_AGAIN",
+    "name-resolution-nodename-nor-servname": "nodename nor servname provided",
+    "name-resolution-failed-to-resolve": "Failed to resolve",
+}
+
+
+@pytest.mark.parametrize("name", sorted(NAME_RESOLUTION_FIXTURES))
+def test_a_failed_name_lookup_with_no_failed_test_case_is_infrastructure(name, capsys):
+    # One fixture per marker: tests ran, none failed, the log carries the lookup's own error.
+    argv, expect = _argv(name)
+    assert NAME_RESOLUTION_FIXTURES[name] in (CASES / name / "log.txt").read_text()
+    assert fc.read_junit(sorted((CASES / name).glob("junit-*.xml"))).failed == 0
+    assert expect == {"class": "infrastructure", "case": "name-resolution-failed"}
+    fc.main(argv)
+    cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == ("infrastructure", "name-resolution-failed"), reason
+    assert NAME_RESOLUTION_FIXTURES[name] in reason
+
+
+def test_the_seven_name_resolution_markers_are_exactly_the_documented_ones():
+    assert set(fc.NAME_RESOLUTION) == set(NAME_RESOLUTION_FIXTURES.values()) and len(fc.NAME_RESOLUTION) == 7
+
+
+@pytest.mark.parametrize("name, case", (
+    ("name-resolution-quoted-by-a-failed-case", "test-failure"),
+    ("name-resolution-quoted-beside-a-test-timeout", "test-timeout"),
+    ("name-resolution-quoted-beside-a-test-crash", "test-crash"),
+))
+def test_a_marker_quoted_by_a_failed_case_a_timeout_or_a_crash_is_still_a_test_failure(name, case, capsys):
+    argv, expect = _argv(name)
+    assert any(m in (CASES / name / "log.txt").read_text() for m in fc.NAME_RESOLUTION)
+    assert expect == {"class": "test", "case": case}
+    fc.main(argv)
+    cls, _, reason = capsys.readouterr().out.rstrip("\n").partition("\t")
+    assert (cls, reason.split(":")[0]) == ("test", case), reason
+
+
+def test_a_lint_lane_that_failed_a_name_lookup_is_infrastructure():
+    none = fc.read_junit([])
+    log = "pip._vendor.urllib3: Failed to resolve 'pypi.example.invalid'\n"
+    assert fc.classify(status=1, junit=none, log=log, error="", kind="lint")[1].startswith("name-resolution-failed: ")
+    assert fc.classify(status=1, junit=none, log="E501 line too long\n", error="", kind="lint")[0] == "test"
+
+
+def test_a_name_lookup_failure_keeps_to_the_classes_it_was_before(tmp_path):
+    # the marker only turns an otherwise-test failure into infrastructure: a stage that was already another
+    # infrastructure case keeps that case
+    log = "Could not resolve host: registry.example.invalid\npull access denied\n"
+    assert fc.classify(status=1, junit=fc.read_junit([]), log=log, error="")[1].startswith("image-pull-failed: ")

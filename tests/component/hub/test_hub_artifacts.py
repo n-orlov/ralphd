@@ -403,7 +403,7 @@ def test_app_js_renders_artifacts_as_text_from_server_strings():
     assert "/artifacts" in src
     # ...and opens THE single shared dialog with the server's own `text`
     assert "openArtifactDialog" in src
-    assert "openTextDialog(artifactTitle(runId, a), text, null)" in src
+    assert "openTextDialog(artifactTitle(runId, a), text, null," in src
     # display strings come from the server, never worded here
     assert "sizeDisplay" in src
     assert NO_ARTIFACTS not in src

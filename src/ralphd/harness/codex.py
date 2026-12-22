@@ -46,11 +46,16 @@ CODEX_EFFORT_TABLE: dict[str, str] = {
 DEFAULT_CODEX_EFFORT = "medium"
 
 
-def effort_options(thinking: str | None, effort: str | None) -> dict[str, Any]:
+def effort_options(thinking: str | None, effort: str | None,
+                   effort_map: dict[str, str] | None = None) -> dict[str, Any]:
     """The `codex` config for a bundle's level ("thinking wins", as for pi
     and claude-code): `{"model_reasoning_effort": <low|medium|high>}`. A
-    missing or unmapped level falls back to `medium`."""
+    missing or unmapped level falls back to `medium`. `effort_map` (E.5: the
+    `effort_map` of the model the hat runs on) wins for a level it maps, and
+    its string is sent as it is."""
     level = thinking or effort
+    if level and effort_map and effort_map.get(level):
+        return {"model_reasoning_effort": effort_map[level]}
     return {"model_reasoning_effort":
             CODEX_EFFORT_TABLE.get(level or "", DEFAULT_CODEX_EFFORT)}
 
@@ -85,6 +90,10 @@ CLI_PATH_ENV = "RALPHD_CODEX_CLI_PATH"
 BASE_URL_ENV = "AIGW_OPENAI_BASE_URL"
 TOKEN_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 PROVIDER_ID = "aigw"
+# E.3: the variable names this call uses. A provider that declares
+# `base_url_env` / `token_env` in its profile has them in `wrapper.json`
+# (`configure`); `BASE_URL_ENV` / `TOKEN_ENV` otherwise.
+_names = {"base": BASE_URL_ENV, "token": TOKEN_ENV}
 GATEWAY_NOT_CONFIGURED = "codex_gateway_not_configured"
 VERSION_TOO_OLD = "codex_version_too_old"
 CLI_NOT_FOUND = "codex_cli_not_found"
@@ -187,14 +196,15 @@ def build_config(cfg: dict, base_url: str) -> str:
         "model": codex_model(cfg.get("model")),
         "model_provider": PROVIDER_ID,
         "service_tier": "auto",
-        **effort_options(cfg.get("thinking"), cfg.get("effort")),
+        **effort_options(cfg.get("thinking"), cfg.get("effort"),
+                        cfg.get("effort_map")),
         "web_search": "disabled",
         "project_doc_max_bytes": 0,
     }
     provider: dict[str, Any] = {
         "name": "AIGW",
         "base_url": base_url,
-        "env_key": TOKEN_ENV,
+        "env_key": cfg.get("token_env") or TOKEN_ENV,
         "wire_api": "responses",
         "request_max_retries": MAX_RETRIES,
         "stream_max_retries": MAX_RETRIES,
@@ -312,17 +322,39 @@ STRIPPED_ENV_PREFIXES = ("CODEX_", "OPENAI_", "CLAUDE_CODE_",
 KEPT_ENV = frozenset({TOKEN_ENV, BASE_URL_ENV})
 
 
-def scrub_environ(env: Any) -> list[str]:
-    """Remove from `env` (in place) what the `codex` child must not inherit.
-    Returns the removed names, sorted."""
+def configure(cfg: dict) -> None:
+    """Take the endpoint and token variable names this call declares (E.3)
+    from the wrapper config; the defaults stand for a provider that declares
+    none."""
+    _names["base"] = cfg.get("base_url_env") or BASE_URL_ENV
+    _names["token"] = cfg.get("token_env") or TOKEN_ENV
+
+
+def strip_for_codex(env: Any, base_name: str = BASE_URL_ENV,
+                    token_name: str = TOKEN_ENV) -> list[str]:
+    """Remove from `env` (in place) what a `codex` call routed through the
+    endpoint variable `base_name` and the token variable `token_name` must
+    not inherit: the strip rules above, and the gateway defaults
+    (`BASE_URL_ENV`/`TOKEN_ENV`) when the call's provider declares other
+    names (E.3) -- they hold another route's endpoint and token. Returns the
+    removed names, sorted. Pure: the engine's `CodexRunner` applies it to the
+    wrapper's own environment before spawning it, the wrapper again (through
+    `scrub_environ`) before it spawns `codex`."""
+    kept = {base_name, token_name}
     removed = []
     for name in list(env):
-        if name in KEPT_ENV:
+        if name in kept:
             continue
-        if name in STRIPPED_ENV or name.startswith(STRIPPED_ENV_PREFIXES):
+        if name in STRIPPED_ENV or name in KEPT_ENV or name.startswith(STRIPPED_ENV_PREFIXES):
             del env[name]
             removed.append(name)
     return sorted(removed)
+
+
+def scrub_environ(env: Any) -> list[str]:
+    """Remove from `env` (in place) what the `codex` child must not inherit
+    (`strip_for_codex` under the names this call uses, `configure`)."""
+    return strip_for_codex(env, _names["base"], _names["token"])
 
 
 HEADER_ENV_PREFIX = "RALPHD_CODEX_HEADER_"
@@ -361,7 +393,7 @@ def mask_all(text: str, token: str | None) -> str:
     depth, it cannot be recovered by decoding what the wrapper prints."""
     values = dict(_extra_masks)
     if token and len(token) >= MIN_SECRET_LEN:
-        values[token] = f"[REDACTED:env:{TOKEN_ENV}]"
+        values[token] = f"[REDACTED:env:{_names['token']}]"
     return mask_values(text, values)
 
 
@@ -371,13 +403,13 @@ def mask_token(text: str, token: str | None) -> str:
     uses for it. A no-op for an empty or short token (the engine's
     `MIN_SECRET_LEN`)."""
     if token and len(token) >= MIN_SECRET_LEN:
-        return mask_values(text, {token: f"[REDACTED:env:{TOKEN_ENV}]"})
+        return mask_values(text, {token: f"[REDACTED:env:{_names['token']}]"})
     return text
 
 
 def gateway_missing(env: Any) -> str | None:
     """The name of the first gateway variable `env` lacks, else None."""
-    for name in (BASE_URL_ENV, TOKEN_ENV):
+    for name in (_names["base"], _names["token"]):
         if not env.get(name):
             return name
     return None
@@ -396,7 +428,7 @@ class _Out:
 
     def emit(self, obj: dict) -> None:
         data = mask_all(json.dumps(obj, default=str, ensure_ascii=False),
-                        os.environ.get(TOKEN_ENV)) + "\n"
+                        os.environ.get(_names["token"])) + "\n"
         with self._lock:
             self._buf.write(data.encode("utf-8", errors="replace"))
             self._buf.flush()
@@ -488,7 +520,7 @@ def _run(cfg: dict, prompt: str, norm: CodexNormaliser, out: _Out) -> int:
         return 1
     _load_header_masks(cfg)
     home = Path(cfg["codex_home"])
-    (home / "config.toml").write_text(build_config(cfg, os.environ[BASE_URL_ENV]))
+    (home / "config.toml").write_text(build_config(cfg, os.environ[_names["base"]]))
     os.environ["CODEX_HOME"] = str(home)
     index = skills_index(list(cfg.get("skills") or []))
     if index:
@@ -506,7 +538,7 @@ def _run(cfg: dict, prompt: str, norm: CodexNormaliser, out: _Out) -> int:
 
     last_stderr: list[str] = []
     pump = threading.Thread(target=_pump_stderr,
-                            args=(proc.stderr, os.environ.get(TOKEN_ENV), last_stderr, out),
+                            args=(proc.stderr, os.environ.get(_names["token"]), last_stderr, out),
                             daemon=True)
     pump.start()
     state = {"interrupted": False}
@@ -603,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
     out = _Out()
     _capture_stderr(out)
     cfg = json.loads(Path(args.config).read_text())
+    configure(cfg)
     prompt = sys.stdin.read()
     norm = CodexNormaliser(model_ref=cfg.get("model") or "")
     return _run(cfg, prompt, norm, out)

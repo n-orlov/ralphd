@@ -24,13 +24,15 @@ from ..engine.config import (
     BILLING_BASES,
     BILLING_LABEL_CONTROL_RE,
     DEFAULT_BILLING_BASIS,
-    HARNESS_FORCED_BASIS,
     HARNESS_REFUSED_BASES,
     HARNESSES,
     PRICE_STRATEGIES,
+    endpoint_basis,
+    forced_basis,
     normalize_price_strategy,
 )
 from ..engine.redact import MASK
+from ..engine import providers as providers_mod
 
 _REF_RE = re.compile(r"^\$\{(env|file|cmd):(.*)\}$", re.DOTALL)
 
@@ -167,13 +169,21 @@ def expand_mount_host_path(spec: str) -> str:
 
 def resolve_billing(raw: object, *, label: str, harness: str,
                     default_payer: str,
-                    extra_keys: tuple[str, ...] = ()) -> dict:
+                    extra_keys: tuple[str, ...] = (),
+                    model: str | None = None,
+                    anthropic_compatible: dict | None = None) -> dict:
     """Validate a `billing:` mapping (#298) from a profile or the registry.
 
     Values are literal (never resolved, never masked). Returns
     `{"payer", "basis", **extra keys present}`; raises `ProfileError`
     (`<label>: billing ...`) on a non-mapping, an unknown key, a blank payer
     or one holding a control character, an unknown basis, or a basis that contradicts `HARNESS_FORCED_BASIS` or `HARNESS_REFUSED_BASES`.
+
+    E.6: the forced basis is decided per model. `model` is the profile's
+    default model and `anthropic_compatible` its endpoint block; a claude-code
+    profile whose default model the block maps bills the block's basis (the
+    default when none is given, a different one is refused) instead of
+    `subscription`.
     """
     if raw is None:
         raw = {}
@@ -204,7 +214,13 @@ def resolve_billing(raw: object, *, label: str, harness: str,
             raise ProfileError(
                 f"{label}: billing basis: {raw['basis']!r} is not one "
                 f"of {'|'.join(BILLING_BASES)}")
-    forced = HARNESS_FORCED_BASIS.get(harness)
+    endpoint = endpoint_basis(anthropic_compatible, harness, model)
+    forced = forced_basis(harness, model, anthropic_compatible)
+    if endpoint and basis is not None and basis != endpoint:
+        raise ProfileError(
+            f"{label}: billing basis: {basis!r} contradicts the model "
+            f"{model!r}, which runs on the Anthropic-compatible endpoint "
+            f"and bills {endpoint!r}")
     if forced and basis is not None and basis != forced:
         raise ProfileError(
             f"{label}: billing basis: {basis!r} contradicts harness "
@@ -216,7 +232,8 @@ def resolve_billing(raw: object, *, label: str, harness: str,
             f"{basis!r}")
     payer = out.pop("payer", None)
     return {"payer": payer or default_payer,
-            "basis": basis or forced or DEFAULT_BILLING_BASIS, **out}
+            "basis": basis or forced or endpoint or DEFAULT_BILLING_BASIS,
+            **out}
 
 
 def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
@@ -279,10 +296,18 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         raise ProfileError(
             f"llm profile '{name}': harness: {harness!r} is not one "
             f"of {'|'.join(HARNESSES)}")
+    # E.6: `anthropic_compatible:` -- names, a billing basis and a model map,
+    # all literal; read before billing, which is decided per model.
+    try:
+        anthropic_compatible = providers_mod.parse_anthropic_compatible(
+            name, doc.get("anthropic_compatible"))
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
     # #298: who pays -- literal values, so never resolved and never masked.
     billing = resolve_billing(
         doc.get("billing"), label=f"llm profile '{name}'", harness=harness,
-        default_payer=name)
+        default_payer=name, model=doc.get("model"),
+        anthropic_compatible=anthropic_compatible)
     builtin_providers = doc.get("builtin_providers")
     if builtin_providers is None:
         builtin_providers = []
@@ -324,12 +349,21 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
     }
 
     pi_fragment = doc.get("pi")
+    provider_decls: dict = {}
     if pi_fragment is not None:
         if not isinstance(pi_fragment, dict):
             raise ProfileError(f"llm profile '{name}': `pi:` must be a mapping")
         ref_paths: set[str] = set()
         pi_fragment = _resolve_value(pi_fragment, combined, name=name, where="pi",
                                      ref_paths=ref_paths)
+        # E.3: `wire` / `base_url_env` / `token_env` on a provider block are
+        # ralphd's, not pi's: validated here, carried in `provider_decls`,
+        # and removed from the fragment pi reads.
+        try:
+            pi_fragment, provider_decls = providers_mod.resolve_declarations(
+                name, pi_fragment)
+        except providers_mod.ProviderDeclarationError as e:
+            raise ProfileError(str(e)) from None
         if top_level_headers:
             providers = pi_fragment.get("providers")
             if isinstance(providers, dict):
@@ -360,6 +394,41 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         if redact:
             pi_fragment = _mask_ref_paths(pi_fragment, ref_paths, "pi")
 
+    # E.3: the profile's own top-level `providers.<name>` block is the other
+    # supported spelling of the same three keys (`pi.providers.<name>` above).
+    # A `provider_decls` key in the YAML is NOT an input: that is the name of the
+    # resolved mapping this function returns, and the loader never reads it.
+    # Only the blocks that declare one of the three keys are resolved; every
+    # other entry of the map is ignored unread, as in 0.42.
+    try:
+        top_decls = providers_mod.resolve_profile_providers(
+            name, doc.get("providers"),
+            lambda pname, block: _resolve_value(
+                block, combined, name=name, where=f"providers.{pname}"))
+        provider_decls = providers_mod.merge_declarations(
+            name, provider_decls, top_decls)
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
+    # E.5: `models.<ref>.effort_map` -- literal strings, validated here.
+    try:
+        model_settings = providers_mod.parse_model_settings(name, doc.get("models"))
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
+    # E.6: the block's variable names may not collide with a provider's.
+    try:
+        taken = {n for d in provider_decls.values()
+                 for n in (d.get("baseUrlEnv"), d.get("tokenEnv")) if n}
+        clash = sorted({anthropic_compatible.get("baseUrlEnv"),
+                        anthropic_compatible.get("tokenEnv")} & taken)
+        if clash:
+            raise providers_mod.ProviderDeclarationError(
+                f"llm profile '{name}': anthropic_compatible: {', '.join(clash)}: "
+                f"already declared by a provider block; use different variables")
+    except providers_mod.ProviderDeclarationError as e:
+        raise ProfileError(str(e)) from None
+
     return {
         "description": doc.get("description"),
         "model": doc.get("model"),
@@ -372,6 +441,9 @@ def resolve_profile(name: str, reg: Path, host_env: dict | None = None, *,
         "harness": harness,
         "billing": billing,
         "builtin_providers": list(builtin_providers),
+        "provider_decls": provider_decls,
+        "model_settings": model_settings,
+        "anthropic_compatible": anthropic_compatible,
         "env": resolved_env,
         "mounts": mounts,
         "pi": pi_fragment,

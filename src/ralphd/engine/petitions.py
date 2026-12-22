@@ -96,6 +96,7 @@ import os
 import re
 import secrets
 from dataclasses import dataclass
+from typing import NamedTuple
 from pathlib import Path
 
 # Task 013 (requirement E.3/E.4, #212): the one logger this module ever
@@ -1415,9 +1416,16 @@ REMEDY_SHAPE_RULE = (
     "case-insensitive `Done when:` or `Cured when:` marker, then at most 5 "
     "checkable completion criteria. Only the text after the marker folds "
     "into the cure task's bounded success criteria; text before it never "
-    "does. A remedy with no marker at all, or whose criteria after the "
-    "marker exceed that 5-clause bound, is refused on this contract ladder "
-    "and must be rewritten, never silently truncated.")
+    "does. Prose criteria after the marker are counted by their sentences "
+    "and exceeding that 5-clause bound is refused on this contract ladder "
+    "and must be rewritten, never silently truncated; a remedy with no "
+    "marker at all is refused the same way. A MARKED list is the one "
+    "exception (PRD v0.43 A.6): when every line after the marker opens "
+    "with `1.`, `1)`, `-` or `*` followed by its text, each line is one "
+    "criterion, and a list longer than 5 is accepted -- the engine cuts it "
+    "into consecutive cure tasks of at most 5 items each, chained so each "
+    "starts after the one before, and hands the failed task's dependents "
+    "to the last of them. A marker with nothing after it is refused.")
 
 # The delimiters of a shipped template's adjudication-only block. Text
 # between them reaches a rendered prompt only when that prompt is built for
@@ -2302,8 +2310,55 @@ def _refuted_remedy_type(item: dict) -> str:
     return "substance"
 
 
-def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
-                                         form_debt: dict | None = None) -> list[str]:
+# PRD v0.43 A.7: the optional key on a `petitioned` task record that holds a
+# pending form re-verification -- `{"obligation", "remedy"}`, written by
+# `apply_refuted_petition_adjudications` when review REFUTES the task's petition
+# with a `form` remedy, read by `LoopSupervisor._reverify_pending_form_remedies`, which
+# runs the one verify it stands for and removes the key when the verdict (or a
+# cancellation) lands. Persisted in `tasks.json` itself, so it survives a
+# restart; a 0.42 record simply never carries it.
+FORM_REVERIFY_KEY = "formReverify"
+
+FORM_REMEDY_NO_TEXT = "Petition REFUTED with no remedy stated."
+
+# Events (all additive): the record was written, was cancelled before a
+# verdict (the `reason` says why: settled, superseded, status ruling), and the
+# verdict that decided the task (`outcome`: validated | failed).
+FORM_REVERIFY_RECORDED_EVENT = "petition.form_reverify_recorded"
+FORM_REVERIFY_CANCELLED_EVENT = "petition.form_reverify_cancelled"
+FORM_REVERIFY_DECIDED_EVENT = "petition.form_reverify_decided"
+
+
+def pending_form_reverify(task) -> dict | None:
+    """The pending form re-verification recorded on `task`
+    (`FORM_REVERIFY_KEY`), or `None` when it carries none or the value is not
+    a record (a hand-edited or foreign shape is no pending verify)."""
+    if not isinstance(task, dict):
+        return None
+    record = task.get(FORM_REVERIFY_KEY)
+    return record if isinstance(record, dict) else None
+
+
+def form_reverify_debt_note(record: dict) -> dict:
+    """The one residual debt row (`{clause, observed, suggested}`, task 006's
+    `verifyNotes` shape) the engine records when a form re-verification
+    passes: the petition's obligation, what review found, and its remedy."""
+    remedy = record.get("remedy")
+    return {
+        "clause": str(record.get("obligation") or ""),
+        "observed": (
+            "Adjudication REFUTED the petition; the remedy is classified "
+            "'form' -- it changes no deliverable, only how it is produced. "
+            "The task's own criteria were re-verified and hold."),
+        "suggested": (remedy.strip() if isinstance(remedy, str)
+                      and remedy.strip() else FORM_REMEDY_NO_TEXT),
+    }
+
+
+def apply_refuted_petition_adjudications(
+        tasks_doc: dict, adjudications,
+        form_pending: list | None = None,
+        settled=()) -> list[str]:
     """Task 010 (requirement C.2, #114): the REFUTED counterpart to
     `record_confirmed_adjudications` -- but, unlike that function, this
     one is never persisted at run scope (`docs/petition-format.md`:
@@ -2328,26 +2383,30 @@ def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
       function did before task 008 (every pre-existing caller, none of
       which ever supplied `remedy_type`, is unaffected).
     - `"form"` (the remedy changes no deliverable, only how it is
-      produced -- PRD A.4) moves the task to `failed` exactly like
-      `"substance"` does, with the remedy on `validationNotes` and the
-      same `failureKind`: a REFUTED petition is never an acceptance, and
-      form debt is never validation (v0.38, #306, #320: only an operator
-      status ruling moves a `petitioned` task to `validated`). The
-      difference is only that a `form` remedy is advice, so no remedy task
-      is built from it (`refuted_remedy_cure_findings` gates on
-      `substance`), and the remedy is ALSO recorded as a debt-shaped note
-      (`{clause, observed, suggested}`, task 006's `verifyNotes` shape)
-      appended to `form_debt[task_id]` when the caller supplies that dict,
-      for the caller to hand to `state.record_debt_entries`/
-      `RunDir.record_debt` -- the same one write path the verify-notes
-      debt ledger already uses, never a second ledger writer. `form_debt`
-      is optional; this function's own job (routing the task) never
-      depends on the caller wanting the debt side effect too.
+      produced -- PRD A.4; PRD v0.43 A.7 changes what happens next) does NOT
+      fail the task: its deliverable may already meet its criteria. The
+      task stays `petitioned` and gains a pending form re-verification
+      (`FORM_REVERIFY_KEY`: the obligation and the remedy text), which
+      `LoopSupervisor._reverify_pending_form_remedies` runs as one independent verify
+      against the task's own `successCriteria` before the petition hold
+      check, any phase dispatch or any terminal success. Its pass moves the
+      task `petitioned -> validated` and records the remedy as one residual
+      debt row (`form_reverify_debt_note`, handed to `RunDir.record_debt`,
+      the one ledger writer); its rejection moves it to `failed` with that
+      verify's notes and no retry; a verifier fault leaves the record
+      pending. A `form` remedy is advice, so no remedy task is built from
+      it (`refuted_remedy_cure_findings` gates on `substance`), and form
+      debt is still never validation by itself: only a passing verify
+      validates. A `petitioned` task in `settled` (a waiver or a CONFIRMED
+      adjudication already settled it) is left alone: the newer decision
+      stands and no record is written. `form_pending`, when supplied, is
+      appended with the id of every task this call put a record on, for the
+      caller to persist and announce.
 
-    Returns the ids of every task this call moved to `failed` (both
-    branches), in plan order; a no-op call (nothing REFUTED, or nothing
-    `petitioned` to match against) returns `[]` and leaves `tasks_doc`
-    (and `form_debt`) untouched.
+    Returns the ids of every task this call moved to `failed` (the
+    `substance` branch only now), in plan order; a no-op call (nothing
+    REFUTED, or nothing `petitioned` to match against) returns `[]` and
+    leaves `tasks_doc` (and `form_pending`) untouched.
 
     A CONFIRMED entry in `adjudications` is silently ignored here --
     that side is `record_confirmed_adjudications`'s job, at run scope,
@@ -2377,22 +2436,21 @@ def apply_refuted_petition_adjudications(tasks_doc: dict, adjudications,
             own = _normalize_obligation(task_petition_obligation(t))
             if own and _obligation_confirmed(own, {norm}):
                 handled.add(t.get("id"))
+                if remedy_type == "form":
+                    if str(t.get("id")) in {str(x) for x in settled}:
+                        continue
+                    t[FORM_REVERIFY_KEY] = {
+                        "obligation": obligation,
+                        "remedy": remedy_text or FORM_REMEDY_NO_TEXT,
+                    }
+                    if form_pending is not None:
+                        form_pending.append(t.get("id"))
+                    continue
+                t.pop(FORM_REVERIFY_KEY, None)
                 t["status"] = "failed"
                 t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
-                t["validationNotes"] = remedy_text or (
-                    "Petition REFUTED with no remedy stated.")
+                t["validationNotes"] = remedy_text or FORM_REMEDY_NO_TEXT
                 changed.append(t.get("id"))
-                if remedy_type == "form":
-                    if form_debt is not None:
-                        form_debt.setdefault(t.get("id"), []).append({
-                            "clause": obligation,
-                            "observed": (
-                                "Adjudication REFUTED the petition; the "
-                                "remedy is classified 'form' -- it changes "
-                                "no deliverable, only how it is produced."),
-                            "suggested": remedy_text or (
-                                "Petition REFUTED with no remedy stated."),
-                        })
     return changed
 
 
@@ -2574,38 +2632,130 @@ _REMEDY_MAX_CLAUSES = 5
 _REMEDY_MARKER_RE = re.compile(r"(?i)\b(?:done|cured)\s+when\s*:")
 
 
-def remedy_marker_fold(remedy: str) -> "tuple[str, list[str]] | None":
-    """PRD v0.28 requirement C.1 (#276): split a REFUTED remedy's text at
-    its first case-insensitive `Done when:`/`Cured when:` marker
-    (`_REMEDY_MARKER_RE`). Returns `None` when `remedy` carries no such
-    marker at all -- the shape `transitions.review_remedy_errors` refuses
-    on the contract ladder rather than this function silently falling
-    back to folding the whole remedy, which is the exact defect (#276)
-    this task closes: review writes evidence first and criteria last, so
-    folding the whole text let the preamble crowd the actual criteria out
-    of a bounded `cured_when`.
+# PRD v0.43 A.6 (#351): ONE parser decides what a clause is in the text after
+# a remedy's done-list marker. A line is a MARKED item when it opens with a
+# decimal number plus `.` or `)`, or a `-`/`*` bullet, followed by whitespace
+# (or by nothing at all, which is an EMPTY marked item). The `(?:\s|$)` after
+# the marker keeps `1.5x`, `-5 degrees` and `*args` out of it.
+_MARKED_ITEM_RE = re.compile(r"^(?:\d+[.)]|[-*])(?:\s+(?P<content>.*))?$")
 
-    Otherwise returns `(preamble, clauses)`: `preamble` is the text BEFORE
-    the marker, stripped -- the only text that may ever reach the cure
-    task's `description`; `clauses` is the marker's own clause split
-    (`_REMEDY_CLAUSE_SPLIT_RE`) of the text AFTER it, blanks dropped.
-    Deliberately UNBOUNDED here -- the `_REMEDY_MAX_CLAUSES` bound is a
-    caller's question, never this function's: `refuted_remedy_cure_
-    findings` only ever uses the result once its own gate has confirmed
-    `clauses` is non-empty and within the bound, and `transitions.review_
-    remedy_errors` is that bound's own refusal gate, needing the raw
-    count to report it.
-    """
+
+class ParsedClauses(NamedTuple):
+    """`parse_remedy_clauses`' answer: the `clauses`, whether they came from a
+    `marked` list, and whether the text carried an `empty_item` (a line that
+    is a marker with no content, in a list or among prose lines alike --
+    refused by `transitions._remedy_item_errors`; `clauses` is `[]` then, so
+    no caller can fold half a list). `criteria` is the text a remedy cure
+    stores as its `successCriteria` (`remedy_cured_when`): one that
+    `parse_remedy_clauses` reads back as exactly these `clauses`, the same
+    way."""
+    clauses: list
+    marked: bool
+    empty_item: bool
+    criteria: str = ""
+
+
+def _remedy_lines(text: str) -> "tuple[list[str], list]":
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines, [_MARKED_ITEM_RE.match(ln) for ln in lines]
+
+
+def _prose_reading(text: str) -> "list[str] | None":
+    """The prose clauses of `text` when `parse_remedy_clauses` reads it as
+    prose (some non-blank line is not a marked item, and no line is an
+    empty one), else `None`."""
+    lines, matches = _remedy_lines(text)
+    if not lines or all(matches) or any(
+            m and not (m.group("content") or "").strip() for m in matches):
+        return None
+    return [c.strip() for c in _REMEDY_CLAUSE_SPLIT_RE.split(text)
+            if c.strip()]
+
+
+def parse_remedy_clauses(text: str) -> ParsedClauses:
+    """PRD v0.43 A.6 requirement 2: the clauses of `text`, the criteria after
+    a remedy's `Done when:`/`Cured when:` marker.
+
+    Any non-blank line that is a marker with no content (`2.`, `-`) is an
+    `empty_item` and yields no clauses, whatever the other lines are. The
+    text is a marked list when EVERY non-blank line opens with a marker
+    (`_MARKED_ITEM_RE`) followed by content; it then has one clause per
+    line, markers stripped, each item's content (internal punctuation
+    included) and the list's order kept. Anything else -- including a mix
+    of prose and list lines -- is split by the prose parser
+    (`_REMEDY_CLAUSE_SPLIT_RE`), blanks dropped. Blank or non-`str` text has
+    no clauses. Never bounded here: `_REMEDY_MAX_CLAUSES` is a caller's
+    question.
+
+    `criteria` is what a cure built from this text stores, chosen so that
+    this parser reads it back the same way (the cure criteria repair asks
+    it again): a marked list keeps its own lines, markers as written, blank
+    lines dropped; prose clauses are joined with `; ` as before, unless
+    that join would itself read as a marked item (a first clause opening
+    on `- `, `1. `...), in which case the prose text is kept as written.
+
+    Only remedy text is read this way: an ordinary review finding's
+    `cured_when` and a task's own `successCriteria` keep the prose count
+    `plan_ingestion.lint_proposal` holds them to."""
+    if not isinstance(text, str) or not text.strip():
+        return ParsedClauses([], False, False, "")
+    lines, matches = _remedy_lines(text)
+    contents = [(m.group("content") or "").strip() if m else None
+                for m in matches]
+    marked = all(matches)
+    if any(c == "" for c in contents):
+        return ParsedClauses([], marked, True, "")
+    if marked:
+        return ParsedClauses(contents, True, False, "\n".join(lines))
+    clauses = _prose_reading(text) or []
+    joined = "; ".join(clauses)
+    criteria = joined if _prose_reading(joined) == clauses else text.strip()
+    return ParsedClauses(clauses, False, False, criteria)
+
+
+def marked_list_clauses(text: str) -> "list[str] | None":
+    """The clauses of `text` when it is a well-formed marked list, else
+    `None` (prose, blank, or text with an empty marked item): the question
+    the cure criteria repair asks of a remedy cure's criterion."""
+    parsed = parse_remedy_clauses(text)
+    return parsed.clauses if parsed.marked and not parsed.empty_item else None
+
+
+def remedy_cured_when(parsed: ParsedClauses) -> str:
+    """The `cured_when` a parsed remedy folds to: `parsed.criteria`, which
+    `parse_remedy_clauses` reads back as the same clauses, marked or prose
+    alike, so the contract check, the insertion gate and the cure criteria
+    repair never disagree on what the criterion is."""
+    return parsed.criteria
+
+
+def remedy_marker_parse(remedy: str) -> "tuple[str, ParsedClauses] | None":
+    """PRD v0.28 requirement C.1 (#276) and v0.43 A.6: split a REFUTED
+    remedy's text at its first case-insensitive `Done when:`/`Cured when:`
+    marker (`_REMEDY_MARKER_RE`). `None` when `remedy` carries no marker --
+    the shape `transitions.review_remedy_errors` refuses on the contract
+    ladder rather than this function folding the whole remedy (#276).
+
+    Otherwise `(preamble, parsed)`: `preamble` is the text BEFORE the marker,
+    stripped -- the only text that may reach the cure task's `description`;
+    `parsed` is `parse_remedy_clauses` of the text AFTER it. Deliberately
+    UNBOUNDED: `_REMEDY_MAX_CLAUSES` is a caller's question."""
     if not isinstance(remedy, str):
         return None
     match = _REMEDY_MARKER_RE.search(remedy)
     if match is None:
         return None
-    preamble = remedy[:match.start()].strip()
-    clauses = [c.strip() for c
-               in _REMEDY_CLAUSE_SPLIT_RE.split(remedy[match.end():])
-               if c.strip()]
-    return preamble, clauses
+    return (remedy[:match.start()].strip(),
+            parse_remedy_clauses(remedy[match.end():]))
+
+
+def remedy_marker_fold(remedy: str) -> "tuple[str, list[str]] | None":
+    """`remedy_marker_parse` reduced to `(preamble, clauses)`; a marked list
+    with an empty item folds to no clauses at all."""
+    parsed = remedy_marker_parse(remedy)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1].clauses
 
 
 def failed_task_covered_by_remedy(task: dict, tasks: list[dict]) -> bool:
@@ -2655,7 +2805,9 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     WORSE than nothing -- `apply_refuted_petition_adjudications` moves the
     matching `petitioned` task to `failed`, whose only legal successor is
     `skipped` (`transitions.TASK_STATUS_TABLE`), so `validationNotes` drove
-    no retry and every dependent of it was doomed.
+    no retry and every dependent of it was doomed. (A `form` remedy is not
+    that case: PRD v0.43 A.7 leaves its task `petitioned` with a pending
+    form re-verification and builds no task here.)
 
     An entry earns a record only when ALL SEVEN of these hold:
 
@@ -2669,9 +2821,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     4. `_refuted_remedy_type(item) == "substance"` -- the ADVICE/WORK
        discriminator, and it needs no new contract field, because
        requirement A.4 (#155) already defines `"form"` as a remedy that
-       changes NO deliverable, only how one is produced, already routes it
-       to `validated` plus a debt row, and already calls it explicitly
-       never a retry driver. That IS advice. `"substance"` -- "actually
+       changes NO deliverable, only how one is produced, and calls it
+       explicitly never a retry driver. That IS advice: since PRD v0.43 A.7
+       the task it names is not failed but re-verified once against its own
+       criteria (`apply_refuted_petition_adjudications`,
+       `FORM_REVERIFY_KEY`), and the remedy becomes one residual debt row
+       when that verify passes -- never a task built from it. `"substance"` -- "actually
        requires a different deliverable", and the default for every entry
        omitting the field -- is work.
     5. The obligation matches an entry in `open_petitions` by this module's
@@ -2722,8 +2877,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
        across a resume would be the one the rewording walks past.
     7. `remedy_marker_fold(remedy)` finds a case-insensitive `Done when:`/
        `Cured when:` marker (PRD v0.28 requirement C.1/C.2, #276), and the
-       text after it folds to at least one and at most `_REMEDY_MAX_
-       CLAUSES` clauses. Both failure shapes -- no marker at all, or more
+       text after it folds to at least one clause, and to at most
+       `_REMEDY_MAX_CLAUSES` unless it is a MARKED list (PRD v0.43 A.6
+       requirement 3), which may run longer: it yields one finding per
+       part of at most that many items, in list order, each carrying
+       `chain_part`/`chain_parts` so `state.insert_cure_tasks` chains
+       them. Both failure shapes -- no marker at all, or more prose
        clauses than the bound -- are `transitions.review_remedy_errors`'
        own contract-ladder refusal (the same ladder an overlong `cured_
        when` is refused on today, #171): review.md tells a judge to write
@@ -2753,10 +2912,12 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
     engine-filed obligation (`task_petition_obligation`) fuzzy-matching
     this one -- i.e. the task this very refutation just failed -- its id
     is appended to `evidence` as `"(petition REFUTED for task <id>)"`.
-    That suffix is load-bearing, not decoration: it is what makes
-    `insert_cure_tasks`' existing whole-word `_failed_task_ids_named_in`
-    scan recognise the dead task and hand every one of its dependents to
-    the remedy task.
+    The same id is carried as `petitioned_task_id`, and that key -- not
+    the suffix -- is what `insert_cure_tasks` redirects on (PRD v0.43
+    A.6): on the engine's own remedy pass it hands the dependents of that
+    donor, and of no other task the preamble happens to name, to the
+    remedy task (to the LAST part of a chain). The suffix stays as context
+    in the cure task's `description`.
 
     `cured_when` is the marker's own clause split of the text AFTER it,
     joined verbatim -- never truncated here, because gate 7 above already
@@ -2830,12 +2991,25 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
         # OLD unconditional clause-split used to truncate silently; this
         # gate is what makes "never silently truncated" (#276) hold even
         # on the degenerate path where the ladder never got the chance.
-        fold = remedy_marker_fold(remedy)
+        fold = remedy_marker_parse(remedy)
         if fold is None:
             continue
-        preamble, clauses = fold
-        if not clauses or len(clauses) > _REMEDY_MAX_CLAUSES:
+        preamble, parsed = fold
+        clauses = parsed.clauses
+        if not clauses or (len(clauses) > _REMEDY_MAX_CLAUSES
+                           and not parsed.marked):
             continue
+        # PRD v0.43 A.6 requirement 3: a marked list past the bound is
+        # accepted and cut into consecutive parts of at most
+        # `_REMEDY_MAX_CLAUSES` items, one finding each, in list order.
+        # `parsed.criteria` of a marked list is its own lines, so a part's
+        # `cured_when` is its lines joined -- which `parse_remedy_clauses`
+        # reads back as exactly that part's items.
+        lines = parsed.criteria.split("\n")
+        parts = [lines[i:i + _REMEDY_MAX_CLAUSES]
+                 for i in range(0, len(lines), _REMEDY_MAX_CLAUSES)]
+        if len(clauses) <= _REMEDY_MAX_CLAUSES:
+            parts = [None]
         seen.append(norm)
         # The preamble -- the text BEFORE the marker -- is the only remedy
         # text that ever reaches `evidence`, and therefore the cure task's
@@ -2855,20 +3029,28 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
                 evidence = f"{evidence} {suffix}" if evidence else suffix
                 petitioned_task_id = t.get("id")
                 break
-        finding = {
-            "severity": "blocking",
-            "curable": True,
-            "clause": obligation.strip(),
-            "evidence": evidence,
-            "cured_when": "; ".join(clauses),
-            "remedy_for": obligation.strip(),
-        }
-        if petitioned_task_id is not None:
-            # PRD v0.37 requirement A.4: on a phased plan the remedy task
-            # lands in the petitioned task's phase (`state.insert_cure_
-            # tasks` reads this key; it is not part of the task).
-            finding["petitioned_task_id"] = petitioned_task_id
-        out.append(finding)
+        for part_index, part in enumerate(parts, start=1):
+            finding = {
+                "severity": "blocking",
+                "curable": True,
+                "clause": obligation.strip(),
+                "evidence": evidence,
+                "cured_when": (remedy_cured_when(parsed) if part is None
+                               else "\n".join(part)),
+                "remedy_for": obligation.strip(),
+            }
+            if petitioned_task_id is not None:
+                # PRD v0.37 requirement A.4: on a phased plan the remedy task
+                # lands in the petitioned task's phase (`state.insert_cure_
+                # tasks` reads this key; it is not part of the task).
+                finding["petitioned_task_id"] = petitioned_task_id
+            if part is not None and len(parts) > 1:
+                # PRD v0.43 A.6: `state.insert_cure_tasks` chains the parts
+                # of one remedy by `dependsOn` in this order and redirects
+                # the petitioned task's dependents onto the LAST part only.
+                finding["chain_part"] = part_index
+                finding["chain_parts"] = len(parts)
+            out.append(finding)
     return out
 
 

@@ -342,6 +342,10 @@ footer.autorefresh {
   overflow: auto;
 }
 
+/* D.1: the rendered view of a dialog body is built DOM, not preformatted text. */
+.text-dialog .dialog-rendered { white-space: normal; }
+.preview-toggle { margin: 0 0 0.4rem; font-size: 0.8rem; }
+
 .text-dialog .dialog-close { margin-top: 0.6rem; }
 
 /* Task 020 (#81): the iteration dialog's three labelled regions -- outcome
@@ -527,6 +531,51 @@ footer.autorefresh {
 .artifact-browser .artifact-preview-text { max-height: 50vh; overflow: auto; white-space: pre-wrap; }
 .artifact-browser .artifact-preview-html { width: 100%; height: 50vh; border: 1px solid var(--border); }
 .artifact-browser .artifact-preview-image { display: block; max-width: 100%; max-height: 50vh; }
+
+/* rendered markdown preview (D.1): every top-level node carries `.md`; coloured only through the theme variables */
+:is(.md, .md *) { overflow-wrap: anywhere; }
+:is(h1, h2, h3, h4, h5, h6).md, .md :is(h1, h2, h3, h4, h5, h6) { margin: 0.8rem 0 0.35rem; line-height: 1.25; }
+p.md, .md p { margin: 0.4rem 0; line-height: 1.45; }
+.md code, code.md { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em;
+  background: rgba(127, 127, 127, 0.15); padding: 0.05rem 0.25rem; border-radius: 3px; }
+pre.md, .md pre { overflow: auto; padding: 0.5rem; background: rgba(127, 127, 127, 0.12);
+  border: 1px solid var(--border); border-radius: 4px; }
+.md pre code, pre.md code { background: none; padding: 0; }
+blockquote.md, .md blockquote { margin: 0.4rem 0; padding: 0 0.8rem; border-left: 3px solid var(--border); color: var(--muted); }
+:is(ul, ol).md, .md :is(ul, ol) { margin: 0.4rem 0; padding-left: 1.5rem; }
+table.md, .md table { border-collapse: collapse; margin: 0.5rem 0; }
+.md :is(th, td) { border: 1px solid var(--border); padding: 0.2rem 0.5rem; }
+.md .md-align-center { text-align: center; }
+.md .md-align-right { text-align: right; }
+hr.md, .md hr { border: 0; border-top: 1px solid var(--border); }
+.md a { color: var(--accent); }
+img.md, .md img { max-width: 100%; }
+
+/* JSON / JSONL preview tree (D.1): token colours per theme. The tree paints its own background so the
+   dark palette stays legible whatever the page behind it is. */
+.json-tree {
+  --json-bg: #f6f8fa; --json-fg: #24292e; --json-key: #6f42c1; --json-string: #0a7d34;
+  --json-number: #005cc5; --json-bool: #b31d28; --json-null: #6a737d; --json-marker: #b08800;
+}
+@media (prefers-color-scheme: dark) {
+  .json-tree {
+    --json-bg: #0d1117; --json-fg: #c9d1d9; --json-key: #d2a8ff; --json-string: #7ee787;
+    --json-number: #79c0ff; --json-bool: #ff7b72; --json-null: #8b949e; --json-marker: #e3b341;
+  }
+}
+.artifact-browser .json-tree { max-height: 50vh; overflow: auto; background: var(--json-bg); color: var(--json-fg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 0.5rem; margin: 0; }
+pre.json-tree, .json-tree pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.json-tree pre { margin: 0; background: none; }
+/* one row per output line; the indent is its depth (set by app.js through the CSSOM), never text */
+.json-row { --json-depth: 0; display: block; padding-left: calc(var(--json-depth) * 2ch); }
+.json-tree .json-record + .json-record { margin-top: 0.4rem; padding-top: 0.4rem; border-top: 1px dashed var(--border); }
+.json-key { color: var(--json-key); }
+.json-string { color: var(--json-string); }
+.json-number { color: var(--json-number); }
+.json-bool { color: var(--json-bool); }
+.json-null { color: var(--json-null); }
+.json-invalid-marker { color: var(--json-marker); font-weight: 600; margin-right: 0.5rem; }
 
 /* fault badge (task 026, #18.4) -- the way in to the fault explanation, on a
    failed/aborted run's state pill and on a degraded card's infra-wait block.
@@ -771,3 +820,13 @@ a.parked-panel-link { color: inherit; text-decoration: underline; }
 .spend-bar.warn .spend-bar-fill { background: #d97706; }
 .spend-bar.spent .spend-bar-fill { background: #b91c1c; }
 .spend-bar.notional .spend-bar-fill { opacity: 0.6; }
+
+/* PRD v0.43 D.2: the task table's tier column (between status and title).
+   Under 700px the column folds into the status cell -- the inline copy shows,
+   the column hides -- so the table gains no horizontal scroll. */
+.pill-tier-spent { color: var(--err); border-color: var(--err); }
+.task-tier-inline { display: none; }
+@media (max-width: 700px) {
+  th.task-tier-col, td.task-tier { display: none; }
+  .task-tier-inline { display: inline; }
+}

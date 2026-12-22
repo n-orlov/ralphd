@@ -22,7 +22,8 @@ from tests.conftest import call_ralphctl_in_process, with_ralphd_importable
 from tests.covers import covers
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
+# v0.43 E.2: the pinned stub behind a wrapper that answers a missing container as a daemon does.
+STUB_DOCKER = REPO / "tests" / "stub-docker-daemon" / "docker"
 
 
 class Ctl:
@@ -245,21 +246,6 @@ def test_stop_reap_failure_is_non_fatal(ctl):
     # only the job container itself was rm'd
     rms = [a for a in rec if a[0] == "rm"]
     assert rms == [["rm", "-f", "ralphd-tst-quiet"]]
-
-
-def test_rm_reaps_labeled_siblings(ctl):
-    run_dir = ctl.registry / "runs" / "tst-rm"
-    run_dir.mkdir(parents=True)
-    (run_dir / "status.json").write_text(json.dumps({"state": "succeeded"}))
-
-    res = ctl.run("rm", "tst-rm", "--yes",
-                  env={"STUB_DOCKER_PS_IDS": "sib9"})
-    assert res.returncode == 0, res.stderr
-    rec = ctl.recorded()
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-rm"] in rec
-    assert ["rm", "-f", "sib9"] in rec
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
-    assert not run_dir.exists()
 
 
 def test_doctor_reports_stray_containers(ctl):

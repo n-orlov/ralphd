@@ -123,7 +123,8 @@ marker, for one) settles nothing: the petition stays outstanding:
   the run knows exactly what to do differently — written as WORK whose
   completion is checkable (the end state that will be true once it is
   done), because a `substance` remedy (`remedy_type`, the default when the
-  field is omitted) is inserted as ONE cure task on `state.insert_cure_
+  field is omitted) is inserted as one cure task (a chain of them for a long
+  marked list, below) on `state.insert_cure_
   tasks`' own path, `origin: "review-cure"`, stamped `remedyFor` with the
   obligation. Write it in this exact shape (PRD v0.28 requirement
   C.1/C.2, #276): evidence first, then a literal, case-insensitive `Done
@@ -133,12 +134,20 @@ marker, for one) settles nothing: the petition stays outstanding:
   remedy at that marker: only the text AFTER it folds into the cure
   task's `successCriteria`; the text BEFORE it (the evidence) reaches
   only the task's `description`, never a criterion. A remedy with no
-  marker at all, or whose criteria after the marker overrun the bound, is
-  refused on review's own contract ladder — `transitions.review_remedy_
+  marker at all, or whose PROSE criteria after the marker overrun the
+  bound, is refused on review's own contract ladder — `transitions.review_remedy_
   errors`, naming the rule, the exact sibling of the ladder refusal an
   overlong `cured_when` already gets — and re-asked rather than silently
-  truncated. Every dependent of the `petitioned` task the refutation
-  just failed is re-pointed onto that task, so the refutation leaves no
+  truncated. The exception is a MARKED list (PRD v0.43 A.6, #351): when
+  every line after the marker opens with `1.`, `1)`, `-` or `*` plus its
+  text, each line is one criterion and the list may run past the bound.
+  It is inserted, in one atomic write, as consecutive cure tasks of at
+  most `_REMEDY_MAX_CLAUSES` items each, chained by `dependsOn` in the
+  list's order (the title of each reads `(part i of n)`), every one
+  keeping `remedyFor`, the petitioned task's phase and its own lineage
+  entry; a marked line with no text is refused. Every dependent of the
+  `petitioned` task the refutation
+  just failed is re-pointed onto that task (onto the LAST part of a chain), so the refutation leaves no
   doomed remainder, and the failed task is not itself a dead end while a
   live remedy cure covers it. A remedy cure that is petitioned in its turn
   is adjudicated like any petition: REFUTED with another `substance`
@@ -146,10 +155,25 @@ marker, for one) settles nothing: the petition stays outstanding:
   obligation that opens on a different task id is a different obligation,
   however much text it shares), and only an adjudication that leaves the
   hold unchanged parks the run. A `form` remedy — one that changes no deliverable, only
-  how one is produced — is advice and needs no marker: it fails the
-  `petitioned` task like a `substance` remedy does, becomes a debt row, and
-  builds no cure task. A REFUTED petition never validates a task; only an
-  operator status ruling moves a `petitioned` task to `validated`. The insertion happens only for a petition
+  how one is produced — is advice and needs no marker, and it does not fail
+  the task: the task stays `petitioned` and the engine records a pending form
+  re-verification on it (`formReverify` in `tasks.json`, so it survives a
+  restart). Before the petition hold check, any phase dispatch or any success,
+  the engine runs ONE independent verify of the task against its own
+  `successCriteria` at the current head, in either mode and whatever the
+  task's earlier validation attempts; the verify's prompt carries the remedy
+  under `## Form remedy recorded by review` and says it is not a criterion. A
+  pass moves the task `petitioned -> validated` and records the remedy as one
+  residual debt row; a rejection moves it to `failed` with that verify's notes
+  and no retry; a verifier that reaches no verdict leaves the record pending
+  and it is run again. Until the verdict the task satisfies no dependency and
+  allows no phase or final success. A settlement (waiver, CONFIRMED
+  adjudication), a `validated` task that supersedes it or an operator status
+  ruling in between cancels the record, and the newer decision stands. No cure
+  task is built, and no adjudication validates a task by itself: only that
+  verify (or an operator ruling) does. The path is the same whether review
+  refuted in a final review, a phase review, the mid-run adjudication episode
+  or the hold prompt. The insertion happens only for a petition
   still OPEN on disk, only
   once per obligation, and on both the mid-run adjudication episode and an
   ordinary run-ending review pass (task 019, requirement D.2, #220 —
@@ -212,9 +236,13 @@ itself was already in place and did not need building.
 
 Teaching `_verify_task` to look at open petitions directly, on top of that
 seam, would either duplicate a decision it already makes correctly --
-REFUTED already routes the task straight to `failed`, bypassing verify
-entirely; CONFIRMED already persists the obligation as a settled residual
-that review, not verify, accounts for -- or it would let an open, still-
+REFUTED with a `substance` remedy already routes the task straight to
+`failed`, bypassing verify entirely, and REFUTED with a `form` remedy (PRD
+v0.43 A.7) already hands the task to exactly one engine-run verify against its
+own `successCriteria`, with the remedy shown as context and not as a criterion
+(see the refuted-petition paragraph above); CONFIRMED already persists the
+obligation as a settled residual that review, not verify, accounts for -- or
+it would let an open, still-
 unsettled filing change verify's OWN judgment of whether the criteria are
 met. The second of those is exactly what `task-verify.md`'s "trusting nothing
 the worker wrote about its own work" doctrine and the PRD's standing

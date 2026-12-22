@@ -37,15 +37,23 @@ def test_run_detail_proxies_live_status_tasks_and_logs(tmp_path, live, ui):
 
     server = ui(run.registry)
 
-    code, detail = server.get(f"/api/runs/{run.run_id}")
-    assert code == 200
-    assert detail["live"] is True
+    def live_detail():
+        code, body = server.get(f"/api/runs/{run.run_id}")
+        assert code == 200
+        return body if body["live"] is True else None
+
+    detail = wait_for_event(live_detail, what="the hub reporting the run live",
+                            bound=scaled(30))
     assert detail["status"]["runId"] == run.run_id
     assert isinstance(detail["tasks"], dict)
 
-    code, logs = server.get(f"/api/runs/{run.run_id}/logs?tail=50")
-    assert code == 200
-    assert logs["live"] is True
+    def live_logs():
+        code, body = server.get(f"/api/runs/{run.run_id}/logs?tail=50")
+        assert code == 200
+        return body if body["live"] is True else None
+
+    logs = wait_for_event(live_logs, what="the hub reporting the run's logs live",
+                          bound=scaled(30))
     # task 014: server-rendered lines (through the same `log_render`
     # module `ralphctl logs` uses), not raw NDJSON text -- so app.js
     # doesn't need to reimplement event-to-text rendering.

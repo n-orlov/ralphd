@@ -232,6 +232,34 @@ def test_the_midrun_adjudication_prompt_also_carries_the_remedy_shape_rule(
     assert "Done when" in prompt and "Cured when" in prompt
 
 
+def test_every_petition_adjudication_prompt_says_a_long_marked_list_is_chained(
+        tmp_path):
+    """PRD v0.43 requirement A.6: the review prompt built for an open
+    petition (run-ending review), the one the outstanding-petitions block
+    extends, and the mid-run episode's own prompt each tell the judge that a
+    MARKED list longer than five items is accepted and inserted as chained
+    cure tasks, the failed task's dependents waiting on the last -- and none
+    still promises exactly one cure task."""
+    reports = tmp_path / "open" / "ws" / "artifacts" / "reports"
+    reports.mkdir(parents=True)
+    (reports / "v0.15-petitions.md").write_text(OPEN_PETITION_MD)
+    sup = _supervisor(tmp_path / "open")
+    review_prompt = sup.build_prompt(
+        "review", extra=sup._review_extra_context())
+    midrun_prompt = sup.build_prompt("review", extra=sup._midrun_adjudication_extra([
+        {"obligation": "Requirement B, DoD predicate 9",
+         "type": "environmental", "evidence": "no route"}]))
+    for prompt in (review_prompt, midrun_prompt):
+        flat = " ".join(prompt.split())
+        assert "marked list" in flat.lower()
+        assert "consecutive cure tasks of at most 5" in flat
+        assert "last" in flat
+        assert "becomes ONE cure task" not in flat
+        assert "builds ONE cure task" not in flat
+    # the rule constant itself, rendered into both, carries the exception
+    assert "A MARKED list is the one exception" in petitions.REMEDY_SHAPE_RULE
+
+
 def test_render_adjudication_only_blocks_keeps_or_drops_the_block_whole():
     tpl = ("before\n" + petitions.ADJUDICATION_ONLY_BEGIN + "\nRULE BODY\n"
            + petitions.ADJUDICATION_ONLY_END + "\nafter\n")

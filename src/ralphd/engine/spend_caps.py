@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import state
-from .config import HARNESS_FORCED_BASIS, MODEL_HATS, ZERO_PRICED_BASES
+from .config import MODEL_HATS, ZERO_PRICED_BASES, forced_basis
 from .llm import _provider_key, _tier_leaf_ref
 from .pricing import RATE_KEYS
 
@@ -635,11 +635,12 @@ def counted_spend(usage: object, model: str | None,
 def running_spend(usage: object, model: str | None, pricing: object) -> float:
     """What a live iteration has spent so far, from the usage a runner folded
     after its latest message. A priced iteration is exactly
-    `state.iteration_spend` (pi and codex fold a quoted or derived price per
-    message). An unpriced one -- which is every claude-code iteration until
-    the final SDK result arrives with the list price -- is its tokens so far
-    at the rate the chain holds for `model` (the highest rate of its family
-    when the chain holds none for that very id), never $0. The boundary
+    `state.iteration_spend` (pi, codex and an opted-in claude-code endpoint
+    call fold a quoted or derived price per message; a subscription
+    claude-code call in a run is watched without a table, E.6). An unpriced
+    one is its tokens so far at the rate the chain holds for `model` (the
+    highest rate of its family when the chain holds none for that very id),
+    never $0. The boundary
     count of an unpriced iteration uses the family's highest rate, so a cap
     this figure crosses is a cap the boundary sees crossed as well."""
     base = state.iteration_spend(usage)
@@ -725,19 +726,31 @@ class SpendWatch:
 NOTIONAL_NOTE = "notional, list-equivalent"
 
 
+def _route_basis(job, harness: str, model: str | None) -> str | None:
+    """The billing basis of `harness` running on `model` under `job`: the
+    harness's forced basis unless the route is an opted-in claude-code
+    endpoint (E.6), else the job's stamped basis, None for an unstamped run."""
+    forced = forced_basis(harness, model, getattr(job, "anthropic_compatible", None))
+    if forced is not None:
+        return forced
+    billing = job.billing_for(harness, model)
+    return billing[1] if billing else None
+
+
 def notional_hats(job) -> set[str]:
     """The cap keys whose counted spend is notional under `job`: a hat whose
     route bills nothing per token (a subscription, or a route declared free)
     counts its list-equivalent price, so its figure is never a bill. `total`
-    is notional when any hat is."""
+    is notional when any hat is.
+
+    E.6: a hat is judged on every model it may run on (its plain model and
+    each tier rung, `hat_models`): one rung on a zero-priced route makes it
+    potentially notional, whatever the other rungs bill."""
     out: set[str] = set()
     for hat in MODEL_HATS:
         harness = job.harness_for(hat)
-        basis = HARNESS_FORCED_BASIS.get(harness)
-        if basis is None:
-            billing = job.billing_for(harness)
-            basis = billing[1] if billing else None
-        if basis in ZERO_PRICED_BASES:
+        if any(_route_basis(job, harness, model) in ZERO_PRICED_BASES
+               for model in hat_models(job, hat)):
             out.add(hat)
     if out:
         out.add(TOTAL)

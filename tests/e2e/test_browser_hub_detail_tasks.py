@@ -462,9 +462,10 @@ def test_a_hyphenated_status_pill_never_breaks_across_two_lines(tmp_path, pw):
 
         # Task 036 (G.4) added the time/cost columns after title -- 5
         # headers now, not 3 -- but the squeeze rules above only target the
-        # first three (id/status/title), which is all this test's pill-wrap
-        # property needs.
-        assert int(pw.eval_js(_SQUEEZE)) == 5
+        # first three, which is all this test's pill-wrap property needs.
+        # PRD v0.43 D.2 put the tier column between status and title: 6
+        # headers, the third squeezed one being the tier column.
+        assert int(pw.eval_js(_SQUEEZE)) == 6
         width = float(pw.eval_js(_PILL_WIDTH))
         height = float(pw.eval_js(_PILL_HEIGHT))
         cell = float(pw.eval_js(_PILL_CELL_WIDTH))
@@ -1544,6 +1545,8 @@ def test_run_detail_opens_the_state_document_dialogs(tmp_path, pw):
         assert int(pw.eval_js(_DIALOGS)) == 0
 
         # -- the worker's notes --------------------------------------------
+        # D.1: this asserts the raw (0.42) view, which the viewer chooses
+        pw.eval_js("(localStorage.setItem('ralphd.preview.mode', 'raw'), 'ok')")
         pw.click('button.document-item[data-document="notes"]')
         body = _wait_for(pw, "document.querySelector('.text-dialog').textContent",
                          "document:  notes")

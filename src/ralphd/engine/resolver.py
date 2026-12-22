@@ -490,7 +490,10 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
     and `in-progress` by name, every other status because `skip` is the only
     status move a resolver has); a `skip` of a task no task inserted in the
     same edit names in `supersedes`; a dependent of a skipped task whose
-    `dependsOn` still names it or names no task that supersedes it; inserted
+    `dependsOn` still names it or names no task that supersedes it (and,
+    v0.43 A.6, a dependent the edit moves off an unskipped `failed` or
+    `petitioned` task a same-edit insert supersedes onto no task that
+    supersedes it); inserted
     ids that do not continue the plan's numbering; a dependency the edit
     breaks (an id the plan does not hold, a self-edge, a cycle).
     """
@@ -509,6 +512,8 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
     phases = state.plan_phase_ids(tasks_doc)
     before = {tid: [str(d) for d in t.get("dependsOn") or []]
               for tid, t in by_id.items()}
+    before_status = {tid: t.get("status", "pending")
+                     for tid, t in by_id.items()}
 
     # inserts first, so a skip / update can name a task the same edit adds
     for index, op in enumerate(ops):
@@ -654,6 +659,73 @@ def apply_plan_edit(plan_edit: dict, tasks_doc: dict, *,
                     "longer names a task that supersedes it "
                     f"({', '.join(sorted(replacements))}): the obligation "
                     "would be dropped, not carried")
+    # PRD v0.43 A.6: the same rule for a `failed`/`petitioned` task a
+    # same-edit insert supersedes but the edit leaves unskipped: a dependent
+    # the edit moves off it must wait on a task that supersedes it, or it
+    # would run before any replacement validates.
+    for sid, successors in superseded_by.items():
+        if (sid in skipped or before_status.get(sid) not in
+                state.REPOINTABLE_DONOR_STATUSES):
+            continue
+        replacements = set(successors)
+        for task in tasks:
+            tid = str(task.get("id"))
+            deps = [str(d) for d in task.get("dependsOn") or []]
+            if (tid in original and sid in before.get(tid, [])
+                    and sid not in deps and not replacements & set(deps)):
+                errors.append(
+                    f"task {tid} depended on {before_status[sid]} task {sid} "
+                    "and no longer names a task that supersedes it "
+                    f"({', '.join(sorted(replacements))}): the obligation "
+                    "would be dropped, not carried")
+    # PRD v0.43 A.6: several inserts superseding one `failed`/`petitioned`
+    # task the edit does not skip are never re-pointed automatically (there
+    # is no single successor to take its dependents), so the lint names
+    # every dependent the edit leaves on it: the resolver re-points each
+    # explicitly, onto whichever successor carries its obligation.
+    for sid, successors in superseded_by.items():
+        if (len(set(successors)) < 2 or sid in skipped
+                or before_status.get(sid) not in
+                state.REPOINTABLE_DONOR_STATUSES):
+            continue
+        left = [str(t.get("id")) for t in tasks
+                if str(t.get("id")) in original and str(t.get("id")) != sid
+                and sid in [str(d) for d in t.get("dependsOn") or []]]
+        if left:
+            errors.append(
+                f"task(s) {', '.join(left)} still depend on "
+                f"{before_status[sid]} task {sid}, which "
+                f"{len(set(successors))} tasks inserted in this edit "
+                f"supersede ({', '.join(sorted(set(successors)))}): several "
+                "successors are never re-pointed automatically; re-point "
+                "each dependent (a task-update replacing "
+                f"{sid} with the successor that carries its obligation) in "
+                "the same edit")
+    # PRD v0.43 A.6: an edge the edit ADDS may not run forward onto a later
+    # phase (the gate keeps that phase closed until the dependent's own phase
+    # passes). Checked once every operation has applied, against both tasks'
+    # FINAL phase assignments: a `phase` change in the same update, or in a
+    # separate update before or after it, counts, for the engine's implicit
+    # re-points and the resolver's explicit ones alike.
+    if phases:
+        replacement_of = {tid: sid for sid, succ in superseded_by.items()
+                          for tid in succ}
+        for tid in updated:
+            task = by_id[tid]
+            own = state._phase_index(tasks_doc, task.get("phase"))
+            for edge in task.get("dependsOn") or []:
+                if str(edge) in before.get(tid, []):
+                    continue
+                other = by_id.get(str(edge))
+                theirs = state._phase_index(
+                    tasks_doc, (other or {}).get("phase"))
+                if own is not None and theirs is not None and theirs > own:
+                    role = (f"replacement {edge} (of {replacement_of[edge]})"
+                            if edge in replacement_of else f"task {edge}")
+                    errors.append(
+                        f"task {tid} (phase {task.get('phase')!r}) would "
+                        f"depend on {role} in the later phase "
+                        f"{other.get('phase')!r}")
     errors.extend(_graph_errors(tasks, touched))
     return ({"inserted": inserted, "updated": updated, "skipped": skipped},
             errors)

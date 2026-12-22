@@ -242,6 +242,10 @@ REFUSED_SIGNATURES: tuple[tuple[str, str], ...] = (
     ("cc-cli-missing", r"claude_code_cli_not_found"),
     # The agent uid resolved to root, so the wrapper was never spawned.
     ("cc-root", r"claude_code_runs_as_root"),
+    # A claude-code hat routed to the profile's Anthropic-compatible endpoint
+    # (E.6) found its endpoint or token variable unset: it never runs on the
+    # subscription instead.
+    ("cc-endpoint", r"claude_code_endpoint_not_configured"),
     # The codex wrapper found no OpenAI gateway to talk to and never started
     # `codex`: a configuration fault, not a provider one.
     ("codex-gateway", r"codex_gateway_not_configured"),
@@ -270,6 +274,10 @@ REFUSED_FAMILY_DESCRIPTIONS = {
     "cc-version": "the Claude Code CLI is below the minimum version ralphd runs",
     "cc-cli-missing": "the Claude Code CLI was not found",
     "cc-root": "the claude-code harness refuses to run the agent as root",
+    "cc-endpoint": ("a claude-code hat is routed to the profile's "
+                    "Anthropic-compatible endpoint and its endpoint or token "
+                    "variable is not set; it does not fall back to the "
+                    "subscription"),
     "codex-gateway": ("the codex harness found no OpenAI gateway configured "
                       "(AIGW_OPENAI_BASE_URL or AWS_BEARER_TOKEN_BEDROCK is "
                       "missing); configuration, not the provider: use an "
@@ -289,7 +297,7 @@ REFUSED_FAMILY_DESCRIPTIONS = {
 # The families that need no HTTP status: the harness refused before any
 # request was sent.
 REFUSAL_FAMILIES_WITHOUT_STATUS = frozenset(
-    {"cc-version", "cc-cli-missing", "cc-root", "codex-gateway",
+    {"cc-version", "cc-cli-missing", "cc-root", "cc-endpoint", "codex-gateway",
      "codex-version", "codex-cli-missing"})
 
 # The families that count only with the structured `http_status` a runner

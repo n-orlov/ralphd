@@ -3600,9 +3600,13 @@ def _ruling_review(adjudications, seen: list):
 
 
 _CONFIRMED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "CONFIRMED"}]
+# A `substance` ruling: it fails the task, the shape these two tests cover. A
+# REFUTED `form` remedy leaves the task petitioned with a pending
+# re-verification instead (PRD v0.43 A.7; test_form_reverify.py).
 _REFUTED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "REFUTED",
-             "remedy": "rerun the check with the fixture reset",
-             "remedy_type": "form"}]
+             "remedy": ("rerun the check with the fixture reset. Cured when: "
+                        "the check passes with the fixture reset"),
+             "remedy_type": "substance"}]
 
 
 @pytest.mark.parametrize("adjudications, outcome", [

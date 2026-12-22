@@ -1,6 +1,6 @@
 # ralphd solution technical specification
 
-**Implementation snapshot:** `0.32.2` (working tree on top of `34312979`), inspected 6 October 2026.
+**Implementation snapshot:** `0.43.0`.
 
 This document explains how the implemented harness turns a product requirement
 document (PRD) into a durable, supervised coding run. It is intended for engineers
@@ -57,7 +57,7 @@ invocation; it does not imply concurrent workers.
 |---|---|
 | Autonomous delivery | Plan, execute tasks, review the entire result, cure findings (bounded by `cure_pass_ceiling`, default 3) or start another approach. |
 | Task verification | Optional vigilant mode independently verifies each completion claim. |
-| Peer checks | Optional plan review before work, an optional one-off mid-plan review once a fixed fraction of the plan is done (`mid_plan_review`), and an optional blind verdict gate after the main reviewer approves. |
+| Peer checks | Optional plan review before work, an optional one-off mid-plan review once a fixed fraction of an unphased plan is done (`mid_plan_review`; a phased plan's phase reviews take its place), and an optional blind verdict gate after the main reviewer approves. |
 | Bounded recovery | Separate handling for infrastructure outages, work failures, signal interruptions, malformed responses, lack of progress, provider refusals and, on `claude-code` hats, subscription rate-limit windows. An exhausted job deadline or iteration budget holds the run in the resumable `exhausted` state instead of failing it. |
 | Task deferral | A worker can defer a task to a later time (`deferredUntil`); repeated CI-wait re-polls back off in wall-clock time instead of spending iterations. The operator can release a deferred task early. |
 | Operator intervention | Durable steering, rulings (`ralphctl rule`), amendments, interrupt, pause/unpause, answers to an `awaiting_input` question (`ralphctl answer`), budget changes, retry-now, undefer, and abort. |
@@ -192,16 +192,22 @@ as its weakest layer (profile, registry `config.yaml`, template,
 `--billing-payer`/`--billing-basis`, else the profile's `billing:` (the
 registry `config.yaml`'s for `--llm host`), else the profile name and
 `metered`. It is inlined into `job.yaml` so `resume` replays it, and
-`--llm none` writes none. A `claude-code` hat is always stamped
-`subscription`, under the registry's `subscription_payer` label when the
-run's profile is not itself a `claude-code` one. LLM profiles and engine
+`--llm none` writes none. A `claude-code` hat on a subscription route is
+always stamped `subscription`, under the registry's `subscription_payer` label
+when the run's profile is not itself a `claude-code` one; a `claude-code` hat
+whose resolved model the profile's `anthropic_compatible` block maps (E.6) is
+stamped with the profile's own payer and the block's basis. LLM profiles and engine
 environment overrides have their own documented merge rules. In particular, `RALPHD_NOTIFIER_URL` in the engine
 process overrides `job.yaml`'s notifier URL; the URL has a flag/template
 setting but no registry-wide default.
 
 The route check is local: it reads the placed pi `models.json` and makes no
-gateway call. A `claude-code` hat must name an `anthropic/` model. The engine
-exits before iteration 1 on an unroutable hat. `ralphctl llm test --hats`
+gateway call. A `claude-code` hat must name an `anthropic/` model, or an explicit
+ref mapped by the profile's `anthropic_compatible` `models`: a mapped ref passes
+whatever its prefix, when both the declared endpoint and token variables are set.
+A mapped ref with either variable unset fails closed
+(`claude_code_endpoint_not_configured`), and an unmapped non-`anthropic/` ref is
+refused. The engine exits before iteration 1 on an unroutable hat. `ralphctl llm test --hats`
 does the network check separately: it pings each distinct (harness, model)
 pair through the real runner in a throwaway container
 ([`engine/llm_ping.py`](../src/ralphd/engine/llm_ping.py)).
@@ -302,7 +308,7 @@ non-terminal states, each with one owner:
 No other engine path parks a run, and every stop is written to `status.json`
 before the engine waits on it. `awaiting_input` carries `inputQuestion`: its
 `kind` (`findings`, `secret`, `petition_hold`, `verified_unchanged` or `dead_end`), `trigger`
-(`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `commit_secret`,
+(`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `last_cure_pass`, `commit_secret`,
 `petition_hold`, `verified_unchanged`, `dead_end`), the
 blocking findings, this approach's cure rounds used and
 allowed, `expiresAt` and `onTimeout`. The commit-secret park (`kind: secret`) has
@@ -517,7 +523,7 @@ A park happens before an approach is archived, and only for findings:
 Two harness episodes run in the worker step but have no state in the table:
 
 - the mid-run petition adjudication episode, which runs before a verify pass;
-- the opt-in `--mid-plan-review` episode, once per approach.
+- the opt-in `--mid-plan-review` episode, once per approach of an unphased plan.
 
 **Run endings.** Running out of iterations or reaching the job deadline at a step
 boundary does not end the run `failed`: `_finish_exhausted` holds it in
@@ -728,7 +734,7 @@ or `contract`), and the notifier receives every escalation.
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task
 worker iteration. CONFIRMED settles the task and REFUTED fails it with its remedy
-(a `substance` remedy inserts the remedy cure; a remedy cure that is petitioned in its turn and
+(a `form` remedy instead leaves it `petitioned` with a pending re-verification, run before the next hold check; a `substance` remedy inserts the remedy cure, or a dependency-chained series of them for a marked list longer than five items; a remedy cure that is petitioned in its turn and
 REFUTED with another `substance` remedy gets the next remedy cure instead of parking the run);
 if the plan moved, the loop re-selects in the same pass, so a CONFIRMED outcome
 starts the first dependent immediately. The hold means the unsettled `petitioned`
@@ -809,17 +815,22 @@ the same pass that records it (`petitions.apply_confirmed_petition_adjudications
 the task keeps the status `petitioned`, gains a note naming the adjudication,
 and every dependent keeps its `dependsOn` edge, which the settled rule reads as
 satisfied. A `replacement_task_id` naming a task in the plan is added to each
-dependent beside that edge. A REFUTED adjudication fails the task instead
-(`failed`, remedy on `validationNotes`), form remedy included: form debt is
-never validation. A petitioned task reaches `validated` or `skipped` only through
+dependent beside that edge. A REFUTED adjudication with a `substance` remedy fails the task instead
+(`failed`, remedy on `validationNotes`); one with a `form` remedy leaves it
+`petitioned` with a pending form re-verification, which one engine-run verify
+turns into `validated` (the remedy becomes one residual debt row) or `failed`
+(that verify's notes, no retry). A petitioned task reaches `validated` or `skipped` only through
 an operator status ruling (`ralphctl amend <run> <task> --status
 validated|skipped`), which takes either move in both the base and the vigilant
-table, with one engine-only exception: when a `validated` task names the
+table, with two engine-only exceptions. When a `validated` task names the
 petitioned task in its `supersedes`, the engine itself moves it
 `petitioned -> skipped` (`transitions.ENGINE_SUPERSESSION_EXITS`,
 `state.apply_petition_supersession`), records the successor as `supersededBy`
-and re-points its dependents at that successor. A hat's report of either move is
-refused. An operator `--status` ruling also takes the un-reopen edge for a task
+and re-points its dependents at that successor. When the task carries a pending
+form re-verification, the engine itself moves it `petitioned -> validated` on
+that verify's pass or `petitioned -> failed` on its rejection
+(`transitions.ENGINE_FORM_REVERIFY_EXITS`, `LoopSupervisor._decide_form_reverify`).
+A hat's report of any of these moves is refused. An operator `--status` ruling also takes the un-reopen edge for a task
 a cure pass re-opened (`preCureStatuses`) and emits `task.un_reopened` with
 `source: "operator"`. The guard still refuses that edge from every hat.
 
@@ -857,7 +868,8 @@ stateDiagram-v2
     active --> pending: deferred or re-poll backoff, with deferredUntil
     active --> superseded: forced split children accepted
     active --> skipped: unsatisfiable report
-    petitioned --> failed: REFUTED, either remedy type (substance inserts a cure task, form records debt)
+    petitioned --> failed: REFUTED with a substance remedy (inserts a cure task or a chain of them), or a rejected form re-verification
+    petitioned --> validated: a passing form re-verification (REFUTED with a form remedy), the engine's own verdict
     petitioned --> validated: operator status ruling only
     petitioned --> skipped: operator status ruling, or the engine when a validated task supersedes it
     active --> failed: work failure
@@ -885,6 +897,13 @@ only: no hat may report it and no operator may rule it.
 **Validation attempts.** A task gets `VALIDATION_ATTEMPT_LIMIT` (3) validation
 attempts. A task that reaches `awaiting-validation` with the budget already spent
 fails as validation-exhausted without dispatching verify.
+
+**What verify is told of a rejection (v0.43 A.1).** A verify of a task whose
+`validationAttempts` is above zero carries a "Why the previous verify rejected
+this task" section with the attempt count and the task's current
+`validationNotes`, the reason written at that rejection, cut to its last 4,000
+characters with a marker when something was cut. A first verify, and a reopened
+task whose counter was reset while its old notes remain, carry no such section.
 
 **Deferral.** Deferral uses a timestamp on a pending task, not a separate status.
 The scheduler excludes a deferred task unconditionally, even after its `until`
@@ -1080,6 +1099,15 @@ The first matching rule wins.
    status ruling `skipped` on a task others wait on) is a dead end, never judged.
 4. **Cure** otherwise: insert one cure task per blocking finding, count one round
    against the current approach and move to the `cure` state.
+   With the opt-in `confirm_last_cure_pass` (v0.43 A.8, `--confirm-last-cure-pass`),
+   a phase or final review, or a peer-gate rejection, that this step would cure
+   parks in `awaiting_input` (`trigger: last_cure_pass`) instead when exactly one
+   round is left of the approach's shared allowance. It runs after steps 1-4, so
+   no earlier priority moves; a mid-plan review and a run with
+   `operator_input_needed_pause: false` are never intercepted. An otherwise-curing
+   answer that gives no number of rounds, or the input timeout, starts that last
+   round and grants none; a waiver or replan answer (`--cure-rounds 0`,
+   `--approaches +N` with no rounds) keeps its usual outcome and spends no round.
 
 Nothing else archives an approach, and a gate rejection never ends the run
 `failed` on the spot. With `operator_input_needed_pause: false` a park resolves at once with
@@ -1216,7 +1244,33 @@ round and cures while rounds remain.
 
 Optionally, `--mid-plan-review` (off by default) runs one review per approach once
 a declared fraction of the plan has reached terminal success. Its blocking findings
-go through the same cure-pass admission check and the same counters.
+go through the same cure-pass admission check and the same counters. A phased plan
+has no mid-plan review (v0.43 A.5): its phase reviews already cover the same ground,
+so the episode is suppressed, `mid_plan_review.suppressed_phased` is emitted once per
+approach (across restarts), and an unphased plan behaves as before.
+
+**Reviewer probes (v0.43 A.2).** Every review dispatch whose findings can become
+cures is given a fresh probe directory under the run's artifacts and told to copy the
+test that proves blocking finding `n` (its 1-based position in the `findings` list)
+into `<dir>/<n>/`. A cure inserted from that finding lists those files in its
+description and `reviewProbes`, and a replacement of the cure inherits them. The
+worker commits them as regression tests in the project's own layout, verify runs them
+and rejects when one fails or was never committed, and the confirmation review runs the
+previous pass's committed probes before writing any of its own. The findings schema is
+unchanged, and a peer verdict gate's cure carries no probes.
+
+**Pre-review gate (v0.43 A.3).** With `pre_review_gate_cmd` (`ralphctl start
+--pre-review-gate CMD`; unset leaves behaviour unchanged) a granted cure pass of the
+final review, a phase review or the peer gate runs the project's own strict gate once
+the pass's cure tasks have settled, before any sweep, phase review or confirmation
+review is dispatched. The granted pass is charged as a cure round as before; the gate
+and its repair add no further charge. A first failure inserts one gate-repair task (not
+a review cure, never counted as a round) and the gate reruns once it completes; a pass,
+a failure and a timeout are recorded in `status.json`'s `preReviewGate` and the
+`pre_review_gate.*` events, and the gate's output is redacted. An abort ends the gate
+like an iteration and records no outcome: the record stays `running`, and a resume
+that finds it so runs the gate again. A failed gate is
+rendered into the next review prompt as a "Pre-review gate failed" section.
 
 ### Peer verdict gate
 
@@ -1349,7 +1403,10 @@ line it writes.
   `codex_cli_not_found`, both classified `refused`. A profile that exposes no
   OpenAI gateway ends it as `codex_gateway_not_configured`, also `refused`, and a
   `codex` hat routed to a model that is not an OpenAI-family route is refused
-  before iteration 1 (`llm.check_hat_routes`).
+  before iteration 1 (`llm.check_hat_routes`); a provider that declares
+  `wire: openai-responses` (and optionally `base_url_env` / `token_env`) in its
+  profile block is such a route whatever its ref says, from the declaration the
+  run's `llm-wiring.json` carries.
 - Both harnesses' `cli_version` tells three probe outcomes apart: a version read
   (compared to the minimum; below it is `*_version_too_old`), no version in the
   output (output present on stdout or stderr with no version in it:
@@ -1574,7 +1631,13 @@ Route validation before iteration 1 (`check_hat_routes` in
 [`llm.py`](../src/ralphd/engine/llm.py)) checks every hat's plain ref and every
 configured tier rung against the profile's local `models.json` providers plus its
 `builtin_providers`, not a paid request. A `claude-code` hat must name an
-`anthropic/` model. `ralphctl llm test <profile> [--hats]` is the explicit,
+`anthropic/` model or an explicit ref mapped by `anthropic_compatible` (a mapped ref
+passes whatever its prefix when both its declared endpoint and token variables are set;
+either unset fails closed, `claude_code_endpoint_not_configured`; an unmapped
+non-`anthropic/` ref is refused), and a `codex` hat an OpenAI-family route (its provider's
+declared `wire`, else `openai` in the ref) with any declared endpoint and token
+variable set. `ralphctl llm test <profile> [--hats]` runs the same check on what
+it pings, then is the explicit,
 paid check: it pings every distinct (harness, model) pair through the real runner
 in a throwaway container and classifies the result as `ok`, `infra` or `refused`.
 
@@ -1626,11 +1689,12 @@ never sums them silently:
 | Derived | `costDerivedUSD` from the operator `pricing:` map, then the built-in Bedrock table when `price_strategy: aws`. | `~$0.45 derived`, shown beside, never added to, a quote. |
 | Unavailable | Billable tokens with no quote and no rate; an implausible zero quote counts here. | `unavailable`, or `+ (partial, rest unavailable)` on a partly priced total. |
 | Declared free | A `pricing.free` pattern or a `free` billing basis. | `$0.00` that is believed. |
-| List-equivalent | The SDK's `total_cost_usd` for `claude-code`, and the relocated quoted/derived money of a pi route billed `subscription`/`free`. | A separate `list-equiv` figure; never part of the cost. |
+| List-equivalent | The SDK's `total_cost_usd` for a `claude-code` subscription call (never for a mapped `anthropic_compatible` model), and the relocated quoted/derived money of a pi route billed `subscription`/`free`. | A separate `list-equiv` figure; never part of the cost. |
 
 The operator map always wins over the built-in table, which carries an `AS_OF`
 date and a staleness verdict (the table includes Opus 5.5 and the gpt-6 family).
-A `claude-code` iteration is always `$0` with `costBasis: subscription`.
+A `claude-code` iteration is `$0` with `costBasis: subscription`, except a hat
+on an `anthropic_compatible` endpoint model (`costBasis: metered`).
 Requested and observed model identities (`model`, `modelRaw`) are retained so a
 gateway's actual routing can be examined. Surfaces consume the server-rendered
 `costDisplay` instead of re-deriving it; the runs list also sorts on a numeric
@@ -1639,11 +1703,15 @@ gateway's actual routing can be examined. Surfaces consume the server-rendered
 **Payer and basis (#298, 0.32.1).** A profile's `billing:` block names who pays
 (`payer`, a free-text label) and how (`basis`: `metered`, `subscription`,
 `chargeback` or `free`). Without the block the payer is the profile name and the
-basis `metered`; a `harness: claude-code` profile is always `subscription`;
+basis `metered`; a `harness: claude-code` profile is `subscription` (the block's basis for a mapped default model);
 `--llm host` takes the registry `billing:` (default payer `host models.json`);
 `--billing-payer`/`--billing-basis` override per run. `start` inlines the result
 into `job.yaml`, so a later profile edit never rewrites history.
-`JobConfig.billing_for(harness)` decides each hat's stamp: a `claude-code` hat
+`JobConfig.billing_for(harness, model)` decides each hat's stamp (E.6: a
+`claude-code` hat on a model the profile's `anthropic_compatible` block maps is
+stamped with the profile's payer and the block's `metered`/`chargeback` basis, and
+its cost is derived once from the operator's rate for the ralphd ref, never the
+SDK list price): a `claude-code` hat
 under a non-`claude-code` profile is stamped with `subscription_payer` (default
 `claude-code subscription`), and a pi hat under a `claude-code` profile with the
 profile name and `metered`. `stamp_billing` labels metered and chargeback usage
@@ -1848,7 +1916,7 @@ current-pass cure through `supersedes`) (`_terminal_success_blockers`). The run 
 | Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Four kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary; `--reopen --file` (v0.42 B.3) returns a `failed` or `petitioned` task to `pending` with the ruling as its replacement criteria, its attempts and fingerprint reset, refuses any other status by name, and is applied at once through `POST /reopen`, which releases the `dead_end` or `petition_hold` park the task caused. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
 | Impossibility petition | Worker declares an obligation impossible with a type and evidence. The engine files it in the run-scope `petitions.md`, never in the workspace (pre-committed workspace `artifacts/reports/*-petitions.md` files are still read), and refuses a duplicate or an out-of-vocabulary type. Independent adjudication must decide it. The types are `environmental`, `temporal`, `contradictory-clauses`, `external`, and `self-referential`. When the PRD declares a petition protocol, validation exhaustion files one too and moves the task to `petitioned` instead of `failed`. |
 | Confirmed petition | Removes the adjudicated obligation from the blocking set and settles the matching `petitioned` task in place: the task keeps the status `petitioned` and its dependents keep their edge to it. A confirmed petition is one of the three sources that settle a `petitioned` task for its dependents and for plan completion (see the task graph section). It is persisted across approaches and episodes with MAC-backed integrity records. |
-| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts one `review-cure` task. That task's criteria come from the remedy's `Done when:`/`Cured when:` marker, and a remedy without one is refused on the review contract ladder. A `form` remedy also moves the task to `failed`, records the remedy as debt and inserts no task; REFUTED never validates a task. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
+| Refuted petition | A `substance` remedy moves the `petitioned` task to `failed` and inserts its cure work, whose criteria come from the remedy's `Done when:`/`Cured when:` marker; a remedy without one is refused on the review contract ladder. A remedy within the bound of `_REMEDY_MAX_CLAUSES` (5) clauses inserts one `review-cure` task. A marked list (one `1.`, `1)`, `-` or `*` item per line) longer than that is inserted atomically as ordered cure tasks of at most five items each, chained by `dependsOn` in list order, each keeping `remedyFor` and the petitioned task's phase; the petitioned task's dependents wait on the last cure of that chain. Prose longer than five clauses is still refused. A `form` remedy leaves the task `petitioned` with a pending form re-verification and inserts no task: the engine runs one verify of the task against its own criteria before any hold check, phase dispatch or success, and its pass validates the task and records the remedy as one residual debt row, its rejection fails the task with that verify's notes (no retry), and a verifier fault keeps it pending; a settlement, supersession or operator ruling in between cancels it. An adjudication alone never validates a task: only the re-verification's pass does. A CONFIRMED adjudication, by contrast, settles the task in place (it stays `petitioned`). Only an operator status ruling or the engine's verdict on a pending form re-verification (a passing verify, `transitions.ENGINE_FORM_REVERIFY_EXITS`) moves a `petitioned` task to `validated`, and only an operator status ruling or the engine (when a `validated` task names it in `supersedes`) moves it to `skipped`; only an operator `--status` ruling takes the un-reopen edge for a cure-reopened task; both exits are absent from a hat's table in either variant. |
 | Verification debt | Durable notes carried forward from verification/adjudication; explicit resolution records preserve what was addressed. |
 
 When a rejection would archive the approach, an `awaiting_input` park stops it

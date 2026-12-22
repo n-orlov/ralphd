@@ -224,6 +224,38 @@ def test_delete_refuses_when_it_cannot_establish_the_job_is_over(
     assert hub.config_dir("hub-mystery").exists()
 
 
+def test_delete_refuses_when_docker_cannot_say_whether_the_container_exists(make_hub):
+    """E.2: a daemon that refuses (the client ran, the answer was not a
+    missing-container response) leaves the container unknown, and a run whose
+    container is unknown is not deleted -- container teardown, siblings and
+    both directories are left alone."""
+    hub = make_hub(container=True, siblings=('sibU',))
+    hub.seed("hub-unknown", state="succeeded")
+    hub.fake.inspect_error = "Cannot connect to the Docker daemon. Is it running?"
+
+    code, body = hub.delete("hub-unknown")
+
+    assert code == 409
+    assert body["error"] == ui_server.DELETE_REFUSED_CONTAINER_UNKNOWN
+    assert rm_targets(hub.recorded()) == []
+    assert hub.run_dir("hub-unknown").exists()
+    assert hub.config_dir("hub-unknown").exists()
+
+
+def test_delete_keeps_the_run_when_the_container_cannot_be_removed(make_hub):
+    hub = make_hub(container=True, siblings=('sibS',))
+    hub.seed("hub-stuck", state="succeeded")
+    hub.fake.rm_error = "Error response from daemon: removal already in progress"
+
+    code, body = hub.delete("hub-stuck")
+
+    assert code == 500
+    assert "could not remove container ralphd-hub-stuck" in body["error"]
+    assert ["rm", "-f", "sibS"] not in hub.recorded()
+    assert hub.run_dir("hub-stuck").exists()
+    assert hub.config_dir("hub-stuck").exists()
+
+
 def test_delete_of_an_unknown_run_is_404(make_hub):
     hub = make_hub(container=True)
     code, body = hub.delete("hub-ghost")

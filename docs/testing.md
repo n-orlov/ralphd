@@ -224,6 +224,12 @@ applies a contradictory marker at collection (through a bound `add_marker` alias
 `operator.methodcaller`, a dict lookup, or from `tests/conftest.py`). It fails when the lint tier stops
 invoking either check or swallows its failure.
 
+The Jenkinsfile structure guard `tests/unit/test_jenkinsfile_guard.py` also pins the bounded workspace and history
+of the CI jobs (`test_the_images_job_cleans_its_workspace_and_every_job_bounds_its_history`, its rejection test over
+mutated copies, and `test_the_workspace_and_history_check_fails_on_the_0_42_files`): `onNode` of
+`ci/images.Jenkinsfile` removes only its own workspace and `@tmp` in a `finally`, the three jobs' discarders keep by
+age (14 days), non-main branches of the root job keep at most 10 builds, and `publishHTML` uses `keepAll: false`.
+
 ### The unit boundary
 
 A module goes to `tests/unit/` only if its tests stay inside their own process and their own

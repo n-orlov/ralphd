@@ -32,6 +32,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import risky_paths  # noqa: E402
+import shard_plan  # noqa: E402
 from tests import tier_layers  # noqa: E402
 
 PLAN_FILE = REPO_ROOT / "ci" / "shard-plan.json"
@@ -105,7 +106,11 @@ def select(plan: Mapping, paths: Iterable[str], table: Mapping[str, str],
     component: dict[str, list[str]] = {}
     planned: set[str] = set()
     for shard in plan["selections"]["component"]["shards"]:
-        for module in shard["modules"]:
+        # A module split across shards (a shard's `nodes`) is run whole, once, by the first shard
+        # that holds any of it: the recipe runs modules on disk, so a node is never listed twice.
+        for module in shard_plan.shard_modules(shard):
+            if module in planned:
+                continue
             planned.add(module)
             if module in on_disk:
                 component.setdefault(shard["id"], []).append(module)
@@ -128,6 +133,7 @@ def pytest_args(chosen: Mapping, workers: int) -> list[str]:
     modules = list(chosen["unit"])
     for group in chosen["component"].values():
         modules.extend(group)
+    modules = list(dict.fromkeys(modules))
     return ["-q", "-n", str(workers), "--dist", "loadfile", "--max-worker-restart=2",
             "--timeout=120", *modules]
 

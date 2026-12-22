@@ -58,7 +58,7 @@ case "$tier" in
     marker=${spec_lines[0]#marker=}
     docker_shard=${spec_lines[1]#docker=}
     modules=("${spec_lines[@]:2}")
-    echo "shard $id: -m \"$marker\", ${#modules[@]} modules, docker host: $docker_shard"
+    echo "shard $id: -m \"$marker\", ${#modules[@]} modules and nodes, docker host: $docker_shard"
     if [ "$docker_shard" = true ]; then
       : "${RALPHD_RUN_ID:?a docker shard tags its images with RALPHD_RUN_ID}"
       trap 'describe; docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base" "ralphd:test-${RALPHD_RUN_ID}-job" >/dev/null 2>&1 || true' EXIT

@@ -88,6 +88,8 @@ from ..engine.state import (
     TASKS_STALE_LABEL,
     TERMINAL_STATES,
     archived_approach_view,
+    format_task_tier,
+    TASK_TIER_DISPLAY_FIELD,
     archived_approaches_list,
     artifact,
     ARTIFACT_KIND_DIR,
@@ -254,6 +256,12 @@ DELETE_REFUSED_FINISHING = ("run is finishing (state: finishing) — wait for it
 DELETE_REFUSED_UNKNOWN = ("cannot establish that this run has finished (state: "
                           "{state}) — check ralphctl repair, then delete it "
                           "with ralphctl rm --force")
+# E.2: the job container could be neither found nor shown missing (docker
+# unreachable, refusing, or answering something unreadable).
+DELETE_REFUSED_CONTAINER_UNKNOWN = (
+    "cannot tell whether this run's container exists (docker did not answer "
+    "with the container or a missing-container response) — fix docker access, "
+    "then delete it")
 # What a status.json that is absent, unreadable or records something this build
 # does not recognize is called in those sentences. It is NOT a state value: it
 # is the admission that we have none.
@@ -1225,7 +1233,7 @@ def approach_view(reg: Path, run_id: str, approach: int) -> dict | None:
     notes = _with_document_display(view["notes"])
     findings = _with_document_display(view["findings"])
     return {"runId": run_id, "approach": view["approach"],
-            "tasks": view["tasks"], "notice": view["notice"],
+            "tasks": _with_task_tier_display(view["tasks"]), "notice": view["notice"],
             "notes": {**notes, "text": run_document_text(view["notes"])},
             "findings": {**findings,
                         "text": run_document_text(view["findings"])}}
@@ -1808,6 +1816,27 @@ def _with_task_totals(tasks: dict, iterations: list, approach) -> dict:
             t.pop("iterationsBreakdown", None)
         new_list.append(t)
     out["tasks"] = new_list
+    return out
+
+
+def _with_task_tier_display(tasks: dict) -> dict:
+    """PRD v0.43 D.2: the `taskTierDisplay` map -- `{task id: tier wording}` for
+    every task, `engine.state.format_task_tier`'s server-worded tier text,
+    marker and dialog lines -- so `renderTasks` only places text nodes. A map
+    beside `tasks` rather than a key on each record, the exact sibling of
+    `taskFailureKinds`/`taskBlockedBy`, so the task records stay byte-for-byte
+    what `GET /tasks` serves. Always derived here, replacing any
+    `taskTierDisplay` key an agent wrote into tasks.json (the forged-key
+    discipline of the sibling shapers); it runs on the live, the on-disk and
+    the archived-approach path alike."""
+    out = {k: v for k, v in tasks.items() if k != TASK_TIER_DISPLAY_FIELD}
+    shown = {
+        str(t.get("id")): format_task_tier(t)
+        for t in tasks.get("tasks") or []
+        if isinstance(t, dict) and t.get("id") is not None
+    }
+    if shown:                       # absent for an empty plan, like the sibling maps
+        out[TASK_TIER_DISPLAY_FIELD] = shown
     return out
 
 
@@ -2620,6 +2649,7 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # list just built above, so a transition recorded before this run's
     # iteration history begins (or with none at all) still shows.
     tasks = _with_task_transitions(tasks, run_dir)
+    tasks = _with_task_tier_display(tasks)
 
     return {
         "runId": run_id,
@@ -2763,9 +2793,19 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     if cli.registry().resolve() != reg.resolve():
         return 500, {"error": "hub registry does not match RALPHD_REGISTRY — "
                               "refusing to delete", "runId": run_id}
-    container_exists = cli.container_record_exists(run_id)
-    cli.remove_run_state(run_id, container_exists=container_exists,
-                         reason=DELETE_TERMINATION_REASON)
+    container = cli.container_state(run_id)
+    if container == cli.CONTAINER_LIVENESS_UNKNOWN:
+        # E.2: docker neither showed the container nor said it is missing, so
+        # nothing is deleted on a guess.
+        return 409, {"error": DELETE_REFUSED_CONTAINER_UNKNOWN,
+                     "runId": run_id, "state": status.get("state")}
+    container_exists = container != cli.CONTAINER_ABSENT
+    try:
+        cli.remove_run_state(run_id, container_exists=container_exists,
+                             reason=DELETE_TERMINATION_REASON)
+    except cli.RunRemovalError as exc:
+        return 500, {"error": str(exc), "runId": run_id,
+                     "state": status.get("state")}
     # Task 004 (A.2): a deleted run's directory is gone -- forget its
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.

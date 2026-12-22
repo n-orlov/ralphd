@@ -316,9 +316,15 @@ def _review_rules_on(sup, adjudications: list[dict]) -> tuple:
     return asyncio.run(asyncio.wait_for(sup._step_review(), 30))
 
 
+# The ruling is a `substance` one: it fails 002, which is the "ruled, and gone
+# from the unruled set" shape these tests are about. A REFUTED `form` remedy
+# instead leaves its task `petitioned` with a pending re-verification
+# (PRD v0.43 A.7, tests/component/engine/test_form_reverify.py).
 _REFUTE_002 = [{"obligation": "Task 002: gap 2", "adjudication": "REFUTED",
-                "remedy": "rerun the check with the fixture reset",
-                "remedy_type": "form"}]
+                "remedy": ("rerun the check with the fixture reset. "
+                           "Cured when: the check passes with the fixture "
+                           "reset"),
+                "remedy_type": "substance"}]
 _CONFIRM_002 = [{"obligation": "Task 002: gap 2", "adjudication": "CONFIRMED"}]
 
 

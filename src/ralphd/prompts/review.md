@@ -234,13 +234,18 @@ also classify the remedy: `remedy_type: "form"` when it changes NO
 deliverable, only how one is produced (rerun a command differently, adjust
 a process, restate something already true), or `remedy_type: "substance"`
 (the default when omitted) when it actually requires a different
-deliverable. A `form` remedy fails the affected task, with the remedy
-recorded as a debt item and no cure task built; a `substance` remedy also
-fails the affected task -- which is then dependency-dead. A REFUTED
-petition never validates a task.
-On a `substance` remedy, the engine ALSO builds ONE cure task out of your
-remedy text, on the same path a curable rejection's cure task takes,
-re-pointing every dependent of the failed task onto it -- whether this
+deliverable. A `form` remedy does not fail the affected task and builds no
+cure task: the engine re-verifies that task once, against its own criteria
+(your remedy is advice for that verify, never a criterion). If that verify
+passes the task is validated and your remedy is recorded as one residual
+debt item; if it rejects, the task fails. A `substance` remedy fails the
+affected task -- which is then dependency-dead. Your adjudication alone
+never validates a task.
+On a `substance` remedy, the engine ALSO builds a cure task out of your
+remedy text (one task, or a chain of them for a marked list longer than 5
+items, see below), on the same path a curable rejection's cure task takes,
+re-pointing every dependent of the failed task onto it (onto the last task
+of a chain) -- whether this
 adjudication happens during the bounded, off-budget mid-run petition
 adjudication episode (see Verdict below) or during an ordinary run-ending
 review, so your refutation leaves no doomed remainder. Classify a
@@ -256,7 +261,12 @@ becomes the cure task's `successCriteria`; the evidence before it becomes
 the task's description, never a criterion. A remedy with no marker at all,
 or whose criteria after the marker overrun that bound, is refused on this
 contract ladder -- the same ladder an overlong `cured_when` is refused on
--- rather than silently truncated.
+-- rather than silently truncated. One exception: write the criteria as a
+marked list -- every line after the marker opens with `1.`, `1)`, `-` or
+`*` plus its text -- and each line is one criterion; such a list may run
+past 5 items, and the engine inserts it as consecutive cure tasks of at most
+5 items each, chained so each starts after the one before, with the failed
+task's dependents waiting on the last. A marked line with no text is refused.
 <!-- /petition-adjudication-only -->
 Carry your
 adjudications in your verdict payload's `petition_adjudications` field (see
@@ -398,6 +408,18 @@ examples in its `evidence`, never several findings — filing one per probe
 splinters a single cause into a checklist a cure pass can satisfy probe by
 probe while leaving the rule itself broken, which is exactly what a
 re-audit then rediscovers with a fresh counterexample next pass.
+
+**Keep the probe that proves a blocking finding.** This prompt's `## Reviewer
+probes` section names a probe directory for this review. For each blocking,
+curable finding you proved with a probe test, copy that test (the file as it
+ran, with any fixture it needs) into `<probe directory>/<n>/`, where `<n>` is
+the finding's 1-based position in the `findings` list you write in
+`review-findings.json` — the first finding is `1`. The engine hands the files
+in that directory to the cure, which commits them as regression tests, so a
+probe must assert what the requirement says and nothing the code merely
+happens to do. A finding you did not probe, or a residual one, gets no
+directory; never copy a probe into a position that is not that finding's, and
+never write into another review's probe directory.
 
 Write BOTH channels for every finding, whether the run is `verified` or
 `rejected`: the free-markdown `review-findings.md` you already produce
