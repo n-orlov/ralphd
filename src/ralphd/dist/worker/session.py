@@ -1,5 +1,8 @@
 """One link from the controller, at the worker's end (PRD P.2 line 2, P.4, P.11).
 
+A frame of another dial than the link's own, or of another link than the one welcomed, is a
+superseded link's: it is dropped unread, a `welcome` among them.
+
 The first frame is the `welcome`: the worker writes its catalogue id and generation durably before it
 applies or answers anything [``welcome_binding``], and one bound to another catalogue ends the link
 [``welcome_catalogue_check``]. The welcome's committed positions move the watermarks, and the events
@@ -94,10 +97,13 @@ class Session:
         window: int = EVENT_WINDOW,
         heartbeat_interval: float | None = None,
         read_launcher: ReadLauncher | None = None,
+        attempt: int | None = None,
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
-        told after each frame but a heartbeat. Without `heartbeat_interval` no heartbeat is sent."""
+        told after each frame but a heartbeat. Without `heartbeat_interval` no heartbeat is sent.
+        `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
+        names; without it the first `welcome` is taken for the link's."""
         self.store = store
         self.launches = launches
         self.send = send
@@ -107,6 +113,7 @@ class Session:
         self.retransmit_interval = retransmit_interval
         self.read_event = read_event
         self.read_launcher = read_launcher
+        self.attempt = attempt
         self.handled = handled
         self.window = window
         self.heartbeat_interval = heartbeat_interval
@@ -132,12 +139,12 @@ class Session:
     async def handle(self, message: str) -> None:
         try:
             frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+            if self._stale(frame):
+                return
             if frame.type == "welcome":
                 await self._welcome(frame)
             elif self._link is None:
                 raise Unacceptable(f"a {frame.type} frame before the welcome")
-            elif (frame.link, frame.attempt) != self._link:
-                return  # of another link: dropped
             elif frame.type == "heartbeat":
                 return  # that it came is all it says
             elif frame.numbered:
@@ -321,6 +328,11 @@ class Session:
                 await self.publish()
 
     # ---- the controller's frames ------------------------------------------------------------------
+
+    def _stale(self, frame: frames.Frame) -> bool:
+        if self.attempt is not None and frame.attempt != self.attempt:
+            return True
+        return self._link is not None and (frame.link, frame.attempt) != self._link
 
     async def _welcome(self, frame: frames.Frame) -> None:
         if self._link is not None:

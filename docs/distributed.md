@@ -705,7 +705,9 @@ link that ends are followed by another dial after a backoff that doubles from `b
 carried a frame. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
 handshake timeout" below.
 
-The controller's frames are handled one at a time (`ralphd.dist.worker.session`). On the `welcome` the
+The controller's frames are handled one at a time (`ralphd.dist.worker.session`). A frame that names
+another connection attempt than that of the link's `hello`, or another link than the welcomed one, is
+a superseded link's and is dropped unread, a `welcome` too. On the `welcome` the
 worker writes the catalogue id and the generation to its binding, durably, before it applies or
 answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming another catalogue,
 `catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,

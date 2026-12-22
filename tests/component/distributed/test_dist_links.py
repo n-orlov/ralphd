@@ -227,21 +227,28 @@ class Wire:
 
     # ---- the engine and the buffer -----------------------------------------------------------------
 
-    def engine(self, run: str, events: int) -> None:
-        """Run `run`'s engine, holding after `events` events."""
+    def engine(self, run: str, events: int, *, emitted: int | None = None, outcome: str = "succeeded") -> None:
+        """Run `run`'s engine of `events` events, holding after the last, and have it emit `emitted`
+        of them now (all without one)."""
         assignment = next(one for one in self.records.assignments() if one["run"] == run)["assignment"]
         engine = FakeEngine(
             self.run_root / run,
             assignment=assignment,
             epoch=1,
             marker="inst-a",
-            payload=codec.canonical_dumps({"events": events, "hold_at": events, "hold_timeout": 120}).decode(),
+            payload=codec.canonical_dumps(
+                {"events": events, "hold_at": events, "hold_timeout": 120, "outcome": outcome}
+            ).decode(),
             clock=FakeClock(),
         )
         assert engine.start()
-        for _ in range(events):
-            assert engine.step()
         self.engines[run] = engine
+        self.emit(run, events if emitted is None else emitted)
+
+    def emit(self, run: str, events: int) -> None:
+        """`run`'s engine emits `events` more."""
+        for _ in range(events):
+            assert self.engines[run].step()
 
     def end(self, run: str = "run-1") -> None:
         """Let `run`'s engine, holding after its last event, exit."""

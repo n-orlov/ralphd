@@ -239,6 +239,25 @@ async def test_a_start_marks_begun_commands_unfinished_then_scans_and_says_hello
     assert seam.hits()["run_root_binding"] > 0 and seam.hits()["unfinished_is_final"] > 0
 
 
+async def test_the_session_of_a_link_knows_the_attempt_of_its_hello(node, controller, monkeypatch) -> None:
+    """Which is what every frame of the link names, a superseded link's naming another."""
+    attempts: list = []
+
+    class Kept(worker_start.Session):
+        def __init__(self, **arguments) -> None:
+            attempts.append(arguments["attempt"])
+            super().__init__(**arguments)
+
+    monkeypatch.setattr(worker_start, "Session", Kept)
+    await node.take_assignments()
+
+    async with node.launching(), controller.listening() as url, node.running(url):
+        await controller.welcomed()
+
+    [hello] = controller.hellos
+    assert attempts == [hello["attempt"]]
+
+
 async def test_a_start_starts_no_pending_record(node, controller) -> None:
     await node.take_assignments()
 

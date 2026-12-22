@@ -116,6 +116,7 @@ class ControllerEnd:
             delivery.end_link(self.rig.controller, self.rig.ledger, "node-a", self.id, "error")
 
     async def send(self, message: str, text=None) -> None:
+        self.rig.sent.append((self.link.number, frames.CONTROLLER, message))  # the welcome
         self.link.send(frames.CONTROLLER, message)
 
     def abort(self) -> None:
@@ -131,6 +132,7 @@ class Rig:
 
     def __init__(self, path: Path, seed: int, *, window: int = EVENT_WINDOW) -> None:
         self.random = random.Random(seed)
+        self.database = path / "catalogue.db"
         self.controlling = Controlling(path)
         self.controller, self.ledger = self.controlling.controller, self.controlling.ledger
         self.clock: FakeClock = self.controller.clock
@@ -167,8 +169,10 @@ class Rig:
         identity = read_record(engine_records.identity_path(run_dir), engine_records.IDENTITY_FIELDS)
         if identity is None:
             return reply("none")
-        assert identity["exit"] is None, "these tests keep every engine running"
-        return live(assignment)
+        ended = identity["exit"]
+        if ended is None:
+            return live(assignment)
+        return reply("exited", outcome=ended["outcome"], evidence="record", mark=ended["mark"])
 
     async def _bind(self) -> None:
         return None
@@ -221,6 +225,8 @@ class Rig:
             retransmit_interval=INTERVAL,
             read_event=self._read,
             window=self.window,
+            read_launcher=self._query,
+            attempt=self.attempt,
         )
         await links.admit(self.controller, self.ledger, admission, number, controller_end)
 
@@ -318,6 +324,13 @@ class Rig:
             clock=FakeClock(), buffered=self.session.publish, live=self.session.live,
         )
         await ingestor.ingest()
+
+    async def end(self, run: str) -> None:
+        """Let the run's engine, holding after its last event, exit, and the worker take what there
+        is: its completion tuple."""
+        self.engines[run].release()
+        assert self.engines[run].step() and self.engines[run].done
+        await self.ingest()
 
     # ---- what there is -----------------------------------------------------------------------------
 
@@ -1048,3 +1061,138 @@ async def test_every_frame_of_an_earlier_link_is_stale(make, sender: str) -> Non
     assert rig.catalogue() == catalogue and rig.records.watermarks() == watermarks
     assert rig.records.assignments() == records
     assert rig.link.inbound.applied == applied and rig.broken == []
+
+
+# ---- completion: the `finished` frame and what follows the verdict ---------------------------------
+
+PENDING = "SELECT run_id, outcome, final_position FROM completion_pending"
+VERDICTS = "SELECT run_id, outcome, final_position FROM verdicts"
+
+
+async def test_a_dropped_finished_frame_is_sent_again(make) -> None:
+    rig = make()
+    count = rig.random.randint(2, 6)
+    await running(rig, "run-1", events=count)
+    await rig.emit("run-1", count)
+    await rig.pump()
+    rule = lose(rig, "finished", sender=frames.WORKER, count=1)
+
+    await rig.end("run-1")
+    await rig.pump()
+
+    assert rule.applied == 1 and rig.rows(PENDING) == []  # and no later frame shows the loss
+    assert await progressed(rig, 1, count) == 1
+    assert rig.rows(PENDING) == [("run-1", "succeeded", count)] == rig.rows(VERDICTS)
+
+
+LINK_FRAMES = ("accepted", "live", "events", "finished")
+LINK_ORDERS = list(itertools.permutations(range(len(LINK_FRAMES))))
+
+
+@pytest.mark.parametrize(
+    "order", LINK_ORDERS, ids=["-".join(LINK_FRAMES[n] for n in order) for order in LINK_ORDERS]
+)
+async def test_accepted_live_events_and_finished_apply_in_link_order(make, monkeypatch, order) -> None:
+    rig = make()
+    applied: list[tuple[str, int]] = []
+    receive = assignments.receive_frame
+
+    def receiving(*arguments):
+        classified = receive(*arguments)
+        if classified.frame is not None and classified.frame.numbered:
+            applied.append((classified.frame.type, classified.frame["number"]))
+        return classified
+
+    monkeypatch.setattr(assignments, "receive_frame", receiving)
+    # the four frames' first sending is held; a nack is lost, so only the releases below deliver them
+    rig.proxy.set_mode("delay", sender=frames.WORKER, match=of_type(*LINK_FRAMES), count=len(LINK_FRAMES))
+    lose(rig, "nack", sender=frames.CONTROLLER)
+    await rig.controlling.submit("run-1")
+    await rig.connect()
+    await rig.pump()
+    rig.start_engine("run-1", 1)
+    await rig.emit("run-1", 1)
+    await rig.end("run-1")
+    held = rig.proxy.held()
+    assert [codec.decode(one.data)["type"] for one in held] == list(LINK_FRAMES)
+
+    for index in order:
+        rig.proxy.release(held[index])
+        await rig.pump()
+    await rig.settle()
+
+    assert applied == [(kind, number) for number, kind in enumerate(LINK_FRAMES, 1)]
+    rig.assert_history("run-1", 1)
+    assert rig.rows("SELECT delivery FROM assignments") == [("accepted",)]
+    assert rig.rows(PENDING) == [("run-1", "succeeded", 1)] == rig.rows(VERDICTS)
+    assert rig.holds() == [] and rig.broken == [] and len(rig.proxy.links) == 1
+
+
+def catalogue_files(rig: Rig) -> list[bytes]:
+    """The catalogue, its ``-wal`` and its ``-shm``, byte for byte."""
+    return [Path(f"{rig.database}{suffix}").read_bytes() for suffix in ("", "-wal", "-shm")]
+
+
+@pytest.mark.parametrize("welcome_arrives", ["before_the_current_one", "after_the_current_one"])
+async def test_stale_frames_both_ways_after_settlement_change_no_byte(make, welcome_arrives: str) -> None:
+    """Once the verdict stands: every frame of the first link, delivered again, and the `welcome` of a
+    link that was superseded before it arrived, before the current link's `welcome` and after it."""
+    rig = make(window=3)
+    count = rig.random.randint(4, 7)
+    await running(rig, "run-1", events=count)
+    lose(rig, "events", count=1, match=of_seq(2))  # so that a nack is among them
+    lose(rig, "event_ack", sender=frames.CONTROLLER)  # and a position query
+    await rig.emit("run-1", count)
+    await rig.end("run-1")
+    await rig.pump()
+    await rig.interval()
+    await rig.interval()
+    restore(rig)
+    await rig.settle()
+    assert rig.rows(PENDING) == [("run-1", "succeeded", count)] == rig.rows(VERDICTS)
+    rig.proxy.set_mode("cut")
+    restore(rig)
+    rig.proxy.set_mode("delay", sender=frames.CONTROLLER, match=of_type("welcome"), count=1)
+    await rig.connect()  # this link's welcome is kept
+    [welcome] = rig.proxy.held()
+    rig.proxy.set_mode("cut")
+    restore(rig)
+    await rig.connect()
+    if welcome_arrives == "after_the_current_one":
+        await rig.settle(within=DRAIN + 1)
+
+    earlier = [(by, message) for number, by, message in rig.sent if number == 1]
+    types = {(by, codec.decode(message)["type"]) for by, message in earlier}
+    assert {(frames.WORKER, kind) for kind in ("accepted", "live", "events", "finished")} <= types
+    assert {(frames.WORKER, kind) for kind in ("link_ack", "position_query")} <= types
+    assert {(frames.CONTROLLER, kind) for kind in ("welcome", "assignment", "link_ack", "event_ack", "nack")} <= types
+
+    def state() -> tuple:
+        return (
+            rig.catalogue(), rig.records.watermarks(), rig.records.assignments(), rig.records.binding(),
+            rig.link.link, rig.link.inbound.applied,
+        )
+
+    before, sent = state(), len(rig.sent)
+    files = catalogue_files(rig)
+
+    assert welcome.link.superseded
+    if welcome_arrives == "after_the_current_one":
+        rig.proxy.release(welcome)
+        await rig.give_worker(rig.to_worker.popleft())
+    else:
+        await rig.give_worker(welcome.data)  # ahead of the current link's, which is on its way
+    rig.random.shuffle(earlier)
+    for by, message in earlier:
+        if by == frames.WORKER:
+            rig.give_controller(rig.link.connection, message)
+        else:
+            await rig.give_worker(message)
+    rig.collect()
+
+    assert catalogue_files(rig) == files
+    assert state() == before and len(rig.sent) == sent and rig.broken == []  # nothing is answered
+
+    await rig.settle(within=DRAIN + 1)  # the current link goes on
+
+    assert rig.catalogue() == before[0] and rig.holds() == [] and rig.broken == []
