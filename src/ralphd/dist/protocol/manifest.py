@@ -1,0 +1,154 @@
+"""The manifest a `hello` carries: its schema and its digest (PRD P.6).
+
+The manifest is what a worker knows from its durable state and its lock probes. It is the `hello`
+frame but for its `type` and `digest`:
+
+* the **header**: protocol `version`, `attempt`, node `name`, `identity`, bound `catalogue` id and
+  highest `generation`, the welcome `watermarks`, the `scan` result and every unacked `evidence`
+  entry;
+* the **entries**, each of one of `ENTRY_KINDS`: an `assignment` entry per assignment record, a
+  `lock` entry per run dir with a held lock and no record, and an `orphan_command` entry per command
+  log entry whose assignment record is missing.
+
+The `digest` is the SHA-256 of the manifest's canonical JSON [``manifest_digest_check``].
+
+The frame schema (``ralphd.dist.protocol.frames``) leaves evidence and entries opaque;
+`decode_manifest` types them, with the codec's refusals: an unknown or missing field, a bad number or
+a value that does not fit is a `CodecError`.
+
+In an assignment entry, `sha256` is the digest recomputed from the record's payload bytes (P.1), and
+`lock` is how the worker read the run's lock, one of `LOCK_KINDS`: `free`, `own` (the engine of this
+assignment), `other` (another identified engine of the run), `other_root` (an engine of another run
+root) or `unidentified`. The three identified readings name their `holder`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from typing import Any
+
+from ralphd.dist.protocol import codec, frames, seam
+from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
+from ralphd.dist.protocol.frames import array_of, object_of, one_of
+
+SCAN_RESULTS: tuple[str, ...] = ("ok", "failed")
+RECORD_STATES: tuple[str, ...] = ("pending", "live", "finished", "never_started")
+# the record states that hold a completion tuple
+COMPLETE_STATES: tuple[str, ...] = ("finished", "never_started")
+LOCK_KINDS: tuple[str, ...] = ("free", "own", "other", "other_root", "unidentified")
+IDENTIFIED_LOCKS: tuple[str, ...] = ("own", "other", "other_root")
+# what a lock with no assignment record can read as
+UNRECORDED_LOCKS: tuple[str, ...] = ("other", "other_root", "unidentified")
+COMMAND_STATES: tuple[str, ...] = ("begin", "done", "unfinished", "unreadable")
+ENTRY_KINDS: tuple[str, ...] = ("assignment", "lock", "orphan_command")
+
+# the `hello` fields the digest does not cover
+_UNCOVERED = ("type", "digest")
+
+_HOLDER: dict[str, Field] = {"assignment": STR, "epoch": POS}
+_LOCK: dict[str, Field] = {"reading": one_of(LOCK_KINDS), "holder": nullable(object_of(_HOLDER))}
+_BINDING: dict[str, Field] = {
+    "run": STR,
+    "epoch": POS,
+    "assignment": STR,
+    "kind": STR,
+    "arguments": frames.ARGUMENTS,
+}
+_REPLY: dict[str, Field] = {"answer": STR, "result": ANY, "source": STR}
+_COMMAND: dict[str, Field] = {
+    "command": STR,
+    "state": one_of(COMMAND_STATES),
+    "binding": nullable(object_of(_BINDING)),  # null for an unreadable entry alone
+    "reply": nullable(object_of(_REPLY)),  # of a `done` entry alone
+}
+
+
+def _lock(value: Any) -> dict[str, Any]:
+    lock = object_of(_LOCK).check(value)
+    if (lock["holder"] is not None) != (lock["reading"] in IDENTIFIED_LOCKS):
+        raise CodecError("lock_holder", f"a {lock['reading']!r} lock and its holder do not fit")
+    return lock
+
+
+def _command(value: Any) -> dict[str, Any]:
+    command = object_of(_COMMAND).check(value)
+    state = command["state"]
+    if (command["binding"] is None) != (state == "unreadable"):
+        raise CodecError("command_binding", f"a {state!r} command entry and its binding do not fit")
+    if (command["reply"] is not None) != (state == "done"):
+        raise CodecError("command_reply", f"a {state!r} command entry and its reply do not fit")
+    return command
+
+
+LOCK = Field("lock", _lock)
+COMMAND = Field("command", _command)
+
+ENTRY_FIELDS: Mapping[str, Mapping[str, Field]] = {
+    "assignment": {
+        "entry": STR,
+        "run": STR,
+        "assignment": STR,
+        "job": STR,
+        "epoch": POS,
+        "node": STR,
+        "installation": STR,
+        "catalogue": STR,
+        "generation": POS,
+        "sha256": STR,
+        "state": one_of(RECORD_STATES),
+        "completion": nullable(object_of(frames.TUPLE_FIELDS)),
+        "launcher": object_of(frames.LAUNCHER_FIELDS),
+        "lock": LOCK,
+        "buffered": nullable(object_of({"first": POS, "last": POS})),
+        "commands": array_of(COMMAND),
+    },
+    "lock": {"entry": STR, "run": STR, "lock": LOCK},
+    "orphan_command": {"entry": STR, "run": STR, "assignment": STR, "command": COMMAND},
+}
+
+_EVIDENCE: dict[str, Field] = {"id": POS, "kind": STR, "body": ANY}
+_WATERMARK: dict[str, Field] = {"run": STR, "epoch": POS, "position": UINT}
+
+
+def decode_entry(value: Any) -> dict[str, Any]:
+    """One manifest entry, typed by its kind."""
+    if not isinstance(value, dict):
+        raise CodecError("not_object", type(value).__name__)
+    kind = value.get("entry")
+    if not isinstance(kind, str) or kind not in ENTRY_FIELDS:
+        raise CodecError("not_allowed_value", "entry")
+    entry = codec.decode_object(value, ENTRY_FIELDS[kind])
+    if kind == "assignment":
+        if (entry["completion"] is not None) != (entry["state"] in COMPLETE_STATES):
+            raise CodecError("completion", f"a {entry['state']!r} record and its tuple do not fit")
+        buffered = entry["buffered"]
+        if buffered is not None and buffered["first"] > buffered["last"]:
+            raise CodecError("buffered", "an empty buffered range")
+    elif kind == "lock" and entry["lock"]["reading"] not in UNRECORDED_LOCKS:
+        raise CodecError("lock_holder", f"a lock entry cannot read {entry['lock']['reading']!r}")
+    return entry
+
+
+def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:
+    """The fields of a decoded `hello` with its watermarks, evidence and entries typed."""
+    one_of(SCAN_RESULTS).check(hello["scan"])
+    return {
+        **hello,
+        "watermarks": array_of(object_of(_WATERMARK)).check(hello["watermarks"]),
+        "evidence": array_of(object_of(_EVIDENCE)).check(hello["evidence"]),
+        "entries": array_of(Field("entry", decode_entry)).check(hello["entries"]),
+    }
+
+
+def manifest_digest(hello: Mapping[str, Any]) -> str:
+    """The SHA-256 of the canonical JSON of everything a `hello` carries but its type and digest."""
+    covered = {name: value for name, value in hello.items() if name not in _UNCOVERED}
+    return hashlib.sha256(codec.canonical_dumps(covered)).hexdigest()
+
+
+def digest_verifies(hello: Mapping[str, Any]) -> bool:
+    """Whether the `digest` a `hello` carries is that of its manifest."""
+    if not seam.enabled("manifest_digest_check"):
+        return True
+    return hello["digest"] == manifest_digest(hello)

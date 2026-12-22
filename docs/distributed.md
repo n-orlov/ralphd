@@ -609,6 +609,55 @@ earlier launcher: `starting`, which it then settles, `ambiguous`, which does not
 starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
 lock was held.
 
+### The manifest
+
+The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node
+name, identity, bound catalogue id, highest generation, welcome watermarks, scan result `ok` or `failed`,
+and each unacked evidence entry as its id, kind and body) and the entries. `digest` is the SHA-256, in
+hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
+an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal.
+
+| `entry` | Fields beside it |
+|---|---|
+| `assignment` | run, assignment, job, epoch, node, installation, catalogue id, issue generation, `sha256` of the record's payload bytes, record state (`pending`, `live`, `finished`, `never_started`), the completion tuple (of the last two states alone), the launcher's state, outcome, evidence and mark as read, the lock, the buffered seq range or `null`, and the command entries |
+| `lock` | run and the lock, held, of a run dir with no record; it never reads `free` or `own` |
+| `orphan_command` | run, assignment and one command entry whose assignment record is missing |
+
+A lock is a `reading` (`free`, `own`, `other` for another identified engine of the run, `other_root`,
+`unidentified`) and a `holder`, the assignment id and epoch for the three identified readings and `null`
+otherwise. A command entry is its id, state (`begin`, `done`, `unfinished`, `unreadable`), binding (run,
+epoch, assignment, kind, canonical arguments; `null` only when unreadable) and reply (answer, result and
+evidence source; of `done` alone).
+
+### The compatibility table
+
+`ralphd.dist.controller.compat.judge` decides each assignment entry by its record, launcher state and
+lock, against what the catalogue and manifest hold beside it. The first row that matches decides.
+
+| # | Record | Launcher | Lock | Outcome |
+|---|---|---|---|---|
+| 1 | any | `ambiguous`, `unreadable` | any | hold `launch_ambiguous` |
+| 2 | running | any | any | hold `stale_epoch_live` when the manifest or the catalogue has a later epoch of the run |
+| 3 | running | any | any | hold `live_after_verdict` when the assignment has a verdict |
+| 4 | `pending`, `live` | any | any | hold `completion_conflict` when the catalogue has its `completion_pending` (`live_vs_completion_pending`) |
+| 5 | holds a tuple | any | any | hold `completion_conflict` when it differs from the catalogue's (`first_tuple_final`) |
+| 6 | `pending` | `none`, `starting` | free, own | ordinary |
+| 7 | `pending` | `live` | own | ordinary, the engine adopted again (`readopt_pending_live`) |
+| 8 | `pending` | `exited`, `cancelled`, `refused` | free | ordinary |
+| 9 | `live` | `live` | own | ordinary |
+| 10 | `live` | `exited` | free | ordinary |
+| 11 | `live` | `cancelled`, `refused` | free | hold `execution_mismatch` (`live_vs_never_started`) |
+| 12 | `finished` | `exited` | free | ordinary if the tuple agrees with the launcher, else `completion_unproven` |
+| 13 | `never_started` | `cancelled`, `refused` | free | ordinary if the pair agrees (`aborted` with `cancelled`, `failed` with `refused`), else `completion_unproven` |
+| 14 | any other combination | | | hold `execution_mismatch` (`unlisted_pair_holds`) |
+
+Running is a `pending` or `live` record, or a launcher `live` with the worker's own engine on the lock.
+Free also covers a lock held by an identified engine of a later epoch of the same run
+(`lock_read_by_holder`). A tuple agrees with an `exited` reading when its evidence and outcome are the
+reading's and, where the reading has a final mark, its final is the mark's count. A state behind one the
+catalogue committed falls to row 14: a `pending` record read with `none`, `starting`, `cancelled` or
+`refused` when the catalogue holds events of the assignment.
+
 ### The stop and holds
 
 The stop is one row in the `stop` table, naming every stop cause found with each cause's first evidence.
