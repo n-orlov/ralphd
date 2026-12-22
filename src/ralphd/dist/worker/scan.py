@@ -272,17 +272,17 @@ class Scanner:
 
 
 async def greet(
-    scanner: Scanner, dial: Callable[[], Awaitable[Link]], *, delay: Callable[[int], float]
+    scanner: Scanner, dial: Callable[[int], Awaitable[Link]], *, delay: Callable[[int], float]
 ) -> Link:
     """Dial, scan and say hello until a scan does not fail, and return that hello's link.
 
-    Each dial takes the next attempt number. A failed scan's link is closed once its header is sent,
-    and the `n`-th failure in a row waits `delay(n)` seconds before the next dial.
+    Each dial takes the next attempt number, which `dial` is given. A failed scan's link is
+    closed once its header is sent, and the `n`-th failure in a row waits `delay(n)` seconds before the next dial.
     """
     failures = 0
 
     async def connect(attempt: int) -> tuple[int, Link]:
-        return attempt, await dial()
+        return attempt, await dial(attempt)
 
     while True:
         attempt, link = await scanner.store.dial(connect)

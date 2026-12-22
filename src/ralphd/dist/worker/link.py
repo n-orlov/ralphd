@@ -6,10 +6,13 @@ frames are then handled one at a time, in the order received (``ralphd.dist.work
 One handshake timeout, the heartbeat deadline in length, runs from the dial until the `welcome` is
 received: TCP, TLS, the upgrade, the scan, the `hello` and the `welcome` (``handshake_timeout``).
 From then on the controller has the heartbeat deadline to be heard from, by any frame
-(``heartbeat_timeout``). Frames are read apart from their handling and reading never waits for it,
-however far it is behind, so a handler that is slow is no silence of the controller's and one stuck
-in a send to a dead peer is cut. A link that misses either is aborted, without a close handshake. It
-ends the link and nothing else.
+(``heartbeat_timeout``). A frame of a superseded link, a `welcome` too, is dropped as it is read: it
+is not this link's welcome, the controller is not heard by it, and it moves neither deadline.
+
+Frames are read apart from their handling and reading never waits for it, however far it is behind,
+so a handler that is slow is no silence of the controller's and one stuck in a send to a dead peer is
+cut. A link that misses either deadline is aborted, without a close handshake. It ends the link and
+nothing else.
 
 A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
 `base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
@@ -71,19 +74,23 @@ def jittered(delay: Callable[[int], float], draw: Callable[[], float]) -> Callab
 
 
 class SocketLink:
-    def __init__(self, *, clock: Clock, deadline: float, context: ssl.SSLContext | None = None) -> None:
-        """A link not yet dialled (`open`). A handshake or a heartbeat that takes `deadline` seconds
-        aborts it, as does a close the peer has not answered within them. A `wss://` URL is dialled
-        with `context`, or with one over the system store (``transport.tls_context``)."""
+    def __init__(
+        self, *, clock: Clock, deadline: float, attempt: int, context: ssl.SSLContext | None = None
+    ) -> None:
+        """A link not yet dialled (`open`), the frames of which name the dial `attempt`. A handshake
+        or a heartbeat that takes `deadline` seconds aborts it, as does a close the peer has not
+        answered within them. A `wss://` URL is dialled with `context`, or with one over the system
+        store (``transport.tls_context``)."""
         self.context = context
         self.connection: Any = None
         self.clock = clock
         self.deadline = deadline
+        self.attempt = attempt
         self.watch = transport.Deadline(clock, deadline, self._missed)
         self.number: int | None = None  # the link id, of the welcome
         self.welcomed = False
         self.cause: str | None = None  # why this end aborted it for silence
-        self.heard: float | None = None  # when the last frame came, on the clock
+        self.heard: float | None = None  # when its last frame came, on the clock
         self._dialling: asyncio.Future[Any] | None = None
 
     async def open(self, url: str) -> None:
@@ -131,7 +138,7 @@ class SocketLink:
             transport.abort(self.connection)
 
     async def serve(self, handle: Handle) -> bool:
-        """Hand every frame to `handle` until the link ends; whether any frame came."""
+        """Hand every frame of this link to `handle` until it ends; whether any came."""
         inbox: asyncio.Queue[str | Exception] = asyncio.Queue()
         waiting: set[str] = set()  # what is in it
         reading = asyncio.ensure_future(self._read(inbox, waiting))
@@ -159,10 +166,12 @@ class SocketLink:
     async def _read(self, inbox: asyncio.Queue[str | Exception], waiting: set[str]) -> None:
         """Read the link's frames into `inbox`, then what ended it. The deadline runs from each frame
         to the next, whatever the handler does: the handshake's until the first, a heartbeat's after
-        it. So nothing here may wait but the reading."""
+        it. A superseded link's frame is none of them. So nothing here may wait but the reading."""
         try:
             while True:
                 message = await transport.recv_text(self.connection)
+                if frames.is_superseded(message, link=self.number, attempt=self.attempt):
+                    continue
                 self.watch.arm()
                 self.heard = self.clock.monotonic()
                 if not self.welcomed:
@@ -200,9 +209,9 @@ async def stay_linked(
 
     current: SocketLink | None = None
 
-    async def dial() -> SocketLink:
+    async def dial(attempt: int) -> SocketLink:
         nonlocal current
-        current = SocketLink(clock=clock, deadline=deadline, context=context)
+        current = SocketLink(clock=clock, deadline=deadline, attempt=attempt, context=context)
         await current.open(config["controller_url"])
         return current
 

@@ -9,7 +9,8 @@ name. After the welcome, `receive` takes the worker's frames in link order (P.11
 A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
 misses the deadline is aborted, without a close handshake: ``handshake_timeout`` when nothing came
-after the hello, else ``heartbeat_timeout``. It ends the link and nothing else.
+after the hello, else ``heartbeat_timeout``. A superseded link's frame does not count: the worker is
+not heard by it and the deadline stands. It ends the link and nothing else.
 """
 
 from __future__ import annotations
@@ -241,16 +242,20 @@ async def serve_link(
             tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
             if interval is not None:
                 tasks.append(asyncio.ensure_future(_beat(controller, node, link, interval)))
+        watch.arm()
         while True:
-            watch.arm()
             message = await transport.recv_text(connection)
-            watch.cancel()
-            heard = True
-            current = controller.links.get(node)
-            if current is not None and current.link == link:
-                current.heard = controller.clock.monotonic()
+            stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
+            if not stale:
+                watch.cancel()
+                heard = True
+                current = controller.links.get(node)
+                if current is not None and current.link == link:
+                    current.heard = controller.clock.monotonic()
             if not receive(controller, ledger, node, installation, message):
                 break
+            if not stale:
+                watch.arm()
         transport.abort(connection)
     except ConnectionClosedOK:
         cause = "closed"

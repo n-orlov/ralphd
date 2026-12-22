@@ -709,7 +709,8 @@ handshake timeout" below.
 
 The controller's frames are handled one at a time (`ralphd.dist.worker.session`). A frame that names
 another connection attempt than that of the link's `hello`, or another link than the welcomed one, is
-a superseded link's and is dropped unread, a `welcome` too. On the `welcome` the
+a superseded link's and is dropped unread, a `welcome` too: it is not the welcome of the link it came
+over, and does not count as hearing the controller. On the `welcome` the
 worker writes the catalogue id and the generation to its binding, durably, before it applies or
 answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming another catalogue,
 `catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,
@@ -1027,7 +1028,8 @@ position, `link_ack`, `nack`, `position_query` and `heartbeat` are handled so fa
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
-`heartbeat_deadline` seconds to be heard from, by a frame of any type; a link that is not is aborted
+`heartbeat_deadline` seconds to be heard from, by a frame of any type of the link itself (a superseded
+link's frame counts at neither end, and moves no deadline); a link that is not is aborted
 without a close handshake and ends `heartbeat_timeout`, so a half-open link is found by each end within
 one deadline plus one interval, whatever the other learns. The worker reads frames apart from handling
 them and never stops reading, however many wait for the handler: a slow handler is not the controller's
@@ -1036,7 +1038,7 @@ to a dead peer is cut. Past 16 waiting frames it does not keep a byte-for-byte r
 waits; the first copy is handled, and answered, in its turn.
 
 One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
-welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
+link's own welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
 controller bounds its side in steps of the same length: its listener the upgrade, then the wait for the
 `hello`, then the welcome's sending and the first frame after it. A handshake that misses it is aborted
 and ends `handshake_timeout`; the controller records it in the history once it has admitted the `hello`,

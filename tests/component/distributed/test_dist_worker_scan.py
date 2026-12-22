@@ -274,7 +274,7 @@ async def test_a_failed_scan_is_retried_after_the_backoff(node) -> None:
         async def close(self) -> None:
             closed.append(len(node.sent))
 
-    async def dial() -> Link:
+    async def dial(attempt: int) -> Link:
         dialled.append(node.clock.monotonic())
         return Link()
 

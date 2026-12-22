@@ -29,7 +29,7 @@ from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.scan import Scanned
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.proxy import FrameProxy
+from ralphd.testing.distfake.proxy import FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay
 from tests.component.distributed.test_dist_worker_start import Admitting, Node
 from tests.event_wait import wait_for_event_async
@@ -167,6 +167,10 @@ class Cluster:
             self.rows(f"SELECT * FROM {table} ORDER BY rowid")
             for table in ("runs", "assignments", "verdicts", "holds", "stop", "completion_pending")
         ]
+
+    def files(self) -> list[bytes]:
+        """The catalogue, its ``-wal`` and its ``-shm``, byte for byte."""
+        return [Path(f"{self.node.path / 'catalogue.db'}{suffix}").read_bytes() for suffix in ("", "-wal", "-shm")]
 
     async def welcomed(self, number: int = 1) -> None:
         """Wait for a link of an id of at least `number` that both ends hold."""
@@ -351,6 +355,133 @@ async def test_a_withheld_welcome_is_a_handshake_timeout_at_both_ends(node, cont
             await wait_for_event_async(lambda: cluster.disconnects() or None, what="the controller's detection")
             assert cluster.disconnects() == [("node-a", number, "handshake_timeout")]
             assert "worker: link ended: handshake_timeout" in said(capsys, err)
+            assert cluster.runs() == before
+
+
+def readings(monkeypatch) -> list[str]:
+    """Every text frame either end, or the relay between them, has read from here on."""
+    read: list[str] = []
+    receive = transport.recv_text
+
+    async def recorded(connection) -> str:
+        message = await receive(connection)
+        read.append(message)
+        return message
+
+    monkeypatch.setattr(transport, "recv_text", recorded)
+    return read
+
+
+def failures(monkeypatch) -> list[int]:
+    """What the worker counts, at each backoff from here on, as failed in a row; no wait is jittered."""
+    counted: list[int] = []
+
+    def whole(delay, draw):
+        def waited(count: int) -> float:
+            counted.append(count)
+            return delay(count)
+
+        return waited
+
+    monkeypatch.setattr(worker_link, "jittered", whole)
+    return counted
+
+
+@contextlib.asynccontextmanager
+async def relinked(node, cluster: Cluster, monkeypatch):
+    """The worker on its second link, whose `welcome` the relay keeps, with nothing more delivered
+    either way; `late(sender)` hands the peer of `sender` a frame of the first link on the second."""
+    read, failed = readings(monkeypatch), failures(monkeypatch)
+
+    async def kept(count: int):
+        def both():
+            found = [one for one in cluster.proxy.held() if of_type("welcome")(one.data)]
+            return found if len(found) == count and cluster.link is not None and cluster.link.eligible else None
+
+        return await wait_for_event_async(both, what=f"welcome {count} to be kept")
+
+    keep = {"sender": frames.CONTROLLER, "match": of_type("welcome"), "count": 1}
+    cluster.proxy.set_mode("delay", **keep)
+    async with node.running(cluster.url):
+        [first] = await kept(1)
+        old = frames.peek_envelope(first.data)
+        cluster.proxy.set_mode("cut")
+        cluster.proxy.set_mode("pass")
+        cluster.proxy.set_mode("delay", **keep)
+        await wait_for_event_async(lambda: failed or None, what="the backoff")
+        cluster.clock.advance(BASE)  # the whole of it: the next dial is now
+        second = (await kept(2))[1]
+        assert first.link.superseded and not second.link.superseded
+        cluster.proxy.set_mode("stall")
+
+        async def late(sender: str) -> None:
+            message = first.data
+            if sender == frames.WORKER:
+                message = frames.encode_frame("heartbeat", link=old[0], attempt=old[1]).decode()
+            before = read.count(message)
+            peer = frames.WORKER if sender == frames.CONTROLLER else frames.CONTROLLER
+            second.link.sinks[peer].frame(message)
+            await wait_for_event_async(lambda: read.count(message) > before or None, what="the late frame")
+
+        yield second, late, failed
+
+
+async def test_a_superseded_links_frame_does_not_count_in_the_handshake(node, controller, monkeypatch, capsys) -> None:
+    """Its `welcome` is not the current link's: neither end is past its handshake, or heard, by it."""
+    await node.take_assignments()
+    err: list[str] = []
+    async with clustered(node, controller, monkeypatch, capsys) as cluster:
+        async with relinked(node, cluster, monkeypatch) as (_, late, failed):
+            before, binding = cluster.runs(), node.records.binding()
+            mine, number = cluster.ends.links[-1], cluster.link.link
+            heard, files = cluster.link.heard, cluster.files()
+
+            cluster.clock.advance(DEADLINE - 1)
+            await late(frames.CONTROLLER)
+            await late(frames.WORKER)
+
+            assert not mine.welcomed and mine.number is None and mine.heard is None
+            assert cluster.link.heard == heard
+            assert mine.cause is None and cluster.link.link == number and cluster.files() == files
+            said(capsys, err)
+            err.clear()
+            cluster.clock.advance(1 + SHORT)
+
+            assert mine.cause == "handshake_timeout"
+            assert "worker: link ended: handshake_timeout" in said(capsys, err)
+            ended = ("node-a", number, "handshake_timeout")
+            await wait_for_event_async(lambda: ended in cluster.disconnects() or None, what="the controller's end")
+            await wait_for_event_async(lambda: len(failed) == 2 or None, what="the next backoff")
+            assert failed == [1, 2]  # and the link carried no frame: the backoff goes on growing
+            assert cluster.runs() == before and node.records.binding() == binding
+
+
+async def test_a_superseded_links_frame_is_no_sign_of_life(node, controller, monkeypatch, capsys) -> None:
+    await node.take_assignments()
+    async with clustered(node, controller, monkeypatch, capsys) as cluster:
+        async with relinked(node, cluster, monkeypatch) as (welcome, late, _):
+            mine, number = cluster.ends.links[-1], cluster.link.link
+            await late(frames.CONTROLLER)  # ahead of the link's own
+            assert not mine.welcomed
+            cluster.proxy.set_mode("pass")
+            cluster.proxy.release(welcome)
+            await cluster.welcomed(number)
+            assert mine.number == number and mine.welcomed
+            await cluster.beat()
+            before, spoken, files = cluster.runs(), cluster.clock.monotonic(), cluster.files()
+            cluster.proxy.set_mode("stall")
+
+            for _ in range(DEADLINE - 1):
+                cluster.clock.advance(1)
+                await late(frames.CONTROLLER)
+                await late(frames.WORKER)
+            assert mine.heard == spoken == cluster.link.heard
+            assert mine.cause is None and cluster.link.link == number and cluster.files() == files
+            cluster.clock.advance(1 + SHORT)
+
+            assert mine.cause == "heartbeat_timeout"
+            ended = ("node-a", number, "heartbeat_timeout")
+            await wait_for_event_async(lambda: ended in cluster.disconnects() or None, what="the controller's end")
             assert cluster.runs() == before
 
 
@@ -549,7 +680,7 @@ async def test_a_slow_handler_is_no_silence_and_a_silent_peer_cuts_a_stuck_one()
         await stuck.wait()
 
     async with transport.listen(peer, "127.0.0.1", 0) as server:
-        link = worker_link.SocketLink(clock=clock, deadline=DEADLINE)
+        link = worker_link.SocketLink(clock=clock, deadline=DEADLINE, attempt=1)
         await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         serving = asyncio.ensure_future(link.serve(handle))
         try:
@@ -596,7 +727,7 @@ async def test_a_backlog_keeps_every_frame_in_order_but_no_repeat_of_one_that_wa
         await stuck.wait()
 
     async with transport.listen(peer, "127.0.0.1", 0) as server:
-        link = worker_link.SocketLink(clock=clock, deadline=DEADLINE)
+        link = worker_link.SocketLink(clock=clock, deadline=DEADLINE, attempt=1)
         await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         serving = asyncio.ensure_future(link.serve(handle))
         try:
