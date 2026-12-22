@@ -213,6 +213,70 @@ def decode(data: bytes | bytearray | memoryview | str) -> Any:
     return value
 
 
+def _skip_value(text: str, at: int) -> int:
+    """Where the value starting at `at` ends, found by its brackets and strings alone, unjudged."""
+    depth = 0
+    while at < len(text):
+        char = text[at]
+        if char == '"':
+            _, at = json.decoder.scanstring(text, at + 1, False)  # type: ignore[attr-defined]
+        elif char in "[{":
+            depth, at = depth + 1, at + 1
+        elif depth and char in "]}":
+            depth, at = depth - 1, at + 1
+        elif depth:
+            at += 1
+            continue
+        elif char in ",}] \t\n\r":
+            return at
+        else:
+            at += 1
+            continue
+        if not depth:
+            return at
+    raise _syntax("the end of a value", at)
+
+
+def peek_members(data: bytes | bytearray | memoryview | str, names: tuple[str, ...]) -> dict[str, int]:
+    """The named top-level members of one JSON object, each a number of at least 1.
+
+    For classification's envelope (P.3): only the object's own shape and these members are judged.
+    Everything else is skipped unread, so what the codec would refuse elsewhere in the document is
+    left to `decode`. A missing, repeated or ill-typed named member is a refusal.
+    """
+    try:
+        text = data if isinstance(data, str) else bytes(data).decode("utf-8")
+        found: dict[str, int] = {}
+        at = _skip(text, 0)
+        if text[at : at + 1] != "{":
+            raise CodecError("not_object", "not an object")
+        at = _skip(text, at + 1)
+        while text[at : at + 1] != "}":
+            key, at = _scan_key(text, at)
+            end = _skip_value(text, at)
+            if end == at:
+                raise _syntax("a value", at)
+            if key in names:
+                if key in found:
+                    raise CodecError("duplicate_key", key)
+                found[key] = POS.check(_parse_int(text[at:end]))
+            at = _skip(text, end)
+            if text[at : at + 1] == ",":
+                at = _skip(text, at + 1)
+            elif text[at : at + 1] != "}":
+                raise _syntax("a comma or the end of the object", at)
+        if _skip(text, at + 1) != len(text):
+            raise _syntax("the end of the document", at + 1)
+    except CodecError:
+        raise
+    except ValueError as exc:  # an unreadable string or undecodable bytes
+        raise CodecError("invalid_json", str(exc)) from None
+    missing = [name for name in names if name not in found]
+    if missing:
+        raise CodecError("missing_field", ",".join(missing))
+    return found
+
+
 # ---------------------------------------------------------------------------------------------
 # encoding
 

@@ -229,7 +229,7 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
 | `hold_cause` | every hold has evidence and a hold cause |
 | `held_run_frozen` | no assignment of a held run is issued, and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
-| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised) |
+| `stopped_catalogue_frozen` | no job, run, node registration, assignment or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, with the ownerless run row a hold of an unknown run needs) |
 
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
@@ -289,6 +289,33 @@ A commit that fails, or a catalogue that cannot be read inside a transition, end
 once with exit status 3 and `controller: commit_failed: <detail>` on standard error. Whether the commit
 reached the disk is then unknown, so nothing it would have caused is sent; the next start reads what is
 there.
+
+### Frame classification
+
+A `hello` is admitted by the manifest transition. Every other frame a worker sends is judged by one
+function, `ralphd.dist.controller.classification.classify`, inside a ledger transition and in one
+order; the first class that matches decides, and the decision is recorded once that transition has
+committed.
+
+| Class | Matches | What happens |
+|---|---|---|
+| `framing` | not a text frame, or no decodable link id and attempt | the link ends |
+| `stale` | a frame of a superseded link | dropped, contents unread |
+| `stop` | the stop stands | judged for evidence only, then disposed (`stop_admission`) |
+| `codec` | the codec or the frame's schema refuses it | the link ends |
+| `stop_evidence` | it proves a stop cause | the stop commits with every cause found, and nothing else |
+| `contradiction` | it proves a hold cause | the holds commit; nothing ordinary applies |
+| `duplicate` | an exact duplicate | acknowledged, nothing changes |
+| `held` | its run is held | disposed (`hold_admission`) |
+| `ordinary` | everything else | it applies, in the same transition |
+
+The first two classes read only the object's own shape and its `link` and `attempt` members, so a frame
+of a superseded link, or one arriving under the stop, is not ended for what the codec would refuse
+elsewhere in it. A frame's run is the one it names and the one its assignment belongs to. A held run's
+frames are still judged for stop and hold evidence, and what they prove is recorded
+(`held_evidence_still_judged`), before they are disposed. The link ack of a numbered frame says
+`applied` for an ordinary or duplicate frame and `refused` for one disposed under the stop or a hold or
+one that raised either.
 
 ### Durable writes
 
@@ -490,6 +517,19 @@ effect records included, before it answers with one. It can find a record whose 
 earlier launcher: `starting`, which it then settles, `ambiguous`, which does not say the run never
 starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
 lock was held.
+
+### The stop and holds
+
+The stop is one row in the `stop` table, naming every stop cause found with each cause's first evidence.
+It is final for the catalogue (`stop_terminal`): later evidence adds causes to it and nothing removes
+it. Under it the ledger records evidence only: a frame that proves a further stop cause adds it, and one
+that proves a hold cause records the hold.
+
+A hold is one row in the `holds` table per run and cause, with its first evidence, and is never cleared
+(`holds_never_lift`). A hold of one run leaves every other run as it was. A hold of a run the catalogue
+has never seen also creates that run's row, with no owner and no node.
+
+Both rows keep the generation of the commit that first wrote them.
 
 ## The refusal and hold matrix (D.3)
 

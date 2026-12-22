@@ -64,7 +64,8 @@ Relations (:data:`RELATIONS`):
 ``stopped_catalogue_frozen``
     the stop is terminal (P.13): from its generation on the ledger records evidence only, so no job,
     run, node registration, assignment or verdict carries a generation at or above the stop's. Holds
-    are evidence and may still be raised.
+    are evidence and may still be raised, with the ownerless, unpinned run row a hold of an unknown
+    run needs.
 
 ``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
 that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.
@@ -661,6 +662,8 @@ def _check_frozen(data: Mapping[str, list[dict[str, Any]]], runs: Mapping[str, A
             if table in ("stop", "holds"):
                 continue
             for r in data[table]:
+                if table == "runs" and r["owner_job"] is None and r["node"] is None:
+                    continue  # names a run only so that a hold of it has one to name: evidence
                 if r[column] >= s["generation"]:
                     out.add(
                         "stopped_catalogue_frozen",

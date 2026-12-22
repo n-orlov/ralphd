@@ -394,15 +394,10 @@ def peek_envelope(data: bytes | bytearray | memoryview | str) -> tuple[int, int]
     """The (link id, attempt) of a frame, for classification step 1 (P.3).
 
     Raises `CodecError` when the bytes are not an object carrying a decodable link id and attempt,
-    which ends the link; nothing else of the frame is read.
+    which ends the link; nothing else of the frame is read or judged.
     """
-    value = codec.decode(data)
-    if not isinstance(value, dict):
-        raise CodecError("not_object", type(value).__name__)
-    for name in ("link", "attempt"):
-        if name not in value:
-            raise CodecError("missing_field", name)
-    return POS.check(value["link"]), POS.check(value["attempt"])
+    found = codec.peek_members(data, ("link", "attempt"))
+    return found["link"], found["attempt"]
 
 
 # ---------------------------------------------------------------------------------------------

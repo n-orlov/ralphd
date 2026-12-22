@@ -337,6 +337,40 @@ def test_the_envelope_peek_needs_a_decodable_link_id_and_attempt() -> None:
             frames.peek_envelope(data)
 
 
+@pytest.mark.parametrize(
+    "beside",
+    [
+        '"type":"x","type":"y"',
+        '"n":2.0,"m":-1,"o":NaN',
+        '"text":"}],\\"link\\":9","nested":{"link":1,"link":2}',
+        '"deep":' + "[" * 100_000 + "-1" + "]" * 100_000,
+    ],
+)
+def test_the_envelope_peek_leaves_the_rest_of_the_object_unread(beside: str) -> None:
+    assert frames.peek_envelope(f'{{{beside},"link":7, "attempt":2}}') == (7, 2)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        '{"link":7,"attempt":2} x',
+        '{"link":7,"attempt":2',
+        '{"link":7,"attempt":2,"x":}',
+        '{"link":7,"attempt":2,"x":[',
+        '{"link":7,"attempt":2,"x":"',
+        '{"link":7,"attempt":2 "x":1}',
+        '{"link":7,"li\\u006ek":7,"attempt":2}',
+        '{"link":2.0,"attempt":2}',
+        '{"link":{},"attempt":2}',
+        '{"link":9007199254740992,"attempt":2}',
+        b'{"link":7,"attempt":2,"x":"\xff"}',
+    ],
+)
+def test_the_envelope_peek_refuses_an_object_it_cannot_follow(data: str | bytes) -> None:
+    with pytest.raises(CodecError):
+        frames.peek_envelope(data)
+
+
 def test_encode_refuses_what_decode_would() -> None:
     with pytest.raises(CodecError):
         frames.encode_frame("heartbeat", link=1, attempt=1, extra=1)
