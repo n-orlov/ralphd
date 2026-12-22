@@ -4,8 +4,8 @@
 A cell is a state of the table and a column of it, `start` or `cancel or stop`. Its path is the
 requests that bring one assignment from ``none`` to the state, then the cell's own request, and
 `CELLS` lists the barriers that path reaches (tests/unit/test_dist_launcher_cells.py holds the list
-to the table). For each pair a real launcher process is killed at the barrier, a second launcher opens
-the run root, and the cell's request is sent to it.
+to the table). For each pair a real launcher process is killed at the barrier, with the record of that step
+on disk and none after it, a second launcher opens the run root, and the cell's request is sent to it.
 
 Run as a program (``<config> <dir> <barrier>``), this module is that launcher process: the package's
 launcher and server over the barriers of `ralphd.testing.distfake.children`.
@@ -69,7 +69,7 @@ CELLS: dict[tuple[str, str], tuple[str, ...]] = {
     ("cancelled", "end"): _NEVER,
     ("refused", "start"): _NEVER,
     ("refused", "end"): _NEVER,
-    ("ambiguous", "start"): _SPAWN,  # its engine ends before it is identified
+    ("ambiguous", "start"): _SPAWN,  # its engine never starts, or ends before it is identified
     ("ambiguous", "end"): _SPAWN,
 }
 PAIRS = [(state, column, barrier) for (state, column), reached in CELLS.items() for barrier in reached]
@@ -234,6 +234,14 @@ class Node:
             kind="release",
         )
 
+    def engine_dies_at_the_gate(self) -> None:
+        """The one engine ends before it takes the lock or writes a record, and is seen to."""
+        self.open_gate(b"die")
+        [engine] = self.engines()
+        wait_for_event(
+            lambda: not engine_records.proc_running(*engine) or None, what="the engine to end"
+        )
+
     def lock_freed(self) -> None:
         wait_for_event(
             lambda: read_lock(self.run_dir) is LockState.FREE or None, what="the run's lock to be free"
@@ -304,6 +312,13 @@ def node():
 # ---- the launcher killed at each barrier of each cell's path --------------------------------------
 
 
+def durable_at(state: str, column: str, barrier: str) -> str:
+    """The assignment's state on disk when the launcher is killed at `barrier`."""
+    if barrier == "decided":
+        return "cancelled" if state == "cancelled" or (state == "none" and column == "end") else "refused"
+    return {"spawned": "starting", "unconfirmed": "none", "exit_record": "live"}.get(barrier, barrier)
+
+
 def settles(state: str, column: str, barrier: str) -> str:
     """What the next launcher makes of the assignment once the last one was killed at `barrier`."""
     if barrier == "starting":
@@ -361,14 +376,11 @@ def test_the_launcher_killed_at_a_barrier_of_a_cells_path(
     else:
         assert node.ask(path)["state"] == "starting"
         if barrier == "spawned":
-            if state == "ambiguous":
-                node.open_gate(b"die")
-                assert node.answered("ambiguous")["reason"] == "identity_unmatched"
-            if state in ("starting", "ambiguous"):  # the cell's request at its state, before the kill
+            if state == "starting":  # the cell's request at its state, before the kill
                 before = node.ask(request)
                 assert before["state"] == state
                 if column == "end":
-                    assert before["effect"] == ("not_acted" if state == "starting" else "none")
+                    assert before["effect"] == "not_acted"
         else:
             node.open_gate()
             node.answered("live")
@@ -382,8 +394,11 @@ def test_the_launcher_killed_at_a_barrier_of_a_cells_path(
                     node.answered("exited")
                     assert node.ask(request)["state"] == "exited"
     node.kill(first)
+    assert node.recorded() == durable_at(state, column, barrier)
 
-    if barrier == "spawned" and state != "ambiguous":  # the engine runs on without its launcher
+    if barrier == "spawned" and state == "ambiguous":  # nobody saw the engine end
+        node.engine_dies_at_the_gate()
+    elif barrier == "spawned":  # the engine runs on without its launcher
         node.open_gate()
         node.engine_holds()
     if barrier in ("spawned", "live") and state == "exited":
@@ -409,6 +424,8 @@ def test_the_launcher_killed_at_a_barrier_of_a_cells_path(
     if settled == "exited":
         evidence = "child" if barrier == "exited" else "record"
         assert (reply["outcome"], reply["evidence"]) == ("succeeded", evidence)
+    if settled == "ambiguous":
+        assert reply["reason"] == "no_exit_record"
     if reply["state"] == "live" and column == "start":
         assert again.handle(QUERY)["holder"] == {"assignment": "a-1", "epoch": 1, "marker": MARKER}
     if reply.get("effect") == "signalled":  # the adopted engine got the signal and left no exit record
@@ -418,6 +435,25 @@ def test_the_launcher_killed_at_a_barrier_of_a_cells_path(
 
     assert node.spawned_by_restart == []
     assert len(node.engines()) == (barrier not in ("starting", *_NEVER))
+
+
+@pytest.mark.parametrize("request_", [start(), end("cancel"), end("stop")], ids=["start", "cancel", "stop"])
+def test_an_ambiguity_the_killed_launcher_recorded_is_kept_by_the_next(node, request_: dict) -> None:
+    first = node.serve()
+    node.ask(start())
+    node.engine_dies_at_the_gate()
+    before = node.answered("ambiguous")
+    replied = node.ask(request_)
+    node.kill(first)
+    assert node.recorded() == "ambiguous"
+
+    again = node.restart()
+
+    assert before["reason"] == replied["reason"] == "identity_unmatched"
+    assert again.handle(QUERY) == before
+    assert again.handle(request_) == replied
+    assert replied.get("effect", "none") == "none"
+    assert node.spawned_by_restart == [] and len(node.engines()) == 1
 
 
 # ---- two requests during a spawn, and a second launcher -------------------------------------------
