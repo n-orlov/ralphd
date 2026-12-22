@@ -12,6 +12,10 @@ Row 29: a command log the worker cannot read, as its next scan reports it. Row 3
 to the committed one, the worker's own `result` altered on its way, which the worker's log then
 contradicts in a `hello`, or delivered a second time altered.
 
+Rows 17-19: a run the catalogue does not know, another installation speaking of a known one, and a
+holder of a run's lock that is not the engine its worker was handed (PRD P.4, P.7 step 7). The lock
+readings are a real launcher's on the worker's run root, and every holder is another process.
+
 Row 22: a tuple that proves nothing: by itself, or against the launcher's read beside it. The worker's
 own `finished` frame or `hello` is altered on the way (PRD P.9).
 
@@ -23,9 +27,12 @@ worker's buffer nor the controller's cursors moving.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import functools
 import os
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -38,14 +45,17 @@ needs.require_websockets()
 
 from ralphd.dist.controller import completion, links
 from ralphd.dist.controller.ledger import Decision
-from ralphd.dist.protocol import codec, engine_records, frames
-from ralphd.dist.protocol.durable import Filesystem, read_record
+from ralphd.dist.launcher.launcher import Launcher, spawn_engine
+from ralphd.dist.protocol import codec, engine_records, frames, seam
+from ralphd.dist.protocol.durable import Filesystem, read_record, write_record
 from ralphd.dist.worker.ingest import CASES
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.launcher_answers import reply
 from tests.component.distributed.test_dist_ingest import LOST, Rig, rig_at, run_events
 from tests.component.distributed.test_dist_links import (
     ANSWERS,
+    DELIVERY,
     Answering,
     Connection,
     Wire,
@@ -56,6 +66,8 @@ from tests.component.distributed.test_dist_links import (
     of_type,
     wire,
 )
+from tests.component.distributed.test_dist_redelivery_processes import _default_sigint
+from tests.event_wait import wait_bound, wait_for_event
 
 pytestmark = pytest.mark.component
 
@@ -682,3 +694,327 @@ async def test_hold_command_conflict(answering, delivery: str) -> None:
 
     assert answering.rows(HOLDS) == [("run-1", "command_conflict")]
     assert answering.rows(ANSWERS) == committed and answering.rows("SELECT * FROM stop") == []
+
+
+STOP = "SELECT cause FROM stop"
+HOLDING = codec.canonical_dumps({"events": 0, "hold_at": 0, "hold_timeout": 120}).decode()
+
+
+class Locks:
+    """Who holds the runs' locks on a wire's node: the processes a test starts, and the lock readings a
+    real launcher on the node's run root gives the worker."""
+
+    def __init__(self, wire: Wire) -> None:
+        self.wire = wire
+        self.launchers: list[Launcher] = []
+        self.processes: list[subprocess.Popen] = []
+
+    def launcher(self, run_root: Path, marker: str, **kwargs) -> Launcher:
+        write_record(engine_records.run_root_marker_path(run_root), {"identity": marker})
+        kwargs.setdefault("engine_command", ["/bin/true"])
+        launcher = Launcher(run_root=str(run_root), launch_timeout=10, clock=FakeClock(), **kwargs)
+        launcher.open()
+        self.launchers.append(launcher)
+        return launcher
+
+    def read_real(self) -> None:
+        """From now the worker reads each lock and its holder from a launcher on its run root, the
+        launcher state beside them staying what the wire says."""
+        launcher, told = self.launcher(self.wire.run_root, "inst-a"), self.wire.query
+
+        async def query(run: str, assignment: str) -> dict:
+            read = await told(run, assignment)
+            seen = launcher.handle(codec.canonical_dumps({"verb": "query", "run": run, "assignment": assignment}))
+            return {**read, "lock": seen["lock"], "holder": seen["holder"]}
+
+        self.wire.query = query
+
+    def keep(self, process: subprocess.Popen) -> subprocess.Popen:
+        self.processes.append(process)
+        return process
+
+    def foreign(self, run: str) -> subprocess.Popen:
+        """A process that is no engine takes `run`'s lock and keeps it until it is ended."""
+        process = self.keep(subprocess.Popen(
+            [sys.executable, "-m", "ralphd.testing.distfake.children", "hold", str(self.wire.run_root / run)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, preexec_fn=_default_sigint,  # noqa: PLW1509
+        ))
+        assert process.stdout.readline() == "held\n"
+        return process
+
+    def started(self, run_dir: Path) -> None:
+        """Wait for the engine on `run_dir` to have said who it is."""
+
+        def found() -> dict | None:
+            return read_record(engine_records.identity_path(run_dir), engine_records.IDENTITY_FIELDS)
+
+        wait_for_event(found, what=f"the engine on {run_dir.name} to write its identity record")
+
+    def engine(self, run: str, assignment: str, marker: str) -> None:
+        """A real engine of `assignment`, of the run root marked `marker`, running on `run`'s lock."""
+        run_dir = self.wire.run_root / run
+        argument = engine_records.launch_argument(
+            run_dir=str(run_dir), assignment=assignment, epoch=1, marker=marker, payload=HOLDING
+        )
+        self.keep(subprocess.Popen(
+            [sys.executable, "-m", "ralphd.testing.distfake.engine", argument],
+            stdin=subprocess.DEVNULL, preexec_fn=_default_sigint,  # noqa: PLW1509
+        ))
+        self.started(run_dir)
+
+    def end(self, process: subprocess.Popen) -> None:
+        process.kill()
+        process.wait(wait_bound())
+        for pipe in (process.stdin, process.stdout):
+            if pipe is not None:
+                with contextlib.suppress(BrokenPipeError):
+                    pipe.close()
+
+    def close(self) -> None:
+        for process in self.processes:
+            self.end(process)
+        for launcher in self.launchers:
+            launcher.close()
+
+
+@pytest.fixture
+def locks(wire):
+    one = Locks(wire)
+    yield one
+    one.close()
+
+
+@pytest.fixture
+def answering_locks(answering):
+    one = Locks(answering)
+    yield one
+    one.close()
+
+
+def assignment_of(wire: Wire, run: str) -> str:
+    [(assignment,)] = wire.rows(f"SELECT assignment_id FROM assignments WHERE run_id = '{run}'")
+    return assignment
+
+
+async def never_accepted(wire: Wire, run: str, node: str = "node-a") -> None:
+    """`run` assigned, its assignment frame lost: delivery `sent`, and no worker record of it."""
+    await wire.controlling.submit(run, node)
+    if node == "node-a":
+        wire.take_down()
+
+
+async def node_b_link(wire: Wire):
+    """node-b's welcomed link: the other installation, with nothing to report."""
+    connection = Connection()
+    hello = manifests.hello(name="node-b", identity="inst-b", generation=1)
+    admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
+    assert admission.outcome == "admitted", admission
+    await links.admit(wire.controller, wire.ledger, admission, link, connection)
+    return wire.controller.links["node-b"]
+
+
+async def test_hold_unknown_run(wire, locks) -> None:
+    await wire.connect()
+    await wire.pump()  # bound, with nothing
+    locks.read_real()
+    (wire.run_root / "run-9").mkdir()
+    locks.foreign("run-9")
+
+    hello = await wire.hello()
+    assert [(one["entry"], one["run"], one["lock"]["reading"]) for one in decoded(hello)["entries"]] == [
+        ("lock", "run-9", "unidentified")
+    ]
+    await wire.connect()
+    await wire.pump()
+
+    assert wire.rows(HOLDS) == [("run-9", "unknown_run")] and wire.rows(STOP) == []
+    jobs = wire.rows("SELECT * FROM jobs")
+    line = codec.canonical_dumps({"verb": "submit", "run": "run-9", "payload": {}, "node": None})
+    assert await wire.controlling.admin.handle(line) == {"ok": False, "status": 409, "reason": "held"}
+    assert wire.rows("SELECT * FROM jobs") == jobs and wire.rows("SELECT * FROM queue") == []
+    await wire.submit("run-1")  # another run goes on
+    await wire.pump()
+    assert wire.rows(DELIVERY) == [("run-1", "accepted")]
+
+
+async def entry_of_node_a(wire: Wire) -> None:
+    await emitted(wire)
+    fields = decoded(await wire.hello())
+    assert [one["assignment"] for one in fields["entries"]] == [assignment_of(wire, "run-1")]
+    fields.update(name="node-b", identity="inst-b", attempt=1)
+    fields["digest"] = manifests.manifest_digest(fields)
+    admit(wire, codec.canonical_dumps(fields).decode())
+
+
+async def from_node_b(wire: Wire, frame: str) -> None:
+    """node-a's worker's `frame`, on node-b's link."""
+    link = await node_b_link(wire)
+    forged = changed(frame, link=link.link, attempt=link.attempt, number=1)
+    assert links.receive(wire.controller, wire.ledger, "node-b", "inst-b", forged)
+
+
+async def event_of_node_a(wire: Wire) -> None:
+    await emitted(wire)
+    await from_node_b(wire, wire.take_up()[0])
+
+
+async def tuple_of_node_a(wire: Wire) -> None:
+    _, finished = await completed(wire)
+    await from_node_b(wire, finished)
+
+
+async def result_of_node_a(wire: Answering) -> None:
+    await from_node_b(wire, await answer_sent(wire))
+
+
+@pytest.mark.parametrize("deliver", [entry_of_node_a, event_of_node_a, tuple_of_node_a, result_of_node_a])
+async def test_hold_conflicting_copy(answering, deliver: Callable) -> None:
+    """Another installation's link carries what node-a's worker said of its own run."""
+    await deliver(answering)
+
+    assert answering.rows(HOLDS) == [("run-1", "conflicting_copy")] and answering.rows(STOP) == []
+    assert answering.committed() == []
+    assert answering.rows(PENDING) == [] and answering.rows(VERDICTS) == []
+    assert all(answer is None for _, answer in answering.rows(ANSWERS))
+
+
+@pytest.mark.parametrize("whose", ["another_installation", "another_run"])
+async def test_hold_conflicting_copy_of_a_lock_holder(wire, locks, whose: str) -> None:
+    """The engine of an assignment that is not this run's on this node holds the run's lock."""
+    await wire.connect()
+    await wire.pump()
+    await never_accepted(wire, "run-1")
+    if whose == "another_run":
+        await never_accepted(wire, "run-2")
+        other, marker = "run-2", "inst-a"
+    else:
+        await node_b_link(wire)
+        await never_accepted(wire, "run-3", "node-b")
+        other, marker = "run-3", "inst-b"
+    locks.read_real()
+    locks.engine("run-1", assignment_of(wire, other), marker)
+
+    [entry] = decoded(await wire.hello())["entries"]
+    assert (entry["run"], entry["lock"]["holder"]["assignment"]) == ("run-1", assignment_of(wire, other))
+    await wire.connect()
+
+    assert wire.rows(HOLDS) == [("run-1", "conflicting_copy")] and wire.rows(STOP) == []
+
+
+async def no_run(wire: Wire) -> None:
+    pass
+
+
+async def on_the_other_node(wire: Wire) -> None:
+    await node_b_link(wire)
+    await never_accepted(wire, "run-1", "node-b")
+
+
+async def sent_only(wire: Wire) -> None:
+    await never_accepted(wire, "run-1")
+
+
+async def record_lost(wire: Wire) -> None:
+    await assigned(wire, "run-1")
+    [record] = Path(wire.records.state_dir, "assignments").glob("*.json")
+    record.unlink()
+    wire.records = WorkerRecords(wire.records.state_dir)
+
+
+async def record_pending(wire: Wire) -> None:
+    await assigned(wire, "run-1")
+
+
+async def record_live(wire: Wire) -> None:
+    """Its engine then dies, the record still `live`."""
+    await emitted(wire)
+    await wire.pump()
+    wire.engines["run-1"].kill()
+
+
+async def record_finished(wire: Wire) -> None:
+    wire.reads_launcher = True
+    await emitted(wire)
+    wire.end()
+    await wire.ingest()
+    await wire.pump()
+    assert wire.rows(VERDICTS) == [("run-1", "succeeded", 3)]
+
+
+async def record_never_started(wire: Wire) -> None:
+    _, finished = await refused_start(wire)
+    assert wire.give_up(finished)
+    assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
+
+
+class Held(NamedTuple):
+    prepare: Callable
+    records: list[str]  # the states of the worker's records when the holder takes the lock
+    cause: str
+
+
+FOREIGN = {
+    "no_such_run": Held(no_run, [], "unknown_run"),
+    "another_installations_run": Held(on_the_other_node, [], "conflicting_copy"),
+    "no_record_of_a_sent_assignment": Held(sent_only, [], "unexplained_lock"),
+    "no_record_of_an_accepted_assignment": Held(record_lost, [], "holder_record_missing"),
+    "pending": Held(record_pending, ["pending"], "execution_mismatch"),
+    "live": Held(record_live, ["live"], "execution_mismatch"),
+    "finished": Held(record_finished, ["finished"], "execution_mismatch"),
+    "never_started": Held(record_never_started, ["never_started"], "execution_mismatch"),
+}
+
+
+@pytest.mark.parametrize("name", FOREIGN)
+async def test_hold_foreign_lock_holder(wire, locks, name: str) -> None:
+    """An unrelated process takes run-1's lock and keeps it."""
+    one = FOREIGN[name]
+    await wire.connect()
+    await wire.pump()
+    await one.prepare(wire)
+    assert [record["state"] for record in wire.records.assignments()] == one.records
+    assert wire.rows(HOLDS) == []
+    before = wire.rows(VERDICTS)
+    locks.read_real()
+    (wire.run_root / "run-1").mkdir(exist_ok=True)
+    locks.foreign("run-1")
+
+    for _ in range(2):  # it keeps the lock, and nothing about the run changes with another report
+        [entry] = decoded(await wire.hello())["entries"]
+        assert (entry["run"], entry["lock"]) == ("run-1", {"reading": "unidentified", "holder": None})
+        await wire.connect()
+
+        assert wire.rows(HOLDS) == [("run-1", one.cause)] and wire.rows(STOP) == []
+        assert wire.rows(VERDICTS) == before
+
+
+async def test_second_root_engine_is_conflicting_copy(wire, locks, tmp_path) -> None:
+    """A second installation's launcher, its run root reaching run-1's directory, starts a real engine
+    there."""
+    await wire.connect()
+    await wire.pump()
+    await never_accepted(wire, "run-1")
+    other = tmp_path / "other-runs"
+    other.mkdir()
+    (wire.run_root / "run-1").mkdir()
+    (other / "run-1").symlink_to(wire.run_root / "run-1")
+    second = locks.launcher(
+        other,
+        "inst-z",
+        engine_command=[sys.executable, "-m", "ralphd.testing.distfake.engine"],
+        spawn=lambda argv: locks.keep(spawn_engine(argv)),
+    )
+    started = second.handle(codec.canonical_dumps(
+        {"verb": "start", "run": "run-1", "assignment": "a-other-root", "epoch": 1, "payload": HOLDING}
+    ))
+    assert started["state"] == "starting", started
+    locks.started(wire.run_root / "run-1")
+    locks.read_real()
+
+    [entry] = decoded(await wire.hello())["entries"]
+    assert entry["lock"] == {"reading": "other_root", "holder": {"assignment": "a-other-root", "epoch": 1}}
+    seam.reset_hits()
+    await wire.connect()
+
+    assert wire.rows(HOLDS) == [("run-1", "conflicting_copy")] and wire.rows(STOP) == []
+    assert seam.hits()["other_root_is_copy"] > 0
