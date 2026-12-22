@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, NoReturn, TypeVar
 
@@ -120,16 +120,14 @@ class Ledger:
         conn: sqlite3.Connection,
         *,
         die: Callable[[str], None] = exit_process,
-        lock: AbstractContextManager[Any] | None = None,
     ) -> None:
         """`conn` is the migrated catalogue's one writing connection, in autocommit mode, and from
-        here on the ledger's. `die` is how a failed commit ends the process and `lock` the
-        controller-wide lock; a test replaces either."""
+        here on the ledger's. `die` is how a failed commit ends the process; a test replaces it."""
         if conn.isolation_level is not None:
             raise ValueError("the ledger runs its own transactions: the connection is in autocommit mode")
         self._conn = conn
         self._die = die
-        self._lock = threading.Lock() if lock is None else lock
+        self._lock = threading.Lock()  # the controller-wide lock
         self._owner: int | None = None
         self._failed = False
         conn.set_authorizer(_read_only)

@@ -58,17 +58,20 @@ def record(node):
 
 
 class Watched:
-    """The controller-wide lock, telling when a second holder has to wait for it."""
+    """The very lock `ledger` made for itself, telling when a second holder has to wait for it.
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    It excludes nobody on its own account: with a ledger whose lock does not, nobody waits here."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        self._lock = ledger._lock
         self.waiting: list[threading.Event] = []
+        ledger._lock = self
 
     def __enter__(self):
         if not self._lock.acquire(blocking=False):
             for event in self.waiting:
                 event.set()
-            self._lock.acquire()
+            assert self._lock.acquire()
         return self
 
     def __exit__(self, *exc):
@@ -222,12 +225,12 @@ def test_the_ledger_takes_only_an_autocommit_connection(path, conns):
 class TwoTransitions:
     """One transition held at a barrier between its check and its commit, and a second started then."""
 
-    def __init__(self, ledger: Ledger, lock: Watched) -> None:
+    def __init__(self, ledger: Ledger) -> None:
         self.inside, self.release = threading.Event(), threading.Event()
-        self.moved = threading.Event()  # the second one waits for the lock, or is checking already
+        self.moved = threading.Event()  # the second one waits for the lock, is checking already, or ended
         self.second_checked = threading.Event()
-        self.results: dict[str, Committed] = {}
-        lock.waiting.append(self.moved)
+        self.results: dict[str, Committed | Exception] = {}
+        Watched(ledger).waiting.append(self.moved)
 
         def first(view):
             decision = record_once(view)
@@ -240,9 +243,17 @@ class TwoTransitions:
             self.moved.set()
             return record_once(view)
 
+        def run(name, fn, ended):
+            try:
+                self.results[name] = ledger.transition(fn)
+            except Exception as exc:
+                self.results[name] = exc
+            finally:
+                ended.set()
+
         self.threads = [
-            threading.Thread(target=lambda name=name, fn=fn: self.results.update({name: ledger.transition(fn)}))
-            for name, fn in (("first", first), ("second", second))
+            threading.Thread(target=run, args=args)
+            for args in (("first", first, self.inside), ("second", second, self.moved))
         ]
 
     def run(self) -> bool:
@@ -262,19 +273,34 @@ class TwoTransitions:
         return interleaved
 
 
-def test_two_transitions_never_interleave(path, connection):
-    lock = Watched()
-    race = TwoTransitions(Ledger(connection(), die=die, lock=lock), lock)
+def assert_never_interleave(ledger, path):
+    race = TwoTransitions(ledger)
     seam.reset_hits()
-    assert race.run() is False
+    interleaved = race.run()
     assert race.results == {"first": Committed(1, ("recorded",)), "second": Committed(1, ())}
+    assert interleaved is False
     assert committed(path) == (1, [("node-a", "1")])
     assert seam.hits()["ledger_atomic"] == 2
 
 
+def test_two_transitions_never_interleave(path, connection):
+    assert_never_interleave(Ledger(connection(), die=die), path)
+
+
+def test_two_transitions_never_interleave_on_the_ledger_a_controller_start_makes(tmp_path, path):
+    served: list = []
+
+    async def serve(controller, config, ledger):
+        ledger._die = die  # a failure here is this test's, not the end of its process
+        assert_never_interleave(ledger, path)
+        served.append(ledger)
+
+    assert start.main([str(Start(tmp_path, tmp_path, path).config)], serve=serve) == 0
+    assert len(served) == 1
+
+
 def test_without_ledger_atomic_a_second_transition_runs_between_a_check_and_its_commit(path, connection):
-    lock = Watched()
-    race = TwoTransitions(Ledger(connection(), die=die, lock=lock), lock)
+    race = TwoTransitions(Ledger(connection(), die=die))
     with seam.disabled("ledger_atomic"):
         seam.reset_hits()
         assert race.run() is True
@@ -283,10 +309,9 @@ def test_without_ledger_atomic_a_second_transition_runs_between_a_check_and_its_
 
 
 def test_a_read_waits_for_the_running_transition(connection):
-    lock = Watched()
-    ledger = Ledger(connection(), die=die, lock=lock)
+    ledger = Ledger(connection(), die=die)
     inside, release, waiting = threading.Event(), threading.Event(), threading.Event()
-    lock.waiting.append(waiting)
+    Watched(ledger).waiting.append(waiting)
     seen: list = []
 
     def held(view):
@@ -295,15 +320,21 @@ def test_a_read_waits_for_the_running_transition(connection):
         return record_once(view)
 
     writer = threading.Thread(target=ledger.transition, args=(held,))
-    reader = threading.Thread(target=lambda: seen.append(ledger.read(lambda view: view.generation)))
+
+    def look():
+        seen.append(ledger.read(lambda view: view.generation))
+        waiting.set()  # it did not have to wait
+
+    reader = threading.Thread(target=look)
     writer.start()
     assert inside.wait(wait_bound())
     reader.start()
     assert waiting.wait(wait_bound())
-    assert seen == []
+    early = list(seen)
     release.set()
     for thread in (writer, reader):
         thread.join(wait_bound())
+    assert early == []
     assert seen == [1]
 
 
