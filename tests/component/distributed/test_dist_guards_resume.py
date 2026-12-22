@@ -4,7 +4,9 @@ Each runs the real controller, worker and launcher on one hand-moved link
 (``test_dist_refusal_matrix_holds.Launching``), the engines fake ones. The first epoch has ended `failed`
 and the run is resumed. Rows of ``worker_refuses_live_predecessor`` have another process take the run's
 lock after the controller sent the next epoch's assignment; the row of ``lock_read_by_holder`` has the
-next epoch's own engine hold it while the first epoch's record is still reported.
+next epoch's own engine hold it while the first epoch's record is still reported. The row of
+``held_evidence_still_judged`` delivers an event past the first epoch's settled history to the run that
+refusal has held.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import codec, seam
 from tests.component.distributed.test_dist_links import Wire, decoded
 from tests.component.distributed.test_dist_refusal_matrix_holds import (  # noqa: F401  (fixtures)
     HOLDS,
@@ -68,3 +70,26 @@ async def test_guard_lock_read_by_holder(wire, launching, variant: str) -> None:
 
     assert wire.rows(HOLDS) == [] and wire.rows(STOP) == []
     assert seam.hits()["lock_read_by_holder"] > 0
+
+
+@pytest.mark.parametrize("variant", ["history_conflict_under_hold"])
+async def test_guard_held_evidence_still_judged(wire, launching, locks, variant: str) -> None:
+    second, frame = await resumed(launching)
+    locks.foreign("run-1")
+    await wire.give_down(frame)
+    await wire.pump()
+    assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")]
+    [first] = [one["assignment"] for one in wire.records.assignments() if one["epoch"] == 1]
+    link = wire.controller.links["node-a"]
+    seam.reset_hits()
+
+    # an event of the first epoch, whose engine settled with none
+    wire.give_up(codec.canonical_dumps({
+        "type": "events", "link": link.link, "attempt": link.attempt, "number": link.inbound.applied + 1,
+        "run": "run-1", "epoch": 1, "assignment": first,
+        "events": [{"seq": 1, "content": {"assignment": first, "epoch": 1, "n": 1}}],
+    }).decode())
+
+    assert sorted(wire.rows(HOLDS)) == [("run-1", "history_conflict"), ("run-1", "stale_epoch_live")]
+    assert wire.committed() == [] and wire.rows(STOP) == []
+    assert seam.hits()["held_evidence_still_judged"] > 0

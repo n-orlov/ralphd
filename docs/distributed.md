@@ -1149,6 +1149,20 @@ The worker's `accepted` is classified like any frame and moves the delivery to `
 the stop nothing moves. Its `live` frame is judged as an `accepted` one is and writes nothing: no
 catalogue field records that an engine runs. Its `finished` frame commits the completion ("Completion").
 
+**A settled epoch keeps its history.** A resume removes nothing of the epochs before it, and their
+evidence is never refused for its age: each item is compared with its own assignment's committed history.
+An equal event, tuple, result or acceptance is acknowledged and changes nothing. One that differs holds the
+run by its kind: another tuple `completion_conflict`, another event or one past the final
+`history_conflict`, another answer `command_conflict`, another epoch named for the assignment
+`execution_mismatch`. Nothing beyond a settled epoch's history commits, and a held run's later evidence is
+still judged (`held_evidence_still_judged`).
+
+**A settled epoch's commands execute nothing.** A `command` frame sent under an earlier epoch that the
+worker receives after the resume is answered from that assignment's `finished` record: `engine_gone`, an
+`abort` `already_exited`, the same answer from the log after a restart. The controller sends nothing but a
+`lookup` for an unanswered binding of an earlier epoch, so a retry is answered from the catalogue or by
+that lookup, and neither a command nor an abort of an earlier epoch reaches the new engine.
+
 **A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
 assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
 run the frame names, is stop evidence (`unknown_assignment`). This covers `accepted`, `live`, `events`,

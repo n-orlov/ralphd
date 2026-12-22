@@ -4,7 +4,8 @@ The controller's verbs, ledger and link handling, the worker's start and the lau
 ones, joined by a loopback websocket, and each engine is the fake one in its own process
 (``test_dist_assignment``'s harness). The worker's and the launcher's clock is the test's. A run is
 resumed after each way an epoch can end badly, and exactly one engine runs at epoch 2; an epoch-2
-assignment that never reaches the worker's records is sent again.
+assignment that never reaches the worker's records is sent again; a command sent under the first epoch
+that reaches the worker only after the resume executes nothing.
 """
 
 from __future__ import annotations
@@ -19,11 +20,11 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.launcher.launcher import MAX_ARGUMENT_BYTES
-from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.dist.protocol import codec, engine_records, frames, seam, transport
 from ralphd.dist.worker.ingest import INGEST_PAUSE
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.children import REACHED_FILE, RELEASE_FIFO
-from ralphd.testing.distfake.engine import read_oracle
+from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import Data, FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay
 from tests.component.distributed.test_dist_assignment import (  # noqa: F401  (`world` is a fixture)
@@ -288,3 +289,65 @@ async def test_a_worker_killed_before_recording_its_resumed_assignment_is_resent
             assignment = await live_at_epoch(node, controller, 2)
 
     spy.assert_resent_the_same(node, controller, assignment)
+
+
+# ---- the settled epoch's commands -------------------------------------------------------------------
+
+
+def commands_held(proxy: FrameProxy) -> list[tuple[str, int]]:
+    """The command frames the proxy holds: their kind and epoch."""
+    found = [codec.decode(one.data) for one in proxy.held()]
+    return [(one["kind"], one["epoch"]) for one in found if one["type"] == "command"]
+
+
+async def test_older_epoch_execution_after_resume_is_refused(world) -> None:
+    node, controller, admin = world
+    await submitted(admin, HELD)
+    proxy = FrameProxy(seed=73)
+    note = {"id": "c-note", "run": "run-1", "kind": "note", "arguments": {}}
+    abort = {"id": "c-abort", "run": "run-1"}
+    run_dir = node.run_root / "run-1"
+    history = "SELECT epoch, seq, content FROM events ORDER BY epoch, seq"
+
+    async with node.launching(), controller.listening() as url, FrameRelay(proxy, url, name="node-a") as relay:
+        async with node.running(relay.url):
+            first = await live_at_epoch(node, controller, 1)
+            # what the controller sends from here on reaches the worker late, in the order sent
+            proxy.set_mode("stall", sender=frames.CONTROLLER)
+            noted = asyncio.ensure_future(ask(admin, "command", **note))
+            await wait_for_event_async(lambda: commands_held(proxy) or None, what="the command to be sent")
+            aborted = asyncio.ensure_future(ask(admin, "abort", **abort))
+            await wait_for_event_async(lambda: len(commands_held(proxy)) == 2 or None, what="the abort to be sent")
+            node.launcher.children[first].process.kill()
+            assert [one[:2] for one in await verdict_of_epoch(node, controller, 1)] == [(1, "failed")]
+            await ask(admin, "resume", run="run-1")
+            settled = verdicts(controller), rows(controller.ledger, history)
+            assert commands_held(proxy) == [("note", 1), ("abort", 1)]
+            assert node.records.command("c-note") is None and node.records.command("c-abort") is None
+
+            proxy.set_mode("pass", sender=frames.CONTROLLER)
+            assignment = await live_at_epoch(node, controller, 2)
+
+            assert (await replied(node, noted))["answer"] == "engine_gone"
+            assert (await replied(node, aborted))["answer"] == "already_exited"
+            answers = [node.records.command(one)["reply"] for one in ("c-note", "c-abort")]
+            assert [(one["answer"], one["source"]) for one in answers] == [
+                ("engine_gone", "record"), ("already_exited", "record")
+            ]
+            one_engine_at_epoch_2(node, controller, assignment)
+
+        linked = len(controller.hellos)
+        node.records = WorkerRecords(node.state)  # the next process
+        async with node.running(relay.url):
+            await wait_for_event_async(
+                lambda: (len(controller.hellos) > linked and controller.eligible()) or None, what="the next link"
+            )
+            assert (await ask(admin, "command", **note))["answer"] == "engine_gone"
+            assert (await ask(admin, "abort", **abort))["answer"] == "already_exited"
+
+            # nothing of either epoch was given a command, and the launcher was asked to end nothing
+            assert not any(os.path.exists(engine_records.inbox_dir(run_dir, epoch)) for epoch in (1, 2))
+            assert read_counter(run_dir) == 0 and node.verbs() <= {"root", "start", "query"}
+            assert (verdicts(controller), rows(controller.ledger, history)[: len(settled[1])]) == settled
+            one_engine_at_epoch_2(node, controller, assignment)
+            await finished_at_epoch_2(node, controller, admin)
