@@ -4,6 +4,7 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 
 * ``.launcher.lock``: held for the launcher's life, so a second launcher of the run root is refused
   ``launcher_locked``;
+* ``.launcher/generation.json``: how many launchers have opened the run root;
 * ``.launcher/state/<sha256 of the assignment id>.json``: one durable record per assignment id
   (assignment, run, epoch, state, reason, confirmed and, of an ``exited`` one, outcome, evidence and
   mark). No record is the state ``none``;
@@ -11,6 +12,15 @@ An engine is never the worker's child. The launcher keeps, under its run root:
   ``cancel`` or ``stop`` did (assignment, run, epoch, command, effect, acting).
 
 The run dir of a run is ``<run root>/<run id>``.
+
+A launcher starts before it answers anything (`open`): the generation goes up by one, its queue of
+requests and children is empty, and it reconciles what the launchers before it left
+[`launcher_start_reconcile`]. A ``starting`` or ``live`` assignment is ``live`` when its own
+identified engine is running and holds the run's lock, ``exited`` (``record``) when the launcher can
+take the lock and the id's exit record is there, and otherwise ``ambiguous``. A ``begin`` alone at
+``none``, which acted on nothing, has its never-started decision made under the lock: taken,
+``cancelled``; not taken, ``ambiguous``. A record that cannot be read is left as it is. A write or a
+lock that fails stops the start.
 
 A request for an assignment that already has a record answers with it: nothing spawns twice and a
 recorded state is not decided again. From ``none``:
@@ -43,9 +53,9 @@ was cut short leaves on disk never becomes a decision without the lock.
 
 A state whose write fails is not the assignment's state, even when its file can be read: the request
 is refused ``io_error``, the state before it stands, and the next request decides from there. A
-launcher syncs the records it finds when it opens, before it answers with one. It can find, and
-answers with, a record whose write failed: ``starting`` or ``ambiguous``, neither of which says the
-run never starts, or a confirmed decision, whose unconfirmed write was durable under the lock.
+launcher syncs the records it finds when it opens, before it answers with one. It can find a record
+whose write failed: ``starting``, which it then settles, ``ambiguous``, which does not say the run
+never starts, or a confirmed decision, whose unconfirmed write was durable under the lock.
 
 A payload is one JSON object the codec decodes, whose launch argument fits in one argument of a
 process.
@@ -98,11 +108,14 @@ from ralphd.dist.protocol.durable import (
 from ralphd.dist.protocol.frames import EXIT_EVIDENCE, object_of, one_of
 
 LOCK_FILE = ".launcher.lock"
+GENERATION_FILE = os.path.join(".launcher", "generation.json")
 STATE_DIR = os.path.join(".launcher", "state")
 EFFECTS_DIR = os.path.join(".launcher", "effects")
 
 # seconds between the server's looks at the launcher's children
 POLL_SECONDS = 0.05
+
+GENERATION_FIELDS: dict[str, codec.Field] = {"generation": codec.POS}
 
 # how far the effect record of one command id got
 EFFECTS: tuple[str, ...] = ("begin", "cancelled", "signalled", "none", "uncertain", "not_acted")
@@ -133,6 +146,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "bad_run",
     "assignment_mismatch",
     "marker_missing",
+    "generation_unreadable",
     "io_error",
 )
 
@@ -222,6 +236,12 @@ def _is_run_id(run: str) -> bool:
     ) <= 255
 
 
+def _records_of(directory: str) -> list[str]:
+    """The record files of one of the launcher's directories, leftovers of a cut-off write aside."""
+    with os.scandir(directory) as entries:
+        return sorted(entry.path for entry in entries if not is_temporary(entry.name))
+
+
 def _is_payload(payload: str) -> bool:
     try:
         return isinstance(codec.decode(payload), dict)
@@ -247,6 +267,7 @@ class Launcher:
         self.clock = clock
         self.fs = fs
         self.spawn = spawn
+        self.generation = 0  # of the last `open`
         self.children: dict[str, Child] = {}  # by assignment id
         self.serial = threading.Lock()  # held by each request and each `poll`, to its end
         # assignment id -> its state still, where the write of a new one failed
@@ -256,7 +277,11 @@ class Launcher:
         self._lock: RunLock | None = None
 
     def open(self) -> None:
-        """Take the run root for this launcher: `LauncherRefused("launcher_locked")` when held."""
+        """Take the run root for this launcher and reconcile what the launchers before it left.
+
+        `LauncherRefused("launcher_locked")` when another holds the run root. An `OSError` leaves the
+        launcher closed.
+        """
         self.fs.make_dir(self.run_root)
         lock = try_lock_file(os.path.join(self.run_root, LOCK_FILE))
         if lock is None:
@@ -272,11 +297,15 @@ class Launcher:
             # `states` and each of effects: a record renamed but not yet synced
             for directory in (states, *of_assignments, effects, *parents):
                 self.fs.fsync_dir(directory)
+            self._bump_generation()
+            self.children.clear()
+            self._standing.clear()
+            self._standing_effects.clear()
+            if seam.enabled("launcher_start_reconcile"):
+                self._reconcile()
         except BaseException:
             lock.release()
             raise
-        self._standing.clear()
-        self._standing_effects.clear()
         self._lock = lock
 
     def close(self) -> None:
@@ -365,6 +394,55 @@ class Launcher:
                 holder = {name: identity[name] for name in ("assignment", "epoch", "marker")}
         return {"lock": reading.value, "holder": holder}
 
+    # ---- launcher start ------------------------------------------------------------------------
+
+    def _bump_generation(self) -> None:
+        path = os.path.join(self.run_root, GENERATION_FILE)
+        try:
+            record = read_record(path, GENERATION_FIELDS, self.fs)
+        except UnreadableRecord as exc:
+            raise LauncherRefused("generation_unreadable", str(exc)) from None
+        self.generation = 1 if record is None else record["generation"] + 1
+        write_record(path, {"generation": self.generation}, self.fs)
+
+    def _reconcile(self) -> None:
+        """Settle every `starting` and `live` row, and finish every `begin` alone at `none`."""
+        for path in _records_of(os.path.join(self.run_root, STATE_DIR)):
+            self._settle_row(path)
+        for directory in _records_of(os.path.join(self.run_root, EFFECTS_DIR)):
+            self._finish_begin(directory)
+
+    def _settle_row(self, path: str) -> None:
+        try:
+            row = read_record(path, RECORD_FIELDS, self.fs)
+            if row is None or path != state_path(self.run_root, row["assignment"]):
+                return
+            record = self._read(row["assignment"])
+        except UnreadableRecord:  # answered `unreadable`, never written over
+            return
+        if record is not None and record["state"] in ("starting", "live") and _is_run_id(record["run"]):
+            self._observe_adopted(record)
+
+    def _finish_begin(self, directory: str) -> None:
+        """The never-started decision of the assignment of `directory` that a `begin` alone left open."""
+        try:
+            paths = _records_of(directory)
+            first = read_record(paths[0], EFFECT_FIELDS, self.fs) if paths else None
+            if first is None:
+                return
+            assignment = first["assignment"]
+            if directory != os.path.dirname(effect_path(self.run_root, assignment, "")):
+                return
+            effects = self._effects(assignment)
+            if self._read(assignment) is not None:
+                return  # not at `none`
+        except UnreadableRecord:  # nothing is known to be undone: nothing is decided
+            return
+        for one in effects.values():
+            if one["effect"] == "begin" and _is_run_id(one["run"]):
+                self._never_start({name: one[name] for name in _ABOUT}, one)
+                return
+
     # ---- what became of an engine -------------------------------------------------------------
 
     def _identity(self, run_dir: str) -> dict[str, Any] | None:
@@ -380,7 +458,7 @@ class Launcher:
                 del self.children[assignment]  # reaped
             return record
         if child is None:
-            # an earlier launcher's engine; its `starting` is settled when a launcher starts
+            # an earlier launcher's engine; its `starting` was settled when this one started
             return self._observe_adopted(record) if state == "live" else record
         # the status first: an ended child writes no more, so the records read after it are final
         status = child.process.poll()
@@ -490,7 +568,10 @@ class Launcher:
                     and _is_of(identity, record, marker)
                     and engine_records.proc_running(identity["pid"], identity["start_time"])
                 ):
-                    return record  # its engine holds the lock: it runs on
+                    # its engine holds the lock: it runs on, `live`
+                    if record["state"] == "live":
+                        return record
+                    return self._write(record, "live", former=record)
                 return self._write(record, "ambiguous", "lock_held", former=record)
             ended = None if marker is None else _exit_record(identity, record, marker)
             if ended is None:

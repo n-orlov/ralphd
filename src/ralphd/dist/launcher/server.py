@@ -113,7 +113,7 @@ def main(argv: list[str]) -> int:
     )
     try:
         launcher.open()
-    except LauncherRefused as exc:
+    except (LauncherRefused, OSError) as exc:  # OSError: the run root could not be reconciled
         print(f"launcher: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     asyncio.run(serve_forever(launcher, config["socket"]))

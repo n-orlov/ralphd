@@ -156,7 +156,9 @@ class Disk:
 
     def rename(self, source: str, target: str) -> None:
         self._rename(source, target)
-        self._step("rename", self._what(target))
+        parent = os.path.dirname(target)
+        if parent == self.states or os.path.dirname(parent) == self.effects:  # a state or an effect
+            self._step("rename", self._what(target))
 
     def unlink(self, path: str, **kwargs) -> None:
         if self._broken:

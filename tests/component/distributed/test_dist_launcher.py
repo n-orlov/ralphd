@@ -143,7 +143,8 @@ def test_each_assignment_has_one_durable_state_that_survives_a_restart(root) -> 
     launcher.close()
 
     again = open_launcher(root)
-    assert plain(again.handle(query())) == reply("starting")
+    # no engine holds the run's lock or left an exit record: the restart settled the `starting`
+    assert plain(again.handle(query())) == reply("ambiguous", "no_exit_record")
     assert plain(again.handle(query(run="run-2", assignment="a-2"))) == reply("cancelled")
     assert plain(again.handle(query(run="run-3", assignment="a-3"))) == reply("none")
     assert len(list((root / ".launcher" / "state").iterdir())) == 2
@@ -245,7 +246,8 @@ def test_start_at_starting_never_spawns_twice(root) -> None:
     for _ in range(3):
         assert launcher.handle(start()) == reply("starting")
     launcher.close()
-    assert open_launcher(root, spawn=spawns).handle(start()) == reply("starting")
+    again = open_launcher(root, spawn=spawns)
+    assert again.handle(start()) == reply("ambiguous", "no_exit_record")
     assert len(spawns.argvs) == 1
 
 
@@ -517,8 +519,14 @@ def test_a_later_launcher_answers_only_with_a_record_it_synced(
     assert disk.steps[-1][0] == "rename"  # the last record's directory was never synced
 
     disk.failing = None  # and the failed open left the run root to be taken
-    with try_lock(root / "run-1"):  # no decision is made now: what answers is what was left
-        assert open_launcher(root).handle(query())["state"] == (left if kept else "none")
+    if kept and left in ("cancelled", "refused"):
+        expected = left
+    elif request_["verb"] == "cancel" or (kept and left == "starting"):
+        expected = "ambiguous"  # the launcher's start settles it, and the lock is held
+    else:
+        expected = "none"
+    with try_lock(root / "run-1"):
+        assert open_launcher(root).handle(query())["state"] == expected
     assert disk.steps[-1][0] == "sync directory"
 
 
@@ -557,8 +565,10 @@ def test_an_unconfirmed_decision_is_decided_again_under_the_lock(
     holder = try_lock(root / "run-1") if held else None
     again = open_launcher(root, spawn=spawns)
     disk.steps.clear()
-    assert plain(again.handle(query())) == reply("none")
-    assert disk.steps == []  # the restart and the query decide nothing
+    begun = request_["verb"] == "cancel"  # its `begin` stands: the launcher's start decides
+    decided = (("ambiguous", "lock_held") if held else (state,)) if begun else ("none",)
+    assert plain(again.handle(query())) == reply(*decided)
+    assert disk.steps == []  # the query decides nothing
 
     if holder is not None:
         assert stated(again.handle(request_)) == reply("ambiguous", "lock_held")
@@ -566,7 +576,7 @@ def test_an_unconfirmed_decision_is_decided_again_under_the_lock(
         assert stated(again.handle(request_)) == reply("ambiguous", "lock_held")
     else:
         assert again.handle(request_)["state"] == state
-        assert disk.steps == writes(state, LockState.HELD)
+        assert disk.steps == ([] if begun else writes(state, LockState.HELD))
     assert spawns.argvs == []
 
 
@@ -585,7 +595,7 @@ def test_a_failed_spawn_whose_record_could_not_be_synced_stays_starting(root, mo
 
     disk.failing = None
     launcher.close()
-    assert open_launcher(root, spawn=fail).handle(start()) == reply("starting")
+    assert open_launcher(root, spawn=fail).handle(start()) == reply("ambiguous", "no_exit_record")
     assert len(calls) == 1
 
 
@@ -722,9 +732,12 @@ async def test_the_socket_after_a_restart_promotes_no_decision_that_was_never_sy
     server = await serve(launcher, str(path))
     try:
         queries = [query(**about) for about in committed.values()]
-        assert [a["state"] for a in await ask(path, *queries)] == list(committed)
+        # the decisions stand; the `starting` is settled by the restart, its run's lock being held
+        assert [a["state"] for a in await ask(path, *queries)] == ["cancelled", "refused", "ambiguous"]
+        # a `cancel` or `stop` left its `begin`, which the restart finished against the held lock
+        left = reply("none") if request_["verb"] == "start" else reply("ambiguous", "lock_held")
         assert await ask(path, query(), request_, query()) == [
-            reply("none"), reply("ambiguous", "lock_held"), reply("ambiguous", "lock_held")
+            left, reply("ambiguous", "lock_held"), reply("ambiguous", "lock_held")
         ]
         for holder in holders:
             holder.release()

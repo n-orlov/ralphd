@@ -347,6 +347,22 @@ record when the lock is held and that record's process (pid and start time) is r
 The lock is read inside the same one-at-a-time order as every decision, so a reading never shows the
 launcher's own lock of a decision. This is how the worker reads locks.
 
+Before it answers anything, a starting launcher raises its generation by one
+(`<run root>/.launcher/generation.json`), begins with an empty request queue (the queue is in memory
+only) and reconciles what the launchers before it left:
+
+| Found | The run's lock and records | Settled as |
+|---|---|---|
+| `starting` or `live` | the assignment's own identified engine is running and holds the lock | `live` |
+| `starting` or `live` | the launcher takes the lock and the id's exit record is there | `exited` (`record`) |
+| `starting` or `live` | anything else | `ambiguous` |
+| `none`, with a `begin` effect alone | the launcher takes the lock | `cancelled` (effect `cancelled`) |
+| `none`, with a `begin` effect alone | another holds it | `ambiguous` (effect `uncertain`) |
+
+A record that cannot be read is left as it is, and nothing is decided beside it. An unreadable
+generation refuses the start (`generation_unreadable`), and a write or a lock that fails during it
+stops the launcher before it serves.
+
 A recorded state is not decided again, and nothing spawns twice. From `none`:
 
 | Request | The run's lock is free | Another holds it |
@@ -415,12 +431,12 @@ run id that is not one directory name, or starts with a dot), `assignment_mismat
 names another run or epoch), `marker_missing` (no readable run-root marker, so nothing can start) and
 `io_error` (the disk failed). A launcher never answers with a state whose write or sync it saw fail,
 even when its file can be read: the state before it stands, `query` reports that one, and a retry
-decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting`. A
-launcher that opens a run root syncs the records it finds, effect records included, before it
-answers with one. It can find a
-record whose write failed under an earlier launcher and answers with it: `starting` or `ambiguous`,
-neither of which says the run never starts, or a confirmed `cancelled` or `refused`, whose
-unconfirmed write was durable while the run's lock was held.
+decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting` until
+the next launcher start settles it. A launcher that opens a run root syncs the records it finds,
+effect records included, before it answers with one. It can find a record whose write failed under an
+earlier launcher: `starting`, which it then settles, `ambiguous`, which does not say the run never
+starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
+lock was held.
 
 ## The refusal and hold matrix (D.3)
 
