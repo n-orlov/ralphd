@@ -112,6 +112,10 @@ for _v, _base in VARIANT_BASES.items():
 for _r in [r for r, spec in ROLES.items() if "base_copy" in spec]:
     ROLES[f"base-{_r}"] = {"base": ROLES[_r]["base"], "copy": ROLES[_r].pop("base_copy")}
     ROLES[_r]["onbase"] = f"base-{_r}"
+# the ralphd.dist tops: no base of their own, each reuses a stack role's base for its dependencies.
+# Not part of the stack's roles.
+for _r, _on in (("dist-controller", "base-controller"), ("dist-worker", "base-worker")):
+    ROLES[_r] = {"base": PY_BASE, "copy": ["wheels"], "onbase": _on}
 # the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
 STACK_ROLES = ("controller", "worker", "cli", "git")
 # the image each placement role runs

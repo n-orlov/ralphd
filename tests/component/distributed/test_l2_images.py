@@ -521,7 +521,7 @@ def test_every_top_installs_the_wheel_without_dependencies_on_a_base_that_holds_
         if "wheels" not in spec["copy"]:
             continue
         top = (images_mod.IMAGES / f"{role}.Dockerfile").read_text()
-        base = (images_mod.IMAGES / f"{role}.base.Dockerfile").read_text()
+        base = (images_mod.IMAGES / f"{spec['onbase'].removeprefix('base-')}.base.Dockerfile").read_text()
         base_copy = images_mod.ROLES[spec["onbase"]]["copy"]
         assert "--no-deps" in top or "--find-links /tmp/deps" in top, role
         assert "-r /tmp" not in top and "requirements-" not in "\n".join(
@@ -529,6 +529,8 @@ def test_every_top_installs_the_wheel_without_dependencies_on_a_base_that_holds_
         assert "COPY wheels" not in base and ".whl" not in base, f"{role}: no wheel in the base"
         if "requirements-ralphd.txt" in base_copy:
             assert "requirements-ralphd.txt" in base, role
+    assert [images_mod.ROLES[r]["onbase"] for r in ("dist-controller", "dist-worker")] == [
+        "base-controller", "base-worker"]
 
 
 def test_the_missing_heavy_roles_are_what_the_registry_does_not_serve(tmp_path):
