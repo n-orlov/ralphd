@@ -420,6 +420,17 @@ async def test_an_event_applied_before_the_frame_that_holds_its_run_is_not_gaine
 # ---- the locks J5 is told of --------------------------------------------------------------------------
 
 
+async def test_a_forged_frame_goes_over_the_link_the_controller_serves_or_not_at_all(driver) -> None:
+    """A frame of the served link on a new one whose hello was lost would be refused unread."""
+    await driver.run([SUBMIT, step("blackhole", "node-a", "worker"), step("detach_engine", "run-1"),
+                      step("advance", 6), step("reconnect", ("node-a",))])
+    link = driver.control.controller.links["node-a"]
+    assert link.eligible and driver.wire("node-a").attempt > link.attempt
+    assert not await driver.apply(step("inject", "conflicting_event", "run-1")) and holds(driver) == {}
+    await driver.run([RESTORE, PAST_DEADLINE, BOTH, step("inject", "conflicting_event", "run-1")])
+    assert driver.done["inject"] == 1
+
+
 def never_started_written(one: Driver, run: str) -> list[str]:
     """What the oracles say of a launcher that writes a never-started state of the run now."""
     run_dir = str(one.nodes["node-a"].run_root / run)

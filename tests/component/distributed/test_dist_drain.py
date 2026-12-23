@@ -2,8 +2,9 @@
 
 From every state a seeded schedule reaches, a copy made by replaying up to it
 (`ralphd.testing.distfake.drain.reach`) is drained free of faults: it must quiesce within 400
-transitions, settled, with every invariant holding at every transition. The fixed scenarios cover
-each way of settling and each way of failing to.
+transitions, settled, with every invariant holding at every transition and no move made while one
+that comes before it waits (`in_order`). The fixed scenarios cover the order, each way of settling and
+each way of failing to.
 """
 
 from __future__ import annotations
@@ -21,8 +22,17 @@ from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.dist.worker import records as worker_records
 from ralphd.dist.worker import start as worker_start
-from ralphd.testing.distfake.drain import DRAIN_BOUND, DrainFailed, drain, reach, refused_nodes, settled
+from ralphd.testing.distfake.drain import (
+    DRAIN_BOUND,
+    DrainFailed,
+    drain,
+    reach,
+    refused_nodes,
+    settled,
+)
 from ralphd.testing.distfake.driver import Driver
+from ralphd.testing.distfake.engine import read_oracle
+from ralphd.testing.distfake.proxy import of_type
 from ralphd.testing.distfake.schedule import SETTINGS, Schedule, Step, draw, step
 from tests.component.distributed.test_dist_schedule_driver import (
     BOTH,
@@ -30,6 +40,7 @@ from tests.component.distributed.test_dist_schedule_driver import (
     STEPS_PER_SCHEDULE,
     SUBMIT,
     composed,
+    disconnects,
     holds,
     outcomes,
     records,
@@ -75,6 +86,89 @@ async def driver(tmp_path, monkeypatch):
         await one.close()
 
 
+# PRD F's order. What a process does on a frame, a timer or a reply it does at once, with that move
+ORDER = (
+    "a frame to the controller", "a hello", "a frame to a worker", "a job to dispatch",
+    "a look for a command's answer", "a dial",
+    "a request to a launcher", "a launcher's look", "an engine", "a scan", "the clocks",
+)
+
+
+def waiting(one: Driver) -> set[str]:
+    """What the driver has to move, read from the driver and the catalogue: none of it is asked of the
+    drain."""
+    found = set()
+    for wire in one.wires:
+        for side in ("controller", "worker"):
+            if wire.queued[side] and not wire.ends[side].dead:
+                found.add(head_of(wire, side))
+    catalogue = one.observer.catalogue()
+    eligible = {name for name, link in one.control.controller.links.items() if link.eligible}
+    assigned = {row["run"] for row in catalogue.assignments.values()}
+    if not catalogue.stop:
+        if any(
+            job["run"] not in assigned and job["run"] not in catalogue.holds
+            and (job["node"] in eligible if job["node"] else eligible)
+            for job in catalogue.jobs.values()
+        ):
+            found.add("a job to dispatch")
+        if any(
+            node.dialling and not node.gate.is_set() and name not in refused_nodes(one)
+            for name, node in one.nodes.items()
+        ):
+            found.add("a dial")
+    if any(look.written != one.tap.written for node in one.nodes.values() for look in node.looks):
+        found.add("a look for a command's answer")
+    if any(not turn.done() for _, _, turn in one._turns):
+        found.add("a request to a launcher")
+    if any(
+        engine.alive and not (engine.started and (engine.engine.held or engine.engine.at_barrier))
+        for engine in one.engines
+    ):
+        found.add("an engine")
+    if any(node.scan is not None and not node.scan.is_set() for node in one.nodes.values()):
+        found.add("a scan")
+    return found
+
+
+def head_of(wire, side: str) -> str:
+    if side == "worker":
+        return "a frame to a worker"
+    head = wire.queued["controller"][0]
+    return "a hello" if head is not None and of_type("hello")(head) else "a frame to the controller"
+
+
+def in_order(one: Driver) -> list[str]:
+    """Fail a drain of `one` at a move made while one that comes before it waits. The moves made,
+    except the dispatches and the dials."""
+    made: list[str] = []
+
+    def ordered(name: str, kind) -> None:
+        real = getattr(one, name)
+
+        def move(*args):
+            if not one.paced:
+                return real(*args)
+            before, one_of = waiting(one), kind(*args)
+            done = real(*args)
+            if done or name in ("_hand", "_advance_clocks"):  # the others say whether they moved
+                early = [other for other in ORDER[: ORDER.index(one_of)] if other in before]
+                assert not early, f"{one_of} is moved while there is {', '.join(early)}, after {made[-5:]}"
+                made.append(one_of)
+            return done
+
+        setattr(one, name, move)
+
+    ordered("_hand", head_of)
+    ordered("command_turn", lambda: "a look for a command's answer")
+    ordered("launcher_turn", lambda: "a request to a launcher")
+    ordered("_poll_launchers", lambda: "a launcher's look")
+    ordered("_step_an_engine", lambda: "an engine")
+    ordered("scan_turn", lambda: "a scan")
+    ordered("_advance_clocks", lambda deadline: "the clocks")
+    return made
+
+
 @pytest.mark.parametrize("prefix", PREFIXES)
 async def test_the_drain_from_every_state_of_a_prefix(tmp_path, monkeypatch, prefix) -> None:
     """The states of step `prefix`: the one it leaves, and each it passes through on the way."""
@@ -97,9 +191,113 @@ async def test_the_drain_from_every_state_of_a_prefix(tmp_path, monkeypatch, pre
         async def drained(one: Driver, state: int = state) -> None:
             begun = await reach(one, steps, state)
             assert one.transitions == state
+            in_order(one)
             await drain(one, prefix=begun)
 
         await copies.of(drained)
+
+
+# ---- the order ----------------------------------------------------------------------------------------
+
+
+async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkeypatch) -> None:
+    """At every state in which a queued job and an engine both wait, the job goes first."""
+    steps = [SUBMIT, step("submit", "run-2", "node-b", True), FINISH]
+    copies = Copies(tmp_path, monkeypatch, Schedule(0, 0))
+
+    async def reached(one: Driver) -> tuple[int, int]:
+        await one.run(steps[:2])
+        before = one.transitions
+        await one.apply(FINISH)
+        return before, one.transitions
+
+    both = 0
+    for state in range(*await copies.of(reached)):
+
+        async def drained(one: Driver, state: int = state) -> bool:
+            await reach(one, steps, state)
+            waits = waiting(one)
+            assert "a job to dispatch" in waits
+            in_order(one)
+            moves = await drain(one)
+            assert outcomes(one) == {("run-1", 1): "succeeded", ("run-2", 1): "succeeded"}
+            first = moves.index("the controller dispatches")
+            assert all(move.startswith("deliver ") for move in moves[:first]), moves
+            return "an engine" in waits
+
+        both += await copies.of(drained)
+    assert both
+
+
+async def test_each_kind_of_move_waits_for_those_before_it(driver) -> None:
+    """node-b is cut with a running engine and a queued job; node-a has frames at both its ends."""
+    await driver.run([
+        SUBMIT,
+        step("submit", "run-2", "node-b", False),
+        step("cut", "node-b"),
+        step("stall", "node-a", "worker"),
+        step("stall", "node-a", "controller"),
+        step("note", "run-1"),
+        FINISH,
+        step("submit", "run-3", "node-a", True),
+    ])
+    made = in_order(driver)
+    moves = await drain(driver)
+    # a dispatch and a dial are told by their labels. The engine is gone before the note arrives, so none
+    # looks for its answer; the worker asks after each exit, so none is left to a launcher's own look
+    assert set(ORDER) - set(made) == {
+        "a job to dispatch", "a look for a command's answer", "a dial", "a launcher's look",
+    }
+    first = [
+        next(number for number, move in enumerate(moves) if move.startswith(start) and move.endswith(end))
+        for start, end in (
+            ("deliver ", "to the controller of node-a's link"), ("deliver ", "to the worker of node-a's link"),
+            ("the controller dispatches", ""), ("node-b dials", ""), ("an engine steps", ""), ("node-b scans", ""),
+        )
+    ]
+    assert first == sorted(first), moves
+    assert moves.index("node-b scans") < moves.index("deliver hello to the controller of node-b's link")
+
+
+@pytest.mark.parametrize("timeout", [600, 90])
+async def test_an_engine_that_holds_is_released_by_its_clock_at_its_scripts_time(driver, timeout) -> None:
+    await driver.run([step("submit", "run-1", "node-a", False, {"events": 2, "hold_at": 1, "hold_timeout": timeout})])
+    (engine,) = driver.engines
+    began = driver.now
+    due = engine.releases_at
+    assert engine.engine.held and due == timeout and began < 2
+    moves = await drain(driver)
+    # nothing is a transition until then, though the link beats and the worker looks at the engine
+    assert moves[:2] == [f"clock {timeout}", "an engine steps"] and driver.now >= due
+    exits = [one for one in read_oracle(engine.engine.run_dir) if one["record"] == "exit"]
+    assert [one["at"] for one in exits] == [due]
+    assert disconnects(driver, "node-a") == [] and outcomes(driver) == {("run-1", 1): "succeeded"}
+
+
+async def test_a_process_that_is_down_is_started_by_the_drain_and_an_engine_is_not(driver) -> None:
+    await driver.run([SUBMIT, step("submit", "run-2", "node-b", False), step("kill_engine", "run-1")])
+    node = driver.nodes["node-b"]
+    await driver._stop_worker(node)
+    driver.tap.died("worker:node-b")
+    driver._stop_launcher(node)
+    driver.tap.died("launcher:node-b")
+    moves = await drain(driver)
+    assert moves[:2] == ["the launcher of node-b starts", "the worker of node-b starts"]
+    assert [engine.run for engine in driver.engines] == ["run-1", "run-2"] and settled(driver) == []
+
+
+async def test_a_commands_answer_is_reported_before_its_engine_goes_on(driver) -> None:
+    """The engine takes the note while events are left to it: each of the worker's and the controller's
+    steps on the answer comes before the next event."""
+    await driver.run([SUBMIT, step("stall", "node-a", "controller"), step("note", "run-1")])
+    made = in_order(driver)
+    driver.engine_of("run-1").release()
+    moves = await drain(driver)
+    assert answer_of(driver, "c-1") == '{"answer":"ok","result":1}'
+    answered = next(number for number, move in enumerate(moves) if move.startswith("deliver result to the controller"))
+    # its one step so far took the note; the other two events and its exit come after
+    assert moves[:answered].count("an engine steps") == 1, moves
+    assert moves[answered:].count("an engine steps") == 3 and "a look for a command's answer" in made
 
 
 # ---- what settles -------------------------------------------------------------------------------------
@@ -135,8 +333,8 @@ async def test_a_stop_with_an_outstanding_command_settles_with_it_unanswered(dri
     moves = await drain(driver)
     assert answer_of(driver, "c-1") is None and holds(driver) == {}
     # the engine ran out what was authorized before the stop, and no refused reconnect was work
-    assert not any(engine.alive for engine in driver.engines) and "the engine of run run-1 releases itself" in moves
-    assert not any("hello" in move for move in moves)
+    assert not any(engine.alive for engine in driver.engines) and moves.count("an engine steps") == 3
+    assert not any("hello" in move or "dials" in move for move in moves)
 
 
 async def test_a_prefix_parking_a_run_on_a_hold_with_a_pending_command_settles(driver) -> None:
@@ -147,13 +345,13 @@ async def test_a_prefix_parking_a_run_on_a_hold_with_a_pending_command_settles(d
 
 
 async def test_a_drain_of_exactly_400_transitions_passes(driver) -> None:
-    await driver.run([held_back("run-1", 97)])
+    await driver.run([held_back("run-1", 77, hold=False)])
     assert len(await drain(driver)) == DRAIN_BOUND == 400
     assert outcomes(driver) == {("run-1", 1): "succeeded"}
 
 
 async def test_a_401st_transition_fails_the_drain(driver) -> None:
-    await driver.run([held_back("run-1", 10), held_back("run-2", 85, hold=False)])
+    await driver.run([held_back("run-1", 77)])  # one more: the end of its hold
     with pytest.raises(DrainFailed, match="no quiescence within 400 transitions") as failed:
         await drain(driver)
     assert len(failed.value.moves) == 401
@@ -299,15 +497,18 @@ RELEASES = {"events": 3, "hold_at": 1, "hold_timeout": 600}
 async def test_drain_with_refused_installation(driver) -> None:
     await mixed_with_a_second_installation(driver, RELEASES)
     assert refused_nodes(driver) == {"node-b"} and seam.disabled_ids() == frozenset()
+    ends = [f"clock {engine.releases_at:g}" for engine in driver.engines if engine.alive]
     moves = await drain(driver)
-    assert "the engine of run run-1 releases itself" in moves and "the engine of run run-3 releases itself" in moves
+    # run-3's, left to run in the retired run root, and run-1's each end their holds by their scripts
+    assert len(ends) == 2 and set(ends) <= set(moves), (ends, moves)
+    assert not any(engine.alive for engine in driver.engines)
     assert outcomes(driver) == {("run-1", 1): "succeeded", ("run-2", 1): "succeeded"}
     assert list(holds(driver)) == ["run-3"]
     catalogue = driver.observer.catalogue()
     assert [row["run"] for row in catalogue.assignments.values()].count("run-4") == 0  # owes nothing
     assert "run-4" in [job["run"] for job in catalogue.jobs.values()]
-    # refused once: the installation that says the same again is not asked to
-    assert sum("hello" in move for move in moves) <= 1
+    # refused before: the installation that would say the same again is not asked to
+    assert not any("hello" in move or "dials" in move for move in moves)
 
 
 async def test_the_drain_with_the_refusal_disabled_fails(driver) -> None:

@@ -61,6 +61,8 @@ EVENTS: tuple[str, ...] = (
 CONTROLLER = "controller"
 # the directory of a worker's evidence log under its state directory
 EVIDENCE_DIR = "evidence"
+# where a worker numbers its dials, in that state directory
+ATTEMPT_FILE = "attempt.json"
 # where a launcher keeps its state records under its run root
 STATE_DIR = os.path.join(".launcher", "state")
 
@@ -80,6 +82,9 @@ class Tap:
         self.clock = clock
         self.snapshot = snapshot
         self.observer = observer
+        # the files its filesystems made, appended to, replaced and unlinked. The number of a dial is
+        # none of them: a worker that never gets through goes on counting its dials
+        self.written = 0
         self._records: list[Mapping[str, Any]] = []
         self._numbered: set[tuple[str, int, int, int, str]] = set()  # the numbered frames sent
         self._copies: set[tuple[str, str]] = set()  # (launcher, assignment) of each injected copy
@@ -379,6 +384,7 @@ class _Filesystem(Filesystem):
     def rename(self, source: str, target: str) -> None:
         self.inner.rename(source, target)
         directory, name = os.path.split(target)
+        self.tap.written += name != ATTEMPT_FILE
         if directory.endswith(os.sep + STATE_DIR) and name.endswith(".json"):
             record = _decoded(self.inner.read(target)) or {}
             run_root = directory[: -len(os.sep + STATE_DIR)]
@@ -399,9 +405,11 @@ class _Filesystem(Filesystem):
         self.inner.make_dir(path)
 
     def create(self, path: str) -> int:
+        self.tap.written += 1
         return self.inner.create(path)
 
     def open_append(self, path: str) -> int:
+        self.tap.written += 1
         return self.inner.open_append(path)
 
     def create_temp(self, directory: str, name: str) -> tuple[int, str]:
@@ -421,6 +429,7 @@ class _Filesystem(Filesystem):
 
     def unlink(self, path: str) -> None:
         self.inner.unlink(path)
+        self.tap.written += 1
 
     def read(self, path: str) -> bytes:
         return self.inner.read(path)

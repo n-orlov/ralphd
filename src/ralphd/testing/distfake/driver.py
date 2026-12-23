@@ -67,7 +67,8 @@ CONTROLLER = tapped.CONTROLLER
 HEARTBEAT, DEADLINE, RETRANSMIT = 5, 15, 5
 BACKOFF_BASE, BACKOFF_CEILING = 1, 4
 LAUNCH_TIMEOUT = 30
-HOLD_TIMEOUT = 600
+# when an engine nobody finishes ends its hold by itself, in seconds: past what most schedules advance
+HOLD_TIMEOUT = 120
 # how far past a step's last move the clocks go on by themselves, in seconds
 SETTLE_TIME = 1.0
 # the moves one settle may take, and the turns of the event loop one move may
@@ -156,6 +157,10 @@ class Driver:
         self.observer: Any = None
         self.standing: Standing | None = None  # J7, asked after each commit too
         self._found: list[str] = []  # what it found between two looks
+        # True: a worker's request to its launcher and the scan of a new link wait for their turn, which
+        # the drain gives them (`launcher_turn`, `scan_turn`)
+        self.paced = False
+        self._turns: deque[tuple[str, str, asyncio.Future[None]]] = deque()  # (node, verb, the turn)
 
     # ---- the composition -------------------------------------------------------------------------
 
@@ -169,6 +174,8 @@ class Driver:
         self.patch(signal, "pidfd_send_signal", self._signalling(signal.pidfd_send_signal))
         self.patch(self.parts.worker_start, "LauncherClient", self._client)
         self.patch(self.parts.worker_start, "Launches", self._launches)
+        self._real_commands = self.parts.worker_start.Commands
+        self.patch(self.parts.worker_start, "Commands", self._command_work)
 
         lock = self.parts.controller_start.take_lock(self.catalogue)
         try:
@@ -396,6 +403,46 @@ class Driver:
             actor = CONTROLLER if side == "controller" else f"worker:{wire.node}"
             self.tap.delivered(actor, message, injected=message in wire.forged)
             end.inbox.put_nowait(message)
+
+    async def _turn(self, node: str, verb: str) -> None:
+        """Wait for the launcher's turn to answer a request of `node`'s worker."""
+        if self.paced:
+            turn = asyncio.get_running_loop().create_future()
+            self._turns.append((node, verb, turn))
+            await turn
+
+    def launcher_turn(self) -> tuple[str, str] | None:
+        """Let the launcher asked first answer; its node and the request's verb."""
+        while self._turns:
+            node, verb, turn = self._turns.popleft()
+            if not turn.done():  # else who asked is gone
+                turn.set_result(None)
+                return node, verb
+        return None
+
+    def command_turn(self) -> str | None:
+        """Let a worker that waits for a command's answer look for it now, when anything was written
+        since it last did; its node."""
+        for node in self.nodes.values():
+            for look in node.looks:
+                if look.written != self.tap.written and not look.woken.done():
+                    look.woken.set_result(None)
+                    return node.name
+        return None
+
+    def scan_turn(self) -> str | None:
+        """Let the scan of one new link begin; its node."""
+        for node in self.nodes.values():
+            if node.scan is not None and not node.scan.is_set():
+                node.scan.set()
+                return node.name
+        return None
+
+    def unpaced(self) -> None:
+        """Nothing waits for a turn any more."""
+        self.paced = False
+        while self.launcher_turn() is not None or self.scan_turn() is not None:
+            pass
 
     def _step_an_engine(self) -> bool:
         for engine in self.engines:
@@ -655,6 +702,12 @@ class Driver:
         node.wake_ingestor = options.get("taken")
         return self.tap.launches(f"worker:{node.name}", self.parts.launches(**options))
 
+    def _command_work(self, **options: Any) -> Any:
+        """A worker's command work, on a clock whose sleeps `command_turn` ends early."""
+        node = next(one for one in self.nodes.values() if str(one.state) == options["store"].state_dir)
+        node.looks = []
+        return self._real_commands(**{**options, "clock": _Looking(self, node, options["clock"])})
+
     def _client(self, *, socket_path: str, run_root: str, identity: str) -> _Client:
         return _Client(self, self.nodes[os.fspath(socket_path)], identity)
 
@@ -662,7 +715,11 @@ class Driver:
 
     async def _dial(self, url: str, **options: Any) -> Any:
         node = self.nodes[url.removeprefix("ws://").partition(".")[0]]
-        await node.gate.wait()
+        node.dialling = True
+        try:
+            await node.gate.wait()
+        finally:
+            node.dialling = False
         node.gate.clear()
         if self.control is None:
             raise ConnectionRefusedError("no controller")
@@ -678,7 +735,27 @@ class Driver:
             interval=HEARTBEAT,
         )
         control.tasks.append(asyncio.ensure_future(serving))
+        if self.paced:
+            node.scan = asyncio.Event()
+            try:
+                await node.scan.wait()
+            finally:
+                node.scan = None
         return wire.ends["worker"]
+
+    def root_of(self, name: str) -> tuple[Any, ...]:
+        """What a node's run root holds and which of its locks are held: what a `hello`'s entries are
+        read from."""
+        root = self.nodes[name].run_root
+        found: list[tuple[Any, ...]] = []
+        for directory, _, names in os.walk(root):
+            for one in names:
+                status = os.stat(os.path.join(directory, one))
+                found.append((directory, one, status.st_ino, status.st_size))
+        for run in _names(root):
+            if not run.startswith(".") and os.path.isdir(root / run):
+                found.append((run, read_lock(root / run)))
+        return tuple(sorted(found, key=repr))
 
     def wire(self, node: str) -> _Wire | None:
         """The node's newest link, while both its ends stand."""
@@ -937,8 +1014,8 @@ class Driver:
         epoch, assignment, row = max(of_run)
         wire = self.wire(row["node"])
         link = self.control.controller.links.get(row["node"])
-        if wire is None or link is None or not link.eligible:
-            return False
+        if wire is None or link is None or not link.eligible or wire.attempt != link.attempt:
+            return False  # the last: the node's new link has not got its hello through
         fields: dict[str, Any] = {"run": run, "epoch": epoch, "assignment": assignment}
         if kind == "conflicting_event":
             seq = found.cursors.get((run, epoch), 0) or 5
@@ -1011,6 +1088,10 @@ class _Node:
         self.task: asyncio.Task[None] | None = None  # the worker's process
         self.lock: Any = None
         self.gate: asyncio.Event | None = None  # set: the worker's next dial goes through
+        self.dialling = False  # a dial waits for it
+        self.looks: list[_Look] = []  # its worker's waits for a command's answer
+        self.scan: asyncio.Event | None = None  # a new link whose scan waits for its turn (`paced`)
+        self.said: tuple[Any, ...] | None = None  # `root_of` it as its last `hello` was sent
         self.wake_ingestor: Callable[[], None] | None = None
         self.armed: dict[str, str | None] = {"worker": None, "launcher": None}
 
@@ -1039,6 +1120,32 @@ class _Barrier:
             raise ProcessDied(f"the launcher of {self.node.name} at {name}")
 
 
+class _Look:
+    """One wait of a worker for a command's answer: what ends it, and what was written as it began."""
+
+    def __init__(self, written: int) -> None:
+        self.written = written
+        self.woken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+
+class _Looking:
+    """The clock a worker's command work sleeps on between two looks for an answer. A sleep ends at its
+    time, or at `Driver.command_turn`."""
+
+    def __init__(self, driver: Driver, node: _Node, inner: FakeClock) -> None:
+        self.driver, self.node, self.inner = driver, node, inner
+
+    async def sleep(self, delay: float) -> None:
+        look = _Look(self.driver.tap.written)
+        timer = self.inner.call_later(delay, lambda: look.woken.done() or look.woken.set_result(None))
+        self.node.looks.append(look)
+        try:
+            await look.woken
+        finally:
+            self.node.looks.remove(look)
+            timer.cancel()
+
+
 class _Client:
     """A worker's connection to its node's launcher, without the socket."""
 
@@ -1061,6 +1168,7 @@ class _Client:
     async def _request(self, message: Any) -> Any:
         await asyncio.sleep(0)
         driver, node = self.driver, self.node
+        await driver._turn(node.name, message["verb"])
         worker = ("worker", node.name)
         if message["verb"] == "start":
             driver._reach_worker(node, "before_start")
@@ -1102,6 +1210,12 @@ class _Engine:
     @property
     def alive(self) -> bool:
         return self.status is None and not self.engine.done
+
+    @property
+    def releases_at(self) -> float | None:
+        """When an engine that holds releases itself, as its script says."""
+        timer = self.engine._timer
+        return timer.deadline if self.alive and self.engine.held and timer is not None else None
 
     @property
     def killable(self) -> bool:
@@ -1182,6 +1296,7 @@ class _Wire:
     def __init__(self, driver: Driver, node: str) -> None:
         self.node = node
         self.link: Any = None
+        self.attempt: int | None = None  # that of the hello sent on it
         self.ends = {side: _End(self, side, driver) for side in ("worker", "controller")}
         self.queued: dict[str, deque[Any]] = {side: deque() for side in self.ends}  # to that end
         self.forged: set[str] = set()
@@ -1216,6 +1331,9 @@ class _End:
             raise ConnectionClosedError(None, None)
         if self.side == "worker":
             self.driver.tap.sent(f"worker:{self.wire.node}", data)
+            if of_type("hello")(data):
+                self.wire.attempt = codec.decode(data)["attempt"]
+                self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
         self.wire.link.send(self.side, data)
 
     async def recv(self) -> str:

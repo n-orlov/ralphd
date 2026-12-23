@@ -2,21 +2,29 @@
 
 A state is what a `driver.Driver` stands at after one of its transitions. A copy of it cannot be taken,
 so `reach` makes one by replaying the schedule that led there, up to that transition: a schedule is
-deterministic. `drain` then lifts every fault and takes the moves in this order, each a transition that
-the driver checks the invariants at:
+deterministic. `drain` then lifts every fault, starts what is down again (never an engine), and takes
+the moves in this order, each a transition that the driver checks the invariants at. A move is made
+only when nothing before it in the list is left to do:
 
 1. a frame is delivered: what waits at the controller, then each `hello`, then what waits at a worker,
-   each link in send order (what a worker or the controller then sends and does, it does at once);
-2. a launcher looks at its engines;
-3. an engine takes its next step;
-4. the controller dispatches what is queued;
-5. the clocks go on to the next deadline that does anything.
+   each link in send order;
+2. the controller sends the assignments of the jobs queued;
+3. a worker that waits for a command's answer looks for it, when anything was written since its last look;
+4. a worker without a link dials;
+5. a launcher answers the request that has waited longest, or looks at its engines;
+6. an engine takes its next step;
+7. the scan of a link just dialled begins;
+8. the clocks go on to the next deadline that does anything.
 
-Each node the controller does not refuse gets a link: its worker's dial is let through. What is no work
-is taken and not counted: a heartbeat, a timer that changes nothing, a reconnect the stop refuses, and
-a reconnect of an installation refused with what its run root still holds. A retry the protocol has
-enabled counts, whether or not it changes anything. An engine that holds gets no more than it would
-give itself: once nothing else moves, one whose script releases itself is released.
+What a process does by itself on the frame, the reply or the timer it is given belongs to that move:
+the frames it sends, a command it begins, its ingestion of what an engine wrote. It ends where the
+process waits for another, for its turn or for the time. So a retransmission, a reconnect's backoff and
+the end of a hold an engine's script sets are deadlines of 8.
+
+Each node the controller does not refuse gets a link. What is no work is taken and not counted: a
+heartbeat, a timer, a worker's look or a launcher's answer that changes nothing, a reconnect the stop
+refuses, and a reconnect of an installation refused with what its run root still holds. A retry the
+protocol has enabled counts, whether or not it changes anything.
 
 Quiescence at transition `DRAIN_BOUND` passes; a transition past it fails the drain. At quiescence the
 state must be settled (`settled`) and hold every cause that was due by the drain's end.
@@ -28,8 +36,7 @@ import os
 from collections.abc import Sequence
 from typing import Any
 
-from ralphd.dist.lock import read_lock
-from ralphd.dist.protocol import codec, manifest
+from ralphd.dist.protocol import codec, engine_records, manifest
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake.driver import CONTROLLER, Driver, Halted
@@ -38,8 +45,8 @@ DRAIN_BOUND = 400
 # how long the clocks go on with nothing done before the drain calls what is left no work, in seconds:
 # above every interval, deadline and timeout of the parts
 QUIET_WINDOW = 60.0
-# the deadlines and heartbeats one drain may take, counted or not
-STEPS = 100_000
+# the moves one drain may make, counted or not
+MOVES = 100_000
 # the evidence a worker logs that says something of a run contradicts itself
 CONTRADICTIONS: tuple[str, ...] = (
     manifest.OBSERVATION_KIND, manifest.HISTORY_KIND, manifest.PREDECESSOR_KIND, manifest.ACK_REFUSAL_KIND,
@@ -169,42 +176,32 @@ class _Drain:
         self.moves: list[str] = []
         self._read = 0  # the tap's records counted
         self._work = 0  # those that are not a heartbeat's
-        self._refusals: dict[str, Any] = {}  # node -> its run root as its hello was refused
+        self._busy = driver.now  # when a transition was last taken
+        self._dispatched: Any = None  # what the controller stood at when it had nothing to dispatch
 
     async def run(self) -> None:
         driver = self.driver
-        self._lift()
-        busy = driver.now
-        for _ in range(STEPS):
-            await driver._quiet()
-            if driver._dying:
-                await driver._bury()
-            self._gate()
-            await driver._quiet()
-            driver._crashed()
-            moved = self._deliver() or self._launcher() or self._engine() or self._dispatch()
-            if moved:
-                if moved != "heartbeat":
-                    await self._count(moved)
-                    busy = driver.now
-                continue
+        try:
+            await self._lift()
             before = self._state()
-            deadline = driver._next_deadline()
-            if deadline is None or deadline > busy + QUIET_WINDOW:
-                released = self._release()
-                if released is None:
-                    return
-                await self._count(released)
-                busy = driver.now
-                continue
-            driver._advance_clocks(deadline)
-            await driver._quiet()
-            self._gate()
-            await driver._quiet()
-            if self._state() != before:
-                await self._count(f"clock {driver.now:g}")
-                busy = driver.now
-        raise self.failed(f"no quiescence in {STEPS} steps of the clocks")
+            for _ in range(MOVES):
+                moved, surely = self._move()
+                if moved is None:
+                    deadline = driver._next_deadline()
+                    if deadline is None or deadline > self._horizon():
+                        return
+                    driver._advance_clocks(deadline)
+                    moved = f"clock {deadline:g}"
+                await driver._quiet()
+                driver._crashed()
+                stands = self._state()
+                if surely or stands != before:
+                    await self._count(moved)
+                    stands = self._state()
+                before = stands
+        finally:
+            driver.unpaced()
+        raise self.failed(f"no quiescence in {MOVES} moves")
 
     def failed(self, why: str) -> DrainFailed:
         return DrainFailed(why, self.moves, self.state, self.prefix)
@@ -212,6 +209,7 @@ class _Drain:
     async def _count(self, label: str) -> None:
         """One transition of the drain: the driver checks the invariants at it."""
         self.moves.append(label)
+        self._busy = self.driver.now
         if len(self.moves) > self.bound:
             raise self.failed(f"no quiescence within {self.bound} transitions")
         try:
@@ -219,8 +217,10 @@ class _Drain:
         except AssertionError as exc:
             raise self.failed(str(exc)) from exc
 
-    def _lift(self) -> None:
-        """Take every fault away: what a fault kept is delivered, late where its link is gone."""
+    async def _lift(self) -> None:
+        """Take every fault away: what a fault kept is delivered, late where its link is gone, and what
+        is down is started again, an engine never. From here on a launcher's answers and a new link's
+        scan take their turn."""
         driver = self.driver
         driver._armed = None
         for node in driver.nodes.values():
@@ -228,79 +228,117 @@ class _Drain:
         driver.proxy.set_mode("pass")
         for name in driver.nodes:
             driver._release_delayed(name)
-
-    def _root(self, name: str) -> tuple[Any, ...]:
-        """What a node's run root holds and who has its locks: what a `hello`'s entries are read from."""
-        root = self.driver.nodes[name].run_root
-        found: list[tuple[Any, ...]] = []
-        for directory, _, names in os.walk(root):
-            for one in names:
-                status = os.stat(os.path.join(directory, one))
-                found.append((directory, one, status.st_ino, status.st_size))
-        for run in sorted(os.listdir(root)):
-            if not run.startswith(".") and os.path.isdir(root / run):
-                found.append((run, read_lock(root / run)))
-        return tuple(sorted(found, key=repr))
-
-    def _gate(self) -> None:
-        """Let each node without a link dial, those the controller would turn away apart."""
-        driver = self.driver
-        stopped = bool(driver.observer.catalogue().stop)
-        turned_away = refused_nodes(driver)
+        driver.paced = True
+        if driver.control is None:
+            driver._start_controller()
+            await self._count("the controller starts")
         for name, node in driver.nodes.items():
-            if name not in turned_away:
-                self._refusals.pop(name, None)
-            elif name not in self._refusals:
-                self._refusals[name] = self._root(name)
-            if stopped or (name in self._refusals and self._refusals[name] == self._root(name)):
-                node.gate.clear()
-            elif driver.wire(name) is None:
-                node.gate.set()
+            if node.launcher is None:
+                driver._start_launcher(node)
+                await self._count(f"the launcher of {name} starts")
+            if node.task is None:
+                driver._start_worker(node)
+                await self._count(f"the worker of {name} starts")
+            node.gate.clear()
+        await driver._quiet()
 
-    def _deliver(self) -> str | None:
+    def _horizon(self) -> float:
+        """How far the clocks may go on for a deadline that does something: past what the parts wait
+        for, and to where the script of an engine that holds ends its hold."""
+        holds = [one.releases_at for one in self.driver.engines]
+        return max(self._busy + QUIET_WINDOW, *(one for one in holds if one is not None), 0.0)
+
+    def _move(self) -> tuple[str | None, bool]:
+        """Make the first move there is, in the order of PRD F: its label, and whether it is a
+        transition whatever it changes. A heartbeat, a worker's look for a command's answer and a
+        launcher's answer to a worker that only asks are one only when they change something."""
+        for move in (
+            lambda: self._deliver("controller", hellos=False),
+            lambda: self._deliver("controller", hellos=True),
+            lambda: self._deliver("worker"),
+            self._dispatch,
+            self._command,
+            self._reconnect,
+            self._answer,
+            self._look,
+            self._engine,
+            self._scan,
+        ):
+            label = move()
+            if label is not None:
+                return label, move not in (self._command, self._answer) and not label.startswith("deliver heartbeat ")
+        return None, False
+
+    def _deliver(self, side: str, *, hellos: bool | None = None) -> str | None:
         driver = self.driver
-        for side, hellos in (("controller", False), ("controller", True), ("worker", None)):
-            for wire in driver.wires:
-                queue = wire.queued[side]
-                if wire.ends[side].dead:
-                    queue.clear()
-                if not queue:
-                    continue
-                frame = _frame(queue[0])
-                if hellos is not None and (frame.get("type") == "hello") is not hellos:
-                    continue
+        for wire in driver.wires:
+            queue = wire.queued[side]
+            if wire.ends[side].dead:
+                queue.clear()
+            if not queue:
+                continue
+            kind = _frame(queue[0]).get("type", "the link's end")
+            if hellos is None or (kind == "hello") is hellos:
                 driver._hand(wire, side)
-                kind = frame.get("type", "the link's end")
-                return "heartbeat" if kind == "heartbeat" else f"deliver {kind} to the {side} of {wire.node}'s link"
+                return f"deliver {kind} to the {side} of {wire.node}'s link"
         return None
 
-    def _launcher(self) -> str | None:
+    def _dispatch(self) -> str | None:
+        """The controller sends what it has not: the assignments of the jobs queued."""
+        driver = self.driver
+        controller = driver.control.controller
+        eligible = {(name, link.link) for name, link in controller.links.items() if link.eligible}
+        stands = (driver.observer.admission()["generation"], eligible)
+        if stands == self._dispatched:
+            return None
+        written = len(driver.tap.records)
+        driver.parts.assignments.dispatch(controller, driver.control.ledger)
+        if len(driver.tap.records) != written:
+            return "the controller dispatches"
+        self._dispatched = stands
+        return None
+
+    def _command(self) -> str | None:
+        name = self.driver.command_turn()
+        return None if name is None else f"{name} looks for a command's answer"
+
+    def _reconnect(self) -> str | None:
+        """Let one worker dial, but not under the stop, and not an installation whose last `hello` was
+        refused and would be the same again."""
+        driver = self.driver
+        waiting = [name for name, node in driver.nodes.items() if node.dialling and not node.gate.is_set()]
+        if not waiting or driver.observer.catalogue().stop:
+            return None
+        turned_away = refused_nodes(driver)
+        for name in waiting:
+            node = driver.nodes[name]
+            if name not in turned_away or node.said != driver.root_of(name):
+                node.gate.set()
+                return f"{name} dials"
+        return None
+
+    def _answer(self) -> str | None:
+        answered = self.driver.launcher_turn()
+        return None if answered is None else "the launcher of {} answers a {}".format(*answered)
+
+    def _look(self) -> str | None:
         return "a launcher looks" if self.driver._poll_launchers() else None
 
     def _engine(self) -> str | None:
         return "an engine steps" if self.driver._step_an_engine() else None
 
-    def _dispatch(self) -> str | None:
-        driver = self.driver
-        written = len(driver.tap.records)
-        driver.parts.assignments.dispatch(driver.control.controller, driver.control.ledger)
-        return "the controller dispatches" if len(driver.tap.records) != written else None
-
-    def _release(self) -> str | None:
-        """The self-release of an engine that holds, its script's own."""
-        for engine in self.driver.engines:
-            if engine.alive and engine.engine.held and engine.engine.script.hold_timeout is not None:
-                engine.release()
-                return f"the engine of run {engine.run} releases itself"
-        return None
+    def _scan(self) -> str | None:
+        name = self.driver.scan_turn()
+        return None if name is None else f"{name} scans"
 
     def _state(self) -> tuple[Any, ...]:
-        """What a deadline that does something changes."""
+        """What a move that does something changes. A heartbeat, a timer nothing waits for and a read
+        change none of it."""
         driver = self.driver
-        records = driver.tap.records
-        for record in records[self._read:]:
+        fresh = driver.tap.since(self._read)
+        for record in fresh:
             self._work += not (record["event"] in ("send", "delivery") and record.get("type") == "heartbeat")
-        self._read = len(records)
+        self._read += len(fresh)
         queued = sum(
             not _beat(message)
             for wire in driver.wires
@@ -308,8 +346,12 @@ class _Drain:
             if not wire.ends[side].dead
             for message in queue
         )
-        engines = tuple((one.alive, one.engine.count, one.engine.held) for one in driver.engines)
-        return self._work, queued, driver.observer.admission()["generation"], engines
+        engines = tuple(
+            (one.engine.held, len(os.listdir(inbox)) if os.path.isdir(inbox) else 0)
+            for one in driver.engines if one.alive
+            for inbox in (engine_records.inbox_dir(one.engine.run_dir, one.epoch),)
+        )
+        return self._work, queued, driver.tap.written, driver.observer.admission()["generation"], engines
 
 
 async def drain(driver: Driver, *, bound: int = DRAIN_BOUND, prefix: Sequence[scheduling.Step] = ()) -> list[str]:

@@ -107,6 +107,7 @@ class Observer:
         self.path = Path(path)
         self.opens = 0
         self._conn: sqlite3.Connection | None = None
+        self._admitted: tuple[int, dict[str, Any]] | None = None  # the last `admission`, its data version
         self.reopen()
 
     def reopen(self) -> None:
@@ -116,7 +117,7 @@ class Observer:
         self.opens += 1
 
     def close(self) -> None:
-        conn, self._conn = self._conn, None
+        conn, self._conn, self._admitted = self._conn, None, None
         if conn is not None:
             conn.close()
 
@@ -127,6 +128,14 @@ class Observer:
     def admission(self) -> dict[str, Any]:
         """The stop's causes, each held run's, the assignments an abort is bound to, the generation and
         the number of transactions (0 when the catalogue is not `counted`), as committed now."""
+        # SQLite moves a connection's data version with each commit of another one
+        [(version,)] = self._rows("PRAGMA data_version")
+        if self._admitted is None or self._admitted[0] != version:
+            self._admitted = version, self._admission()
+        found = self._admitted[1]
+        return {**found, "holds": dict(found["holds"])}
+
+    def _admission(self) -> dict[str, Any]:
         with _Reading(self):
             aborts = self._rows("SELECT assignment_id FROM command_bindings WHERE kind = 'abort' ORDER BY 1")
             [(generation,)] = self._rows("SELECT generation FROM catalogue_meta")

@@ -595,18 +595,21 @@ index, the steps run and the command that replays it.
 
 `ralphd.testing.distfake.drain` runs a reachable state of a schedule to quiescence. A state is what the
 driver stands at after one of its transitions; a copy of it is made by replaying the schedule up to that
-transition (`reach`). The drain lifts every fault (what a fault kept is delivered) and takes no operator
-command and no injection. It moves in this order: the frames that wait at the controller, each `hello`,
-the frames that wait at a worker, each link in send order, with what a process then sends and does done
-at once; a launcher's look; an engine's step; the controller's dispatch; and last the clocks, on to the
-next deadline that does anything. It lets every node the controller does not refuse dial. Each move is a
-transition, and J1 to J8 are asked after it.
+transition (`reach`). The drain lifts every fault (what a fault kept is delivered), starts a process that
+is down, never an engine, and takes no operator command and no injection. It moves in this order, a move
+only when none before it is left: the frames that wait at the controller, each `hello`, the frames that
+wait at a worker, each link in send order; the controller's dispatch of queued jobs; a
+worker's look for a command's answer, when anything was written since its last; a worker's dial; a
+launcher's answer to a worker, or its look; an engine's step; the scan of a new link; and last the clocks,
+on to the next deadline that does anything. What a process does by itself on a frame, a reply or a timer
+is part of that move. Every node the controller does not refuse is let through. Each move is a transition,
+and J1 to J8 are asked after it.
 
-A heartbeat is no transition, nor is a timer that changes nothing, a reconnect under the stop, or a
-reconnect of a refused installation whose run root holds what it did at the refusal. A retry the protocol
-has enabled counts. When nothing else moves, an engine holding with a timeout in its script releases
-itself. A state quiet for a minute of the clocks is quiescent. Quiescence at transition 400 passes, and a
-401st transition fails the drain.
+A heartbeat is no transition, nor is a timer, a look or an answer that changes nothing, a reconnect
+under the stop, or a reconnect of a refused installation whose run root holds what it did when it last
+said `hello`. A retry the protocol has enabled counts. An engine that holds ends its hold when the clocks
+reach the time its script gives. A state in which no such hold is left and a minute of the clocks does
+nothing is quiescent. Quiescence at transition 400 passes, and a 401st transition fails the drain.
 
 A quiescent state must be settled. Without a stop: every submitted run has a verdict of its latest epoch
 or a hold, every bound command of an unheld run has its answer, every history, predecessor, position or
