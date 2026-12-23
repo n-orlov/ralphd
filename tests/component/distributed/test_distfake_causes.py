@@ -7,6 +7,7 @@ Manifests are the cases of the mixed-manifest matrix and each stop cause. Frames
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import pytest
@@ -15,9 +16,9 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links, manifest_transition
+from ralphd.dist.controller import assignments, links, manifest_transition
 from ralphd.dist.controller.controller import Controller, NodeLink
-from ralphd.dist.protocol import codec, frames
+from ralphd.dist.protocol import codec, frames, seam
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.causes import Causes
 from ralphd.testing.distfake.clock import FakeClock
@@ -48,7 +49,7 @@ class Judged:
         self.tap.append({"event": event, "actor": CONTROLLER, "injected": False, **fields})
 
     def delivered(self, message: str) -> None:
-        self.write("delivery", frame=codec.decode(message))
+        self.write("delivery", frame=codec.decode(message), admission=self.observer.admission())
 
     def look(self) -> list[str]:
         durable = Durable(self.observer.catalogue())
@@ -308,6 +309,90 @@ def test_j5_follows_a_controller_killed_in_a_delivery(judged, monkeypatch, sent,
 
     judged.controller = Controller(clock=FakeClock())  # the next process is sent it again
     assert deliver(2) == [] and judged.committed() == ([], held)
+
+
+@contextlib.contextmanager
+def dying(monkeypatch, judged: Judged, commit: int, *, committed: bool):
+    """The controller dies here in its `commit`-th transaction, before or just after it commits."""
+    transition, begun = judged.world.ledger.transition, []
+
+    def killed(decide):
+        begun.append(decide)
+        if len(begun) < commit:
+            return transition(decide)
+        if committed:
+            transition(decide)
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judged.world.ledger, "transition", killed)
+        with pytest.raises(Killed):
+            yield
+    judged.write("process_death", admission=judged.observer.admission())
+
+
+def mended(judged: Judged) -> None:
+    """Take the committed gap away again: `world` checks at its end that the catalogue is consistent."""
+    judged.world.write("DELETE FROM events")
+    judged.world.write("DELETE FROM event_cursors")
+
+
+GAP = "J5: history_conflict of run run-1 was required and is not committed"
+
+
+@pytest.mark.parametrize(
+    "committed,lost,holds,cursors,found",
+    [
+        pytest.param(False, False, [], [], [], id="before_the_commit"),
+        pytest.param(False, True, [], [], [], id="before_a_commit_that_loses_the_hold"),
+        pytest.param(True, False, [("run-1", "history_conflict")], [], [], id="after_the_commit"),
+        pytest.param(True, True, [], [(2,)], [GAP], id="after_a_commit_that_lost_the_hold"),
+    ],
+)
+def test_j5_names_a_lost_hold_of_an_event_gap_though_the_controller_dies(
+    judged, monkeypatch, committed, lost, holds, cursors, found
+) -> None:
+    """Event 2 with event 1 missing. A controller without the gap's guard commits it and holds nothing."""
+    judged.link()
+    with seam.disabled(*["seq_gap_is_contradiction"] * lost), dying(monkeypatch, judged, 1, committed=committed):
+        judged.frame("events", 1, **events((2, 2)))
+    assert judged.committed() == ([], holds) and judged.world.rows("SELECT cursor FROM event_cursors") == cursors
+    assert judged.look() == found
+    mended(judged)
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before_the_commit", "after_the_commit"])
+@pytest.mark.parametrize("commit", [1, 2, 3, 4])
+def test_j5_names_a_lost_hold_of_a_kept_frame_once_its_own_commit_is_made(judged, monkeypatch, commit, committed) -> None:
+    """Numbers 2 to 4 are kept until number 1, and each of the four is a transaction of its own: 1 and 2
+    write nothing (`live`), 3 is a gap whose hold is lost, 4 a report whose hold is lost, so that its
+    transaction writes nothing either."""
+    judged.link()
+    lost = report("history_unavailable", assignment="a-1")
+    for number, (kind, fields) in {4: ("evidence", lost), 3: ("events", events((2, 2))), 2: ("live", RUN_1)}.items():
+        assert judged.frame(kind, number, **fields) == []
+    stops, _ = assignments._REPORTS["history_unavailable"]
+    monkeypatch.setitem(assignments._REPORTS, "history_unavailable", (stops, lambda *asked: []))
+    with seam.disabled("seq_gap_is_contradiction"), dying(monkeypatch, judged, commit, committed=committed):
+        judged.frame("live", 1, **RUN_1)
+    made = commit if committed else commit - 1
+    unavailable = "J5: history_unavailable of run run-1 was required and is not committed"
+    assert judged.look() == [GAP] * (made >= 3) + [unavailable] * (made >= 4)
+    assert judged.committed() == ([], [])
+    mended(judged)
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before_the_commit", "after_the_commit"])
+def test_j5_names_a_lost_hold_of_a_hello_though_the_controller_dies(judged, judging, monkeypatch, committed) -> None:
+    lock = {"entry": "lock", "run": "run-9", "lock": {"reading": "unidentified", "holder": None}}
+    monkeypatch.setattr(manifest_transition, "judge_entries", lambda view, manifest, holds: [])
+    with dying(monkeypatch, judged, 1, committed=committed):
+        judged.hello(hello([*(assignment_entry(n) for n in (1, 2, 3)), lock]))
+    lost = ["J5: unknown_run of run run-9 was required and is not committed"]
+    assert judged.look() == (lost if committed else [])
+    # so says the watch over every test, which judged the same delivery
+    assert [one.partition(": '")[0] for one in judging.found] == (lost if committed else [])
+    judging.found.clear()
 
 
 def test_j5_requires_nothing_of_a_superseded_links_frame(judged) -> None:

@@ -1186,7 +1186,7 @@ def catalogue_files(rig: Rig) -> list[bytes]:
 
 
 @pytest.mark.parametrize("welcome_arrives", ["before_the_current_one", "after_the_current_one"])
-async def test_stale_frames_both_ways_after_settlement_change_no_byte(make, welcome_arrives: str) -> None:
+async def test_stale_frames_both_ways_after_settlement_change_no_byte(make, judging, welcome_arrives: str) -> None:
     """Once the verdict stands: every frame of the first link, delivered again, and the `welcome` of a
     link that was superseded before it arrived, before the current link's `welcome` and after it."""
     rig = make(window=3)
@@ -1226,6 +1226,7 @@ async def test_stale_frames_both_ways_after_settlement_change_no_byte(make, welc
         )
 
     before, sent = state(), len(rig.sent)
+    judging.counting = False
     files = catalogue_files(rig)
 
     assert welcome.link.superseded

@@ -427,7 +427,9 @@ async def relinked(node, cluster: Cluster, monkeypatch):
         yield second, late, failed
 
 
-async def test_a_superseded_links_frame_does_not_count_in_the_handshake(node, controller, monkeypatch, capsys) -> None:
+async def test_a_superseded_links_frame_does_not_count_in_the_handshake(
+    node, controller, judging, monkeypatch, capsys
+) -> None:
     """Its `welcome` is not the current link's: neither end is past its handshake, or heard, by it."""
     await node.take_assignments()
     err: list[str] = []
@@ -435,6 +437,7 @@ async def test_a_superseded_links_frame_does_not_count_in_the_handshake(node, co
         async with relinked(node, cluster, monkeypatch) as (_, late, failed):
             before, binding = cluster.runs(), node.records.binding()
             mine, number = cluster.ends.links[-1], cluster.link.link
+            judging.counting = False
             heard, files = cluster.link.heard, cluster.files()
 
             cluster.clock.advance(DEADLINE - 1)
@@ -457,7 +460,7 @@ async def test_a_superseded_links_frame_does_not_count_in_the_handshake(node, co
             assert cluster.runs() == before and node.records.binding() == binding
 
 
-async def test_a_superseded_links_frame_is_no_sign_of_life(node, controller, monkeypatch, capsys) -> None:
+async def test_a_superseded_links_frame_is_no_sign_of_life(node, controller, judging, monkeypatch, capsys) -> None:
     await node.take_assignments()
     async with clustered(node, controller, monkeypatch, capsys) as cluster:
         async with relinked(node, cluster, monkeypatch) as (welcome, late, _):
@@ -469,6 +472,7 @@ async def test_a_superseded_links_frame_is_no_sign_of_life(node, controller, mon
             await cluster.welcomed(number)
             assert mine.number == number and mine.welcomed
             await cluster.beat()
+            judging.counting = False
             before, spoken, files = cluster.runs(), cluster.clock.monotonic(), cluster.files()
             cluster.proxy.set_mode("stall")
 

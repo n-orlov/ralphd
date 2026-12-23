@@ -13,8 +13,9 @@ not its node's now, a number its link has applied, and a `hello` P.7 step 1 refu
 schemas are the protocol's own (`frames.decode_frame`, `manifest.decode_manifest`).
 
 A delivery the controller died in, its death noted before any other look, may have committed nothing: it
-is written as it is handed over. What was committed as the death was written says how far it came, commit
-by commit, each whole or not at all.
+is written as it is handed over. How far it came, commit by commit, each whole or not at all, is read
+from the number of transactions committed when it was handed over and when the death was written, never
+from the causes that are judged (`_reached`).
 
 Permitted and not required: `launch_ambiguous` and `execution_mismatch` of a run an admitted manifest
 lists, its node's launcher or the listed engine having died (P.15; no other frame carries a reading
@@ -696,12 +697,23 @@ class _Step(NamedTuple):
     beaten: dict[str, int]
 
 
-def _reached(steps: Sequence[_Step], admission: Mapping[str, Any]) -> _Step:
-    """The last step whose causes had all been committed as the controller died."""
-    committed = {(None, cause) for cause in admission["stop"]} | {
-        (run, cause) for run, causes in admission["holds"].items() for cause in causes
-    }
-    return next((one for one in reversed(steps) if one.must <= committed), steps[0])
+def _reached(steps: Sequence[_Step], handed: Mapping[str, Any], died: Mapping[str, Any]) -> _Step:
+    """The last step committed, by what stood as the delivery was handed over and as the controller died.
+
+    Each step is one transaction, whatever it writes, and a `counted` catalogue counts them. Of any other
+    the generation tells, which only a step that writes something raises: there a commit that wrote
+    nothing, a cause it owed included, reads as none.
+    """
+    if died["commits"]:
+        return steps[min(died["commits"] - handed["commits"], len(steps) - 1)]
+    raised = died["generation"] - handed["generation"]
+    reached = steps[0]
+    for one in steps[1:]:
+        raised -= one.state != reached.state
+        if raised < 0:
+            break
+        reached = one
+    return reached
 
 
 def _named(cause: Cause) -> str:
@@ -834,25 +846,22 @@ class Causes:
         must: set[Cause] = set()
         also: set[Cause] = set()
         steps: list[_Step] = []  # of the last delivery to the controller: before it, then after each commit
+        handed: Mapping[str, Any] = {}  # that delivery's record
         for record in tap[self.read:]:
             self._note(record, found, durable)
             if record["event"] == "process_death" and record["actor"] == CONTROLLER and steps:
-                reached = _reached(steps, record["admission"])
+                reached = _reached(steps, handed["admission"], record["admission"])
                 state, must, also = reached.state, set(reached.must), set(reached.also)
                 self.owed, self.beaten = reached.owed, reached.beaten
                 steps = []
             if record["event"] != "delivery" or record["actor"] != CONTROLLER:
                 continue
             steps = [_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten)]
-            frame = record["frame"]
+            handed, frame = record, record["frame"]
             if frame.get("type") == "hello":
                 if not _reads(frame) or not hello_passes(state, frame):
                     continue  # refused or dropped: nothing changes, the live link kept
-                if durable.catalogue.attempts.get(frame["identity"], 0) < frame["attempt"]:
-                    # its one commit records the attempt, and is not there
-                    self.owed, self.beaten = set(self.owed), dict(self.beaten)
-                else:
-                    steps = []
+                self.owed, self.beaten = set(self.owed), dict(self.beaten)  # the step before keeps its own
                 prediction = predict_hello(state, frame, self.died)
                 node = frame["name"]
                 self.links.pop(node, None)  # superseded, whether or not a link follows
@@ -866,6 +875,7 @@ class Causes:
                 state = replace(
                     state, stop=tuple(sorted({*state.stop, *(c for r, c in prediction.must if r is None)}))
                 )
+                steps.append(_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten))
                 continue
             for node, one in self._applied_now(frame):
                 installation = state.nodes[node]

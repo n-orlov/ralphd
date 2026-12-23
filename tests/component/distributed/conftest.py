@@ -19,7 +19,7 @@ from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import arrivals, needs
 from ralphd.testing.distfake.causes import Causes
-from ralphd.testing.distfake.observer import Catalogue, Durable, Observer
+from ralphd.testing.distfake.observer import Catalogue, Durable, Observer, counted
 
 ALONE = ("apply_hello", "receive_frame")  # of no link, or outside its link's order
 
@@ -69,12 +69,15 @@ class Judging:
 
     The catalogue is the delivery's own ledger's. It is read before and after each, so what the test
     commits by itself in between is nobody's delivery. `found` keeps what J5 names, but for a delivery
-    made with a guard disabled, which is followed and not judged.
+    made with a guard disabled, which is followed and not judged. Every ledger's catalogue counts its
+    transactions, so of a delivery that raised it is known which commits were made.
     """
 
     def __init__(self) -> None:
         self.found: list[str] = []
         self.judged = 0
+        # a test that compares the catalogue's files byte for byte stops the count first: it writes too
+        self.counting = True
         self._followed: dict[str, _Followed] = {}  # by the catalogue's path
         self._paths: dict[int, tuple[object, str]] = {}  # of each ledger, by its id, itself kept alive
         self._inside = False
@@ -86,7 +89,7 @@ class Judging:
             # asked before the ledger bars its connection from all but reading rows
             [path] = [file for _, name, file in conn.execute("PRAGMA database_list") if name == "main"]
             self._paths[id(ledger)] = ledger, os.path.realpath(path)
-            begin(ledger, conn, **options)
+            begin(ledger, counted(conn, counting=lambda: self.counting), **options)
 
         patch.setattr(Ledger, "__init__", opened)
         for owner, name, position in receivers():
@@ -117,13 +120,14 @@ class Judging:
         observer = Observer(path)
         try:
             one.causes.before = observer.catalogue()
+            handed = observer.admission()
             try:
                 answer = call()
             except BaseException:
                 # judged as a controller's that died in it, and unknown to what follows it here
                 last = _Followed()
                 last.causes, last.tap = copy.deepcopy(one.causes), [*one.tap]
-                last.write("delivery", frame=fields)
+                last.write("delivery", frame=fields, admission=handed)
                 last.write("process_death", admission=observer.admission())
                 self._judged(message, last.causes.observe(Durable(observer.catalogue()), last.tap))
                 raise

@@ -508,7 +508,8 @@ event per epoch, each command it applied with its id, and its start, lock, exit 
 The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:
 each start request, grant, command admission, spawn, send, retransmission, delivery, disposition, link
 acceptance and end, evidence-log write, launcher state write, run-lock take and release, and each process start
-and death, every one with the stop, the holds and the abort bindings committed as it was written. The
+and death, every one with the stop, the holds, the abort bindings, the generation and the number of ledger
+transactions committed as it was written. The
 package never imports it and never reads it.
 `ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
 controller death, and gathers the engines' records, sources and marks and the launcher's state and effect
@@ -544,10 +545,15 @@ alone, never a worker's buffer or memory:
   `execution_mismatch` of a run an admitted manifest lists are permitted once its node's launcher or the
   listed engine has died, and the missing record of a running assignment and the hold of a position
   given above the engine's events are owed by the drain's end. A delivery the controller dies in has each
-  of its commits whole or not at all. J5 judges every delivery the distributed component tests make to a
-  controller in their own process. No `cancelled` or `refused` is written while the run lock
-  has another holder, no resumed grant is given while another than its own engine holds it, and no
-  accepted link's attempt is at or below an earlier accepted or failed one.
+  of its commits whole or not at all, one for each frame it released. How many were made is read from the
+  number of transactions, never from the causes that are judged: a cause that a made commit lacks is a
+  violation, and nothing is owed of a commit that was not made. The test's connection counts each
+  transaction as part of its commit (`observer.counted`), one that writes nothing included. Without
+  that count the generation tells, and a commit that wrote nothing is not seen. J5 judges every
+  delivery the distributed component tests make to a controller in their own process. No `cancelled` or
+  `refused` is written while the run lock has another holder, no resumed grant is given while another
+  than its own engine holds it, and no accepted link's attempt is at or below an earlier accepted or
+  failed one.
 - **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its
   outcome, a never-started form the launcher's never-started state and no engine. None stands while its
   engine lives, and a committed one never changes.

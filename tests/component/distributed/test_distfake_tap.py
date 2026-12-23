@@ -579,7 +579,11 @@ async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(clu
     cluster.controlling.conn = store.open_connection(cluster.observer.path)
     cluster.controlling.conn.execute("INSERT INTO runs (run_id, created_generation) VALUES ('run-9', 1)")
     cluster.controlling.conn.execute("INSERT INTO holds VALUES ('run-9', 'launch_ambiguous', NULL, '{}', 1)")
-    assert cluster.observer.admission() == {"stop": (), "holds": {"run-9": ("launch_ambiguous",)}, "aborts": ()}
+    found = cluster.observer.admission()
+    generation, commits = found.pop("generation"), found.pop("commits")
+    assert found == {"stop": (), "holds": {"run-9": ("launch_ambiguous",)}, "aborts": ()}
+    # one transaction for each commit that raised the generation, none for the rows written by hand
+    assert 0 < generation <= commits
 
 
 def test_the_names_the_test_support_keeps_are_the_packages_own() -> None:

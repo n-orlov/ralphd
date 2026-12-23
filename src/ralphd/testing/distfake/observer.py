@@ -8,6 +8,9 @@ anything in memory.
 
 An assignment has one installation. What another installation's run root holds of it (a copy a test
 injected there) is kept among `Durable.engines` alone, so it never stands for the assignment's own.
+
+`counted` has a controller's catalogue count its committed transactions, in each one as it commits: a
+transaction that wrote nothing, which leaves the generation as it was, is told from one that never ran.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +79,28 @@ class Durable:
     launched: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
+def counted(conn: Any, *, counting: Callable[[], bool] = lambda: True) -> Any:
+    """The catalogue connection to make a ledger of, each transaction the ledger commits counted by the
+    commit itself (in the file's ``user_version``, which the package neither reads nor writes), while
+    `counting` says so."""
+    return _Counted(conn, counting)
+
+
+class _Counted:
+    def __init__(self, conn: Any, counting: Callable[[], bool]) -> None:
+        self._inner = conn
+        self._counting = counting
+
+    def execute(self, sql: str, *parameters: Any) -> Any:
+        if sql == "COMMIT" and self._counting():
+            [(count,)] = self._inner.execute("PRAGMA user_version").fetchall()
+            self._inner.execute(f"PRAGMA user_version = {count + 1}")
+        return self._inner.execute(sql, *parameters)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class Observer:
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
@@ -99,11 +124,16 @@ class Observer:
         return self._conn.execute(sql).fetchall()
 
     def admission(self) -> dict[str, Any]:
-        """The stop's causes, each held run's, and the assignments an abort is bound to, as committed
-        now."""
+        """The stop's causes, each held run's, the assignments an abort is bound to, the generation and
+        the number of transactions (0 when the catalogue is not `counted`), as committed now."""
         with _Reading(self):
             aborts = self._rows("SELECT assignment_id FROM command_bindings WHERE kind = 'abort' ORDER BY 1")
-            return {"stop": self._stop(), "holds": self._holds(), "aborts": tuple(one for (one,) in aborts)}
+            [(generation,)] = self._rows("SELECT generation FROM catalogue_meta")
+            [(commits,)] = self._rows("PRAGMA user_version")
+            return {
+                "stop": self._stop(), "holds": self._holds(), "aborts": tuple(one for (one,) in aborts),
+                "generation": generation, "commits": commits,
+            }
 
     def _stop(self) -> tuple[str, ...]:
         return tuple(cause for (causes,) in self._rows("SELECT cause FROM stop") for cause in causes.split(","))

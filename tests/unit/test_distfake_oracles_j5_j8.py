@@ -44,7 +44,7 @@ CATALOGUE = Catalogue(
 
 
 def record(name: str, actor: str, **fields: Any) -> dict[str, Any]:
-    admission = {"stop": (), "holds": {}, "aborts": ()}
+    admission = {"stop": (), "holds": {}, "aborts": (), "generation": 5, "commits": 7}
     return {"event": name, "actor": actor, "injected": False, "admission": admission, "n": 0, **fields}
 
 
@@ -198,46 +198,73 @@ def test_j5_reads_nothing_of_a_repeat_or_of_a_link_that_ended() -> None:
     one_violation(Causes(CATALOGUE, (LINK,)).observe(Durable(after), (LINK, clean, second)), "unknown_assignment")
 
 
-def controller_killed(durable: Durable) -> dict[str, Any]:
-    """The controller's death, with the stop and holds of `durable` committed as it died."""
+def controller_killed(commits: int, *, raised: int | None = None) -> dict[str, Any]:
+    """The controller's death, `commits` transactions after any earlier record, `raised` of which (all
+    unless given) wrote something."""
     died = record("process_death", CONTROLLER)
-    died["admission"] = {"stop": durable.catalogue.stop, "holds": dict(durable.catalogue.holds), "aborts": ()}
+    died["admission"]["commits"] += commits
+    died["admission"]["generation"] += commits if raised is None else raised
     return died
 
 
-def test_j5_requires_nothing_of_a_delivery_the_controller_died_in_before_its_commit() -> None:
-    """All of a commit or none of it, and only in the delivery the controller died in."""
-    for committed in (held(), held(*BOTH_CAUSES)):
-        assert judge(committed, tap=(DELIVERED, controller_killed(committed))) == []
-    half = held(BOTH_CAUSES[0])
-    one_violation(judge(half, tap=(DELIVERED, controller_killed(half))), BOTH_CAUSES[0], "no delivery permits it")
-    alive = held()
-    one_violation(judge(alive, tap=(DELIVERED, record("process_death", WORKER))), "required")
+def uncounted(*tap: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    """The records of a catalogue whose transactions are not counted."""
+    return tuple({**one, "admission": {**one["admission"], "commits": 0}} for one in tap)
+
+
+@pytest.fixture(params=[tuple, lambda tap: uncounted(*tap)], ids=["counted", "by_generation"])
+def told(request):
+    """A tap whose records tell how many transactions committed, or the generation alone."""
+    return request.param
+
+
+def test_j5_judges_a_delivery_the_controller_died_in_by_what_it_committed(told) -> None:
+    """All of a commit or none of it, whichever causes are there, and only in the delivery it died in."""
+    before, after = told((DELIVERED, controller_killed(0))), told((DELIVERED, controller_killed(1)))
+    assert judge(held(), tap=before) == []
+    assert judge(held(*BOTH_CAUSES), tap=after) == []
+    one_violation(judge(held(), tap=after), BOTH_CAUSES[0], "required")
+    one_violation(judge(held(BOTH_CAUSES[0]), tap=after), BOTH_CAUSES[1], "required")
+    one_violation(judge(held(BOTH_CAUSES[0]), tap=before), BOTH_CAUSES[0], "no delivery permits it")
+    one_violation(judge(held(), tap=told((DELIVERED, record("process_death", WORKER)))), "required")
     # a second delivery reached the controller, so the first had committed
     acked = record("delivery", CONTROLLER, frame={"type": "link_ack", "link": 1, "attempt": 1, "dispositions": []})
-    one_violation(judge(alive, tap=(DELIVERED, acked, controller_killed(alive))), "required")
+    one_violation(judge(held(), tap=told((DELIVERED, acked, controller_killed(0)))), "required")
 
 
-def test_j5_judges_how_far_a_delivery_that_released_kept_frames_came() -> None:
+def test_j5_judges_how_far_a_delivery_that_released_kept_frames_came(told) -> None:
     """Number 2 is kept until number 1: each is a commit of its own."""
     kept = record("delivery", CONTROLLER, frame={**SECOND, "number": 2})
     first = record("delivery", CONTROLLER, frame=events_frame(epoch=1, events=[{"seq": 2, "content": 1}]))
     came = [held(), held("history_conflict"), held("history_conflict", *BOTH_CAUSES)]
-    for committed in came:
-        assert judge(committed, tap=(kept, first, controller_killed(committed))) == []
-    wrong = held(*BOTH_CAUSES)  # the second's without the first's
-    one_violation(judge(wrong, tap=(kept, first, controller_killed(wrong))), "no delivery permits it")
+    for commits, committed in enumerate(came):
+        assert judge(committed, tap=told((kept, first, controller_killed(commits)))) == []
+    one_violation(judge(held(), tap=told((kept, first, controller_killed(1)))), "history_conflict", "required")
+    second_alone = held(*BOTH_CAUSES)
+    one_violation(judge(second_alone, tap=told((kept, first, controller_killed(2)))), "history_conflict", "required")
+    one_violation(judge(second_alone, tap=told((kept, first, controller_killed(1)))), "no delivery permits it")
+
+
+def test_j5_counts_a_commit_that_wrote_nothing() -> None:
+    """Number 1 writes nothing, and number 2 nothing where the controller lost the causes it owes: the
+    count tells that it committed. The generation tells of a commit that wrote."""
+    live = {"type": "live", "link": 1, "attempt": 1, "number": 1, "run": "run-1", "epoch": 1, "assignment": "a-1"}
+    kept, first = record("delivery", CONTROLLER, frame={**SECOND, "number": 2}), record("delivery", CONTROLLER, frame=live)
+    for commits in (0, 1):
+        assert judge(held(), tap=(kept, first, controller_killed(commits, raised=0))) == []
+    one_violation(judge(held(), tap=(kept, first, controller_killed(2, raised=0))), BOTH_CAUSES[0], "required")
+    one_violation(judge(held(), tap=uncounted(kept, first, controller_killed(2, raised=1))), BOTH_CAUSES[0], "required")
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_j5_owes_nothing_of_a_hello_the_controller_died_before_committing(committed: bool) -> None:
-    """The attempt it records tells: once that is there, all the hello calls for is owed."""
+def test_j5_owes_nothing_of_a_hello_the_controller_died_before_committing(told, committed: bool) -> None:
+    """Once its one transaction is there, all the hello calls for is owed."""
     after = replace(CATALOGUE, attempts={"inst-a": 2} if committed else {})
-    killed = controller_killed(Durable(after))
+    killed = controller_killed(int(committed))
     causes = Causes(CATALOGUE)
-    assert causes.observe(Durable(after), (hello_of_an_empty_scan(generation=5), killed)) == []
+    assert causes.observe(Durable(after), told((hello_of_an_empty_scan(generation=5), killed))) == []
     assert bool(causes.drain_end(Durable(after))) is committed
-    stopping = Causes(CATALOGUE).observe(Durable(after), (hello_of_an_empty_scan(generation=9), killed))
+    stopping = Causes(CATALOGUE).observe(Durable(after), told((hello_of_an_empty_scan(generation=9), killed)))
     if committed:
         one_violation(stopping, "gen_ahead", "required")
     else:
