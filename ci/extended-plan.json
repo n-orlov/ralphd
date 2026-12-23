@@ -37,7 +37,7 @@
   "tests/e2e/test_hub_rule_browser.py": 13.0,
   "tests/e2e/test_hub_run_page_version_035.py": 16.9,
   "tests/e2e/test_image_real_build.py": 560.0,
-  "tests/e2e/test_isolated_docker.py": 400.0,
+  "tests/e2e/test_isolated_docker.py": 730.0,
   "tests/e2e/test_l2_arm64_worker_docker.py": 300.0,
   "tests/e2e/test_l2_cleanup_docker.py": 300.0,
   "tests/e2e/test_l2_concurrency_docker.py": 300.0,
@@ -178,7 +178,7 @@
      "id": "e2e-ext-09",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 400.0,
+     "recorded_seconds": 730.0,
      "modules": [
       "tests/e2e/test_isolated_docker.py"
      ]
