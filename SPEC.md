@@ -673,9 +673,10 @@ registration of the user, in all state directories.
   while it holds the registry lock, so nothing is registered in between. **SIGTERM** ends it
   at once. A call under way is not touched: its caller has a session of its own.
 - **Upgrades.** When the file this module was loaded from is replaced, the process checks
-  that the new code can be imported and runs its own command line again (`exec`). When that
+  that the new code can be imported and runs its own command line again (`exec`), with the
+  lock held throughout, so that no command starts a second process meanwhile. When that
   cannot be done it logs it and exits 1, and the next `ralphctl` command starts it again. The
-  check, the new process and its callers compile the source and read no cached bytecode: that
+  check, the process and its callers compile the source and read no cached bytecode: that
   of the old code looks current when a replaced file has its size and modification time.
 - Its log is the callbacks directory's `log`. It names times, its pid, registration ids, run
   ids, counts, exit codes and skipped lines, never a command or text from an event.

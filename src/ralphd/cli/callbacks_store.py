@@ -93,6 +93,11 @@ class FileLock:
     def __init__(self, fd: int) -> None:
         self._fd: int | None = fd
 
+    def keep_over_exec(self) -> None:
+        """Let the process that replaces this one by `exec` hold the lock from
+        its first moment on: `Store.try_lock_process` finds it there."""
+        os.set_inheritable(self.fileno(), True)
+
     @property
     def held(self) -> bool:
         return self._fd is not None
@@ -244,8 +249,12 @@ class Store:
         return _held(self._run_path(run, "lock"))
 
     def try_lock_process(self) -> FileLock | None:
-        """The lock of the background process, or None when another holds it."""
-        fd = self._open_lock(self.root / "process.lock")
+        """The lock of the background process, or None when another holds it.
+        One kept over an `exec` was never free and is taken over as it is."""
+        path = self.root / "process.lock"
+        fd = _kept_over_exec(path)
+        if fd is None:
+            fd = self._open_lock(path)
         return FileLock(fd) if _try_exclusive(fd) else None
 
     def process_running(self) -> bool:
@@ -397,6 +406,22 @@ def _try_exclusive(fd: int) -> bool:
         os.close(fd)
         raise
     return True
+
+
+def _kept_over_exec(path: Path) -> int | None:
+    """The descriptor with which this process already had `path` open when it
+    began. Only `keep_over_exec` makes one inheritable, and it ends here."""
+    try:
+        wanted = os.stat(path)
+        numbers = sorted(int(name) for name in os.listdir("/dev/fd"))
+    except (OSError, ValueError):
+        return None
+    for fd in numbers:
+        with contextlib.suppress(OSError):  # the one that listed them is closed
+            if os.path.samestat(os.fstat(fd), wanted) and os.get_inheritable(fd):
+                os.set_inheritable(fd, False)
+                return fd
+    return None
 
 
 def _held(path: Path) -> bool:

@@ -54,9 +54,9 @@ KILL_GRACE_S = 10.0  # from SIGTERM to SIGKILL
 _GROUP_POLL_S = 0.05
 # after the first failure, the second and so on; the last one repeats
 PAUSES_S = (30.0, 60.0, 120.0, 240.0, 480.0, 600.0)
-# Options that make Python compile every module from its source. Cached bytecode
-# counts as current when the source has the size and the second it was compiled
-# at, which a replaced file can have too.
+# Options that make Python compile every module from its source, for whatever runs
+# in the background. Cached bytecode counts as current when the source has the size
+# and the second it was compiled at, which a file replaced by an upgrade can have too.
 FROM_SOURCE = ("-B", "-X", f"pycache_prefix={os.devnull}")
 
 
@@ -276,12 +276,6 @@ def caller_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-def interpreter_options() -> tuple[str, ...]:
-    """`FROM_SOURCE` if this interpreter was started with it, for the ones it
-    starts: after an upgrade they must not run old bytecode either."""
-    return FROM_SOURCE if sys.pycache_prefix == os.devnull else ()
-
-
 def start_caller(call: Call, *, limit: float = TIME_LIMIT_S,
                  grace: float = KILL_GRACE_S, pauses: Sequence[float] = PAUSES_S,
                  env: Mapping[str, str] | None = None) -> subprocess.Popen:
@@ -290,8 +284,7 @@ def start_caller(call: Call, *, limit: float = TIME_LIMIT_S,
     request = {**asdict(call), "limit": limit, "grace": grace,
                "pauses": list(pauses)}
     caller = subprocess.Popen(
-        [sys.executable, *interpreter_options(), "-P", "-m",
-         "ralphd.cli.callbacks_caller"],
+        [sys.executable, *FROM_SOURCE, "-P", "-m", "ralphd.cli.callbacks_caller"],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
         env=caller_environment(os.environ) if env is None else dict(env))

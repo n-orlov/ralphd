@@ -218,7 +218,8 @@ def test_no_argument_list_holds_the_command_or_the_event_data(desk):
     shell = desk.read("shell").splitlines()
     assert shell == ["/bin/sh", str(desk.store.script_path(desk.command))]
     assert desk.read("caller").splitlines()[1:] == [
-        "-P", "-m", "ralphd.cli.callbacks_caller"]
+        "-B", "-X", "pycache_prefix=/dev/null", "-P", "-m",
+        "ralphd.cli.callbacks_caller"]
     for text in ("planted-secret", "ev-1"):
         assert text not in desk.read("shell") + desk.read("caller")
     desk.check_marks("ev-1")

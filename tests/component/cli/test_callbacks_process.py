@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import py_compile
 import shlex
 import shutil
 import signal
@@ -456,6 +457,59 @@ def test_new_code_is_run_when_the_old_bytecode_looks_current(desk, tmp_path):
 
     assert wait_exit(process) == 1
     assert "the new code cannot be started" in desk.log()
+
+
+def test_it_keeps_its_lock_while_it_replaces_itself(desk, tmp_path):
+    """No command finds the lock free and starts a second process, also when the
+    new code takes long to load. Twice, since the new code can be replaced too."""
+    cli, env = copied_package(desk, tmp_path)
+    module = cli / "callbacks_process.py"
+    code = module.read_text()
+    desk.register(desk.command())
+    process = desk.start(env=env)
+    desk.wait_started()
+
+    for upgrade in (1, 2):
+        loading, go_on = desk.dir / f"loading-{upgrade}", desk.dir / f"go-on-{upgrade}"
+        # the process itself waits as it loads, the check of the new code does not
+        replace(module, code + f"""
+if os.getpid() == {process.pid}:
+    open({str(loading)!r}, "w").close()
+    while not os.path.exists({str(go_on)!r}):
+        time.sleep(0.02)
+""")
+        wait_for_event(lambda path=loading: True if path.exists() else None,
+                       what=f"the new code of upgrade {upgrade} being loaded")
+        running = desk.store.process_running()
+        assert desk.cli("runs").returncode == 0
+        go_on.touch()
+
+        assert running and desk.started == []
+        desk.wait_started(upgrade + 1)
+
+    desk.failed("001")
+    assert desk.wait_marks("end")[0]["events"][0]["task"] == "001"
+    assert process.poll() is None and desk.store.process_running()
+    pids = [line.rpartition(" ")[2] for line in desk.log().splitlines()
+            if "the process started" in line]
+    assert pids == [str(process.pid)] * 3
+
+
+def test_a_start_after_an_upgrade_runs_no_old_bytecode(desk, tmp_path, monkeypatch):
+    """The process was down when the file was replaced, so that only its next start
+    can bring in the new code."""
+    cli, env = copied_package(desk, tmp_path)
+    module = cli / "callbacks_process.py"
+    py_compile.compile(str(module))
+    replace_unnoticed(module, '"the process started', '"THE PROCESS STARTED')
+    desk.register(desk.command())
+    monkeypatch.setattr(process_module, "process_environment", lambda store, environ: env)
+
+    assert process_module.ensure_process(desk.store).state == "restarted"
+
+    wait_for_event(lambda: True if "PROCESS STARTED" in desk.log().upper() else None,
+                   what="the start of the process")
+    assert "THE PROCESS STARTED" in desk.log()
 
 
 def test_a_module_file_replaced_while_it_loads_is_run(desk, tmp_path):

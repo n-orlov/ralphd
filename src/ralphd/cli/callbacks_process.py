@@ -14,8 +14,10 @@ that nothing is registered in between. SIGTERM ends it at once and touches no
 call: the callers are in sessions of their own.
 
 **An upgrade:** when the file this module was loaded from is replaced, the
-process replaces itself with the new code by running its own command line again,
-from the source files: bytecode cached for the old code can look current.
+process replaces itself with the new code by running its own command line again.
+It keeps the process lock meanwhile, so that no command starts a second one. It
+always runs from the source files: bytecode cached for the old code can look
+current.
 
 Its log names times, registration and run ids, counts, exit codes and skipped
 lines, and nothing here logs a command or the text of an event.
@@ -54,7 +56,6 @@ from .callbacks_caller import (
     TIME_LIMIT_S,
     call_environment,
     inbox_environment,
-    interpreter_options,
 )
 from .callbacks_launches import DOCKER_LIMIT_S, LOOK_GAP_S, DockerWatch
 from .callbacks_payload import CALL_BYTES
@@ -88,7 +89,7 @@ def start_process(store: Store) -> subprocess.Popen:
     """Start the process, detached: a session of its own, no terminal, `/` as
     its directory and no descriptor of the caller's."""
     return subprocess.Popen(
-        [sys.executable, "-P", "-m", "ralphd.cli.callbacks_process"],
+        [sys.executable, *FROM_SOURCE, "-P", "-m", "ralphd.cli.callbacks_process"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
         env=process_environment(store, os.environ))
@@ -181,16 +182,17 @@ def _new_code_loads() -> bool:
         return False
 
 
-def _replace_self(store: Store) -> int:
-    """Run the process's own command line again, with `FROM_SOURCE` added unless
-    an earlier upgrade did that. Returns only on failure."""
+def _replace_self(store: Store, lock: FileLock) -> int:
+    """Run the process's own command line again, with `FROM_SOURCE` added if it
+    was started without. The new code gets the held process `lock`. Returns only
+    on failure."""
     store.log("the module file was replaced, the process replaces itself")
     if not _new_code_loads():
         store.log("the new code cannot be started, the process ends")
         return 1
-    added = () if interpreter_options() else FROM_SOURCE
+    added = () if sys.pycache_prefix == os.devnull else FROM_SOURCE
     try:
-        # the process lock closes with the exec, and the new code takes it again
+        lock.keep_over_exec()
         os.execv(sys.executable, [sys.orig_argv[0], *added, *sys.orig_argv[1:]])
     except OSError as exc:
         store.log(f"the new code cannot be started ({type(exc).__name__}), "
@@ -207,7 +209,7 @@ def serve(store: Store, lock: FileLock, scheduler: Scheduler, watches: _Watches,
     failed = None
     while True:
         if _module_replaced():
-            return _replace_self(store)
+            return _replace_self(store, lock)
         try:
             look = scheduler.look()
             watches.follow(store.registrations(), look.idle)
