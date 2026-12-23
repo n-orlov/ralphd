@@ -1663,7 +1663,6 @@ def test_a_damaged_registration_of_the_id_elsewhere_keeps_the_run_file(
     path.unlink()
     Scheduler(desk.store).look()
     if cleanup == "--remove":  # the run is there: its next removal takes it
-        register(desk)
         clean_up(desk, cleanup)
     assert not marker.exists()
 
@@ -1682,6 +1681,64 @@ def test_a_usable_registration_of_the_id_elsewhere_keeps_no_run_file(
 
     assert not desk.store.run_file_path(desk.run()).exists()
     assert path.read_bytes() == content
+
+
+def a_file_not_read(path: Path, monkeypatch) -> None:
+    cannot_read(monkeypatch, path)
+
+
+def a_newer_file(path: Path, monkeypatch) -> None:
+    path.write_text(newer(json.loads(path.read_text())))
+
+
+def a_damaged_file(path: Path, monkeypatch) -> None:
+    path.write_text(json.dumps(without("start")(json.loads(path.read_text()))))
+
+
+@pytest.mark.parametrize("directory_gone", [False, True])
+@pytest.mark.parametrize("held_by", [a_file_not_read, a_newer_file, a_damaged_file])
+def test_a_repeated_removal_takes_the_run_file_that_nothing_holds_any_more(
+        desk, tmp_path, monkeypatch, held_by, directory_gone):
+    """The registration that held it turns out to be another state directory's."""
+    path = in_another_state_directory(desk, tmp_path)
+    content = path.read_bytes()
+    marker = desk.store.run_file_path(desk.run())
+    (mine,) = desk.store.registrations(desk.run())
+    if directory_gone:
+        shutil.rmtree(desk.rdir())
+    remove = ("--json", "on-event", "my-run", "--remove")
+    with monkeypatch.context() as broken:
+        held_by(path, broken)
+        first = desk.cli(*remove)
+        again = desk.cli(*remove)
+        assert (first.returncode, again.returncode) == (0, 0), first.stderr + again.stderr
+        assert json.loads(first.stdout) == {"removed": [mine["id"]]}
+        assert json.loads(again.stdout) == {"removed": []}
+        assert marker.is_file()
+    path.write_bytes(content)
+
+    result = desk.cli(*remove)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"removed": []}
+    assert callback_files(desk) == {path: content}
+
+
+def test_a_repeated_removal_takes_the_run_file_that_the_first_could_not(
+        desk, monkeypatch):
+    seed(desk)
+    register(desk)
+    with monkeypatch.context() as broken:
+        def refuse(self, run):
+            raise PermissionError(13, "Permission denied")
+        broken.setattr(callbacks_store.Registry, "remove_run", refuse)
+        assert desk.cli("on-event", "my-run", "--remove").returncode == 1
+        assert kept(desk) == (0, True)
+
+    result = desk.cli("on-event", "my-run", "--remove")
+
+    assert result.returncode == 0, result.stderr
+    assert callback_files(desk) == {}
 
 
 @pytest.mark.parametrize("commands", [(), ("false",)])

@@ -290,16 +290,16 @@ def _new_id(store: Store) -> str:
 
 def remove(store: Store, run: Run, registration_id: str | None = None) -> list[str]:
     """Remove one registration of the run, or with None all of them: the ids
-    removed. The last one takes the run file with it. A call under way goes
-    on."""
-    if not store.registrations(run):
+    removed. The last one takes the run file with it, and a run file that an
+    earlier removal had to leave goes once nothing holds it. A call under way
+    goes on."""
+    if not (store.registrations(run) or store.has_run_file(run)):
         return []  # nothing is created for a user with no callback
     with store.registry() as reg:
         mine = [r["id"] for r in store.registrations(run)]
         removed = [key for key in mine
                    if registration_id in (None, key) and reg.remove_registration(key)]
-        if removed:
-            reg.drop_run(run)
+        reg.drop_run(run)
     return removed
 
 

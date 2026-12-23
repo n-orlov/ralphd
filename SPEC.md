@@ -684,7 +684,9 @@ then starts, for each inbox, the call that is due.
   left of. Bad record lines and a registration that cannot be read are counted in the log once.
 - A run with a registration has a run file. The run file is written before the first
   registration, and every removal takes the registrations first: the run file goes only once
-  none of the run is left, one of a higher schema included. A registration file that cannot
+  none of the run is left, one of a higher schema included. A run file that had to stay goes
+  with the next `on-event --remove` of the run, or once the run is deleted, when nothing holds
+  it any more. A registration file that cannot
   be read or is skipped (a higher schema, damaged, or another name than an id's; damaged
   also means that it does not hold its own id, or lacks or garbles what listing or delivery reads)
   is another run's only if its `run` can be read, is not empty and differs from the run's

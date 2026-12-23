@@ -5088,15 +5088,18 @@ def _on_event_run(args, *, registered: callbacks_store.Store | None = None
                   ) -> callbacks_store.Run:
     """The run `on-event` names, exit 3 when there is none or its directory
     cannot be read. With `registered`, a run whose directory is gone is still
-    known by its registrations there. No message here names an argument: one can
-    be part of a command that was not quoted."""
+    known by its registrations there, and to `--remove` by its run file. No
+    message here names an argument: one can be part of a command that was not
+    quoted."""
     run_id = args.run_id
     if run_id in ("", ".", "..") or "/" in run_id:
         die(3, "no such run")
     run = callbacks_store.Run.at(registry(), run_id)
     if callbacks_reader.run_gone(run):
         with _callbacks_stored("the callbacks cannot be read"):
-            known = registered is not None and registered.registrations(run)
+            known = registered is not None and (
+                registered.registrations(run)
+                or args.remove is not None and registered.has_run_file(run))
         if not known:
             die(3, "no such run")
         return run
