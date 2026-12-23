@@ -10,6 +10,7 @@ every file 0600:
     inboxes/<inbox key>.json  one per inbox, written only under its lock
     inboxes/<inbox key>.lock  the inbox lock
     inboxes/<inbox key>.sh    the script an inbox's calls run
+    process.lock              held by the background process as long as it lives
     log, log.1                the log (`log.lock` serialises it)
 
 A run is its resolved state directory plus its run id; an inbox is a command,
@@ -240,30 +241,21 @@ class Store:
     def launch_lock_held(self, run: Run) -> bool:
         """Whether a `start` or `resume` holds the run's launch lock. Shared,
         so that two who look do not see each other."""
-        try:
-            fd = os.open(self._run_path(run, "lock"), os.O_RDONLY)
-        except FileNotFoundError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        finally:
-            os.close(fd)
-        return False
+        return _held(self._run_path(run, "lock"))
+
+    def try_lock_process(self) -> FileLock | None:
+        """The lock of the background process, or None when another holds it."""
+        fd = self._open_lock(self.root / "process.lock")
+        return FileLock(fd) if _try_exclusive(fd) else None
+
+    def process_running(self) -> bool:
+        """Whether the background process holds its lock."""
+        return _held(self.root / "process.lock")
 
     def try_lock_inbox(self, command: str) -> InboxLock | None:
         """The inbox lock, or None when another holder has it."""
         fd = self._open_lock(self._inbox_path(command, "lock"))
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return None
-        except BaseException:
-            os.close(fd)
-            raise
-        return InboxLock(fd, self, command)
+        return InboxLock(fd, self, command) if _try_exclusive(fd) else None
 
     # -- the log ------------------------------------------------------------
 
@@ -392,6 +384,35 @@ class Store:
         except FileNotFoundError:
             return False
         return True
+
+
+def _try_exclusive(fd: int) -> bool:
+    """Lock `fd` without waiting; it is closed when another holds the file."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return False
+    except BaseException:
+        os.close(fd)
+        raise
+    return True
+
+
+def _held(path: Path) -> bool:
+    """Whether the lock file at `path` is held exclusively. Asked with a shared
+    lock, so that two who look do not see each other."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 def _parse(data: bytes) -> Any:

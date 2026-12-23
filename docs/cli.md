@@ -4485,9 +4485,11 @@ gaveUp, reason}` and:
 
 The sweep is idempotent and cheap (one registry scan plus one `docker
 inspect` per run), so **the intended deployment is a periodic `ralphctl
-doctor --fix` from cron or a systemd timer** — deliberately *not* a new
-ralphd daemon, which keeps the process model at "one container per job,
-nothing long-lived on the host":
+doctor --fix` from cron or a systemd timer** — deliberately *not* a ralphd
+daemon that runs or recovers jobs. (The one long-lived process `ralphctl` starts
+on the host only delivers [run callbacks](#the-callback-process), while one is
+registered; a `ralphctl` command that runs as a systemd unit takes a process it
+started with it when the unit ends.)
 
 ```cron
 * * * * * ralphctl doctor --fix >/dev/null 2>&1
@@ -5579,6 +5581,20 @@ runs.
   process that made the call died) or `not started`.
 - The same event can be delivered twice, for example after a crash between the command's
   success and its being noted. It has the same `id` then.
+
+### The callback process
+
+One background process per user makes the calls, for the runs of every state directory.
+
+- While a registration is live, every `ralphctl` command starts it if it is not running. The
+  command's output and exit code stay as they are. A crash or a reboot needs no clean-up.
+- It is detached: no terminal, the working directory `/`, and only the variables a call
+  gets, plus `RALPHD_CALLBACKS_DIR` when it is set. It looks at the records every 2 s.
+- It exits when no registration is live: every run's latest launch has ended and all of it
+  has been delivered. SIGTERM ends it at once; a call under way goes on and keeps its result.
+- After an upgrade of `ralphctl` it replaces itself with the new code.
+- It logs to `log` in the callbacks directory (`~/.local/state/ralphd/callbacks/`), at most
+  1 MiB plus one older `log.1`. The log never holds a command or text from an event.
 
 ## Notes for AI agents driving ralphctl
 

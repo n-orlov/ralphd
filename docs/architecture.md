@@ -2023,6 +2023,13 @@ higher number is left alone and named in the log. All locks are `flock`s, so a k
 holder frees them, and their files stay. Nothing about a callback reaches a run directory,
 a config directory or a container. The layout is in SPEC.md 3.3.
 
+**The callback process** (`cli/callbacks_process.py`) is the one long-lived process
+`ralphctl` starts on the host. There is one per user, held to that by the lock
+`process.lock`, detached from the command that started it, and it lives only while a
+registration is live: it reads the records, asks docker in a thread per run and starts one
+short-lived caller process per call. It runs no job and recovers none. SPEC.md 3.1 and 3.3
+describe how it starts, ends and replaces itself after an upgrade.
+
 ## 4. Container engine
 
 Single Python process (`ralphd.engine`), PID 1 in the container, two concerns:

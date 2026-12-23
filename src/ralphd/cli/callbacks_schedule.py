@@ -74,6 +74,25 @@ def read_registration(store: Store, registration: dict[str, Any],
     return events, reading
 
 
+def any_live(store: Store, *, now: datetime | None = None) -> bool:
+    """Whether some registration is not idle, or cannot be read. The files of a
+    deleted run count: they are still to be removed. It only reads."""
+    for registration in store.registrations():
+        command = registration.get("command")
+        if not isinstance(command, str):
+            continue  # as in `Scheduler.look`
+        try:
+            saved = (store.inbox(command) or {}).get("positions", {})
+            events, reading = read_registration(
+                store, registration, saved.get(registration["id"]),
+                now=now or _now())
+        except (KeyError, TypeError, ValueError, OSError):
+            return True
+        if reading.deleted or events or not reading.latest_ended:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Look:
     """What one look found and did."""

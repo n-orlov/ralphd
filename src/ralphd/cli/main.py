@@ -176,7 +176,7 @@ from ..engine.state import (
 from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
-from . import callbacks_reader, image, llm_profiles, patch, ui_server
+from . import callbacks_reader, callbacks_store, image, llm_profiles, patch, ui_server
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -11163,6 +11163,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _start_callbacks_process(args) -> None:
+    """Every command looks, between parsing and running, whether the process
+    of the run callbacks has to be started: a live registration and a free lock.
+    With nothing registered that is one directory check. The look changes neither
+    the command's output nor its exit code, so it fails in silence."""
+    args.callbacks_process = None
+    with contextlib.suppress(Exception):
+        store = callbacks_store.Store()
+        if store.any_registrations():
+            from . import callbacks_process
+            args.callbacks_process = callbacks_process.ensure_process(store)
+
+
 def main() -> None:
     parser = build_parser()
     args, extras = parser.parse_known_args(_preprocess_logs_argv(sys.argv[1:]))
@@ -11175,6 +11188,7 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    _start_callbacks_process(args)
     args.func(args)
 
 
