@@ -5530,7 +5530,8 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 |---|---|
 | `id` | the call's id |
 | `time` | the call's time, UTC |
-| `events` | the wake-ups; each run's stay in the order of its record |
+| `events` | the wake-ups; each run's stay in the order of its record, and the runs are merged: next comes the run whose first remaining event has the earliest time, then by state directory and run id |
+| `folded` | only in a call over 64 KiB: the events that are not listed one by one (below) |
 | `events[].id` | `ev-` plus 24 hexadecimal characters; the same whenever the event is delivered again, and different for one run id in two state directories |
 | `events[].run` | the run id |
 | `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read; it does not change while the event waits |
@@ -5540,6 +5541,44 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
 
 The record is written inside the job, so nothing in it is copied unchecked.
+
+**The call's id** is `call-` plus 24 hexadecimal characters of a SHA-256 over the ids of all
+the events it covers, folded ones included, so a retry that covers the same events has the
+same id.
+
+**A backlog is never split over several calls.** When the line would be larger than 64 KiB,
+events are folded until it fits or nothing is left to fold: first those that are neither
+`input_needed` nor `run_ended`, in the order above, then those two. A folded group is one
+entry per run and type, and is never dropped, so a call of folded groups alone can be larger
+than 64 KiB:
+
+```json
+{"id": "call-…", "time": "2026-01-02T03:04:05Z", "events": [],
+ "folded": [{"run": "my-run", "type": "task_failed", "count": 812,
+             "firstId": "ev-…", "lastId": "ev-…"}]}
+```
+
+`stateDir` is in a group as it is in an event. Look up what a group stands for with
+`ralphctl`.
+
+**When a call is made.** One call covers everything that waits for one command, over all its
+runs.
+
+- A burst is one call: it goes out 45 s after the time of the earliest waiting event, or at
+  once if that moment is past.
+- `run_ended` goes at once, with everything that waits.
+- After time offline everything waiting goes out as one call. A container's death needs its
+  two looks at docker and can follow as a call of its own.
+- Events that arrive during a call wait for the next one.
+- A successful call (exit code 0) covers its events for good. A failed one covers nothing:
+  the next try comes after 30 s, then 1, 2, 4, 8 and from then on every 10 minutes, without
+  an end, and sends everything that waits by then. New events, `run_ended` included, do not
+  shorten a pause. A success resets the pauses, and a restart of the process keeps them.
+- A failing command is shown as `{"since", "tries", "last", "nextTryAt"}`. `last` is
+  `exit <n>`, `signal <n>`, `timeout` (the command ran over 120 s), `interrupted` (the
+  process that made the call died) or `not started`.
+- The same event can be delivered twice, for example after a crash between the command's
+  success and its being noted. It has the same `id` then.
 
 ## Notes for AI agents driving ralphctl
 

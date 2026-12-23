@@ -217,6 +217,10 @@ class Store:
     def inbox(self, command: str) -> dict[str, Any] | None:
         return self._read_json(self._inbox_path(command, "json"))
 
+    def inbox_newer(self, command: str) -> bool:
+        """Whether the inbox file is one of a higher schema, left alone."""
+        return self._newer(self._inbox_path(command, "json"))
+
     def script_path(self, command: str) -> Path:
         return self._inbox_path(command, "sh")
 
