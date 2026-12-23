@@ -1593,6 +1593,41 @@ has never seen also creates that run's row, with no owner and no node.
 
 Both rows keep the generation of the commit that first wrote them.
 
+### The guards
+
+A guard is one enforcement decision of P that the guard seam can switch off alone, for a test;
+production code only asks whether it is on. `ralphd.dist.controller.guards.GUARDS` lists every guard
+with the deterministic scenarios that reach it, and the category in which a kill of it shows: the
+invariant of F it breaks, the drain contract, or the refusal it gives. A guard with rows of two
+categories stands in both.
+
+| Category of the kill | Guards |
+|---|---|
+| (J1) one launch | [`no_start_without_frame`], [`resend_only_if_assignable`], [`send_revalidates`], [`starting_before_spawn`] |
+| (J2) one stream | [`ingest_within_mark`], [`link_order`], [`nothing_above_final`], [`prefix_verified_before_send`] |
+| (J3) commands once | [`abort_effect_per_id`], [`answer_from_evidence`], [`command_admission`], [`durable_negative_answer`], [`epoch_check`], [`finished_record_answer`], [`id_bound_once`], [`retry_keeps_command_id`], [`signal_proves_abort`], [`unfinished_is_final`], [`welcome_binding`] |
+| (J4) epochs | [`ledger_atomic`], [`resume_needs_verdict`] |
+| (J5) exact causes | [`ack_range_check`], [`ack_refusal_reported`], [`drop_superseded_hello`], [`entry_agrees_with_launcher`], [`every_entry_cause`], [`failed_scan_counts_attempt`], [`failed_scan_header_only`], [`final_mark_equals_source`], [`final_not_below_buffered`], [`first_binding_needs_empty_manifest`], [`first_tuple_final`], [`frame_agrees_with_launcher`], [`header_before_withdrawal`], [`held_evidence_still_judged`], [`impostor_refused`], [`launcher_probe_serialized`], [`launcher_scoped`], [`live_vs_completion_pending`], [`lock_held_across_decision`], [`lock_read_by_holder`], [`manifest_digest_check`], [`manifest_self_consistent`], [`missing_check_own_only`], [`missing_record_after_tuple`], [`observation_beside_any_record`], [`orphan_command_entries`], [`other_root_is_copy`], [`owned_by_reporter`], [`payload_digest_check`], [`probe_before_never_started`], [`readopt_pending_live`], [`record_equality`], [`scan_until_stable`], [`seq_gap_is_contradiction`], [`settled_orphan_record_missing`], [`source_before_identity`], [`stop_records_every_cause`], [`tuple_validated`], [`unlisted_pair_holds`], [`unmatched_exit_ambiguous`], [`welcome_names_own_only`], [`withdraw_on_failed_scan`], [`worker_refuses_live_predecessor`] |
+| (J6) verdicts | [`completion_built_from_evidence`], [`launcher_start_reconcile`], [`live_vs_never_started`], [`pidfd_signal`] |
+| (J7) stop and holds | [`causes_before_apply`], [`entry_agrees_with_launcher`], [`hold_admission`], [`holds_never_lift`], [`manifest_self_consistent`], [`no_start_without_frame`], [`stop_admission`], [`stop_terminal`] |
+| (J8) the abort gate | [`abort_bars_launch`] |
+| the drain contract | [`abort_reissued_at_start`], [`abort_request_retried`], [`command_state_at_send`], [`dispose_refused_frames`], [`end_link_on_dead_frame`], [`event_ack_recovery`], [`evidence_logged_before_send`], [`log_every_foreign_lock`], [`mark_required`], [`missing_record_holds`], [`never_started_tuple`], [`reissue_every_start`] |
+
+| Guard whose kill is a refusal | Refusals |
+|---|---|
+| [`abort_needs_live_link`] | `abort_unavailable_offline`, `abort_not_accepted`, `already_finished` |
+| [`codec_before_compare`] | `codec` |
+| [`command_refused_offline`] | `node_unreachable` |
+| [`owner_check`] | `run_owned` |
+| [`run_root_binding`] | `launcher_mismatch` |
+| [`welcome_catalogue_check`] | `catalogue_mismatch` |
+| [`worker_locked`] | `worker_locked` |
+
+A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] off.
+`test_dist_guard_inventory.py` holds a map written apart from the registry, fails when the two differ
+or when this page or the code names a guard one of them lacks, and runs each listed scenario to see
+that it reaches its guard. The start refusals are not switchable.
+
 ## The refusal and hold matrix (D.3)
 
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that

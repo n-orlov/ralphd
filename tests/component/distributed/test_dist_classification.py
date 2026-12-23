@@ -296,6 +296,13 @@ def test_what_the_codec_refuses_beside_the_envelope_waits_for_its_class(controll
     assert controller.evidence.asked == []
 
 
+def test_what_the_codec_refuses_waits_for_the_codec_class(controller):
+    """A repeated key decodes only without the codec: the frame ends the link, nothing judged."""
+    message = controller.events().replace('"run":"run-1"', '"run":"run-1","run":"run-1"')
+    assert controller.send(message).kind == "codec"
+    assert controller.evidence.asked == [] and controller.committed("run-1") == []
+
+
 def test_a_type_only_the_controller_sends_is_a_codec_failure(controller):
     message = frames.encode_frame("event_ack", link=LINK, attempt=ATTEMPT, run="run-1", epoch=1, position=0, generation=1)
     assert controller.send(message.decode()).kind == "codec"

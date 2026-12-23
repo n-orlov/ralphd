@@ -33,11 +33,12 @@ are reserved and refused with the reason `reserved_frame_type`; any other unknow
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
 
 PROTOCOL_VERSION = 1
@@ -356,7 +357,12 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
     bad number, a numeric `null` outside the unbound hello) and `FrameRefusal` for a reserved or
     unknown type or, when `sender` is given, a type that sender may not send.
     """
-    value = codec.decode(data)
+    try:
+        value = codec.decode(data)
+    except CodecError:
+        if seam.enabled("codec_before_compare"):
+            raise
+        value = json.loads(data)  # disabled, what the codec refuses is judged as plain JSON
     if not isinstance(value, dict):
         raise CodecError("not_object", type(value).__name__)
     if "type" not in value:
