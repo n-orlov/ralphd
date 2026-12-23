@@ -3,7 +3,11 @@
 A launch is one job container of a run: `start` makes the first, each `resume`
 another. While a run has a registration, its run file lists them in order:
 
-    {"launches": [{"id", "offset", "container", "startedAt", "ending"?}, ...]}
+    {"launches": [{"id", "offset", "container", "startedAt", "take"?,
+                   "ending"?}, ...]}
+
+`take` is the number of the take of the launch lock under which the launch was
+added.
 
 `offset` is the size of `events.jsonl` just before the launch's `docker run`,
 so a launch covers the record from there to the next one's. `ending`
@@ -14,6 +18,10 @@ A launch has exactly one ending, the first of these to be seen: a `state` event
 with an ending's value in what it covers; a `resume`, which ends the launch it
 follows (`add_launch`); or docker, for the latest launch only (`DockerWatch`).
 `status.json` is not consulted.
+
+A look at docker begins only with the run's launch lock, taken shared without
+waiting, and not holding it while docker answers. It counts for nothing when a
+`start` or `resume` took the lock meanwhile.
 
 Every function that writes takes the registry lock's handle, so that a launch
 is added, taken back or ended in one write.
@@ -26,6 +34,7 @@ import secrets
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -139,7 +148,7 @@ def add_launch(store: Store, reg: Registry, run: Run, offset: int, *,
                 and record_ending(run, previous["offset"], offset) is None):
             previous["ending"] = {"reason": death_reason(run, previous), "time": at}
             ended = previous["id"]
-    launch = _new_launch(offset, None, at)
+    launch = {**_new_launch(offset, None, at), "take": store.launch_lock_takes(run)}
     launches.append(launch)
     reg.write_run(run, record)
     return Added(launch["id"], ended)
@@ -193,7 +202,9 @@ class DockerWatch:
 
     A death takes two looks, at least `gap` seconds apart, that both find the
     container exited or absent, with no byte added to the record between the two
-    answers. A look that finds the record grown is the first one again.
+    answers. A look that finds the record grown is the first one again. A look
+    during which the launch lock was taken, or the latest launch changed, counts
+    as neither.
     The first look is remembered here only, so a new watch starts over."""
 
     def __init__(self, store: Store, *, gap: float = LOOK_GAP_S,
@@ -211,7 +222,11 @@ class DockerWatch:
     def look(self, run: Run, env: Mapping[str, str]) -> bool:
         """One look at the latest launch of `run`, with the settings `env` of a
         registration. True when it wrote the launch's death into the run file."""
-        launch = self._open_launch(run)
+        launch, takes = None, 0
+        with self.store.try_share_launch_lock(run) or nullcontext() as hold:
+            if hold is not None:
+                launch, takes = self._open_launch(run), hold.takes()
+        # no lock is held while docker answers: a `resume` does not wait for it
         if launch is None:
             self._seen.pop(run.key, None)
             return False
@@ -220,28 +235,41 @@ class DockerWatch:
         # A look is noted as of its answer, size and time alike: a line written while
         # docker was answering is growth for this look, and not again for the next.
         size = record_size(run_directory(run))
+        with self.store.try_share_launch_lock(run) or nullcontext() as hold:
+            latest = None
+            if hold is not None and hold.takes() == takes:
+                latest = self._open_launch(run)
+            if latest is None or latest["id"] != launch["id"]:
+                self._seen.pop(run.key, None)
+                return False
+            # still under the lock: no launch begins before the death is written
+            return self._count(run, launch["id"], answer, asked, size)
+
+    def _count(self, run: Run, launch_id: str, answer: str, asked: float,
+               size: int) -> bool:
+        """Note what a look found. True when it wrote the launch's death."""
         from . import main as cli
 
         if answer not in (cli.CONTAINER_EXITED, cli.CONTAINER_ABSENT):
             self._seen.pop(run.key, None)
             return False
         seen = self._seen.get(run.key)
-        if seen is None or seen[0] != launch["id"] or seen[2] != size:
-            self._seen[run.key] = (launch["id"], self._clock(), size)
+        if seen is None or seen[0] != launch_id or seen[2] != size:
+            self._seen[run.key] = (launch_id, self._clock(), size)
             return False
         if asked - seen[1] < self.gap:
             return False
         self._seen.pop(run.key, None)
-        return self._write_death(run, launch["id"])
+        return self._write_death(run, launch_id)
 
     def _open_launch(self, run: Run) -> dict | None:
         """The latest launch if docker is to be asked about it: it has no ending
-        yet, and no `start` or `resume` holds the launch lock."""
+        yet. Call it with the run's launch lock held."""
         record = self.store.run_file(run)
         if record is None or not record["launches"]:
             return None
         launch = record["launches"][-1]
-        if (launch.get("ending") or self.store.launch_lock_held(run) or run_gone(run)
+        if (launch.get("ending") or run_gone(run)
                 or record_ending(run, launch["offset"]) is not None):
             return None
         return launch

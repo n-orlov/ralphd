@@ -3863,23 +3863,25 @@ has a registration, it holds that run's **launch lock**, a `flock` in the
 callbacks directory: from before it checks whether the container is running,
 across the port retries of `docker run`, until the new container's id is stored,
 and never while it follows the run (`--no-detach`). A second `resume` waits for
-the lock and checks after it has it. While the lock is held, the
-[callback process](#the-callback-process) looks for no ending of the run and delivers
-none; the run's other events go out as usual, except to a callback registered
-meanwhile, whose first call waits for the lock. Just
-before `docker run`, in one write, `resume` adds the new launch, which makes idle
-registrations live again, and notes the previous launch's ending when the record
-holds none; a failed `docker run` takes both back, and an ending that was there
-before stays. A `resume` that stops earlier has written nothing for the callbacks.
-It then makes sure that the callback process runs. A `resume` that cannot update
-the callbacks says so on stderr and keeps its exit code. `doctor --fix` resumes
-the same way. If `resume` dies, the kernel releases the lock and docker is asked
-about the new container, so a run that never got one is reported as
-`container_died`. Limits: a first `on-event <run> --exec` that races a `resume`
-can take the previous launch's ending for the current one, so **register after
-`resume` has returned**; a resume by an older `ralphctl`, or from another user's
-account, adds no launch, so its wake-ups and ending may not be delivered. For a
-run without a registration, `resume` does nothing of this.
+the lock and checks after it has it. While the lock is held, the [callback
+process](#the-callback-process) looks for no ending of the run and decides on no
+call that delivers one. A call with an ending that was decided before is started
+first, and `resume` waits for that, not for the command; a look at docker that
+is under way when the lock is taken is discarded. The run's other events go out
+as usual, except to a callback registered meanwhile, whose first call waits for
+the lock. Just before `docker run`, in one write, `resume` adds the new launch,
+which makes idle registrations live again, and notes the previous launch's
+ending when the record holds none; a failed `docker run` takes both back, and an
+ending that was there before stays. A `resume` that stops earlier has written
+nothing for the callbacks. It then makes sure that the callback process runs. A
+`resume` that cannot update the callbacks says so on stderr and keeps its exit
+code. `doctor --fix` resumes the same way. If `resume` dies, the kernel releases
+the lock and docker is asked about the new container, so a run that never got
+one is reported as `container_died`. Limits: a first `on-event <run> --exec`
+that races a `resume` can take the previous launch's ending for the current one,
+so **register after `resume` has returned**; a resume by an older `ralphctl`, or
+from another user's account, adds no launch, so its wake-ups and ending may not
+be delivered. For a run without a registration, `resume` does nothing of this.
 
 Exit codes: `3` unknown run, `5` the run's container is still alive (a live
 engine already holds the run dir's flock; `abort`/`stop` it first), `2` a

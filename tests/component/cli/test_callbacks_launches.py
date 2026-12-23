@@ -7,6 +7,7 @@ that show a death are timed by a clock the test moves.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -178,6 +179,66 @@ def test_nothing_is_asked_while_the_launch_lock_is_held(case):
         assert not case.look(watch, after=60)
     assert case.docker.asked() == []
     assert case.reasons() == []
+
+
+def resume_would_wait(case) -> bool:
+    """Whether a `resume` would wait for the run's launch lock now."""
+    with (case.store.root / "runs" / f"{case.run.key}.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("moment", ["before docker starts", "while docker answers",
+                                    "and still holds it at the answer"])
+@pytest.mark.parametrize("number", [1, 2], ids=["first-look", "confirming-look"])
+def test_a_look_during_which_the_launch_lock_was_taken_counts_for_nothing(
+        case, monkeypatch, number, moment):
+    """As a `resume` that is refused: it takes the lock and leaves the latest
+    launch as it was. The look holds no lock then, so it cannot keep it out."""
+    watch = case.watch()
+    if number == 2:
+        assert not case.look(watch)
+    asked, held = len(case.docker.asked()), []
+
+    def take():
+        if not held:
+            assert not resume_would_wait(case)
+            held.append(case.store.launch_lock(case.run))
+            if moment != "and still holds it at the answer":
+                held[0].release()
+
+    with monkeypatch.context() as patch:
+        if moment == "before docker starts":  # the look has its lock behind it
+            patch.setattr(watch, "_clock", lambda: (take(), case.clock())[1])
+        else:
+            ask = callbacks_launches.ask_docker
+            patch.setattr(callbacks_launches, "ask_docker",
+                          lambda *args: (ask(*args), take())[0])
+        assert not case.look(watch, after=60)
+    held[0].release()
+    assert len(case.docker.asked()) == asked + 1
+    assert case.reasons() == []
+
+    assert not case.look(watch, after=60), "a first look again"
+    assert case.look(watch, after=60)
+    assert case.reasons() == ["container_died"]
+
+
+def test_no_launch_begins_while_a_death_is_written(case):
+    refused = []
+
+    def now():
+        refused.append(resume_would_wait(case))
+        return case.clock.now()
+
+    watch = DockerWatch(case.store, clock=case.clock, now=now)
+    assert not case.look(watch)
+    assert case.look(watch, after=60)
+    assert refused == [True]
+    assert not resume_would_wait(case)
 
 
 def test_a_running_container_ends_nothing(case):

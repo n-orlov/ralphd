@@ -21,6 +21,11 @@ looked for: `resume` notes one just before its `docker run` and takes it back
 when that fails. The run's other events go out, and an ending that is still
 there once the lock is free is found then.
 
+A look takes each run's launch lock, shared and without waiting, and decides
+under it. A call that delivers a run's ending takes its own shared hold to the
+caller, which releases it once the command runs: a `start` or `resume` waits for
+a call to be started, never for its command.
+
 A registration is **idle** when the run's latest launch has ended and nothing of
 it waits. The files of a deleted run are removed here.
 
@@ -44,7 +49,7 @@ from .callbacks_caller import (
 )
 from .callbacks_payload import CALL_BYTES, build_call
 from .callbacks_reader import Position, Reading, Wakeup, read_run
-from .callbacks_store import Run, Store, StoreError
+from .callbacks_store import FileLock, Run, Store, StoreError
 
 BURST_S = 45.0
 
@@ -64,16 +69,26 @@ def read_registration(store: Store, registration: dict[str, Any],
     position that does not hold one yet. While the run's launch lock is held the
     reading holds no ending, covers none and says that the latest launch goes on."""
     run = Run(registration["stateDir"], registration["run"])
+    # the run file and the record are read as one: no launch begins in between
+    with store.settled_run_file(run) as record:
+        return _waiting(run, registration, saved, record, now=now,
+                        first_seen=first_seen, first_line=first_line)
+
+
+def _waiting(run: Run, registration: dict[str, Any], saved: dict | None,
+             record: dict | None, *, now: datetime,
+             first_seen: dict[str, str] | None, first_line: str | None
+             ) -> tuple[list[Wakeup], Reading]:
+    """`read_registration` with `record` the run file, None when it is not
+    settled. The caller holds the launch lock, shared, when it gives one."""
     start = Position.from_json(registration["start"])
     position = start if saved is None else Position.from_json(saved)
     if position.first is None and first_line is not None:
         position = replace(position, first=first_line)
-    # the run file and the record are read as one: no launch begins in between
-    with store.settled_run_file(run) as record:
-        # without a launch no ending is found, and none counts as covered
-        reading = read_run(run, position,
-                           launches=record["launches"] if record else (),
-                           start=start, now=now, first_seen=first_seen)
+    # without a launch no ending is found, and none counts as covered
+    reading = read_run(run, position,
+                       launches=record["launches"] if record else (),
+                       start=start, now=now, first_seen=first_seen)
     events = reading.events
     park = registration.get("park")
     if saved is None and park and not reading.deleted:
@@ -83,19 +98,30 @@ def read_registration(store: Store, registration: dict[str, Any],
     return events, reading
 
 
-def _start_is_open(store: Store, registration: dict[str, Any]) -> bool:
+def _start_is_open(store: Store, registration: dict[str, Any], *,
+                   settled: bool) -> bool:
     """Whether the endings that the start position covers may yet be one fewer.
     A registration made while a `resume` is in `docker run` covers the ending of
     the launch before, and a `resume` that fails takes that back. It does so in
     `start`, which a saved position would replace, so nothing is called for the
-    registration until then. True also for one read before it was taken back."""
+    registration until then. `settled` is whether the look holds the launch
+    lock; without it a `resume` may be under way, whatever it does by now. Only
+    one that has added its launch matters: before that, the other events of the
+    run go out as usual."""
     covered = Position.from_json(registration["start"]).endings
     if covered == 0:
         return False
     run = Run(registration["stateDir"], registration["run"])
-    held = store.launch_lock_held(run)  # first: once free, the file is final
+    takes = 0 if settled else store.launch_lock_takes(run)  # before the record
     record = store.run_file(run)
-    return record is not None and covered >= len(record["launches"]) - held
+    if record is None:
+        return False
+    launches = record["launches"]
+    if covered >= len(launches):
+        return True
+    # added by who holds the lock now, or by a later one
+    return (not settled and covered == len(launches) - 1
+            and launches[-1].get("take", 0) >= takes)
 
 
 def standing(store: Store, registration: dict[str, Any], *,
@@ -173,6 +199,31 @@ class Scheduler:
             command = registration.get("command")
             if isinstance(command, str):
                 by_command.setdefault(command, []).append(registration)
+        # by run, the look's shared hold of its launch lock; None while a
+        # `start` or `resume` has it
+        holds: dict[Run, FileLock | None] = {}
+        calls: list[Call] = []
+        try:
+            inboxes, idle, live = self._read(by_command, holds, now)
+            for inbox in inboxes:
+                if (call := self._call(inbox, now)) is not None:
+                    calls.append(call)
+        except BaseException:
+            for call in calls:
+                call.release()
+            raise
+        finally:
+            # the calls have holds of their own
+            for hold in holds.values():
+                if hold is not None:
+                    hold.release()
+        return Look(self._make(calls), frozenset(idle), live)
+
+    def _read(self, by_command: dict[str, list[dict]],
+              holds: dict[Run, FileLock | None], now: datetime
+              ) -> tuple[list[_Inbox], set[str], bool]:
+        """What waits in each inbox, the ids of the idle registrations and
+        whether any is not. Fills `holds`."""
         idle: set[str] = set()
         gone: list[tuple[dict, dict | None, str | None]] = []
         live = False
@@ -186,8 +237,16 @@ class Scheduler:
                 key = registration["id"]
                 try:
                     run = Run(registration["stateDir"], registration["run"])
-                    events, reading = read_registration(
-                        self.store, registration, saved.get(key), now=now,
+                    if run not in holds:
+                        holds[run] = self.store.try_share_launch_lock(run)
+                    settled = holds[run] is not None
+                    # again, under the lock: a failed `resume` rewrites a start
+                    registration = self.store.registration(key)
+                    if registration is None:
+                        continue  # removed meanwhile
+                    events, reading = _waiting(
+                        run, registration, saved.get(key),
+                        self.store.run_file(run) if settled else None, now=now,
                         first_seen=self._first_seen,
                         first_line=self._first_line.get(key))
                 except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -204,7 +263,8 @@ class Scheduler:
                                  self._first_line.get(key)))
                     continue
                 self._note(key, run, reading)
-                if saved.get(key) is None and _start_is_open(self.store, registration):
+                if saved.get(key) is None and _start_is_open(
+                        self.store, registration, settled=settled):
                     inbox.positions[key] = (None, None)
                     live = True
                     continue
@@ -220,12 +280,10 @@ class Scheduler:
         self._forget(inboxes)
         if gone:
             self._remove(gone)
-        started = [call for inbox in inboxes
-                   if (call := self._call(inbox, now)) is not None]
-        return Look(started, frozenset(idle), live)
+        return inboxes, idle, live
 
     def _call(self, inbox: _Inbox, now: datetime) -> Call | None:
-        """Start the inbox's call if one is due."""
+        """The inbox's call if one is due, with its holds of the launch locks."""
         runs = {run: list(events.values())
                 for run, events in inbox.runs.items() if events}
         if not runs or inbox.busy or paused(inbox.failure, now):
@@ -242,12 +300,33 @@ class Scheduler:
         identity, line = build_call(runs, now=now, limit=self.size)
         call = Call(inbox.command, identity, line, inbox.positions)
         try:
-            self._callers[inbox.command] = self._start(call)
-        except OSError as exc:
-            self.store.log(f"call {identity}: the caller did not start: "
-                           f"{type(exc).__name__}")
-            return None
+            for run, events in runs.items():
+                if any(wakeup.type == "run_ended" for wakeup in events):
+                    # shared beside the look's own hold, so it is there
+                    call.holds.append(self.store.try_share_launch_lock(run))
+        except BaseException:
+            call.release()
+            raise
         return call
+
+    def _make(self, calls: list[Call]) -> list[Call]:
+        """Start the calls, and give those that were."""
+        started, waiting = [], list(calls)
+        try:
+            while waiting:
+                call = waiting.pop(0)
+                try:
+                    self._callers[call.command] = self._start(call)
+                except OSError as exc:
+                    call.release()
+                    self.store.log(f"call {call.id}: the caller did not start: "
+                                   f"{type(exc).__name__}")
+                else:
+                    started.append(call)
+        finally:
+            for call in waiting:
+                call.release()
+        return started
 
     def _free(self, command: str) -> bool:
         """Whether nobody holds the inbox: a caller of an earlier process, or

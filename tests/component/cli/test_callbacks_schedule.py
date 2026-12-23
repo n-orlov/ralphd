@@ -8,11 +8,13 @@ calls are made by the caller's own code, in this process.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shlex
 import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -20,7 +22,7 @@ import pytest
 
 from ralphd.cli.callbacks_caller import Call, caller_environment, make_call
 from ralphd.cli.callbacks_launches import add_launch
-from ralphd.cli.callbacks_reader import record_size
+from ralphd.cli.callbacks_reader import Position, read_run, record_size
 from ralphd.cli.callbacks_schedule import Scheduler
 from ralphd.cli.callbacks_store import Run, Store
 from tests.conftest import with_ralphd_importable
@@ -351,6 +353,162 @@ def test_a_resume_while_a_death_is_being_retried_keeps_the_death(desk):
     desk.look(at=101)
     (last,) = desk.calls()[2]["events"]
     assert last["reason"] == "succeeded" and last["id"] != death["id"]
+
+
+# -- the launch lock ----------------------------------------------------------
+
+def resume_would_wait(desk: Desk) -> bool:
+    """Whether a `resume` would wait for the run's launch lock now."""
+    path = desk.store.root / "runs" / f"{desk.run().key}.lock"
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def ending_of_the_last_launch(desk: Desk) -> str:
+    launches = desk.store.run_file(desk.run())["launches"]
+    events = read_run(desk.run(), Position(), launches=launches).events
+    return [event.id for event in events if event.type == "run_ended"][-1]
+
+
+def test_an_ending_waits_for_the_launch_lock_and_nothing_else_does(desk):
+    desk.register()
+    desk.append("state", state="succeeded")
+    desk.failed("001")
+    ending = ending_of_the_last_launch(desk)
+    with desk.store.launch_lock(desk.run()):
+        assert desk.look(at=45).live
+        assert desk.delivered() == [("my-run", "001")]
+        assert desk.inbox()["failure"] is None
+    with desk.store.registry() as reg:  # what that `resume` added
+        add_launch(desk.store, reg, desk.run(), record_size(desk.record().parent))
+    desk.look(at=46)
+    (event,) = desk.calls()[1]["events"]
+    assert (event["type"], event["id"]) == ("run_ended", ending)
+
+
+@pytest.mark.parametrize("earlier", [1, 2])
+def test_a_resume_that_has_added_no_launch_holds_back_no_other_event(desk, earlier):
+    """A registration of a run that was resumed before counts the earlier endings
+    as covered and has no position of its own yet."""
+    desk.register(start={**AT_START, "endings": earlier})
+    run = desk.run()
+    for _resume in range(earlier):
+        desk.append("state", state="failed")
+        with desk.store.launch_lock(run), desk.store.registry() as reg:
+            add_launch(desk.store, reg, run, record_size(desk.record().parent))
+    desk.append("state", state="succeeded")
+    desk.failed("001")
+    ending = ending_of_the_last_launch(desk)
+    with desk.store.launch_lock(run):
+        desk.look(at=45)
+        assert desk.delivered() == [("my-run", "001")]
+    desk.look(at=46)
+    assert [event["id"] for event in desk.calls()[1]["events"]] == [ending]
+
+
+def test_a_call_with_an_ending_holds_the_launch_lock_until_its_command_runs(desk):
+    """Also with two commands: each call has a hold of its own."""
+    desk.register()
+    desk.register(number=2, command="true")
+    desk.append("state", state="succeeded")
+    desk.hold = True
+    assert len(desk.look(at=0).started) == 2
+    for caller in desk.held:
+        assert resume_would_wait(desk)
+        desk.finish(caller)
+    assert not resume_would_wait(desk)
+
+
+def test_the_launch_lock_is_kept_until_the_attempt_is_written_and_the_command_is_started(
+        desk, monkeypatch):
+    desk.register()
+    desk.append("state", state="succeeded")
+    seen = []
+    popen = subprocess.Popen
+
+    def probe(*args, **kwargs):
+        shell = popen(*args, **kwargs)  # running, and the lock still held
+        seen.append((resume_would_wait(desk), bool(desk.inbox().get("attempt"))))
+        return shell
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", probe)
+        desk.look(at=0)
+    assert seen == [(True, True)]
+
+
+def test_a_call_without_an_ending_does_not_hold_the_launch_lock(desk):
+    desk.register()
+    desk.failed("001")
+    desk.hold = True
+    assert desk.look(at=45).started
+    assert not resume_would_wait(desk)
+
+
+@pytest.mark.parametrize("why", ["inbox held", "paused", "out of date",
+                                 "no script", "no caller"])
+def test_a_call_that_is_not_made_gives_the_launch_lock_up(desk, why):
+    key = desk.register()
+    desk.append("state", state="succeeded")
+    held = []
+    if why == "no caller":
+        def no_start(call):
+            raise OSError("no more processes")
+        scheduler = Scheduler(desk.store, clock=desk.now, start=no_start)
+        assert scheduler.look().started == []
+    else:
+        desk.hold = True
+        assert desk.look(at=0).started
+        if why == "inbox held":
+            held.append(desk.store.try_lock_inbox(desk.command))
+        elif why == "paused":
+            with desk.store.try_lock_inbox(desk.command) as lock:
+                lock.write({"positions": {}, "attempt": None, "failure": {
+                    "since": stamp(NOW), "tries": 1, "last": "exit 1",
+                    "nextTryAt": stamp(NOW + timedelta(hours=1))}})
+        elif why == "out of date":
+            with desk.store.registry() as reg:
+                reg.remove_registration(key)
+        else:  # the command does not start
+            desk.store.script_path(desk.command).mkdir(parents=True)
+        desk.finish(desk.held[0])
+    assert desk.calls() == []
+    assert not resume_would_wait(desk)
+    for lock in held:
+        lock.release()
+
+
+def test_a_start_that_a_failed_resume_rewrote_is_read_under_the_lock(
+        desk, monkeypatch):
+    """The look listed the registration while it covered the ending of the launch
+    before; the `resume` failed and took that back before the look had the lock."""
+    desk.register()
+    desk.append("state", state="succeeded")
+    run = desk.run()
+    ending = ending_of_the_last_launch(desk)
+    with desk.store.registry() as reg:
+        add_launch(desk.store, reg, run, record_size(desk.record().parent))
+    [registration] = desk.store.registrations()
+    with desk.store.registry() as reg:
+        reg.write_registration({**registration,
+                                "start": {**AT_START, "endings": 1}})
+    share = desk.store.try_share_launch_lock
+
+    def after_it_failed(which):
+        monkeypatch.setattr(desk.store, "try_share_launch_lock", share)
+        with desk.store.registry() as reg:
+            record = desk.store.run_file(run)
+            reg.write_run(run, {**record, "launches": record["launches"][:1]})
+            reg.write_registration(registration)
+        return share(which)
+
+    monkeypatch.setattr(desk.store, "try_share_launch_lock", after_it_failed)
+    desk.look(at=0)
+    assert [event["id"] for event in desk.calls()[0]["events"]] == [ending]
 
 
 # -- what a registration began with, and its end ------------------------------

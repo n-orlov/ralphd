@@ -13,6 +13,11 @@ every file 0600:
     process.lock              held by the background process as long as it lives
     log, log.1                the log (`log.lock` serialises it)
 
+A launch lock is held exclusively by the `start` or `resume` that replaces the
+run's container, and shared by whoever decides from the run file and the record.
+The size of its file says how often it was held exclusively, so that a look which
+did not hold it all along can tell that no launch was made meanwhile.
+
 A run is its resolved state directory plus its run id; an inbox is a command,
 compared byte for byte. Both keys are SHA-256 digests, so no file name holds
 command text.
@@ -111,6 +116,17 @@ class FileLock:
         if self._fd is None:
             raise StoreError("the lock was released")
         return self._fd
+
+    def hand_over(self) -> None:
+        """Close without unlocking: a child that got the descriptor
+        (`pass_fds`) holds the lock on, until it releases it or ends."""
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def takes(self) -> int:
+        """Of a launch lock: how often it was held exclusively."""
+        return os.fstat(self.fileno()).st_size
 
     def release(self) -> None:
         """Unlock explicitly, also for any child that still has the file open.
@@ -283,7 +299,34 @@ class Store:
 
     def launch_lock(self, run: Run) -> FileLock:
         """Wait for the run's launch lock."""
-        return self._lock(self._run_path(run, "lock"))
+        lock = self._lock(self._run_path(run, "lock"))
+        # A file that only grows, and grows without a block of the disk. A lock
+        # that cannot be marked still keeps everyone else out.
+        with contextlib.suppress(OSError):
+            os.ftruncate(lock.fileno(), lock.takes() + 1)
+        return lock
+
+    def launch_lock_takes(self, run: Run) -> int:
+        """How often the run's launch lock was held exclusively, also asked
+        while it is."""
+        try:
+            return os.stat(self._run_path(run, "lock")).st_size
+        except FileNotFoundError:
+            return 0
+
+    def try_share_launch_lock(self, run: Run) -> FileLock | None:
+        """The run's launch lock, shared, without waiting: None while a `start`
+        or `resume` holds it. No such command begins while it is held."""
+        fd = self._open_lock(self._run_path(run, "lock"))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return FileLock(fd)
 
     def launch_lock_held(self, run: Run) -> bool:
         """Whether a `start` or `resume` holds the run's launch lock. Shared,
@@ -298,13 +341,8 @@ class Store:
         The lock is held (shared) for the whole block, so no such command begins
         in it: read there what the record says of the launches. Outside it, a new
         launch may have written to the record that the run file does not list."""
-        with FileLock(self._open_lock(self._run_path(run, "lock"))) as lock:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-                settled = True
-            except BlockingIOError:
-                settled = False
-            yield self.run_file(run) if settled else None
+        with self.try_share_launch_lock(run) or contextlib.nullcontext() as lock:
+            yield None if lock is None else self.run_file(run)
 
     def try_lock_process(self) -> FileLock | None:
         """The lock of the background process, or None when another holds it.

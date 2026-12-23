@@ -11,6 +11,13 @@ loses its result. The caller
 4. records the attempt, runs the command, saves the new positions or the failure
    itself, and unlocks explicitly.
 
+**Launch locks.** A call that delivers a run's ending comes with that run's
+launch lock, held shared since before the call was decided. The caller gets the
+open lock from whoever starts it and releases it once the attempt is recorded and
+the command's process is started, or when no call is made: no `resume` begins
+between the decision and the call, and none waits for the command, which does not
+inherit the lock.
+
 **The command** is run by `/bin/sh` from the inbox's script file, so its text is
 in no argument list. It gets the event data on stdin and nowhere else, the
 user's home as its directory, only the variables of `ENV_NAMES` as they were
@@ -36,12 +43,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .callbacks_store import ENV_DIR, InboxLock, Store, StoreError
+from .callbacks_store import ENV_DIR, FileLock, InboxLock, Store, StoreError
 
 # the variables a registration records, and a command is run with (PRD D.1)
 ENV_NAMES = (
@@ -95,12 +102,25 @@ class Call:
     # position the call was made up from (None when none is saved), and the one
     # a success saves
     positions: dict[str, tuple[dict | None, dict]]
+    # the launch locks, held shared, of the runs whose ending the call delivers
+    holds: list[FileLock] = field(default_factory=list, compare=False)
 
     @classmethod
     def from_json(cls, record: dict[str, Any]) -> Call:
+        """The call `start_caller` wrote, in the process it started."""
         positions = {key: (pair[0], pair[1])
                      for key, pair in record["positions"].items()}
-        return cls(record["command"], record["id"], record["payload"], positions)
+        holds = []
+        for fd in record.get("holds", ()):
+            os.set_inheritable(fd, False)  # not for the command
+            holds.append(FileLock(fd))
+        return cls(record["command"], record["id"], record["payload"], positions,
+                   holds)
+
+    def release(self) -> None:
+        """Give up the launch locks: the call is made, or will not be."""
+        for hold in self.holds:
+            hold.release()
 
 
 # -- the inbox file -----------------------------------------------------------
@@ -176,11 +196,13 @@ def _wait_for_group(shell: subprocess.Popen, seconds: float) -> None:
 
 def run_command(script: Path, env: Mapping[str, str], payload: bytes,
                 lock_fd: int, *, limit: float = TIME_LIMIT_S,
-                grace: float = KILL_GRACE_S) -> str | None:
+                grace: float = KILL_GRACE_S,
+                started: Callable[[], None] | None = None) -> str | None:
     """Run the script once: None for exit code 0, else how it failed. The call
     ends when the shell ends, and what is left of its process group is killed.
     At the time limit the whole group gets SIGTERM and has `grace` to end, also
-    when the shell ends before the rest of it."""
+    when the shell ends before the rest of it. `started` is called once the
+    shell runs."""
     try:
         home = env.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
         # a file without a name, not a pipe: the command can read all of it
@@ -196,6 +218,8 @@ def run_command(script: Path, env: Mapping[str, str], payload: bytes,
         return "not started"
     timed_out = False
     try:
+        if started is not None:
+            started()
         try:
             shell.wait(limit)
         except subprocess.TimeoutExpired:
@@ -220,7 +244,19 @@ def make_call(store: Store, call: Call, *, limit: float = TIME_LIMIT_S,
               after_command: Callable[[], None] | None = None) -> str | None:
     """Make the call if it is still due. None when no call was made (another
     holds the inbox, the call is out of date or a pause runs), else `ok` or how
-    it failed. `after_command` runs between the command's end and the save."""
+    it failed. `after_command` runs between the command's end and the save.
+    The call's launch locks are released as soon as the command runs, or when it
+    does not."""
+    try:
+        return _make_call(store, call, limit=limit, grace=grace, pauses=pauses,
+                          clock=clock, after_command=after_command)
+    finally:
+        call.release()
+
+
+def _make_call(store: Store, call: Call, *, limit: float, grace: float,
+               pauses: Sequence[float], clock: Callable[[], datetime],
+               after_command: Callable[[], None] | None) -> str | None:
     lock = store.try_lock_inbox(call.command)
     if lock is None:
         return None
@@ -238,7 +274,7 @@ def make_call(store: Store, call: Call, *, limit: float = TIME_LIMIT_S,
         else:
             last = run_command(script, inbox_environment(mine),
                                call.payload.encode("utf-8"), lock.fileno(),
-                               limit=limit, grace=grace)
+                               limit=limit, grace=grace, started=call.release)
         if after_command is not None:
             after_command()
         _save(store, lock, record, call, last, now=clock(), pauses=pauses)
@@ -280,14 +316,24 @@ def start_caller(call: Call, *, limit: float = TIME_LIMIT_S,
                  grace: float = KILL_GRACE_S, pauses: Sequence[float] = PAUSES_S,
                  env: Mapping[str, str] | None = None) -> subprocess.Popen:
     """Start the caller of `call` in a session of its own. The command goes to
-    it on stdin, never as an argument. Whoever starts it reaps it."""
-    request = {**asdict(call), "limit": limit, "grace": grace,
-               "pauses": list(pauses)}
-    caller = subprocess.Popen(
-        [sys.executable, *FROM_SOURCE, "-P", "-m", "ralphd.cli.callbacks_caller"],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
-        env=caller_environment(os.environ) if env is None else dict(env))
+    it on stdin, never as an argument. Whoever starts it reaps it. The call's
+    launch locks are the caller's from here on, also when it cannot be started,
+    which frees them."""
+    fds = [hold.fileno() for hold in call.holds]
+    request = {"command": call.command, "id": call.id, "payload": call.payload,
+               "positions": call.positions, "holds": fds, "limit": limit,
+               "grace": grace, "pauses": list(pauses)}
+    try:
+        caller = subprocess.Popen(
+            [sys.executable, *FROM_SOURCE, "-P", "-m",
+             "ralphd.cli.callbacks_caller"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
+            pass_fds=fds,
+            env=caller_environment(os.environ) if env is None else dict(env))
+    finally:
+        for hold in call.holds:
+            hold.hand_over()
     # one that died before it read makes no call, and the next look tries again
     with contextlib.suppress(BrokenPipeError), caller.stdin as stdin:
         stdin.write(json.dumps(request).encode("ascii"))

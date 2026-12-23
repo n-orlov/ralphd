@@ -7,8 +7,10 @@ is started there with a registration, and its container then marked exited.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
+import os
 import shlex
 import signal
 import subprocess
@@ -17,9 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_schedule
+from ralphd.cli import callbacks_launches, callbacks_schedule
 from ralphd.cli import main as cli_main
-from ralphd.cli.callbacks_schedule import standing
+from ralphd.cli.callbacks_caller import caller_environment, start_caller
+from ralphd.cli.callbacks_launches import DockerWatch
+from ralphd.cli.callbacks_reader import Position, read_run
+from ralphd.cli.callbacks_schedule import Scheduler, standing
 from tests.component.cli.test_cli_start_on_event import Desk, desk  # noqa: F401
 from tests.event_wait import wait_bound, wait_for_event
 
@@ -458,3 +463,103 @@ def test_a_call_during_a_failing_resume_does_not_cover_the_death_it_takes_back(d
     assert desk.deliver("second")[1:] == [("input_needed", "secret")]
     assert desk.watch() == "container_died"
     assert desk.deliver("second")[2:] == [("run_ended", "container_died")]
+
+
+def ending_id(desk: Desk) -> str:
+    """The event id of the first launch's ending."""
+    events = read_run(desk.run(), Position(), launches=desk.launches()).events
+    return next(event.id for event in events if event.type == "run_ended")
+
+
+def test_a_resume_waits_for_a_call_to_start_and_not_for_its_command(desk, tmp_path):
+    """The scheduler has decided on a call with the run's ending, and its caller,
+    a real process, is held at the start of its interpreter. The command then
+    runs until the test ends it."""
+    reached, may_go_on, started, go = (
+        desk.dir / name for name in ("reached", "may-go-on", "started", "go"))
+    os.mkfifo(may_go_on)
+    os.mkfifo(go)
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        f"open({str(reached)!r}, 'w').close()\nopen({str(may_go_on)!r}).read()\n")
+    command = (f"{desk.noting()}; : > {shlex.quote(str(started))}; "
+               f"read line < {shlex.quote(str(go))}")
+    begun(desk, command)
+    desk.append("state", state="succeeded")
+    ending = ending_id(desk)
+    environ = desk.environment()
+    env = {**caller_environment(environ),
+           "PYTHONPATH": f"{site}{os.pathsep}{environ['PYTHONPATH']}"}
+
+    callers = []
+
+    def start(call):
+        callers.append(start_caller(call, env=env))
+        return callers[-1]
+
+    try:
+        with desk.store.try_lock_process():  # the resume starts no process
+            [call] = Scheduler(desk.store, start=start).look().started
+            wait_for_event(lambda: reached.exists() or None, what="the caller")
+            resuming = desk.spawn("resume", "my-run")
+            wait_for_event(lambda: True if waits_for_a_lock(resuming.pid) else None,
+                           what="the resume to wait for the call to start")
+            assert not called(desk) and len(desk.launches()) == 1
+
+            may_go_on.write_text("")
+            _out, err = resuming.communicate(timeout=wait_bound())
+
+        assert resuming.returncode == 0, err
+        assert len(desk.launches()) == 2
+        wait_for_event(lambda: started.exists() or None, what="the command")
+        assert desk.store.inbox(command)["attempt"]["callId"] == call.id, "it runs on"
+        go.write_text("\n")
+        assert callers[0].wait(wait_bound()) == 0
+        assert saved_position(desk)["endings"] == 1
+        assert [(event["type"], event["id"]) for event in called(desk)] == [
+            ("run_ended", ending)]
+    finally:
+        for caller in callers:
+            if caller.poll() is None:
+                caller.kill()
+                caller.wait(wait_bound())
+        with contextlib.suppress(OSError):  # a command that still reads
+            fd = os.open(go, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b"\n")
+            os.close(fd)
+
+
+@pytest.mark.parametrize("how", ["refused", "docker-run-fails"])
+def test_a_resume_during_a_docker_look_voids_the_look(desk, monkeypatch, how):
+    """A real `resume` that leaves the latest launch as it was, while docker
+    answers the look that would have confirmed the death."""
+    begun(desk)
+    watch = DockerWatch(desk.store, gap=0.0)
+    env = desk.registrations()[0]["env"]
+    watch.look(desk.run(), env)
+    ask, results = callbacks_launches.ask_docker, []
+
+    def resume_meanwhile(*args):
+        answer = ask(*args)
+        if how == "refused":
+            desk.mark("running")
+            results.append(resume(desk))
+            (desk.dir / "running").unlink()
+        else:
+            desk.hook("on-run", "exit 125")
+            results.append(resume(desk))
+        return answer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(callbacks_launches, "ask_docker", resume_meanwhile)
+        assert not watch.look(desk.run(), env)
+
+    assert [r.returncode for r in results] == [5 if how == "refused" else 1]
+    [launch] = desk.launches()
+    assert "ending" not in launch
+    assert desk.watch() == "container_died"
+    ending = ending_id(desk)
+    assert desk.deliver() == [("run_ended", "container_died")]
+    [event] = called(desk)
+    assert event["id"] == ending

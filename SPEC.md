@@ -505,9 +505,11 @@ byte, across runs and registries. Both keys are SHA-256 digests. JSON files are 
 atomically, so a reader sees a whole file, and carry `"schema": 1`; a file with a higher
 number is neither read, overwritten nor removed, and is named in the log. The locks are
 `flock`s, which the kernel frees when their holder dies, and a lock file is never replaced
-or removed. No command and no trace of a callback is written into a run directory, a
-config directory, `job.yaml` or a container. A workspace that contains the user's home
-shows these files to the job, as it does every other file there.
+or removed. A `start` or `resume` takes a run's launch lock exclusively and grows its file
+by one byte; the callback process takes it shared. No command and no trace of a callback
+is written into a run directory, a config directory, `job.yaml` or a container. A
+workspace that contains the user's home shows these files to the job, as it does every
+other file there.
 
 **Reading a run's record for callbacks** (`cli/callbacks_reader.py`) is behind one call:
 the wake-ups after a position, and whether the latest launch has ended. The wake-ups and
@@ -542,10 +544,11 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 `host.json` as `recordOffset` (0 for a new run); the two commands do not print it.
 
 - **The run file** lists the launches in order, each with a random `id`, its `offset`, its
-  `container` id once known and `startedAt`. A container id is used only if it is 12 to 64
-  hexadecimal characters. A new launch is added in one write, which also ends the one
-  before it, and is taken back after a failed `docker run`: the launch and the ending that
-  write added go, an ending that was there before stays.
+  `container` id once known, `startedAt` and, for a launch added by `start` or `resume`,
+  `take`, the number of the take of the launch lock it was added under. A container id is
+  used only if it is 12 to 64 hexadecimal characters. A new launch is added in one write,
+  which also ends the one before it, and is taken back after a failed `docker run`: the
+  launch and the ending that write added go, an ending that was there before stays.
 - **An existing run** with no run file gets one with a single launch from `host.json`: the
   container id, `startedAt` and `recordOffset`. Where `recordOffset` is missing, or is not
   an integer between 0 and the record's size, the offset is the start of the record's last
@@ -567,6 +570,7 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 | docker says about the container | result |
 |---|---|
 | nothing is asked, because `start` or `resume` holds the run's launch lock | nothing |
+| any answer, after the launch lock was taken while docker was asked, or the latest launch changed | the look counts for nothing, also when the lock is free again; the next one is a first look |
 | running | nothing |
 | unknown: no docker client, no answer within 10 s, daemon unreachable, query refused or malformed | nothing is decided, and it is asked again |
 | exited or absent, for the first time | noted; asked again after 60 s |
@@ -575,10 +579,11 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 
 The question is the strict liveness reading of §10.4 (four states, unknown among them),
 asked with the docker settings and environment of a registration, about the container id,
-or about `ralphd-<run>` when the id is not known. The death is written only if the launch is
-still the latest, has no ending and no `start` or `resume` holds the launch lock. A look
-counts from docker's answer: a line written while docker was answering is growth for that
-look, not for the next one.
+or about `ralphd-<run>` when the id is not known. A look begins only with the launch lock,
+taken shared without waiting, and does not hold it while docker answers, so a `resume`
+does not wait for docker. The death is written under that lock again, and only if the
+launch is still the latest and has no ending. A look counts from docker's answer: a line
+written while docker was answering is growth for that look, not for the next one.
 
 - **Stated limit:** a first registration that races a `resume`, or comes before the first
   `budget_seeded` line of a container launched without `recordOffset`, can take the previous
@@ -614,6 +619,10 @@ result.
   `interrupted` (the caller died) or `not started`.
 - **A call ends when its shell ends** within the time limit, and what is left of its
   process group is then killed. Work that is meant to outlive the call has to leave the group.
+- **Launch locks.** A call that delivers a run's ending comes with that run's launch lock,
+  held shared since before the call was decided. The caller releases it once the attempt is
+  recorded and the command's process is started, or when it makes no call. Neither the
+  command nor anything it starts inherits it.
 - **One at a time.** The caller takes the inbox's `flock`, or makes no call. It makes none
   either unless the inbox's registrations and saved positions are still those the call was
   made up from and no pause after a failure runs. It records the attempt, runs the command,
@@ -649,11 +658,13 @@ then starts, for each inbox, the call that is due.
 - Every registration of the inbox is in the call, with the position it was read from and the
   one a success saves. Only the caller saves them, so a new process goes on where the old
   one stopped.
-- While a `start` or `resume` holds a run's launch lock (§10.2), the run's endings are
-  neither delivered nor counted as covered, its other events go out as usual and its
-  registrations are live. A look holds that lock shared from before it reads the run file
-  until it has read the record, and a `start` or `resume` waits that long. So an ending
-  that a `resume` notes and takes back is never seen, and no line that a new launch
+- A look takes each run's launch lock (§10.2) shared and without waiting, and reads the
+  registration, the run file and the record under it. While a `start` or `resume` holds the
+  lock, no call that is decided then delivers an ending of the run or counts it as covered,
+  with no failure recorded for it; the run's other events go out as usual and its
+  registrations are live. A call that delivers an ending keeps the lock until its command
+  has been started, and a `start` or `resume` waits that long, never for the command. So an
+  ending that a `resume` notes and takes back is never seen, and no line that a new launch
   writes is taken for one of the launch before.
 - A registration made while a `resume` is in `docker run` counts the ending of the launch
   before as covered. Its first call waits until the launch lock is free, since a failed
@@ -7766,8 +7777,11 @@ before `resume` checks whether the container is running, across the port retries
 `docker run`, until the new container's id is in the run file, and never while it
 follows the run (`--no-detach`). A second `resume` waits for the lock and checks
 after it has it. While the lock is held, the process looks for no ending of that
-run, neither in docker nor in the record nor in the run file, and delivers none. A
-look that has begun before is finished first: `resume` waits for it (§3.3). If the CLI
+run, neither in docker nor in the record nor in the run file, and decides on no
+call that delivers one. A call with an ending that was decided before keeps the lock
+shared until its command has been started, not while the command runs, and `resume`
+waits that long; a look at docker that is under way when the lock is taken is
+discarded (§3.3). If the CLI
 dies, the kernel releases the lock and docker is asked (§3.3), so a run that
 was registered and never got a container is reported as `container_died`.
 
