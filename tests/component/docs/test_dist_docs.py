@@ -8,7 +8,8 @@ The registries are module-level constants of any module under ``ralphd.dist``, f
 each a collection of strings (or a mapping whose keys are the strings). A module may define several
 of them; the members of every module's constant are unioned. A module that cannot be imported because
 an optional dependency is missing is skipped. A member counts as named when the page holds it in
-backticks. Later tasks add the registries; this check needs no change when they do.
+backticks, and it has to be named where the page owns it (:data:`OWNERS`), so that removing it from its
+table is found although prose elsewhere still mentions it.
 """
 
 from __future__ import annotations
@@ -80,6 +81,79 @@ def missing_from(doc_text: str, members: dict[str, set[str]]) -> dict[str, list[
         for name, found in members.items()
         if any(m not in named for m in found)
     }
+
+
+# where the page owns each registry: the headings whose sections count, and what in them does ("first":
+# a table row's first cell; "rows": any cell of a table row; "text": the whole section)
+_MATRIX = "The refusal and hold matrix (D.3)"
+_ADMIN = "The admin interface"
+OWNERS: dict[str, tuple[tuple[str, ...], str]] = {
+    "FRAME_TYPES": (("Frame types",), "first"),
+    "ADMIN_VERBS": ((_ADMIN,), "first"),
+    "REFUSAL_REASONS": ((_ADMIN, _MATRIX), "rows"),
+    "HOLD_CAUSES": ((_MATRIX,), "rows"),
+    "STOP_CAUSES": ((_MATRIX,), "rows"),
+    "CATALOGUE_TABLES": (("Tables",), "text"),
+}
+
+
+def owned_lines(doc_text: str, registry: str) -> list[int]:
+    """The indexes of the lines that may name a member of ``registry``."""
+    headings, part = OWNERS[registry]
+    found, level = [], 0
+    for index, line in enumerate(doc_text.split("\n")):
+        heading = re.match(r"(#+) (.*)", line)
+        if heading:
+            depth = len(heading[1])
+            if heading[2] in headings:
+                level = depth
+            elif depth <= level:
+                level = 0
+        elif level and (part == "text" or line.startswith("|")):
+            found.append(index)
+    return found
+
+
+def _names(doc_text: str, registry: str, line: str) -> set[str]:
+    if OWNERS[registry][1] == "first":
+        line = line.split("|")[1]
+    return set(re.findall(r"`([^`]+)`", line))
+
+
+def unowned(doc_text: str, members: dict[str, set[str]]) -> dict[str, list[str]]:
+    """Members of each registry that no line of the place owning it holds in backticks."""
+    lines = doc_text.split("\n")
+    missing = {}
+    for registry, found in members.items():
+        named: set[str] = set()
+        for index in owned_lines(doc_text, registry):
+            named |= _names(doc_text, registry, lines[index])
+        if found - named:
+            missing[registry] = sorted(found - named)
+    return missing
+
+
+def without(doc_text: str, registry: str, member: str) -> str:
+    """The page with ``member`` removed from the place owning ``registry``, and nowhere else."""
+    lines = doc_text.split("\n")
+    for index in owned_lines(doc_text, registry):
+        if member in _names(doc_text, registry, lines[index]):
+            lines[index] = lines[index].replace(f"`{member}`", member)
+    return "\n".join(lines)
+
+
+def test_the_doc_names_every_member_where_it_owns_it():
+    assert unowned(DOC.read_text(encoding="utf-8"), registry_members(_dist_modules())) == {}
+
+
+@pytest.mark.parametrize("registry", REGISTRIES)
+def test_a_planted_removal_of_each_member_is_reported_missing(registry):
+    doc = DOC.read_text(encoding="utf-8")
+    members = registry_members(_dist_modules())
+    assert members[registry]
+    for member in sorted(members[registry]):
+        planted = without(doc, registry, member)
+        assert unowned(planted, {registry: members[registry]}) == {registry: [member]}, member
 
 
 def _registry_module(name: str, **registries: tuple[str, ...]) -> types.ModuleType:

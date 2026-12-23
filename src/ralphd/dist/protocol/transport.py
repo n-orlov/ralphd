@@ -36,7 +36,8 @@ HEARTBEAT_TIMEOUT = "heartbeat_timeout"
 # what a dial that fails, and a connection that ends, raise
 LINK_ERRORS: tuple[type[Exception], ...] = (OSError, EOFError, WebSocketException)
 
-TRANSPORT_REFUSALS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
+# why the adapter refuses a URL, a TLS context or a message
+REFUSAL_REASONS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
 
 
 class TransportRefusal(Exception):
@@ -209,7 +210,7 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 
 
 __all__ = [
-    "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "TRANSPORT_REFUSALS",
+    "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "REFUSAL_REASONS",
     "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "listen", "recv_text",
     "refusal_reason", "refuse", "send_text", "tls_context",
 ]

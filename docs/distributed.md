@@ -6,11 +6,12 @@ outward to it, and a launcher that starts and watches one engine per run on a wo
 support lives in `src/ralphd/testing/distfake/`. Nothing in 0.x imports the package and nothing in it
 imports the 0.x engine, CLI or harness; `websockets` is its only third-party dependency.
 
-The page is written in the present tense and describes what the code defines. Each task that changes
-behaviour updates the section it changes. A docs test (`tests/component/docs/test_dist_docs.py`)
-reads the code's registries and fails when a name the code defines is missing from this page: a frame
-type, an admin verb, a refusal reason, a hold cause, a stop cause or a catalogue table is named here
-in backticks, once per registry member, under the heading that owns it.
+The page is written in the present tense and describes what the code defines. A docs test
+(`tests/component/docs/test_dist_docs.py`) reads the code's registries and fails when a name the code
+defines is missing from the place on this page that owns it: a frame type from the table of "Frame
+types", an admin verb from the verb table of "The admin interface", a refusal reason from the tables of
+that section and of the D.3 matrix, a hold or stop cause from the tables of the D.3 matrix, and a
+catalogue table from "Tables".
 
 The guarantee in one paragraph: across disconnects, restarts and uncertain evidence the system keeps
 one event stream per run, applies each command once, and never lets a run execute in two places. When
@@ -88,7 +89,8 @@ which are `null` together or not at all.
 the reason `unsupported_version`, before judging any other field, and the worker retries at its backoff.
 The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
 `reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
-type sent by the wrong side as `wrong_sender`.
+type sent by the wrong side as `wrong_sender`. A refusal of a connection's first message is the close
+reason of the websocket; after the welcome, a refused frame ends the link.
 
 ### The transport
 
@@ -1094,8 +1096,8 @@ refusal reason as the close reason (a dropped hello gives `dropped`); a peer tha
 close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
 history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
 frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
-`accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history or of a refused
-position, `link_ack`, `nack`, `position_query` and `heartbeat` are handled so far; any other ends the link.
+`accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history, of a refused
+position or of a refused resumed assignment, `link_ack`, `nack`, `position_query` and `heartbeat` are handled; any other ends the link.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
@@ -1395,8 +1397,9 @@ Both rows keep the generation of the commit that first wrote them.
 ## The refusal and hold matrix (D.3)
 
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that
-raises it and what it leaves unchanged. A stop is catalogue-wide and terminal; a hold is per-run and
-permanent; nothing in the package clears either. A stop takes precedence over holds.
+raises it and what it leaves unchanged; the refusals of an admin verb are in the status table of "The
+admin interface". A stop is catalogue-wide and terminal; a hold is per-run and permanent; nothing in
+the package clears either. A stop takes precedence over holds. The row numbers are those of D.3.
 
 The tests of rows 11 to 38 name their evidence as delivered (`ralphd.testing.distfake.arrivals`: by
 link and number, or by correlation id, as text or binary, and how many times it arrived) before they
@@ -1434,6 +1437,36 @@ Nothing is created or sent.
 | 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
+| none | a second worker start on one state directory | `worker_locked` |
+
+### Launcher refusals
+
+A refused start serves nothing. A refused request changes no state.
+
+| Situation | Refusal |
+|---|---|
+| a second launcher of one run root | `launcher_locked` |
+| a start over a launcher generation record that cannot be read | `generation_unreadable` |
+| a request that is not one of the launcher's wire | `bad_request` |
+| a run id that is not one directory name, or starts with a dot | `bad_run` |
+| an id whose record or effect records name another run or epoch | `assignment_mismatch` |
+| no readable run-root marker | `marker_missing` |
+| the launcher's disk fails | `io_error` |
+| the worker's run root or marker differs from the launcher's | `launcher_mismatch` |
+
+### Wire refusals
+
+Nothing of a refused message is applied.
+
+| Situation | Refusal |
+|---|---|
+| a `hello` of a protocol version this build cannot drive | `unsupported_version` |
+| a frame of type `log` or `service` | `reserved_frame_type` |
+| a frame of any other undefined type | `unknown_frame_type` |
+| a frame type sent by the side that does not send it | `wrong_sender` |
+| a binary message; the transport is aborted | `binary_frame` |
+| a worker's `controller_url` that is not `ws://` or `wss://` | `bad_url` |
+| a TLS context for `ws://`, or one that does not verify chain and hostname | `unverified_tls` |
 
 ### Hello refusals
 
@@ -1441,7 +1474,7 @@ Nothing is applied or superseded, and the live link is kept.
 
 | Row | Situation | Refusal |
 |---|---|---|
-| 33 | a registered name with another identity | `identity_mismatch` |
+| 33 | a registered name with another identity, also at a low attempt | `identity_mismatch` |
 | 33 | an unregistered name | `node_unknown`, in the disconnect history alone |
 | 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
 
@@ -1457,6 +1490,12 @@ Each ends the hello's link before any welcome.
 | 14 | a command binding, an orphan entry's or a logged `binding_refusal`'s included, unknown or different; a `result` frame naming one stops the catalogue too | `unknown_binding` |
 | 15 | another catalogue id | `catalogue_mismatch` |
 
+### The stop standing
+
+| Row | While the stop stands | Outcome |
+|---|---|---|
+| 16 | every `hello`, and every mutating admin verb (after a controller restart too) | the hello is refused and the verb answers 503, both `stopped`; a numbered frame on a link that outlived the stop is disposed `refused`, so no event is committed or acknowledged; the reading verbs answer |
+
 ### Reports with no authority
 
 Nothing of the report is applied and no run changes. The link ends, and the node takes no work until a
@@ -1469,24 +1508,58 @@ later hello is accepted.
 
 ### Holds a worker's report raises
 
-Each leaves the run without a verdict or a further position, and other runs proceed.
+Each holds its own run: it gains no assignment, acceptance, tuple, verdict or position, and other runs
+proceed.
 
 | Row | Evidence | Hold cause |
 |---|---|---|
+| 17 | a lock-only entry for a run the catalogue does not know; a later `submit` of it is refused `held` | `unknown_run` |
+| 18 | another installation's entry, event, tuple or result for a known run, or another installation's or run's holder of its lock; no stop | `conflicting_copy` |
+| 19 | an unrelated holder that keeps a run's lock, classified as step 7 of "The manifest transition" says | `unknown_run`, `conflicting_copy`, `unexplained_lock`, `execution_mismatch` or `holder_record_missing` |
 | 20 | an event at a committed position with other content, one above a pending or settled final, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
 | 21 | a second, different tuple; a tuple below the committed position or the highest buffered seq | `completion_conflict`, with `completion_unproven` when the launcher contradicts it |
-| 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause | `completion_unproven`; nothing settles |
+| 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause; nothing settles | `completion_unproven` |
+| 23 | an accepted assignment's record gone, or a known, identical orphan command entry | `holder_record_missing` |
 | 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
 | 25 | a previous epoch's record reading `live`, or a worker refusing a resumed assignment whose predecessor it cannot show over | `stale_epoch_live` |
+| 26 | a launcher state that is `ambiguous` or unreadable; nothing is launched again and no verdict commits | `launch_ambiguous` |
+| 27 | a never-started launcher state for a `live` record, or any other combination the compatibility table does not list | `execution_mismatch` |
 | 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
+| 29 | a torn or unreadable command-log entry; the id stays unanswered (`pending`) | `command_unproven` |
+| 30 | a logged result that differs from the committed one | `command_conflict` |
+
+### What a hold forbids
+
+| Row | Held run | Outcome |
+|---|---|---|
+| 31 | restarts, disconnects and later manifests, whatever they no longer show | the hold stays |
+| 31 | `submit`, `resume`, `command` and `abort` with a new id | refused 409 `held` |
+| 31 | dispatch and resend, acceptance, events, completion, verdict, forwarding a bound command and taking its answer | nothing of them commits or is sent; another run in the same state goes on |
+
+### Stale, historical and mixed frames
+
+| Row | Evidence | Outcome |
+|---|---|---|
+| 32 | a superseded link's frame, an older attempt's hello, an exact duplicate, or an equal tuple, event or result of a settled epoch, also after a resume | nothing changes; an unequal one of a settled epoch is its cause's hold |
+| 32 | an older epoch's execution frame | it executes nothing and the history is unchanged: a `command` gets its durable negative answer, and an `assignment` or `resend` ends the link |
+| 36 | a frame that fits two classes of "Frame classification" | the earlier class decides |
+| 37 | one manifest with ordinary entries, a hold cause and a stop cause, in either order | the stop alone |
+| 37 | one manifest with hold causes and ordinary entries, two tuples or two results of one assignment, or `pending` and `finished` for one, in either order | every hold; nothing ordinary for a held run, the others apply; a manifest that contradicts itself holds its run |
+| 37 | an orphan command entry of an assignment the catalogue lacks, or a failed scan whose header names another catalogue | the stop |
+| 38 | a restarted worker's `pending` record while its run is held, the catalogue is stopped, its node is withdrawn or it has not yet reconciled | nothing starts without fresh authority |
 
 ### Resume refusals
 
-| Row | Request | Refusal |
-|---|---|---|
-| 35 | `resume` of a run with no verdict, after a long outage and a controller restart | `not_settled`; nothing is created and the run goes on when its worker returns |
+A refused `resume` creates nothing.
 
-The other resume refusals are under "Dispatch and launch resends".
+| Row | Situation | Refusal |
+|---|---|---|
+| 35 | no verdict, after a long outage and a controller restart; the run goes on when its worker returns | `not_settled` |
+| none | a `succeeded` verdict | `succeeded` |
+| none | the pinned node has no welcomed link | `node_absent` |
+| none | the run is held | `held` |
+| none | the stop stands | `stopped` |
+| none | the run is another job's | `run_owned` |
 
 ## Known limits (F.3)
 
