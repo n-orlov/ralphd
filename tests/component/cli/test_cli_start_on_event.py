@@ -139,7 +139,7 @@ class Desk:
         return self.registry / "runs" / run_id
 
     def cdir(self, run_id: str = "my-run") -> Path:
-        return self.registry / "config" / run_id
+        return self.registry / "configs" / run_id
 
     def launches(self, run_id: str = "my-run") -> list[dict]:
         return self.store.run_file(self.run(run_id))["launches"]
