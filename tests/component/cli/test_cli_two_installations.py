@@ -471,6 +471,7 @@ def test_doctor_looks_for_strays_under_the_installations_own_prefix_only(moved, 
 
     assert "stray beta.run containers" in res.stdout
     assert f"{stray.id[:12]}  beta.run=gone-run" in res.stdout
+    assert "list them with: docker ps -a --filter label=beta.run" in res.stdout
     assert moved.ctl.of("ps") == [["ps", "-aq", "--filter", "label=beta.run"]]
     assert "alpha.run=" not in res.stdout and "ralphd.run=" not in res.stdout
 

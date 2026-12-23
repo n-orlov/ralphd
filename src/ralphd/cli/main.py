@@ -10784,11 +10784,14 @@ def cmd_doctor(args):
             report += (f"\n    {c['source']}: "
                        f"{_creds_skipped_line(c['name'], c['directory'])}")
     if strays:
-        key = siblings_mod.label_key("run", label_prefix())
+        prefix = label_prefix()
+        key = siblings_mod.label_key("run", prefix)
         report += f"\n! stray {key} containers (no matching run dir):"
         for s in strays:
             report += f"\n    {s['id'][:12]}  {key}={s['runId']}"
         report += "\n  clean up with: docker rm -f <id>"
+        if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
+            report += f"\n  list them with: docker ps -a --filter label={key}"
     if unknown_prefixes:
         report += "\n! runs whose label prefix is not known:"
         for u in unknown_prefixes:
