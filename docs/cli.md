@@ -96,6 +96,20 @@ before they change anything, also when the container is gone, and name the
 record to write and its content. A `namespace.json` that cannot be read or
 holds an invalid prefix refuses the same way under any setting.
 
+<a id="recorded-prefix"></a>**The commands that look at a run** use its
+recorded prefix too: `runs`, `logs`, `watch`, `status` with its sibling count,
+`doctor`, `repair`, and the looks for a live engine of `suggestions apply` and
+`budget --spend`. `doctor` looks for stray containers under the installation's
+own prefix only. For a run whose prefix is not known, these commands name the
+missing record, where it belongs and what to write there (on stderr; `doctor`
+in its report, under `unknownPrefixRuns` in `--json`; `repair` among its
+issues), and ask docker nothing about that run. `status` then reports no
+`liveSiblings` and no dangling container, `budget` asks the run's engine
+instead of recording offline, `suggestions apply` does not count the run as
+live, and `repair --set-state` and `--env` exit `5`, since the run may be live.
+Automatic resume (`doctor --fix`) replaces a container, so it takes such a run
+up when `ralphd-<run-id>` exists, has exited and passes the owner check.
+
 <a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
 `all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in
 `<registry>/config.yaml` (edited by hand, like `label_prefix`), else `caller`,
@@ -541,8 +555,8 @@ you should know):
   both `ralphd.run=<run>` and `ralphd.role=sibling` once the run reaches a
   terminal state (`succeeded`, `failed`, `aborted`, `exhausted`),
   when the job has docker access, emitting `siblings.reaped` with the count and
-  any per-container error. `ralphctl doctor` lists stray labeled containers whose run no
-  longer exists.
+  any per-container error. `ralphctl doctor` lists stray labeled containers, under the
+  installation's own prefix, whose run no longer exists.
 - **Never clean up by the run label alone** — and the agent is told so in
   every prompt. From inside
   the job, `docker rm -f $(docker ps -aq --filter
@@ -3279,7 +3293,10 @@ unrecognized `state`/task `status` values, a `schemaVersion` newer than
 this build knows, duplicate task ids) -- it never guesses at a fix on its
 own; that's what the (separate, guarded) `--set-state`/`--env` flags are
 for. It removes no container, and refuses (exit `5`) a run whose container
-name another installation holds (the [owner check](#owner-check)).
+name another installation holds (the [owner check](#owner-check)). Of a run
+whose [label prefix](#recorded-prefix) is not known it does not check the
+container: the diagnosis lists the missing record, and `--set-state` and
+`--env` exit `5`.
 
 It also checks the **dangling-container condition** (task 021): a run whose
 `status.json` records a non-terminal state (`starting`/`running`) while no
@@ -4602,7 +4619,8 @@ of them, exit code `0`/`1` accordingly):
 Two dangling-container checks, in both directions — always **non-fatal**
 (report-only; never affect `ok`/the exit code):
 
-- `strayContainers` — containers labeled `ralphd.run=<id>` with no matching
+- `strayContainers` — containers labeled `<prefix>.run=<id>`, under the
+  installation's own [label prefix](#installations-and-the-label-prefix), with no matching
   run dir at all (leftovers from `--allow-docker` jobs that were never
   reaped, or a manually deleted run dir).
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`

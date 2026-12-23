@@ -545,3 +545,91 @@ def test_deleting_one_run_leaves_the_others_alone(make_hub):
     assert reap_listing("hub-b") in hub.recorded()
     assert not any("hub-a" in a or "hub-c" in a
                    for argv in hub.recorded() for a in argv)
+
+
+# --------------------------------------------------------------------------
+# F: two installations on one daemon -- the hub deletes its own run only
+# --------------------------------------------------------------------------
+OTHER = "hub-twin"
+
+
+def _installation(hub_fake, registry, prefix: str, run_id: str, *, state: str = "succeeded"):
+    """A finished run as `start` of an installation with `prefix` leaves it, with its job
+    container and one sibling."""
+    _seed(registry, run_id, state=state)
+    cdir = registry / "configs" / run_id
+    write_run_namespace(cdir, prefix, None)
+    write_docker_reap(cdir, "caller", "start")
+    job = add_job_container(hub_fake, registry, run_id, prefix=prefix)
+    sibling = hub_fake.add_container(f"{prefix}-{run_id}-sibling-{registry.name}",
+                                     labels={f"{prefix}.run": run_id, f"{prefix}.role": "sibling"})
+    return job, sibling
+
+
+def _files(registry) -> dict:
+    return {str(p.relative_to(registry)): p.read_bytes() for p in registry.rglob("*") if p.is_file()}
+
+
+def _held(containers) -> list:
+    return [(c.id, c.name, c.state, dict(c.labels), list(c.binds)) for c in containers]
+
+
+@pytest.mark.parametrize("mine, theirs", [("alpha", "ralphd"), ("ralphd", "alpha"), ("alpha", "beta")])
+def test_delete_leaves_another_installations_run_of_the_same_id_alone(make_hub, monkeypatch, tmp_path,
+                                                                      mine, theirs):
+    hub = make_hub()
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", mine)
+    other = tmp_path / "other-registry"
+    my_containers = _installation(hub.fake, hub.registry, mine, OTHER)
+    their_containers = _installation(hub.fake, other, theirs, OTHER, state="running")
+    held, files = _held(their_containers), _files(other)
+
+    code, body = hub.delete(OTHER)
+
+    assert code == 200, body
+    assert hub.fake.containers == list(their_containers)
+    assert not any(c in hub.fake.containers for c in my_containers)
+    assert _held(their_containers) == held and _files(other) == files
+    assert not hub.run_dir(OTHER).exists()
+
+
+# the same prefix is the one case whose prefixes do not differ, so it has no "job container gone"
+@pytest.mark.parametrize("case, other_state", [
+    (case, state) for case in ("same-prefix", "prefix-unset", "record-deleted", "id-of-the-other")
+    for state in ("running", "exited", "gone") if (case, state) != ("same-prefix", "gone")])
+def test_delete_with_one_thing_missing_leaves_the_other_installation_alone(make_hub, monkeypatch, tmp_path,
+                                                                          case, other_state):
+    mine, theirs = {"same-prefix": ("same", "same"), "prefix-unset": ("alpha", "ralphd"),
+                    "record-deleted": ("alpha", "ralphd"), "id-of-the-other": ("alpha", "beta")}[case]
+    hub = make_hub()
+    if case != "prefix-unset":
+        monkeypatch.setenv("RALPHD_LABEL_PREFIX", mine)
+    else:
+        monkeypatch.delenv("RALPHD_LABEL_PREFIX", raising=False)
+    other = tmp_path / "other-registry"
+    if case != "id-of-the-other":
+        # this installation's run, whose own job container is gone: the name is free for a confusion
+        job, _ = _installation(hub.fake, hub.registry, mine, OTHER)
+        hub.fake.containers.remove(job)
+        if case == "same-prefix":
+            hub.fake.containers.clear()
+    their_job, their_sibling = _installation(hub.fake, other, theirs, OTHER)
+    kept = [their_job] if case == "same-prefix" else [their_job, their_sibling]
+    if other_state == "exited":
+        their_job.state = "exited"
+    if other_state == "gone":
+        hub.fake.containers.remove(their_job)
+        kept.remove(their_job)
+    if case == "record-deleted":
+        (hub.config_dir(OTHER) / "namespace.json").unlink()
+    held, files = _held(kept), _files(other)
+
+    code, body = hub.delete(OTHER)
+
+    # the run is this registry's own except in the last case; a lost record or a container under
+    # the run's name that another installation holds refuses
+    expected = {"same-prefix": 409, "prefix-unset": 200, "record-deleted": 409, "id-of-the-other": 404}
+    assert code == expected[case], body
+    assert all(c in hub.fake.containers for c in kept)
+    assert _held(kept) == held and _files(other) == files
+    assert hub.run_dir(OTHER).exists() == (case in ("same-prefix", "record-deleted"))

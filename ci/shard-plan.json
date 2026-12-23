@@ -247,6 +247,7 @@
     "tests/component/cli/test_cli_creds.py": 1.39,
     "tests/component/cli/test_cli_creds_crud.py": 17.17,
     "tests/component/cli/test_cli_dead_end.py": 14.77,
+    "tests/component/cli/test_cli_defaults.py": 1.2,
     "tests/component/cli/test_cli_docker.py": 15.64,
     "tests/component/cli/test_cli_docker_access_replay.py": 55.21,
     "tests/component/cli/test_cli_docker_default.py": 1.5,
@@ -276,6 +277,7 @@
     "tests/component/cli/test_cli_prd_brief.py": 7.89,
     "tests/component/cli/test_cli_prompts_crud.py": 34.22,
     "tests/component/cli/test_cli_provider_wire.py": 8.52,
+    "tests/component/cli/test_cli_removal_order.py": 3.0,
     "tests/component/cli/test_cli_repair.py": 29.64,
     "tests/component/cli/test_cli_resume.py": 27.35,
     "tests/component/cli/test_cli_resume_callbacks.py": 41.64,
@@ -302,6 +304,7 @@
     "tests/component/cli/test_cli_steer_list.py": 9.03,
     "tests/component/cli/test_cli_suggestions_guards.py": 11.02,
     "tests/component/cli/test_cli_suggestions_subset.py": 3.98,
+    "tests/component/cli/test_cli_two_installations.py": 4.5,
     "tests/component/cli/test_cli_watch_resumed_run.py": 13.18,
     "tests/component/cli/test_cli_workspace.py": 18.22,
     "tests/component/cli/test_cost_render_surfaces.py": 2.06,
@@ -839,8 +842,7 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/cli/test_cli_removal_order.py": 3.0
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2176,9 +2178,10 @@
     {
      "id": "component-02",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 236.4,
      "modules": [
       "tests/component/cli/test_cli_artifacts.py",
+      "tests/component/cli/test_cli_defaults.py",
       "tests/component/cli/test_cli_on_event.py",
       "tests/component/cli/test_tasks_stale_cli.py",
       "tests/component/docs/test_test_layout_guard.py",
@@ -2197,9 +2200,10 @@
     {
      "id": "component-03",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 239.7,
      "modules": [
       "tests/component/cli/test_cli_auto_resume.py",
+      "tests/component/cli/test_cli_two_installations.py",
       "tests/component/distributed/test_l2_scenario.py",
       "tests/component/engine/test_fault_class_meta.py",
       "tests/component/engine/test_reflect_tombstone_cleared.py",

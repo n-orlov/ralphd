@@ -798,7 +798,8 @@ def label_prefix() -> str:
 
 
 def job_container_name(run_id: str) -> str:
-    """The job container's docker name under this installation's prefix.
+    """The job container's docker name under this installation's prefix, for a
+    launch. A later command on the run asks `run_container_name`.
 
     Also the value exported as RALPHD_SELF_CONTAINER_ID: the real 64-hex id
     is not known until `docker run` has already returned, and docker accepts
@@ -1152,6 +1153,30 @@ def _unknown_prefix_refusal(run_id: str, namespace: RunNamespace) -> str:
     return (f"the label prefix of run {run_id} is not known: {why}. Write "
             f"{config_root(run_id) / NAMESPACE_FILE} with "
             f'{{"labelPrefix": "{prefix}", "containerId": null}} and try again')
+
+
+def run_container_name(run_id: str) -> str | None:
+    """The job container's docker name under the run's recorded prefix (F.4),
+    whatever the setting is by now. None when the prefix is not known (F.2):
+    a command that only reads then asks docker nothing about the run."""
+    prefix = _run_namespace(run_id).prefix
+    return None if prefix is None else siblings_mod.container_name(run_id, prefix)
+
+
+def _prefix_problem(run_id: str) -> str | None:
+    """F.2: that the run's record is missing (or unusable) and where it
+    belongs, for a command that only reads; None when the prefix is known."""
+    if not run_root(run_id).is_dir():
+        return None
+    namespace = _run_namespace(run_id)
+    return (None if namespace.prefix
+            else _unknown_prefix_refusal(run_id, namespace))
+
+
+def _say_prefix_problem(run_id: str) -> None:
+    problem = _prefix_problem(run_id)
+    if problem:
+        print(f"ralphctl: {problem}", file=sys.stderr)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3671,7 +3696,7 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                 time.sleep(1 + attempt * 0.5)
             elif attempt + 1 < short_attempts:
                 time.sleep(0.3)
-            elif (meta.get("container")
+            elif (meta.get("container") and run_container_name(run_id)
                   and _container_liveness(meta["container"]) == CONTAINER_RUNNING):
                 time.sleep(1 + (attempt + 1 - short_attempts) * 0.5)
             else:
@@ -4803,6 +4828,8 @@ def cmd_runs(args):
     # same sequence, so a script and a reader never disagree about "first".
     rows = sort_run_rows(rows, getattr(args, "sort", None),
                          bool(getattr(args, "reverse", False)))
+    for row in rows:
+        _say_prefix_problem(row["runId"])
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
@@ -5351,7 +5378,7 @@ def _startup_status(run_id: str) -> dict:
         status["state"] = "startup_failed"
         if recorded is None and liveness == CONTAINER_EXITED:
             exit_code, tail = _dead_container_facts(
-                job_container_name(run_id), _STARTUP_LOG_LINES,
+                run_container_name(run_id), _STARTUP_LOG_LINES,
                 scrub=_startup_log_scrubber(run_id))
             recorded = {
                 "exitCode": exit_code,
@@ -5603,6 +5630,7 @@ def _status_callbacks_line(said: dict) -> str:
 
 
 def cmd_status(args):
+    _say_prefix_problem(args.run_id)
     live = True
     try:
         status = api(args.run_id, "GET", "/status")
@@ -5796,12 +5824,13 @@ def cmd_status(args):
     # v0.38 E.2 (#319 item 3): a run that is not running should have no
     # containers left. Ask docker only then (a running run's own siblings are
     # expected), and say so on the status itself: the count of RUNNING
-    # `<prefix>.run=<run>` containers, `null` while the run is still going or
-    # docker could not answer.
+    # `<prefix>.run=<run>` containers under the run's prefix, `null` while the
+    # run is still going, docker could not answer or the prefix is not known.
+    prefix = _run_namespace(args.run_id).prefix
     status["liveSiblings"] = (
         siblings_mod.live_container_count(
-            args.run_id, lambda argv: sh([DOCKER, *argv]), label_prefix())
-        if status.get("state") in _SIBLING_WARNING_STATES else None)
+            args.run_id, lambda argv: sh([DOCKER, *argv]), prefix)
+        if prefix and status.get("state") in _SIBLING_WARNING_STATES else None)
 
     # Duration fields (PRD steering 051): a single `durationSeconds` covers
     # both "elapsed so far" (state still running, no endedAt yet) and "total
@@ -5964,7 +5993,7 @@ def cmd_status(args):
     if status.get("liveSiblings"):
         lines.append(
             f"warning:   {status['liveSiblings']} container(s) labelled "
-            f"{siblings_mod.label_key('run', label_prefix())}={args.run_id} "
+            f"{siblings_mod.label_key('run', prefix)}={args.run_id} "
             "still running although the run is "
             f"{state_display}; `ralphctl stop {args.run_id}` removes them")
     # Task 010 (#79, PRD requirement O): the resolved hat -> model mapping
@@ -6493,6 +6522,7 @@ def _print_log_snapshot(args, tail: int, tty: bool, following: bool) -> None:
 def cmd_logs(args):
     tty = sys.stdout.isatty()
     _require_run(args.run_id)
+    _say_prefix_problem(args.run_id)
     # `--tail` has no default: bare `logs <id>` (no --follow) falls back to
     # tail 50; bare `-f`/`--follow` with no explicit count follows the
     # unbounded log from now on (no fixed snapshot size).
@@ -7034,6 +7064,7 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
 
 
 def cmd_watch(args):
+    _say_prefix_problem(args.run_id)
     _follow_events(args, args.run_id)
 
 
@@ -8712,8 +8743,13 @@ def cmd_budget(args):
                "--approaches, --timeout, --iteration-timeout, --cure-passes "
                "--rate-limit-wait, --input-timeout, --spend or "
                "--spend-approach")
-    if (spend_specs is not None and list(body) == ["spendCaps"]
-            and _container_running(job_container_name(args.run_id)) is not True):
+    offline = False
+    if spend_specs is not None and list(body) == ["spendCaps"]:
+        # a run whose prefix is not known may have a live engine: ask it
+        _say_prefix_problem(args.run_id)
+        name = run_container_name(args.run_id)
+        offline = name is not None and _container_running(name) is not True
+    if offline:
         # No live engine to tell: the caps are recorded in job.yaml, which is
         # what the next `resume` reads (an exhausted run has no container).
         res = {"spendCaps": caps_after, "previousSpendCaps": caps_before}
@@ -8879,8 +8915,13 @@ def container_state(run_id: str) -> str:
 
     Asked through `_container_liveness` in its strict reading, so `rm`, the
     hub's delete endpoint and `status` share one inspect path and one
-    meaning of "absent"."""
-    return _container_liveness(job_container_name(run_id), strict=True)
+    meaning of "absent".
+
+    A run whose prefix is not known is not asked about: unknown."""
+    name = run_container_name(run_id)
+    if name is None:
+        return CONTAINER_LIVENESS_UNKNOWN
+    return _container_liveness(name, strict=True)
 
 
 def container_record_exists(run_id: str) -> bool:
@@ -9330,15 +9371,23 @@ def cmd_repair(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
-    job = inspect_job_container(run_id)
-    if job.exists and job.refusal:
-        # another installation holds the name
-        die(5, job.refusal)
-    if job.running:
-        die(5, f"container {job.name} is running -- repair refuses to touch a "
-               f"live run; `abort` or `stop` it first")
-
     set_state = getattr(args, "set_state", None)
+    env_updates = getattr(args, "env", None)
+    unknown_prefix = _prefix_problem(run_id)
+    if unknown_prefix:
+        # docker is not asked about such a run, so whether it is live is not
+        # known and nothing of it is changed
+        if set_state is not None or env_updates:
+            die(5, unknown_prefix)
+    else:
+        job = inspect_job_container(run_id)
+        if job.exists and job.refusal:
+            # another installation holds the name
+            die(5, job.refusal)
+        if job.running:
+            die(5, f"container {job.name} is running -- repair refuses to touch "
+                   "a live run; `abort` or `stop` it first")
+
     # the zombie condition, computed once for both the --set-state reason
     # and diagnosis (doctor's check, one implementation).
     dangling = _dangling_run_entry(run_id)
@@ -9385,7 +9434,6 @@ def cmd_repair(args):
         out(args, result, human)
         sys.exit(0)
 
-    env_updates = getattr(args, "env", None)
     if env_updates:
         cdir = config_root(run_id)
         pairs = _read_extra_env_wiring(cdir)
@@ -9419,6 +9467,8 @@ def cmd_repair(args):
     checked = ["status.json", "tasks.json", "host.json", "container"]
     issues = (_diagnose_status_json(rdir) + _diagnose_tasks_json(rdir)
               + _diagnose_host_json(rdir) + _diagnose_dangling_container(run_id))
+    if unknown_prefix:
+        issues.append(f"container: not checked -- {unknown_prefix}")
     _append_run_event(rdir, "repair", action="diagnose", checked=checked,
                       issueCount=len(issues), issues=issues)
     result = {"runId": run_id, "checked": checked, "issues": issues,
@@ -9737,7 +9787,11 @@ def _suggestions_midflight(root: Path, source_hash: str) -> list[dict]:
         reasons = _suggestions_tree_ties(d, root, source_hash)
         if not reasons:
             continue
-        if _container_liveness(job_container_name(d.name)) != CONTAINER_RUNNING:
+        name = run_container_name(d.name)
+        if name is None:
+            _say_prefix_problem(d.name)
+            continue
+        if _container_liveness(name) != CONTAINER_RUNNING:
             continue
         live.append({"runId": d.name, "state": status.get("state"),
                      "reasons": reasons})
@@ -10193,7 +10247,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
             waiting.append({"runId": run_id, "attempts": state["attempts"],
                             "nextAttemptAt": _auto_resume_next_attempt_at(state)})
             continue
-        if _dangling_run_entry(run_id) is None:
+        if _dangling_run_entry(run_id, adopt=True) is None:
             # no longer a zombie: it finished on its own, or a container is
             # running for it again (a slow `resume`, an operator who got there
             # first). THE condition, re-asked -- never a second
@@ -10657,7 +10711,9 @@ def cmd_doctor(args):
     creds_skipped = _doctor_creds_skipped(reg)
 
     strays = _stray_sibling_containers()
-    dangling = _dangling_registry_entries()
+    # --fix replaces containers, so it may look for a run without a record (F.2)
+    dangling = _dangling_registry_entries(adopt=getattr(args, "fix", False))
+    unknown_prefixes = _unknown_prefix_runs(reg)
     image_verdict["sourceRoot"] = str(src_root) if src_root else None
     # Task 038: *where* those inputs came from -- a checkout, this install's own
     # package data (a wheel/pipx install), or nowhere. Reported as a field, and
@@ -10728,10 +10784,15 @@ def cmd_doctor(args):
             report += (f"\n    {c['source']}: "
                        f"{_creds_skipped_line(c['name'], c['directory'])}")
     if strays:
-        report += "\n! stray ralphd.run containers (no matching run dir):"
+        key = siblings_mod.label_key("run", label_prefix())
+        report += f"\n! stray {key} containers (no matching run dir):"
         for s in strays:
-            report += f"\n    {s['id'][:12]}  ralphd.run={s['runId']}"
+            report += f"\n    {s['id'][:12]}  {key}={s['runId']}"
         report += "\n  clean up with: docker rm -f <id>"
+    if unknown_prefixes:
+        report += "\n! runs whose label prefix is not known:"
+        for u in unknown_prefixes:
+            report += f"\n    {u['problem']}"
     if dangling:
         report += "\n! registry entries recorded running with no live container:"
         for d in dangling:
@@ -10813,6 +10874,8 @@ def cmd_doctor(args):
                "operatorSkill": operator_skill,
                "runSecretsMountTarget": str(petitions.DEFAULT_RUN_SECRETS_DIR),
                "unconfiguredNotifierRuns": unconfigured_notifier_runs,
+               **({"unknownPrefixRuns": unknown_prefixes}
+                  if unknown_prefixes else {}),
                "autoResume": auto_resume}, report)
     sys.exit(0 if ok else 1)
 
@@ -10862,14 +10925,16 @@ def _registry_schema_issues(reg: Path) -> list[str]:
 
 
 def _stray_sibling_containers() -> list[dict]:
-    """Containers labeled ralphd.run=<id> whose run id has no registry dir."""
-    res = sh([DOCKER, "ps", "-aq", "--filter", "label=ralphd.run"])
+    """Containers labeled <prefix>.run=<id>, this installation's prefix, whose
+    run id has no registry dir."""
+    key = siblings_mod.label_key("run", label_prefix())
+    res = sh([DOCKER, "ps", "-aq", "--filter", f"label={key}"])
     if res.returncode != 0 or not res.stdout.strip():
         return []
     strays = []
     for cid in res.stdout.split():
         insp = sh([DOCKER, "inspect", "--format",
-                   '{{index .Config.Labels "ralphd.run"}}', cid])
+                   f'{{{{index .Config.Labels "{key}"}}}}', cid])
         if insp.returncode != 0:
             continue
         rid = insp.stdout.strip()
@@ -10878,7 +10943,17 @@ def _stray_sibling_containers() -> list[dict]:
     return strays
 
 
-def _dangling_run_entry(run_id: str) -> dict | None:
+def _unknown_prefix_runs(reg: Path) -> list[dict]:
+    """Every run of the registry whose label prefix is not known (F.2)."""
+    runs_dir = reg / "runs"
+    if not runs_dir.is_dir():
+        return []
+    found = ({"runId": d.name, "problem": _prefix_problem(d.name)}
+             for d in sorted(runs_dir.iterdir()))
+    return [entry for entry in found if entry["problem"]]
+
+
+def _dangling_run_entry(run_id: str, *, adopt: bool = False) -> dict | None:
     """THE dangling-container condition, in its single-run form: a run dir
     whose status.json records a non-terminal state while **no container is
     running** for it -- either none exists at all (crashed/removed outside
@@ -10907,11 +10982,20 @@ def _dangling_run_entry(run_id: str) -> dict | None:
     engine keeps drawing the operator's attention on every surface instead
     of silently reading as healthy; what changed is only that each surface
     now words it as undecided rather than as a vanished container, and
-    status's `containerGone` (the narrower field) stays False for it."""
+    status's `containerGone` (the narrower field) stays False for it.
+
+    A run whose label prefix is not known (F.2) is not asked about. `adopt` is
+    for automatic resume, which replaces the container: it matches such a run
+    when its container `ralphd-<run-id>` exists, has exited and passes F.3."""
     status = _read_json(run_root(run_id) / "status.json", {})
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
-    name = job_container_name(run_id)
+    name = run_container_name(run_id)
+    if name is None:
+        job = inspect_job_container(run_id) if adopt else None
+        if job is None or not job.adopt or job.running:
+            return None
+        return {"runId": run_id, "container": job.name, "liveness": job.state}
     # E.2: the strict reading -- only Docker's own missing-container answer
     # makes this ABSENT (and `status`'s `containerGone` true); a refusing or
     # unreachable daemon is UNKNOWN, worded as undecided on every surface.
@@ -10920,14 +11004,14 @@ def _dangling_run_entry(run_id: str) -> dict | None:
         return None
     return {"runId": run_id, "container": name, "liveness": liveness}
 
-def _dangling_registry_entries() -> list[dict]:
+def _dangling_registry_entries(*, adopt: bool = False) -> list[dict]:
     """Every run in the registry matching `_dangling_run_entry`."""
     runs_dir = registry() / "runs"
     if not runs_dir.is_dir():
         return []
     dangling = []
     for d in sorted(runs_dir.iterdir()):
-        entry = _dangling_run_entry(d.name)
+        entry = _dangling_run_entry(d.name, adopt=adopt)
         if entry is not None:
             dangling.append(entry)
     return dangling

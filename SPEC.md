@@ -376,8 +376,19 @@ docker run -d --name ralphd-<run-id> --init \
   prefix) goes ahead only if `ralphd-<run-id>` exists and passes, which then
   writes its record; otherwise the refusal names the record and its content.
   An id the registry does not hold is looked for under the installation's
-  prefix, and `stop` of one with no container exits `3`. `repair` refuses only
-  a present container that fails, or a running one.
+  prefix, and `stop` of one with no container exits `3`. `repair` refuses a
+  present container that fails, or a running one.
+- **Looking at a run** (`run_container_name`). `status` (its dangling check,
+  startup report and `liveSiblings`), `doctor`, `repair`, the follower of
+  `watch`, `_suggestions_midflight` and `budget`'s look for a live engine ask
+  docker under the run's recorded prefix; `runs` and `logs` ask it nothing.
+  For a run whose prefix is not known, each of these names the record, where it
+  belongs and its content, and asks docker nothing about the run: `repair
+  --set-state` and `--env` exit `5`, `budget` asks the engine, the midflight
+  look does not count the run. Only `doctor --fix`, which replaces a
+  container, looks for `ralphd-<run-id>` (`_dangling_run_entry(adopt=True)`)
+  and resumes a run whose one has exited and passes the owner check.
+  `doctor`'s stray search lists the installation's own `<prefix>.run` label.
 - **The reap's check and the order of a removal.** `list_candidates`
   (`siblings.py`) reads each container's id, `<prefix>.role` and
   `<prefix>.reap` in one `docker ps` of the run label. Before `stop`, `rm` or
@@ -873,8 +884,8 @@ recorded prefix, once the job container passed the owner check of §3.2), becaus
 "take this run down" genuinely includes the job container. It leaves containers
 labelled `<prefix>.reap=no`, and removes nothing when another one with the role `job`
 fails the same check (§3.2). For `stop` it is best-effort once that check has passed; for
-`rm` and the hub's delete a reap that fails part way keeps the run. `ralphctl doctor` reports stray labelled containers whose run id
-has no registry directory, report-only. Reaping is containers only: labelled *images*
+`rm` and the hub's delete a reap that fails part way keeps the run. `ralphctl doctor` reports stray containers, labelled under the installation's
+prefix, whose run id has no registry directory, report-only. Reaping is containers only: labelled *images*
 and *volumes* survive `stop`/`rm` deliberately, and anything the job left unlabelled
 and detached outlives it — the daemon has no parentage notion to fall back on.
 
