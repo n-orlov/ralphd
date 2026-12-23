@@ -586,7 +586,8 @@ After each step the driver delivers, steps engines and polls launchers one trans
 nothing is left to do, going on by itself to a timer due within a second, and asks J1 to J8 after every
 transition. It asks J7 after each of the controller's commits too: one delivery can release several
 frames, and the events one of them commits before the next holds the run are not committed under the
-hold. The seed of a schedule is the first 8 bytes, big-endian, of the SHA-256 of `<base>:<index>`;
+hold. An unrelated holder's take and release are on the tap as every other process's are, and after every
+transition the run locks the tap has held must be those the kernel has held. The seed of a schedule is the first 8 bytes, big-endian, of the SHA-256 of `<base>:<index>`;
 the same seed gives the same ids, transitions and catalogue. A failed schedule prints its base seed, its
 index, the steps run and the command that replays it.
 

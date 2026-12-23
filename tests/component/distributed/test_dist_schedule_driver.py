@@ -21,6 +21,7 @@ from ralphd.dist.controller import start as controller_start
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher import launcher
+from ralphd.dist.lock import LockState, read_lock, try_lock
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
@@ -193,7 +194,15 @@ def _detached(one: Driver) -> None:
     assert "launch_ambiguous" in holds(one)["run-1"], holds(one)
 
 
+def _released(one: Driver) -> None:
+    told = [(record["event"], record["run"]) for record in one.tap.records if record["actor"] == "holder:node-a"]
+    assert told == [("lock_acquire", "run-1"), ("lock_release", "run-1")]
+    succeeded(one)
+
+
 def _locked(one: Driver) -> None:
+    assert records(one, "lock_acquire", actor="holder:node-a", run="run-1")
+    assert not records(one, "lock_release", actor="holder:node-a")
     assert records(one, "spawn") == [] and outcomes(one) == {}
     assert "launch_ambiguous" in holds(one)["run-1"], holds(one)
 
@@ -278,7 +287,7 @@ SCHEDULES: dict[str, tuple[list[Step], Callable[[Driver], None]]] = {
     "detach_engine": ([SUBMIT, step("detach_engine", "run-1"), step("advance", 6), *RELINK], _detached),
     "take_lock": ([step("take_lock", "run-1", "node-a"), SUBMIT, *RELINK], _locked),
     "release_lock": (
-        [step("take_lock", "run-1", "node-a"), step("release_lock", "run-1", "node-a"), SUBMIT, FINISH], succeeded,
+        [step("take_lock", "run-1", "node-a"), step("release_lock", "run-1", "node-a"), SUBMIT, FINISH], _released,
     ),
     "truncate_source": (
         # the worker's next look finds the source shorter than what it has read
@@ -406,6 +415,57 @@ async def test_an_event_applied_before_the_frame_that_holds_its_run_is_not_gaine
     ])
     assert holds(driver) == {"run-2": ("history_unavailable",)}
     assert (1, False) in after and after[-1] == (1, True)
+
+
+# ---- the locks J5 is told of --------------------------------------------------------------------------
+
+
+def never_started_written(one: Driver, run: str) -> list[str]:
+    """What the oracles say of a launcher that writes a never-started state of the run now."""
+    run_dir = str(one.nodes["node-a"].run_root / run)
+    one.tap.write(
+        "launcher_disposition", "launcher:node-a", verb="write", assignment="a-planted", run=run,
+        run_dir=run_dir, command=None, ok=True, state="refused", effect=None,
+    )
+    return one.look()
+
+
+async def test_j5_sees_an_unrelated_lock_holder_until_it_releases(driver) -> None:
+    run_dir = driver.nodes["node-a"].run_root / "run-1"
+    await driver.run([step("take_lock", "run-1", "node-a")])
+    assert read_lock(run_dir) is LockState.HELD
+    (found,) = never_started_written(driver, "run-1")
+    assert found.startswith("J5: ") and "wrote refused" in found and "holder:node-a held the run lock" in found
+    assert never_started_written(driver, "run-2") == []  # another run's lock is free
+    await driver.run([step("release_lock", "run-1", "node-a")])
+    assert read_lock(run_dir) is LockState.FREE
+    assert never_started_written(driver, "run-1") == []
+
+
+async def test_j5_sees_the_lock_a_detached_engine_left_held_until_that_process_dies(driver) -> None:
+    run_dir = driver.nodes["node-a"].run_root / "run-1"
+    await driver.run([SUBMIT, step("detach_engine", "run-1")])
+    assert read_lock(run_dir) is LockState.HELD
+    (found,) = never_started_written(driver, "run-1")
+    assert found.startswith("J5: ") and f"{driver.engines[0].assignment} held the run lock" in found
+    await driver.run([step("kill_engine", "run-1")])
+    assert read_lock(run_dir) is LockState.FREE
+    assert never_started_written(driver, "run-1") == []
+
+
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_lock_the_tap_does_not_tell_of_as_it_is_fails_the_schedule(driver, taken) -> None:
+    """After every transition the locks the tap has held are those the kernel has held."""
+    node = driver.nodes["node-a"]
+    held = try_lock(node.run_root / "run-1")
+    if not taken:  # told of, and not there
+        driver.tap.write("lock_acquire", "holder:node-a", run="run-1", run_dir=str(node.run_root / "run-1"))
+        held.release()
+    try:
+        with pytest.raises(AssertionError, match=f"has the lock of .*run-1 {'free' if taken else 'held'}, and it is not"):
+            await driver.run([step("advance", 1)])
+    finally:
+        held.release()
 
 
 # ---- seeds -------------------------------------------------------------------------------------------

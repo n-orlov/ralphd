@@ -17,7 +17,7 @@ then executes `schedule.Step`s on them.
 After each step the driver settles: it delivers, steps engines and polls launchers, one **transition**
 at a time and in that order, until nothing is left to do. After every transition it looks at what is
 durable and asks the oracles J1 to J8; `OracleFailed` names what they found. J7 is asked after each of
-the controller's commits too.
+the controller's commits too. The locks the tap tells of are compared with the kernel's as well.
 
 `patch` replaces what makes a run of the real parts differ from another: ``uuid.uuid4`` draws from
 the seed, a signal to an engine's stand-in ends its engine at once, and the worker's dial and
@@ -41,7 +41,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosedError
 
-from ralphd.dist.lock import RunLock, try_lock
+from ralphd.dist.lock import LockState, RunLock, read_lock
 from ralphd.dist.protocol import codec, engine_records, frames, transport
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import schedule as scheduling
@@ -269,6 +269,21 @@ class Driver:
         problems, self._found = [*self._found, *self.look()], []
         if problems:
             raise OracleFailed(f"after transition {self.transitions}: " + "; ".join(problems))
+        self._check_locks()
+
+    def _check_locks(self) -> None:
+        """Fail where the tap, all that J5 knows a lock by, tells another holder than the kernel does."""
+        told = {where for where, _ in self.causes.held}
+        for node in self.nodes.values():
+            for run in _names(node.run_root):
+                if run.startswith("."):
+                    continue  # the launcher's own, and the marker
+                run_dir = os.path.normpath(node.run_root / run)
+                if (read_lock(run_dir) is LockState.HELD) != (run_dir in told):
+                    raise AssertionError(
+                        f"after transition {self.transitions}: the tap has the lock of {run_dir}"
+                        f" {'held' if run_dir in told else 'free'}, and it is not"
+                    )
 
     def look(self) -> list[str]:
         """What the oracles find in what is durable now."""
@@ -756,7 +771,8 @@ class Driver:
     async def _step_take_lock(self, run: str, node: str) -> bool:
         if (run, node) in self.foreign:
             return False
-        held = try_lock(self.nodes[node].run_root / run)
+        # tapped as every other process's lock is: J5 reads who holds one from the tap alone
+        held = self.tap.filesystem(f"holder:{node}").lock(str(self.nodes[node].run_root / run))
         if held is None:
             return False
         self.foreign[run, node] = held
@@ -1079,6 +1095,7 @@ class _Engine:
             record_kill(
                 self.engine.run_dir, assignment=self.assignment, epoch=self.epoch, clock=self.engine.clock
             )
+            self.engine._lock.release()  # the process left behind had it, as the engine's own in the tap
         else:
             self.process.communicate()
             self.status = -number
