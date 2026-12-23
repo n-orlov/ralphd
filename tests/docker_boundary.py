@@ -54,6 +54,13 @@ def add_job_container(fake: "FakeDocker", registry: Path, run_id: str, *, state:
         binds=[f"{registry}/runs/{run_id}:/run/ralphd"])
 
 
+def reap_listing(run_id: str, prefix: str = "ralphd") -> list[str]:
+    """The listing of a host-side reap by label: it filters on the run label alone and prints each
+    container's id and its role and reap labels."""
+    return ["ps", "-a", "--no-trunc", "--filter", f"label={prefix}.run={run_id}", "--format",
+            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.role"}}}}\t{{{{.Label "{prefix}.reap"}}}}']
+
+
 class DockerLaunched(AssertionError):
     """A test below e2e tried to start the docker client itself."""
 

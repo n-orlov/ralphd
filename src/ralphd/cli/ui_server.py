@@ -2800,6 +2800,10 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
         return 409, {"error": (DELETE_REFUSED_CONTAINER_UNKNOWN
                                if job.unanswered else job.refusal),
                      "runId": run_id, "state": status.get("state")}
+    refusal = cli.check_reap(run_id, job)
+    if refusal:
+        return 409, {"error": refusal, "runId": run_id,
+                     "state": status.get("state")}
     try:
         cli.remove_run_state(run_id, job=job,
                              reason=DELETE_TERMINATION_REASON)

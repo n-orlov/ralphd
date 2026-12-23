@@ -139,6 +139,26 @@ changes nothing. No container means there is nothing to check; if docker cannot
 answer, nothing is removed. `repair` removes no container, and refuses (exit
 `5`) a run whose container name another installation holds.
 
+`start` removes no container whose name it clashes with. When the port it chose
+is taken and it retries, it removes only the container the failed attempt
+created, by the id docker wrote to that attempt's own, fresh container id file;
+without an id it removes nothing.
+
+<a id="reap-check"></a>**The reap by label.** `stop`, `rm` and the hub's delete
+also remove every container that carries `<prefix>.run=<run-id>`. Those labelled
+`<prefix>.reap=no` are left out. Each remaining one with the role `job` must pass
+the owner check too, or the whole command refuses (exit `5`, `409` from the hub)
+before it calls the engine, writes or removes anything. It refuses in the same
+way when docker cannot list the run's containers.
+
+<a id="removal-order"></a>**The order of a removal** (`rm`, `rm --force`, the
+hub's delete): the checks above; the job container's teardown, or the reap alone
+when there is no job container; the run directory and the config directory; the
+run callbacks last. A teardown or reap that fails part way (a container docker
+would not remove, a listing it refused) ends the command there with exit `5`
+(`500` from the hub): what was removed stays removed, and the run directory, the
+config directory and the callbacks stay. Run it again once docker is in order.
+
 What this changes for a user who sets nothing:
 
 - After a state directory was moved to another path, containers from before
@@ -147,7 +167,11 @@ What this changes for a user who sets nothing:
 - `stop` with an id the registry does not hold and no container exits `3`
   ("run not found") and no longer reaps by label.
 - `stop` and `resume` no longer go on when docker cannot answer the
-  inspection.
+  inspection, nor `stop` when docker cannot list the run's containers.
+- `rm` and the hub's delete keep the run when a container of it cannot be
+  removed, a sibling included.
+- A container that already carried a label named `<prefix>.reap` with the value
+  `no` is no longer reaped by `stop`, `rm` or the hub's delete.
 - A run of this version whose `namespace.json` was lost is refused as above
   unless its own container `ralphd-<run-id>` still exists.
 
@@ -3051,11 +3075,12 @@ container; neither removes anything.
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
-persisted config dir, and reap any containers still labeled `ralphd.run=<run-id>`.
+persisted config dir, and [reap the containers](#reap-check) still labeled `ralphd.run=<run-id>`.
 Asks confirmation unless `--yes`. A job container under the run's name must
 pass the [owner check](#owner-check) first (exit `5`, nothing removed).
 
-The run directory is deleted first. Only once it is gone does `rm` remove the run's
+It goes in the [order of a removal](#removal-order): the containers go before any
+directory, and only once the run directory is gone does `rm` remove the run's
 [callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
 what they had not delivered is lost. The hub's delete does the same. A refused `rm`, or a run
 directory that could not be removed, keeps them, and `stop`, `abort`, `pause` and `repair`

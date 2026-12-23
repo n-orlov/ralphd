@@ -839,7 +839,8 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/cli/test_cli_removal_order.py": 3.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2150,10 +2151,11 @@
     {
      "id": "component-01",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 238.2,
      "modules": [
       "tests/component/cli/test_callbacks_process.py",
       "tests/component/cli/test_cli_exited_container_dangling.py",
+      "tests/component/cli/test_cli_removal_order.py",
       "tests/component/docs/test_collection_timeout_guard.py",
       "tests/component/docs/test_mutation_selection.py",
       "tests/component/docs/test_ratchet_area_guards.py",

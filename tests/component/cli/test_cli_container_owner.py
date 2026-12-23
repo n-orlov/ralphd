@@ -15,7 +15,7 @@ import yaml
 
 from ralphd.cli import main as cli
 from ralphd.engine.state import write_docker_reap, write_run_namespace
-from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed, job_container_id
+from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed, job_container_id, reap_listing
 from tests.hub_inprocess import seed_run
 
 RUN = "r1"
@@ -266,7 +266,8 @@ def test_the_run_is_reaped_under_its_own_prefix_not_the_installations(ctl):
 
     assert res.returncode == 0, res.stderr
     assert [c.id for c in ctl.fake.containers] == [theirs.id]
-    assert [a for a in ctl.recorded() if a[:1] == ["ps"]] == [["ps", "-aq", "--filter", f"label=worker.run={RUN}"]]
+    # one listing for the check, one for the reap
+    assert [a for a in ctl.recorded() if a[:1] == ["ps"]] == [reap_listing(RUN, "worker")] * 2
 
 
 # ---------------------------------------------------------------- an id the registry does not hold

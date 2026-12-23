@@ -378,6 +378,22 @@ docker run -d --name ralphd-<run-id> --init \
   An id the registry does not hold is looked for under the installation's
   prefix, and `stop` of one with no container exits `3`. `repair` refuses only
   a present container that fails, or a running one.
+- **The reap's check and the order of a removal.** `list_candidates`
+  (`siblings.py`) reads each container's id, `<prefix>.role` and
+  `<prefix>.reap` in one `docker ps` of the run label. Before `stop`, `rm` or
+  the hub's delete calls the engine, writes or removes anything, `check_reap`
+  runs that listing, leaves out `reap=no`, and holds every other container with
+  the role `job` to the owner check; a failure, a failed inspection or a failed
+  listing exits `5` (`409`). The reap repeats the check on any `job` container
+  it finds and leaves one that fails. `remove_run_state`, the one removal
+  sequence, then goes: teardown (or the reap alone), run directory, config
+  directory, run callbacks. A job container or sibling docker would not remove,
+  or a refused listing, raises `RunRemovalError` before any directory is
+  touched (exit `5`, `500` from the hub); docker's missing-container answer
+  counts as removed. The engine's own reap (role `sibling`) does not read
+  `<prefix>.reap`. A taken-port retry removes only the id in the failed
+  attempt's own `--cidfile`, and `start` removes no container whose name it
+  clashes with.
 - **Environment wiring** injected by the CLI: `RALPHD_RUN_DIR`, `RALPHD_CONFIG_DIR`,
   `RALPHD_WORKSPACE_DIR` (baked into the image), `RALPHD_WORKSPACES`,
   `RALPHD_SELF_CONTAINER_ID`, `RALPHD_API_TOKEN`, `RALPHD_PORT`/`RALPHD_BIND` for
@@ -852,8 +868,10 @@ model. In-container cleanup is optional anyway: **reaping is `ralphctl`'s job.**
 Host-side, the filter is the opposite by design. `_reap_siblings()` — used by
 `ralphctl stop` and `ralphctl rm` — matches the **run label alone** (under the run's
 recorded prefix, once the job container passed the owner check of §3.2), because there
-"take this run down" genuinely includes the job container. It is best-effort and never
-fails the command. `ralphctl doctor` reports stray labelled containers whose run id
+"take this run down" genuinely includes the job container. It leaves containers
+labelled `<prefix>.reap=no`, and removes one with the role `job` only if it passes
+the same check (§3.2). For `stop` it is best-effort once that check has passed; for
+`rm` and the hub's delete a reap that fails part way keeps the run. `ralphctl doctor` reports stray labelled containers whose run id
 has no registry directory, report-only. Reaping is containers only: labelled *images*
 and *volumes* survive `stop`/`rm` deliberately, and anything the job left unlabelled
 and detached outlives it — the daemon has no parentage notion to fall back on.

@@ -196,6 +196,42 @@ def list_containers(run_id: str, runner: Runner, *, sibling_only: bool,
     return str(res.stdout).split()
 
 
+@dataclass(frozen=True)
+class Candidate:
+    """A container a reap by label found: its role label, and whether
+    `<prefix>.reap=no` keeps it."""
+    id: str
+    role: str = ""
+    kept: bool = False
+
+
+def list_candidates(run_id: str, runner: Runner,
+                    prefix: str = DEFAULT_LABEL_PREFIX
+                    ) -> tuple[list[Candidate], str | None]:
+    """Every container with the run's label, and why docker could not list
+    them (then the list is empty). The one listing reads the role and
+    `<prefix>.reap` too, so there is no second answer that could be missing."""
+    template = "\t".join(["{{.ID}}", *(
+        f'{{{{.Label "{label_key(name, prefix)}"}}}}'
+        for name in ("role", "reap"))])
+    try:
+        res = runner(["ps", "-a", "--no-trunc",
+                      *run_filter_args(run_id, sibling_only=False,
+                                       prefix=prefix),
+                      "--format", template])
+    except Exception as exc:  # a fake or odd runner: still best effort
+        return [], f"{type(exc).__name__}: {exc}"
+    if res.returncode != 0:
+        return [], (str(res.stderr).strip()
+                    or f"docker ps exited {res.returncode}")
+    found = []
+    for line in str(res.stdout).splitlines():
+        cid, role, reap = [*line.split("\t"), "", ""][:3]
+        if cid.strip():
+            found.append(Candidate(cid.strip(), role, reap == "no"))
+    return found, None
+
+
 @dataclass
 class ReapResult:
     """Outcome of one reap: how many containers were removed, and a
@@ -214,27 +250,43 @@ class ReapResult:
 
 def reap_siblings(run_id: str, runner: Runner, *,
                   sibling_only: bool = False,
-                  prefix: str = DEFAULT_LABEL_PREFIX) -> ReapResult:
+                  prefix: str = DEFAULT_LABEL_PREFIX,
+                  job_problem: Callable[[str], str | None] | None = None
+                  ) -> ReapResult:
     """Best-effort removal of a run's containers; never raises.
 
     `sibling_only=False` (the host's `stop`/`rm`) filters on the run label
-    alone; `sibling_only=True` (the engine) also requires
-    `ralphd.role=sibling`, so the job container survives.
+    alone and leaves containers labelled `<prefix>.reap=no`. One with the role
+    `job` goes only if `job_problem(id)` returns None; otherwise what it
+    returns is the container's error. `sibling_only=True` (the engine) also
+    requires `ralphd.role=sibling`, so the job container survives.
     """
     result = ReapResult()
-    try:
-        res = runner(["ps", "-aq",
-                      *run_filter_args(run_id, sibling_only=sibling_only,
-                                       prefix=prefix)])
-    except Exception as exc:  # a fake or odd runner: still best effort
-        result.listing_error = f"{type(exc).__name__}: {exc}"
-        return result
-    if res.returncode != 0:
-        result.listing_error = (str(res.stderr).strip()
-                                or f"docker ps exited {res.returncode}")
-        return result
-    for cid in str(res.stdout).split():
+    if sibling_only:
         try:
+            res = runner(["ps", "-aq",
+                          *run_filter_args(run_id, sibling_only=True,
+                                           prefix=prefix)])
+        except Exception as exc:  # a fake or odd runner: still best effort
+            result.listing_error = f"{type(exc).__name__}: {exc}"
+            return result
+        if res.returncode != 0:
+            result.listing_error = (str(res.stderr).strip()
+                                    or f"docker ps exited {res.returncode}")
+            return result
+        found = [Candidate(cid, SIBLING_ROLE) for cid in str(res.stdout).split()]
+    else:
+        found, result.listing_error = list_candidates(run_id, runner, prefix)
+    for candidate in found:
+        cid = candidate.id
+        if candidate.kept:
+            continue
+        try:
+            if candidate.role == JOB_ROLE and job_problem is not None:
+                problem = job_problem(cid)
+                if problem:
+                    result.errors[cid] = problem
+                    continue
             rm = runner(["rm", "-f", cid])
         except Exception as exc:
             result.errors[cid] = f"{type(exc).__name__}: {exc}"

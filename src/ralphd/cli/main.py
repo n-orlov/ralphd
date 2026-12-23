@@ -474,7 +474,15 @@ PORT_TAKEN_MARKERS = ("port is already allocated", "address already in use")
 PORT_PUBLISH_ATTEMPTS = 5
 
 
-def docker_run_publishing(cmd: list[str], name: str, port: int,
+def _cidfile_id(cidfile: Path) -> str | None:
+    """The container id the docker client wrote to `--cidfile`, if it did."""
+    try:
+        return cidfile.read_text().strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def docker_run_publishing(cmd: list[str], port: int,
                           api_bind: str, explicit_port: bool
                           ) -> tuple[subprocess.CompletedProcess, int]:
     """Run `docker run` and return `(result, port actually published)`.
@@ -483,7 +491,9 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
     a sibling container on the same host can take that address's port
     between the probe and the publish. When the engine port was chosen by
     ralphctl (not `--port`), a refusal that names the port as taken is
-    retried on a fresh port; the half-created container is removed first.
+    retried on a fresh port. The half-created container is removed first, by
+    the id in the failed attempt's own `--cidfile`; without one nothing is
+    removed, since whatever holds the name by now is not known to be ours.
     An explicit `--port` is never replaced.
     """
     res = sh(cmd)
@@ -493,9 +503,13 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
            and attempt < PORT_PUBLISH_ATTEMPTS
            and published in cmd
            and any(m in (res.stderr or "").lower() for m in PORT_TAKEN_MARKERS)):
-        sh([DOCKER, "rm", "-f", name])
-        if "--cidfile" in cmd:  # docker refuses one that is there
-            Path(cmd[cmd.index("--cidfile") + 1]).unlink(missing_ok=True)
+        if "--cidfile" in cmd:
+            cidfile = Path(cmd[cmd.index("--cidfile") + 1])
+            failed = _cidfile_id(cidfile)
+            if failed:
+                sh([DOCKER, "rm", "-f", failed])
+            # the next attempt writes its own; docker refuses one that is there
+            cidfile.unlink(missing_ok=True)
         port = free_port()
         cmd = [f"{api_bind}:{port}:7777" if a == published else a for a in cmd]
         published = f"{api_bind}:{port}:7777"
@@ -504,7 +518,7 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
     return res, port
 
 
-def _run_job_container(cmd: list[str], name: str, port: int, api_bind: str,
+def _run_job_container(cmd: list[str], port: int, api_bind: str,
                        explicit_port: bool
                        ) -> tuple[subprocess.CompletedProcess, int, str | None]:
     """`docker_run_publishing` of a job container, with the container id the
@@ -514,11 +528,8 @@ def _run_job_container(cmd: list[str], name: str, port: int, api_bind: str,
         cidfile = Path(tmp) / "cid"
         res, port = docker_run_publishing(
             [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
-            name, port, api_bind, explicit_port)
-        try:
-            cid = cidfile.read_text().strip() or None
-        except (OSError, UnicodeDecodeError):
-            cid = None
+            port, api_bind, explicit_port)
+        cid = _cidfile_id(cidfile)
     return res, port, cid
 
 
@@ -797,7 +808,7 @@ def job_container_name(run_id: str) -> str:
     return siblings_mod.container_name(run_id, label_prefix())
 
 
-def _reap_siblings(run_id: str, prefix: str) -> None:
+def _reap_siblings(run_id: str, prefix: str) -> str | None:
     """Best-effort removal of containers labeled <prefix>.run=<run_id>, the
     run's own prefix.
 
@@ -809,11 +820,67 @@ def _reap_siblings(run_id: str, prefix: str) -> None:
     --filter label=ralphd.role=sibling, since the same query run from there
     would destroy the container it is running in (task 035, #7).
 
+    Containers labelled <prefix>.reap=no are left, and one with the role
+    `job` goes only if it passes F.3's check.
+
     The logic lives in `ralphd.siblings`, which the engine imports too (it
-    reaps with `sibling_only=True` when its run ends). Never fails the caller.
+    reaps with `sibling_only=True` when its run ends). Never raises; returns
+    what it could not do, or None.
     """
-    siblings_mod.reap_siblings(run_id, lambda argv: sh([DOCKER, *argv]),
-                               sibling_only=False, prefix=prefix)
+    result = siblings_mod.reap_siblings(
+        run_id, lambda argv: sh([DOCKER, *argv]), sibling_only=False,
+        prefix=prefix,
+        job_problem=lambda cid: _job_role_problem(run_id, prefix, cid))
+    if result.listing_error:
+        return f"cannot list the run's containers: {result.listing_error}"
+    left = [f"could not remove container {cid[:12]}: {message}"
+            for cid, message in result.errors.items()
+            if not _is_missing_container_answer(message, cid)]
+    return "; ".join(left) or None
+
+
+def _job_role_problem(run_id: str, prefix: str, cid: str) -> str | None:
+    """F.3 for one container with the role `job` that a reap by label found:
+    why it may not be removed, or None when it passes the check or is gone."""
+    res = sh([DOCKER, "inspect", "--type", "container", cid])
+    found = (siblings_mod.parse_inspection(res.stdout)
+             if res.returncode == 0 else None)
+    if found is None:
+        if res.returncode != 0 and _is_missing_container_answer(res.stderr, cid):
+            return None
+        return (f"cannot tell whose container {cid[:12]} with the role job is "
+                "(docker did not answer) — nothing is removed or changed; fix "
+                "docker access and retry")
+    problem = siblings_mod.owner_problem(
+        found, run_id, str(run_root(run_id)), prefix,
+        _run_namespace(run_id).container_id)
+    if problem is None:
+        return None
+    return (f"container {cid[:12]} has the role job and the label of run "
+            f"{run_id}, but is not the container of that run in this "
+            f"installation: {problem} — nothing is removed or changed. If it "
+            f"is this run's, remove it by hand: docker rm -f {cid[:12]}")
+
+
+def check_reap(run_id: str, job: JobContainer) -> str | None:
+    """F.3, before a reap by label: why the command may not go ahead, or None.
+    Containers labelled <prefix>.reap=no are left out; every other one with
+    the role `job` must pass the owner check."""
+    found, error = siblings_mod.list_candidates(
+        run_id, lambda argv: sh([DOCKER, *argv]), job.prefix)
+    if error:
+        return (f"cannot list the containers of run {run_id} ({error}) — "
+                "nothing is removed or changed; fix docker access and retry")
+    for candidate in found:
+        if (candidate.kept or candidate.role != siblings_mod.JOB_ROLE
+                or candidate.id == job.id):  # inspected already
+            continue
+        problem = _job_role_problem(run_id, job.prefix, candidate.id)
+        if problem:
+            return problem
+    return None
+
+
 
 
 def _resolve_pi_apikeys(models_json: Path) -> None:
@@ -3332,8 +3399,8 @@ def cmd_start(args):
             die(1, "the callback cannot be stored: "
                    f"{getattr(exc, 'strerror', None) or exc}")
     with launches:
-        res, port, cid = _run_job_container(cmd, job_container_name(run_id), port,
-                                            args.api_bind, bool(args.port))
+        res, port, cid = _run_job_container(cmd, port, args.api_bind,
+                                            bool(args.port))
         if res.returncode != 0:
             shutil.rmtree(rdir, ignore_errors=True)
             shutil.rmtree(cdir, ignore_errors=True)
@@ -4495,7 +4562,7 @@ def _resume_container(args, launches) -> str:
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
     launches.add(record_offset)
-    res, port, cid = _run_job_container(cmd, name, port, args.api_bind,
+    res, port, cid = _run_job_container(cmd, port, args.api_bind,
                                         bool(args.port))
     if res.returncode != 0:
         launches.take_back()
@@ -8706,7 +8773,7 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
 
 
 def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
-                        stop_on_failed_removal: bool = False) -> bool:
+                        stop_on_failed_removal: bool = False) -> str | None:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
 
@@ -8719,10 +8786,10 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     `running`, which is exactly the shape of a crashed run, and without the
     marker `doctor --fix` would restart it.
 
-    Returns whether the job container is gone (E.2). `stop` ignores it, as it
-    always did; the removal sequence passes `stop_on_failed_removal` so that
-    a container docker would not remove ends the sequence before anything
-    else is touched.
+    Returns what could not be removed, or None. `stop` ignores it, as it
+    always did; the removal sequence keeps the run's state then, and passes
+    `stop_on_failed_removal` so that a job container docker would not remove
+    ends the sequence before the reap (E.2, F.3).
     """
     try:
         api(run_id, "POST", "/shutdown")
@@ -8734,13 +8801,14 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
         removal = sh([DOCKER, "rm", "-f", job.id])
         removed = (removal.returncode == 0
                    or _is_missing_container_answer(removal.stderr, job.id))
-    if not removed and stop_on_failed_removal:
+    problem = None if removed else f"could not remove container {job.name}"
+    if problem and stop_on_failed_removal:
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
-        return False
-    _reap_siblings(run_id, job.prefix)
+        return problem
+    left = _reap_siblings(run_id, job.prefix)
     _record_operator_termination(run_id, "stop", reason)
-    return removed
+    return problem or left
 
 
 def cmd_stop(args):
@@ -8767,6 +8835,9 @@ def cmd_stop(args):
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         if not args.force:
             die(5, "job still running — use `abort` first or `stop --force`")
+    refusal = check_reap(args.run_id, job)
+    if refusal:
+        die(5, refusal)
     record_adopted_container(args.run_id, job)
     if (state not in TERMINAL_STATES
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
@@ -8803,7 +8874,7 @@ def container_record_exists(run_id: str) -> bool:
 
 
 class RunRemovalError(RuntimeError):
-    """The run was not deleted: its job container could not be removed."""
+    """The run was not deleted: a container could not be removed."""
 
 
 def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
@@ -8816,15 +8887,17 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     job config dir.
 
     Deliberately gate-free: whether this run MAY be deleted is the caller's
-    question (F.3's check included: `job` is the inspection that passed it),
-    and the two callers ask it differently on purpose -- `rm`
+    question (F.3's checks included: `job` is the inspection that passed one,
+    `check_reap` the other), and the two callers ask it differently on purpose -- `rm`
     accepts a zombie dir whose container is already gone, the hub insists on
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
 
-    E.2: a job container docker would not remove raises `RunRemovalError`
-    before any directory is touched -- a run whose container is still there
-    keeps its state.
+    F.3's order: the teardown or the reap, the run and config directories,
+    the run callbacks last. A teardown or reap that fails part way (a job
+    container or a sibling docker would not remove, a listing it refused)
+    raises `RunRemovalError` before any directory is touched: what was removed
+    stays removed, the run's state and callbacks stay.
 
     PRD C.2: the run's callback registrations and run file go once the run dir
     is gone. Deletion is one-way: callbacks that cannot be removed then are
@@ -8835,14 +8908,13 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
         # _teardown_container.
-        if not _teardown_container(run_id, reason, job,
-                                   stop_on_failed_removal=True):
-            raise RunRemovalError(
-                f"could not remove container {job.name} "
-                f"— {run_id} was not deleted")
+        problem = _teardown_container(run_id, reason, job,
+                                      stop_on_failed_removal=True)
     else:
         # No container record: nothing to stop, but siblings can outlive it.
-        _reap_siblings(run_id, job.prefix)
+        problem = _reap_siblings(run_id, job.prefix)
+    if problem:
+        raise RunRemovalError(f"{problem} — {run_id} was not deleted")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
@@ -8989,6 +9061,9 @@ def cmd_rm(args):
         die(5, f"job container is still running (state: {state}) — wait for "
                "it to reach a terminal state, or `stop` it first (`stop --force` "
                "while it still works), then `rm --force`")
+    refusal = check_reap(run_id, job)
+    if refusal:
+        die(5, refusal)
     if not args.yes and sys.stdin.isatty():
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":

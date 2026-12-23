@@ -11,12 +11,13 @@ import fcntl
 import json
 import os
 import sys
+import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_launches
+from ralphd.cli import callbacks_launches, callbacks_process, callbacks_register
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_launches import (
     DockerWatch,
@@ -29,6 +30,7 @@ from ralphd.cli.callbacks_reader import Position, read_run, record_size
 from ralphd.cli.callbacks_store import Run, Store
 from ralphd.engine.state import record_operator_termination
 from tests.component.cli.test_cli_docker import STUB_DOCKER, ctl  # noqa: F401  (fixture)
+from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
 CONTAINER = "0123456789abcdef" * 4
 STARTED = datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC)
@@ -710,3 +712,63 @@ def test_registering_right_after_a_resume_of_an_exhausted_run_gives_no_ending(
     reading = read_run(run, Position(), launches=record["launches"])
     assert [event for event in reading.events if event.type == "run_ended"] == []
     assert not reading.latest_ended
+
+
+# -- a removal and the registration (F.3) -------------------------------------
+
+def test_a_failed_rm_keeps_the_registration_and_a_successful_one_removes_it_last(
+        tmp_path, monkeypatch, capsys):
+    # no background process is started, and the teardown's one-second wait is not slept
+    monkeypatch.setattr(callbacks_process, "start_process", lambda *a, **kw: None)
+    monkeypatch.setattr(cli_main, "time", types.SimpleNamespace(
+        **{**vars(cli_main.time), "sleep": lambda seconds: None}))
+    monkeypatch.setenv("RALPHD_CALLBACKS_DIR", str(tmp_path / "callbacks"))
+    store = Store(tmp_path / "callbacks")
+    with fake_docker_installed(monkeypatch, tmp_path) as fake:
+        ctl = InProcessCtl(tmp_path, capsys, fake)  # noqa: F811
+        ctl.keep_containers = True
+        run = Run.at(ctl.registry, "my-run")
+        directories = [ctl.registry / root / "my-run" for root in ("runs", "configs")]
+
+        def commands() -> list[str]:
+            return [r["command"] for r in store.registrations(run)]
+
+        def start(command: str) -> None:
+            res = ctl.start("my-run", "--on-event", command)
+            assert res.returncode == 0, res.stderr
+            (directories[0] / "status.json").write_text('{"state": "succeeded"}')
+
+        start("first")
+        launches = store.run_file(run)["launches"]
+        fake.add_container("sib", cid="sib", labels={"ralphd.run": "my-run"})
+        remove = fake._rm
+        monkeypatch.setattr(fake, "_rm", lambda args: ("", 1, "Error: device or resource busy")
+                            if args[-1] == "sib" else remove(args))
+
+        failed = ctl.run("rm", "my-run", "--yes", "--force")
+
+        assert failed.returncode == 5, failed.stderr
+        assert commands() == ["first"] and store.run_file(run)["launches"] == launches
+
+        monkeypatch.setattr(fake, "_rm", remove)
+        left_when_forgotten: list[tuple] = []
+        forget = callbacks_register.forget_deleted
+
+        def last(at, gone):
+            left_when_forgotten.append((
+                [d.exists() for d in directories], [c.id for c in fake.containers], commands()))
+            forget(at, gone)
+
+        monkeypatch.setattr(callbacks_register, "forget_deleted", last)
+
+        removed = ctl.run("rm", "my-run", "--yes", "--force")
+
+        assert removed.returncode == 0, removed.stderr
+        # everything else was gone by then, the registration was not
+        assert left_when_forgotten == [([False, False], [], ["first"])]
+        assert commands() == [] and not store.has_run_file(run)
+
+        start("second")
+        assert commands() == ["second"]
+        [launch] = store.run_file(run)["launches"]
+        assert launch["offset"] == 0 and launch["container"] == fake.containers[-1].id

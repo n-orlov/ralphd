@@ -22,13 +22,15 @@ hub's HTTP endpoint) lives in `tests/e2e/test_hub_delete_docker.py`.
 from __future__ import annotations
 
 import json
+import shutil
+import types
 
 import pytest
 
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
 from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES, write_docker_reap, write_run_namespace
-from tests.docker_boundary import add_job_container, job_container_id
+from tests.docker_boundary import add_job_container, job_container_id, reap_listing
 from tests.hub_inprocess import seed_run as _seed
 
 
@@ -115,11 +117,11 @@ def test_delete_stops_the_container_then_removes_everything(make_hub):
     assert body == {"removed": "hub-done", "stoppedContainer": True}
     rec = hub.recorded()
     assert ["rm", "-f", job_container_id("ralphd-hub-done")] in rec
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=hub-done"] in rec
+    assert reap_listing("hub-done") in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
     # #7 discipline unchanged: host-side reaping filters on the run id ALONE
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
     assert not hub.run_dir("hub-done").exists()
     assert not hub.config_dir("hub-done").exists()
     assert hub.run_ids() == []
@@ -356,6 +358,103 @@ def test_delete_keeps_the_run_when_the_container_cannot_be_removed(make_hub):
     assert hub.config_dir("hub-stuck").exists()
 
 
+# --------------------------------------------------------------------------
+# F.3: the order of a removal, and the reap's own check
+# --------------------------------------------------------------------------
+def _sibling(hub, run_id: str, name: str, **labels):
+    """A container of the fake daemon with this run's label (`make_hub(siblings=...)` only
+    scripts what `ps` prints, which holds no labels and cannot be removed)."""
+    return hub.fake.add_container(name, cid=name, labels={
+        "ralphd.run": run_id, **{f"ralphd.{key}": value for key, value in labels.items()}})
+
+
+def _steps(hub, monkeypatch) -> list[tuple]:
+    """Every step of a delete, in the order it was taken."""
+    steps: list[tuple] = []
+    answer, rmtree = hub.fake._answer, shutil.rmtree
+
+    def docker(argv):
+        steps.append((argv[0], argv[-1] if argv[0] in ("inspect", "rm") else None))
+        return answer(argv)
+
+    def remove(path, *args, **kwargs):
+        if str(path).startswith(str(hub.registry)):
+            steps.append(("rmtree", path.parent.name))
+        return rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(hub.fake, "_answer", docker)
+    monkeypatch.setattr(cli_main, "shutil", types.SimpleNamespace(**{**vars(shutil), "rmtree": remove}))
+    monkeypatch.setattr(cli_main, "api", lambda run, method, path, *a, **kw: steps.append(("api", path)))
+    monkeypatch.setattr(cli_main, "_forget_callbacks", lambda run: steps.append(("callbacks", run)))
+    return steps
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["job container", "no job container"])
+def test_delete_goes_check_teardown_directories_callbacks(make_hub, monkeypatch, there):
+    hub = make_hub(container=True)
+    hub.seed("hub-order", state="succeeded")
+    _sibling(hub, "hub-order", "sibO", role="sibling")
+    name = "ralphd-hub-order"
+    if not there:
+        hub.fake.containers.remove(hub.fake.named(name))
+    steps = _steps(hub, monkeypatch)
+
+    code, body = hub.delete("hub-order")
+
+    assert code == 200, body
+    teardown = [("api", "/shutdown"), ("rm", job_container_id(name))] if there else []
+    assert steps == [("inspect", name), ("ps", None), *teardown, ("ps", None), ("rm", "sibO"),
+                     ("rmtree", "runs"), ("rmtree", "configs"), ("callbacks", "hub-order")]
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["job container", "no job container"])
+def test_delete_keeps_the_run_and_its_callbacks_when_the_reap_fails_part_way(make_hub, monkeypatch, there):
+    hub = make_hub(container=True)
+    hub.seed("hub-part", state="succeeded")
+    for name in ("sib1", "sib2"):
+        _sibling(hub, "hub-part", name, role="sibling")
+    if not there:
+        hub.fake.containers.remove(hub.fake.named("ralphd-hub-part"))
+    remove = hub.fake._rm
+    monkeypatch.setattr(hub.fake, "_rm", lambda args: ("", 1, "Error: device or resource busy")
+                        if args[-1] == "sib2" else remove(args))
+    steps = _steps(hub, monkeypatch)
+
+    code, body = hub.delete("hub-part")
+
+    assert code == 500, body
+    assert "device or resource busy" in body["error"] and "was not deleted" in body["error"]
+    assert [c.id for c in hub.fake.containers] == ["sib2"]
+    assert not [s for s in steps if s[0] in ("rmtree", "callbacks")]
+    assert hub.run_dir("hub-part").exists() and hub.config_dir("hub-part").exists()
+
+
+def test_delete_refuses_a_job_role_container_that_fails_the_check(make_hub, monkeypatch):
+    hub = make_hub(container=True)
+    _, calls = _owned(hub, monkeypatch)
+    _sibling(hub, "hub-theirs", "nested", role="job")
+    held = [c.id for c in hub.fake.containers]
+
+    code, body = hub.delete("hub-theirs")
+
+    assert code == 409, body
+    assert "has the role job" in body["error"] and "nested" in body["error"]
+    assert calls == [] and [c.id for c in hub.fake.containers] == held
+    assert hub.run_dir("hub-theirs").exists() and hub.config_dir("hub-theirs").exists()
+
+
+def test_delete_leaves_a_kept_job_role_container_out(make_hub):
+    hub = make_hub(container=True)
+    hub.seed("hub-kept", state="succeeded")
+    _sibling(hub, "hub-kept", "nested", role="job", reap="no")
+    _sibling(hub, "hub-kept", "sibK", role="sibling")
+
+    code, body = hub.delete("hub-kept")
+
+    assert code == 200, body
+    assert [c.id for c in hub.fake.containers] == ["nested"]
+
+
 def test_delete_of_an_unknown_run_is_404(make_hub):
     hub = make_hub(container=True)
     code, body = hub.delete("hub-ghost")
@@ -416,6 +515,6 @@ def test_deleting_one_run_leaves_the_others_alone(make_hub):
     assert hub.run_dir("hub-a").exists()
     assert hub.config_dir("hub-c").exists()
     # the reaping filter named the deleted run only
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=hub-b"] in hub.recorded()
+    assert reap_listing("hub-b") in hub.recorded()
     assert not any("hub-a" in a or "hub-c" in a
                    for argv in hub.recorded() for a in argv)

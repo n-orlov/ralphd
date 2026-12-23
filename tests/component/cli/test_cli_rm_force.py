@@ -34,6 +34,7 @@ from tests.docker_boundary import (
     add_job_container,
     fake_docker_installed,
     job_container_id,
+    reap_listing,
 )
 
 REPO = Path(__file__).parent.parent.parent.parent
@@ -155,11 +156,11 @@ def test_rm_force_stops_the_container_then_deletes_everything(ctl):
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
     assert ["rm", "-f", job_container_id("ralphd-tst-force")] in rec
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-force"] in rec
+    assert reap_listing("tst-force") in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
     # #7 discipline unchanged: host-side reaping filters on the run id ALONE
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
     assert not ctl.run_dir("tst-force").exists()
     assert not ctl.config_dir("tst-force").exists()
     assert "removed tst-force" in res.stdout
@@ -617,9 +618,9 @@ def test_rm_reaps_labeled_siblings(ctl):
     res = ctl.run("rm", "tst-rm", "--yes")
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-rm"] in rec
+    assert reap_listing("tst-rm") in rec
     assert ["rm", "-f", "sib9"] in rec
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
     assert not ctl.run_dir("tst-rm").exists()
 
 

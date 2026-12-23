@@ -4182,9 +4182,12 @@ image builds):
   that iteration's work and transcript, and leaves the run dir non-terminal
   (observed on run `deck-phase1`, issue #7). In-container cleanup is optional
   anyway: reaping is `ralphctl`'s job.
-  `ralphctl stop` and `ralphctl rm` best-effort `docker rm -f` everything
-  matching the label (idempotent, never fails the command) — host-side, run
-  label only, deliberately: there the job container *should* go too; `ralphctl doctor`
+  `ralphctl stop`, `ralphctl rm` and the hub's delete `docker rm -f` everything
+  matching the run label — host-side, run label only, deliberately: there the
+  job container *should* go too. They leave containers labelled `ralphd.reap=no`,
+  and refuse before doing anything when one with the role `job` is not this run's
+  ([the reap by label](cli.md#reap-check)). `stop` goes on when a removal fails;
+  `rm` and the delete keep the run then. `ralphctl doctor`
   reports stray labeled containers whose run id no longer has a registry dir
   (report-only). Anything unlabeled and detached outlives the job — the daemon
   has no parentage notion between a job and its siblings. Reaping is
