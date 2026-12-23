@@ -651,8 +651,13 @@ then starts, for each inbox, the call that is due.
   one stopped.
 - While a `start` or `resume` holds a run's launch lock (§10.2), the run's endings are
   neither delivered nor counted as covered, its other events go out as usual and its
-  registrations are live. The run file is read with that lock held shared, so an ending
-  that a `resume` notes and takes back is never seen.
+  registrations are live. A look holds that lock shared from before it reads the run file
+  until it has read the record, and a `start` or `resume` waits that long. So an ending
+  that a `resume` notes and takes back is never seen, and no line that a new launch
+  writes is taken for one of the launch before.
+- A registration made while a `resume` is in `docker run` counts the ending of the launch
+  before as covered. Its first call waits until the launch lock is free, since a failed
+  `docker run` makes that launch the latest again and its ending due.
 - A registration is **idle** when the run's latest launch has ended and nothing of it waits.
 - The registrations and run file of a deleted run are removed. Bad record lines and a
   registration that cannot be read are counted in the log once.
@@ -7743,8 +7748,9 @@ before `resume` checks whether the container is running, across the port retries
 `docker run`, until the new container's id is in the run file, and never while it
 follows the run (`--no-detach`). A second `resume` waits for the lock and checks
 after it has it. While the lock is held, the process looks for no ending of that
-run, neither in docker nor in the record nor in the run file, and delivers none. If
-the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a run that
+run, neither in docker nor in the record nor in the run file, and delivers none. A
+look that has begun before is finished first: `resume` waits for it (§3.3). If the CLI
+dies, the kernel releases the lock and docker is asked (§3.3), so a run that
 was registered and never got a container is reported as `container_died`.
 
 `resume` changes the run file just before `docker run`, in one write: the new

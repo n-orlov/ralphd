@@ -3832,7 +3832,8 @@ across the port retries of `docker run`, until the new container's id is stored,
 and never while it follows the run (`--no-detach`). A second `resume` waits for
 the lock and checks after it has it. While the lock is held, the
 [callback process](#the-callback-process) looks for no ending of the run and delivers
-none; the run's other events go out as usual. Just
+none; the run's other events go out as usual, except to a callback registered
+meanwhile, whose first call waits for the lock. Just
 before `docker run`, in one write, `resume` adds the new launch, which makes idle
 registrations live again, and notes the previous launch's ending when the record
 holds none; a failed `docker run` takes both back, and an ending that was there

@@ -248,26 +248,21 @@ class Store:
         so that two who look do not see each other."""
         return _held(self._run_path(run, "lock"))
 
-    def settled_run_file(self, run: Run) -> dict[str, Any] | None:
-        """The run file, or None also while a `start` or `resume` holds the
-        launch lock, since what it wrote there may be taken back. The file is
-        read with the lock held (shared), so that no such command can begin,
-        write and end in between."""
-        path = self._run_path(run, "lock")
-        try:
-            fd = os.open(path, os.O_RDONLY)
-        except FileNotFoundError:
-            # Nobody has ever held it, unless it was made while this read. The
-            # lock file is never removed.
-            record = self.run_file(run)
-            return None if path.exists() else record
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return self.run_file(run)
-        except BlockingIOError:
-            return None
-        finally:
-            os.close(fd)
+    @contextlib.contextmanager
+    def settled_run_file(self, run: Run) -> Iterator[dict[str, Any] | None]:
+        """The run file for the block, or None when a `start` or `resume` holds
+        the launch lock, since what it wrote there may be taken back.
+
+        The lock is held (shared) for the whole block, so no such command begins
+        in it: read there what the record says of the launches. Outside it, a new
+        launch may have written to the record that the run file does not list."""
+        with FileLock(self._open_lock(self._run_path(run, "lock"))) as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                settled = True
+            except BlockingIOError:
+                settled = False
+            yield self.run_file(run) if settled else None
 
     def try_lock_process(self) -> FileLock | None:
         """The lock of the background process, or None when another holds it.

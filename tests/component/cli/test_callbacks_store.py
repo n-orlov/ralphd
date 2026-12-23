@@ -331,43 +331,51 @@ def test_a_run_is_its_resolved_state_directory_and_its_run_id(root, tmp_path):
     assert store.launch_lock_held(one) is False
 
 
-def test_a_settled_run_file_is_read_with_the_launch_lock_held(root, run, monkeypatch):
+def exclusive_lock_is_refused(store, run) -> bool:
+    with (store.root / "runs" / f"{run.key}.lock").open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("locked_before", [True, False],
+                         ids=["lock-file", "no-lock-file"])
+def test_no_launch_begins_while_a_settled_run_file_is_used(
+        root, run, monkeypatch, locked_before):
     store = Store(root)
     with store.registry() as reg:
         reg.write_run(run, {"launches": ["a"]})
-    assert store.settled_run_file(run)["launches"] == ["a"], "nobody ever held it"
+    if locked_before:
+        store.launch_lock(run).release()
+    read, refused = store.run_file, []
+
+    def read_it(which):
+        refused.append(exclusive_lock_is_refused(store, run))
+        return read(which)
+
+    monkeypatch.setattr(store, "run_file", read_it)
+    with store.settled_run_file(run) as record:
+        assert record["launches"] == ["a"]
+        assert exclusive_lock_is_refused(store, run), "nor after it was read"
+        assert store.launch_lock_held(run) is False, "another who looks is no launch"
+        with store.settled_run_file(run) as also:
+            assert also == record
+    assert refused == [True, True], "nor while it is read"
+    assert not exclusive_lock_is_refused(store, run)
+
+
+def test_a_run_file_is_not_settled_while_the_launch_lock_is_held(root, run):
+    store = Store(root)
+    with store.registry() as reg:
+        reg.write_run(run, {"launches": ["a"]})
     with store.launch_lock(run):
-        assert store.settled_run_file(run) is None
-
-    read, held = store.run_file, []
-
-    def read_it(which):
-        with (store.root / "runs" / f"{run.key}.lock").open("rb") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held.append(False)
-            except BlockingIOError:
-                held.append(True)
-        return read(which)
-
-    monkeypatch.setattr(store, "run_file", read_it)
-    assert store.settled_run_file(run)["launches"] == ["a"]
-    assert held == [True], "no resume can begin and end while it is read"
-
-
-def test_a_run_file_read_while_the_first_lock_is_made_is_not_settled(
-        root, run, monkeypatch):
-    store = Store(root)
-    with store.registry() as reg:
-        reg.write_run(run, {"launches": ["a"]})
-    read = store.run_file
-
-    def read_it(which):
-        store.launch_lock(which).release()  # a whole resume, during the read
-        return read(which)
-
-    monkeypatch.setattr(store, "run_file", read_it)
-    assert store.settled_run_file(run) is None
+        with store.settled_run_file(run) as record:
+            assert record is None
+        assert store.launch_lock_held(run) is True, "the look took nothing away"
+    with store.settled_run_file(run) as record:
+        assert record["launches"] == ["a"]
 
 
 # -- the locks ----------------------------------------------------------------

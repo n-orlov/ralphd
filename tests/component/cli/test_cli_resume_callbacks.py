@@ -7,6 +7,7 @@ is started there with a registration, and its container then marked exited.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import shlex
 import signal
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.cli import callbacks_schedule
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_schedule import standing
 from tests.component.cli.test_cli_start_on_event import Desk, desk  # noqa: F401
@@ -328,6 +330,59 @@ def test_a_slow_resume_is_reported_as_no_death(desk, hook, state, reason):
     assert "ending" not in desk.launches()[-1], "the new container runs"
 
 
+def lock_is_free(desk: Desk) -> bool:
+    """Whether a `resume` would get the run's launch lock now."""
+    path = desk.store.root / "runs" / f"{desk.run().key}.lock"
+    if not path.exists():
+        return True
+    with path.open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("locked_before", [True, False],
+                         ids=["lock-file", "no-lock-file"])
+def test_a_resume_between_the_run_file_and_the_record_mixes_no_endings(
+        desk, monkeypatch, locked_before):
+    """The new launch ends at once. A look that knew the old launches and read
+    the new record would tell that ending under the old launch's id."""
+    begun(desk)
+    if not locked_before:  # as for a run registered by `on-event`
+        (desk.store.root / "runs" / f"{desk.run().key}.lock").unlink()
+    line = json.dumps({"id": 3, "ts": "2026-01-02T03:04:05Z", "type": "state",
+                       "state": "succeeded"})
+    desk.hook("on-run", f"echo {shlex.quote(line)} >> "
+                        f"{shlex.quote(str(desk.rdir() / 'events.jsonl'))}")
+    results, looks = [], []
+    read = callbacks_schedule.read_run
+
+    def read_after_a_resume(*args, **kwargs):
+        # the scheduler has the run file and has not opened the record yet
+        looks.append(args)
+        if len(looks) == 1 and lock_is_free(desk):  # `resume` looks too
+            results.append(resume(desk))
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(callbacks_schedule, "read_run", read_after_a_resume)
+        desk.deliver()
+    assert looks
+    if not results:  # it had to wait for the look
+        results.append(resume(desk))
+    desk.deliver()
+    desk.deliver()
+
+    assert [result.returncode for result in results] == [0]
+    assert len(desk.launches()) == 2
+    told = [(event["type"], event["reason"]) for event in called(desk)]
+    assert told == [("run_ended", "container_died"), ("run_ended", "succeeded")]
+    assert len({event["id"] for event in called(desk)}) == 2
+    assert idle(desk)
+
+
 def test_an_ending_that_a_slow_resume_takes_back_is_not_told(desk):
     begun(desk)
     before = desk.store.run_file(desk.run())
@@ -377,3 +432,29 @@ def test_registering_during_a_resume_returns_and_follows_what_became_of_it(desk,
     else:  # the ending of the launch before is not in force any more
         assert desk.deliver("second") == []
         assert desk.deliver() == [("run_ended", "container_died")]
+
+
+def test_a_call_during_a_failing_resume_does_not_cover_the_death_it_takes_back(desk):
+    """Registered on a parked run while `resume` is in `docker run`: the park is
+    due at once, and the launch before is the latest again when that fails. Another
+    run has the same command, so that a call does go out and is saved meanwhile."""
+    assert desk.start(desk.noting("second"), run_id="other").returncode == 0
+    desk.append("spend.warning", run_id="other")
+    begun(desk)
+    desk.append("input.parked", kind="secret")
+    held = desk.hold("on-run")
+    desk.hook("on-run", (desk.dir / "on-run").read_text() + "exit 125")
+    with desk.store.try_lock_process():
+        resuming = desk.spawn("resume", "my-run")
+        desk.marked(held)
+        assert desk.cli("on-event", "my-run", "--exec",
+                        desk.noting("second")).returncode == 0
+        for _look in range(2):  # the second one after the call was saved
+            assert desk.deliver("second") == [("budget_near", "spend")]
+        desk.release()
+        resuming.communicate(timeout=wait_bound())
+    assert resuming.returncode == 1
+
+    assert desk.deliver("second")[1:] == [("input_needed", "secret")]
+    assert desk.watch() == "container_died"
+    assert desk.deliver("second")[2:] == [("run_ended", "container_died")]

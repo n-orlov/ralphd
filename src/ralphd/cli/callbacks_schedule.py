@@ -68,10 +68,12 @@ def read_registration(store: Store, registration: dict[str, Any],
     position = start if saved is None else Position.from_json(saved)
     if position.first is None and first_line is not None:
         position = replace(position, first=first_line)
-    record = store.settled_run_file(run)
-    # without a launch no ending is found, and none counts as covered
-    reading = read_run(run, position, launches=record["launches"] if record else (),
-                       start=start, now=now, first_seen=first_seen)
+    # the run file and the record are read as one: no launch begins in between
+    with store.settled_run_file(run) as record:
+        # without a launch no ending is found, and none counts as covered
+        reading = read_run(run, position,
+                           launches=record["launches"] if record else (),
+                           start=start, now=now, first_seen=first_seen)
     events = reading.events
     park = registration.get("park")
     if saved is None and park and not reading.deleted:
@@ -79,6 +81,21 @@ def read_registration(store: Store, registration: dict[str, Any],
         events = [Wakeup(park["id"], park["time"], "input_needed",
                          park["reason"]), *events]
     return events, reading
+
+
+def _start_is_open(store: Store, registration: dict[str, Any]) -> bool:
+    """Whether the endings that the start position covers may yet be one fewer.
+    A registration made while a `resume` is in `docker run` covers the ending of
+    the launch before, and a `resume` that fails takes that back. It does so in
+    `start`, which a saved position would replace, so nothing is called for the
+    registration until then. True also for one read before it was taken back."""
+    covered = Position.from_json(registration["start"]).endings
+    if covered == 0:
+        return False
+    run = Run(registration["stateDir"], registration["run"])
+    held = store.launch_lock_held(run)  # first: once free, the file is final
+    record = store.run_file(run)
+    return record is not None and covered >= len(record["launches"]) - held
 
 
 def standing(store: Store, registration: dict[str, Any], *,
@@ -186,6 +203,10 @@ class Scheduler:
                     gone.append((key, run))
                     continue
                 self._note(key, run, reading)
+                if saved.get(key) is None and _start_is_open(self.store, registration):
+                    inbox.positions[key] = (None, None)
+                    live = True
+                    continue
                 inbox.positions[key] = (saved.get(key), reading.position.to_json())
                 waiting = inbox.runs.setdefault(run, {})
                 for wakeup in events:
