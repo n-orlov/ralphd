@@ -100,6 +100,18 @@ def j1_one_launch(durable: Durable, tap: Records) -> list[str]:
     return found
 
 
+def rejected_no_launch_after_contradiction(tap: Records) -> list[str]:
+    """A form of J1's last clause that F.2 row 77 rejects: no engine starts for a run once a
+    contradiction about it is committed. Authority already delivered is not recalled, so a correct run
+    breaks it; J1 bars only a new authority."""
+    return [
+        f"J1, rejected form: {one['assignment']} of run {one['run']} was spawned after a contradiction"
+        f" (record {one['n']})"
+        for one in tap
+        if one["event"] == "spawn" and (one["admission"]["stop"] or one["admission"]["holds"].get(one["run"]))
+    ]
+
+
 def _on_the_lock(run: str, records: Sequence[Mapping[str, Any]]) -> list[str]:
     """No two engines of a run on its lock at once, by their lock, exit and kill records."""
     found = []

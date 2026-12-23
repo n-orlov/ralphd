@@ -42,7 +42,8 @@ from typing import Any
 from websockets.exceptions import ConnectionClosedError
 
 from ralphd.dist.lock import LockState, RunLock, read_lock
-from ralphd.dist.protocol import codec, engine_records, frames, transport
+from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.testing.distfake import injections
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake import tap as tapped
@@ -153,6 +154,8 @@ class Driver:
         self.requests: list[dict[str, Any]] = []  # the commands and aborts asked
         self.asked: list[asyncio.Task[dict[str, Any]]] = []
         self.rules: list[Any] = []  # the frame faults set, each with how often it was `applied`
+        # node -> the (kind, run) evidence the manifest of its next `hello` is to carry
+        self.plants: dict[str, list[tuple[str, str]]] = {}
         self.late = 0  # the delayed frames that arrived over a later link than they were sent on
         self._commands = 0
         self._armed: str | None = None  # the controller's barrier
@@ -690,6 +693,7 @@ class Driver:
     def _start_worker(self, node: _Node) -> None:
         actor, start = f"worker:{node.name}", self.parts.worker_start
         records = self.tap.store(actor, self.parts.records(node.state, fs=self.tap.filesystem(actor)))
+        node.store = records
         node.clock = self._clock()
         node.lock = start.sole_worker(str(node.state))
         node.lock.__enter__()
@@ -1120,31 +1124,12 @@ class Driver:
 
     # ---- the steps: injected evidence --------------------------------------------------------------
 
-    async def _step_inject(self, kind: str, run: str) -> bool:
-        """A frame no honest worker sends, on the current link of the node the run is assigned to."""
-        found = self.observer.catalogue()
-        of_run = [(one["epoch"], name, one) for name, one in found.assignments.items() if one["run"] == run]
-        if not of_run or self.control is None:
-            return False
-        epoch, assignment, row = max(of_run)
-        wire = self.wire(row["node"])
-        link = self.control.controller.links.get(row["node"])
-        if wire is None or link is None or not link.eligible or wire.attempt != link.attempt:
-            return False  # the last: the node's new link has not got its hello through
-        fields: dict[str, Any] = {"run": run, "epoch": epoch, "assignment": assignment}
-        if kind == "conflicting_event":
-            seq = found.cursors.get((run, epoch), 0) or 5
-            fields.update(type="events", events=[{"seq": seq, "content": {"forged": True}}])
-        elif kind == "unknown_binding":
-            fields.update(type="result", command="c-forged", answer="ok", result=None, source="engine")
-        else:
-            raise ValueError(f"not an injectable kind: {kind!r}")
-        message = frames.encode_frame(
-            fields.pop("type"), link=link.link, attempt=link.attempt, number=link.inbound.applied + 1, **fields
-        ).decode("utf-8")
-        wire.forged.add(message)
-        wire.queued["controller"].append(message)
-        return True
+    async def _step_inject(
+        self, kind: str, run: str, node: str | None = None, second: str | None = None, second_run: str | None = None
+    ) -> bool:
+        """The evidence of `kind` of `run`, and of a `second` kind in the same manifest (`injections`)."""
+        plants = [(kind, run)] if second is None else [(kind, run), (second, second_run)]
+        return await injections.inject(self, node, plants)
 
 
 def _result(task: asyncio.Task[Any]) -> Any:
@@ -1201,6 +1186,7 @@ class _Node:
         self.launcher_clock: FakeClock | None = None
         self.launcher: Any = None
         self.task: asyncio.Task[None] | None = None  # the worker's process
+        self.store: Any = None  # the worker's records
         self.lock: Any = None
         self.gate: asyncio.Event | None = None  # set: the worker's next dial goes through
         self.dialling = False  # a dial waits for it
@@ -1485,6 +1471,9 @@ class _End:
             if of_type("hello")(data):
                 self.wire.attempt = codec.decode(data)["attempt"]
                 self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
+                if plants := self.driver.plants.pop(self.wire.node, None):
+                    data = injections.altered(data, self.driver.observer.catalogue(), self.wire.node, plants)
+                    self.wire.forged.add(data)
         self.wire.link.send(self.side, data)
 
     async def recv(self) -> str:

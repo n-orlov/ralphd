@@ -173,8 +173,11 @@ def _settled_stopped(driver: Driver) -> list[str]:
 
 
 class _Drain:
-    def __init__(self, driver: Driver, bound: int, prefix: Sequence[scheduling.Step]) -> None:
+    def __init__(
+        self, driver: Driver, bound: int, prefix: Sequence[scheduling.Step], stopped_dials_are_work: bool
+    ) -> None:
         self.driver, self.bound = driver, bound
+        self.stopped_dials_are_work = stopped_dials_are_work
         self.state, self.prefix = driver.transitions, tuple(prefix)
         self.moves: list[str] = []
         self._read = 0  # the tap's records counted
@@ -226,6 +229,7 @@ class _Drain:
         turn."""
         driver = self.driver
         driver._armed = None
+        driver.plants.clear()  # an injection not yet delivered is none
         for node in driver.nodes.values():
             node.armed = {"worker": None, "launcher": None}
         driver.proxy.set_mode("pass")
@@ -319,7 +323,7 @@ class _Drain:
         refused and would be the same again."""
         driver = self.driver
         waiting = [name for name, node in driver.nodes.items() if node.dialling and not node.gate.is_set()]
-        if not waiting or driver.observer.catalogue().stop:
+        if not waiting or (driver.observer.catalogue().stop and not self.stopped_dials_are_work):
             return None
         turned_away = refused_nodes(driver)
         for name in waiting:
@@ -366,14 +370,23 @@ class _Drain:
         return self._work, queued, driver.tap.written, driver.observer.admission()["generation"], engines
 
 
-async def drain(driver: Driver, *, bound: int = DRAIN_BOUND, prefix: Sequence[scheduling.Step] = ()) -> list[str]:
+async def drain(
+    driver: Driver,
+    *,
+    bound: int = DRAIN_BOUND,
+    prefix: Sequence[scheduling.Step] = (),
+    rejected_stop_refused_reconnect_is_work: bool = False,
+) -> list[str]:
     """Drain the state the driver stands at; the transitions taken, by their labels. `prefix` is the
     steps that led there, told with a failure.
 
     `DrainFailed` when an invariant breaks on the way, when the state is still busy after `bound`
     transitions, when it quiesces unsettled, or when a cause due by the drain's end is not there.
+
+    `rejected_stop_refused_reconnect_is_work` takes the rule F.2 row 78 rejects, for its control: a
+    dial the stop will refuse is let through and counted.
     """
-    one = _Drain(driver, bound, prefix)
+    one = _Drain(driver, bound, prefix, rejected_stop_refused_reconnect_is_work)
     await one.run()
     durable = observed.read_durable(driver.observer, driver.run_roots())
     problems = [*driver.causes.drain_end(durable), *settled(driver)]

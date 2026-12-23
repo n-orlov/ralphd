@@ -314,7 +314,7 @@ SCHEDULES: dict[str, tuple[list[Step], Callable[[Driver], None]]] = {
     ),
     "finish": ([SUBMIT, FINISH], succeeded),
     "advance": ([SUBMIT, PAST_DEADLINE, FINISH], _advanced),
-    "inject": ([SUBMIT, step("inject", "conflicting_event", "run-1"), FINISH], _injected),
+    "inject": ([SUBMIT, step("inject", "history_conflict", "run-1"), FINISH], _injected),
 }
 
 
@@ -348,7 +348,7 @@ async def test_the_controller_dies_at_each_commit(driver, barrier) -> None:
     """One story that makes each of the ledger's commits, the controller killed around one of them."""
     commit = barrier.partition("_")[2]
     ending = {
-        "hold": step("inject", "conflicting_event", "run-1"),
+        "hold": step("inject", "history_conflict", "run-1"),
         "stop": step("inject", "unknown_binding", "run-1"),
     }.get(commit, FINISH)
     await driver.run([step("kill_controller_at", barrier), SUBMIT, BOTH, step("note", "run-1"), ending, BOTH])
@@ -426,8 +426,8 @@ async def test_a_forged_frame_goes_over_the_link_the_controller_serves_or_not_at
                       step("advance", 6), step("reconnect", ("node-a",))])
     link = driver.control.controller.links["node-a"]
     assert link.eligible and driver.wire("node-a").attempt > link.attempt
-    assert not await driver.apply(step("inject", "conflicting_event", "run-1")) and holds(driver) == {}
-    await driver.run([RESTORE, PAST_DEADLINE, BOTH, step("inject", "conflicting_event", "run-1")])
+    assert not await driver.apply(step("inject", "history_conflict", "run-1")) and holds(driver) == {}
+    await driver.run([RESTORE, PAST_DEADLINE, BOTH, step("inject", "history_conflict", "run-1")])
     assert driver.done["inject"] == 1
 
 

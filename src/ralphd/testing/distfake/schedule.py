@@ -10,11 +10,20 @@ a base seed and its index by `seed_of`:
 imported** (`SETTINGS`), before the hermetic fixture drops every ``RALPHD_*`` name. A schedule that
 fails raises `ScheduleFailed`, which names the base seed, the index, the steps and the command that
 replays it.
+
+**The mix is stratified.** Of the `count` schedules of a run, `contradictions(count)` are contradiction
+schedules, spread evenly over the indexes; `ordinal_of` numbers them and `planting` is the fixed table
+from that number. The kinds (`KINDS`, the refusal matrix's rows 11 to 15 and 17 to 30) go round-robin.
+Two in every twenty plant a second kind in the same manifest, its neighbour in `KINDS`: one the first
+kind then the second, the next the other way round. A contradiction schedule begins with the
+reachable `prefix` of its planting, which leaves no launch authority for its runs outstanding, and the
+`inject` that delivers the evidence; the rest of its steps are drawn as any schedule's.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import random
 from collections.abc import Mapping, Sequence
@@ -77,7 +86,45 @@ LAUNCHER_BARRIERS: tuple[str, ...] = (
 WORKER_BARRIERS: tuple[str, ...] = ("before_start", "before_source", "before_mark", "in_decision")
 
 DIRECTIONS: tuple[str, ...] = ("worker", "controller")
-INJECTIONS: tuple[str, ...] = ("conflicting_event", "unknown_binding")
+# the injectable kinds, one per row of D.3 from 11 to 30 but 16, in the order the mix goes round them:
+# the neighbours the two-kind schedules plant together are stops and holds, both ways
+INJECTIONS: tuple[str, ...] = (
+    "unknown_run",  # row 17
+    "conflicting_copy",  # 18
+    "foreign_lock",  # 19
+    "history_conflict",  # 20
+    "completion_conflict",  # 21
+    "completion_unproven",  # 22
+    "holder_record_missing",  # 23
+    "rolled_back_record",  # 24
+    "gen_ahead",  # 11
+    "execution_mismatch",  # 27
+    "unknown_assignment",  # 12
+    "watermark_ahead",  # 13
+    "stale_epoch_live",  # 25
+    "launch_ambiguous",  # 26
+    "unknown_binding",  # 14
+    "command_unproven",  # 29
+    "catalogue_mismatch",  # 15
+    "history_unavailable",  # 28
+    "command_conflict",  # 30
+)
+# the kinds whose evidence stops the controller; every other holds a run
+STOP_KINDS: frozenset[str] = frozenset(
+    {"gen_ahead", "unknown_assignment", "watermark_ahead", "unknown_binding", "catalogue_mismatch"}
+)
+# the causes one of which a kind must raise: its own name, where D.3 does not say otherwise
+REQUIRED: Mapping[str, frozenset[str]] = {
+    **{kind: frozenset({kind}) for kind in INJECTIONS},
+    "foreign_lock": frozenset(
+        {"unknown_run", "conflicting_copy", "unexplained_lock", "execution_mismatch", "holder_record_missing"}
+    ),
+    "rolled_back_record": frozenset({"completion_conflict", "live_after_verdict"}),
+}
+# the run no schedule submits, which a manifest the driver alters names for an unknown one
+UNKNOWN_RUN = "run-9"
+# how many schedules a run of them holds, until the pilot of F.1 measures another number
+SCHEDULE_COUNT = 600
 # how long a random schedule lets the clock run at one step, in seconds
 ADVANCES: tuple[int, ...] = (1, 6, 20, 45)
 
@@ -147,6 +194,74 @@ class ScheduleFailed(AssertionError):
         self.steps = tuple(steps)
 
 
+# ---- the mix -----------------------------------------------------------------------------------------
+
+
+def contradictions(count: int) -> int:
+    """How many of `count` schedules are contradiction schedules."""
+    return min(count, max(math.ceil(count / 4), 100))
+
+
+def ordinal_of(index: int, count: int = SCHEDULE_COUNT) -> int | None:
+    """The number of schedule `index` among the contradiction schedules of `count`, or ``None`` when it
+    is not one. An index past `count`, as a replay may name, reads as one below it."""
+    share, index = contradictions(count), index % count
+    before = index * share // count
+    return before if (index + 1) * share // count > before else None
+
+
+class Planting(NamedTuple):
+    """What one contradiction schedule plants: its kinds in the order the manifest takes them, each of
+    its run, and the node that reports them. `variant` picks between two ways a kind can come about."""
+
+    kinds: tuple[str, ...]
+    runs: tuple[str, ...]
+    node: str
+    variant: int
+
+
+def planting(ordinal: int) -> Planting:
+    """The fixed table: what contradiction schedule `ordinal` plants."""
+    kinds = len(INJECTIONS)
+    first = ordinal % kinds
+    round_ = ordinal // kinds
+    node, run = NODES[ordinal % len(NODES)], round_ % len(RUNS)
+    named = [INJECTIONS[first]]
+    if ordinal % 20 in (8, 9):  # a pair of neighbours, then the same pair the other way round
+        named.append(INJECTIONS[(first + (1 if ordinal % 20 == 8 else -1)) % kinds])
+    runs = tuple(RUNS[(run + one) % len(RUNS)] for one in range(len(named)))
+    return Planting(tuple(named), runs, node, round_ % 2)
+
+
+def other_node(node: str) -> str:
+    return NODES[(NODES.index(node) + 1) % len(NODES)]
+
+
+def _reachable(kind: str, run: str, plan: Planting) -> list[Step]:
+    """The steps that bring `run` to where `kind` can be planted, its launch authority spent."""
+    single = len(plan.kinds) == 1
+    away = kind == "conflicting_copy" or (kind == "foreign_lock" and single and plan.variant == 1)
+    submit = step("submit", run, other_node(plan.node) if away else plan.node, False)
+    if kind == "unknown_run":
+        return []
+    if kind in ("completion_conflict", "foreign_lock", "rolled_back_record"):
+        return [submit, step("finish", run)]
+    if kind == "command_conflict" or (kind == "command_unproven" and single):
+        return [submit, step("note", run)]
+    if kind == "stale_epoch_live" and single:  # a failed first epoch, to be resumed
+        return [submit, step("kill_engine", run), step("advance", 1)]
+    return [submit]
+
+
+def prefix(plan: Planting) -> list[Step]:
+    """The steps a contradiction schedule begins with, the `inject` of its planting last."""
+    steps = [one for kind, run in zip(plan.kinds, plan.runs) for one in _reachable(kind, run, plan)]
+    arguments: list[Any] = [plan.kinds[0], plan.runs[0], plan.node]
+    for kind, run in zip(plan.kinds[1:], plan.runs[1:]):
+        arguments += [kind, run]
+    return [*steps, step("inject", *arguments)]
+
+
 # how often a random schedule takes each step, where that is not once
 _WEIGHTS: Mapping[str, int] = {
     "reconnect": 8, "restore": 4, "submit": 6, "dispatch": 2, "finish": 5, "advance": 5, "note": 3, "retry": 2,
@@ -181,11 +296,18 @@ def draw_step(chance: random.Random) -> Step:
     if name == "advance":
         return step(name, chance.choice(ADVANCES))
     if name == "inject":
-        return step(name, chance.choice(INJECTIONS), run)
+        kind = chance.choice(INJECTIONS)
+        if chance.random() < 0.8:
+            return step(name, kind, run)
+        second = chance.choice([one for one in RUNS if one != run])
+        return step(name, kind, run, node, chance.choice(INJECTIONS), second)
     return step(name)
 
 
-def draw(schedule: Schedule, length: int) -> list[Step]:
-    """The `length` steps of a schedule."""
+def draw(schedule: Schedule, length: int, count: int = SCHEDULE_COUNT) -> list[Step]:
+    """The `length` steps of a schedule, one of `count`; a contradiction schedule begins with the
+    `prefix` of its planting."""
     chance = random.Random(seed_of(*schedule))
-    return [draw_step(chance) for _ in range(length)]
+    ordinal = ordinal_of(schedule.index, count)
+    begun = [] if ordinal is None else prefix(planting(ordinal))
+    return begun + [draw_step(chance) for _ in range(length - len(begun))]

@@ -464,7 +464,7 @@ async def test_a_stop_with_an_outstanding_command_settles_with_it_unanswered(dri
 
 
 async def test_a_prefix_parking_a_run_on_a_hold_with_a_pending_command_settles(driver) -> None:
-    await driver.run([*STALLED_NOTE, step("inject", "conflicting_event", "run-1")])
+    await driver.run([*STALLED_NOTE, step("inject", "history_conflict", "run-1")])
     assert holds(driver) == {"run-1": ("history_conflict",)} and answer_of(driver, "c-1") is None
     await drain(driver)
     assert holds(driver)["run-1"] and answer_of(driver, "c-1") is None and outcomes(driver) == {}
@@ -608,7 +608,7 @@ async def mixed_with_a_second_installation(one: Driver, script: dict[str, Any]) 
         step("submit", "run-2", "node-b", False),
         step("finish", "run-2"),
         step("submit", "run-3", "node-b", False),
-        step("inject", "conflicting_event", "run-3"),
+        step("inject", "history_conflict", "run-3"),
         step("submit", "run-1", "node-a", False, script),
         step("note", "run-1"),
     ])

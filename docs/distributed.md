@@ -580,7 +580,24 @@ commits (submission, assignment, acceptance, event, binding, completion, verdict
 worker or a launcher, between steps or at a named point; kill or detach an engine; take and release a run
 lock as an unrelated holder; truncate a source; duplicate, reorder, delay past a reconnect or drop a
 frame or an ack; submit (with or without its dispatch), dispatch, resume, abort, `note`, retry once or
-twice at once, finish an engine, advance the clock and inject evidence no honest worker sends.
+twice at once, finish an engine, advance the clock and inject a contradiction.
+
+`inject` takes one of 19 kinds, one for each row of the refusal and hold matrix from 11 to 30 but 16
+(`schedule.INJECTIONS`): the five that stop the controller and the fourteen that hold a run. The evidence
+is the real parts' own report where they can give one (an unrelated holder takes a run lock, an engine is
+detached, a source truncated, or a worker's record removed or its command log damaged before the worker
+starts again; a refused position, an unavailable history and a refused resume are logged in the worker's
+evidence log when planted beside another kind). Otherwise it is forged, as one frame on the node's current
+link or as a change to the manifest of its next `hello` (`ralphd.testing.distfake.injections`). A second
+kind goes into the same manifest, the two in the order named. A kind the state does not allow injects
+nothing.
+
+**The mix is stratified.** A fixed table from the index gives max(⌈N/4⌉, 100) of N schedules as
+contradiction schedules, spread evenly over the indexes, the kinds going round-robin, so that each comes
+at least five times from N = 300 on. Two in every twenty of them plant a second kind in one manifest, the
+pair taken in one order and then in the other, stops beside holds among them. A contradiction schedule
+begins with a reachable prefix for its kinds, which leaves no launch authority for their runs
+outstanding, and the injection; its remaining steps are drawn as any schedule's.
 
 After each step the driver delivers, steps engines and polls launchers one transition at a time until
 nothing is left to do, going on by itself to a timer due within a second, and asks J1 to J8 after every
@@ -590,6 +607,11 @@ hold. An unrelated holder's take and release are on the tap as every other proce
 transition the run locks the tap has held must be those the kernel has held. The seed of a schedule is the first 8 bytes, big-endian, of the SHA-256 of `<base>:<index>`;
 the same seed gives the same ids, transitions and catalogue. A failed schedule prints its base seed, its
 index, the steps run and the command that replays it.
+
+Two forms of a rule are kept as controls, each rejected because a correct run breaks it
+(`test_dist_guards_oracle.py`): that no engine starts for a run once a contradiction about it is
+committed (authority already delivered is not recalled; J1 bars only a new one), and that the drain
+counts a dial the stop refuses as work (a stopped state would then never be quiescent).
 
 ### The drain
 
