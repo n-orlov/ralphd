@@ -5629,15 +5629,15 @@ nothing.
 | `type` | `reason` | source | when |
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
-| `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected` with `kind` `no_selectable` or `stagnation` | each detection, also when the engine goes on by itself |
+| `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected`, by `kind` (`no_selectable`, `stagnation`) | each detection, also when the engine goes on by itself |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
 | `review_rejected` | `final_review`, `peer_gate` | `approach.verdict_recorded` with `verdict: "rejected"`, by `channel` (`review`, `verdictGate`) | each such event |
 | `review_rejected` | `phase_review`, `phase_peer_gate` | `phase_gate.rejected`, by `judge` (`review`, `verdict_gate`) | each such event; a phase rejection that parks the run instead is `input_needed` |
 | `review_rejected` | `mid_plan_review` | `approach.mid_plan_review_cure` | each such event, whatever its `admitted` says |
-| `budget_near` | `iterations`, `deadline` | `budget.warning` | each such event |
+| `budget_near` | `iterations`, `deadline` | `budget.warning`, by `budget` (`iterations`, `deadline`) | each such event |
 | `budget_near` | `spend` | `spend.warning` | each such event |
-| `run_ended` | `succeeded`, `failed`, `aborted`, `exhausted` | `state` with that value | the ending of a launch |
+| `run_ended` | `succeeded`, `failed`, `aborted`, `exhausted` | `state`, by `state` (`succeeded`, `failed`, `aborted`, `exhausted`) | the ending of a launch |
 | `run_ended` | `container_died`, `stopped` | no event | the ending of a launch whose container is gone |
 
 - **The reason of a park:** for kind `findings`, its `trigger`: `incurable`,
@@ -5674,7 +5674,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `folded` | only in a call over 64 KiB: the events that are not listed one by one (below) |
 | `events[].id` | `ev-` plus 24 hexadecimal characters; the same whenever the event is delivered again, and different for one run id in two state directories |
 | `events[].run` | the run id |
-| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read; it does not change while the event waits |
+| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read, which stays the same while the event waits, until the [callback process](#the-callback-process) is started again and reads it anew |
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
 | `events[].task` | the failed task's id, only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`; else find it with `ralphctl tasks` |

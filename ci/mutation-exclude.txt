@@ -25,6 +25,7 @@ tests/component/distributed/test_l2_stack.py::test_the_stack_module_imports_noth
 tests/component/docs/conformance/test_name_claims.py
 tests/component/docs/conformance/test_spec_sections.py
 tests/component/docs/test_callback_docs.py::test_a_changed_list_in_the_code_is_found
+tests/component/docs/test_callback_docs.py::test_a_changed_row_in_the_code_is_found
 tests/component/docs/test_callback_docs.py::test_a_dropped_wakeup_row_is_found
 tests/component/docs/test_callback_docs.py::test_a_renamed_wakeup_in_the_document_is_found
 tests/component/docs/test_callback_docs.py::test_the_wakeups_of_the_document_are_those_of_the_code

@@ -2018,9 +2018,12 @@ reads and writes its JSON files:
 Beside them are a launch lock per run (`runs/<run key>.lock`), the script of each inbox
 (`inboxes/<inbox key>.sh`) and the log (`log`, at most 1 MiB, plus one older `log.1`). A
 run is its resolved state directory plus its run id; an inbox is the command, compared
-byte for byte. Every file is replaced atomically and carries `"schema": 1`, and one with a
-higher number is left alone and named in the log. All locks are `flock`s, so a killed
-holder frees them, and their files stay. Nothing about a callback reaches a run directory,
+byte for byte. The JSON files are replaced atomically and carry `"schema": 1`, and one with a
+higher number is left alone and named in the log. The other files have no schema: the script
+is the command's text, also replaced atomically; the log is text to which lines are appended,
+renamed to `log.1` when it is full; and of a lock file only its size can mean something, which
+for a launch lock counts how often it was taken exclusively. All locks are `flock`s, so a
+killed holder frees them, and their files stay. Nothing about a callback reaches a run directory,
 a config directory or a container. A deleted run takes its registrations and run file
 with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
 removes them once the run directory is gone (`callbacks_register.forget_deleted`). The

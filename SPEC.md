@@ -595,7 +595,8 @@ over the run (state directory and id) and the line's bytes; for an ending, over 
 the launch's id. So an id is the same at every read and differs for one run id in two
 state directories. An event's **time** is settled at its first read, from its `ts` or, when
 that is no time with a zone or lies in the future, from the clock; it stays the same while
-the event waits, also when the time in `ts` has passed since.
+the event waits, also when the time in `ts` has passed since. A time from the clock is held in
+memory only, so a new callback process settles it again, with the same event id.
 
 **One call** (`cli/callbacks_caller.py`). Each call of an inbox is made by its own process,
 the caller, started in a session of its own; the call, the command with it, reaches it on
@@ -706,8 +707,9 @@ registration of the user, in all state directories.
   cannot be done it logs it and exits 1, and the next `ralphctl` command starts it again. The
   check, the process and its callers compile the source and read no cached bytecode: that
   of the old code looks current when a replaced file has its size and modification time.
-- Its log is the callbacks directory's `log`. It names times, its pid, registration ids, run
-  ids, counts, exit codes and skipped lines, never a command or text from an event.
+- Its log is the callbacks directory's `log`. It names times, its pid, registration, run and
+  call ids, files of the callbacks directory, counts, exit codes, kinds of error and skipped
+  lines, never a command or text from an event.
 - **As a service** (`cli/callbacks_service.py`). `on-event install` defines the same command
   line, without a command or an environment, as the systemd user unit
   `ralphd-callbacks.service` (`Restart=on-failure`, `WantedBy=default.target`,

@@ -3,9 +3,12 @@
 Two tables are compared, each in both directions, so that a row dropped or
 renamed in the document or in the code fails:
 
-- the wake-ups under "Run callbacks", with the reasons of a park below them,
-  against the table in `callbacks_reader` (read from the source of
-  `_wakeup_of`, which is that table) and its lists of endings;
+- the wake-ups under "Run callbacks", with the reasons of a park below them.
+  The document is held against what the code does: a record with the line that
+  a row describes is read with `callbacks_reader.read_run`, and has to give the
+  row's type and reason. The code is held against the document by the rows in
+  its source: the cases of `_wakeup_of`, the event of `_ending_of` and the
+  lists both use;
 - the forms under "`ralphctl on-event`" (the options and verbs of PRD C.1)
   against the parser and the verbs `cmd_on_event` dispatches.
 """
@@ -14,18 +17,31 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import inspect
+import json
 import re
+import sys
+import tempfile
+from datetime import UTC, datetime
+from itertools import zip_longest
+from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from ralphd.cli import callbacks_reader, main
+from ralphd.cli.callbacks_store import Run
 from tests.doc_corpus import REPO_ROOT
 
 DOC = (REPO_ROOT / "docs" / "cli.md").read_text()
 WAKEUPS = "## Run callbacks: what wakes one and what it receives"
 FORMS = "### `ralphctl on-event "
 CODE = re.compile(r"`([^`]*)`")
+SOURCE = re.compile(r'`([\w.]+)`(?: with `(\w+): "(\w+)"`)?(?:, by `(\w+)` \((.*)\))?')
+NO_TIMEOUT = "Not when `timeoutAtPark` is true"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+TS = "2026-01-02T03:03:20Z"
 
 
 def section(doc: str, heading: str) -> str:
@@ -47,64 +63,111 @@ def table(text: str, header: str) -> list[list[str]]:
 
 # -- the wake-ups -------------------------------------------------------------
 
-def park_reasons(doc: str) -> list[dict[str, str]]:
-    """The reason of a park as the document maps it: by findings trigger, by
-    the other kinds and by dead-end kind."""
+class Row(NamedTuple):
+    """What one line of a record gives: a row of the table has one of these for
+    each of its reasons. `event` is None for an ending that no line tells, and
+    `value` is what the reason comes from, None when nothing does."""
+
+    type: str
+    event: str | None
+    value: str | None
+    reason: str | None
+
+
+def park_reasons(doc: str) -> list[tuple[dict[str, str], str]]:
+    """The fields of each park the document names, the last one being where the
+    reason comes from, and the reason."""
     text = " ".join(section(doc, WAKEUPS).split())
     found = re.search(
-        r"\*\*The reason of a park:\*\*.*?`trigger`:(.*?)\. For the other kinds:"
-        r"(.*?), and for `dead_end` its `deadEndKind`:(.*?)\.", text)
+        r"\*\*The reason of a park:\*\* for kind `(\w+)`, its `(\w+)`:(.*?)\. "
+        r"For the other kinds:(.*?), and for `(\w+)` its `(\w+)`:(.*?)\.", text)
     assert found, "docs/cli.md no longer says what the reason of a park is"
-    return [{source: reason or source for source, reason in
-             re.findall(r"`(\w+)`(?: as `(\w+)`)?", part)}
-            for part in found.groups()]
+    kind, field, findings, others, dead_end, end_field, dead_ends = found.groups()
+    return [({**fixed, name: value}, reason or value)
+            for fixed, name, part in (({"kind": kind}, field, findings),
+                                      ({}, "kind", others),
+                                      ({"kind": dead_end}, end_field, dead_ends))
+            for value, reason in re.findall(r"`(\w+)`(?: as `(\w+)`)?", part)]
 
 
-def code_park_reasons() -> list[dict[str, str]]:
-    return [callbacks_reader._FINDINGS_PARKS, callbacks_reader._OTHER_PARKS,
-            callbacks_reader._DEAD_END_PARKS]
-
-
-def doc_wakeups(doc: str) -> list[tuple[str | None, str, frozenset]]:
-    """`(source event, type, reasons)` of every row."""
+def doc_rows(doc: str) -> list[tuple[Row, dict[str, str], dict[str, str], str]]:
+    """Each row with the fields of its line, those of them that are a condition
+    of the row, and the row's last cell."""
     rows = []
-    for kind, reason, source, _when in table(section(doc, WAKEUPS), "| `type` |"):
-        if reason.startswith("none"):
-            reasons = {None}
-        elif reason == "from the park, below":
-            reasons = {value for part in park_reasons(doc) for value in part.values()}
+    for kind, reason, source, when in table(section(doc, WAKEUPS), "| `type` |"):
+        type_ = CODE.findall(kind)[0]
+        reasons = [None] if reason.startswith("none") else CODE.findall(reason)
+        if source == "no event":
+            rows += [(Row(type_, None, None, reason), {}, {}, when)
+                     for reason in reasons]
+            continue
+        said = SOURCE.fullmatch(source)
+        assert said, f"a source this check cannot read: {source}"
+        event, name, value, field, values = said.groups()
+        condition = {name: value} if name else {}
+        if reason == "from the park, below":
+            lines = park_reasons(doc)
+        elif field:
+            lines = [({**condition, field: value}, reason) for value, reason
+                     in zip_longest(CODE.findall(values), reasons)]
         else:
-            reasons = set(CODE.findall(reason))
-        event = None if source == "no event" else CODE.findall(source)[0]
-        rows.append((event, CODE.findall(kind)[0], frozenset(reasons)))
+            lines = [(condition, reason) for reason in reasons]
+        rows += [(Row(type_, event, None if fields == condition
+                      else list(fields.values())[-1], reason),
+                  fields, condition, when) for fields, reason in lines]
     return rows
 
 
-def _tables_of(function: str) -> set[str]:
-    """The reasons of every table `function` looks a value up in."""
-    tree = ast.parse(inspect.getsource(getattr(callbacks_reader, function)))
-    return {value for node in ast.walk(tree)
+def woken(row: Row, fields: dict) -> list[tuple]:
+    """What the code makes of a record with the line of `row`: the types and
+    reasons of the wake-ups."""
+    launch = {"id": "launch-1", "offset": 0}
+    event = {"id": 1, "ts": TS, "type": row.event, **fields}
+    if row.event is None:
+        launch["ending"] = {"reason": row.reason, "time": TS}
+        event["type"] = "run.started"
+    with tempfile.TemporaryDirectory() as state_dir:
+        directory = Path(state_dir) / "runs" / "my-run"
+        directory.mkdir(parents=True)
+        (directory / "events.jsonl").write_text(json.dumps(event) + "\n")
+        reading = callbacks_reader.read_run(
+            Run.at(state_dir, "my-run"), callbacks_reader.Position(),
+            launches=[launch], now=NOW)
+    return [(wakeup.type, wakeup.reason) for wakeup in reading.events]
+
+
+def _function(name: str) -> ast.FunctionDef:
+    module = ast.parse(inspect.getsource(callbacks_reader))
+    return next(node for node in module.body
+                if isinstance(node, ast.FunctionDef) and node.name == name)
+
+
+def _listed_in(tree: ast.AST) -> list[tuple[str, str]]:
+    """The entries of every table that `tree` looks a value up in with `_listed`."""
+    return [entry for node in ast.walk(tree)
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "_listed"
-            for value in getattr(callbacks_reader, node.args[0].id).values()}
+            for entry in getattr(callbacks_reader, node.args[0].id).items()]
 
 
-def _reasons(node: ast.expr) -> set:
-    """The reasons one `return` of `_wakeup_of` can give."""
+def _reasons(node: ast.expr) -> list[tuple]:
+    """`(value, reason)` of all that one `return` of `_wakeup_of` can give, but
+    for `other`."""
     match node:
-        case ast.Constant(value=value):
-            return {value}
-        case ast.Call(func=ast.Name(id="_listed"), args=[ast.Name(id=name), _]):
-            return set(getattr(callbacks_reader, name).values())
+        case ast.Constant(value=reason):
+            return [(None, reason)]
+        case ast.Call(func=ast.Name(id="_listed")):
+            return _listed_in(node)
         case ast.Call(func=ast.Name(id="_park_reason")):
-            return _tables_of("_park_reason")
+            return _listed_in(_function("_park_reason"))
         case ast.Subscript(value=ast.Name(id=name)):
-            return set(getattr(callbacks_reader, name).values())
+            return list(getattr(callbacks_reader, name).items())
     raise AssertionError(f"a reason this check cannot read: {ast.unparse(node)}")
 
 
-def code_wakeups() -> list[tuple[str | None, str, frozenset]]:
-    tree = ast.parse(inspect.getsource(callbacks_reader._wakeup_of))
-    matched = next(n for n in ast.walk(tree) if isinstance(n, ast.Match))
+def code_rows() -> list[Row]:
+    """The rows in the source of the reader."""
+    matched = next(n for n in ast.walk(_function("_wakeup_of"))
+                   if isinstance(n, ast.Match))
     rows = []
     for case in matched.cases:
         event = case.pattern.value.value
@@ -112,26 +175,39 @@ def code_wakeups() -> list[tuple[str | None, str, frozenset]]:
                     if isinstance(node, ast.Return)]
         assert len(returned) == 1, f"one return for {event!r}"
         kind, reason, _task = returned[0].elts
-        rows.append((event, kind.value, frozenset(_reasons(reason))))
-    # the endings of launches, from a `state` line or without one
-    recorded = frozenset(callbacks_reader._RECORD_ENDINGS)
-    rows.append(("state", "run_ended", recorded))
-    rows.append((None, "run_ended",
-                 frozenset(callbacks_reader.ENDING_REASONS) - recorded))
+        rows += [Row(kind.value, event, *entry) for entry in _reasons(reason)]
+    # the endings of launches: the event types `_ending_of` takes one from, and
+    # those that no line tells
+    endings = [node.value for compared in ast.walk(_function("_ending_of"))
+               if isinstance(compared, ast.Compare)
+               and ast.unparse(compared.left) == "event['type']"
+               for node in ast.walk(compared.comparators[0])
+               if isinstance(node, ast.Constant)]
+    assert endings, "this check no longer finds the event of an ending"
+    rows += [Row("run_ended", event, reason, reason)
+             for event in endings for reason in callbacks_reader._RECORD_ENDINGS]
+    rows += [Row("run_ended", None, None, reason) for reason in callbacks_reader.ENDING_REASONS
+             if reason not in callbacks_reader._RECORD_ENDINGS]
     return rows
 
 
 def wakeup_problems(doc: str) -> list[str]:
-    stated, coded = doc_wakeups(doc), code_wakeups()
-    problems = [f"only the document has the row {row}"
-                for row in stated if row not in coded]
-    problems += [f"only the code has the row {row}"
-                 for row in coded if row not in stated]
-    if len(stated) != len(coded):
-        problems.append(f"{len(stated)} rows stated, {len(coded)} in the code")
-    for said, held in zip(park_reasons(doc), code_park_reasons(), strict=True):
-        if said != held:
-            problems.append(f"the reasons of a park: stated {said}, code {held}")
+    stated, coded = doc_rows(doc), code_rows()
+    rows = [row for row, *_ in stated]
+    problems = [f"only the document has {row}" for row in rows if row not in coded]
+    problems += [f"only the code has {row}" for row in coded if row not in rows]
+    if len(rows) != len(coded):
+        problems.append(f"{len(rows)} reasons stated, {len(coded)} in the code")
+    for row, fields, condition, when in stated:
+        given = woken(row, fields)
+        if given != [(row.type, row.reason)]:
+            problems.append(f"the line of {row} gives {given}")
+        # and the line that does not meet the row's condition
+        problems += [f"{row} is given for another {name}" for name in condition
+                     if woken(row, {**fields, name: "another"})]
+        timed_out = woken(row, {**fields, "timeoutAtPark": True})
+        if bool(timed_out) == (NO_TIMEOUT in when):
+            problems.append(f"{row} with `timeoutAtPark` gives {timed_out}")
     return problems
 
 
@@ -211,9 +287,16 @@ def test_a_dropped_form_row_is_found(row):
     ("| `plan_rejected` |", "| `plan_refused` |"),
     ("`peer_plan_review`", "`plan_review`"),
     ("`phase_gate.rejected`, by", "`phase_gate.refused`, by"),
+    ("| `state`, by", "| `run.state`, by"),
+    ("by `state` (", "by `value` ("),
+    ("by `channel` (`review`, `verdictGate`)", "by `channel` (`review`, `gate`)"),
+    ("by `budget` (", "by `kind` ("),
+    ("`newStatus: \"failed\"`", "`status: \"failed\"`"),
+    ("Not when `timeoutAtPark` is true", "Also when `timeoutAtPark` is true"),
     ("`aborted`, `exhausted` |", "`aborted` |"),
     ("`container_died`, `stopped` | no event", "`container_died` | no event"),
     ("`cure_rounds_spent` as `cure_ceiling`", "`cure_rounds_spent` as `ceiling`"),
+    ("`deadEndKind`: `unreachable`", "`endKind`: `unreachable`"),
     ("`petition_hold`, `verified_unchanged`", "`verified_unchanged`"),
 ])
 def test_a_renamed_wakeup_in_the_document_is_found(old, new):
@@ -228,6 +311,53 @@ def test_a_renamed_wakeup_in_the_document_is_found(old, new):
 ])
 def test_a_renamed_form_in_the_document_is_found(old, new):
     assert form_problems(renamed(FORMS, old, new))
+
+
+@pytest.mark.parametrize("old, new", [
+    # a source event renamed
+    ('event["type"] == "state"', 'event["type"] == "state.renamed"'),
+    ('"input.parked"', '"input.waiting"'),
+    ('"dead_end.detected"', '"dead_end.found"'),
+    ('case "task" ', 'case "task.status" '),
+    ('"plan_review.rejected"', '"plan_review.refused"'),
+    ('"approach.verdict_recorded"', '"approach.verdict"'),
+    ('"phase_gate.rejected"', '"phase_gate.refused"'),
+    ('"approach.mid_plan_review_cure"', '"approach.review_cure"'),
+    ('"budget.warning"', '"budget.near"'),
+    ('"spend.warning"', '"spend.near"'),
+    # the field or the value a reason comes from, or a condition
+    ('event.get("state")', 'event.get("value")'),
+    ('event.get("trigger")', 'event.get("cause")'),
+    ('event.get("deadEndKind")', 'event.get("endKind")'),
+    ('event.get("newStatus") == "failed"', 'event.get("newStatus")'),
+    ('event.get("verdict") == "rejected"', 'event.get("verdict")'),
+    ('event.get("channel")', 'event.get("judge")'),
+    ('event.get("judge")', 'event.get("channel")'),
+    ('event.get("budget")', 'event.get("kind")'),
+    (' if event.get("timeoutAtPark") is not True', ''),
+    ('"verdictGate": ', '"gate": '),
+    # a type or a reason
+    ('"run_ended"', '"ended"'),
+    ('"exhausted")', '"spent")'),
+    ('"container_died", "stopped")', '"container_died")'),
+    # a row dropped, or added
+    ('        case "spend.warning":\n            return "budget_near", "spend", None\n', ''),
+    ('        case "spend.warning":',
+     ('        case "run.paused":\n            return "input_needed", "secret", None\n'
+      '        case "spend.warning":')),
+    ('event["type"] == "state"', 'event["type"] in ("state", "run.ended")'),
+])
+def test_a_changed_row_in_the_code_is_found(monkeypatch, tmp_path, old, new):
+    source = Path(callbacks_reader.__file__).read_text()
+    assert old in source
+    changed = tmp_path / "callbacks_reader_changed.py"
+    changed.write_text(source.replace(old, new))
+    spec = importlib.util.spec_from_file_location(f"ralphd.cli.{changed.stem}", changed)
+    reader = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, reader)
+    spec.loader.exec_module(reader)
+    monkeypatch.setattr(sys.modules[__name__], "callbacks_reader", reader)
+    assert wakeup_problems(DOC)
 
 
 @pytest.mark.parametrize("name, value", [
