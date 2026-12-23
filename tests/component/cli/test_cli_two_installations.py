@@ -18,7 +18,7 @@ import yaml
 
 from ralphd.cli import main as cli
 from ralphd.engine.state import DOCKER_REAP_FILE
-from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed
+from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed, stray_listing
 from tests.hub_inprocess import seed_run
 
 RUN = "r1"
@@ -472,7 +472,7 @@ def test_doctor_looks_for_strays_under_the_installations_own_prefix_only(moved, 
     assert "stray beta.run containers" in res.stdout
     assert f"{stray.id[:12]}  beta.run=gone-run" in res.stdout
     assert "list them with: docker ps -a --filter label=beta.run" in res.stdout
-    assert moved.ctl.of("ps") == [["ps", "-aq", "--filter", "label=beta.run"]]
+    assert moved.ctl.of("ps") == [stray_listing("beta")]
     assert "alpha.run=" not in res.stdout and "ralphd.run=" not in res.stdout
 
 
@@ -518,6 +518,16 @@ def _records_of_a_lost_run(side: Side, how: str) -> None:
         (side.ctl.config_dir(RUN) / DOCKER_REAP_FILE).unlink()
 
 
+def _asked_about(side: Side, fake) -> list[list[str]]:
+    """The docker argv that ask about RUN: by its label, or about one of its containers, by the
+    name it has or would have under a prefix, or by its id, whole or short."""
+    of_run = [c for c in fake.containers if any(k.endswith(".run") and v == RUN for k, v in c.labels.items())]
+    names = {f"{p}-{RUN}" for p in ("alpha", "beta", "ralphd")} | {c.name for c in of_run}
+    return [argv for argv in side.ctl.recorded()
+            if any(word in names or word.endswith(f".run={RUN}")
+                   or len(word) >= 12 and any(c.id.startswith(word) for c in of_run) for word in argv)]
+
+
 READERS = {
     "status": ("status", RUN),
     "status-json": ("--json", "status", RUN),
@@ -537,17 +547,38 @@ def test_a_command_that_reads_names_the_missing_record_and_asks_docker_nothing(m
     else:
         moved.set_state(state)
     _records_of_a_lost_run(moved, how)
-    # a container of the same run id under every prefix a command could guess
+    # a container of the same run id under every prefix a command could guess, and a sibling
     for prefix in ("ralphd", "beta"):
         fake.add_container(f"{prefix}-{RUN}", labels={f"{prefix}.run": RUN, f"{prefix}.role": "job"})
+        fake.add_container(f"{prefix}-s", labels={f"{prefix}.run": RUN, f"{prefix}.role": "sibling"})
 
     res = moved.run(*READERS[command])
 
     said = res.stdout if command in ("doctor", "repair") else res.stderr
     assert str(moved.namespace_file()) in said, (res.stdout, res.stderr)
-    for argv in moved.ctl.recorded():
-        assert not any(word == f"{p}-{RUN}" or word.endswith(f".run={RUN}")
-                       for p in ("alpha", "beta", "ralphd") for word in argv), argv
+    assert _asked_about(moved, fake) == []
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+@pytest.mark.parametrize("how", ["lost", "invalid"])
+@pytest.mark.parametrize("prefix", [None, "alpha"])
+def test_doctor_asks_nothing_about_the_containers_of_a_lost_run(sides, fake, prefix, how, state):
+    """Its own containers carry the installation's label, so the search for strays lists them."""
+    side, _ = sides(prefix, None)
+    assert side.start().returncode == 0
+    side.job().state = state
+    side.sibling()
+    stray = fake.add_container("x", labels={f"{side.label_prefix}.run": "gone-run"})
+    _records_of_a_lost_run(side, how)
+    side.ctl.forget()
+
+    report = json.loads(side.run("--json", "doctor").stdout)
+
+    assert [r["runId"] for r in report["unknownPrefixRuns"]] == [RUN]
+    assert str(side.namespace_file()) in report["unknownPrefixRuns"][0]["problem"]
+    assert report["strayContainers"] == [{"id": stray.id[:12], "runId": "gone-run"}]
+    assert side.ctl.of("ps") == [stray_listing(side.label_prefix)]
+    assert _asked_about(side, fake) == []
 
 
 @pytest.mark.parametrize("argv", [("--set-state", "aborted"), ("--env", "A=b")], ids=["set-state", "env"])

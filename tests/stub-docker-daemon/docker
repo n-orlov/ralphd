@@ -12,6 +12,9 @@ inspect the stub answered or explained itself, goes through unchanged. The stub'
 The CLI's owner check (`docker inspect --type container <name>`) is answered here: a name listed in
 STUB_DOCKER_CONTAINERS is the job container this registry launched for the run the name ends in,
 with its labels and its /run/ralphd bind, running when STUB_DOCKER_RUNNING lists it too.
+
+`docker ps --format <id, tab, label>`, doctor's stray search, prints the stub's ids with the labels of
+STUB_DOCKER_INSPECT_LABELS, when a test sets it.
 """
 import json
 import os
@@ -21,6 +24,13 @@ import sys
 STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stub-docker", "docker")
 
 argv = sys.argv[1:]
+if argv[:1] == ["ps"] and "--format" in argv and "STUB_DOCKER_INSPECT_LABELS" in os.environ:
+    listed = subprocess.run([STUB, *argv], capture_output=True, text=True)
+    held = json.loads(os.environ["STUB_DOCKER_INSPECT_LABELS"])
+    for cid in listed.stdout.split():
+        print(f"{cid}\t{held.get(cid, '')}")
+    sys.stderr.write(listed.stderr)
+    sys.exit(listed.returncode)
 if argv[:1] != ["inspect"]:
     os.execv(STUB, [STUB, *argv])
 res = subprocess.run([STUB, *argv], capture_output=True, text=True)

@@ -61,6 +61,13 @@ def reap_listing(run_id: str, prefix: str = "ralphd") -> list[str]:
             f'{{{{.ID}}}}\t{{{{.Label "{prefix}.role"}}}}\t{{{{.Label "{prefix}.reap"}}}}']
 
 
+def stray_listing(prefix: str = "ralphd") -> list[str]:
+    """The listing of `doctor`'s stray search: every container with the installation's run label,
+    its id and the run id it carries."""
+    return ["ps", "-a", "--filter", f"label={prefix}.run", "--format",
+            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.run"}}}}']
+
+
 class DockerLaunched(AssertionError):
     """A test below e2e tried to start the docker client itself."""
 

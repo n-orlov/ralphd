@@ -388,7 +388,8 @@ docker run -d --name ralphd-<run-id> --init \
   look does not count the run. Only `doctor --fix`, which replaces a
   container, looks for `ralphd-<run-id>` (`_dangling_run_entry(adopt=True)`)
   and resumes a run whose one has exited and passes the owner check.
-  `doctor`'s stray search lists the installation's own `<prefix>.run` label.
+  `doctor`'s stray search is one `docker ps` of the installation's own
+  `<prefix>.run` label, which prints each container's run id; it inspects none.
 - **The reap's check and the order of a removal.** `list_candidates`
   (`siblings.py`) reads each container's id, `<prefix>.role` and
   `<prefix>.reap` in one `docker ps` of the run label. Before `stop`, `rm` or

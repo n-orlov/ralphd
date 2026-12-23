@@ -10929,18 +10929,17 @@ def _registry_schema_issues(reg: Path) -> list[str]:
 
 def _stray_sibling_containers() -> list[dict]:
     """Containers labeled <prefix>.run=<id>, this installation's prefix, whose
-    run id has no registry dir."""
+    run id has no registry dir. The one listing carries the run ids, so no
+    container is asked about by itself: it may be one of a run whose label
+    prefix is not known (F.2)."""
     key = siblings_mod.label_key("run", label_prefix())
-    res = sh([DOCKER, "ps", "-aq", "--filter", f"label={key}"])
-    if res.returncode != 0 or not res.stdout.strip():
+    res = sh([DOCKER, "ps", "-a", "--filter", f"label={key}",
+              "--format", f'{{{{.ID}}}}\t{{{{.Label "{key}"}}}}'])
+    if res.returncode != 0:
         return []
     strays = []
-    for cid in res.stdout.split():
-        insp = sh([DOCKER, "inspect", "--format",
-                   f'{{{{index .Config.Labels "{key}"}}}}', cid])
-        if insp.returncode != 0:
-            continue
-        rid = insp.stdout.strip()
+    for line in res.stdout.splitlines():
+        cid, _, rid = (part.strip() for part in line.partition("\t"))
         if rid and not run_root(rid).exists():
             strays.append({"id": cid, "runId": rid})
     return strays

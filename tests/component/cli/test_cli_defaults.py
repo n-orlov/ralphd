@@ -10,7 +10,7 @@ import types
 import pytest
 
 from ralphd.cli import main as cli
-from tests.docker_boundary import InProcessCtl, fake_docker_installed, reap_listing
+from tests.docker_boundary import InProcessCtl, fake_docker_installed, reap_listing, stray_listing
 
 RUN = "r1"
 NAME = f"ralphd-{RUN}"
@@ -183,7 +183,7 @@ def test_doctor(ctl):
             f"    {stray.id[:12]}  ralphd.run=gone-run\n"
             "  clean up with: docker rm -f <id>") in res.stdout
     assert f"{RUN}  container={NAME} (exited)" in res.stdout
-    assert ctl.of("ps") == [["ps", "-aq", "--filter", "label=ralphd.run"]]
+    assert ctl.of("ps") == [stray_listing()]
     assert ["inspect", "--format", "{{.State.Running}}", NAME] in ctl.recorded()
     assert ctl.of("rm") == [] and ctl.fake.run_argvs() == []
 
