@@ -314,3 +314,11 @@ def test_control_a_non_terminal_state_reaps_nothing(tmp_path, docker_access):
     sup.docker_runner = FakeDocker([_c("sibling-1")])
     sup._reap_siblings_at_terminal("running")
     assert sup.docker_runner.calls == []
+
+
+def test_a_listing_docker_refuses_is_unknown_and_not_zero_containers():
+    def refused(argv):
+        return subprocess.CompletedProcess(argv, 1, "", "cannot connect to the daemon")
+
+    assert siblings.list_containers(RUN, refused, sibling_only=True) is None
+    assert siblings.live_container_count(RUN, refused) is None
