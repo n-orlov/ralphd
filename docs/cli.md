@@ -1182,7 +1182,9 @@ command reads from the HTTP framing whether a response is whole: the last chunk
 of a chunked body arrived, or all the bytes its `Content-Length` declares. A
 response that ends short of that, or has neither framing, counts as cut. This
 holds for the followed stream and for the backlog a pretty follow fetches
-first.
+first. A connection that breaks after the `0` of the last chunk, inside the line
+breaks that follow it, counts as a normal end, because every byte of the output
+has arrived by then.
 
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
