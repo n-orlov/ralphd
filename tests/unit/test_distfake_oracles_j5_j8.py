@@ -163,6 +163,29 @@ def test_j5_owes_a_running_assignments_missing_record_at_the_drains_end() -> Non
     assert causes.drain_end(held("holder_record_missing", catalogue=CATALOGUE)) == []
 
 
+@pytest.mark.parametrize("sent_as", ["event_ack", "welcome"])
+def test_j5_owes_the_hold_of_a_position_above_the_engines_events(sent_as: str) -> None:
+    """Due at the drain's end, reported or not; a worker that died before logging it lost it."""
+    event = {"record": "event", "assignment": "a-1", "epoch": 1, "at": 0.0, "seq": 1, "content": 1}
+
+    def given(position: int) -> dict[str, Any]:
+        one = {"run": "run-1", "epoch": 1, "position": position}
+        frame = {"type": sent_as, **one} if sent_as == "event_ack" else {"type": sent_as, "positions": [one]}
+        return record("delivery", WORKER, type=sent_as, frame=frame)
+
+    def owed(*tap: dict[str, Any]) -> list[str]:
+        ran = Durable(CATALOGUE, engines={("/root-a", "run-1"): (event,)}, installations={"/root-a": "inst-a"})
+        causes = Causes(CATALOGUE)
+        assert causes.observe(ran, tap) == []
+        return causes.drain_end(ran)
+
+    assert owed(given(1)) == []
+    one_violation(owed(given(2)), "history_conflict", "drain's end")
+    assert owed(given(2), record("process_death", WORKER)) == []
+    logged = record("evidence_write", WORKER, kind="ack_refusal")
+    one_violation(owed(given(2), logged, record("process_death", WORKER)), "history_conflict")
+
+
 # ---- J6 ------------------------------------------------------------------------------------------------
 
 

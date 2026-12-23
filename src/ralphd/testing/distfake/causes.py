@@ -9,7 +9,9 @@ frame is judged when its link reaches its number. What a stop delivers with hold
 
 Permitted and not required: `launch_ambiguous` and `execution_mismatch` of a run whose launcher or
 engine died (P.15), and `holder_record_missing` of a running assignment a manifest lacks, which is due
-at the drain's end (`Causes.drain_end`).
+at the drain's end (`Causes.drain_end`). So is the hold of a position a worker was given above what
+its engine produced, whether or not the worker ever reports its refusal; a worker that died before
+logging the refusal lost it, and owes nothing.
 
 Also judged, from the tap: no `cancelled` or `refused` written while the run lock has another holder;
 no resumed grant while another than its own engine holds the run lock; no link accepted whose
@@ -650,6 +652,7 @@ class Causes:
         self.beaten: dict[str, int] = {}  # node -> the highest attempt accepted or failed
         self.died: set[str] = set()  # every launcher and engine actor that ever died
         self.owed: set[Cause] = set()  # due at the drain's end
+        self.unlogged: dict[str, set[Cause]] = {}  # worker -> owed by refusals it has not logged
         for record in tap:
             self._note(record, [])
         self.read = len(tap)
@@ -666,6 +669,9 @@ class Causes:
             if actor == CONTROLLER:
                 self.links.clear()
             self.died.add(actor)
+            self.owed -= self.unlogged.pop(actor, set())
+        elif event == "evidence_write" and record.get("kind") == "ack_refusal":
+            self.unlogged.pop(actor, None)
         elif event == "link_acceptance":
             node, attempt = record["node"], record["attempt"]
             if attempt <= self.beaten.get(node, 0):
@@ -682,6 +688,34 @@ class Causes:
                 )
         elif event == "grant" and durable is not None:
             self._grant(record, durable, found)
+        elif event == "delivery" and actor != CONTROLLER and durable is not None:
+            self._position(record, durable)
+
+    def _position(self, record: Mapping[str, Any], durable: Durable) -> None:
+        """A position handed to a worker, by an `event_ack` or a `welcome`, above what the engine of
+        that epoch produced: its refusal holds the run (P.10)."""
+        frame, actor = record["frame"], record["actor"]
+        given = [frame] if frame.get("type") == "event_ack" else frame.get("positions", [])
+        installation = durable.catalogue.nodes.get(actor.partition(":")[2])
+        for one in given:
+            row = next((
+                row for row in durable.catalogue.assignments.values()
+                if (row["run"], row["epoch"]) == (one["run"], one["epoch"])
+            ), None)
+            if row is None:
+                continue  # never issued: the stop's, when the refusal is delivered
+            produced = max((
+                event["seq"]
+                for (root, run), events in durable.engines.items()
+                if run == one["run"] and durable.installations.get(root) == installation
+                for event in events
+                if event["record"] == "event" and event["epoch"] == one["epoch"]
+            ), default=0)
+            if row["installation"] == installation and one["position"] <= produced:
+                continue
+            cause = "history_conflict" if row["installation"] == installation else "conflicting_copy"
+            self.owed.add((one["run"], cause))
+            self.unlogged.setdefault(actor, set()).add((one["run"], cause))
 
     def _grant(self, record: Mapping[str, Any], durable: Durable, found: list[str]) -> None:
         assignment, actor = record["assignment"], record["actor"]

@@ -539,7 +539,8 @@ alone, never a worker's buffer or memory:
   does not permit, and none committed is lost. The prediction repeats the protocol's rules apart from the
   controller's code; a numbered frame is judged when its link reaches its number. `launch_ambiguous` and
   `execution_mismatch` are permitted after a launcher or engine death, and the missing record of a
-  running assignment is owed by the drain's end. No `cancelled` or `refused` is written while the run lock
+  running assignment and the hold of a position given above the engine's events are owed by the drain's
+  end. No `cancelled` or `refused` is written while the run lock
   has another holder, no resumed grant is given while another than its own engine holds it, and no
   accepted link's attempt is at or below an earlier accepted or failed one.
 - **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its
