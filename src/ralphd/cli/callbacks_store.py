@@ -248,6 +248,27 @@ class Store:
         so that two who look do not see each other."""
         return _held(self._run_path(run, "lock"))
 
+    def settled_run_file(self, run: Run) -> dict[str, Any] | None:
+        """The run file, or None also while a `start` or `resume` holds the
+        launch lock, since what it wrote there may be taken back. The file is
+        read with the lock held (shared), so that no such command can begin,
+        write and end in between."""
+        path = self._run_path(run, "lock")
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            # Nobody has ever held it, unless it was made while this read. The
+            # lock file is never removed.
+            record = self.run_file(run)
+            return None if path.exists() else record
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return self.run_file(run)
+        except BlockingIOError:
+            return None
+        finally:
+            os.close(fd)
+
     def try_lock_process(self) -> FileLock | None:
         """The lock of the background process, or None when another holds it.
         One kept over an `exec` was never free and is taken over as it is."""

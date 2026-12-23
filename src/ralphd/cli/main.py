@@ -3095,10 +3095,11 @@ def cmd_start(args):
         res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
                                           args.api_bind, bool(args.port))
         if res.returncode != 0:
-            if callbacks:
-                launches.remove()
             shutil.rmtree(rdir, ignore_errors=True)
             shutil.rmtree(cdir, ignore_errors=True)
+            if callbacks:
+                shutil.rmtree(ccdir, ignore_errors=True)
+                launches.remove()
             die(1, f"docker run failed: {res.stderr.strip()}")
         container = res.stdout.strip()
         launches.container(container)

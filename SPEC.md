@@ -649,6 +649,10 @@ then starts, for each inbox, the call that is due.
 - Every registration of the inbox is in the call, with the position it was read from and the
   one a success saves. Only the caller saves them, so a new process goes on where the old
   one stopped.
+- While a `start` or `resume` holds a run's launch lock (§10.2), the run's endings are
+  neither delivered nor counted as covered, its other events go out as usual and its
+  registrations are live. The run file is read with that lock held shared, so an ending
+  that a `resume` notes and takes back is never seen.
 - A registration is **idle** when the run's latest launch has ended and nothing of it waits.
 - The registrations and run file of a deleted run are removed. Bad record lines and a
   registration that cannot be read are counted in the log once.
@@ -7728,9 +7732,10 @@ record, so no event is missed, even when the run ends before `start` returns. `s
 such field. An empty command or one longer than 8 KiB exits `2` before anything is
 created. A registration that cannot be stored exits `1` before `docker run`, after
 removing what `start` had created. A failed `docker run` removes the registrations
-and the run file with the run's directories. A callback process that cannot be
-started changes no exit code. While `--on-event` is given, no usage error of `start`
-repeats an argument, which can be part of an unquoted command.
+and the run file with the run's directories, its control directory included. A
+callback process that cannot be started changes no exit code. While `--on-event` is
+given, no usage error of `start` repeats an argument, which can be part of an
+unquoted command.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from
@@ -7738,17 +7743,19 @@ before `resume` checks whether the container is running, across the port retries
 `docker run`, until the new container's id is in the run file, and never while it
 follows the run (`--no-detach`). A second `resume` waits for the lock and checks
 after it has it. While the lock is held, the process looks for no ending of that
-run. If the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a
-run that was registered and never got a container is reported as `container_died`.
+run, neither in docker nor in the record nor in the run file, and delivers none. If
+the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a run that
+was registered and never got a container is reported as `container_died`.
 
 `resume` changes the run file just before `docker run`, in one write: the new
 launch, which makes idle registrations live again, and the previous launch's ending
 where one is due. A failed `docker run` takes back what it wrote; an ending that was
-there before stays. A `resume` that stops earlier has changed nothing in the run
-file. It then makes sure that the process runs. A callbacks directory it cannot use
-is named on stderr and changes no exit code. `doctor --fix` resumes through the same
-code. For a run without a registration, `resume` writes `recordOffset` (§3.3) and
-does nothing else of this.
+there before stays. A registration made meanwhile then has that launch as the latest
+one again and gets its ending. A `resume` that stops earlier has changed nothing in
+the run file. It then makes sure that the process runs. A callbacks directory it
+cannot use is named on stderr and changes no exit code. `doctor --fix` resumes
+through the same code. For a run without a registration, `resume` writes
+`recordOffset` (§3.3) and does nothing else of this.
 
 - **Stated limits:** register after `resume` has returned, since a first
   registration that races one can take the previous launch's ending for the current

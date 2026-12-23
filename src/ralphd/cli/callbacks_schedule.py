@@ -16,6 +16,11 @@ goes on where the old one stopped. A registration's waiting events are those
 after its saved position, or after its `start` position before the first
 success; `park`, the open park a registration began with, waits until then.
 
+While a `start` or `resume` holds a run's launch lock, no ending of that run is
+looked for: `resume` notes one just before its `docker run` and takes it back
+when that fails. The run's other events go out, and an ending that is still
+there once the lock is free is found then.
+
 A registration is **idle** when the run's latest launch has ended and nothing of
 it waits. The files of a deleted run are removed here.
 
@@ -56,13 +61,15 @@ def read_registration(store: Store, registration: dict[str, Any],
     """What of one registration waits, and the reading it comes from. `saved` is
     its position in the inbox file, None before the first successful call;
     `first_line` is the hash of the record's first line as seen before, for a
-    position that does not hold one yet."""
+    position that does not hold one yet. While the run's launch lock is held the
+    reading holds no ending, covers none and says that the latest launch goes on."""
     run = Run(registration["stateDir"], registration["run"])
     start = Position.from_json(registration["start"])
     position = start if saved is None else Position.from_json(saved)
     if position.first is None and first_line is not None:
         position = replace(position, first=first_line)
-    record = store.run_file(run)
+    record = store.settled_run_file(run)
+    # without a launch no ending is found, and none counts as covered
     reading = read_run(run, position, launches=record["launches"] if record else (),
                        start=start, now=now, first_seen=first_seen)
     events = reading.events

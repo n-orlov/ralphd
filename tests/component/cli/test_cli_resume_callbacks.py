@@ -253,12 +253,12 @@ def witness(desk: Desk, run_id: str) -> None:
                    what=f"the death of {run_id}")
 
 
-@pytest.mark.parametrize("hook", ["on-rm", "on-run"])
-def test_a_slow_resume_is_reported_as_no_death(desk, hook):
-    begun(desk)
-    if hook == "on-run":
-        desk.append("state", state="exhausted")  # so resume writes no ending
+def begin_slow_resume(desk: Desk, hook: str, then: str = "") -> subprocess.Popen:
+    """A `resume` that docker holds at `hook`, and does `then` when released, with
+    the background process looking on. It has looked at the run meanwhile: it
+    has delivered an event written during the wait."""
     held = desk.hold(hook)
+    desk.hook(hook, (desk.dir / hook).read_text() + then)
     with desk.store.try_lock_process():  # until the resume holds the launch lock
         child = desk.spawn("resume", "my-run")
         desk.marked(held)
@@ -266,16 +266,114 @@ def test_a_slow_resume_is_reported_as_no_death(desk, hook):
         [sys.executable, "-P", "-c", PROCESS], env=desk.environment(), cwd="/",
         start_new_session=True, stdin=subprocess.DEVNULL)
     desk.children.append(process)
-
     witness(desk, "witness-1")
     witness(desk, "witness-2")
+    desk.append("task", taskId="001", newStatus="failed")
+    wait_for_event(lambda: saved_position(desk), what="the call for the event")
+    assert process.poll() is None
+    return child
+
+
+def called(desk: Desk) -> list[dict]:
+    """The events the run's command was called with so far."""
+    path = desk.dir / "calls-made"
+    lines = path.read_text().splitlines(keepends=True) if path.exists() else []
+    return [event for line in lines if line.endswith("\n")
+            for event in json.loads(line)["events"]]
+
+
+def saved_position(desk: Desk) -> dict | None:
+    """The run's position, None until the first call's result is saved."""
+    [registration] = desk.registrations()
+    inbox = desk.store.inbox(registration["command"]) or {}
+    return inbox.get("positions", {}).get(registration["id"])
+
+
+def ended(desk: Desk) -> list[dict]:
+    return [event for event in called(desk) if event["type"] == "run_ended"]
+
+
+def assert_no_ending_was_told(desk: Desk) -> None:
+    assert [event["type"] for event in called(desk)] == ["task_failed"]
+    assert saved_position(desk)["endings"] == 0
+    assert not idle(desk)
+
+
+@pytest.mark.parametrize("hook, state, reason", [
+    ("on-rm", None, "container_died"),
+    ("on-run", None, "container_died"),  # noted by resume itself before docker run
+    ("on-run", "exhausted", "exhausted"),
+])
+def test_a_slow_resume_is_reported_as_no_death(desk, hook, state, reason):
+    begun(desk)
+    if state:
+        desk.append("state", state=state)
+    child = begin_slow_resume(desk, hook, f"touch {shlex.quote(str(desk.dir / 'running'))}"
+                              if hook == "on-run" else "")
+    if hook == "on-rm":
+        desk.hook("on-run", f"touch {shlex.quote(str(desk.dir / 'running'))}")
 
     launches = desk.launches()
     assert len(launches) == (2 if hook == "on-run" else 1)
-    assert [launch.get("ending") for launch in launches] == [None] * len(launches)
-    assert process.poll() is None
+    assert "ending" not in launches[-1]
+    assert_no_ending_was_told(desk)
 
     desk.release()
     _out, err = child.communicate(timeout=wait_bound())
     assert child.returncode == 0, err
+    [event] = wait_for_event(lambda: ended(desk) or None,
+                             what="the ending of the launch before")
+    assert event["reason"] == reason
     assert desk.launches()[-1]["container"] == "f" * 64
+    assert "ending" not in desk.launches()[-1], "the new container runs"
+
+
+def test_an_ending_that_a_slow_resume_takes_back_is_not_told(desk):
+    begun(desk)
+    before = desk.store.run_file(desk.run())
+    running = shlex.quote(str(desk.dir / "running"))
+    # the old container shows as running again, so docker shows no death either
+    child = begin_slow_resume(desk, "on-run",
+                              f"touch {running}; echo no-room >&2; exit 125")
+    assert desk.launches()[0]["ending"]["reason"] == "container_died"
+    assert_no_ending_was_told(desk)
+
+    desk.release()
+    _out, err = child.communicate(timeout=wait_bound())
+    assert child.returncode == 1 and "no-room" in err
+    assert desk.store.run_file(desk.run()) == before
+    # the process has looked again: it delivers what is written now
+    desk.append("task", taskId="002", newStatus="failed")
+    wait_for_event(lambda: called(desk)[1:] or None, what="the event after it")
+    assert [event["type"] for event in called(desk)] == ["task_failed"] * 2
+
+    (desk.dir / "running").unlink()
+    [event] = wait_for_event(lambda: ended(desk) or None, what="the death")
+    assert event["reason"] == "container_died"
+    assert len(desk.launches()) == 1
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["resumed", "failed"])
+def test_registering_during_a_resume_returns_and_follows_what_became_of_it(desk, fails):
+    begun(desk)
+    held = desk.hold("on-run")
+    desk.hook("on-run", (desk.dir / "on-run").read_text()
+              + ("exit 125" if fails else f"touch {shlex.quote(str(desk.dir / 'running'))}"))
+    with desk.store.try_lock_process():
+        resuming = desk.spawn("resume", "my-run")
+        desk.marked(held)
+        registering = desk.spawn("on-event", "my-run", "--exec", desk.noting("second"))
+        _out, err = registering.communicate(timeout=wait_bound())
+        assert registering.returncode == 0, err
+        assert resuming.poll() is None, "it did not wait for the resume"
+        assert desk.deliver("second") == []
+        desk.release()
+        resuming.communicate(timeout=wait_bound())
+
+    assert resuming.returncode == (1 if fails else 0)
+    if fails:  # the launch before is the latest one still, and it is over
+        assert desk.watch() == "container_died"
+        assert desk.deliver("second") == [("run_ended", "container_died")]
+    else:  # the ending of the launch before is not in force any more
+        assert desk.deliver("second") == []
+        assert desk.deliver() == [("run_ended", "container_died")]

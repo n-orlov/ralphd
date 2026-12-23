@@ -193,10 +193,25 @@ class Launches:
         try:
             with self.store.registry() as reg:
                 take_back(self.store, reg, self.run, self._added)
+                self._uncover(reg)
         except (OSError, StoreError) as exc:
             self._cannot("updated", exc)
         self.release()
         self.ensure_process()
+
+    def _uncover(self, reg: Registry) -> None:
+        """A registration made while the new launch was in the run file counts
+        the ending of the one before as covered. That one is the latest again,
+        so its ending is still in force and is to be delivered."""
+        launches = (self.store.run_file(self.run) or {}).get("launches", [])
+        for registration in self.store.registrations(self.run):
+            try:
+                start = Position.from_json(registration["start"])
+            except (KeyError, TypeError):
+                continue  # not one that is ever read
+            if start.endings >= len(launches) > 0:
+                reg.write_registration({**registration, "start": replace(
+                    start, endings=len(launches) - 1).to_json()})
 
     def ensure_process(self) -> ProcessState | None:
         """After the new launch is stored, or taken back: start the process if

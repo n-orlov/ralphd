@@ -297,7 +297,7 @@ def test_a_failed_docker_run_removes_the_registration_with_the_run(desk):
     result = desk.start(f"true {SECRET}", f"false {SECRET}")
 
     assert result.returncode == 1 and "no-such-image" in result.stderr
-    assert not desk.rdir().exists() and not desk.cdir().exists()
+    assert not list(desk.registry.rglob("*my-run*")), "control directory included"
     assert desk.registrations() == []
     assert desk.store.run_file(desk.run()) is None
     assert not desk.store.launch_lock_held(desk.run())
