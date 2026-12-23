@@ -2023,10 +2023,11 @@ higher number is left alone and named in the log. All locks are `flock`s, so a k
 holder frees them, and their files stay. Nothing about a callback reaches a run directory,
 a config directory or a container. A deleted run takes its registrations and run file
 with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
-removes them once the run directory is gone. It checks before it touches anything that they
-can be removed. Then, holding the registry lock, it moves the run directory aside, removes
-them and only then deletes it (`callbacks_register.delete_run`): the move is one step that
-can be undone, so a file that cannot be removed brings the run and its callbacks back. The
+removes them once the run directory is gone (`callbacks_register.forget_deleted`). The
+deletion is one-way: no lock of the callbacks is held while the directory goes, and nothing is
+put back. A first registration that races it is caught by `register`, which looks for the run
+directory after storing, under the registry lock. What cannot be removed is told on stderr and
+left to the callback process. The
 layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process

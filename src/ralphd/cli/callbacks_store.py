@@ -34,14 +34,13 @@ directory, and no error or log line quotes a file's content.
 from __future__ import annotations
 
 import contextlib
-import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -199,44 +198,6 @@ class Registry:
         self._lock.fileno()
         return self._store._remove(self._store._run_path(run, "json"))
 
-    def take_away(self, run: Run, registration_ids: Iterable[str]) -> dict[Path, bytes]:
-        """Remove the run file and these registrations, all of them or, when
-        that raises, none: what was removed, for `put_back`."""
-        self._lock.fileno()
-        taken: dict[Path, bytes] = {}
-        try:
-            for path in self._files(run, registration_ids):
-                if self._store._newer(path):
-                    continue  # left alone
-                with contextlib.suppress(FileNotFoundError):
-                    taken[path] = path.read_bytes()
-                    os.unlink(path)
-        except BaseException:
-            self.put_back(taken)
-            raise
-        return taken
-
-    def put_back(self, taken: dict[Path, bytes]) -> None:
-        self._lock.fileno()
-        for path, data in taken.items():
-            if not path.exists():
-                self._store._replace(path, data)
-
-    def _files(self, run: Run, registration_ids: Iterable[str]) -> list[Path]:
-        return [self._store._run_path(run, "json"),
-                *filter(None, map(self._store._registration_path, registration_ids))]
-
-    def check_removable(self, run: Run, registration_ids: Iterable[str]) -> None:
-        """Raise what would keep these files from being removed, if anything."""
-        self._lock.fileno()
-        for path in self._files(run, registration_ids):
-            if path.is_dir():
-                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
-            if path.exists() and not os.access(path.parent, os.W_OK | os.X_OK):
-                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
-                                      str(path.parent))
-
-
 class Store:
     def __init__(self, root: Path | None = None) -> None:
         self.root = default_root() if root is None else Path(root)
@@ -274,6 +235,18 @@ class Store:
     def registration(self, registration_id: str) -> dict[str, Any] | None:
         path = self._registration_path(registration_id)
         return None if path is None else self._read_json(path)
+
+    def runs_with_files(self) -> list[Run]:
+        """The runs that have a readable run file."""
+        try:
+            names = sorted(os.listdir(self.root / "runs"))
+        except FileNotFoundError:
+            return []
+        records = (self._read_json(self.root / "runs" / name) for name in names
+                   if name.endswith(".json") and not name.startswith("."))
+        return [Run(record["stateDir"], record["run"]) for record in records
+                if record is not None and isinstance(record.get("stateDir"), str)
+                and isinstance(record.get("run"), str)]
 
     def run_file(self, run: Run) -> dict[str, Any] | None:
         return self._read_json(self._run_path(run, "json"))

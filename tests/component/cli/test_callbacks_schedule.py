@@ -574,9 +574,9 @@ def test_the_files_of_a_deleted_run_are_removed(desk):
     assert desk.store.run_file(desk.run("kept")) is not None
 
 
-def test_a_run_that_an_rm_has_put_back_keeps_its_callbacks(desk, monkeypatch):
-    """An `rm` moves the run directory aside under the registry lock, and back
-    when it cannot delete it: a look that found it gone waits for that lock."""
+def test_a_run_that_is_there_again_keeps_its_callbacks(desk, monkeypatch):
+    """A look found the run directory gone, and it is back before the registry
+    lock is had: the second look under the lock sees it."""
     key = desk.register()
     desk.failed("001")
     directory = desk.record().parent
@@ -584,18 +584,33 @@ def test_a_run_that_an_rm_has_put_back_keeps_its_callbacks(desk, monkeypatch):
     directory.rename(aside)
     registry = desk.store.registry
 
-    def once_the_rm_is_over():
-        aside.rename(directory)
+    def once_it_is_back():
+        if aside.exists():
+            aside.rename(directory)
         return registry()
 
     with monkeypatch.context() as patched:
-        patched.setattr(desk.store, "registry", once_the_rm_is_over)
+        patched.setattr(desk.store, "registry", once_it_is_back)
         desk.look(at=1)
     assert directory.exists()
     assert [r["id"] for r in desk.store.registrations()] == [key]
     assert desk.store.run_file(desk.run()) is not None
     desk.look(at=45)
     assert desk.delivered() == [("my-run", "001")]
+
+
+def test_a_run_file_without_a_registration_goes_only_with_its_run(desk):
+    desk.register()
+    with desk.store.registry() as reg:
+        for run_id in ("deleted", "there"):
+            reg.write_run(desk.run(run_id), {"launches": []})
+    desk.record("there").parent.mkdir(parents=True)
+
+    desk.look(at=1)
+
+    assert desk.store.run_file(desk.run("deleted")) is None
+    assert desk.store.run_file(desk.run("there")) is not None
+    assert desk.store.run_file(desk.run()) is not None
 
 
 def test_bad_lines_and_a_broken_registration_are_logged_once_and_hold_nothing_back(desk):

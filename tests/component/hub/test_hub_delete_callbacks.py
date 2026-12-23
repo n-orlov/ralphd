@@ -1,4 +1,5 @@
-"""PRD C.2: the hub's delete takes a run's registrations and run file with it.
+"""PRD C.2: the hub's delete takes a run's registrations and run file with it,
+after the run directory, and a delete is never taken back.
 
 The hub's own server over a temp registry and an in-process docker, as in
 `test_hub_delete`. No `ralphctl` command runs, so no background process could
@@ -13,14 +14,23 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_store
+from ralphd.cli import callbacks_process, callbacks_store
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_register import register
+from ralphd.cli.callbacks_schedule import Scheduler
 from ralphd.cli.callbacks_store import ENV_DIR, Run, Store
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch) -> Store:
+def started(monkeypatch) -> list[Store]:
+    """Stands for the start of the background process: the calls of it."""
+    calls: list[Store] = []
+    monkeypatch.setattr(callbacks_process, "start_process", calls.append)
+    return calls
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch, started) -> Store:
     monkeypatch.setenv(ENV_DIR, str(tmp_path / "callbacks"))
     return Store(tmp_path / "callbacks")
 
@@ -94,57 +104,128 @@ def test_they_stay_while_the_run_directory_could_not_be_removed(make_hub, store,
     assert kept(store, run) == (1, True)
 
 
+def test_a_delete_of_a_run_without_callbacks_creates_no_callbacks_directory(
+        make_hub, store):
+    hub = make_hub()
+    hub.seed("hub-plain", state="succeeded")
+
+    code, body = hub.delete("hub-plain")
+
+    assert code == 200, body
+    assert not hub.run_dir("hub-plain").exists()
+    assert not store.root.exists()
+
+
+def around_the_removal(monkeypatch, run_id: str, *, before=None, after=None) -> None:
+    """Call `before` and `after` around the removal of the run directory."""
+    rmtree = shutil.rmtree
+
+    def removes(path, *args, **kwargs):
+        ours = Path(path).name == run_id and Path(path).parent.name != "configs"
+        if ours and before:
+            before()
+        rmtree(path, *args, **kwargs)
+        if ours and after:
+            after()
+
+    monkeypatch.setattr(cli_main.shutil, "rmtree", removes)
+
+
+def test_a_first_registration_made_before_the_directory_goes_does_not_outlive_it(
+        make_hub, store, monkeypatch):
+    hub = make_hub()
+    hub.seed("hub-early", state="succeeded")
+    run = Run.at(hub.registry, "hub-early")
+    stored = []
+    around_the_removal(monkeypatch, "hub-early", before=lambda: (
+        register(store, run, "true", os.environ), stored.append(kept(store, run))))
+
+    code, body = hub.delete("hub-early")
+
+    assert code == 200, body
+    assert stored == [(1, True)]
+    assert kept(store, run) == (0, False)
+
+
+def test_a_first_registration_made_once_the_directory_is_gone_stores_nothing(
+        make_hub, store, monkeypatch):
+    hub = make_hub()
+    hub.seed("hub-late", state="succeeded")
+    run = Run.at(hub.registry, "hub-late")
+    refused = []
+
+    def too_late():
+        with pytest.raises(callbacks_store.RunGone):
+            register(store, run, "true", os.environ)
+        refused.append(kept(store, run))
+
+    around_the_removal(monkeypatch, "hub-late", after=too_late)
+
+    code, body = hub.delete("hub-late")
+
+    assert code == 200, body
+    assert refused == [(0, False)]
+    assert kept(store, run) == (0, False)
+
+
+def said_left(said: str, run_id: str, path: Path) -> None:
+    """The hub's log: the run is deleted, what is left, why, and who removes it."""
+    assert f"{run_id} is deleted, but its callback registrations and run file" in said
+    assert str(path) in said
+    assert "the callback process removes what is left" in said
+
+
 @pytest.mark.parametrize("container", [False, True])
-def test_a_run_whose_callbacks_cannot_be_removed_is_not_deleted(
-        make_hub, store, container):
+def test_callbacks_that_cannot_be_removed_do_not_keep_the_run(
+        make_hub, store, started, capsys, container):
     hub = make_hub(container=container)
     run = seed(hub, store, "hub-locked")
     lock = store.root / "registry.lock"
     lock.unlink()
     lock.mkdir()
+    capsys.readouterr()
 
     code, body = hub.delete("hub-locked")
 
-    assert code == 500, body
-    assert body["error"] == ("could not remove hub-locked with its callbacks "
-                             f"({lock}: Is a directory) — hub-locked was not deleted")
-    assert hub.run_dir("hub-locked").exists()
-    assert kept(store, run) == (1, True)
-
-    # once it is repaired, the same request takes both
-    lock.rmdir()
-    code, body = hub.delete("hub-locked")
     assert (code, body) == (200, {"removed": "hub-locked", "stoppedContainer": container})
+    said_left(capsys.readouterr().err, "hub-locked", lock)
     assert not hub.run_dir("hub-locked").exists()
+    assert kept(store, run) == (1, True)
+    assert len(started) == 1
+
+    lock.rmdir()
+    Scheduler(store).look()
+
     assert kept(store, run) == (0, False)
 
 
-def test_a_removal_that_fails_once_the_run_is_gone_brings_both_back(
-        make_hub, store, monkeypatch):
+def test_one_look_of_the_process_removes_what_a_failed_removal_left(
+        make_hub, store, monkeypatch, capsys):
     hub = make_hub()
     run = seed(hub, store, "hub-half")
     register(store, run, "false", os.environ)
     unlink = os.unlink
-    there = []
+    tried = []
 
     def last_one_fails(path, *args, **kwargs):
         if str(path).startswith(str(store.root / "registrations" / "cb-")):
-            there.append(hub.run_dir("hub-half").exists())
-            if len(there) == 2:
+            tried.append(Path(path))
+            if len(tried) == 2:
                 raise OSError(5, "Input/output error", str(path))
         unlink(path, *args, **kwargs)
 
+    capsys.readouterr()
     with monkeypatch.context() as patched:
         patched.setattr(callbacks_store.os, "unlink", last_one_fails)
         code, body = hub.delete("hub-half")
 
-    assert there == [False, False]
-    assert code == 500, body
-    assert body["error"].endswith("Input/output error) — hub-half was not deleted")
-    assert (hub.run_dir("hub-half") / "status.json").exists()
-    assert kept(store, run) == (2, True)
-
-    code, body = hub.delete("hub-half")
     assert code == 200, body
+    said = capsys.readouterr().err
+    said_left(said, "hub-half", tried[-1])
+    assert f"({tried[-1]}: Input/output error)" in said
     assert not hub.run_dir("hub-half").exists()
+    assert kept(store, run) == (1, False)
+
+    Scheduler(store).look()
+
     assert kept(store, run) == (0, False)

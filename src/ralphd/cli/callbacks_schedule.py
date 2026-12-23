@@ -48,7 +48,7 @@ from .callbacks_caller import (
     start_caller,
 )
 from .callbacks_payload import CALL_BYTES, build_call
-from .callbacks_reader import Position, Reading, Wakeup, read_run
+from .callbacks_reader import Position, Reading, Wakeup, read_run, run_gone
 from .callbacks_store import FileLock, Run, Store, StoreError
 
 BURST_S = 45.0
@@ -280,6 +280,7 @@ class Scheduler:
         self._forget(inboxes)
         if gone:
             self._remove(gone)
+        self._remove_run_files()
         return inboxes, idle, live
 
     def _call(self, inbox: _Inbox, now: datetime) -> Call | None:
@@ -358,7 +359,7 @@ class Scheduler:
 
     def _remove(self, gone: list[tuple[dict, dict | None, str | None]]) -> None:
         """Remove the files of deleted runs. Each is looked at again under the
-        lock: an `rm` that could not delete its run has put it back."""
+        lock: the run may have been started again meanwhile."""
         runs = set()
         try:
             with self.store.registry() as reg:
@@ -374,6 +375,20 @@ class Scheduler:
                         self.store.log(f"{key} removed: run {run.run_id} was deleted")
                 for run in runs:
                     if not self.store.registrations(run):
+                        reg.remove_run(run)
+        except (OSError, StoreError) as exc:
+            self.store.log(f"a deleted run's files stay: {type(exc).__name__}")
+
+    def _remove_run_files(self) -> None:
+        """Remove the run files of deleted runs that no registration is left
+        of, which a failed removal can leave: no registration leads to them."""
+        try:
+            gone = [run for run in self.store.runs_with_files() if run_gone(run)]
+            if not gone:
+                return
+            with self.store.registry() as reg:
+                for run in gone:
+                    if run_gone(run) and not self.store.registrations(run):
                         reg.remove_run(run)
         except (OSError, StoreError) as exc:
             self.store.log(f"a deleted run's files stay: {type(exc).__name__}")

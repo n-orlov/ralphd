@@ -672,8 +672,8 @@ then starts, for each inbox, the call that is due.
   `docker run` makes that launch the latest again and its ending due.
 - A registration is **idle** when the run's latest launch has ended and nothing of it waits.
 - The registrations and run file of a deleted run are removed, after a second look under the
-  registry lock: an `rm` that cannot complete puts its run back. Bad record lines and a
-  registration that cannot be read are counted in the log once.
+  registry lock: the run may be there again. So is a deleted run's file that no registration is
+  left of. Bad record lines and a registration that cannot be read are counted in the log once.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.
@@ -7583,14 +7583,14 @@ the failure record of each of their inboxes that is failing. It shows no command
 no exit code. `rm` and the hub's delete share one removal sequence (`remove_run_state`),
 which, once the run directory is gone, removes the run's registrations and run file. A run
 directory that is still there keeps them, `stop`, `abort`, `pause` and `repair` touch
-neither. The two go together or not at all: when the registrations cannot be removed, `rm`
-exits `5` and the hub's delete answers `500` with the reason, and both are kept. That is
-checked before the container is touched. Then, under the registry lock, the run directory of
-a run with registrations is moved aside in one step, its registrations and run file are
-removed, and only then is it deleted; a removal that fails puts the files and the directory
-back. A registration that waited for the lock finds the run gone and is refused with `3`. For
-a run without registrations the directory is deleted in place, and no callbacks directory is
-created.
+neither. Deletion is one-way. The run directory is deleted first, with no callbacks lock held;
+once it is gone, the registrations and the run file are removed under the registry lock, and a
+user without a callbacks directory gets none. `on-event --exec` stores its registration and
+then, still under that lock, looks for the run directory: without it, it removes what it
+stored and exits `3`. So in either order of a delete and a first registration nothing is left.
+When the files cannot be removed, the run is deleted all the same: `rm` exits `0`, the hub
+answers as for any deletion, stderr (the hub's log) names the file in the way and the reason,
+and the callback process, started if it is not running, removes them at a later look.
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare
