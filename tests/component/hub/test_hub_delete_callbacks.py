@@ -92,15 +92,46 @@ def test_they_stay_while_the_run_directory_could_not_be_removed(make_hub, store,
     assert kept(store, run) == (1, True)
 
 
-def test_a_callbacks_directory_that_cannot_be_used_does_not_fail_the_delete(
-        make_hub, store, capsys):
-    hub = make_hub()
-    seed(hub, store, "hub-locked")
-    (store.root / "registry.lock").unlink()
-    (store.root / "registry.lock").mkdir()
+@pytest.mark.parametrize("container", [False, True])
+def test_a_run_whose_callbacks_cannot_be_removed_is_not_deleted(
+        make_hub, store, container):
+    hub = make_hub(container=container)
+    run = seed(hub, store, "hub-locked")
+    lock = store.root / "registry.lock"
+    lock.unlink()
+    lock.mkdir()
 
     code, body = hub.delete("hub-locked")
 
-    assert code == 200, body
+    assert code == 500, body
+    assert body["error"] == ("could not remove the callbacks of hub-locked "
+                             f"({lock}: Is a directory) — hub-locked was not deleted")
+    assert hub.run_dir("hub-locked").exists()
+    assert kept(store, run) == (1, True)
+
+    # once it is repaired, the same request takes both
+    lock.rmdir()
+    code, body = hub.delete("hub-locked")
+    assert (code, body) == (200, {"removed": "hub-locked", "stoppedContainer": container})
     assert not hub.run_dir("hub-locked").exists()
-    assert "the callbacks of hub-locked cannot be removed" in capsys.readouterr().err
+    assert kept(store, run) == (0, False)
+
+
+def test_a_removal_that_fails_after_the_run_is_gone_is_no_success(make_hub, store,
+                                                                  monkeypatch):
+    hub = make_hub()
+    run = seed(hub, store, "hub-half")
+    rmtree = shutil.rmtree
+
+    def breaks_the_run_file(path, *args, **kwargs):
+        rmtree(path, *args, **kwargs)
+        if Path(path) == hub.run_dir("hub-half"):
+            store._run_path(run, "json").unlink()
+            store._run_path(run, "json").mkdir()
+
+    monkeypatch.setattr(cli_main.shutil, "rmtree", breaks_the_run_file)
+
+    code, body = hub.delete("hub-half")
+
+    assert code == 500, body
+    assert "hub-half was deleted; `ralphctl on-event hub-half --remove`" in body["error"]

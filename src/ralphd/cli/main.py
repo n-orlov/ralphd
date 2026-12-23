@@ -8407,7 +8407,8 @@ def container_record_exists(run_id: str) -> bool:
 
 
 class RunRemovalError(RuntimeError):
-    """The run's job container could not be removed, so nothing was deleted."""
+    """The run was not deleted, or not with everything that belongs to it: its
+    job container or its callbacks could not be removed."""
 
 
 def remove_run_state(run_id: str, *, container_exists: bool,
@@ -8429,7 +8430,13 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     E.2: a job container docker would not remove raises `RunRemovalError`
     before any directory is touched -- a run whose container is still there
     keeps its state.
+
+    PRD C.2: the run's callback registrations and run file go once the run dir
+    is gone. Callbacks that cannot be removed raise the same error, before the
+    container or a directory is touched.
     """
+    with _callbacks_go_too(run_id):
+        pass  # only asked here: no lock is held while docker works
     if container_exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
@@ -8442,24 +8449,31 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     else:
         # No container record: nothing to stop, but siblings can outlive it.
         _reap_siblings(run_id)
-    shutil.rmtree(run_root(run_id), ignore_errors=True)
-    shutil.rmtree(config_root(run_id), ignore_errors=True)
-    _forget_callbacks(run_id)
+    with _callbacks_go_too(run_id):
+        shutil.rmtree(run_root(run_id), ignore_errors=True)
+        shutil.rmtree(config_root(run_id), ignore_errors=True)
 
 
-def _forget_callbacks(run_id: str) -> None:
-    """PRD C.2: a deleted run takes its registrations and run file with it
-    (`stop`, `abort`, `pause` and `repair` delete no run and leave both). The
-    run is already gone, so a callbacks directory that cannot be used changes
-    no outcome and is only told."""
+@contextlib.contextmanager
+def _callbacks_go_too(run_id: str):
+    """`callbacks_register.deleting` for this run: a callbacks directory that
+    cannot be used is a `RunRemovalError`, never a run reported as removed whose
+    registrations are still there."""
     from . import callbacks_register
 
+    run = callbacks_store.Run.at(registry(), run_id)
     try:
-        callbacks_register.forget_deleted(
-            callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id))
+        with callbacks_register.deleting(callbacks_store.Store(), run):
+            yield
     except (OSError, callbacks_store.StoreError) as exc:
-        print(f"ralphctl: the callbacks of {run_id} cannot be removed: "
-              f"{getattr(exc, 'strerror', None) or exc}", file=sys.stderr)
+        problem = getattr(exc, "strerror", None) or str(exc)
+        if getattr(exc, "filename", None):
+            problem = f"{exc.filename}: {problem}"
+        outcome = (f"{run_id} was not deleted" if run_root(run_id).exists() else
+                   f"{run_id} was deleted; `ralphctl on-event {run_id} --remove` "
+                   "removes them")
+        raise RunRemovalError(f"could not remove the callbacks of {run_id} "
+                              f"({problem}) — {outcome}") from exc
 
 
 def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:

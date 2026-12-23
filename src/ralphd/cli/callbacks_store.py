@@ -29,13 +29,14 @@ directory, and no error or log line quotes a file's content.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -177,6 +178,18 @@ class Registry:
     def remove_run(self, run: Run) -> bool:
         self._lock.fileno()
         return self._store._remove(self._store._run_path(run, "json"))
+
+    def check_removable(self, run: Run, registration_ids: Iterable[str]) -> None:
+        """Raise what would keep these files from being removed, if anything."""
+        self._lock.fileno()
+        paths = [self._store._run_path(run, "json"),
+                 *filter(None, map(self._store._registration_path, registration_ids))]
+        for path in paths:
+            if path.is_dir():
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+            if path.exists() and not os.access(path.parent, os.W_OK | os.X_OK):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
+                                      str(path.parent))
 
 
 class Store:

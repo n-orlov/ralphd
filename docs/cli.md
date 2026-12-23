@@ -2926,8 +2926,11 @@ Once the run directory is gone, `rm` also removes the run's
 [callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
 what they had not delivered is lost. The hub's delete does the same. A refused `rm`, or a run
 directory that could not be removed, keeps them, and `stop`, `abort`, `pause` and `repair`
-touch neither. A callbacks directory that cannot be used is told on stderr and changes no
-exit code.
+touch neither. When the registrations cannot be removed, for example because the callbacks
+directory cannot be used, `rm` exits `5`, names the file in its way and deletes nothing, not
+even the container under `--force`; the hub's delete answers `500` with the same reason. If
+the removal fails only after the run directory is gone, the exit code is `5` as well, and
+`ralphctl on-event <run-id> --remove` clears them.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
@@ -5321,7 +5324,8 @@ JSON endpoints served under `/api/`:
   (v0.43 E.2): a container docker neither shows nor reports missing (an
   unreachable or refusing daemon) answers `409` "cannot tell whether this run's
   container exists …" with nothing deleted, and a container docker will not
-  remove answers `500` with the run kept.
+  remove answers `500` with the run kept. So do callback registrations that cannot
+  be removed ([`rm`](#ralphctl-rm-run-id---force)), with the container kept too.
 
   Which of the two answers a run would get is also *published*, as
   `deletable`/`deleteRefusal` on `GET /api/runs`' rows and on

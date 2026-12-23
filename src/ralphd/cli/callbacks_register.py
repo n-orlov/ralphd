@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -263,15 +263,33 @@ def remove(store: Store, run: Run, registration_id: str | None = None) -> list[s
     return removed
 
 
-def forget_deleted(store: Store, run: Run) -> None:
-    """For `rm` and the hub's delete, after they removed the run: its
-    registrations and run file go too. A run whose directory is still there
-    keeps them."""
-    if not store.registrations(run) and store.run_file(run) is None:
-        return  # nothing is created for a user with no callback
-    with store.registry() as reg:
-        if run_gone(run):  # under the lock: not started again meanwhile
-            _forget(store, reg, run)
+@contextlib.contextmanager
+def deleting(store: Store, run: Run) -> Iterator[None]:
+    """For `rm` and the hub's delete, around the removal of the run directory:
+    the run's registrations and run file go once the directory is gone, and stay
+    when it is still there after the block.
+
+    What would keep them from going is raised before the block, so that no run
+    is deleted without them. From then on the registry lock is held, except for
+    a run that has none: nothing is created for a user with no callback."""
+    with contextlib.ExitStack() as held:
+        reg = None
+        if _has_callbacks(store, run):
+            reg = held.enter_context(store.registry())
+            reg.check_removable(
+                run, [r["id"] for r in store.registrations(run)])
+        yield
+        if not run_gone(run):
+            return
+        if reg is None:
+            if not _has_callbacks(store, run):
+                return
+            reg = held.enter_context(store.registry())  # registered meanwhile
+        _forget(store, reg, run)
+
+
+def _has_callbacks(store: Store, run: Run) -> bool:
+    return bool(store.registrations(run)) or store.run_file(run) is not None
 
 
 def _forget(store: Store, reg: Registry, run: Run) -> None:

@@ -2023,7 +2023,9 @@ higher number is left alone and named in the log. All locks are `flock`s, so a k
 holder frees them, and their files stay. Nothing about a callback reaches a run directory,
 a config directory or a container. A deleted run takes its registrations and run file
 with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
-removes them once the run directory is gone. The layout is in SPEC.md 3.3.
+removes them once the run directory is gone. It checks before it touches anything that they
+can be removed, and holds the registry lock while the directory goes, so a run is not
+deleted without them. The layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

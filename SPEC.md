@@ -7570,7 +7570,9 @@ the failure record of each of their inboxes that is failing. It shows no command
 no exit code. `rm` and the hub's delete share one removal sequence (`remove_run_state`),
 which, once the run directory is gone, removes the run's registrations and run file. A run
 directory that is still there keeps them, `stop`, `abort`, `pause` and `repair` touch
-neither, and a callbacks directory that cannot be used is told on stderr.
+neither. No run is deleted without its registrations: when they cannot be removed, `rm`
+exits `5` and the hub's delete answers `500` with the reason, before the container or a
+directory is touched.
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare

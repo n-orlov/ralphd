@@ -13,9 +13,14 @@ import types
 
 import pytest
 
+from ralphd.cli import callbacks_store
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_store import Run
-from tests.component.cli.test_cli_start_on_event import Desk, desk  # noqa: F401
+from tests.component.cli.test_cli_start_on_event import (  # noqa: F401
+    Desk,
+    desk,
+    lock_is_held,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -163,15 +168,133 @@ def test_rm_of_a_run_without_callbacks_creates_nothing(desk):
     assert not desk.store.root.exists()
 
 
-def test_a_callbacks_directory_that_cannot_be_used_is_told_and_rm_succeeds(desk):
+# -- callbacks that cannot be removed: no run goes without its registrations --
+
+def lock_unusable(desk: Desk):
+    path = desk.store.root / "registry.lock"
+    path.unlink()
+    path.mkdir()
+    return path
+
+
+def run_file_unremovable(desk: Desk):
+    path = desk.store._run_path(desk.run(), "json")
+    path.unlink()
+    path.mkdir()
+    return path
+
+
+def registrations_unreadable(desk: Desk):
+    path = desk.store.root / "registrations"
+    path.rename(desk.store.root / "registrations.kept")
+    path.write_text("")
+    return path
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("broken", [lock_unusable, run_file_unremovable,
+                                    registrations_unreadable])
+def test_a_run_whose_callbacks_cannot_be_removed_is_not_deleted(desk, broken, force):
     seed(desk)
     register(desk)
-    (desk.store.root / "registry.lock").unlink()
-    (desk.store.root / "registry.lock").mkdir()
+    registered = desk.store.registrations(desk.run())
+    argv = ("rm", "my-run", "--yes")
+    if force:
+        desk.mark("exited")
+        argv += ("--force",)
+    path = broken(desk)
+
+    result = desk.cli("--json", *argv)
+
+    assert result.returncode == 5
+    assert result.stdout == ""
+    assert "could not remove the callbacks of my-run" in result.stderr
+    assert str(path) in result.stderr
+    assert "my-run was not deleted" in result.stderr
+    assert (desk.rdir() / "events.jsonl").exists()
+    assert not any(call.startswith("rm ") for call in desk.calls())
+
+    # once it is repaired, the same command takes both
+    path.rmdir() if path.is_dir() else path.unlink()
+    aside = desk.store.root / "registrations.kept"
+    if aside.exists():
+        aside.rename(path)
+    assert desk.store.registrations(desk.run()) == registered
+    assert desk.cli(*argv).returncode == 0
+    assert not desk.rdir().exists()
+    assert kept(desk) == (0, False)
+
+
+def test_a_directory_that_takes_no_removal_is_found_before_the_run_goes(
+        desk, monkeypatch):
+    seed(desk)
+    register(desk)
+    folder = desk.store.root / "registrations"
+    # as os.access answers for a read-only file system, whoever asks
+    monkeypatch.setattr(callbacks_store.os, "access",
+                        lambda path, mode: path != folder)
 
     result = desk.cli("rm", "my-run", "--yes")
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "removed my-run\n"
-    assert "the callbacks of my-run cannot be removed" in result.stderr
-    assert not desk.rdir().exists()
+    assert result.returncode == 5
+    assert f"({folder}: Permission denied) — my-run was not deleted" in result.stderr
+    assert desk.rdir().exists()
+    assert kept(desk) == (1, True)
+
+
+def while_the_run_goes(desk: Desk, monkeypatch, then) -> None:
+    rmtree = shutil.rmtree
+
+    def removes(path, *args, **kwargs):
+        rmtree(path, *args, **kwargs)
+        if path == desk.rdir():
+            then()
+
+    monkeypatch.setattr(cli_main.shutil, "rmtree", removes)
+
+
+def test_a_removal_that_fails_after_the_run_is_gone_is_no_success(desk, monkeypatch):
+    seed(desk)
+    register(desk)
+    while_the_run_goes(desk, monkeypatch, lambda: run_file_unremovable(desk))
+
+    result = desk.cli("--json", "rm", "my-run", "--yes")
+
+    assert result.returncode == 5
+    assert result.stdout == ""
+    assert ("my-run was deleted; `ralphctl on-event my-run --remove` removes them"
+            in result.stderr)
+    desk.store._run_path(desk.run(), "json").rmdir()
+    assert desk.cli("on-event", "my-run", "--remove").returncode == 0
+    assert kept(desk) == (0, False)
+
+
+def test_no_one_registers_while_the_run_goes(desk, monkeypatch):
+    seed(desk)
+    register(desk)
+    held = []
+    while_the_run_goes(desk, monkeypatch, lambda: held.append(
+        lock_is_held(desk.store.root / "registry.lock")))
+
+    assert desk.cli("rm", "my-run", "--yes").returncode == 0
+
+    assert held == [True]
+
+
+def test_a_first_registration_made_while_the_run_goes_does_not_outlive_it(
+        desk, monkeypatch):
+    seed(desk)
+
+    def register_meanwhile():
+        with desk.store.registry() as reg:
+            reg.write_run(desk.run(), {"launches": []})
+            reg.write_registration({
+                "id": "cb-00000001", "command": "true",
+                "stateDir": desk.run().state_dir, "run": "my-run"})
+        assert kept(desk) == (1, True)
+
+    while_the_run_goes(desk, monkeypatch, register_meanwhile)
+
+    assert desk.cli("rm", "my-run", "--yes").returncode == 0
+
+    assert kept(desk) == (0, False)
