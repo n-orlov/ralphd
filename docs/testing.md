@@ -368,7 +368,13 @@ exits 1 when there is one:
 A drained area's tests reach docker and "today" through fixtures, not the host. The hub's delete tests
 serve the hub's own server from a thread (`tests/hub_inprocess.py`, fixture `make_hub`) over the same
 `FakeDocker`, which answers `docker inspect <name>` and `docker ps -aq` from the records and ids a test
-states, so the hub's removal sequence is asserted on the fake's recorded argv. A hub test whose
+states, so the hub's removal sequence is asserted on the fake's recorded argv. The fake holds
+containers (id, name, state, labels, image, binds): `docker run` creates one and writes `--cidfile`,
+`docker rm -f` forgets it, `docker ps` answers label filters and `--format`, and `docker inspect`
+answers by id or name. A test seeds containers with `add_container` or through the name sets `live`,
+`exited` and `records` (`listed`, when set, is what every `ps` prints), and makes a listing, an
+inspection or a removal fail with `ps_error`, `inspect_error` or `rm_error`. `InProcessCtl` drops the
+containers a command launched once it returns, unless the test sets `keep_containers`. A hub test whose
 subject is a payload or a proxied route serves the hub's server from a thread with
 `tests/conftest.py`'s `hub_in_process`; `test_cli_ui.py`, whose subject is the `ralphctl ui` command
 itself, runs it in process (fixture `hub_ui`, `tests/hub_inprocess.py`): the command line goes through

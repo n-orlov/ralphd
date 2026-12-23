@@ -305,6 +305,7 @@
     "tests/component/cli/test_doctor_claude_code_runtime.py": 11.3,
     "tests/component/cli/test_doctor_codex_runtime.py": 32.35,
     "tests/component/cli/test_durations.py": 19.39,
+    "tests/component/cli/test_fake_docker_containers.py": 0.5,
     "tests/component/cli/test_log_render_bounded_tail.py": 84.36,
     "tests/component/cli/test_no_transcript_message.py": 6.2,
     "tests/component/cli/test_status_docker_absent_task080.py": 0.53,
@@ -2499,13 +2500,14 @@
     {
      "id": "component-15",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 235.6,
      "modules": [
       "tests/component/cli/test_cli_creds_crud.py",
       "tests/component/cli/test_cli_llm_profiles.py",
       "tests/component/cli/test_cli_logs_follow_liveness.py",
       "tests/component/cli/test_cli_status_dead_run.py",
       "tests/component/cli/test_cli_status_finishing.py",
+      "tests/component/cli/test_fake_docker_containers.py",
       "tests/component/docs/test_merge_junit.py",
       "tests/component/docs/test_wheelhouse.py",
       "tests/component/engine/test_contract_events.py",

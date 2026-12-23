@@ -3,9 +3,13 @@ variable is set, and nothing depends on whether the host carries a docker client
 
 `ralphctl` reaches docker through one function, `cli.main.sh` (and `shutil.which` to tell "docker
 said no" from "no docker at all"). `FakeDocker` answers that function's docker argv from a small
-in-memory daemon -- which containers exist and run, every argv it was asked -- and
-`install_fake_docker` swaps it in for one test. A docker argv that is not answered here is a
-failed test, never a silent success.
+in-memory daemon -- its containers (id, name, state, labels, image, binds) and every argv it was
+asked -- and `fake_docker_installed` swaps it in for one test. A docker argv that is not answered
+here is a failed test, never a silent success.
+
+`docker run` creates a container and `docker rm` forgets it; `ps` (label filters, `-a`,
+`--format`) and `inspect` (by id or name) read the same containers. A test seeds others with
+`add_container`, or by name through `live`, `exited` and `records`.
 
 A start of the docker client by any other road -- any module, `subprocess` with an argv or a
 shell command line, `os.system`, `os.exec*`, `os.posix_spawn` -- is refused by a `sys.audit` hook
@@ -18,13 +22,16 @@ from __future__ import annotations
 
 import filecmp
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import types
+from collections.abc import MutableSet
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # The binary name `ralphctl` is pointed at. It is never started: `sh` answers for it.
@@ -39,15 +46,118 @@ def fake_image_id(ref: str) -> str:
     return "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
 
 
+@dataclass(eq=False)
+class FakeContainer:
+    """One container of the fake daemon."""
+
+    id: str
+    name: str
+    state: str = "running"                              # running | exited | created
+    labels: dict[str, str] = field(default_factory=dict)
+    image: str = ""                                     # the ref it was created from
+    binds: list[str] = field(default_factory=list)      # `-v` values, as `HostConfig.Binds`
+
+
+class _Names(MutableSet):
+    """The names of the daemon's containers in one state (`state` None: in any state), as a set.
+    Adding a name creates the container, or moves it to that state; discarding it removes it."""
+
+    def __init__(self, fake: "FakeDocker", state: str | None) -> None:
+        self._fake, self._state = fake, state
+
+    @classmethod
+    def _from_iterable(cls, names):
+        return set(names)
+
+    def _container(self, name) -> FakeContainer | None:
+        c = self._fake.named(name)
+        return c if c is not None and self._state in (None, c.state) else None
+
+    def __contains__(self, name) -> bool:
+        return self._container(name) is not None
+
+    def __iter__(self):
+        return iter([c.name for c in self._fake.containers if self._state in (None, c.state)])
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def add(self, name: str) -> None:
+        c = self._fake.named(name)
+        if c is None:
+            self._fake.add_container(name, state=self._state or "exited")
+        elif self._state is not None:
+            c.state = self._state
+
+    def discard(self, name: str) -> None:
+        c = self._container(name)
+        if c is not None:
+            self._fake.containers.remove(c)
+
+
+class _NameSet:
+    """A `FakeDocker` attribute that reads as the `_Names` of one state; assigning a set of
+    names replaces the containers of that state."""
+
+    def __init__(self, state: str | None) -> None:
+        self._state = state
+
+    def __get__(self, fake, owner=None):
+        return self if fake is None else _Names(fake, self._state)
+
+    def __set__(self, fake, names) -> None:
+        view, wanted = _Names(fake, self._state), set(names)
+        for name in set(view) - wanted:
+            view.discard(name)
+        for name in wanted - set(view):
+            view.add(name)
+
+
+# The `docker run` options `ralphctl` and ralphd's skills send; another one fails the test.
+_RUN_SWITCHES = {"-d", "--detach", "--init", "--rm", "-i", "--interactive", "--privileged",
+                 "--read-only"}
+_RUN_OPTIONS = {"--name", "--cidfile", "--label", "-l", "-v", "--volume", "-e", "--env",
+                "--env-file", "-p", "--publish", "--network", "--ulimit", "--user", "-u",
+                "--entrypoint", "--group-add", "--mount", "-w", "--workdir", "--add-host",
+                "-m", "--memory", "--cpus", "--shm-size", "--cap-add", "--security-opt",
+                "--tmpfs", "--device", "--pids-limit", "--restart", "-h", "--hostname"}
+# One `{{...}}` of an `--format` template, as far as the fake renders them.
+_TEMPLATE = re.compile(r"\{\{(.*?)\}\}")
+
+
+def _options(args: list[str], switches: set[str], valued: set[str], verb: str):
+    """`args` of one docker verb as `([(option, value)], positionals)`; options end at the first
+    positional, and `--option=value` is read as docker reads it."""
+    found: list[tuple[str, str]] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        option, eq, value = args[i].partition("=")
+        if option in switches and not eq:
+            found.append((option, ""))
+        elif option in valued:
+            if not eq:
+                i += 1
+                value = args[i]
+            found.append((option, value))
+        else:
+            raise AssertionError(f"FakeDocker does not know `docker {verb} {args[i]}`")
+        i += 1
+    return found, args[i:]
+
+
 class FakeDocker:
     """The daemon's answers to the docker argv `ralphctl` sends, and the argv it was sent."""
 
+    live = _NameSet("running")     # names of the containers that exist and run
+    exited = _NameSet("exited")    # ... that exist and have stopped
+    records = _NameSet(None)       # ... that exist at all (a plain `inspect <name>` finds them)
+
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
-        self.live: set[str] = set()       # containers that exist and run
-        self.exited: set[str] = set()     # containers that exist and have stopped
-        self.records: set[str] = set()    # names a plain `docker inspect <name>` finds
-        self.listed: list[str] = []       # ids `docker ps -aq` prints
+        self.containers: list[FakeContainer] = []     # oldest first
+        self._made = 0                                # ids handed out; none is used twice
+        # When set, what `docker ps` prints, whatever it was asked to filter.
+        self.listed: list[str] = []
         self.launches: list[tuple] = []       # client starts the audit hook refused
         self.canary_log: Path | None = None             # what the PATH canary saw run
         # The image cache. None: every image exists (what most tests need); a set: exactly those
@@ -60,9 +170,34 @@ class FakeDocker:
         self.exit_code = "0"                  # what `inspect --format {{.State.ExitCode}}` answers
         self.logs_out = ""                    # what `docker logs` prints on stdout
         self.logs_err = ""                    # ... and on stderr
+        self.ps_error: str | None = None      # `docker ps` exits 1 with this stderr
         self.inspect_error: str | bytes | None = None  # a daemon that refuses every inspect with this stderr
         self.running_reply: str | bytes | None = None  # what `inspect --format {{.State.Running}}` prints for a known container, whatever its state
         self.rm_error: str | None = None      # `docker rm` exits 1 with this stderr (the container stays)
+
+    def add_container(self, name: str, *, state: str = "running",
+                      labels: dict[str, str] | None = None, image: str = "",
+                      binds: list[str] | tuple = (), cid: str | None = None) -> FakeContainer:
+        """A container the daemon holds; its id is new unless `cid` states it."""
+        assert self.named(name) is None, f"the name {name} is already in use"
+        if cid is None:
+            self._made += 1
+            cid = "f" * 64 if self._made == 1 else hashlib.sha256(
+                f"container {self._made}".encode()).hexdigest()
+        c = FakeContainer(cid, name, state, dict(labels or {}), image, list(binds))
+        self.containers.append(c)
+        return c
+
+    def named(self, name: str) -> FakeContainer | None:
+        return next((c for c in self.containers if c.name == name), None)
+
+    def container(self, ref: str) -> FakeContainer | None:
+        """The container `ref` means to docker: its id, its name, or the start of its id."""
+        for c in self.containers:
+            if ref in (c.id, c.name, f"/{c.name}"):
+                return c
+        matches = [c for c in self.containers if len(ref) >= 12 and c.id.startswith(ref)]
+        return matches[0] if len(matches) == 1 else None
 
     def canary_runs(self) -> list[str]:
         """Every start of the PATH canary `docker`, by any process."""
@@ -76,13 +211,7 @@ class FakeDocker:
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
-        out, rc = self._answer(argv)
-        err = self._tail(argv, self.logs_err) if argv[:1] == ["logs"] else ""
-        if rc and argv[:1] == ["inspect"]:
-            # What a daemon says for a name it has no container by (or why it will not look).
-            err = self.inspect_error or f"Error response from daemon: No such object: {argv[-1]}"
-        if rc and argv[:1] == ["rm"]:
-            err = self.rm_error or ""
+        out, rc, err = self._answer(argv)
         return subprocess.CompletedProcess([DOCKER_NAME, *argv], rc, out, err)
 
     @staticmethod
@@ -112,44 +241,175 @@ class FakeDocker:
             self.images.add(tag)
         return FakeBuild(lines + [f"Successfully tagged {tag}"], 0)
 
-    def _answer(self, argv: list[str]) -> tuple[str, int]:
+    def _answer(self, argv: list[str]) -> tuple[str, int, str | bytes]:
+        """`(stdout, exit status, stderr)` of one docker argv."""
         cmd = argv[0] if argv else ""
         if cmd == "run":
-            return ("f" * 64 + "\n", 0) if "-d" in argv else ("", 0)
+            return self._run(argv[1:])
+        if cmd == "ps":
+            return self._ps(argv[1:])
         if cmd == "inspect":
-            if self.inspect_error is not None:
-                return "", 1
-            if "--format" not in argv:
-                return ("", 0) if argv[-1] in self.records else ("", 1)
-            fmt, name = argv[argv.index("--format") + 1], argv[-1]
-            if fmt == "{{.State.Running}}":
-                known = self.live | self.exited | self.records
-                if self.running_reply is not None and name in known:
-                    return self.running_reply, 0
-                return (("true\n" if name in self.live else "false\n"), 0) if name in known else ("", 1)
-            if fmt == "{{.State.ExitCode}}":
-                return (f"{self.exit_code}\n", 0) if name in self.live | self.exited | self.records else ("", 1)
-            if fmt == "{{.Image}}":
-                runs = [c for c in self.calls if c[:1] == ["run"]]
-                return (self.image_id(runs[-1][-1]) + "\n", 0) if runs else ("", 1)
-            return "", 1
+            return self._inspect(argv[1:])
+        if cmd == "rm":
+            return self._rm(argv[1:])
         if cmd == "image" and argv[1:2] == ["inspect"]:
             if not self.has_image(argv[-1]):
-                return "", 1
+                return "", 1, ""
             if "--format" in argv and argv[argv.index("--format") + 1] == "{{.Id}}":
-                return self.image_id(argv[-1]) + "\n", 0
-            return "", 0
+                return self.image_id(argv[-1]) + "\n", 0, ""
+            return "", 0, ""
         if cmd == "version":
-            return "29.5.3\n", 0
-        if cmd == "ps":
-            return "".join(f"{i}\n" for i in self.listed), 0
+            return "29.5.3\n", 0, ""
         if cmd == "logs":
-            return self._tail(argv, self.logs_out), 0
-        if cmd == "rm" and self.rm_error is not None:
-            return "", 1
-        if cmd in ("rm", "stop", "kill", "network", "volume"):
-            return "", 0
+            return self._tail(argv, self.logs_out), 0, self._tail(argv, self.logs_err)
+        if cmd in ("stop", "kill", "network", "volume"):
+            return "", 0, ""
         raise AssertionError(f"FakeDocker does not answer `docker {' '.join(argv)}`")
+
+    def _run(self, args: list[str]) -> tuple[str, int, str]:
+        given, words = _options(args, _RUN_SWITCHES, _RUN_OPTIONS, "run")
+        assert words, f"`docker run {' '.join(args)}` names no image"
+        opts = {option: value for option, value in given}
+        cidfile = Path(opts["--cidfile"]) if "--cidfile" in opts else None
+        if cidfile is not None and cidfile.exists():
+            return "", 125, (f"docker: container ID file found, make sure the other container "
+                             f"isn't running or delete {cidfile}.")
+        holder = self.named(opts.get("--name", ""))
+        if holder is not None:
+            return "", 125, (f'docker: Error response from daemon: Conflict. The container name '
+                             f'"/{holder.name}" is already in use by container "{holder.id}".')
+        labels = dict(v.partition("=")[::2] for o, v in given if o in ("--label", "-l"))
+        detached = "-d" in opts or "--detach" in opts
+        c = self.add_container(
+            opts.get("--name") or f"fake_{self._made + 1}", labels=labels, image=words[0],
+            state="running" if detached else "exited",
+            binds=[v for o, v in given if o in ("-v", "--volume")])
+        if cidfile is not None:
+            cidfile.write_text(c.id)
+        if "--rm" in opts and not detached:
+            self.containers.remove(c)      # it has run and is gone
+        return (c.id + "\n" if detached else ""), 0, ""
+
+    def _ps(self, args: list[str]) -> tuple[str, int, str]:
+        given, words = _options(args, {"-a", "--all", "-q", "--quiet", "-aq", "-qa",
+                                       "--no-trunc"}, {"--filter", "-f", "--format"}, "ps")
+        assert not words, f"`docker ps` takes no argument: {words}"
+        flags = {option for option, _ in given}
+        if self.ps_error is not None:
+            return "", 1, self.ps_error
+        if self.listed:
+            return "".join(f"{i}\n" for i in self.listed), 0, ""
+        found = list(reversed(self.containers))          # newest first, as docker lists them
+        if not flags & {"-a", "--all", "-aq", "-qa"}:
+            found = [c for c in found if c.state == "running"]
+        for option, value in given:
+            if option not in ("--filter", "-f"):
+                continue
+            kind, _, label = value.partition("=")
+            assert kind == "label", f"FakeDocker does not filter `docker ps` by {value}"
+            key, eq, want = label.partition("=")
+            found = [c for c in found if key in c.labels and (not eq or c.labels[key] == want)]
+        short = (lambda c: c.id) if "--no-trunc" in flags else (lambda c: c.id[:12])
+        if flags & {"-q", "--quiet", "-aq", "-qa"}:
+            return "".join(f"{short(c)}\n" for c in found), 0, ""
+        fmt = next((v for o, v in given if o == "--format"), None)
+        assert fmt is not None, "FakeDocker does not print the `docker ps` table"
+        fmt = fmt.replace("\\t", "\t").replace("\\n", "\n")
+
+        def line(c: FakeContainer) -> str:
+            fields = {".ID": short(c), ".Names": c.name, ".Image": c.image, ".State": c.state}
+
+            def value(match) -> str:
+                expr = match.group(1).strip()
+                label = re.fullmatch(r'\.Label\s+"([^"]*)"', expr)
+                if label:
+                    return c.labels.get(label.group(1), "")
+                assert expr in fields, f"FakeDocker does not print `{{{{{expr}}}}}` of `docker ps`"
+                return fields[expr]
+
+            return _TEMPLATE.sub(value, fmt) + "\n"
+
+        return "".join(line(c) for c in found), 0, ""
+
+    def inspection(self, c: FakeContainer) -> dict:
+        """What `docker inspect` says of a container: the parts ralphd reads."""
+        running = c.state == "running"
+        return {"Id": c.id, "Name": f"/{c.name}", "Image": self._image_of(c),
+                "State": {"Status": c.state, "Running": running,
+                          "ExitCode": 0 if running else int(self.exit_code)},
+                "Config": {"Image": c.image, "Labels": dict(c.labels)},
+                "HostConfig": {"Binds": list(c.binds)}}
+
+    def _image_of(self, c: FakeContainer) -> str:
+        """The image id of a container; one seeded without an image ran the last `docker run`'s."""
+        runs = self.calls_of("run")
+        ref = c.image or (runs[-1][-1] if runs else "")
+        return self.image_id(ref) if ref else ""
+
+    def _inspect(self, args: list[str]) -> tuple[str, int, str | bytes]:
+        given, refs = _options(args, set(), {"--format", "-f", "--type"}, "inspect")
+        assert refs, "`docker inspect` names no container"
+        fmt = next((v for o, v in given if o in ("--format", "-f")), None)
+        if self.inspect_error is not None:
+            return "", 1, self.inspect_error
+        found, errors = [], []
+        for ref in refs:
+            c = self.container(ref)
+            if c is None:
+                errors.append(f"Error response from daemon: No such object: {ref}")
+            else:
+                found.append(c)
+        if fmt is None:
+            out = json.dumps([self.inspection(c) for c in found], indent=4) + "\n"
+        else:
+            answers = [self._render(fmt, c) for c in found]
+            # one answer is handed on as it is: `running_reply` may be bytes
+            out = answers[0] if len(answers) == 1 else "".join(answers)
+        return out, 1 if errors else 0, "\n".join(errors)
+
+    def _render(self, fmt: str, c: FakeContainer) -> str | bytes:
+        if fmt == "{{.State.Running}}" and self.running_reply is not None:
+            return self.running_reply
+        if fmt == "{{.State.ExitCode}}":
+            return f"{self.exit_code}\n"
+
+        def value(match) -> str:
+            expr = match.group(1).strip()
+            verb, _, rest = expr.partition(" ")
+            index = re.fullmatch(r'index\s+(\.[\w.]+)\s+"([^"]*)"', expr)
+            path = index.group(1) if index else rest.strip() if verb == "json" else expr
+            got: object = self.inspection(c)
+            for part in path.lstrip(".").split("."):
+                assert isinstance(got, dict) and part in got, \
+                    f"FakeDocker does not answer `docker inspect --format {fmt}`"
+                got = got[part]
+            if index:
+                return str(got.get(index.group(2), ""))
+            if verb == "json":
+                return json.dumps(got)
+            return str(got).lower() if isinstance(got, bool) else str(got)
+
+        return _TEMPLATE.sub(value, fmt) + "\n"
+
+    def _rm(self, args: list[str]) -> tuple[str, int, str]:
+        given, refs = _options(args, {"-f", "--force", "-v", "--volumes", "-fv"}, set(), "rm")
+        force = bool({o for o, _ in given} & {"-f", "--force", "-fv"})
+        if self.rm_error is not None:
+            return "", 1, self.rm_error
+        out, errors = "", []
+        for ref in refs:
+            c = self.container(ref)
+            if c is None:
+                if not force:                      # `rm -f` of no container succeeds
+                    errors.append(f"Error response from daemon: No such container: {ref}")
+            elif c.state == "running" and not force:
+                errors.append(f'Error response from daemon: cannot remove container "/{c.name}": '
+                              "container is running: stop the container before removing or "
+                              "force remove")
+            else:
+                self.containers.remove(c)
+                out += f"{ref}\n"
+        return out, 1 if errors else 0, "\n".join(errors)
 
     def calls_of(self, verb: str) -> list[list[str]]:
         """The argv of one docker verb (`build`, `run`, ...), in the order it was asked."""
@@ -371,20 +631,33 @@ def frozen_datetime_module(module, today):
 
 @contextmanager
 def live_containers(fake: FakeDocker, names):
-    """`names` exist and run for the body, as `Ctl.run(live=...)` stated them."""
-    before = set(fake.live)
-    fake.live |= set(names)
+    """`names` exist and run for the body, as `Ctl.run(live=...)` stated them; after it each is
+    as it was before, unless the body removed it."""
+    before = {name: getattr(fake.named(name), "state", None) for name in names}
+    for name in names:
+        fake.live.add(name)
+    stated = {name: fake.named(name) for name in names}
     try:
         yield fake
     finally:
-        fake.live = before
+        for name, c in stated.items():
+            if c not in fake.containers:
+                continue
+            if before[name] is None:
+                fake.containers.remove(c)
+            else:
+                c.state = before[name]
 
 
 class InProcessCtl:
     """`ralphctl` over a `FakeDocker` and a temp registry: the runner every spend CLI test uses.
 
     `run` drives `cli.main.main()` in this process (`call_ralphctl_in_process`); `recorded` is the
-    docker argv the fake was asked, in order."""
+    docker argv the fake was asked, in order. A job this runner launches has ended, and its
+    container is gone, once the command returns -- so that a later `resume` or `status` meets a
+    run with no container. A test about what a command leaves behind sets `keep_containers`."""
+
+    keep_containers = False
 
     def __init__(self, tmp, capsys, fake: FakeDocker) -> None:
         self.tmp, self.capsys, self.fake = tmp, capsys, fake
@@ -407,7 +680,12 @@ class InProcessCtl:
             **(env or {}),
         })
         with live_containers(self.fake, live):
-            return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
+            held = list(self.fake.containers)
+            try:
+                return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
+            finally:
+                if not self.keep_containers:
+                    self.fake.containers[:] = [c for c in self.fake.containers if c in held]
 
     def start(self, run_id: str, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return self.run("start", "--prd", str(self.prd), "--llm", "none", "--run-id", run_id,
