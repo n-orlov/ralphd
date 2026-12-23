@@ -36,6 +36,7 @@ import tty as tty_module
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
@@ -618,6 +619,7 @@ def out(args, obj, human: str | None = None):
 
 
 def sh(cmd: list[str], *, keep_line_ends: bool = False,
+       started: Callable[[], None] | None = None,
        **kw) -> subprocess.CompletedProcess:
     """THE one call site for a docker-or-any-other-external-binary invocation
     in this file (steer 013 section 2, #183): a bare `subprocess.run` used to
@@ -649,16 +651,36 @@ def sh(cmd: list[str], *, keep_line_ends: bool = False,
     child wrote them (E.2): `_dead_container_facts` joins a container's two
     log streams before it normalises them, because a CRLF split across the
     two (CR ending stdout, LF opening stderr) is ONE line break of the log,
-    and translating each stream on its own reads it as two."""
+    and translating each stream on its own reads it as two.
+
+    `started` is called once the command runs and before its answer is waited
+    for; not when it could not be run at all."""
     if isinstance(kw.get("input"), str):
         kw["input"] = kw["input"].encode("utf-8")
     try:
-        res = subprocess.run(cmd, capture_output=True, **kw)
+        res = (subprocess.run(cmd, capture_output=True, **kw) if started is None
+               else _run_telling(cmd, started, **kw))
     except FileNotFoundError:
         return subprocess.CompletedProcess(
             cmd, 127, stdout="",
             stderr=f"{cmd[0]}: command not found")
     return decoded_process(res, keep_line_ends=keep_line_ends)
+
+
+def _run_telling(cmd: list[str], started: Callable[[], None], *,
+                 timeout: float | None = None,
+                 **kw) -> subprocess.CompletedProcess:
+    """`subprocess.run` with its output captured, which calls `started` as soon
+    as the command runs."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          **kw) as child:
+        try:
+            started()
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            child.kill()  # and leaving the block reaps it
+            raise
+    return subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
 
 
 def _decode_output(data, *, keep_line_ends: bool = False) -> str:
@@ -3594,7 +3616,8 @@ def _is_missing_container_answer(stderr: str, name: str) -> bool:
 
 def _container_liveness(name: str, *, strict: bool = False,
                         docker: str | None = None, env: dict | None = None,
-                        timeout: float | None = None) -> str:
+                        timeout: float | None = None,
+                        started: Callable[[], None] | None = None) -> str:
     """THE liveness question, in its three-valued form (task 021, #31): one
     of `CONTAINER_ABSENT` / `CONTAINER_RUNNING` / `CONTAINER_EXITED`.
 
@@ -3640,10 +3663,10 @@ def _container_liveness(name: str, *, strict: bool = False,
 
     `docker` and `env` are the client and the environment to ask with in place
     of this process's own, and `timeout` a limit in seconds; past it
-    `subprocess.TimeoutExpired` is the caller's to read."""
+    `subprocess.TimeoutExpired` is the caller's to read. `started` is `sh`'s."""
     docker = DOCKER if docker is None else docker
     res = sh([docker, "inspect", "--format", "{{.State.Running}}", name],
-             env=env, timeout=timeout)
+             env=env, timeout=timeout, started=started)
     if res.returncode != 0:
         client = (shutil.which(docker) if env is None
                   else shutil.which(docker, path=env.get("PATH", os.defpath)))

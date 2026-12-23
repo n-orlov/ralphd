@@ -20,8 +20,9 @@ follows (`add_launch`); or docker, for the latest launch only (`DockerWatch`).
 `status.json` is not consulted.
 
 A look at docker begins only with the run's launch lock, taken shared without
-waiting, and not holding it while docker answers. It counts for nothing when a
-`start` or `resume` took the lock meanwhile.
+waiting and kept until the docker command has been started, not while docker
+answers. The look counts for nothing when a `start` or `resume` took the lock
+meanwhile.
 
 Every function that writes takes the registry lock's handle, so that a launch
 is added, taken back or ended in one write.
@@ -182,17 +183,18 @@ def take_back(store: Store, reg: Registry, run: Run, added: Added) -> None:
         reg.remove_run(run)
 
 
-def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float) -> str:
+def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float,
+               started: Callable[[], None] | None = None) -> str:
     """The liveness of the launch's container, asked with a registration's
     docker settings. A launch whose container id is not known is asked about by
-    the container's name."""
+    the container's name. `started` is called once the docker command runs."""
     from . import main as cli  # which imports this module
 
     name = container_id(launch.get("container")) or cli.job_container_name(run.run_id)
     try:
         return cli._container_liveness(
             name, strict=True, docker=env.get("RALPHD_DOCKER") or "docker",
-            env=dict(env), timeout=limit)
+            env=dict(env), timeout=limit, started=started)
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return cli.CONTAINER_LIVENESS_UNKNOWN
 
@@ -222,16 +224,16 @@ class DockerWatch:
     def look(self, run: Run, env: Mapping[str, str]) -> bool:
         """One look at the latest launch of `run`, with the settings `env` of a
         registration. True when it wrote the launch's death into the run file."""
-        launch, takes = None, 0
         with self.store.try_share_launch_lock(run) or nullcontext() as hold:
-            if hold is not None:
-                launch, takes = self._open_launch(run), hold.takes()
-        # no lock is held while docker answers: a `resume` does not wait for it
-        if launch is None:
-            self._seen.pop(run.key, None)
-            return False
-        asked = self._clock()
-        answer = ask_docker(run, launch, env, self.limit)
+            launch = None if hold is None else self._open_launch(run)
+            if launch is None:
+                self._seen.pop(run.key, None)
+                return False
+            takes = hold.takes()
+            asked = self._clock()
+            # Held until docker is started, so that no look begins during a
+            # `resume`, and not while it answers, so that no `resume` waits for it.
+            answer = ask_docker(run, launch, env, self.limit, hold.release)
         # A look is noted as of its answer, size and time alike: a line written while
         # docker was answering is growth for this look, and not again for the next.
         size = record_size(run_directory(run))

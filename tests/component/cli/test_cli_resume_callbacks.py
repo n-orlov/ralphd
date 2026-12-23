@@ -535,6 +535,62 @@ def test_a_resume_waits_for_a_call_to_start_and_not_for_its_command(desk, tmp_pa
             os.close(fd)
 
 
+@pytest.mark.parametrize("number", [1, 2], ids=["first-look", "confirming-look"])
+def test_a_resume_that_comes_as_a_docker_look_begins_waits_until_docker_runs(
+        desk, monkeypatch, number):
+    """The look has read the run file and is about to start docker. A real
+    `resume` gets the lock only once it has, and stops at its `docker rm`: that
+    look counts for nothing, and none begins until the lock is free."""
+    begun(desk)
+    watch = DockerWatch(desk.store, gap=0.0)
+    env = desk.registrations()[0]["env"]
+    if number == 2:
+        assert not watch.look(desk.run(), env)
+    before = desk.calls()
+    held = desk.hold("on-rm")
+    real_sh, resuming, came = cli_main.sh, [], []
+
+    def lock_or_wait():
+        if waits_for_a_lock(resuming[0].pid):
+            return "it waits"
+        return "it has the lock" if (desk.dir / held).exists() else None
+
+    def sh(cmd, *, started, **kwargs):
+        def now_started():
+            started()
+            desk.marked(held)
+            came.append("it has the lock")
+
+        resuming.append(desk.spawn("resume", "my-run"))
+        came.append(wait_for_event(lock_or_wait, what="the resume at the lock"))
+        came.append(desk.calls() == before)
+        return real_sh(cmd, started=now_started, **kwargs)
+
+    with desk.store.try_lock_process():  # the resume starts no process
+        with monkeypatch.context() as patch:
+            patch.setattr(cli_main, "sh", sh)
+            assert not watch.look(desk.run(), env)
+        # noted there and compared here: the look reads an error as no answer
+        assert came == ["it waits", True, "it has the lock"]
+        asked = desk.calls("inspect")
+        assert desk.store.launch_lock_held(desk.run())
+        for _look in range(2):
+            assert not watch.look(desk.run(), env)
+        assert desk.calls("inspect") == asked, "nothing is asked during the resume"
+        assert "ending" not in desk.launches()[0]
+        desk.release()
+        _out, err = resuming[0].communicate(timeout=wait_bound())
+
+    assert resuming[0].returncode == 0, err
+    assert len(desk.launches()) == 2
+    ending = ending_id(desk)
+    assert desk.deliver() == [("run_ended", "container_died")]
+    assert [event["id"] for event in called(desk)] == [ending]
+    # the new container's death takes two looks of its own
+    assert not watch.look(desk.run(), env)
+    assert watch.look(desk.run(), env)
+
+
 @pytest.mark.parametrize("how", ["refused", "docker-run-fails"])
 def test_a_resume_during_a_docker_look_voids_the_look(desk, monkeypatch, how):
     """A real `resume` that leaves the latest launch as it was, while docker

@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -191,13 +192,56 @@ def resume_would_wait(case) -> bool:
     return False
 
 
-@pytest.mark.parametrize("moment", ["before docker starts", "while docker answers",
+@pytest.mark.parametrize("number", [1, 2], ids=["first-look", "confirming-look"])
+def test_a_look_keeps_the_launch_lock_until_docker_runs_and_no_longer(
+        case, monkeypatch, number):
+    watch = case.watch()
+    if number == 2:
+        assert not case.look(watch)
+    real_sh, seen = cli_main.sh, []
+
+    def sh(cmd, *, started, **kwargs):
+        def now_started():
+            seen.append(("docker runs", resume_would_wait(case)))
+            started()
+            seen.append(("and answers", resume_would_wait(case)))
+
+        seen.append(("before docker", resume_would_wait(case)))
+        return real_sh(cmd, started=now_started, **kwargs)
+
+    monkeypatch.setattr(cli_main, "sh", sh)
+    assert case.look(watch, after=60) == (number == 2)
+    assert seen == [("before docker", True), ("docker runs", True), ("and answers", False)]
+    assert not resume_would_wait(case)
+
+
+def test_docker_neither_waits_for_nor_inherits_the_launch_lock(case):
+    """This docker answers only once it had the lock for itself, which it never
+    gets if the look, or docker by inheritance, keeps it."""
+    lock = case.store.root / "runs" / f"{case.run.key}.lock"
+    inherited = case.docker.path.parent / "inherited"
+    case.docker.path.write_text(f"""#!{sys.executable}
+import fcntl, os
+fds = [os.path.realpath(f"/proc/self/fd/{{fd}}") for fd in os.listdir("/proc/self/fd")]
+with open({str(inherited)!r}, "a") as note:
+    note.write("".join(fd + "\\n" for fd in fds if fd.endswith(".lock")))
+with open({str(lock)!r}, "a") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+print("false")
+""")
+    case.find_death()
+    assert case.reasons() == ["container_died"]
+    assert inherited.read_text() == ""
+
+
+@pytest.mark.parametrize("moment", ["as soon as docker runs", "while docker answers",
                                     "and still holds it at the answer"])
 @pytest.mark.parametrize("number", [1, 2], ids=["first-look", "confirming-look"])
 def test_a_look_during_which_the_launch_lock_was_taken_counts_for_nothing(
         case, monkeypatch, number, moment):
     """As a `resume` that is refused: it takes the lock and leaves the latest
-    launch as it was. The look holds no lock then, so it cannot keep it out."""
+    launch as it was. The look holds no lock once docker runs, so it cannot keep
+    it out."""
     watch = case.watch()
     if number == 2:
         assert not case.look(watch)
@@ -210,13 +254,20 @@ def test_a_look_during_which_the_launch_lock_was_taken_counts_for_nothing(
             if moment != "and still holds it at the answer":
                 held[0].release()
 
+    ask = callbacks_launches.ask_docker
+
+    def ask_meanwhile(run, launch, env, limit, started):
+        def now_started():
+            started()
+            if moment == "as soon as docker runs":
+                take()
+
+        answer = ask(run, launch, env, limit, now_started)
+        take()
+        return answer
+
     with monkeypatch.context() as patch:
-        if moment == "before docker starts":  # the look has its lock behind it
-            patch.setattr(watch, "_clock", lambda: (take(), case.clock())[1])
-        else:
-            ask = callbacks_launches.ask_docker
-            patch.setattr(callbacks_launches, "ask_docker",
-                          lambda *args: (ask(*args), take())[0])
+        patch.setattr(callbacks_launches, "ask_docker", ask_meanwhile)
         assert not case.look(watch, after=60)
     held[0].release()
     assert len(case.docker.asked()) == asked + 1
@@ -261,6 +312,7 @@ def test_an_unknown_answer_decides_nothing_and_is_asked_again(case, answer):
     for _ in range(2):
         case.clock.passed += 60
         assert not watch.look(case.run, env)
+        assert not resume_would_wait(case)
     assert case.reasons() == []
     # asked again: once docker answers, the two looks start
     case.docker.answer("exited")
@@ -490,7 +542,8 @@ def test_the_death_is_written_only_if_nothing_happened_while_docker_answered(
     assert not case.look(watch)
     held, written = [], []
 
-    def ask(*_args):
+    def ask(_run, _launch, _env, _limit, started):
+        started()
         if meanwhile == "resumed":
             case.resume()
         elif meanwhile == "locked":

@@ -580,8 +580,9 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 The question is the strict liveness reading of §10.4 (four states, unknown among them),
 asked with the docker settings and environment of a registration, about the container id,
 or about `ralphd-<run>` when the id is not known. A look begins only with the launch lock,
-taken shared without waiting, and does not hold it while docker answers, so a `resume`
-does not wait for docker. The death is written under that lock again, and only if the
+taken shared without waiting, and keeps it until the docker command has been started, so
+none begins during a `resume`. It does not hold it while docker answers, so a `resume`
+does not wait for the answer. The death is written under that lock again, and only if the
 launch is still the latest and has no ending. A look counts from docker's answer: a line
 written while docker was answering is growth for that look, not for the next one.
 
@@ -7780,9 +7781,9 @@ after it has it. While the lock is held, the process looks for no ending of that
 run, neither in docker nor in the record nor in the run file, and decides on no
 call that delivers one. A call with an ending that was decided before keeps the lock
 shared until its command has been started, not while the command runs, and `resume`
-waits that long; a look at docker that is under way when the lock is taken is
-discarded (§3.3). If the CLI
-dies, the kernel releases the lock and docker is asked (§3.3), so a run that
+waits that long. A look at docker keeps it in the same way until docker has been
+started; one that is under way when `resume` takes the lock is discarded (§3.3). If
+the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a run that
 was registered and never got a container is reported as `container_died`.
 
 `resume` changes the run file just before `docker run`, in one write: the new

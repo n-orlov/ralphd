@@ -3866,8 +3866,9 @@ and never while it follows the run (`--no-detach`). A second `resume` waits for
 the lock and checks after it has it. While the lock is held, the [callback
 process](#the-callback-process) looks for no ending of the run and decides on no
 call that delivers one. A call with an ending that was decided before is started
-first, and `resume` waits for that, not for the command; a look at docker that
-is under way when the lock is taken is discarded. The run's other events go out
+first, and `resume` waits for that, not for the command. In the same way it waits
+for a look at docker to be started, not for docker's answer, and a look that is
+under way when `resume` takes the lock is discarded. The run's other events go out
 as usual, except to a callback registered meanwhile, whose first call waits for
 the lock. Just before `docker run`, in one write, `resume` adds the new launch,
 which makes idle registrations live again, and notes the previous launch's
