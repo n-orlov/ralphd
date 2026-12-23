@@ -27,13 +27,14 @@ can manufacture. Nothing in this module attempts to reproduce the flake.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from tests.flowlib import wait_engine_exit
+from tests.flowlib import _pid_children, wait_engine_exit
 
 
 class _FakeRun:
@@ -138,3 +139,26 @@ def test_wait_engine_exit_returns_the_real_exit_code_without_raising(tmp_path):
     run = _FakeRun(proc, run_dir)
 
     assert wait_engine_exit(run, timeout=10) == 0
+
+
+def test_the_process_tree_finds_children_without_the_children_files(monkeypatch):
+    """A kernel without CONFIG_PROC_CHILDREN has no `children` file: the
+    parent pid in every `/proc/<n>/stat` is read instead, after the last `)`
+    because a process name can hold spaces, brackets and line breaks."""
+    real_read_text = Path.read_text
+
+    def without_children_files(self, *args, **kwargs):
+        if self.name == "children":
+            raise FileNotFoundError(str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    rename = "open('/proc/self/comm', 'w').write('a) S 1\\n(b'); print(flush=True); input()"
+    child = subprocess.Popen(
+        [sys.executable, "-c", rename], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        child.stdout.readline()
+        monkeypatch.setattr(Path, "read_text", without_children_files)
+        assert child.pid in _pid_children(os.getpid())
+    finally:
+        child.communicate(b"\n", timeout=10)
