@@ -617,14 +617,14 @@ class DistStack(Stack):
     ``roles`` maps each container's name (its network alias) to the image role it runs, all on the
     endpoint the placement gives the controller. ``DistStack.up`` reaps what dead sessions left,
     ensures each image role (with a registry, pull only: a miss fails and nothing is built into it or
-    pushed), and makes the stack's network and volumes. The scenario then starts its containers in the
-    order it needs (``run``), runs one-off helpers on their volumes (``helper``) and restarts, stops
-    or cuts them off by their recorded ids.
+    pushed) before the scenario's time starts, and makes the stack's network and volumes. The
+    scenario then starts its containers in the order it needs (``run``), runs one-off helpers on their
+    volumes (``helper``) and restarts, stops or cuts them off by their recorded ids.
 
     Every container, network and volume carries ``Stack.labels``' full set and is recorded. Every
     mount is a volume made here, the ones an image declares included. ``deadline`` bounds the whole
-    scenario and its last ``reserve`` seconds are kept for teardown: each docker command in the body
-    is cut to what is left before the reserve, and when the reserve begins an interval timer raises
+    scenario, the images' pull or build not included, and its last ``reserve`` seconds are kept for
+    teardown: each docker command in the body is cut to what is left before the reserve, and when the reserve begins an interval timer raises
     ``StackTimeout`` in the body, whatever it is doing (a wait or a loop without docker included).
     Teardown as a whole ends by the deadline, however slow the daemon is: each of its commands may use
     at most half of the time teardown has left, so a hung one leaves the later ones theirs. Teardown
@@ -714,14 +714,28 @@ class DistStack(Stack):
             return f"{role} logs: unavailable ({exc})"
 
     # ---- bring-up -----------------------------------------------------------------------
+    def ensure_images(self, d: Docker) -> None:
+        """Each role's image on the endpoint; with a registry by pull only."""
+        for role in sorted(set(self.roles.values())):
+            self.images.plan_role(role)
+            self.images.ensure_role(d, role, no_build=bool(self.placement.registry))
+
+    def prepare(self) -> None:
+        """The images, then the scenario's time: what an endpoint that does not hold them yet needs
+        to pull or build them is no part of the scenario. ``start`` then finds each one there."""
+        t0 = self.clock()
+        self.ensure_images(super().d(self.endpoint))     # not cut to the scenario's deadline
+        self.timings["prepare_s"] = round(self.clock() - t0, 3)
+        print(f"l2 {self.attempt}: images ready after {self.timings['prepare_s']:g}s")
+        self._ends = self.clock() + self.deadline
+
     def start(self) -> dict:
         """The images, the network and the volumes. No container: ``run`` starts those."""
         t0 = self.clock()
         d = self.d(self.endpoint)
+        self.ensure_images(d)
         declared: dict[str, list[str]] = {}
         for role in sorted(set(self.roles.values())):
-            self.images.plan_role(role)
-            self.images.ensure_role(d, role, no_build=bool(self.placement.registry))
             declared[role] = sorted(json.loads(d.out(
                 "image", "inspect", "--format", "{{json .Config.Volumes}}",
                 self.images.ref(role))) or {})
@@ -803,11 +817,13 @@ class DistStack(Stack):
            reserve: float = TEARDOWN_RESERVE_S, cpusets: dict[str, str] | None = None,
            docker: DockerFactory | None = None, records: Records | None = None,
            clock: Callable[[], float] = time.monotonic) -> Iterator[DistStack]:
-        """``Stack.up`` for one scenario: reap, bring up, hand over, tear down by the deadline."""
+        """``Stack.up`` for one scenario: images, reap, bring up, hand over, tear down by the
+        deadline, which starts once the images are there."""
         stack = cls(placement, images, attempt or attempt_id(),
                     roles=dict(DIST_ROLES if roles is None else roles), deadline=deadline,
                     reserve=reserve, clock=clock, docker=docker, records=records or images.records,
                     cpusets=cpusets if cpusets is not None else cpusets_from_env())
+        stack.prepare()
         stack.reaped = reap_stale(placement, docker=lambda _url, key: stack.d(key),
                                   records=stack.records)
         failure: BaseException | None = None

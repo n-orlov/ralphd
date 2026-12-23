@@ -402,6 +402,29 @@ def test_with_a_registry_each_role_pulls_its_base_and_builds_only_its_top(tmp_pa
     assert pushes(rig.daemon) == []
 
 
+@pytest.mark.parametrize("registry", [None, REGISTRY], ids=["built-here", "pulled"])
+def test_the_scenario_deadline_starts_once_the_images_are_there(tmp_path, monkeypatch, registry):
+    monkeypatch.delenv("RALPHD_L2_NO_BUILD", raising=False)
+    rig = Rig(tmp_path, registry=registry)
+    if registry:
+        for role in ("dist-controller", "dist-worker"):
+            base = rig.images.plan_role(role).base.rpartition("/")[2]
+            rig.daemon.registry[f"{registry}/l2/{base}"] = {"linux/amd64"}
+
+    def slow(host, args):
+        if args[0] in ("pull", "build"):
+            rig.clock.now += 150                # each one alone outlasts the whole deadline of 100
+
+    rig.daemon.fail.append(slow)
+    with rig.up(deadline=100, reserve=30) as stack:
+        assert stack.remaining() == 70          # all of the body's time
+        run_all(stack)                          # and the roles' images are there to run
+    fetched = [a for _, a in rig.daemon.log if a[0] in ("pull", "build")]
+    assert [a[0] for a in fetched].count("pull") == (2 if registry else 0)
+    assert len(fetched) == 4    # a base and a top for each role, each once: start found them locally
+    assert rig.daemon.objects() == []
+
+
 def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
     with rig.up() as stack:
         run_all(stack)
