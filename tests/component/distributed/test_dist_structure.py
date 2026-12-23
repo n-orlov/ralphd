@@ -5,7 +5,8 @@ Three things hold of it:
 * each required entry point (`ENTRIES`) reaches each guard it is required to, along the calls
   `CALLS` declares, and `CALLS` names every place the seam is asked about a guard;
 * each function that writes a P.1 table is called only from a ledger transition (`HANDED`, `CALLERS`,
-  `CALLBACKS`), and no write statement stands outside a `Write` but the migrations' and the ledger's own;
+  `CALLBACKS`), and no write statement stands outside a `Write` but the migrations' and the ledger's own.
+  Those are called only where `ALONE` says, and the ledger's commit only under its lock;
 * the removal of any declared call, planted in a copy of its module, is reported.
 
 The tables are written by hand. A call that moves is moved here too: nothing derives them from the
@@ -39,6 +40,9 @@ pytestmark = pytest.mark.component
 SOURCE = Path(__file__).resolve().parents[3] / "src" / "ralphd" / "dist"
 PACKAGE = "ralphd.dist"
 WRITE = "controller.ledger.Write"
+TRANSITION = "controller.ledger.Ledger.transition"
+LEDGER_LOCKED = "controller.ledger.Ledger._locked"
+LEDGER_COMMIT = "controller.ledger.Ledger._commit"
 
 # ---- reading the source -------------------------------------------------------------------------------
 
@@ -58,14 +62,16 @@ class Function:
     """What one function's own body says; a nested function is a function of its own. A module's and a
     class's own statements, and a table (a dict a module or an ``__init__`` holds), are read as one too."""
 
-    refs: set[str] = field(default_factory=set)  # names of the package, or `.name` for any other
+    refs: Counter = field(default_factory=Counter)  # names of the package, or `.name` for any other
     # how often it calls each, `&name` how often it hands one on, `table[1]` for a column
     called: Counter = field(default_factory=Counter)
     asks: Counter = field(default_factory=Counter)  # guard id -> how often the seam is asked about it
-    transition_refs: set[str] = field(default_factory=set)  # those inside an argument of `.transition(`
+    transition_refs: set[str] = field(default_factory=set)  # those a ledger transition is handed to call
     other_refs: set[str] = field(default_factory=set)  # those read anywhere else
-    keyword_refs: set[tuple[str, str, str]] = field(default_factory=set)  # (callee, keyword, value)
-    constructs_write: bool = False
+    unlocked_refs: set[str] = field(default_factory=set)  # those not called under the ledger's lock
+    keyword_refs: Counter = field(default_factory=Counter)  # (callee, keyword, value)
+    names_write: bool = False  # anywhere but in an annotation
+    runs_unsaid: bool = False  # a statement the source does not show to be a read
 
 
 def own_nodes(node: ast.AST) -> Iterator[ast.AST]:
@@ -77,36 +83,48 @@ def own_nodes(node: ast.AST) -> Iterator[ast.AST]:
 
 
 def scopes(tree: ast.Module, module: str) -> dict[str, tuple[list[ast.AST], str | None]]:
-    """Qualified name -> the statements (or table) that are its own, and the class it is inside."""
+    """Qualified name -> the statements (or table) that are its own, and the class it is inside. Two
+    definitions of one name are read as one."""
     found: dict[str, tuple[list[ast.AST], str | None]] = {}
+
+    def define(name: str, nodes: list[ast.AST], inside: str | None) -> None:
+        found[name] = ([*found.get(name, ([], None))[0], *nodes], inside)
 
     def visit(body: list[ast.stmt], qual: str, inside: str | None, in_class: bool) -> None:
         own: list[ast.AST] = []
-        for statement in body:
-            if isinstance(statement, _DEFS):
-                name = f"{qual}.{statement.name}"
+        stack: list[ast.AST] = list(reversed(body))
+        while stack:
+            node = stack.pop()
+            if isinstance(node, _DEFS):
+                name = f"{qual}.{node.name}"
                 # defaults and decorators are the function's own references too
-                arguments = statement.args
-                defaults = [*statement.decorator_list, *arguments.defaults, *(d for d in arguments.kw_defaults if d)]
-                found[name] = ([*defaults, *statement.body], inside)
-                visit_nested(statement.body, name, inside)
-                if in_class and statement.name == "__init__":
-                    for target, value in tables(statement.body, "self"):
+                arguments = node.args
+                defaults = [*node.decorator_list, *arguments.defaults, *(d for d in arguments.kw_defaults if d)]
+                define(name, [*defaults, *node.body], inside)
+                visit_nested(node.body, name, inside)
+                if in_class and node.name == "__init__":
+                    for target, value in tables(node.body, "self"):
                         found[f"{qual}.{target}"] = (value, inside)
-            elif isinstance(statement, ast.ClassDef):
-                visit(statement.body, f"{qual}.{statement.name}", f"{qual}.{statement.name}", True)
+            elif isinstance(node, ast.ClassDef):
+                own += [*node.bases, *(keyword.value for keyword in node.keywords), *node.decorator_list]
+                visit(node.body, f"{qual}.{node.name}", f"{qual}.{node.name}", True)
             else:
-                own.append(statement)
-        found[f"{qual}.<body>"] = (own, inside)
+                if node in body:
+                    own.append(node)
+                stack.extend(ast.iter_child_nodes(node))  # a definition under an `if` or a `try`
+        define(f"{qual}.<body>", own, inside)
 
     def visit_nested(body: list[ast.stmt], qual: str, inside: str | None) -> None:
         stack: list[ast.AST] = list(body)
         while stack:
             node = stack.pop()
             if isinstance(node, _DEFS):
-                found[f"{qual}.{node.name}"] = (list(node.body), inside)
+                defaults = [*node.decorator_list, *node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+                define(f"{qual}.{node.name}", [*defaults, *node.body], inside)
                 visit_nested(node.body, f"{qual}.{node.name}", inside)
-            elif not isinstance(node, ast.ClassDef):
+            elif isinstance(node, ast.ClassDef):
+                visit([node], qual, inside, False)
+            else:
                 stack.extend(ast.iter_child_nodes(node))
 
     visit(tree.body, module, None, False)
@@ -139,6 +157,7 @@ def imports(tree: ast.Module) -> dict[str, str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             assert node.level == 0, f"line {node.lineno}: a relative import is not followed"
+            assert node.names[0].name != "*", f"line {node.lineno}: what a star import names is not said"
         elif isinstance(node, ast.Import):
             unnamed = [a.name for a in node.names if a.name.startswith(f"{PACKAGE}.") and not a.asname]
             assert not unnamed, f"line {node.lineno}: {unnamed} is imported under no name that is followed"
@@ -183,7 +202,7 @@ class Resolver:
         for node in ast.walk(tree):
             if isinstance(node, _DEFS):
                 for name, (body, inside) in self.scopes.items():
-                    if name.rpartition(".")[2] == node.name and body and body[-1] is node.body[-1]:
+                    if name.rpartition(".")[2] == node.name and any(one is node.body[-1] for one in body):
                         self.hold(node, name, inside)
 
     def hold(self, function: ast.FunctionDef | ast.AsyncFunctionDef, name: str, inside: str | None) -> None:
@@ -339,42 +358,91 @@ def asked(node: ast.AST) -> list[ast.Constant]:
     return choices
 
 
-def read_module(module: str, source: str) -> tuple[dict[str, Function], list[tuple[str, str, bool]]]:
-    """The module's functions, and its write statements as (scope, table, whether a `Write` holds it)."""
+def handed_on(argument: ast.AST) -> Iterator[ast.AST]:
+    """The nodes of an argument that run only once its receiver calls it: a name, a lambda's body, or what
+    a `partial` is of. `f(view)` runs `f` before the receiver is called."""
+    if isinstance(argument, (ast.Name, ast.Attribute)):
+        yield argument
+    elif isinstance(argument, ast.Lambda):
+        yield from own_nodes(argument.body)
+    elif _is_partial(argument) and argument.args:
+        yield from handed_on(argument.args[0])
+
+
+def looked_up_by_name(node: ast.AST) -> list[str]:
+    """`.name` of each attribute `getattr` and its like are asked for by a written name, `.?` for another."""
+    if not isinstance(node, ast.Call):
+        return []
+    function = getattr(node.func, "attr", getattr(node.func, "id", None))
+    if function not in ("getattr", "attrgetter", "methodcaller"):
+        return []
+    named = node.args[1:2] if function == "getattr" else node.args[:1] if function == "methodcaller" else node.args
+    return [f".{part}" for one in named for part in (statement_text(one) or "?").split(".")]
+
+
+def is_locked(node: ast.AST, resolver: Resolver, scope: str) -> bool:
+    """Whether `node` is called right there, inside a `with` that holds the ledger's lock."""
+    call = resolver.parents[node]
+    if not isinstance(call, ast.Call) or call.func is not node:
+        return False
+    child, parent = call, resolver.parents.get(call)
+    while parent is not None and not isinstance(parent, (*_DEFS, ast.Lambda)):
+        if isinstance(parent, ast.With) and child in parent.body:
+            entered = [one.context_expr for one in parent.items]
+            called = [resolver.reference(one.func, scope) for one in entered if isinstance(one, ast.Call)]
+            if LEDGER_LOCKED in called:
+                return True
+        child, parent = parent, resolver.parents.get(parent)
+    return False
+
+
+Read = tuple[dict[str, Function], list[tuple[str, str, bool]], dict[str, str]]
+
+
+def read_module(module: str, source: str) -> Read:
+    """The module's functions, its write statements as (scope, table, whether a `Write` holds it), and
+    what its imported names are."""
     tree = ast.parse(source, filename=module)
     resolver = Resolver(tree, module)
     functions: dict[str, Function] = {}
     statements: list[tuple[str, str, bool]] = []
+    annotations = {id(one) for node in ast.walk(tree) if isinstance(node, ast.AnnAssign)
+                   for one in ast.walk(node.annotation)}
     for name in resolver.scopes:
         found = functions[name] = Function()
         held: set[int] = set()  # the string nodes that are a `Write`'s statement
-        handed: set[int] = set()  # the nodes inside an argument of `.transition(`
+        handed: set[int] = set()  # the nodes a transition is handed to call
         for node in resolver.own(name):
             if (reference := resolver.reference(node, name)) is not None:
-                found.refs.add(reference)
+                found.refs[reference] += 1
                 found.called.update(called for called, _ in resolver.calls_of(node, name))
-                if id(node) not in handed:
-                    found.other_refs.add(reference)
+                (found.transition_refs if id(node) in handed else found.other_refs).add(reference)
+                if not is_locked(node, resolver, name):
+                    found.unlocked_refs.add(reference)
+                if reference.rpartition(".")[2] == "Write" and id(node) not in annotations:
+                    found.names_write = True
+                if reference == ".execute" and getattr(resolver.parents[node], "func", None) is not node:
+                    found.runs_unsaid = True
+            for reference in looked_up_by_name(node):
+                found.refs[reference] += 1
+                found.other_refs.add(reference)
             found.asks.update(one.value for one in asked(node))
             if isinstance(node, ast.Call):
                 callee = resolver.reference(node.func, name)
-                if callee == WRITE:
-                    found.constructs_write = True
+                if callee == WRITE and node.args:
                     held.add(id(node.args[0]))
-                if isinstance(node.func, ast.Attribute) and node.func.attr == "transition":
-                    handed.update(id(one) for argument in node.args for one in own_nodes(argument))
-                    for argument in node.args:
-                        found.transition_refs.update(
-                            r for one in own_nodes(argument) if (r := resolver.reference(one, name)) is not None
-                        )
+                elif callee == TRANSITION:
+                    handed.update(id(one) for argument in node.args for one in handed_on(argument))
+                elif callee == ".execute" and not (node.args and _READS.match(statement_text(node.args[0]))):
+                    found.runs_unsaid = True
                 for keyword in node.keywords:
                     value = resolver.reference(keyword.value, name)
                     if callee is not None and value is not None:
-                        found.keyword_refs.add((callee, keyword.arg, value))
+                        found.keyword_refs[callee, keyword.arg, value] += 1
             text = statement_text(node)
             if text and (match := _WRITES.match(text)):
                 statements.append((name, match["table"] or "?", id(node) in held))
-    return functions, statements
+    return functions, statements, {f"{module}.{local}": full for local, full in resolver.imported.items()}
 
 
 def statement_text(node: ast.AST) -> str:
@@ -387,9 +455,10 @@ def statement_text(node: ast.AST) -> str:
 
 _WRITES = re.compile(
     r"\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM|UPDATE(?:\s+OR\s+\w+)?)"
-    r"\s+(?:(?P<table>\w+)|\{\})",
+    r"\s+(?:[\"`\[]?(?:main|\{\})[\"`\]]?\s*\.\s*)?[\"`\[]?(?:(?P<table>\w+)|\{\})",
     re.IGNORECASE,
 )
+_READS = re.compile(r"\s*(?:SELECT|PRAGMA|BEGIN|COMMIT|ROLLBACK)\b", re.IGNORECASE)
 
 
 class Package:
@@ -398,16 +467,25 @@ class Package:
     def __init__(self, sources: dict[str, str], read: dict | None = None) -> None:
         self.sources = sources
         self.read = read or {module: read_module(module, source) for module, source in sources.items()}
-        self.functions = {name: one for functions, _ in self.read.values() for name, one in functions.items()}
-        self.statements = [one for _, statements in self.read.values() for one in statements]
+        self.functions = {name: one for functions, _, _ in self.read.values() for name, one in functions.items()}
+        self.statements = [one for _, statements, _ in self.read.values() for one in statements]
+        self.imported = {local: full for _, _, imported in self.read.values() for local, full in imported.items()}
         self.referrers: dict[str, set[str]] = {}
         for name, one in self.functions.items():
             for reference in one.refs:
-                self.referrers.setdefault(reference, set()).add(name)
+                self.referrers.setdefault(self.defined_as(reference), set()).add(name)
 
     def changed(self, module: str, source: str) -> Package:
         sources = {**self.sources, module: source}
         return Package(sources, {**self.read, module: read_module(module, source)})
+
+    def defined_as(self, reference: str) -> str:
+        """`reference` under its own module's name, whichever module it is taken from."""
+        parts = reference.split(".")
+        for n in range(len(parts), 1, -1):
+            if (full := self.imported.get(".".join(parts[:n]))) is not None:
+                return self.defined_as(".".join([full, *parts[n:]]))
+        return reference
 
     def is_method(self, name: str) -> bool:
         return f"{name.rpartition('.')[0]}.<body>" in self.functions and name.rpartition(".")[0] not in self.sources
@@ -434,8 +512,9 @@ class Package:
     def who_calls(self, callee: str) -> set[str]:
         """Every function that so much as names it."""
         found = set(self.referrers.get(callee, ()))
-        if self.is_method(callee):
-            found |= self.referrers.get(f".{callee.rpartition('.')[2]}", set())
+        holder, _, last = callee.rpartition(".")
+        if f"{holder}.<body>" in self.functions:  # not a nested function: what holds it may be unsaid
+            found |= self.referrers.get(f".{last}", set())
         return found - {callee}
 
 
@@ -534,9 +613,9 @@ CALLS: dict[str, str] = {
     " controller.commands.hand_out controller.assignments.dispatch controller.ledger.Ledger.read*2",
     "controller.assignments.dispatch": "_assign hand_out controller.ledger.Ledger.transition",
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
-    "controller.ledger.Ledger.transition": "Ledger._commit*2 !ledger_atomic",
+    "controller.ledger.Ledger.transition": "Ledger._locked*2 Ledger._commit*2 !ledger_atomic",
     "controller.ledger.Ledger._commit": ".decide",
-    "controller.ledger.Ledger.read": ".look",
+    "controller.ledger.Ledger.read": "Ledger._locked .look",
     "controller.assignments.resends_for": "_may_resend",
     "controller.assignments._may_resend": "_abort_bars superseded !resend_only_if_assignable",
     "controller.assignments._abort_bars": "!abort_bars_launch",
@@ -812,13 +891,36 @@ CALLBACKS: dict[str, tuple[str, str, str]] = {
 INTERFACES = {"protocol.clock.Clock"}
 # the fake engine stands for the engine, so no line of the package asks about these
 ENGINE_GUARDS = {"source_before_identity"}
-LEDGER_COMMIT = "controller.ledger.Ledger._commit"
-# the statements no `Write` holds: the ledger's own generation and what runs before there is a ledger
+# the statements no `Write` holds: the ledger's own generation, and what runs before there is a ledger.
+# They write no other table
 OUTSIDE_THE_LEDGER = (LEDGER_COMMIT, "store.catalogue.create_catalogue", "store.catalogue.migrate")
-# those two, and what may call them
-BEFORE_THE_LEDGER: dict[str, str] = {
+# those, what else could write past a transition, and the only functions that may name each. `.name` is an
+# attribute of whatever holds it
+ALONE: dict[str, str] = {
+    LEDGER_COMMIT: "Ledger.transition",
+    "controller.ledger.Ledger._abandon": "Ledger._commit",
+    "controller.ledger._anything": "Ledger._commit Ledger._abandon",
+    "controller.ledger.Ledger": "controller.start._start controller.start.<body>",  # the latter in a type
+    ".set_authorizer": "controller.ledger.Ledger.__init__ controller.ledger.Ledger._commit"
+    " controller.ledger.Ledger._abandon",
+    "._conn": "controller.ledger.View.execute controller.ledger.View.catalogue_id controller.ledger.View.generation"
+    " controller.ledger.Ledger.read controller.ledger.Ledger.transition controller.ledger.Ledger._commit"
+    " controller.ledger.Ledger._abandon",
+    ".executescript": "",
+    ".executemany": "",
+    ".backup": "store.backup.backup",
+    ".?": "",
     "store.catalogue.create_catalogue": "controller.start.init_catalogue",
-    "store.catalogue.migrate": "store.catalogue.create_catalogue controller.start.open_catalogue",
+    "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue",
+    "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue store.backup.backup",
+    "controller.start.init_catalogue": "_init",
+    "controller.start.open_catalogue": "_start",
+}
+# what runs a statement its own source does not show to be a read: a `Write`'s, a `View`'s (which SQLite
+# holds to reads), the schema's, and a read put together or handed in
+RUNS_UNSAID = {
+    LEDGER_COMMIT, "controller.ledger.View.execute", "store.catalogue.create_catalogue", "store.catalogue.migrate",
+    "store.catalogue._pragma", "store.catalogue._probe_writable", "store.listing.list_page",
 }
 
 
@@ -904,14 +1006,15 @@ def write_problems(package: Package) -> list[str]:
     """Each way a P.1 table could be written outside a ledger transition."""
     found = []
     for scope, table, held in package.statements:
-        if (table in CATALOGUE_TABLES or table == "?") and not held and scope not in OUTSIDE_THE_LEDGER:
+        own = table == "catalogue_meta" and scope in OUTSIDE_THE_LEDGER
+        if (table in CATALOGUE_TABLES or table == "?") and not held and not own:
             found.append(f"{scope} writes {table} outside a Write")
     declared = {*HANDED, *CALLERS, *CALLBACKS}
     for name, one in package.functions.items():
-        if one.constructs_write and name not in declared:
+        if one.names_write and name not in declared:
             found.append(f"{name} constructs a Write and is declared no writer")
-        found += [f"{name} runs statements by {ref}" for ref in one.refs
-                  if ref.endswith((".executescript", ".executemany"))]
+        if one.runs_unsaid and name not in RUNS_UNSAID:
+            found.append(f"{name} runs a statement not shown to be a read")
     for writer, caller in HANDED.items():
         holder = package.functions.get(caller, Function())
         if not (package.calls(caller, writer) or package.calls(caller, f"&{writer}")):
@@ -930,6 +1033,8 @@ def write_problems(package: Package) -> list[str]:
         keywords = package.functions.get(holder, Function()).keyword_refs
         if (receiver, parameter, writer) not in keywords:
             found.append(f"{holder} no longer calls {writer}")
+        if package.functions.get(holder, Function()).refs[writer] > keywords[receiver, parameter, writer]:
+            found.append(f"{holder} calls {writer} outside a transition")
         found += [f"{other} calls {writer} outside a transition"
                   for other in sorted(package.who_calls(writer) - {holder})]
         users = {name for name, one in package.functions.items()
@@ -937,9 +1042,11 @@ def write_problems(package: Package) -> list[str]:
         if not any(package.calls(user, f".{parameter}") for user in users):
             found.append(f"{receiver} no longer calls its {parameter}")
         found += [f"{user} calls {writer} outside a transition" for user in sorted(users - declared)]
-    for writer, allowed in BEFORE_THE_LEDGER.items():
-        found += [f"{other} calls {writer} with a ledger about"
-                  for other in sorted(package.who_calls(writer) - set(allowed.split()))]
+    for callee, callers in ALONE.items():
+        listed = {spelled(callee, caller, package) for caller in callers.split()}
+        found += [f"{other} calls {callee} and may not" for other in sorted(package.who_calls(callee) - listed)]
+    if LEDGER_COMMIT in package.functions.get(TRANSITION, Function()).unlocked_refs:
+        found.append(f"{TRANSITION} calls {LEDGER_COMMIT} without the lock")
     return found
 
 
@@ -1264,8 +1371,99 @@ def appended(package: Package, module: str, code: str) -> Package:
         pytest.param(
             "controller.start",
             "def sneak(conn):\n    store.migrate(conn)",
-            "controller.start.sneak calls store.catalogue.migrate with a ledger about",
+            "controller.start.sneak calls store.catalogue.migrate and may not",
             id="a_migration_beside_the_ledger",
+        ),
+        pytest.param(
+            "controller.links",
+            "def sneak(ledger, decide):\n    return ledger._commit(decide)",
+            "controller.links.sneak calls controller.ledger.Ledger._commit and may not",
+            id="the_ledgers_commit_called_by_another",
+        ),
+        pytest.param(
+            "controller.links",
+            "def sneak(ledger, decide):\n    return getattr(ledger, '_commit')(decide)",
+            "controller.links.sneak calls controller.ledger.Ledger._commit and may not",
+            id="the_ledgers_commit_looked_up",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "class Sneak(Ledger):\n    def write(self, decide):\n        return self._commit(decide)",
+            "controller.ledger.Sneak.write calls controller.ledger.Ledger._commit and may not",
+            id="the_ledgers_commit_inherited",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "def sneak(ledger):\n    ledger._conn.set_authorizer(_anything)",
+            "controller.ledger.sneak calls controller.ledger._anything and may not",
+            id="the_ledgers_connection_opened_to_writes",
+        ),
+        pytest.param(
+            "controller.links",
+            "def sneak(ledger):\n    return ledger._conn",
+            "controller.links.sneak calls ._conn and may not",
+            id="the_ledgers_connection_taken",
+        ),
+        pytest.param(
+            "controller.links",
+            "from ralphd.dist.controller.ledger import Ledger as Other\n\ndef sneak(conn):\n    return Other(conn)",
+            "controller.links.sneak calls controller.ledger.Ledger and may not",
+            id="a_second_ledger",
+        ),
+        pytest.param(
+            "controller.admin_server",
+            "def sneak(catalogue):\n    return store.open_connection(catalogue)",
+            "controller.admin_server.sneak calls store.catalogue.open_connection and may not",
+            id="a_connection_of_its_own",
+        ),
+        pytest.param(
+            "controller.links",
+            "from ralphd.dist.controller.manifest_entries import hold_writes\n\n"
+            "def sneak(view):\n    return hold_writes(view, [])",
+            "controller.links.sneak calls controller.stop_holds.hold_writes outside a transition",
+            id="a_writer_taken_from_a_module_that_imports_it",
+        ),
+        pytest.param(
+            "controller.links",
+            "if True:\n    def sneak(view):\n        return commands._bind(view)",
+            "controller.links.sneak calls controller.commands._bind outside a transition",
+            id="a_definition_under_a_condition",
+        ),
+        pytest.param(
+            "controller.links",
+            "def f(view):\n    class Sneak:\n        def write(self):\n            return commands._bind(view)",
+            "controller.links.f.Sneak.write calls controller.commands._bind outside a transition",
+            id="a_class_in_a_function",
+        ),
+        pytest.param(
+            "controller.links",
+            "def sneak(view):\n    return commands._bind(view)\n\ndef sneak(view):\n    return None",
+            "controller.links.sneak calls controller.commands._bind outside a transition",
+            id="a_name_defined_twice",
+        ),
+        pytest.param(
+            "controller.delivery",
+            "def sneak(sql):\n    make = Write\n    return make(sql)",
+            "controller.delivery.sneak constructs a Write and is declared no writer",
+            id="an_undeclared_writer_by_another_name",
+        ),
+        pytest.param(
+            "store.listing",
+            "def sneak(conn):\n    conn.execute('UPDATE main.\"holds\" SET cause = 1')",
+            "store.listing.sneak writes holds outside a Write",
+            id="a_statement_naming_the_schema",
+        ),
+        pytest.param(
+            "store.listing",
+            "def sneak(conn, table):\n    conn.execute('UPDATE ' + table + ' SET run_id = 1')",
+            "store.listing.sneak runs a statement not shown to be a read",
+            id="a_statement_put_together",
+        ),
+        pytest.param(
+            "store.listing",
+            "def sneak(conn):\n    run = conn.execute\n    run('DROP TABLE ' + 'holds')",
+            "store.listing.sneak runs a statement not shown to be a read",
+            id="a_statement_run_by_another_name",
         ),
     ],
 )
@@ -1273,6 +1471,81 @@ def test_a_planted_write_outside_a_transition_is_reported(
     package: Package, module: str, code: str, reported: str
 ) -> None:
     assert reported in write_problems(appended(package, module, code))
+
+
+COMMITS = "controller.ledger.Ledger.{} calls controller.ledger.Ledger._commit "
+
+
+@pytest.mark.parametrize(
+    "module, before, after, reported",
+    [
+        pytest.param(
+            "controller.ledger",
+            "        with self._locked():\n            return look(View(self._conn))",
+            "        self._commit(look)\n        with self._locked():\n            return look(View(self._conn))",
+            COMMITS.format("read") + "and may not",
+            id="a_commit_from_a_read",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "        with self._locked():\n            return look(View(self._conn))",
+            "        with self._locked():\n            self._commit(look)\n            return look(View(self._conn))",
+            COMMITS.format("read") + "and may not",
+            id="a_commit_from_a_read_under_the_lock",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "        decision = decide(View(self._conn))\n",
+            "        decision = decide(View(self._conn))\n        self._commit(decide)\n",
+            COMMITS.format("transition") + "without the lock",
+            id="a_commit_before_the_lock",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "                return self._commit(decide)\n",
+            "                commit = self._commit\n            return commit(decide)\n",
+            COMMITS.format("transition") + "without the lock",
+            id="a_commit_after_the_lock",
+        ),
+        pytest.param(
+            "controller.ledger",
+            "                    generation += 1\n",
+            "                    generation += 1\n                    conn.execute('DELETE FROM holds')\n",
+            "controller.ledger.Ledger._commit writes holds outside a Write",
+            id="another_table_written_by_the_ledger",
+        ),
+        pytest.param(
+            "controller.delivery",
+            "    ledger.transition(decide)\n",
+            "    ledger.transition(lambda view, made=decide(None): made)\n    ledger.transition(decide)\n",
+            "controller.delivery.record_disconnect calls controller.delivery.record_disconnect.decide"
+            " outside a transition",
+            id="a_transition_function_called_on_the_way_to_one",
+        ),
+        pytest.param(
+            "controller.delivery",
+            "    ledger.transition(decide)\n",
+            "    ledger.transition(decide(None))\n    ledger.transition(decide)\n",
+            "controller.delivery.record_disconnect calls controller.delivery.record_disconnect.decide"
+            " outside a transition",
+            id="a_transition_function_called_as_the_argument",
+        ),
+        pytest.param(
+            "controller.assignments",
+            "        ordinary=ordinary",
+            "        ordinary=ordinary if ordinary(None, None) else ordinary",
+            "controller.assignments.receive_frame calls controller.assignments.receive_frame.ordinary"
+            " outside a transition",
+            id="a_callback_called_by_its_holder",
+        ),
+    ],
+)
+def test_a_write_planted_beside_the_declared_ones_is_reported(
+    package: Package, module: str, before: str, after: str, reported: str
+) -> None:
+    source = package.sources[module]
+    assert source.count(before) == 1
+    assert reported in write_problems(package.changed(module, source.replace(before, after)))
 
 
 def test_a_planted_ask_no_table_names_is_reported(package: Package) -> None:
