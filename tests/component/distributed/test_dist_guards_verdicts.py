@@ -5,6 +5,8 @@ passes on the real code and reaches its guard at its nominated transition
 
 from __future__ import annotations
 
+import signal
+
 import pytest
 
 from ralphd.testing.distfake import needs
@@ -25,6 +27,7 @@ from tests.component.distributed.test_dist_completion_construction import linked
 from tests.component.distributed.test_dist_ingest import rig_at
 from tests.component.distributed.test_dist_launcher_effects import Signals, send
 from tests.component.distributed.test_dist_launcher_evidence import Node as LauncherNode
+from tests.component.distributed.test_dist_launcher_evidence import ask
 from tests.component.distributed.test_dist_launcher_reconcile import Node as RestartedNode
 
 pytestmark = pytest.mark.component
@@ -52,11 +55,12 @@ def test_guard_launcher_start_reconcile(tmp_path, variant: str) -> None:
 
 @pytest.mark.parametrize("variant", ["pid_reused"])
 def test_guard_pidfd_signal(tmp_path, monkeypatch, variant: str) -> None:
-    """J6: a cancel of a live engine whose pid now names a process of another start time."""
+    """J6: a cancel of a live engine whose pid now names a process of another start time. The engine
+    then dies of a signal that is not the launcher's, with no exit record."""
     (tmp_path / "runs").mkdir()
     node = LauncherNode(tmp_path / "runs")
     try:
-        launcher, _ = node.live()
+        launcher, child = node.live()
         path = engine_records.identity_path(node.run_dir)
         identity = read_record(path, engine_records.IDENTITY_FIELDS)
         write_record(path, {**identity, "start_time": identity["start_time"] + 1})
@@ -64,8 +68,15 @@ def test_guard_pidfd_signal(tmp_path, monkeypatch, variant: str) -> None:
 
         with nominated.transition():
             send(launcher)
+        write_record(path, identity)
+        child.die(-signal.SIGKILL)
 
-        assert signals.sent == [], "J6: a process that is not shown to be the engine's was signalled"
+        ended = ask(launcher)
+        assert (ended["state"], ended["evidence"]) == ("exited", "child")
+        assert ended["outcome"] == "failed", (
+            "J6: an engine that no signal is shown to have reached is recorded as aborted"
+        )
+        assert signals.sent == []
     finally:
         node.close()
 

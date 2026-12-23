@@ -14,7 +14,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.lock import LockState
+from ralphd.dist.lock import RunLock, try_lock
 from ralphd.dist.protocol import seam
 from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import manifests, nominated
@@ -34,7 +34,6 @@ from tests.component.distributed.test_dist_launcher import (
     end,
     open_launcher,
     provision,
-    writes,
 )
 from tests.component.distributed.test_dist_launcher import start as start_request
 from tests.component.distributed.test_dist_launcher_evidence import AsksDuringTheDecision, Watched
@@ -66,7 +65,6 @@ def admitting(path):
     conn = sqlite3.connect(database, isolation_level=None)
     manifests.seed_catalogue(conn, bindings=("c-1",), delivery="sent")
     conn.close()
-    seam.reset_hits()
     world = World(database)
     try:
         yield world
@@ -87,22 +85,43 @@ def linked(path):
 # ---- lock_held_across_decision ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("variant", ["cancel_before_start"])
+class Intruder(Disk):
+    """Another process that takes the run's lock at the first step of the decision at which it can."""
+
+    def __init__(self, root, monkeypatch) -> None:
+        self.lock: RunLock | None = None
+        self.beside: list[tuple[str, str | None]] = []  # the decision's steps made while it held the lock
+        super().__init__(root, monkeypatch)
+
+    def note(self, step: str, state: str | None = None) -> None:
+        super().note(step, state)
+        if self.lock is not None:
+            self.beside.append((step, state))
+        else:
+            self.lock = try_lock(self.run_dir)
+
+    def leave(self) -> None:
+        if self.lock is not None:
+            self.lock.release()
+
+
+@pytest.mark.parametrize("variant", ["holder_during_the_decision"])
 def test_guard_lock_held_across_decision(tmp_path, monkeypatch, variant: str) -> None:
-    """J5: a never-started decision, watched for the run's lock at each of its syncs."""
+    """J5: another process tries to take the run's lock at each step of a never-started decision."""
     root = tmp_path / "runs"
     provision(root)
     launcher = open_launcher(root)
+    intruder = Intruder(root, monkeypatch)
     try:
-        disk = Disk(root, monkeypatch)
-
         with nominated.transition():
             assert launcher.handle(end("cancel"))["state"] == "cancelled"
 
-        assert disk.steps == writes("cancelled", LockState.HELD), (
-            "J5: a never-started decision was written while the run's lock was free for another holder"
+        assert ("rename", "cancelled") not in intruder.beside, (
+            "J5: `cancelled` was written while another process held the run's lock"
         )
+        assert ("rename", "cancelled") in [step[:2] for step in intruder.steps] and intruder.lock is None
     finally:
+        intruder.leave()
         launcher.close()
 
 
@@ -247,9 +266,28 @@ async def test_guard_final_not_below_buffered(tmp_path, variant: str) -> None:
 # ---- the launcher ----------------------------------------------------------------------------------
 
 
+async def holds_of_a_scan(tmp_path, launcher) -> list[tuple[str, str]]:
+    """What the controller holds once the worker of assignment 1, `pending`, has scanned `launcher`
+    (its reply to a request) and its hello was delivered."""
+    node = ScanningNode(tmp_path / "node-a")
+    await node.records.bind(manifests.CATALOGUE, 5)
+    await node.accept(1)
+
+    async def query(run: str, assignment: str) -> dict:
+        return launcher({"verb": "query", "run": run, "assignment": assignment})
+
+    node.launcher.query = query
+    assert (await node.scan())["scan"] == "ok"
+    with admitting(tmp_path) as world:
+        assert world.send(node.sent[-1]).outcome == "admitted"
+        assert world.stop == set()
+        return world.holds
+
+
 @pytest.mark.parametrize("variant", ["another_launcher_beside_it"])
-def test_guard_launcher_scoped(tmp_path, variant: str) -> None:
-    """J5: a launcher starts beside the run root of one whose engine it has spawned and not matched."""
+async def test_guard_launcher_scoped(tmp_path, variant: str) -> None:
+    """J5: a launcher starts beside the run root of one whose engine it has spawned and not matched;
+    the worker of that one scans it and reports."""
     for name in ("runs-a", "runs-b"):
         provision(tmp_path / name)
     other = open_launcher(tmp_path / "runs-b")
@@ -260,17 +298,17 @@ def test_guard_launcher_scoped(tmp_path, variant: str) -> None:
             mine = open_launcher(tmp_path / "runs-a")
         mine.close()
 
-        query = {"verb": "query", "run": "run-1", "assignment": "a-1"}
-        assert other.handle(query)["state"] == "starting", (
-            "J5: a launcher's start settled the engine of the run root beside it"
+        assert await holds_of_a_scan(tmp_path, other.handle) == [], (
+            "J5: a launcher's start raised a hold on the run of the launcher beside it"
         )
     finally:
         other.close()
 
 
 @pytest.mark.parametrize("variant", ["query_during_a_decision"])
-def test_guard_launcher_probe_serialized(tmp_path, variant: str) -> None:
-    """J5: a query arrives while the launcher holds the run's lock to decide a cancel."""
+async def test_guard_launcher_probe_serialized(tmp_path, variant: str) -> None:
+    """J5: the first query of a worker's scan arrives while the launcher holds the run's lock to decide
+    a cancel; the scan's later ones are answered after it."""
     (tmp_path / "runs").mkdir()
     node = LauncherNode(tmp_path / "runs")
     try:
@@ -283,10 +321,15 @@ def test_guard_launcher_probe_serialized(tmp_path, variant: str) -> None:
         with nominated.transition():
             assert launcher.handle(request)["state"] == "cancelled"
             fs.thread.join(wait_bound())
+        [first] = fs.answers
 
-        assert [answered["lock"] for answered in fs.answers] == ["free"], (
-            "J5: a query read the launcher's own decision lock as a holder of the run"
+        def answers(request: dict) -> dict:
+            return fs.answers.pop() if fs.answers else launcher.handle(request)
+
+        assert await holds_of_a_scan(tmp_path, answers) == [], (
+            "J5: the launcher's own decision lock was read as a holder and holds the run"
         )
+        assert first["lock"] == "free" and fs.answers == []
     finally:
         node.close()
 

@@ -10,16 +10,17 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import assignments
-from ralphd.dist.protocol import engine_records, seam
+from ralphd.dist.controller import assignments, links
+from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.testing.distfake import nominated
+from ralphd.testing.distfake import tap as tapped
 from ralphd.testing.distfake.engine import read_counter
-from ralphd.testing.distfake.oracles import j2_one_stream
+from ralphd.testing.distfake.oracles import NEGATIVE, j2_one_stream
 from tests.component.distributed.test_dist_assignment import answer, drive, make_engine, send
 from tests.component.distributed.test_dist_commands_worker import Aborting, Commanded, terminated
 from tests.component.distributed.test_dist_dispatch import Controlling, reported
-from tests.component.distributed.test_dist_links import Wire, emitted
+from tests.component.distributed.test_dist_links import Wire
 from tests.component.distributed.test_dist_resume_rules import ASSIGNMENTS, resume, running
 from tests.component.distributed.test_distfake_tap import (
     SCRIPT,
@@ -92,18 +93,28 @@ async def test_guard_send_revalidates(controlling, variant: str) -> None:
 # ---- J2: one stream --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("variant", ["reordered_events"])
-async def test_guard_link_order(wire, variant: str) -> None:
-    """J2: the frame of event 2 reaches the controller before that of event 1."""
-    await emitted(wire, 2)
-    first, second = wire.take_up()
+@pytest.mark.parametrize("variant", ["unequal_repeat"])
+async def test_guard_link_order(cluster, variant: str) -> None:
+    """J2: the number of event 1's frame, applied, comes again with other bytes: a second event, with
+    content the engine never wrote. The engine's own event 2 is durable and not yet sent."""
+    assignment = await run_live(cluster, {**SCRIPT, "events": 2, "hold_at": 2})
+    engine = cluster.engines[assignment]
+    assert engine.step()
+    await cluster.ingest()
+    assert engine.step()
+    [applied] = [one["frame"] for one in cluster.tap.records if one["event"] == "delivery" and one["type"] == "events"]
+    [event] = applied["events"]
+    unequal = {**applied, "events": [{"seq": 2, "content": {**event["content"], "n": 9}}]}
+    message = codec.canonical_dumps(unequal).decode()
+    cluster.tap.delivered(tapped.CONTROLLER, message, injected=True)
 
     with nominated.transition():
-        wire.give_up(second)
-        wire.give_up(first)
+        kept = links.receive(cluster.controller, cluster.ledger, "node-a", "inst-a", message)
 
-    assert wire.committed() == [1, 2], "J2: the engine's events were not committed as one stream in its order"
-    assert wire.rows("SELECT * FROM holds") == []
+    durable, _ = judged(cluster)
+    assert j2_one_stream(durable) == [], "J2: the committed history is no longer a prefix of the engine's events"
+    assert not kept and [seq for seq, _ in durable.catalogue.events["run-1", 1]] == [1]
+    assert durable.catalogue.holds == {}
 
 
 @pytest.mark.parametrize("variant", ["broken_chain"])
@@ -126,26 +137,29 @@ async def test_guard_prefix_verified_before_send(cluster, variant: str) -> None:
 # ---- J3: commands once -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("variant", ["begun_before_a_restart"])
+@pytest.mark.parametrize("variant", ["applied_before_a_restart"])
 async def test_guard_unfinished_is_final(tmp_path, variant: str) -> None:
-    """J3: the worker restarts over a `begin` with no `done` and is asked about it again."""
+    """J3: the engine applies a command and ends before the worker reads its reply; the worker restarts
+    over the `begin` with no `done` and the command is delivered again."""
     worker = Commanded(tmp_path)
     try:
         await worker.connect()
         await worker.take("live")
-        worker.spawn()
+        engine = worker.spawn()
         await worker.deliver()
-        await worker.run(engine=False)
+        engine.step()
+        worker.kill()
+        assert (read_counter(worker.run_dir), worker.log(), worker.answers()) == (1, "begin", [])
 
         with nominated.transition():
             await worker.restart()
-            await worker.deliver("lookup")
-            await worker.run()
+            await worker.deliver()
+            await worker.run(engine=False)
 
-        assert worker.answers() == [("c-1", "indeterminate", None)], (
-            "J3: a command left unfinished by a restart was answered otherwise than indeterminate"
+        assert [one for one in worker.answers() if one[1] in NEGATIVE] == [], (
+            "J3: a command the engine applied was answered as one that never was"
         )
-        assert worker.log() == "unfinished"
+        assert (worker.answers(), worker.log()) == ([("c-1", "indeterminate", None)], "unfinished")
     finally:
         worker.commands.close()
         worker.session.close()

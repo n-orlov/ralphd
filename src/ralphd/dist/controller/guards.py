@@ -175,14 +175,14 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _row("once", "resend_only_if_assignable", "held_run_reported_pending", "J1"),
     ),
     "send_revalidates": (_row("once", "send_revalidates", "held_before_the_send", "J1"),),
-    "link_order": (_row("once", "link_order", "reordered_events", "J2"),),
+    "link_order": (_row("once", "link_order", "unequal_repeat", "J2"),),
     "prefix_verified_before_send": (_row("once", "prefix_verified_before_send", "broken_chain", "J2"),),
-    "unfinished_is_final": (_row("once", "unfinished_is_final", "begun_before_a_restart", "J3"),),
+    "unfinished_is_final": (_row("once", "unfinished_is_final", "applied_before_a_restart", "J3"),),
     "abort_effect_per_id": (_row("once", "abort_effect_per_id", "second_abort", "J3"),),
     "epoch_check": (_row("once", "epoch_check", "older_epoch", "J3"),),
     "welcome_binding": (_row("once", "welcome_binding", "command_before_the_binding", "J3"),),
     "resume_needs_verdict": (_row("once", "resume_needs_verdict", "running_run", "J4"),),
-    "lock_held_across_decision": (_row("causes", "lock_held_across_decision", "cancel_before_start", "J5"),),
+    "lock_held_across_decision": (_row("causes", "lock_held_across_decision", "holder_during_the_decision", "J5"),),
     "record_equality": tuple(
         _row("causes", "record_equality", kind, "J5")
         for kind in ("assignment", "binding", "target", "event", "tuple")

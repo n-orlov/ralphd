@@ -124,14 +124,14 @@ OUTSIDE = """
 event_ack_recovery drain refusals lost_acks
 resend_only_if_assignable J1 once held_run_reported_pending
 send_revalidates J1 once held_before_the_send
-link_order J2 once reordered_events
+link_order J2 once unequal_repeat
 prefix_verified_before_send J2 once broken_chain
-unfinished_is_final J3 once begun_before_a_restart
+unfinished_is_final J3 once applied_before_a_restart
 abort_effect_per_id J3 once second_abort
 epoch_check J3 once older_epoch
 welcome_binding J3 once command_before_the_binding
 resume_needs_verdict J4 once running_run
-lock_held_across_decision J5 causes cancel_before_start
+lock_held_across_decision J5 causes holder_during_the_decision
 record_equality J5 causes assignment
 record_equality J5 causes binding
 record_equality J5 causes target
