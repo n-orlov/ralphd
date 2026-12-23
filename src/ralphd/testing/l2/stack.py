@@ -222,12 +222,13 @@ class ProxyControl:
         self._lock = threading.Lock()
         self._up = False
 
-    def start(self) -> ProxyControl:
+    def start(self, route_listen: str | None = None) -> ProxyControl:
         with self._lock:
             if not self._up:
                 s = self.stack
+                listen = [] if route_listen is None else ["--route-listen", route_listen]
                 s.dr("cli").run("exec", "-d", s.name("cli"), "python", "/app/faultproxy.py",
-                                "serve", "--control-port", str(PROXY_CONTROL_PORT))
+                                "serve", "--control-port", str(PROXY_CONTROL_PORT), *listen)
                 deadline = time.monotonic() + 30
                 while True:
                     r = self.ctl("routes", check=False)
@@ -243,10 +244,11 @@ class ProxyControl:
         return self.stack.exec("cli", "python", "/app/faultproxy.py", "ctl",
                                str(PROXY_CONTROL_PORT), *words, check=check, timeout=30)
 
-    def route(self, name: str) -> dict:
-        """A route named ``name`` to the controller, through which that scenario's client goes."""
-        target = self.stack._url("cli", "controller", "http").partition("://")[2]
-        out = self.ctl("route", name, target).stdout.strip()
+    def route(self, name: str, target: str | None = None, hold_ends: bool = False) -> dict:
+        """A route named ``name`` to the controller, or to ``target`` (host:port), through which that
+        scenario's client goes."""
+        target = target or self.stack._url("cli", "controller", "http").partition("://")[2]
+        out = self.ctl("route", name, target, *(["hold-ends"] if hold_ends else [])).stdout.strip()
         return {"name": name, "port": int(out.split()[1]), "mode": "pass"}
 
     def mode(self, name: str, mode: str) -> None:

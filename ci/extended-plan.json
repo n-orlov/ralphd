@@ -29,6 +29,7 @@
   "tests/e2e/test_commit_scan_hooks_docker.py": 300.0,
   "tests/e2e/test_control_plane_auth_docker.py": 300.0,
   "tests/e2e/test_dist_l2_docker.py": 53.2,
+  "tests/e2e/test_dist_l2_tls_proxy_docker.py": 44.9,
   "tests/e2e/test_docker_sibling_e2e.py": 300.0,
   "tests/e2e/test_engine_uid_boundary_docker.py": 300.0,
   "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": 300.0,
@@ -98,8 +99,9 @@
      "id": "e2e-ext-02",
      "class": "docker",
      "l2": true,
-     "recorded_seconds": 600.0,
+     "recorded_seconds": 644.9,
      "modules": [
+      "tests/e2e/test_dist_l2_tls_proxy_docker.py",
       "tests/e2e/test_l2_cleanup_docker.py",
       "tests/e2e/test_l2_install_variants_matrix_docker.py"
      ]
