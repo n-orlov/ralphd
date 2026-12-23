@@ -28,12 +28,12 @@ from ralphd.testing.distfake.driver import Driver, ProcessDied
 BATCH_SIZE = 4
 MODULES = 10
 STEPS = 30  # of one schedule
-# a schedule of the exhaustive set -> the items that share its states, about 50 states to an item at most
+# a schedule of the exhaustive set -> the items that share its states, about 30 states to an item at most
 EXHAUSTIVE: dict[int, int] = {
-    0: 3, 2: 3, 5: 4, 8: 3, 11: 4, 14: 3, 17: 2, 20: 4, 23: 3, 26: 6,
-    29: 3, 32: 3, 35: 2, 38: 3, 41: 3, 44: 4, 47: 4, 50: 4, 53: 3, 56: 4,
+    0: 5, 2: 4, 5: 7, 8: 5, 11: 6, 14: 4, 17: 3, 20: 7, 23: 5, 26: 10,
+    29: 5, 32: 4, 35: 4, 38: 4, 41: 5, 44: 6, 47: 6, 50: 6, 53: 5, 56: 6,
 }
-ITEMS_A_MODULE = 2
+ITEMS_A_MODULE = 3
 
 
 def batch_count() -> int:

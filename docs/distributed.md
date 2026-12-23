@@ -686,7 +686,7 @@ which plant every one of the 19 injected kinds. A state is every transition from
 last. No drain stands for another: each is the drain contract above, made by the run that reached the state
 (the last one) or by a replay of its own.
 
-A schedule's states are shared among its items (`batches.EXHAUSTIVE`), two items to a module. An item runs
+A schedule's states are shared among its items (`batches.EXHAUSTIVE`), three items to a module. An item runs
 its schedule, which counts the states, and takes every `K`-th one from its own place among the `K` items,
 so the items cover each state once whatever the count is. Each item carries a timeout of 600 s. A failure is
 reported as a batch's is, with the item's test id in the replay command; `RALPHD_DIST_SEED=<base>` runs the

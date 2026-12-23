@@ -51,7 +51,7 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 2706, "modules": 100},
     "component": {"tests": 17053, "modules": 687},
-    "e2e": {"tests": 444, "modules": 121},
+    "e2e": {"tests": 483, "modules": 123},
     "engine": {"tests": 4898, "modules": 265},
     "judges": {"tests": 1468, "modules": 87},
     "spend": {"tests": 839, "modules": 38},

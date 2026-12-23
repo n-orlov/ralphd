@@ -1,4 +1,5 @@
-"""F.1's exhaustive drain set, module 28: part 4 of 4 of schedule 47 and part 1 of 4 of schedule 50
+"""F.1's exhaustive drain set, module 28: part 1 of 6 of schedule 47, part 2 of 6 of schedule 47 and part 3 of 6
+of schedule 47
 (`tests/component/distributed/test_dist_drain_states.py`)."""
 
 from __future__ import annotations

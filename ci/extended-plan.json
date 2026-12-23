@@ -28,42 +28,44 @@
   "tests/e2e/test_cli_logs_signal.py": 30.0,
   "tests/e2e/test_commit_scan_hooks_docker.py": 300.0,
   "tests/e2e/test_control_plane_auth_docker.py": 300.0,
-  "tests/e2e/test_dist_drain_states_00.py": 320.0,
-  "tests/e2e/test_dist_drain_states_01.py": 281.6,
-  "tests/e2e/test_dist_drain_states_02.py": 246.4,
-  "tests/e2e/test_dist_drain_states_03.py": 300.8,
-  "tests/e2e/test_dist_drain_states_04.py": 297.6,
-  "tests/e2e/test_dist_drain_states_05.py": 268.8,
-  "tests/e2e/test_dist_drain_states_06.py": 259.2,
-  "tests/e2e/test_dist_drain_states_07.py": 249.6,
-  "tests/e2e/test_dist_drain_states_08.py": 249.6,
-  "tests/e2e/test_dist_drain_states_09.py": 246.4,
-  "tests/e2e/test_dist_drain_states_10.py": 275.2,
-  "tests/e2e/test_dist_drain_states_11.py": 313.6,
-  "tests/e2e/test_dist_drain_states_12.py": 307.2,
-  "tests/e2e/test_dist_drain_states_13.py": 320.0,
-  "tests/e2e/test_dist_drain_states_14.py": 320.0,
-  "tests/e2e/test_dist_drain_states_15.py": 316.8,
-  "tests/e2e/test_dist_drain_states_16.py": 313.6,
-  "tests/e2e/test_dist_drain_states_17.py": 294.4,
-  "tests/e2e/test_dist_drain_states_18.py": 272.0,
-  "tests/e2e/test_dist_drain_states_19.py": 230.4,
-  "tests/e2e/test_dist_drain_states_20.py": 268.8,
-  "tests/e2e/test_dist_drain_states_21.py": 278.4,
-  "tests/e2e/test_dist_drain_states_22.py": 249.6,
-  "tests/e2e/test_dist_drain_states_23.py": 262.4,
-  "tests/e2e/test_dist_drain_states_24.py": 275.2,
-  "tests/e2e/test_dist_drain_states_25.py": 288.0,
-  "tests/e2e/test_dist_drain_states_26.py": 275.2,
-  "tests/e2e/test_dist_drain_states_27.py": 268.8,
-  "tests/e2e/test_dist_drain_states_28.py": 259.2,
-  "tests/e2e/test_dist_drain_states_29.py": 246.4,
-  "tests/e2e/test_dist_drain_states_30.py": 268.8,
-  "tests/e2e/test_dist_drain_states_31.py": 291.2,
-  "tests/e2e/test_dist_drain_states_32.py": 262.4,
-  "tests/e2e/test_dist_drain_states_33.py": 259.2,
-  "tests/e2e/test_dist_l2_docker.py": 53.2,
-  "tests/e2e/test_dist_l2_tls_proxy_docker.py": 44.9,
+  "tests/e2e/test_dist_drain_states_00.py": 121.9,
+  "tests/e2e/test_dist_drain_states_01.py": 141.5,
+  "tests/e2e/test_dist_drain_states_02.py": 180.7,
+  "tests/e2e/test_dist_drain_states_03.py": 161.5,
+  "tests/e2e/test_dist_drain_states_04.py": 161.5,
+  "tests/e2e/test_dist_drain_states_05.py": 121.2,
+  "tests/e2e/test_dist_drain_states_06.py": 101.0,
+  "tests/e2e/test_dist_drain_states_07.py": 222.2,
+  "tests/e2e/test_dist_drain_states_08.py": 222.2,
+  "tests/e2e/test_dist_drain_states_09.py": 63.5,
+  "tests/e2e/test_dist_drain_states_10.py": 103.1,
+  "tests/e2e/test_dist_drain_states_11.py": 139.7,
+  "tests/e2e/test_dist_drain_states_12.py": 148.2,
+  "tests/e2e/test_dist_drain_states_13.py": 173.3,
+  "tests/e2e/test_dist_drain_states_14.py": 223.6,
+  "tests/e2e/test_dist_drain_states_15.py": 325.0,
+  "tests/e2e/test_dist_drain_states_16.py": 375.8,
+  "tests/e2e/test_dist_drain_states_17.py": 375.8,
+  "tests/e2e/test_dist_drain_states_18.py": 294.6,
+  "tests/e2e/test_dist_drain_states_19.py": 132.1,
+  "tests/e2e/test_dist_drain_states_20.py": 190.8,
+  "tests/e2e/test_dist_drain_states_21.py": 179.9,
+  "tests/e2e/test_dist_drain_states_22.py": 99.5,
+  "tests/e2e/test_dist_drain_states_23.py": 143.0,
+  "tests/e2e/test_dist_drain_states_24.py": 168.9,
+  "tests/e2e/test_dist_drain_states_25.py": 181.9,
+  "tests/e2e/test_dist_drain_states_26.py": 109.4,
+  "tests/e2e/test_dist_drain_states_27.py": 109.4,
+  "tests/e2e/test_dist_drain_states_28.py": 401.3,
+  "tests/e2e/test_dist_drain_states_29.py": 401.3,
+  "tests/e2e/test_dist_drain_states_30.py": 128.9,
+  "tests/e2e/test_dist_drain_states_31.py": 128.9,
+  "tests/e2e/test_dist_drain_states_32.py": 77.0,
+  "tests/e2e/test_dist_drain_states_33.py": 75.4,
+  "tests/e2e/test_dist_drain_states_34.py": 72.1,
+  "tests/e2e/test_dist_drain_states_35.py": 48.1,
+  "tests/e2e/test_dist_l2_docker.py": 127.0,
+  "tests/e2e/test_dist_l2_tls_proxy_docker.py": 137.5,
   "tests/e2e/test_docker_sibling_e2e.py": 300.0,
   "tests/e2e/test_engine_uid_boundary_docker.py": 300.0,
   "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": 300.0,
@@ -122,9 +124,9 @@
      "id": "e2e-ext-01",
      "class": "docker",
      "l2": true,
-     "recorded_seconds": 653.2,
+     "recorded_seconds": 737.5,
      "modules": [
-      "tests/e2e/test_dist_l2_docker.py",
+      "tests/e2e/test_dist_l2_tls_proxy_docker.py",
       "tests/e2e/test_l2_arm64_worker_docker.py",
       "tests/e2e/test_l2_concurrency_docker.py"
      ]
@@ -133,9 +135,9 @@
      "id": "e2e-ext-02",
      "class": "docker",
      "l2": true,
-     "recorded_seconds": 644.9,
+     "recorded_seconds": 727.0,
      "modules": [
-      "tests/e2e/test_dist_l2_tls_proxy_docker.py",
+      "tests/e2e/test_dist_l2_docker.py",
       "tests/e2e/test_l2_cleanup_docker.py",
       "tests/e2e/test_l2_install_variants_matrix_docker.py"
      ]
@@ -144,100 +146,107 @@
      "id": "e2e-ext-03",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 870.8,
+     "recorded_seconds": 900.0,
      "modules": [
-      "tests/e2e/test_dist_drain_states_02.py",
-      "tests/e2e/test_dist_drain_states_17.py",
-      "tests/e2e/test_engine_uid_boundary_docker.py",
-      "tests/e2e/test_sibling_cleanup_job_safe.py"
+      "tests/e2e/test_allure_report_script_docker.py",
+      "tests/e2e/test_control_plane_auth_docker.py",
+      "tests/e2e/test_docker_sibling_e2e.py"
      ]
     },
     {
      "id": "e2e-ext-04",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 860.4,
+     "recorded_seconds": 900.0,
      "modules": [
-      "tests/e2e/test_cli_logs_signal.py",
-      "tests/e2e/test_control_plane_auth_docker.py",
-      "tests/e2e/test_dist_drain_states_19.py",
-      "tests/e2e/test_tasks_record_docker.py"
+      "tests/e2e/test_engine_uid_boundary_docker.py",
+      "tests/e2e/test_no_rerun_allure_report_docker.py",
+      "tests/e2e/test_root_owned_record_operability_docker.py"
      ]
     },
     {
      "id": "e2e-ext-05",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 858.8,
+     "recorded_seconds": 899.7,
      "modules": [
-      "tests/e2e/test_cli_logs_pty_termios.py",
-      "tests/e2e/test_dist_drain_states_27.py",
-      "tests/e2e/test_image_real_build.py"
+      "tests/e2e/test_dist_drain_states_12.py",
+      "tests/e2e/test_dist_drain_states_16.py",
+      "tests/e2e/test_dist_drain_states_17.py"
      ]
     },
     {
      "id": "e2e-ext-06",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 851.2,
+     "recorded_seconds": 896.8,
      "modules": [
-      "tests/e2e/test_dist_drain_states_01.py",
-      "tests/e2e/test_dist_drain_states_03.py",
-      "tests/e2e/test_dist_drain_states_30.py"
+      "tests/e2e/test_dist_drain_states_02.py",
+      "tests/e2e/test_dist_drain_states_08.py",
+      "tests/e2e/test_dist_drain_states_19.py",
+      "tests/e2e/test_dist_drain_states_21.py",
+      "tests/e2e/test_dist_drain_states_25.py"
      ]
     },
     {
      "id": "e2e-ext-07",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 850.4,
+     "recorded_seconds": 896.6,
      "modules": [
-      "tests/e2e/test_dist_drain_states_25.py",
-      "tests/e2e/test_dist_drain_states_32.py",
-      "tests/e2e/test_root_owned_record_operability_docker.py"
+      "tests/e2e/test_dist_drain_states_07.py",
+      "tests/e2e/test_dist_drain_states_14.py",
+      "tests/e2e/test_dist_drain_states_20.py",
+      "tests/e2e/test_llm_test_pi_docker.py"
      ]
     },
     {
      "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 848.8,
+     "recorded_seconds": 894.5,
      "modules": [
-      "tests/e2e/test_dist_drain_states_05.py",
-      "tests/e2e/test_dist_drain_states_13.py",
-      "tests/e2e/test_llm_test_pi_docker.py"
+      "tests/e2e/test_dist_drain_states_18.py",
+      "tests/e2e/test_run_secrets_docker.py",
+      "tests/e2e/test_tasks_record_docker.py"
      ]
     },
     {
      "id": "e2e-ext-09",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 848.0,
+     "recorded_seconds": 891.4,
      "modules": [
-      "tests/e2e/test_dist_drain_states_06.py",
-      "tests/e2e/test_dist_drain_states_14.py",
-      "tests/e2e/test_dist_drain_states_20.py"
+      "tests/e2e/test_dist_drain_states_00.py",
+      "tests/e2e/test_dist_drain_states_01.py",
+      "tests/e2e/test_dist_drain_states_05.py",
+      "tests/e2e/test_dist_drain_states_11.py",
+      "tests/e2e/test_dist_drain_states_26.py",
+      "tests/e2e/test_dist_drain_states_30.py",
+      "tests/e2e/test_dist_drain_states_31.py"
      ]
     },
     {
      "id": "e2e-ext-10",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 848.0,
+     "recorded_seconds": 885.0,
      "modules": [
-      "tests/e2e/test_dist_drain_states_10.py",
-      "tests/e2e/test_dist_drain_states_16.py",
-      "tests/e2e/test_dist_drain_states_28.py"
+      "tests/e2e/test_dist_drain_states_15.py",
+      "tests/e2e/test_image_real_build.py"
      ]
     },
     {
      "id": "e2e-ext-11",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 848.0,
+     "recorded_seconds": 883.6,
      "modules": [
-      "tests/e2e/test_dist_drain_states_11.py",
-      "tests/e2e/test_dist_drain_states_26.py",
+      "tests/e2e/test_dist_drain_states_03.py",
+      "tests/e2e/test_dist_drain_states_04.py",
+      "tests/e2e/test_dist_drain_states_13.py",
+      "tests/e2e/test_dist_drain_states_23.py",
+      "tests/e2e/test_dist_drain_states_24.py",
       "tests/e2e/test_dist_drain_states_33.py"
      ]
     },
@@ -245,70 +254,33 @@
      "id": "e2e-ext-12",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 848.0,
+     "recorded_seconds": 879.5,
      "modules": [
-      "tests/e2e/test_dist_drain_states_12.py",
-      "tests/e2e/test_dist_drain_states_21.py",
-      "tests/e2e/test_dist_drain_states_23.py"
+      "tests/e2e/test_dist_drain_states_28.py",
+      "tests/e2e/test_dist_drain_states_29.py",
+      "tests/e2e/test_dist_drain_states_32.py"
      ]
     },
     {
      "id": "e2e-ext-13",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 846.4,
+     "recorded_seconds": 686.7,
      "modules": [
-      "tests/e2e/test_allure_report_script_docker.py",
-      "tests/e2e/test_dist_drain_states_29.py",
-      "tests/e2e/test_run_secrets_docker.py"
+      "tests/e2e/test_cli_logs_pty_termios.py",
+      "tests/e2e/test_cli_logs_signal.py",
+      "tests/e2e/test_dist_drain_states_06.py",
+      "tests/e2e/test_dist_drain_states_09.py",
+      "tests/e2e/test_dist_drain_states_10.py",
+      "tests/e2e/test_dist_drain_states_22.py",
+      "tests/e2e/test_dist_drain_states_27.py",
+      "tests/e2e/test_dist_drain_states_34.py",
+      "tests/e2e/test_dist_drain_states_35.py",
+      "tests/e2e/test_sibling_cleanup_job_safe.py"
      ]
     },
     {
      "id": "e2e-ext-14",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 844.0,
-     "modules": [
-      "tests/e2e/test_dist_drain_states_04.py",
-      "tests/e2e/test_dist_drain_states_09.py",
-      "tests/e2e/test_docker_sibling_e2e.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-15",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 841.6,
-     "modules": [
-      "tests/e2e/test_dist_drain_states_00.py",
-      "tests/e2e/test_dist_drain_states_08.py",
-      "tests/e2e/test_dist_drain_states_18.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-16",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 841.6,
-     "modules": [
-      "tests/e2e/test_dist_drain_states_15.py",
-      "tests/e2e/test_dist_drain_states_22.py",
-      "tests/e2e/test_dist_drain_states_24.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-17",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 840.8,
-     "modules": [
-      "tests/e2e/test_dist_drain_states_07.py",
-      "tests/e2e/test_dist_drain_states_31.py",
-      "tests/e2e/test_no_rerun_allure_report_docker.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-18",
      "class": "docker",
      "l2": false,
      "placement": "gate",
@@ -320,7 +292,7 @@
      ]
     },
     {
-     "id": "e2e-ext-19",
+     "id": "e2e-ext-15",
      "class": "docker",
      "l2": false,
      "placement": "gate",
