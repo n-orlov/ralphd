@@ -361,7 +361,8 @@ docker run -d --name ralphd-<run-id> --init \
   (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
   (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
   (a `docker_reap` record and no `namespace.json`) and `invalid`. Where the
-  prefix is not known, `resume` uses the installation's and records none.
+  prefix is not known, `resume` refuses with exit `5` before it changes
+  anything, naming the record to write and its content.
   A `start` that reuses an id replaces both files.
 - **Environment wiring** injected by the CLI: `RALPHD_RUN_DIR`, `RALPHD_CONFIG_DIR`,
   `RALPHD_WORKSPACE_DIR` (baked into the image), `RALPHD_WORKSPACES`,

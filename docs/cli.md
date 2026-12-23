@@ -90,8 +90,8 @@ started by an older version has neither file and is read as `ralphd` while the
 installation's prefix is `ralphd`; its `resume` then writes both. A run with a
 `docker-reap.json` and no `namespace.json` has lost its prefix, and one whose
 `namespace.json` cannot be read or holds an invalid prefix does not say it:
-`resume` of such a run, or of an older run under another prefix, uses the
-installation's prefix and records none.
+`resume` of such a run, or of an older run under another prefix, exits `5`
+before it changes anything, naming the record to write and its content.
 
 <a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
 `all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in

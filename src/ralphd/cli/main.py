@@ -156,6 +156,7 @@ from ..engine.state import (
     DEFAULT_DOCKER_REAP,
     DOCKER_REAP_FILE,
     DOCKER_REAP_VALUES,
+    NAMESPACE_FILE,
     RunNamespace,
     docker_reap_unreadable,
     read_docker_reap,
@@ -1056,6 +1057,20 @@ def _resume_docker_reap(flag: str | None, cdir: Path) -> str:
 
 def _run_namespace(run_id: str) -> RunNamespace:
     return read_run_namespace(config_root(run_id), label_prefix())
+
+
+def _refuse_unknown_prefix(run_id: str, namespace: RunNamespace) -> None:
+    """F.2: a command that replaces a run's container never guesses its prefix.
+    Exit 5, with the record's path and what to write there."""
+    why = {"lost": "its record is missing",
+           "older": "it has no record, which reads as ralphd only while the "
+                    "installation's prefix is ralphd"}.get(
+        namespace.status, f"its record {namespace.problem}")
+    prefix = ("ralphd" if namespace.status == "older"
+              else "<the prefix the run was started with>")
+    die(5, f"the label prefix of run {run_id} is not known: {why}. Write "
+           f"{config_root(run_id) / NAMESPACE_FILE} with "
+           f'{{"labelPrefix": "{prefix}", "containerId": null}} and try again')
 
 
 def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, int]:
@@ -4214,10 +4229,11 @@ def _resume_container(args, launches) -> str:
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
-    # The run keeps the prefix it was started with. Where it is not known, the
-    # installation's names the containers and nothing is recorded as the run's.
+    # The run keeps the prefix it was started with.
     namespace = _run_namespace(run_id)
-    prefix = namespace.prefix or label_prefix()
+    if namespace.prefix is None:
+        _refuse_unknown_prefix(run_id, namespace)
+    prefix = namespace.prefix
     name = siblings_mod.container_name(run_id, prefix)
 
     running = _container_running(name)
@@ -4398,10 +4414,8 @@ def _resume_container(args, launches) -> str:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
     # the prefix before `docker_reap`, as at `start`
-    if namespace.prefix is not None:
-        write_run_namespace(cdir, namespace.prefix, cid)
-    if namespace.status != "older" or namespace.prefix is not None:
-        write_docker_reap(cdir, docker_reap, "resume")
+    write_run_namespace(cdir, prefix, cid)
+    write_docker_reap(cdir, docker_reap, "resume")
     launches.container(res.stdout.strip())
     launches.release()
     # Only an explicit flag re-records (and only once the container is up,
