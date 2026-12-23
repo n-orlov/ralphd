@@ -117,7 +117,7 @@ class Desk:
                      "startedAt": stamp(NOW)}]})
             reg.write_registration({
                 "id": key, "command": command or self.command,
-                "stateDir": run.state_dir, "run": run.run_id, "incarnation": "",
+                "stateDir": run.state_dir, "run": run.run_id,
                 "createdAt": stamp(NOW), "start": start, "park": park,
                 "env": {"PATH": os.environ["PATH"], "HOME": str(self.dir)}})
         return key

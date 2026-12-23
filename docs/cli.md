@@ -2938,13 +2938,20 @@ deleted meanwhile registers nothing and exits `3`. If it cannot take out again w
 stored, it says so in the same way and leaves that to the callback process too.
 
 A `start` that uses the id of a deleted run again first removes what is still left of that
-run's callbacks, with `--on-event` or without. If it finds some and cannot remove them, it
-exits `1` before it creates anything and names the file and the reason. A callback file or
-directory that cannot be read stops no `start`: without `--on-event` it then prints and exits as
-if there were no callbacks at all. If callbacks of the deleted run are among what could not be
-read, they are not called for the new run and not listed for it: a registration belongs to one
-run, not to its id, also when the run's control token could not be read when it was made. The
-callback process removes them once it can.
+run's callbacks, with `--on-event` or without, so none of them is called for the new run. If it
+cannot, it exits `1` before it creates anything, says that they are left from a deleted run of
+that id and names the path to remove. The run file is the last of them to go, so an id without
+one has no callbacks. Without a run file, or when it cannot be looked at, `start` behaves as
+without any callback, whatever else in the callbacks directory cannot be read or listed, up to
+a directory without any access. While the id has a run file, a registration file that cannot be
+read may be one of the leftovers and stops the `start` in the same way.
+
+One limit: a callback of a deleted run can be called for a new run with the same id only if the
+delete could not remove it, the background process has not removed it since, the callbacks
+directory could not be looked at when the id was used again, and no first line of the old
+record had been noted for it. In every other case the new record's first line shows that the
+run is another one, and the old registration is removed. The worst case is one unwanted
+callback for the new run; the run itself is never touched.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
@@ -3030,9 +3037,7 @@ A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same
 for the same run again changes nothing and gives the same id. After a removal, registering
 gives a new one. Registering needs only the right to read the run directory, and returns at
 once: it waits for neither the callback process nor a call. It records the
-[variables a call gets](#how-the-command-is-run) as they are now. A run of an older `ralphctl`
-whose control token you cannot read is known only by the first line of its record: until there
-is one, `--exec` exits `1`, since the callback could later be called for another run of that id.
+[variables a call gets](#how-the-command-is-run) as they are now.
 
 **Where it starts.** At the end of the record's complete lines: what has happened is not
 sent. A condition still in force is, and only that: the question a parked run is waiting
@@ -3068,7 +3073,7 @@ When `process` is `down`, an `error` field stands beside it.
 | exit code | when |
 |---|---|
 | `0` | success, also when the process cannot be started: the registration stands and stderr says why |
-| `1` | the registration cannot be stored or removed, the callbacks directory cannot be read, or the run cannot be told from another one of its id |
+| `1` | the registration cannot be stored or removed, or the callbacks directory cannot be read |
 | `2` | a usage error, an unknown option included, an empty command or one longer than 8 KiB |
 | `3` | an unknown run or registration id, or a run directory that cannot be read |
 

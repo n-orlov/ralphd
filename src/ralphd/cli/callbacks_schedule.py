@@ -48,14 +48,7 @@ from .callbacks_caller import (
     start_caller,
 )
 from .callbacks_payload import CALL_BYTES, build_call
-from .callbacks_reader import (
-    Position,
-    Reading,
-    Wakeup,
-    read_run,
-    run_gone,
-    run_replaced,
-)
+from .callbacks_reader import Position, Reading, Wakeup, read_run, run_gone
 from .callbacks_store import FileLock, Registry, Run, Store, StoreError
 
 BURST_S = 45.0
@@ -96,10 +89,6 @@ def _waiting(run: Run, registration: dict[str, Any], saved: dict | None,
     reading = read_run(run, position,
                        launches=record["launches"] if record else (),
                        start=start, now=now, first_seen=first_seen)
-    # after the record was read: a new run has its token before its directory,
-    # so what was read is of the registered run unless the token says otherwise
-    if not reading.deleted and run_replaced(run, registration):
-        reading = Reading([], position, False, size=reading.size, deleted=True)
     events = reading.events
     park = registration.get("park")
     if saved is None and park and not reading.deleted:

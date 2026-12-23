@@ -10,6 +10,7 @@ Nothing here puts a command, or part of one, into a result or an error.
 
 from __future__ import annotations
 
+import errno
 import os
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -33,8 +34,6 @@ from .callbacks_reader import (
     open_park,
     read_run,
     run_gone,
-    run_incarnation,
-    run_replaced,
 )
 from .callbacks_process import ProcessState, process_state
 from .callbacks_schedule import read_registration, standing
@@ -60,8 +59,6 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
     is taken out again when it raises; `left` gets the reason when that fails
     for a deleted run, whose files are then the callback process's to remove."""
     with store.registry() as reg:
-        # before anything of the run is read, which can be another's by then
-        incarnation = _incarnation(run)
         existing = _current(store, reg, run)
         for registration in existing:
             if registration.get("command") == command:
@@ -75,16 +72,11 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
                 reg.write_run(run, {"launches": launches})
             now = datetime.now(UTC)
             end = read_run(run, Position(), now=now).position
-            if incarnation is None and end.first is None:
-                raise StoreError("the run cannot be told from another one with its "
-                                 "id: its control token cannot be read and its "
-                                 "record is still empty")
             park = open_park(run, end.offset, now=now)
             # every ending but the latest launch's counts as covered
             registration_id = _write(
                 store, reg, run, command, environ, now=now,
-                start=replace(end, endings=max(0, len(launches) - 1)), park=park,
-                incarnation=incarnation)
+                start=replace(end, endings=max(0, len(launches) - 1)), park=park)
             # a delete holds no lock while the directory goes, and takes this
             # one only afterwards: what it does not find is found missing here
             if run_gone(run):
@@ -104,12 +96,12 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
 
 def _write(store: Store, reg: Registry, run: Run, command: str,
            environ: Mapping[str, str], *, now: datetime, start: Position,
-           park: Wakeup | None, incarnation: str | None) -> str:
+           park: Wakeup | None) -> str:
     """Store one new registration and give its id."""
     registration_id = _new_id(store)
     reg.write_registration({
         "id": registration_id, "command": command,
-        "stateDir": run.state_dir, "run": run.run_id, "incarnation": incarnation,
+        "stateDir": run.state_dir, "run": run.run_id,
         "createdAt": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "env": call_environment(environ),
         "start": start.to_json(),
@@ -117,16 +109,6 @@ def _write(store: Store, reg: Registry, run: Run, command: str,
                 {"id": park.id, "time": park.time, "reason": park.reason},
     })
     return registration_id
-
-
-def _incarnation(run: Run) -> str | None:
-    """`run_incarnation`, or None where it cannot be told, as in another user's
-    account for a run of an older `start`. The right to read the run is enough to
-    register for it: the record's first line then tells it (`run_replaced`)."""
-    try:
-        return run_incarnation(run)
-    except OSError:
-        return None
 
 
 class Launches:
@@ -168,13 +150,13 @@ class Launches:
             with self.store.registry() as reg:
                 # left from a deleted run of the same id
                 _forget(self.store, reg, self.run)
-                # also one kept for a registration that cannot be read: its
-                # launches are not this run's
-                reg.remove_run(self.run)
+                # one kept for a registration that cannot be read lists the
+                # deleted run's launches: none of them is this run's
+                if self.store.has_run_file(self.run):
+                    reg.write_run(self.run, {"launches": []})
                 self._added = add_launch(self.store, reg, self.run, offset)
                 return [_write(self.store, reg, self.run, command, environ,
-                               now=datetime.now(UTC), start=Position(), park=None,
-                               incarnation=run_incarnation(self.run))
+                               now=datetime.now(UTC), start=Position(), park=None)
                         for command in dict.fromkeys(commands)]
         except (OSError, StoreError):
             self.remove()
@@ -264,13 +246,9 @@ class Launches:
 
 def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:
     """The registrations of the run. Those left from a deleted run with the same
-    id, which the process has not seen yet, are removed. Raises OSError when it
-    cannot be told whose one is."""
+    id, which the process has not seen yet, are removed."""
     current, gone = [], []
     for registration in store.registrations(run):
-        if run_replaced(run, registration):
-            gone.append(registration)
-            continue
         try:
             saved = (store.inbox(registration["command"]) or {}).get("positions", {})
             reading = read_registration(store, registration,
@@ -331,27 +309,30 @@ def forget_deleted(store: Store, run: Run) -> None:
 
 def forget_previous(store: Store, run: Run) -> None:
     """For every `start`, before the directory of the new run exists: what a
-    deleted run of the same id left goes. Raises when something of it is found
-    and cannot be removed.
+    deleted run of the same id left goes, or its registrations would be called
+    for the new run. Raises OSError when it cannot be removed, its `filename`
+    the path that is in the way.
 
-    A registration has its run file, so without one there is nothing to remove,
-    and the other runs' files are not looked at. What cannot be read is no reason
-    to raise: it may be nothing of this id, and a registration that is left is
-    never called for the new run, which is told from the deleted one
-    (`run_replaced`)."""
+    The run file marks that an id has callbacks: a registration has one. Without
+    it, or when it cannot be looked at, nothing else of the callbacks is listed
+    or read and nothing is raised, so an id that never had a callback is held up
+    by none of their files."""
     try:
         if not store.has_run_file(run):
             return
-        found = True
-    except OSError:
-        found = False  # not known; the registrations may tell
-    try:
-        found = bool(store.registrations(run)) or found
     except OSError:
         return
-    if found:
+    unread: list[OSError] = []
+    try:
         with store.registry() as reg:
-            _forget(store, reg, run)
+            _forget(store, reg, run, unread)
+        if unread:
+            raise unread[0]
+        if store.has_run_file(run):  # a newer ralphctl's is left alone
+            raise OSError(errno.EPERM, "a file of a newer ralphctl is left alone")
+    except OSError as exc:
+        exc.filename = exc.filename or str(store.run_file_path(run))
+        raise
 
 
 def _forget(store: Store, reg: Registry, run: Run,
@@ -365,23 +346,12 @@ def _forget(store: Store, reg: Registry, run: Run,
         unread.append(kept)
 
 
-def _left_behind(run: Run, registration: dict[str, Any]) -> bool:
-    """Whether the registration is of a deleted run whose id `run` has now."""
-    try:
-        return run_replaced(run, registration)
-    except OSError:
-        # known by the record's first line alone, and there is none now
-        return not isinstance(registration.get("incarnation"), str)
-
-
 def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:
     """What is listed of the registrations, of one run or of all."""
     rows = []
     for registration in store.registrations(run):
         command = registration.get("command")
         if not isinstance(command, str):
-            continue
-        if run is not None and _left_behind(run, registration):
             continue
         live, waiting = standing(store, registration)
         rows.append({

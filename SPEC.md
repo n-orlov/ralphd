@@ -448,7 +448,7 @@ callbacks keep their own per-user directory outside it (below).
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset, incarnation
+│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset
 │   └── .lock
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
 │   ├── .control-token (0600)  # unconditional; the mutating-only gate's secret
@@ -534,26 +534,14 @@ launch.
   first line is. The record is read again from the registration's start position, or from
   the beginning if that is gone, so events can be repeated, with the same ids.
 - **Deleted:** the first line is a different one, or the run directory is gone. A record
-  that was empty, or holds no complete line for the moment, is neither. The id is also used
-  by another run when its control token (`control/<run-id>/.control-token`) is a different
-  one: each `start` makes a new token before it creates the run directory, and no later
-  command changes it. A registration holds the token's SHA-256 as `incarnation`, empty for a
-  run without a token. `start` and `resume` note it in `host.json` too, and it is read there
-  by who cannot read the token, as from another user's account. Where neither tells it, as
-  for a run of an older `ralphctl`, it is null, and the first line alone tells the run; if
-  the record has none yet, `on-event --exec` exits `1` and registers nothing. This is looked
-  at after the record was read, so no line of a new run is taken for one of the registered
-  run. While it cannot be told whose the id is, because the token cannot be read and
-  `host.json` does not tell, or because the first line is all there is to go by and the
-  record holds none, nothing is called for the registration.
+  that was empty, or holds no complete line for the moment, is neither.
 - **Stated limit:** a change further up that leaves both remembered lines in place is not
   noticed, and after a cut before the latest launch's offset an ending can be missed.
 
 **Launches and endings** (`cli/callbacks_launches.py`). A launch is one job container of a
 run: `start` makes the first, each `resume` another. Every `start` and `resume`, with or
 without a callback, writes the size of `events.jsonl` just before its `docker run` to
-`host.json` as `recordOffset` (0 for a new run), and beside it `incarnation`, what tells the
-run from another with its id (see **Deleted** above); the two commands print neither.
+`host.json` as `recordOffset` (0 for a new run); the two commands do not print it.
 
 - **The run file** lists the launches in order, each with a random `id`, its `offset`, its
   `container` id once known, `startedAt` and, for a launch added by `start` or `resume`,
@@ -3942,7 +3930,7 @@ strictly append-only.
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-├── host.json                # host-side container/registry metadata; `recordOffset` is the size of `events.jsonl` just before the latest `docker run`, `incarnation` the SHA-256 of the control token
+├── host.json                # host-side container/registry metadata; `recordOffset` is the size of `events.jsonl` just before the latest `docker run`
 ├── .tasks-last-good.json    # last `tasks.json` that parsed; written only on a failed read (§5.3)
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
 │                           #   task 004 moved it to <config>/<run-id>/record/tasks.json,
@@ -7810,14 +7798,22 @@ unquoted command.
 registrations and the run file that a deleted run of the same id left
 (`callbacks_register.forget_previous`), before it creates the run directory, so that
 no old callback is called for the new run. A registration has its run file (§3.3), so
-an id without one has no callbacks: `start` then lists and reads nothing else. When the
-run file or a registration of the id is found and cannot be removed, `start` exits `1`
-with nothing created. What cannot be looked up, listed or read stops no `start` and
-changes neither its output nor its exit code, up to a callbacks directory without any
-access: it need not be of this id. Where it is, the old callback is still not called for
-the new run. Its registration tells the deleted run from it (`incarnation`, or else the
-record's first line, §3.3), so it is never read against the new record nor listed for the
-new run, and the callback process removes it once it can.
+the run file alone marks that an id has callbacks. Without one, or when it cannot be
+looked up, `start` lists and reads nothing else of the callbacks and goes on: what
+cannot be listed or read there changes neither its output nor its exit code, up to a
+callbacks directory without any access. With one, the files are a deleted run's:
+`start` removes the registrations of the id and then the run file. If it cannot, it
+exits `1` with nothing created, says that the callbacks are left from a deleted run of
+that id and names the path to remove: a file it cannot remove, a registration file it
+cannot read, which may be one of them, or a directory it cannot list.
+
+**Stated limit:** a callback of a deleted run can be called for a new run with the same
+id only if the delete could not remove it, the background process has not removed it
+since, the callbacks directory could not be looked at when the id was used again, and
+no first line of the old record had been noted for it. In every other case the new
+record's first line shows that the run is another one (§3.3), and the old registration
+is removed. The worst case is one unwanted callback for the new run; the run itself is
+never touched.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from

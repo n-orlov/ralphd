@@ -1830,8 +1830,7 @@ container and lets the CLI read state even when the container is dead.
 ├── status.json         # engine-maintained: phase, iteration, approach, verdict
 ├── host.json           # host-side facts ralphctl recorded: apiUrl, container,
 │                       #   workspace path(s), network, resolved image,
-│                       #   the record's size at the launch (recordOffset),
-│                       #   SHA-256 of the control token (incarnation)
+│                       #   the record's size at the launch (recordOffset)
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
 ├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
@@ -2033,15 +2032,12 @@ put back. A first registration that races it is caught by `register`, which look
 directory after storing, under the registry lock. What either cannot remove is told on stderr
 and left to the callback process, which is started for it and stays until it is gone. Every
 `start` clears what a deleted run of its id left before it creates the run directory
-(`callbacks_register.forget_previous`), and does not start the run if it finds something it
-cannot remove. It looks for that run's run file first: every removal takes the registrations
-before it (`Registry.drop_run`), so an id without a run file has no callbacks. What cannot be
-read does not hold the start up, since a registration that is left is not called for the new
-run: it holds the SHA-256 of the control token of its own run, and every `start` makes a new
-token before the run directory (`callbacks_reader.run_replaced`). Who registers without the
-right to read the token has that hash from `host.json`, or, for a run of an older `start`, knows
-the run by its record's first line; a run that nothing tells from the next one of its id is not
-registered. The layout is in SPEC.md 3.3.
+(`callbacks_register.forget_previous`), and does not start the run if it cannot. It looks
+for that run's run file alone: every removal takes the registrations first
+(`Registry.drop_run`), so an id without a run file has no callbacks. Without one, or when it
+cannot be looked at, nothing else of the callbacks is read and the start is not held up; what
+that leaves of a deleted run is told from the new one by the first line of the record, within
+the limit in SPEC.md 10.2. The layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

@@ -267,12 +267,15 @@ class Store:
                 and isinstance(record.get("run"), str)]
 
     def run_file(self, run: Run) -> dict[str, Any] | None:
-        return self._read_json(self._run_path(run, "json"))
+        return self._read_json(self.run_file_path(run))
+
+    def run_file_path(self, run: Run) -> Path:
+        return self._run_path(run, "json")
 
     def has_run_file(self, run: Run) -> bool:
         """Whether the run has a run file, readable or not."""
         try:
-            os.lstat(self._run_path(run, "json"))
+            os.lstat(self.run_file_path(run))
         except FileNotFoundError:
             return False
         return True
