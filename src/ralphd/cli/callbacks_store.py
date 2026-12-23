@@ -87,6 +87,10 @@ def inbox_key(command: str) -> str:
     return hashlib.sha256(os.fsencode(command)).hexdigest()
 
 
+class RunGone(StoreError):
+    """The run to register for has no directory any more."""
+
+
 class FileLock:
     """A held `flock`. The descriptor is not inherited by a child unless it is
     passed on explicitly (`pass_fds`)."""
@@ -179,12 +183,37 @@ class Registry:
         self._lock.fileno()
         return self._store._remove(self._store._run_path(run, "json"))
 
+    def take_away(self, run: Run, registration_ids: Iterable[str]) -> dict[Path, bytes]:
+        """Remove the run file and these registrations, all of them or, when
+        that raises, none: what was removed, for `put_back`."""
+        self._lock.fileno()
+        taken: dict[Path, bytes] = {}
+        try:
+            for path in self._files(run, registration_ids):
+                if self._store._newer(path):
+                    continue  # left alone
+                with contextlib.suppress(FileNotFoundError):
+                    taken[path] = path.read_bytes()
+                    os.unlink(path)
+        except BaseException:
+            self.put_back(taken)
+            raise
+        return taken
+
+    def put_back(self, taken: dict[Path, bytes]) -> None:
+        self._lock.fileno()
+        for path, data in taken.items():
+            if not path.exists():
+                self._store._replace(path, data)
+
+    def _files(self, run: Run, registration_ids: Iterable[str]) -> list[Path]:
+        return [self._store._run_path(run, "json"),
+                *filter(None, map(self._store._registration_path, registration_ids))]
+
     def check_removable(self, run: Run, registration_ids: Iterable[str]) -> None:
         """Raise what would keep these files from being removed, if anything."""
         self._lock.fileno()
-        paths = [self._store._run_path(run, "json"),
-                 *filter(None, map(self._store._registration_path, registration_ids))]
-        for path in paths:
+        for path in self._files(run, registration_ids):
             if path.is_dir():
                 raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
             if path.exists() and not os.access(path.parent, os.W_OK | os.X_OK):

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.cli import callbacks_store
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_register import register
 from ralphd.cli.callbacks_store import ENV_DIR, Run, Store
@@ -81,7 +82,7 @@ def test_they_stay_while_the_run_directory_could_not_be_removed(make_hub, store,
     rmtree = shutil.rmtree
 
     def keeps_the_run(path, *args, **kwargs):
-        if Path(path) != hub.run_dir("hub-left"):
+        if Path(path).name != "hub-left" or Path(path).parent.name == "configs":
             rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(cli_main.shutil, "rmtree", keeps_the_run)
@@ -89,6 +90,7 @@ def test_they_stay_while_the_run_directory_could_not_be_removed(make_hub, store,
     code, body = hub.delete("hub-left")
 
     assert code == 200, body
+    assert (hub.run_dir("hub-left") / "status.json").exists()
     assert kept(store, run) == (1, True)
 
 
@@ -104,7 +106,7 @@ def test_a_run_whose_callbacks_cannot_be_removed_is_not_deleted(
     code, body = hub.delete("hub-locked")
 
     assert code == 500, body
-    assert body["error"] == ("could not remove the callbacks of hub-locked "
+    assert body["error"] == ("could not remove hub-locked with its callbacks "
                              f"({lock}: Is a directory) — hub-locked was not deleted")
     assert hub.run_dir("hub-locked").exists()
     assert kept(store, run) == (1, True)
@@ -117,21 +119,32 @@ def test_a_run_whose_callbacks_cannot_be_removed_is_not_deleted(
     assert kept(store, run) == (0, False)
 
 
-def test_a_removal_that_fails_after_the_run_is_gone_is_no_success(make_hub, store,
-                                                                  monkeypatch):
+def test_a_removal_that_fails_once_the_run_is_gone_brings_both_back(
+        make_hub, store, monkeypatch):
     hub = make_hub()
     run = seed(hub, store, "hub-half")
-    rmtree = shutil.rmtree
+    register(store, run, "false", os.environ)
+    unlink = os.unlink
+    there = []
 
-    def breaks_the_run_file(path, *args, **kwargs):
-        rmtree(path, *args, **kwargs)
-        if Path(path) == hub.run_dir("hub-half"):
-            store._run_path(run, "json").unlink()
-            store._run_path(run, "json").mkdir()
+    def last_one_fails(path, *args, **kwargs):
+        if str(path).startswith(str(store.root / "registrations" / "cb-")):
+            there.append(hub.run_dir("hub-half").exists())
+            if len(there) == 2:
+                raise OSError(5, "Input/output error", str(path))
+        unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(cli_main.shutil, "rmtree", breaks_the_run_file)
+    with monkeypatch.context() as patched:
+        patched.setattr(callbacks_store.os, "unlink", last_one_fails)
+        code, body = hub.delete("hub-half")
+
+    assert there == [False, False]
+    assert code == 500, body
+    assert body["error"].endswith("Input/output error) — hub-half was not deleted")
+    assert (hub.run_dir("hub-half") / "status.json").exists()
+    assert kept(store, run) == (2, True)
 
     code, body = hub.delete("hub-half")
-
-    assert code == 500, body
-    assert "hub-half was deleted; `ralphctl on-event hub-half --remove`" in body["error"]
+    assert code == 200, body
+    assert not hub.run_dir("hub-half").exists()
+    assert kept(store, run) == (0, False)

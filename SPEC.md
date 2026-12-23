@@ -659,7 +659,8 @@ then starts, for each inbox, the call that is due.
   before as covered. Its first call waits until the launch lock is free, since a failed
   `docker run` makes that launch the latest again and its ending due.
 - A registration is **idle** when the run's latest launch has ended and nothing of it waits.
-- The registrations and run file of a deleted run are removed. Bad record lines and a
+- The registrations and run file of a deleted run are removed, after a second look under the
+  registry lock: an `rm` that cannot complete puts its run back. Bad record lines and a
   registration that cannot be read are counted in the log once.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
@@ -7570,9 +7571,14 @@ the failure record of each of their inboxes that is failing. It shows no command
 no exit code. `rm` and the hub's delete share one removal sequence (`remove_run_state`),
 which, once the run directory is gone, removes the run's registrations and run file. A run
 directory that is still there keeps them, `stop`, `abort`, `pause` and `repair` touch
-neither. No run is deleted without its registrations: when they cannot be removed, `rm`
-exits `5` and the hub's delete answers `500` with the reason, before the container or a
-directory is touched.
+neither. The two go together or not at all: when the registrations cannot be removed, `rm`
+exits `5` and the hub's delete answers `500` with the reason, and both are kept. That is
+checked before the container is touched. Then, under the registry lock, the run directory of
+a run with registrations is moved aside in one step, its registrations and run file are
+removed, and only then is it deleted; a removal that fails puts the files and the directory
+back. A registration that waited for the lock finds the run gone and is refused with `3`. For
+a run without registrations the directory is deleted in place, and no callbacks directory is
+created.
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare

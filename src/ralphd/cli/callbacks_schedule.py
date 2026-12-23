@@ -174,7 +174,7 @@ class Scheduler:
             if isinstance(command, str):
                 by_command.setdefault(command, []).append(registration)
         idle: set[str] = set()
-        gone: list[tuple[str, Run]] = []
+        gone: list[tuple[dict, dict | None, str | None]] = []
         live = False
         inboxes = []
         for command, registrations in by_command.items():
@@ -200,7 +200,8 @@ class Scheduler:
                     live = True
                     continue
                 if reading.deleted:
-                    gone.append((key, run))
+                    gone.append((registration, saved.get(key),
+                                 self._first_line.get(key)))
                     continue
                 self._note(key, run, reading)
                 if saved.get(key) is None and _start_is_open(self.store, registration):
@@ -276,14 +277,23 @@ class Scheduler:
             for key in [k for k in memory if k not in registered]:
                 del memory[key]
 
-    def _remove(self, gone: list[tuple[str, Run]]) -> None:
-        """Remove the files of deleted runs."""
+    def _remove(self, gone: list[tuple[dict, dict | None, str | None]]) -> None:
+        """Remove the files of deleted runs. Each is looked at again under the
+        lock: an `rm` that could not delete its run has put it back."""
+        runs = set()
         try:
             with self.store.registry() as reg:
-                for key, run in gone:
+                for registration, saved, first_line in gone:
+                    key = registration["id"]
+                    if not read_registration(self.store, registration, saved,
+                                             now=self._clock(),
+                                             first_line=first_line)[1].deleted:
+                        continue
+                    run = Run(registration["stateDir"], registration["run"])
+                    runs.add(run)
                     if reg.remove_registration(key):
                         self.store.log(f"{key} removed: run {run.run_id} was deleted")
-                for run in {run for _, run in gone}:
+                for run in runs:
                     if not self.store.registrations(run):
                         reg.remove_run(run)
         except (OSError, StoreError) as exc:

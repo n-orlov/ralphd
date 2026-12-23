@@ -5109,8 +5109,11 @@ def _on_event_register(args, store: callbacks_store.Store) -> None:
         die(2, problem)
     run = _on_event_run(args)
     with _callbacks_stored("the callback cannot be stored"):
-        registration_id, created = callbacks_register.register(
-            store, run, args.exec_command, os.environ)
+        try:
+            registration_id, created = callbacks_register.register(
+                store, run, args.exec_command, os.environ)
+        except callbacks_store.RunGone:
+            die(3, "no such run")
         live = any(row["state"] == "live"
                    for row in callbacks_register.listing(store, run))
     state = callbacks_process.process_state(store, live=live,
@@ -8432,11 +8435,16 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     keeps its state.
 
     PRD C.2: the run's callback registrations and run file go once the run dir
-    is gone. Callbacks that cannot be removed raise the same error, before the
-    container or a directory is touched.
+    is gone (`callbacks_register.delete_run`). Callbacks that cannot be removed
+    raise the same error and the run dir stays. That is asked first, so that the
+    container is not stopped for nothing; no lock is held while docker works.
     """
-    with _callbacks_go_too(run_id):
-        pass  # only asked here: no lock is held while docker works
+    from . import callbacks_register
+
+    callbacks = callbacks_store.Store()
+    run = callbacks_store.Run.at(registry(), run_id)
+    with _callbacks_removable(run_id):
+        callbacks_register.check_deletable(callbacks, run)
     if container_exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
@@ -8449,30 +8457,28 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     else:
         # No container record: nothing to stop, but siblings can outlive it.
         _reap_siblings(run_id)
-    with _callbacks_go_too(run_id):
-        shutil.rmtree(run_root(run_id), ignore_errors=True)
+
+    def delete(run_dir: Path) -> None:
+        shutil.rmtree(run_dir, ignore_errors=True)
         shutil.rmtree(config_root(run_id), ignore_errors=True)
+
+    with _callbacks_removable(run_id):
+        callbacks_register.delete_run(callbacks, run, delete)
 
 
 @contextlib.contextmanager
-def _callbacks_go_too(run_id: str):
-    """`callbacks_register.deleting` for this run: a callbacks directory that
-    cannot be used is a `RunRemovalError`, never a run reported as removed whose
-    registrations are still there."""
-    from . import callbacks_register
-
-    run = callbacks_store.Run.at(registry(), run_id)
+def _callbacks_removable(run_id: str):
+    """A run or callbacks file that cannot be removed is a `RunRemovalError`,
+    never a run reported as removed whose registrations are still there."""
     try:
-        with callbacks_register.deleting(callbacks_store.Store(), run):
-            yield
+        yield
     except (OSError, callbacks_store.StoreError) as exc:
         problem = getattr(exc, "strerror", None) or str(exc)
         if getattr(exc, "filename", None):
             problem = f"{exc.filename}: {problem}"
         outcome = (f"{run_id} was not deleted" if run_root(run_id).exists() else
-                   f"{run_id} was deleted; `ralphctl on-event {run_id} --remove` "
-                   "removes them")
-        raise RunRemovalError(f"could not remove the callbacks of {run_id} "
+                   "its directory is gone, and the callback process removes them")
+        raise RunRemovalError(f"could not remove {run_id} with its callbacks "
                               f"({problem}) — {outcome}") from exc
 
 

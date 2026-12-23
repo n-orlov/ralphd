@@ -11,11 +11,14 @@ Nothing here puts a command, or part of one, into a result or an error.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import secrets
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from .callbacks_caller import call_environment
@@ -32,11 +35,12 @@ from .callbacks_reader import (
     check_readable,
     open_park,
     read_run,
+    run_directory,
     run_gone,
 )
 from .callbacks_process import ProcessState, process_state
 from .callbacks_schedule import read_registration, standing
-from .callbacks_store import FileLock, Registry, Run, Store, StoreError
+from .callbacks_store import FileLock, Registry, Run, RunGone, Store, StoreError
 
 COMMAND_MAX_BYTES = 8 * 1024
 
@@ -53,7 +57,8 @@ def command_problem(command: str) -> str | None:
 def register(store: Store, run: Run, command: str,
              environ: Mapping[str, str]) -> tuple[str, bool]:
     """Register `command` for the existing run `run`: the registration's id,
-    and False when that command already was, which changes nothing."""
+    and False when that command already was, which changes nothing. `RunGone`
+    when the run is deleted meanwhile, with nothing registered."""
     with store.registry() as reg:
         existing = _current(store, reg, run)
         for registration in existing:
@@ -68,6 +73,11 @@ def register(store: Store, run: Run, command: str,
             registration_id = _write(
                 store, reg, run, command, environ, now=now,
                 start=replace(end, endings=max(0, len(launches) - 1)), park=park)
+            # deleted while the lock was waited for, or, for a user's first
+            # callback, by a `delete_run` that holds no lock
+            if run_gone(run):
+                reg.remove_registration(registration_id)
+                raise RunGone("the run was deleted")
         except (OSError, StoreError):
             if not existing:  # no run file without a registration
                 with contextlib.suppress(OSError, StoreError):
@@ -263,29 +273,79 @@ def remove(store: Store, run: Run, registration_id: str | None = None) -> list[s
     return removed
 
 
-@contextlib.contextmanager
-def deleting(store: Store, run: Run) -> Iterator[None]:
-    """For `rm` and the hub's delete, around the removal of the run directory:
-    the run's registrations and run file go once the directory is gone, and stay
-    when it is still there after the block.
+def check_deletable(store: Store, run: Run) -> None:
+    """Raise what would keep the run's callbacks from being removed with it.
+    Asked before anything of the run is touched; no lock is held afterwards."""
+    if _has_callbacks(store, run):
+        with store.registry() as reg:
+            reg.check_removable(run, _ids(store, run))
 
-    What would keep them from going is raised before the block, so that no run
-    is deleted without them. From then on the registry lock is held, except for
-    a run that has none: nothing is created for a user with no callback."""
+
+def delete_run(store: Store, run: Run, delete: Callable[[Path], None]) -> None:
+    """For `rm` and the hub's delete: remove the run directory, which `delete`
+    does at the path it is given, and with it the run's registrations and run
+    file. Either all of them go or, when this raises, all of them stay.
+
+    The registry lock is held meanwhile, so nobody registers for a run that
+    goes. A user without a callbacks directory gets none and so has no such
+    lock: a first registration stored in that moment is removed afterwards."""
+    directory = run_directory(run)
     with contextlib.ExitStack() as held:
         reg = None
-        if _has_callbacks(store, run):
-            reg = held.enter_context(store.registry())
-            reg.check_removable(
-                run, [r["id"] for r in store.registrations(run)])
-        yield
-        if not run_gone(run):
+        if store.root.is_dir():
+            try:
+                reg = held.enter_context(store.registry())
+            except OSError:
+                if _has_callbacks(store, run):
+                    raise
+                # nobody can register either
+        if reg is not None and _has_callbacks(store, run):
+            _delete_with_callbacks(store, reg, run, directory, delete)
             return
-        if reg is None:
-            if not _has_callbacks(store, run):
-                return
-            reg = held.enter_context(store.registry())  # registered meanwhile
-        _forget(store, reg, run)
+        delete(directory)
+        if reg is None and run_gone(run) and _has_callbacks(store, run):
+            # the user's first callback, registered while the run went
+            _forget(store, held.enter_context(store.registry()), run)
+
+
+def _delete_with_callbacks(store: Store, reg: Registry, run: Run, directory: Path,
+                           delete: Callable[[Path], None]) -> None:
+    """The run directory is moved aside in one step, so the run is gone before
+    its callbacks are, and can still come back when they cannot be removed.
+    Only without them is it deleted; what cannot be deleted comes back too, and
+    the callbacks with it."""
+    registration_ids = _ids(store, run)
+    aside = _move_aside(run, directory)
+    taken: dict[Path, bytes] = {}
+    try:
+        taken = reg.take_away(run, registration_ids)
+        delete(aside)
+    finally:
+        if os.path.lexists(aside):
+            os.rename(aside, directory)
+            reg.put_back(taken)
+        with contextlib.suppress(OSError):
+            aside.parent.rmdir()
+
+
+def _move_aside(run: Run, directory: Path) -> Path:
+    """Move the run directory into a new directory of the state directory, or
+    beside itself when `runs` is another file system."""
+    for place in (Path(run.state_dir), directory.parent):
+        aside = Path(tempfile.mkdtemp(prefix=".deleting-", dir=place)) / run.run_id
+        try:
+            os.rename(directory, aside)
+        except OSError as exc:
+            aside.parent.rmdir()
+            if exc.errno != errno.EXDEV or place == directory.parent:
+                raise
+        else:
+            return aside
+    raise AssertionError("not reached")
+
+
+def _ids(store: Store, run: Run) -> list[str]:
+    return [r["id"] for r in store.registrations(run)]
 
 
 def _has_callbacks(store: Store, run: Run) -> bool:

@@ -2024,8 +2024,10 @@ holder frees them, and their files stay. Nothing about a callback reaches a run 
 a config directory or a container. A deleted run takes its registrations and run file
 with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
 removes them once the run directory is gone. It checks before it touches anything that they
-can be removed, and holds the registry lock while the directory goes, so a run is not
-deleted without them. The layout is in SPEC.md 3.3.
+can be removed. Then, holding the registry lock, it moves the run directory aside, removes
+them and only then deletes it (`callbacks_register.delete_run`): the move is one step that
+can be undone, so a file that cannot be removed brings the run and its callbacks back. The
+layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

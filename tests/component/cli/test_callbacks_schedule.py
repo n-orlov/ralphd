@@ -416,6 +416,30 @@ def test_the_files_of_a_deleted_run_are_removed(desk):
     assert desk.store.run_file(desk.run("kept")) is not None
 
 
+def test_a_run_that_an_rm_has_put_back_keeps_its_callbacks(desk, monkeypatch):
+    """An `rm` moves the run directory aside under the registry lock, and back
+    when it cannot delete it: a look that found it gone waits for that lock."""
+    key = desk.register()
+    desk.failed("001")
+    directory = desk.record().parent
+    aside = directory.with_name("aside")
+    directory.rename(aside)
+    registry = desk.store.registry
+
+    def once_the_rm_is_over():
+        aside.rename(directory)
+        return registry()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(desk.store, "registry", once_the_rm_is_over)
+        desk.look(at=1)
+    assert directory.exists()
+    assert [r["id"] for r in desk.store.registrations()] == [key]
+    assert desk.store.run_file(desk.run()) is not None
+    desk.look(at=45)
+    assert desk.delivered() == [("my-run", "001")]
+
+
 def test_bad_lines_and_a_broken_registration_are_logged_once_and_hold_nothing_back(desk):
     desk.register()
     desk.register("other", 2, start={"offset": 0})
