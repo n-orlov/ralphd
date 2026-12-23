@@ -4,7 +4,9 @@
 # out. One entry per line: a test module, or `module::[Class::]test` (no parameter ids).
 # `ci/mutation.py excludes` checks the list against the tests, `excludes --write` regenerates it.
 # An entry is never added to hide a surviving mutant.
+tests/component/cli/test_callbacks_process.py::test_a_module_file_replaced_while_it_loads_is_run
 tests/component/cli/test_callbacks_process.py::test_a_replaced_module_file_is_run_and_one_that_cannot_start_ends_it
+tests/component/cli/test_callbacks_process.py::test_new_code_is_run_when_the_old_bytecode_looks_current
 tests/component/cli/test_cli_auto_resume.py::test_default_literal_appears_exactly_once_in_the_source
 tests/component/cli/test_cli_exited_container_dangling.py::test_the_condition_is_decided_at_the_helper_not_in_the_callers
 tests/component/cli/test_cli_repair.py::test_dangling_remedy_text_has_one_implementation

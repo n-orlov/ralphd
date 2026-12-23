@@ -14,7 +14,8 @@ that nothing is registered in between. SIGTERM ends it at once and touches no
 call: the callers are in sessions of their own.
 
 **An upgrade:** when the file this module was loaded from is replaced, the
-process replaces itself with the new code by running its own command line again.
+process replaces itself with the new code by running its own command line again,
+from the source files: bytecode cached for the old code can look current.
 
 Its log names times, registration and run ids, counts, exit codes and skipped
 lines, and nothing here logs a command or the text of an event.
@@ -33,21 +34,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .callbacks_caller import (
-    KILL_GRACE_S,
-    PAUSES_S,
-    TIME_LIMIT_S,
-    call_environment,
-    inbox_environment,
-)
-from .callbacks_launches import DOCKER_LIMIT_S, LOOK_GAP_S, DockerWatch
-from .callbacks_payload import CALL_BYTES
-from .callbacks_schedule import BURST_S, Scheduler, any_live
-from .callbacks_store import ENV_DIR, FileLock, Run, Store
-
-POLL_S = 2.0
-PROBE_LIMIT_S = 60.0  # for the check that replaced code can be loaded
-
 
 def _signature(path: str) -> tuple[int, int, int, int] | None:
     try:
@@ -57,8 +43,26 @@ def _signature(path: str) -> tuple[int, int, int, int] | None:
     return status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size
 
 
-# of the file as it was loaded
+# of the file as it was loaded: taken before the imports below, which take long
+# enough for an upgrade to replace it meanwhile
 _LOADED = _signature(__file__)
+
+from .callbacks_caller import (
+    FROM_SOURCE,
+    KILL_GRACE_S,
+    PAUSES_S,
+    TIME_LIMIT_S,
+    call_environment,
+    inbox_environment,
+    interpreter_options,
+)
+from .callbacks_launches import DOCKER_LIMIT_S, LOOK_GAP_S, DockerWatch
+from .callbacks_payload import CALL_BYTES
+from .callbacks_schedule import BURST_S, Scheduler, any_live
+from .callbacks_store import ENV_DIR, FileLock, Run, Store
+
+POLL_S = 2.0
+PROBE_LIMIT_S = 60.0  # for the check that replaced code can be loaded
 
 
 def _module_replaced() -> bool:
@@ -169,7 +173,7 @@ def _new_code_loads() -> bool:
     after an `exec` that cannot, nobody would be left to log it."""
     try:
         return subprocess.run(
-            [sys.executable, "-P", "-c",
+            [sys.executable, *FROM_SOURCE, "-P", "-c",
              "import ralphd.cli.callbacks_process, ralphd.cli.main"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=PROBE_LIMIT_S).returncode == 0
@@ -178,14 +182,16 @@ def _new_code_loads() -> bool:
 
 
 def _replace_self(store: Store) -> int:
-    """Run the process's own command line again. Returns only on failure."""
+    """Run the process's own command line again, with `FROM_SOURCE` added unless
+    an earlier upgrade did that. Returns only on failure."""
     store.log("the module file was replaced, the process replaces itself")
     if not _new_code_loads():
         store.log("the new code cannot be started, the process ends")
         return 1
+    added = () if interpreter_options() else FROM_SOURCE
     try:
         # the process lock closes with the exec, and the new code takes it again
-        os.execv(sys.executable, sys.orig_argv)
+        os.execv(sys.executable, [sys.orig_argv[0], *added, *sys.orig_argv[1:]])
     except OSError as exc:
         store.log(f"the new code cannot be started ({type(exc).__name__}), "
                   "the process ends")

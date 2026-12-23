@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from importlib.util import cache_from_source
 from pathlib import Path
 
 import pytest
@@ -31,12 +32,14 @@ from tests.event_wait import wait_bound, wait_for_event
 
 # A process as ralphctl starts it, but with the timings of the test, which its
 # command line carries, so that it keeps them when it replaces itself. `hold`
-# names a directory in which it stops when it is about to exit.
+# names a directory in which it stops when it is about to exit, `python` the
+# interpreter for whatever it starts.
 CHILD = """
 import json, os, sys, time
 from ralphd.cli import callbacks_process as process
 options = json.loads(sys.argv[1])
 hold = options.pop("hold", None)
+sys.executable = options.pop("python", sys.executable)
 def about_to_exit():
     open(hold + "/at-exit", "w").close()
     while not os.path.exists(hold + "/go-on"):
@@ -373,25 +376,46 @@ def test_it_gives_up_its_lock_while_it_holds_the_registry_lock(tmp_path):
 
 # -- upgrades and the log -----------------------------------------------------
 
-def test_a_replaced_module_file_is_run_and_one_that_cannot_start_ends_it(desk, tmp_path):
+def copied_package(desk, tmp_path) -> tuple[Path, dict[str, str]]:
+    """A copy of the package's `cli` directory to upgrade, and the environment of
+    a process that runs it."""
     package = tmp_path / "package" / "ralphd"
     shutil.copytree(Path(ralphd.__file__).parent, package,
                     ignore=shutil.ignore_patterns("__pycache__"))
-    module = package / "cli" / "callbacks_process.py"
+    return package / "cli", {**desk.environment(), "PYTHONPATH": str(package.parent)}
+
+
+def replace(module: Path, text: str) -> None:
+    new = module.with_suffix(".new")
+    new.write_text(text)
+    os.replace(new, module)
+
+
+def replace_unnoticed(module: Path, old: str, new: str) -> None:
+    """Put `new` for `old` in `module`, a new file of the same size and time, for
+    which the bytecode cached for the old one looks current."""
+    before, code = module.stat(), module.read_text()
+    assert old in code and Path(cache_from_source(str(module))).exists()
+    changed = module.with_suffix(".new")
+    changed.write_text(code.replace(old, new))
+    os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(changed, module)
+    after = module.stat()
+    assert ((after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+            and after.st_ino != before.st_ino)
+
+
+def test_a_replaced_module_file_is_run_and_one_that_cannot_start_ends_it(desk, tmp_path):
+    cli, env = copied_package(desk, tmp_path)
+    module = cli / "callbacks_process.py"
     code = module.read_text()
 
-    def replace(text: str) -> None:
-        new = module.with_suffix(".new")
-        new.write_text(text)
-        os.replace(new, module)
-
     desk.register(desk.command())
-    process = desk.start(env={**desk.environment(),
-                              "PYTHONPATH": str(package.parent)})
+    process = desk.start(env=env)
     desk.wait_started()
 
-    replace(code + '\nwith open(__file__ + ".loaded", "a") as handle:\n'
-                   '    handle.write(f"{os.getpid()}\\n")\n')
+    replace(module, code + '\nwith open(__file__ + ".loaded", "a") as handle:\n'
+                           '    handle.write(f"{os.getpid()}\\n")\n')
     desk.wait_started(2)
     loaded = Path(f"{module}.loaded").read_text().split()
     desk.failed("001")
@@ -400,11 +424,55 @@ def test_a_replaced_module_file_is_run_and_one_that_cannot_start_ends_it(desk, t
     assert "the process replaces itself" in desk.log()
     assert desk.wait_marks("end")[0]["events"][0]["task"] == "001"
 
-    replace("this is not python (\n")
+    replace(module, "this is not python (\n")
 
     assert wait_exit(process) == 1
     assert "the new code cannot be started" in desk.log()
     assert not desk.store.process_running()
+
+
+def test_new_code_is_run_when_the_old_bytecode_looks_current(desk, tmp_path):
+    """The process, its callers and the check before the exec."""
+    cli, env = copied_package(desk, tmp_path)
+    module = cli / "callbacks_process.py"
+    # a caller gets no PYTHONPATH, so its interpreter has to know the copy
+    python = tmp_path / "python"
+    python.write_text(f"#!/bin/sh\nPYTHONPATH={shlex.quote(env['PYTHONPATH'])} "
+                      f'exec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    desk.register(desk.command("exit 3"))
+    process = desk.start(env=env, python=str(python), pauses=[0.05])
+    desk.failed("001")
+    wait_for_event(lambda: True if ": exit 3" in desk.log() else None,
+                   what="a call by the old code")
+
+    replace_unnoticed(cli / "callbacks_caller.py", 'store.log(f"call ', 'store.log(f"CALL ')
+    replace_unnoticed(module, '"the process started', '"THE PROCESS STARTED')
+    wait_for_event(lambda: True if f"THE PROCESS STARTED, pid {process.pid}" in desk.log()
+                   and "CALL " in desk.log() else None,
+                   what="the new code of the process and of its caller")
+
+    replace_unnoticed(module, "def main(", "def main)")
+
+    assert wait_exit(process) == 1
+    assert "the new code cannot be started" in desk.log()
+
+
+def test_a_module_file_replaced_while_it_loads_is_run(desk, tmp_path):
+    cli, env = copied_package(desk, tmp_path)
+    module = cli / "callbacks_process.py"
+    new = module.with_suffix(".new")
+    new.write_text(module.read_text().replace("the process started", "the process started anew"))
+    # an import of the old code, during which the upgrade arrives
+    with (cli / "callbacks_schedule.py").open("a") as handle:
+        handle.write("\nimport contextlib, os\nwith contextlib.suppress(FileNotFoundError):\n"
+                     f"    os.replace({str(new)!r}, {str(module)!r})\n")
+    desk.register(desk.command())
+
+    desk.start(env=env)
+
+    wait_for_event(lambda: True if "the process started anew" in desk.log() else None,
+                   what="the start of the new code")
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGKILL])
