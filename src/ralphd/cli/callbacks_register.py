@@ -10,7 +10,6 @@ Nothing here puts a command, or part of one, into a result or an error.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import secrets
 from collections.abc import Callable, Mapping, Sequence
