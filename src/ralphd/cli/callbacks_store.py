@@ -207,6 +207,7 @@ class Registry:
         used id has callbacks. A registration that cannot be read, or that is
         skipped and not known to be another run's, can be this run's, so the run
         file stays and the error is given."""
+        self._store.run_file(run)  # one of a higher schema is named, also if it stays
         unread: list[OSError] = []
         if self._store.registrations(run, unread) or unread:
             return unread[0] if unread else None
@@ -238,11 +239,14 @@ class Store:
         One that does not name its own file cannot be called up by its id, and
         one with text that is no path or argument cannot be acted on: both are
         skipped. `unread` gets the error of each file that is there and
-        cannot be read, whose run is so not known."""
+        cannot be read, whose run is so not known. A file that is not named as
+        a registration is, as one of a newer ralphctl may be, is none of them;
+        it is read only to be named in the log."""
         records = []
         for path in self._registration_files():
-            record = self._read_json(path, unread)
-            if record is None:
+            named = _REGISTRATION_ID.fullmatch(path.stem) is not None
+            record = self._read_json(path, unread if named else None)
+            if record is None or not named:
                 continue
             if record.get("id") != path.stem or any(
                     isinstance(value := record.get(key), str) and not _is_text(value)
@@ -258,9 +262,9 @@ class Store:
         """For `run` with no registration that `registrations` gives: the error
         of a file it passes over, for a higher schema, its name or what is in it,
         that does not name another run id. The state directory such a file
-        names is not looked at."""
-        for path in self._registration_files(any_name=True):
-            self._read_json(path)  # logs what is wrong with it
+        names is not looked at. This ends at the first such file, so it is
+        `registrations` that names them all in the log."""
+        for path in self._registration_files():
             try:
                 record = _parse(path.read_bytes())
             except FileNotFoundError:
@@ -417,16 +421,15 @@ class Store:
             return None
         return self.root / "registrations" / f"{registration_id}.json"
 
-    def _registration_files(self, any_name: bool = False) -> list[Path]:
-        """The files named as registrations are, or with `any_name` also those
-        that only a newer ralphctl may have named."""
+    def _registration_files(self) -> list[Path]:
+        """The files of the registrations, also those that only a newer
+        ralphctl may have named."""
         try:
             names = sorted(os.listdir(self.root / "registrations"))
         except FileNotFoundError:
             return []
         return [self.root / "registrations" / name for name in names
-                if name.endswith(".json") and not name.startswith(".")
-                and (any_name or _REGISTRATION_ID.fullmatch(name[:-len(".json")]))]
+                if name.endswith(".json") and not name.startswith(".")]
 
     def _run_path(self, run: Run, suffix: str) -> Path:
         return self.root / "runs" / f"{run.key}.{suffix}"

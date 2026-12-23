@@ -1683,6 +1683,76 @@ def test_a_usable_registration_of_the_id_elsewhere_keeps_no_run_file(
     assert path.read_bytes() == content
 
 
+NEWER_NAMES = ("cb-ffffffff.json", "registration-next.json")
+
+
+@pytest.mark.parametrize("cleanup", ["rm", "--remove", "the process"])
+@pytest.mark.parametrize("held_by", ["a damaged one", "one not read", "a newer one", "nothing"])
+def test_a_removal_names_every_newer_file_whatever_holds_the_run_file(
+        desk, monkeypatch, held_by, cleanup):
+    """Also those that come after the one that holds it, those of another run
+    and a newer run file."""
+    seed(desk)
+    register(desk)
+    registrations = desk.store.root / "registrations"
+    first = registrations / "cb-00000000.json"
+    if held_by == "a damaged one":
+        first.write_text(json.dumps({"schema": 1, "run": "my-run"}))
+    elif held_by == "a newer one":
+        first.write_text(json.dumps({"schema": 2, "run": "my-run"}))
+    elif held_by == "one not read":
+        first.write_text(json.dumps({"schema": 1, "run": "other-run"}))
+        cannot_read(monkeypatch, first)
+    newer_files = {registrations / name: json.dumps({"schema": 2, "run": run})
+                   for name, run in zip(NEWER_NAMES, ("other-run", "another-run"),
+                                        strict=True)}
+    marker = desk.store.run_file_path(desk.run())
+    if held_by != "nothing":
+        newer_files[marker] = newer(json.loads(marker.read_text()))
+    for path, content in newer_files.items():
+        path.write_text(content)
+
+    clean_up(desk, cleanup)
+
+    assert desk.store.registrations(desk.run()) == []
+    assert marker.exists() == (held_by != "nothing")
+    log = (desk.store.root / "log").read_text()
+    for path, content in newer_files.items():
+        assert path.read_text() == content
+        assert f"{path.relative_to(desk.store.root)} has schema 2" in log
+
+
+def test_a_removal_of_one_of_two_names_a_newer_file_of_another_kind_of_name(desk):
+    seed(desk)
+    register(desk)
+    register(desk, command="false")
+    other = desk.store.root / "registrations" / NEWER_NAMES[1]
+    other.write_text(json.dumps({"schema": 2, "run": "my-run"}))
+    mine, left = desk.store.registrations(desk.run())
+
+    assert desk.cli("on-event", "my-run", "--remove", mine["id"]).returncode == 0
+
+    assert desk.store.registrations(desk.run()) == [left]
+    assert f"registrations/{other.name} has schema 2" in (
+        desk.store.root / "log").read_text()
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_a_file_of_another_kind_of_name_is_no_registration(desk, monkeypatch, schema):
+    """However usable what it holds is; nor is it a registration not read."""
+    seed(desk)
+    register(desk)
+    (mine,) = desk.store.registrations()
+    other = desk.store.root / "registrations" / NEWER_NAMES[1]
+    other.write_text(json.dumps({**mine, "id": other.stem, "schema": schema}))
+
+    assert desk.store.registrations() == [mine]
+    cannot_read(monkeypatch, other)
+    unread = []
+    assert desk.store.registrations(unread=unread) == [mine]
+    assert unread == []
+
+
 def a_file_not_read(path: Path, monkeypatch) -> None:
     cannot_read(monkeypatch, path)
 
