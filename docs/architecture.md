@@ -1830,7 +1830,8 @@ container and lets the CLI read state even when the container is dead.
 ├── status.json         # engine-maintained: phase, iteration, approach, verdict
 ├── host.json           # host-side facts ralphctl recorded: apiUrl, container,
 │                       #   workspace path(s), network, resolved image,
-│                       #   the record's size at the launch (recordOffset)
+│                       #   the record's size at the launch (recordOffset),
+│                       #   SHA-256 of the control token (incarnation)
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
 ├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
@@ -2037,7 +2038,10 @@ cannot remove. It looks for that run's run file first: every removal takes the r
 before it (`Registry.drop_run`), so an id without a run file has no callbacks. What cannot be
 read does not hold the start up, since a registration that is left is not called for the new
 run: it holds the SHA-256 of the control token of its own run, and every `start` makes a new
-token before the run directory (`callbacks_reader.run_replaced`). The layout is in SPEC.md 3.3.
+token before the run directory (`callbacks_reader.run_replaced`). Who registers without the
+right to read the token has that hash from `host.json`, or, for a run of an older `start`, knows
+the run by its record's first line; a run that nothing tells from the next one of its id is not
+registered. The layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

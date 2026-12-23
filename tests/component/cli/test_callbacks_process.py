@@ -94,7 +94,8 @@ printf 'end %s\\n' "$payload" >> "$D/marks"
                  "startedAt": "2026-01-02T03:04:05Z"}]})
             reg.write_registration({
                 "id": key, "command": command, "stateDir": run.state_dir,
-                "run": run.run_id, "createdAt": "2026-01-02T03:04:05Z",
+                "run": run.run_id, "incarnation": "",
+                "createdAt": "2026-01-02T03:04:05Z",
                 "start": {"offset": 0, "line": None, "first": None, "endings": 0},
                 "park": None,
                 "env": {"PATH": os.environ["PATH"], "HOME": str(self.dir),

@@ -2943,7 +2943,8 @@ exits `1` before it creates anything and names the file and the reason. A callba
 directory that cannot be read stops no `start`: without `--on-event` it then prints and exits as
 if there were no callbacks at all. If callbacks of the deleted run are among what could not be
 read, they are not called for the new run and not listed for it: a registration belongs to one
-run, not to its id. The callback process removes them once it can.
+run, not to its id, also when the run's control token could not be read when it was made. The
+callback process removes them once it can.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
@@ -3029,7 +3030,9 @@ A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same
 for the same run again changes nothing and gives the same id. After a removal, registering
 gives a new one. Registering needs only the right to read the run directory, and returns at
 once: it waits for neither the callback process nor a call. It records the
-[variables a call gets](#how-the-command-is-run) as they are now.
+[variables a call gets](#how-the-command-is-run) as they are now. A run of an older `ralphctl`
+whose control token you cannot read is known only by the first line of its record: until there
+is one, `--exec` exits `1`, since the callback could later be called for another run of that id.
 
 **Where it starts.** At the end of the record's complete lines: what has happened is not
 sent. A condition still in force is, and only that: the question a parked run is waiting
@@ -3065,7 +3068,7 @@ When `process` is `down`, an `error` field stands beside it.
 | exit code | when |
 |---|---|
 | `0` | success, also when the process cannot be started: the registration stands and stderr says why |
-| `1` | the registration cannot be stored or removed, or the callbacks directory cannot be read |
+| `1` | the registration cannot be stored or removed, the callbacks directory cannot be read, or the run cannot be told from another one of its id |
 | `2` | a usage error, an unknown option included, an empty command or one longer than 8 KiB |
 | `3` | an unknown run or registration id, or a run directory that cannot be read |
 

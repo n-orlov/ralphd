@@ -75,6 +75,10 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
                 reg.write_run(run, {"launches": launches})
             now = datetime.now(UTC)
             end = read_run(run, Position(), now=now).position
+            if incarnation is None and end.first is None:
+                raise StoreError("the run cannot be told from another one with its "
+                                 "id: its control token cannot be read and its "
+                                 "record is still empty")
             park = open_park(run, end.offset, now=now)
             # every ending but the latest launch's counts as covered
             registration_id = _write(
@@ -116,8 +120,9 @@ def _write(store: Store, reg: Registry, run: Run, command: str,
 
 
 def _incarnation(run: Run) -> str | None:
-    """`run_incarnation`, or None where it cannot be read, as in another user's
-    account: the right to read the run is enough to register for it."""
+    """`run_incarnation`, or None where it cannot be told, as in another user's
+    account for a run of an older `start`. The right to read the run is enough to
+    register for it: the record's first line then tells it (`run_replaced`)."""
     try:
         return run_incarnation(run)
     except OSError:
@@ -169,7 +174,7 @@ class Launches:
                 self._added = add_launch(self.store, reg, self.run, offset)
                 return [_write(self.store, reg, self.run, command, environ,
                                now=datetime.now(UTC), start=Position(), park=None,
-                               incarnation=_incarnation(self.run))
+                               incarnation=run_incarnation(self.run))
                         for command in dict.fromkeys(commands)]
         except (OSError, StoreError):
             self.remove()
@@ -263,7 +268,7 @@ def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:
     cannot be told whose one is."""
     current, gone = [], []
     for registration in store.registrations(run):
-        if run_replaced(run, registration.get("incarnation")):
+        if run_replaced(run, registration):
             gone.append(registration)
             continue
         try:
@@ -332,7 +337,7 @@ def forget_previous(store: Store, run: Run) -> None:
     A registration has its run file, so without one there is nothing to remove,
     and the other runs' files are not looked at. What cannot be read is no reason
     to raise: it may be nothing of this id, and a registration that is left is
-    never called for the new run, which has another control token
+    never called for the new run, which is told from the deleted one
     (`run_replaced`)."""
     try:
         if not store.has_run_file(run):
@@ -363,9 +368,10 @@ def _forget(store: Store, reg: Registry, run: Run,
 def _left_behind(run: Run, registration: dict[str, Any]) -> bool:
     """Whether the registration is of a deleted run whose id `run` has now."""
     try:
-        return run_replaced(run, registration.get("incarnation"))
+        return run_replaced(run, registration)
     except OSError:
-        return False
+        # known by the record's first line alone, and there is none now
+        return not isinstance(registration.get("incarnation"), str)
 
 
 def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:

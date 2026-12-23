@@ -843,8 +843,60 @@ def left_with_a_first_line(desk):
     register(desk, command=desk.noting())
 
 
+def control_token(desk) -> Path:
+    return desk.registry / "control" / "my-run" / ".control-token"
+
+
+def older_host_json(desk) -> None:
+    """`host.json` as an older `start` wrote it, which noted no `incarnation`."""
+    path = desk.rdir() / "host.json"
+    host = json.loads(path.read_text())
+    assert host.pop("incarnation")
+    path.write_text(json.dumps(host))
+
+
+@contextlib.contextmanager
+def token_unreadable(desk):
+    """As by its mode, also for root."""
+    with closed(control_token(desk)), pytest.MonkeyPatch.context() as patched:
+        cannot_read(patched, control_token(desk))
+        yield
+
+
+def left_with_the_token_unreadable(desk):
+    assert desk.start().returncode == 0
+    with token_unreadable(desk):
+        register(desk, command=desk.noting())
+
+
+def left_with_the_token_empty(desk):
+    assert desk.start().returncode == 0
+    control_token(desk).write_text("")
+    register(desk, command=desk.noting())
+
+
+def left_with_the_token_in_the_run_directory(desk):
+    """Where an older `start` put it, and no `resume` has moved it yet."""
+    assert desk.start().returncode == 0
+    older_host_json(desk)
+    control_token(desk).rename(desk.rdir() / ".control-token")
+    register(desk, command=desk.noting())
+
+
+def left_with_only_a_first_line_to_tell(desk):
+    """Neither the token nor `host.json` told whose the registration is."""
+    assert desk.start().returncode == 0
+    older_host_json(desk)
+    desk.append("state", state="running")
+    with token_unreadable(desk):
+        register(desk, command=desk.noting())
+    assert desk.registrations()[0]["incarnation"] is None
+
+
 USED = [left_of_a_start, left_of_a_registration, left_of_an_older_start,
-        left_with_a_first_line]
+        left_with_a_first_line, left_with_the_token_unreadable,
+        left_with_the_token_empty, left_with_the_token_in_the_run_directory,
+        left_with_only_a_first_line_to_tell]
 
 
 @pytest.mark.parametrize("left", USED)
@@ -885,6 +937,87 @@ def test_callbacks_that_cannot_be_removed_either_are_not_inherited(
 
     assert desk.deliver() == []
     assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("left", USED)
+def test_no_callback_outlives_an_rm_that_cannot_clean_up_and_the_next_start(
+        desk, monkeypatch, left):
+    left(desk)
+    with directory_closed(desk, monkeypatch), nothing_told(desk, monkeypatch):
+        assert desk.cli("rm", "my-run", "--yes").returncode == 0
+        assert desk.start().returncode == 0
+    assert len(desk.registrations()) == 1
+
+    # as soon as it can be read, also before the new run has a record
+    assert json.loads(desk.cli("--json", "on-event", "my-run").stdout)[
+        "callbacks"] == []
+    assert desk.deliver() == []
+    desk.append("plan_review.rejected")
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
+
+
+def test_a_new_run_with_no_record_yet_gets_nothing_that_was_still_to_be_sent(
+        desk, monkeypatch):
+    """The old run is known by its first line alone, and its ending waits in the
+    run file."""
+    left_with_only_a_first_line_to_tell(desk)
+    assert desk.watch() == "container_died"
+    with directory_closed(desk, monkeypatch), nothing_told(desk, monkeypatch):
+        assert desk.cli("rm", "my-run", "--yes").returncode == 0
+        assert desk.start().returncode == 0
+
+    assert desk.deliver() == []
+
+
+def noted_in_host_json(desk):
+    pass
+
+
+@pytest.mark.parametrize("told_by", [noted_in_host_json, older_host_json])
+def test_a_run_whose_token_cannot_be_read_is_called_also_after_a_resume(
+        desk, told_by):
+    """The right to read the run directory is enough to register."""
+    assert desk.start().returncode == 0
+    told_by(desk)
+    desk.append("state", state="running")
+    with token_unreadable(desk):
+        register(desk, command=desk.noting())
+        desk.append("plan_review.rejected")
+        assert desk.deliver() == [("plan_rejected", "peer_plan_review")]
+    desk.mark("exited")
+
+    assert desk.cli("resume", "my-run").returncode == 0
+    host = json.loads((desk.rdir() / "host.json").read_text())
+    assert host["incarnation"] not in ("", control_token(desk).read_text())
+    desk.append("task", taskId="001", newStatus="failed")
+    with token_unreadable(desk):
+        assert ("task_failed", None) in desk.deliver()
+    assert len(desk.registrations()) == 1
+
+
+def test_a_run_that_nothing_tells_from_the_next_one_is_not_registered(desk):
+    """Its callback could be called for another run. Once the record has a line
+    it can be registered."""
+    assert desk.start().returncode == 0
+    older_host_json(desk)
+    with token_unreadable(desk):
+        result = desk.cli("on-event", "my-run", "--exec", desk.noting())
+        assert result.returncode == 1
+        assert "cannot be told from another" in result.stderr
+        assert callback_files(desk) == {}
+
+        desk.append("state", state="running")
+        register(desk, command=desk.noting())
+
+
+def test_no_command_prints_the_incarnation(desk):
+    started = desk.start()
+    desk.mark("exited")
+    resumed = desk.cli("--json", "resume", "my-run")
+
+    assert started.returncode == resumed.returncode == 0
+    assert "incarnation" not in started.stdout + resumed.stdout
 
 
 def test_the_new_runs_own_callback_is_called_beside_one_left(desk, monkeypatch):
@@ -939,6 +1072,7 @@ def test_an_old_ending_is_not_called_once_the_new_run_has_its_directory(
 def test_nothing_is_called_while_it_cannot_be_told_whose_the_id_is(desk):
     """Neither for the old run nor for the new one, and nothing is lost."""
     assert desk.start(desk.noting()).returncode == 0
+    older_host_json(desk)
     desk.append("plan_review.rejected")
     token = desk.registry / "control" / "my-run" / ".control-token"
     aside = token.rename(token.with_name("aside"))

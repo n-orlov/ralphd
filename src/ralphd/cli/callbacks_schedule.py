@@ -98,7 +98,7 @@ def _waiting(run: Run, registration: dict[str, Any], saved: dict | None,
                        start=start, now=now, first_seen=first_seen)
     # after the record was read: a new run has its token before its directory,
     # so what was read is of the registered run unless the token says otherwise
-    if not reading.deleted and run_replaced(run, registration.get("incarnation")):
+    if not reading.deleted and run_replaced(run, registration):
         reading = Reading([], position, False, size=reading.size, deleted=True)
     events = reading.events
     park = registration.get("park")

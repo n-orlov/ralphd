@@ -15,7 +15,8 @@ endings covered. When the line before the offset is no longer that line, the
 record was cut or rewritten and is read again from the start position; when the
 first line differs, or the run directory is gone, the run was deleted. So it
 was when its control token is not the one it had (`run_incarnation`): that tells
-a new run with the id of a deleted one also before a first line is known.
+a new run with the id of a deleted one also before a first line is known. Who
+cannot tell whose the id is (`run_replaced`) has nothing called.
 
 **Launches** are passed in, in order, as the run file lists them: `id`,
 `offset` and, for an ending the record does not hold, `ending` (`reason`,
@@ -26,12 +27,13 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
-from collections.abc import Iterator, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +44,7 @@ from .callbacks_store import Run
 # a longer line is skipped; a longer host.json or termination marker is missing
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
+_INCARNATION = re.compile(r"[0-9a-f]{64}")
 _TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
@@ -462,29 +465,71 @@ def run_gone(run: Run) -> bool:
         return False
 
 
-def run_incarnation(run: Run) -> str | None:
+def token_incarnation(token: bytes) -> str:
+    """The incarnation of the run with this control token."""
+    return hashlib.sha256(token).hexdigest()
+
+
+def run_incarnation(run: Run) -> str:
     """What tells the run from any other that ever has its id: the SHA-256 of
     the control token, which `start` makes anew before the run directory and no
-    later command changes. Empty for a run of an older `start`, which has none,
-    and None for a token that is empty for the moment or not yet moved out of
-    the run directory. Raises OSError when it cannot be read."""
-    path = Path(run.state_dir) / "control" / run.run_id / ".control-token"
+    later command changes. `start` and `resume` note it in `host.json` too, for
+    who may read the run directory and not the token. Empty for a run of an
+    older `start`, which has no token. Raises OSError when neither tells it."""
+    unread = None
     try:
-        token = path.read_bytes()
-    except FileNotFoundError:
-        legacy = run_directory(run) / ".control-token"  # `resume` moves it
-        return None if os.path.lexists(legacy) else ""
-    return hashlib.sha256(token).hexdigest() if token else None
+        token = _control_token(run)
+    except OSError as exc:
+        token, unread = None, exc
+    if token:
+        return token_incarnation(token)
+    noted = (read_document(run_directory(run) / "host.json") or {}).get("incarnation")
+    if isinstance(noted, str) and _INCARNATION.fullmatch(noted):
+        return noted
+    if token is None and unread is None:
+        return ""
+    raise unread or OSError(errno.ENODATA, "the control token is empty")
 
 
-def run_replaced(run: Run, incarnation: object) -> bool:
-    """Whether the id is used by another run than the one that `incarnation`
-    was taken of. A run that has no token now is not known to be another one,
-    and neither is any without a known `incarnation`. Raises OSError when it
-    cannot be told for the moment."""
-    if not isinstance(incarnation, str):
-        return False
-    return bool(now := run_incarnation(run)) and now != incarnation
+def _control_token(run: Run) -> bytes | None:
+    """The run's control token, or None when it has none. Raises OSError for one
+    that is there and cannot be read."""
+    path = Path(run.state_dir) / "control" / run.run_id / ".control-token"
+    legacy = run_directory(run) / ".control-token"
+    for _ in range(2):  # again: `resume` moves the one in the run directory
+        with contextlib.suppress(FileNotFoundError):
+            return path.read_bytes()
+        with _open_regular(legacy) as handle:  # the job can write there
+            if handle is not None:
+                return handle.read(MAX_BYTES)
+    if os.path.lexists(legacy):
+        raise OSError(errno.EACCES, "the control token cannot be read")
+    return None
+
+
+def run_replaced(run: Run, registration: Mapping[str, Any]) -> bool:
+    """Whether the id is used by another run than the one the registration was
+    made for. A registered run that has no token now is not known to be another
+    one. Raises OSError when it cannot be told for the moment.
+
+    A registration without an `incarnation` is of a run whose token could not be
+    read and whose `host.json` did not tell it: it knows the run by the record's
+    first line, and by nothing while the record holds none."""
+    incarnation = registration.get("incarnation")
+    if isinstance(incarnation, str):
+        return bool(now := run_incarnation(run)) and now != incarnation
+    start = registration.get("start")
+    known = start.get("first") if isinstance(start, dict) else None
+    with _open_regular(run_directory(run) / "events.jsonl") as handle:
+        first = None if handle is None else _first_line(handle)
+    if known is None or first is None:
+        raise OSError(errno.ENODATA, "it cannot be told whose the run id is")
+    return first != known
+
+
+def _first_line(handle: BinaryIO) -> str | None:
+    """SHA-256 of the record's first line, None while it holds no complete one."""
+    return next((line[2] for line in _lines(handle, 0)), None)
 
 
 def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
@@ -504,9 +549,7 @@ def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
         return Reading([], position, False, deleted=True)
     with _open_regular(directory / "events.jsonl") as handle:
         size = 0 if handle is None else os.fstat(handle.fileno()).st_size
-        first = None
-        if handle is not None:
-            first = next((line[2] for line in _lines(handle, 0)), None)
+        first = None if handle is None else _first_line(handle)
         if first is not None and position.first not in (None, first):
             return Reading([], position, False, size=size, deleted=True)
         if (first is not None and position.offset

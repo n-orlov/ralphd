@@ -3150,8 +3150,10 @@ def cmd_start(args):
     elif ws_named:
         meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
     # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    (rdir / "host.json").write_text(json.dumps(
+        {**meta, "recordOffset": record_offset,
+         "incarnation": callbacks_reader.token_incarnation(control_token.encode())},
+        indent=2))
     _say_callbacks_down(launches.ensure_process())
     out(args, {**meta, "authenticated": bool(token),
                **({"callbacks": callbacks} if callbacks else {})},
@@ -4306,8 +4308,14 @@ def _resume_container(args, launches) -> str:
     elif ws_named:
         meta["workspaces"] = ws_named
     # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    try:
+        incarnation = callbacks_reader.run_incarnation(
+            callbacks_store.Run.at(registry(), run_id))
+    except OSError:
+        incarnation = ""
+    (rdir / "host.json").write_text(json.dumps(
+        {**meta, "recordOffset": record_offset,
+         **({"incarnation": incarnation} if incarnation else {})}, indent=2))
     _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
