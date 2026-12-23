@@ -7597,7 +7597,9 @@ When the files cannot be removed, the run is deleted all the same: `rm` exits `0
 answers as for any deletion, stderr (the hub's log) names the file in the way and the reason,
 and the callback process, started if it is not running, removes them at a later look and does
 not end before (§3.3). A refused registration that cannot take out what it stored, and a
-failed `start --on-event`, report it and leave it to the process in the same way.
+failed `start --on-event`, report it and leave it to the process in the same way. A `start`
+that uses the id again, with `--on-event` or without, removes such leftovers before it creates
+the run directory, and exits `1` there when it cannot (§10.2).
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare
@@ -7778,6 +7780,13 @@ and the run file with the run's directories, its control directory included. A
 callback process that cannot be started changes no exit code. While `--on-event` is
 given, no usage error of `start` repeats an argument, which can be part of an
 unquoted command.
+
+**An id used again.** Every `start`, with `--on-event` or without, removes the
+registrations and the run file that a deleted run of the same id left
+(`callbacks_register.forget_previous`), before it creates the run directory, so that
+no old callback is called for the new run. When they cannot be removed it exits `1`
+with nothing created. A callback file that cannot be read does not say whose it is:
+it stops a `start` with `--run-id` in the same way, and none that generates its id.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from

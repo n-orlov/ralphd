@@ -292,6 +292,24 @@ def forget_deleted(store: Store, run: Run) -> None:
                 raise unread[0]
 
 
+def forget_previous(store: Store, run: Run) -> OSError | None:
+    """For every `start`, before the directory of the new run exists: what a
+    deleted run of the same id left goes, or its registrations would be called
+    for the new run. Raises when it cannot be removed. Gives the error of a file
+    that cannot be read, which may be such a registration."""
+    unread: list[OSError] = []
+    try:
+        left = bool(store.registrations(run, unread)) or store.has_run_file(run)
+    except NotADirectoryError:
+        return None  # there is no callback
+    except OSError as exc:
+        return exc
+    if left:
+        with store.registry() as reg:
+            _forget(store, reg, run, unread := [])
+    return unread[0] if unread else None
+
+
 def _forget(store: Store, reg: Registry, run: Run,
             unread: list[OSError] | None = None) -> None:
     # first: listing can fail where this does not, and if it stays, a

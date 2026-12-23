@@ -2937,6 +2937,12 @@ left at a later look, once it can, and does not end before. `on-event --exec` fo
 deleted meanwhile registers nothing and exits `3`. If it cannot take out again what it had
 stored, it says so in the same way and leaves that to the callback process too.
 
+A `start` that uses the id of a deleted run again first removes what is still left of that
+run's callbacks, with `--on-event` or without, so none of them is called for the new run. If it
+cannot, it exits `1` before it creates anything and names the file and the reason. A callback
+file that cannot be read may be such a leftover: it stops a `start` with `--run-id` in the same
+way, and not one that makes up its id.
+
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
 

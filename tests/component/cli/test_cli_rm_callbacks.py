@@ -537,20 +537,112 @@ def test_a_process_that_cannot_be_started_is_said_and_changes_no_exit_code(
     assert "the callback process cannot be started: no memory" in result.stderr
 
 
-def test_a_start_that_uses_the_id_again_removes_what_was_left(desk, monkeypatch):
+# -- a start that uses the id again -------------------------------------------
+
+@pytest.mark.parametrize("commands", [(), ("false",)])
+@pytest.mark.parametrize("stays", ["everything", "registration"])
+def test_a_start_that_uses_the_id_again_removes_what_was_left(
+        desk, monkeypatch, commands, stays):
+    """With a callback of its own or without one, and before the process looks."""
     seed(desk)
-    register(desk)
+    register(desk, command=desk.noting())
     left = desk.store.registrations(desk.run())
     with monkeypatch.context() as patched:
-        removals(desk, patched, lambda path: True)
+        removals(desk, patched, lambda path: (
+            stays == "everything" or path.parent.name == "registrations"))
         assert desk.cli("rm", "my-run", "--yes").returncode == 0
     assert desk.store.registrations(desk.run()) == left
 
-    result = desk.start("false")
+    result = desk.start(*commands)
 
     assert result.returncode == 0, result.stderr
-    [registration] = desk.store.registrations(desk.run())
-    assert registration["command"] == "false"
+    assert [registration["command"]
+            for registration in desk.store.registrations(desk.run())] == [*commands]
+    assert kept(desk) == (len(commands), bool(commands))
+    desk.append("plan_review.rejected")
+    assert desk.deliver() == [], "the old callback is not called for the new run"
+
+
+def test_a_start_removes_a_run_file_that_no_registration_leads_to(desk):
+    path = orphan(desk)
+
+    assert desk.start().returncode == 0
+
+    assert not path.exists()
+
+
+def test_a_start_into_an_empty_run_directory_removes_what_was_left(desk):
+    """`start` takes an empty directory for no run. The process does not: it
+    would leave the registration to the new run."""
+    seed(desk)
+    register(desk)
+    shutil.rmtree(desk.rdir())
+    desk.rdir().mkdir()
+
+    assert desk.start().returncode == 0
+
+    assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("commands", [(), ("false",)])
+def test_a_start_that_cannot_remove_what_was_left_starts_nothing(
+        desk, monkeypatch, commands):
+    seed(desk)
+    register(desk)
+    shutil.rmtree(desk.rdir())
+    before = callback_files(desk)
+    with monkeypatch.context() as patched:
+        removals(desk, patched, lambda path: True)
+        result = desk.start(*commands)
+
+    assert result.returncode == 1
+    assert "callbacks left from a deleted run my-run cannot be removed" in result.stderr
+    assert str(desk.store._run_path(desk.run(), "json")) in result.stderr
+    assert not desk.calls("run")
+    assert not desk.rdir().exists() and not desk.cdir().exists()
+    assert callback_files(desk) == before
+
+    assert desk.start().returncode == 0
+    assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("chosen", [True, False])
+def test_a_registration_that_cannot_be_read_stops_only_a_start_with_a_chosen_id(
+        desk, monkeypatch, chosen):
+    """It can be the old run's, and be read again later."""
+    seed(desk)
+    register(desk)
+    shutil.rmtree(desk.rdir())
+    (path,) = desk.store.root.glob("registrations/*.json")
+    read = Path.read_bytes
+
+    def reads(self):
+        if self == path:
+            raise OSError(5, "Input/output error", str(self))
+        return read(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", reads)
+        result = desk.cli("--json", "start", "--prd", str(desk.prd), "--llm", "none",
+                          *(("--run-id", "my-run") if chosen else ()))
+
+    if chosen:
+        assert result.returncode == 1 and str(path) in result.stderr
+        assert not desk.calls("run") and not desk.rdir().exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["runId"] != "my-run"
+    assert path.exists()
+
+
+def test_a_start_leaves_the_callbacks_of_other_runs(desk):
+    seed(desk, "other-run")
+    register(desk, "other-run")
+    before = callback_files(desk)
+
+    assert desk.start().returncode == 0
+
+    assert callback_files(desk) == before
 
 
 def test_an_unusable_lock_does_not_keep_a_run_without_callbacks(desk):

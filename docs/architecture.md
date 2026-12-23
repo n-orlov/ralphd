@@ -2027,7 +2027,9 @@ removes them once the run directory is gone (`callbacks_register.forget_deleted`
 deletion is one-way: no lock of the callbacks is held while the directory goes, and nothing is
 put back. A first registration that races it is caught by `register`, which looks for the run
 directory after storing, under the registry lock. What either cannot remove is told on stderr
-and left to the callback process, which is started for it and stays until it is gone. The
+and left to the callback process, which is started for it and stays until it is gone. Every
+`start` clears what a deleted run of its id left before it creates the run directory
+(`callbacks_register.forget_previous`), and does not start the run if it cannot. The
 layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process

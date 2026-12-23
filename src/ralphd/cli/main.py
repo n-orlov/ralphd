@@ -2698,6 +2698,8 @@ def cmd_start(args):
     resolved_image = resolve_job_image(args.image, base=args.base_image,
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
+    # While the id has no directory, nothing can be registered for the new run.
+    _forget_previous_callbacks(run_id, chosen=bool(args.run_id))
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -8498,17 +8500,41 @@ def _forget_callbacks(run_id: str) -> None:
         _leave_callbacks_to_process(store, run_id, exc)
 
 
+def _forget_previous_callbacks(run_id: str, *, chosen: bool) -> None:
+    """PRD C.2: a `start` that uses the id of a deleted run again removes what
+    that run's callbacks left, whether it registers one itself or not. If it
+    cannot, it stops before anything is created: the old callbacks would be
+    called for the new run. A file that cannot be read does not say whose it is,
+    so it stops only a start whose id was `chosen`, not one with a new id."""
+    from . import callbacks_register
+
+    try:
+        unread = callbacks_register.forget_previous(
+            callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id))
+    except (OSError, callbacks_store.StoreError) as exc:
+        die(1, f"callbacks left from a deleted run {run_id} cannot be removed "
+               f"({_callbacks_problem(exc)}); the run is not started")
+    if unread is not None and chosen:
+        die(1, f"a callback file cannot be read ({_callbacks_problem(unread)}) "
+               f"and may be left from a deleted run {run_id}; the run is not "
+               "started. A start without --run-id is not held up by it")
+
+
+def _callbacks_problem(exc: Exception) -> str:
+    problem = getattr(exc, "strerror", None) or str(exc)
+    if getattr(exc, "filename", None):
+        problem = f"{exc.filename}: {problem}"
+    return problem
+
+
 def _leave_callbacks_to_process(store: callbacks_store.Store, run_id: str,
                                 exc: Exception) -> None:
     """Say that callback files of the deleted run `run_id` could not be removed
     and see that the callback process runs, which removes them once it can."""
     from . import callbacks_process
 
-    problem = getattr(exc, "strerror", None) or str(exc)
-    if getattr(exc, "filename", None):
-        problem = f"{exc.filename}: {problem}"
     print(f"ralphctl: {run_id} is deleted, but its callback registrations "
-          f"and run file are not all removed ({problem}); the callback "
+          f"and run file are not all removed ({_callbacks_problem(exc)}); the callback "
           "process removes what is left", file=sys.stderr)
     _say_down(callbacks_process.ensure_process_for_leftovers(store))
 
