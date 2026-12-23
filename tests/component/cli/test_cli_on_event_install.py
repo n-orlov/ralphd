@@ -40,10 +40,11 @@ if [ -e "$D/fail-$2" ]; then echo "Failed to $2 unit" >&2; exit 1; fi
 LAUNCHCTL = """#!/bin/sh
 D={dir}
 printf '%s\\n' "launchctl $*" >> "$D/calls"
+if [ -e "$D/unreachable" ]; then echo "Could not connect to launchd" >&2; exit 1; fi
 case "$1" in
   list) [ -e "$D/loaded" ] || exit 113 ;;
   load) [ -e "$D/load-does-nothing" ] || : > "$D/loaded" ;;
-  unload) /bin/rm -f "$D/loaded" ;;
+  unload) [ -e "$D/unload-does-nothing" ] || /bin/rm -f "$D/loaded" ;;
 esac
 """
 
@@ -219,7 +220,7 @@ def test_install_writes_and_loads_the_launch_agent(desk, services, monkeypatch):
     services.agent.write_bytes(plistlib.dumps({"Label": LABEL}))
     assert desk.cli("on-event", "install").returncode == 0
     assert services.calls() == [
-        listed, f"launchctl unload {services.agent}", load, listed]
+        listed, f"launchctl unload {services.agent}", listed, load, listed]
 
 
 def test_a_load_that_loads_nothing_is_an_error(desk, services):
@@ -256,7 +257,8 @@ def test_uninstall_removes_what_install_wrote(desk, services, platform):
             "systemctl --user daemon-reload"]
     else:
         assert services.calls() == [
-            f"launchctl list {LABEL}", f"launchctl unload -w {services.agent}"]
+            f"launchctl list {LABEL}", f"launchctl unload -w {services.agent}",
+            f"launchctl list {LABEL}"]
         assert not (services.marks / "loaded").exists()
 
     again = desk.cli("--json", "on-event", "uninstall")
@@ -294,6 +296,76 @@ def test_uninstall_keeps_the_file_it_cannot_disable(desk, services):
     assert result.returncode == 1
     assert "cannot be reached" in result.stderr
     assert services.definitions() == [services.unit]
+
+
+@pytest.mark.parametrize("mark, said", [
+    ("unreachable", "Could not connect to launchd"),
+    ("unload-does-nothing", "launchctl did not unload"),
+])
+def test_a_launch_agent_that_stays_loaded_is_not_uninstalled(
+        desk, services, monkeypatch, mark, said):
+    """Only launchd's own "not found" says that the agent is not loaded."""
+    monkeypatch.setattr(callbacks_service, "UNLOAD_S", 0.0)
+    services.platform("darwin")
+    assert desk.cli("on-event", "install").returncode == 0
+    services.mark(mark)
+
+    for _ in range(2):
+        result = desk.cli("on-event", "uninstall")
+        assert result.returncode == 1 and result.stdout == ""
+        assert said in result.stderr
+        assert services.definitions() == [services.agent]
+        assert (services.marks / "loaded").exists()
+
+    services.unmark(mark)
+    assert desk.cli("on-event", "uninstall").returncode == 0
+    assert services.definitions() == [] and not (services.marks / "loaded").exists()
+
+
+def test_an_agent_launchd_does_not_have_is_uninstalled(desk, services):
+    services.platform("darwin")
+    assert desk.cli("on-event", "install").returncode == 0
+    services.unmark("loaded")
+    services.calls()
+
+    assert desk.cli("on-event", "uninstall").returncode == 0
+    assert services.calls() == [f"launchctl list {LABEL}"]
+    assert services.definitions() == []
+
+
+def test_install_writes_nothing_when_launchd_does_not_answer(desk, services):
+    services.platform("darwin")
+    services.mark("unreachable")
+
+    result = desk.cli("on-event", "install")
+
+    assert result.returncode == 1
+    assert "Could not connect to launchd" in result.stderr
+    assert services.definitions() == []
+
+
+@pytest.mark.parametrize("platform, mark, change", [
+    ("linux", "fail-daemon-reload", f"systemctl --user restart {UNIT}"),
+    ("darwin", "unload-does-nothing", "launchctl unload "),
+], ids=["systemd", "launchd"])
+def test_a_repeat_after_a_failed_change_makes_the_change(
+        desk, services, monkeypatch, platform, mark, change):
+    monkeypatch.setattr(callbacks_service, "UNLOAD_S", 0.0)
+    services.platform(platform)
+    assert desk.cli("on-event", "install").returncode == 0
+    definition = services.definitions()[0]
+    current = definition.read_bytes()
+    definition.write_bytes(b"an older definition")
+    services.mark(mark)
+
+    assert desk.cli("on-event", "install").returncode == 1
+    assert definition.read_bytes() == b"an older definition"
+    services.unmark(mark)
+    services.calls()
+
+    assert desk.cli("on-event", "install").returncode == 0
+    assert [call for call in services.calls() if call.startswith(change)]
+    assert definition.read_bytes() == current
 
 
 @pytest.mark.parametrize("step", ["daemon-reload", "enable", "start"])

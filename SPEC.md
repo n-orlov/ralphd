@@ -8245,7 +8245,10 @@ directory (§3.3) alone, calls no API, and writes nothing into the run or config
   it. A repeat restarts or reloads only when the definition changed. With neither it exits `1`
   and says that callbacks continue with the next `ralphctl` command. `uninstall` disables and
   removes what is there and exits `0` when there is nothing; when the manager cannot be
-  reached it exits `1` and the file stays. A stop by the service manager may kill a call
+  reached or does not disable the service it exits `1` and the file stays. For launchd only
+  exit `113` of `launchctl list ralphd.callbacks` (service not found) means not loaded: any
+  other failure is an error of either verb. An `install` that fails puts back the definition
+  that was there, so that a repeat makes the change. A stop by the service manager may kill a call
   under way, which is then made again.
 
 ### 10.5 Inspecting a finished job

@@ -15,6 +15,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .callbacks_process import process_command
@@ -23,6 +24,8 @@ UNIT = "ralphd-callbacks.service"
 LABEL = "ralphd.callbacks"
 PLATFORM = sys.platform
 LIMIT_S = 60.0  # for one command of the service manager
+UNLOAD_S = 10.0  # for launchd to end the process of an unloaded agent
+NOT_LOADED = 113  # `launchctl list <label>`: could not find the service
 
 SYSTEMD = "systemd"
 LAUNCHD = "launchd"
@@ -45,12 +48,14 @@ def _run(*argv: str) -> subprocess.CompletedProcess:
         raise ServiceError(f"{argv[0]} did not answer within {LIMIT_S:g} s") from None
 
 
-def _must(*argv: str) -> None:
+def _must(*argv: str, or_exit: int = 0) -> int:
+    """The exit code, which is 0 or `or_exit`; any other is an error."""
     result = _run(*argv)
-    if result.returncode:
+    if result.returncode not in (0, or_exit):
         said = result.stderr.strip().splitlines()
         raise ServiceError(f"`{' '.join(argv)}` exited {result.returncode}"
                            + (f": {said[-1]}" if said else ""))
+    return result.returncode
 
 
 def manager() -> str | None:
@@ -118,12 +123,27 @@ def _write(path: Path, content: bytes) -> None:
 
 
 def _loaded() -> bool:
-    return _run("launchctl", "list", LABEL).returncode == 0
+    """Whether launchd has the agent. A `launchctl` that fails in another way than
+    by not finding it has not answered, which is an error."""
+    return _must("launchctl", "list", LABEL, or_exit=NOT_LOADED) == 0
+
+
+def _unload(*options: str) -> None:
+    path = _definition_path(LAUNCHD)
+    _must("launchctl", "unload", *options, str(path))
+    # `unload` exits 0 also when it unloads nothing
+    deadline = time.monotonic() + UNLOAD_S
+    while _loaded():
+        if time.monotonic() >= deadline:
+            raise ServiceError(f"launchctl did not unload {path}")
+        time.sleep(0.1)
 
 
 def install() -> tuple[str, Path]:
     """Write the definition, enable it and start it: the manager and the file.
-    A repeat leaves a running service alone unless its definition changed."""
+    A repeat leaves a running service alone unless its definition changed. When a
+    step fails, a definition that was there is put back, so that a repeat sees the
+    change again."""
     kind = manager()
     if kind is None:
         raise ServiceError(NO_MANAGER)
@@ -133,27 +153,32 @@ def install() -> tuple[str, Path]:
         before = path.read_bytes()
     except FileNotFoundError:
         before = None
+    loaded = kind == LAUNCHD and _loaded()  # an error leaves everything as it is
     _write(path, content)
-    if kind == SYSTEMD:
-        _must("systemctl", "--user", "daemon-reload")
-        _must("systemctl", "--user", "enable", UNIT)
-        verb = "start" if before in (None, content) else "restart"
-        _must("systemctl", "--user", verb, UNIT)
-    else:
-        loaded = _loaded()
-        if loaded and before != content:
-            _must("launchctl", "unload", str(path))
-            loaded = False
-        if not loaded:
-            _must("launchctl", "load", "-w", str(path))
-            if not _loaded():  # `load` exits 0 also when it loads nothing
-                raise ServiceError(f"launchctl did not load {path}")
+    try:
+        if kind == SYSTEMD:
+            _must("systemctl", "--user", "daemon-reload")
+            _must("systemctl", "--user", "enable", UNIT)
+            verb = "start" if before in (None, content) else "restart"
+            _must("systemctl", "--user", verb, UNIT)
+        else:
+            if loaded and before != content:
+                _unload()
+                loaded = False
+            if not loaded:
+                _must("launchctl", "load", "-w", str(path))
+                if not _loaded():  # `load` exits 0 also when it loads nothing
+                    raise ServiceError(f"launchctl did not load {path}")
+    except ServiceError:
+        if before is not None:
+            _write(path, before)
+        raise
     return kind, path
 
 
 def uninstall() -> Path | None:
     """Disable the service and remove its definition: the removed file, or None
-    when there is none."""
+    when there is none. The file stays when the service cannot be disabled."""
     kind = LAUNCHD if PLATFORM == "darwin" else SYSTEMD
     path = _definition_path(kind)
     if not os.path.lexists(path):
@@ -168,6 +193,6 @@ def uninstall() -> Path | None:
         _must("systemctl", "--user", "daemon-reload")
     else:
         if _loaded():
-            _must("launchctl", "unload", "-w", str(path))
+            _unload("-w")
         path.unlink()
     return path

@@ -5766,7 +5766,8 @@ event ids.
 With `--json`, `install` prints `{"manager": "systemd"|"launchd", "installed": "<file>"}`,
 with a `note` about lingering for systemd, and `uninstall` prints `{"removed": ["<file>"]}`,
 an empty list when there was nothing. Both exit `1` when the service manager refuses a step
-or cannot be reached to disable a definition that is there, which then stays.
+or does not answer. A definition that `uninstall` could not disable then stays, and one that
+`install` was about to change is put back; repeat the command when the manager answers again.
 
 ## Notes for AI agents driving ralphctl
 
