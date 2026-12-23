@@ -327,8 +327,12 @@ def test_a_refused_command_creates_nothing(desk, command):
     (f"--on-event echo {SECRET}",),
     (f"--on-event=echo {SECRET}", "--iterations", SECRET),
     ("--", "--on-event", SECRET),
+    # one that begins like the option counts as the value of another one too
+    ("--port", f"--on-event echo {SECRET}"),
+    ("--run-id", f"--on-ev={SECRET}", "--port", SECRET),
 ], ids=["unquoted", "bad-value", "unknown-option", "ambiguous-option",
-        "quoted-with-the-option", "quoted-after-an-equals", "after-dashes"])
+        "quoted-with-the-option", "quoted-after-an-equals", "after-dashes",
+        "quoted-as-a-value", "abbreviated-as-a-value"])
 def test_no_refusal_quotes_a_part_of_a_command(desk, argv):
     result = desk.cli("start", "--prd", str(desk.prd), *argv)
 
@@ -353,7 +357,9 @@ def test_the_option_before_start_is_refused_without_its_command(desk, before):
     ("--on-event", SECRET, "--prd", "prd.md"),
     (f"--on-event echo {SECRET}", "--prd", "prd.md"),
     ("--on-event", "echo", "start", f"--token={SECRET}"),
-], ids=["no-command", "no-command-quoted-together", "unquoted-before-start"])
+    (SECRET, "--on-e", "true"),
+], ids=["no-command", "no-command-quoted-together", "unquoted-before-start",
+        "no-command-before-the-option"])
 def test_a_start_that_is_not_the_first_word_hides_the_command_too(desk, argv):
     result = desk.cli(*argv)
 
@@ -364,8 +370,9 @@ def test_a_start_that_is_not_the_first_word_hides_the_command_too(desk, argv):
 @pytest.mark.parametrize("argv, refused", [
     (("start", "--port", "many"), "'many'"), (("strat",), "'strat'"),
     (("start", "--run-id", "on-event", "--bogus"), "arguments: --bogus"),
-    (("start", "--run-id", "--on-event is data", "--port", "many"), "'many'"),
     (("start", "--run-id=--on-event", "--port", "many"), "'many'"),
+    (("start", "--on-complete-cmd", "true", "--bogus"), "arguments: --bogus"),
+    (("--bogus", "stautus", "my-run"), "'stautus'"),
     (("--bogus", "stop", "on-event"), "arguments: --bogus")])
 def test_start_without_the_option_still_says_what_it_refuses(desk, argv, refused):
     result = desk.cli(*argv)

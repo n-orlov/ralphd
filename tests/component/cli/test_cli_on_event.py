@@ -343,7 +343,7 @@ def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
     (("status", "my-run", "on-event"), "unrecognized arguments: on-event"),
     (("abort", "my-run", "--exec", "on-event"),
      "unrecognized arguments: --exec on-event"),
-    # the option before the command: the first word that is a command counts
+    # the option before the command: the first argument that is a command counts
     (("--remove", "status", "on-event"), "unrecognized arguments: --remove"),
     (("--on-event", "status", "my-run"), "unrecognized arguments: --on-event"),
     (("--on-event=data", "abort", "on-event"),
@@ -352,6 +352,8 @@ def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
      "unrecognized arguments: --exec my-run --bogus=1"),
     (("--on-event", "status", "start"), "unrecognized arguments: --on-event"),
     (("--remove", "logsf", "on-event"), "unrecognized arguments: --remove"),
+    (("resume", "--port", "--on-event is data"),
+     "argument --port: invalid int value: '--on-event is data'"),
 ])
 def test_another_commands_usage_error_says_what_it_refuses(desk, argv, message):
     """The verb or the option as the data of another command."""
@@ -359,20 +361,6 @@ def test_another_commands_usage_error_says_what_it_refuses(desk, argv, message):
 
     assert result.returncode == 2 and result.stdout == ""
     assert result.stderr.endswith(f"error: {message}\n")
-
-
-@pytest.mark.parametrize("argv", [
-    ("stautus", "on-event"),
-    ("Status", "on-event"),
-    ("stautus", "my-run", "--on-event", "data"),
-    ("--bogus", "stautus", "my-run", "--on-event", "data"),
-    ("--on-event", "stautus", "status", "on-event"),
-])
-def test_a_misspelled_command_is_named_beside_the_verb_or_the_option(desk, argv):
-    result = desk.cli(*argv)
-
-    refused = next(arg for arg in argv if arg.lower().startswith("sta"))
-    assert result.returncode == 2 and f"invalid choice: '{refused}'" in result.stderr
 
 
 @pytest.mark.parametrize("argv", [

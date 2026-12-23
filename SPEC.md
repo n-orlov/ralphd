@@ -7795,9 +7795,9 @@ such field. An empty command or one longer than 8 KiB exits `2` before anything 
 created. A registration that cannot be stored exits `1` before `docker run`, after
 removing what `start` had created. A failed `docker run` removes the registrations
 and the run file with the run's directories, its control directory included. A
-callback process that cannot be started changes no exit code. While `--on-event` is
-given, no usage error of `start` repeats an argument, which can be part of an
-unquoted command.
+callback process that cannot be started changes no exit code. When an argument begins
+with `--on-event` or an accepted abbreviation of it, no usage error of `start` repeats
+an argument, which can be part of an unquoted command (§10.4 has the whole rule).
 
 **An id used again.** Every `start`, with `--on-event` or without, removes the
 registrations and the run file that a deleted run of the same id left
@@ -8258,15 +8258,18 @@ directory (§3.3) alone, calls no API, and writes nothing into the run or config
   unknown run or registration id, or a run directory that cannot be read. The last refuses
   registering, listing and removing for that run; the listing of all runs is printed first,
   and stderr names each such run.
-- No output or error holds a registered command, not even part of it, and an argument
-  error of `on-event` repeats no argument, also when an option or a command line was put
-  before the verb. Arguments are hidden only from a usage error that addresses `on-event`
-  or tries to give `start` its `--on-event`; every other one says what it refuses, also
-  where an argument is spelled like the verb or the option. The first word that is a command
-  of `ralphctl` says which one is addressed, whatever option stands before it:
-  `--remove status on-event` is a `status` of the run `on-event`. The command is visible in the
-  argument list of the registering `ralphctl` and in the shell's history, so a secret
-  belongs in a file that the command reads.
+- No output or error holds a registered command, not even part of it. One rule on the
+  arguments alone decides whether a usage error hides those it would quote. The first
+  argument that is a command of `ralphctl` is the command: `--remove status on-event` is a
+  `status`. For `on-event` they are hidden. For `start`, and when no argument is a command,
+  they are hidden if any argument begins with `--on-event` or an abbreviation of it that the
+  parser accepts, also as the value of another option. A usage error of every other command
+  says what it refuses. The exit code is `2` either way. **Stated limit:** `start` can hide
+  its arguments although no callback was meant, when another option's value begins with
+  `--on-event`; the other way round, a command line that names another command first is
+  treated as that command's.
+- The command is visible in the argument list of the registering `ralphctl` and in the
+  shell's history, so a secret belongs in a file that the command reads.
 - A callback works only while the client machine is on; what was not delivered before `rm`
   is lost. A call is a hint, not the source of truth: it may repeat, carries no text written
   by a model or a job, and can neither answer nor change a run. There is no webhook and no
