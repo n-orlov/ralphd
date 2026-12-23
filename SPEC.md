@@ -573,7 +573,9 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 The question is the strict liveness reading of §10.4 (four states, unknown among them),
 asked with the docker settings and environment of a registration, about the container id,
 or about `ralphd-<run>` when the id is not known. The death is written only if the launch is
-still the latest, has no ending and no `start` or `resume` holds the launch lock.
+still the latest, has no ending and no `start` or `resume` holds the launch lock. A look
+counts from docker's answer: a line written while docker was answering is growth for that
+look, not for the next one.
 
 - **Stated limit:** a first registration that races a `resume`, or comes before the first
   `budget_seeded` line of a container launched without `recordOffset`, can take the previous

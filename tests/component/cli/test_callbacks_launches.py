@@ -230,6 +230,32 @@ def test_a_record_that_grew_makes_it_the_first_time_again(case):
     assert case.look(watch, after=1)
 
 
+@pytest.mark.parametrize("grows_at", [0, 1, 2])
+def test_a_line_added_while_docker_answers_counts_as_growth_once(case, monkeypatch, grows_at):
+    """The look that sees the line is the first time again (if it was not the
+    first already), and the next one 60 s later finds the record at rest."""
+    looks = []
+
+    def ask(*_args):
+        if len(looks) == grows_at:
+            case.record()
+        return cli_main.CONTAINER_EXITED
+
+    monkeypatch.setattr(callbacks_launches, "ask_docker", ask)
+    watch = case.watch()
+    if grows_at == 2:  # a look too soon does not hide the line either
+        looks.append(case.look(watch))
+        looks.append(case.look(watch, after=30))
+    elif grows_at == 1:
+        looks.append(case.look(watch))
+    looks.append(case.look(watch, after=60))
+    assert not any(looks)
+    assert case.reasons() == []
+    assert not case.look(watch, after=59)
+    assert case.look(watch, after=1)
+    assert case.reasons() == ["container_died"]
+
+
 @pytest.mark.parametrize("answer", ["running", "unreachable"])
 def test_another_answer_in_between_makes_it_the_first_time_again(case, answer):
     watch = case.watch()

@@ -192,7 +192,8 @@ class DockerWatch:
     """The looks at docker that find the death of a run's latest launch.
 
     A death takes two looks, at least `gap` seconds apart, that both find the
-    container exited or absent, with no byte added to the record in between.
+    container exited or absent, with no byte added to the record between the two
+    answers. A look that finds the record grown is the first one again.
     The first look is remembered here only, so a new watch starts over."""
 
     def __init__(self, store: Store, *, gap: float = LOOK_GAP_S,
@@ -214,11 +215,11 @@ class DockerWatch:
         if launch is None:
             self._seen.pop(run.key, None)
             return False
-        directory = run_directory(run)
-        size_before = record_size(directory)
         asked = self._clock()
         answer = ask_docker(run, launch, env, self.limit)
-        size = record_size(directory)
+        # A look is noted as of its answer, size and time alike: a line written while
+        # docker was answering is growth for this look, and not again for the next.
+        size = record_size(run_directory(run))
         from . import main as cli
 
         if answer not in (cli.CONTAINER_EXITED, cli.CONTAINER_ABSENT):
@@ -226,7 +227,7 @@ class DockerWatch:
             return False
         seen = self._seen.get(run.key)
         if seen is None or seen[0] != launch["id"] or seen[2] != size:
-            self._seen[run.key] = (launch["id"], self._clock(), size_before)
+            self._seen[run.key] = (launch["id"], self._clock(), size)
             return False
         if asked - seen[1] < self.gap:
             return False
