@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
 import inspect
 import json
 import re
 import sys
 import tempfile
+import types
 from datetime import UTC, datetime
 from itertools import zip_longest
 from pathlib import Path
@@ -352,10 +352,12 @@ def test_a_changed_row_in_the_code_is_found(monkeypatch, tmp_path, old, new):
     assert old in source
     changed = tmp_path / "callbacks_reader_changed.py"
     changed.write_text(source.replace(old, new))
-    spec = importlib.util.spec_from_file_location(f"ralphd.cli.{changed.stem}", changed)
-    reader = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, reader)
-    spec.loader.exec_module(reader)
+    reader = types.ModuleType(f"ralphd.cli.{changed.stem}")
+    reader.__file__ = str(changed)
+    monkeypatch.setitem(sys.modules, reader.__name__, reader)
+    # under its path, coverage would list the module as a file of ralphd, and the
+    # combined report fails on a file that is gone by then
+    exec(compile(source.replace(old, new), "<changed reader>", "exec"), vars(reader))
     monkeypatch.setattr(sys.modules[__name__], "callbacks_reader", reader)
     assert wakeup_problems(DOC)
 
