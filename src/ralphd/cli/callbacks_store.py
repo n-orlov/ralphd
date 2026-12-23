@@ -25,8 +25,8 @@ command text.
 
 JSON files are replaced atomically and carry `"schema": 1`. One with a higher
 number is left alone: not used, not overwritten, not removed, and named in the
-log. Of such a registration only the run it names is read, when a run file is to
-be removed. Lock files are never replaced or removed.
+log. Of such a registration only the run id is read, when a run file is to be
+removed. Lock files are never replaced or removed.
 
 Nothing is created until something is written or locked, so a user with no
 callback has no directory. Nothing here is ever written into a run or config
@@ -54,8 +54,6 @@ ENV_DIR = "RALPHD_CALLBACKS_DIR"
 LOG_MAX_BYTES = 1024 * 1024
 _LOG_LINE_MAX_CHARS = 4096
 _REGISTRATION_ID = re.compile(r"cb-[0-9a-f]{8}")
-# what docker takes in the name of a run's container
-_RUN_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class StoreError(Exception):
@@ -252,19 +250,20 @@ class Store:
     def skipped_registration(self, run: Run) -> OSError | None:
         """For `run` with no registration that `registrations` gives: the error
         of a file it passes over, for a higher schema, its name or what is in it,
-        that is not known to be another run's."""
+        that does not name another run id. The state directory such a file
+        names is not looked at."""
         for path in self._registration_files(any_name=True):
+            self._read_json(path)  # logs what is wrong with it
             try:
                 record = _parse(path.read_bytes())
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                self._read_json(path)  # which logs it
                 return exc
-            if _may_be_of(record, run):
-                self._read_json(path)  # logs what is wrong with it
-                return OSError(errno.EPERM, "a registration of a newer ralphctl, "
-                               "or a damaged one, is left alone", str(path))
+            if _is_of_another(path, record, run):
+                continue
+            return OSError(errno.EPERM, "a registration of a newer ralphctl, "
+                           "or a damaged one, is left alone", str(path))
         return None
 
     def registration(self, registration_id: str) -> dict[str, Any] | None:
@@ -577,29 +576,16 @@ def _parse(data: bytes) -> Any:
         return None
 
 
-def _may_be_of(record: Any, run: Run) -> bool:
-    """Whether what a registration file holds can be a registration of `run`.
-    It is another run's only when it names one: an absolute state directory and
-    a possible run id, of which one is not `run`'s."""
-    if not isinstance(record, dict):
-        return True
-    state_dir, run_id = record.get("stateDir"), record.get("run")
-    if (not isinstance(state_dir, str) or not os.path.isabs(state_dir) or "\0" in state_dir
-            or not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
-            or run_id in (".", "..")):
-        return True
-    if run_id != run.run_id:
+def _is_of_another(path: Path, record: Any, run: Run) -> bool:
+    """Whether a registration file that is not a readable one of `run` is
+    another run's: it names another run id, or it is readable, and so tells runs
+    with one id apart by their state directory."""
+    run_id = record.get("run") if isinstance(record, dict) else None
+    if not isinstance(run_id, str) or not run_id:
         return False
-    if state_dir == run.state_dir:
-        return True
-    try:  # another spelling of the same directory
-        try:
-            resolved = os.path.realpath(state_dir, strict=True)
-        except FileNotFoundError:
-            resolved = os.path.realpath(state_dir)
-    except (OSError, ValueError):  # where it leads cannot be told
-        return True
-    return resolved == run.state_dir
+    return run_id != run.run_id or (
+        _schema(record) == SCHEMA and isinstance(record.get("stateDir"), str)
+        and _REGISTRATION_ID.fullmatch(path.stem) is not None)
 
 
 def _schema(record: Any) -> int | None:

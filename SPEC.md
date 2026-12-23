@@ -504,8 +504,8 @@ run id in two registries is two runs. An **inbox** is a command string, compared
 byte, across runs and registries. Both keys are SHA-256 digests. JSON files are replaced
 atomically, so a reader sees a whole file, and carry `"schema": 1`; a file with a higher
 number is neither used, overwritten nor removed, and is named in the log. Of a
-registration with a higher number only the run it names (`stateDir`, `run`) is read, to
-tell whether a run file is still needed. The locks are
+registration with a higher number only the run id (`run`) is read, to tell whether a run
+file is still needed. The locks are
 `flock`s, which the kernel frees when their holder dies, and a lock file is never replaced
 or removed. A `start` or `resume` takes a run's launch lock exclusively and grows its file
 by one byte; the callback process takes it shared. No command and no trace of a callback
@@ -684,11 +684,12 @@ then starts, for each inbox, the call that is due.
   left of. Bad record lines and a registration that cannot be read are counted in the log once.
 - A run with a registration has a run file. The run file is written before the first
   registration, and every removal takes the registrations first: the run file goes only once
-  none of the run is left, one of a higher schema included, and none may be the run's: a
-  registration file that cannot be read, and a damaged one or one of a higher schema that
-  names no run, keeps it. A file names a run only with an absolute state directory and a
-  possible run id (letters, digits, `_`, `.` and `-`), and the directory is compared by where
-  it leads. A file in `registrations/` with another name than an id's counts here too.
+  none of the run is left, one of a higher schema included. A registration file that cannot
+  be read or is skipped (a higher schema, damaged, or another name than an id's) is another
+  run's only if its `run` can be read, is not empty and differs from the run's id; else it
+  counts as the run's and keeps the run file. Its `stateDir` is not looked at. Stated limit:
+  such a file that names the same run id under another state directory, or no run id, keeps
+  the run file too, so a later `start` with that id can be refused until it is removed.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.

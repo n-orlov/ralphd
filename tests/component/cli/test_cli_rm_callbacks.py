@@ -1441,23 +1441,17 @@ SKIPPED = {
         {"schema": 2, "stateDir": record["stateDir"]}),
     "newer that names an empty run": lambda record: json.dumps(
         {**record, "schema": 3, "run": ""}),
-    "newer whose run is no run id": lambda record: json.dumps(
-        {**record, "schema": 2, "run": " "}),
-    "newer whose run is a path": lambda record: json.dumps(
-        {**record, "schema": 2, "run": "../runs/my-run"}),
-    "newer with an empty state directory": lambda record: json.dumps(
-        {**record, "schema": 2, "stateDir": ""}),
-    "newer with a relative state directory": lambda record: json.dumps(
-        {**record, "schema": 2, "stateDir": "state"}),
-    "newer with an impossible state directory": lambda record: json.dumps(
-        {**record, "schema": 2, "stateDir": "/state\0"}),
-    "newer that spells the state directory otherwise": lambda record: json.dumps(
-        {**record, "schema": 2, "stateDir": record["stateDir"] + "/."}),
+    "newer whose run is no text": lambda record: json.dumps(
+        {**record, "schema": 2, "run": 7}),
+    "newer that names the id under another state directory": lambda record: json.dumps(
+        {**record, "schema": 2, "stateDir": record["stateDir"] + "/elsewhere"}),
     "damaged": lambda record: "not json",
     "without a schema": lambda record: json.dumps({**record, "schema": None}),
     "of this schema that names no run": lambda record: json.dumps({"schema": 1}),
     "of this schema that names an empty run": lambda record: json.dumps(
         {"schema": 1, "stateDir": record["stateDir"], "run": ""}),
+    "of this schema that names only the id": lambda record: json.dumps(
+        {"schema": 1, "run": record["run"]}),
 }
 
 
@@ -1540,42 +1534,38 @@ def test_a_newer_registration_under_another_kind_of_name_keeps_the_run_file(desk
     assert callback_files(desk) == {}
 
 
-def test_a_newer_registration_through_a_link_to_the_state_directory_keeps_it(
-        desk, tmp_path):
-    (tmp_path / "link").symlink_to(desk.run().state_dir)
+def test_the_process_keeps_the_run_file_of_a_newer_registration(desk):
+    """The directory went without `rm`, so the process cleans up."""
     seed(desk)
     register(desk)
     register(desk, command="false")
-    path = rewrite(desk, lambda record: newer(
-        {**record, "stateDir": str(tmp_path / "link")}))
+    path = rewrite(desk, newer)
+    content = path.read_bytes()
+    shutil.rmtree(desk.rdir())
 
-    assert desk.cli("rm", "my-run", "--yes").returncode == 0
+    Scheduler(desk.store).look()
 
     assert kept(desk) == (0, True)
-    assert path.is_file()
+    assert path.read_bytes() == content
+    assert f"registrations/{path.name} has schema 2" in (
+        desk.store.root / "log").read_text()
+
+    path.unlink()
+    Scheduler(desk.store).look()
+    assert callback_files(desk) == {}
 
 
-def test_a_newer_registration_of_the_id_in_another_state_directory_keeps_no_run_file(
-        desk, tmp_path):
-    seed(desk)
-    register(desk)
-    register(desk, command="false")
-    path = rewrite(desk, lambda record: newer(
-        {**record, "stateDir": str(tmp_path / "elsewhere")}))
-
-    result = desk.cli("rm", "my-run", "--yes")
-
-    assert (result.returncode, result.stderr) == (0, "")
-    assert not desk.store.run_file_path(desk.run()).exists()
-    assert path.is_file()
-
-
-def test_a_newer_registration_of_another_run_keeps_no_run_file(desk):
+@pytest.mark.parametrize("change", [
+    newer,
+    lambda record: json.dumps({"schema": 2, "run": record["run"]}),
+    lambda record: json.dumps({**record, "schema": None}),
+], ids=["newer", "newer that names only the id", "without a schema"])
+def test_a_skipped_registration_of_another_run_keeps_no_run_file(desk, change):
     seed(desk)
     seed(desk, "other-run")
     register(desk)
     register(desk, "other-run")
-    path = rewrite(desk, newer, desk.run("other-run"))
+    path = rewrite(desk, change, desk.run("other-run"))
     content = path.read_bytes()
 
     result = desk.cli("rm", "my-run", "--yes")
