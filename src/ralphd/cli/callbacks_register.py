@@ -13,16 +13,30 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 from .callbacks_caller import call_environment
-from .callbacks_launches import ensure_run_file
-from .callbacks_reader import Position, check_readable, open_park, read_run, run_gone
+from .callbacks_launches import (
+    Added,
+    add_launch,
+    ensure_run_file,
+    set_container,
+    take_back,
+)
+from .callbacks_reader import (
+    Position,
+    Wakeup,
+    check_readable,
+    open_park,
+    read_run,
+    run_gone,
+)
+from .callbacks_process import ProcessState, process_state
 from .callbacks_schedule import read_registration, standing
-from .callbacks_store import Registry, Run, Store, StoreError
+from .callbacks_store import FileLock, Registry, Run, Store, StoreError
 
 COMMAND_MAX_BYTES = 8 * 1024
 
@@ -50,23 +64,150 @@ def register(store: Store, run: Run, command: str,
             now = datetime.now(UTC)
             end = read_run(run, Position(), now=now).position
             park = open_park(run, end.offset, now=now)
-            registration_id = _new_id(store)
-            reg.write_registration({
-                "id": registration_id, "command": command,
-                "stateDir": run.state_dir, "run": run.run_id,
-                "createdAt": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                "env": call_environment(environ),
-                # every ending but the latest launch's counts as covered
-                "start": replace(end, endings=max(0, len(launches) - 1)).to_json(),
-                "park": None if park is None else
-                        {"id": park.id, "time": park.time, "reason": park.reason},
-            })
+            # every ending but the latest launch's counts as covered
+            registration_id = _write(
+                store, reg, run, command, environ, now=now,
+                start=replace(end, endings=max(0, len(launches) - 1)), park=park)
         except (OSError, StoreError):
             if not existing:  # no run file without a registration
                 with contextlib.suppress(OSError, StoreError):
                     reg.remove_run(run)
             raise
     return registration_id, True
+
+
+def _write(store: Store, reg: Registry, run: Run, command: str,
+           environ: Mapping[str, str], *, now: datetime, start: Position,
+           park: Wakeup | None) -> str:
+    """Store one new registration and give its id."""
+    registration_id = _new_id(store)
+    reg.write_registration({
+        "id": registration_id, "command": command,
+        "stateDir": run.state_dir, "run": run.run_id,
+        "createdAt": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "env": call_environment(environ),
+        "start": start.to_json(),
+        "park": None if park is None else
+                {"id": park.id, "time": park.time, "reason": park.reason},
+    })
+    return registration_id
+
+
+class Launches:
+    """A run whose container `start` or `resume` is about to replace.
+
+    For a run with a registration its launch lock is held from `register` or
+    `lock_if_registered` until `release`, so the process looks for no ending of
+    it meanwhile, and the new launch is in the run file before its `docker run`.
+    For a run without one every method does nothing.
+
+    `resume` changes no exit code for a callbacks directory that cannot be
+    used: `warn` is told and it goes on."""
+
+    def __init__(self, store: Store, run: Run, warn: Callable[[str], None]) -> None:
+        self.store = store
+        self.run = run
+        self._warn = warn
+        self._lock: FileLock | None = None
+        self._added: Added | None = None
+
+    def __enter__(self) -> Launches:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+    def release(self) -> None:
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.release()
+
+    def register(self, commands: Sequence[str], environ: Mapping[str, str],
+                 offset: int) -> list[str]:
+        """`start`: the first launch of a new run, which begins at `offset`,
+        and a registration for each command at the beginning of the record.
+        Gives their ids. What cannot be stored whole is removed, and raised."""
+        self._lock = self.store.launch_lock(self.run)
+        try:
+            with self.store.registry() as reg:
+                # left from a deleted run of the same id
+                self._forget(reg)
+                self._added = add_launch(self.store, reg, self.run, offset)
+                return [_write(self.store, reg, self.run, command, environ,
+                               now=datetime.now(UTC), start=Position(), park=None)
+                        for command in dict.fromkeys(commands)]
+        except (OSError, StoreError):
+            self.remove()
+            raise
+
+    def remove(self) -> None:
+        """`start`: the run goes, so its registrations and run file do."""
+        try:
+            with self.store.registry() as reg:
+                self._forget(reg)
+        except (OSError, StoreError) as exc:
+            self._cannot("removed", exc)
+        self.release()
+
+    def _forget(self, reg: Registry) -> None:
+        reg.remove_run(self.run)  # first: listing can fail where this does not
+        for registration in self.store.registrations(self.run):
+            reg.remove_registration(registration["id"])
+
+    def lock_if_registered(self) -> None:
+        """`resume`: wait for the launch lock if the run has a registration."""
+        try:
+            if self.store.registrations(self.run):
+                self._lock = self.store.launch_lock(self.run)
+        except (OSError, StoreError) as exc:
+            self._cannot("updated", exc)
+
+    def add(self, offset: int) -> None:
+        """`resume`, just before `docker run`: the new launch, which makes idle
+        registrations live again, and the previous one's ending if it is due."""
+        if self._lock is None:
+            return
+        try:
+            with self.store.registry() as reg:
+                if self.store.registrations(self.run):  # not all removed meanwhile
+                    self._added = add_launch(self.store, reg, self.run, offset)
+        except (OSError, StoreError) as exc:
+            self._cannot("updated", exc)
+
+    def container(self, container: str) -> None:
+        """The id of the new launch's container, once `docker run` gave it."""
+        if self._added is None:
+            return
+        try:
+            with self.store.registry() as reg:
+                set_container(self.store, reg, self.run, self._added, container)
+        except (OSError, StoreError) as exc:
+            self._cannot("updated", exc)
+
+    def take_back(self) -> None:
+        """`resume`, after a failed `docker run`: undo `add`, give up the lock
+        and see that the process runs, which finds what the previous launch's
+        ending was. It says nothing of the process: the failure is the news."""
+        if self._added is None:
+            return
+        try:
+            with self.store.registry() as reg:
+                take_back(self.store, reg, self.run, self._added)
+        except (OSError, StoreError) as exc:
+            self._cannot("updated", exc)
+        self.release()
+        self.ensure_process()
+
+    def ensure_process(self) -> ProcessState | None:
+        """After the new launch is stored, or taken back: start the process if
+        it is needed and not there. None for a run without a launch added."""
+        if self._added is None:
+            return None
+        return process_state(self.store, live=True, found=None)
+
+    def _cannot(self, what: str, exc: Exception) -> None:
+        self._warn(f"the callbacks of this run cannot be {what}: "
+                   f"{getattr(exc, 'strerror', None) or exc}")
 
 
 def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:

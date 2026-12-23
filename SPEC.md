@@ -851,7 +851,7 @@ out of scope (#319 item 2).
 | `src/ralphd/cli/image.py` | The job image, declaratively and docker-free: which files are inputs (`IMAGE_INPUTS`), how they hash to a tag, the packaged-inputs fallback for an install with no checkout (`PACKAGED_FILES`), and the text of the generated derived recipe (§3.2). Runs no builds — `cli/main.py` does that. |
 | `src/ralphd/cli/patch.py` | Reading a reflect phase's `suggestions.diff` (§16): parse a unified diff, select a subset of its files up front (`select_patches`, §17 entry 2), plan it against a target tree (which paths it would touch, the new content, one structured rejection per hunk that does not fit — naming the file and the `@@` header), and write only under a separate `apply_plan()` call, all-or-nothing. No `git`/`patch` subprocess, no fuzzy matching, no renames: a diff this cannot apply is refused, never guessed at. Prints nothing and reads no run directory — `cli/main.py` owns the verb. |
 | `src/ralphd/cli/versions.py` | The one dotted-version helper (`parse_version`, `compare_versions`; a malformed version parses to `None` and compares as unknown). Pure and stdlib-only; `cli/ui_server.py` uses it for the run payload's `undeferAvailable` and the missing-undefer-route message (§11.3), and the `claude-code` and `codex` wrappers' version gates compare the CLI version to their minimum with `compare_versions` (each only extracts the dotted version from its CLI's output). |
-| `src/ralphd/cli/callbacks_register.py` | Registering a command for a run, listing and removing (§10.4): where a registration of an existing run starts, the open park it stores, the id that a repeat keeps and the removal of the run file with the last registration. |
+| `src/ralphd/cli/callbacks_register.py` | Registering a command for a run, listing and removing (§10.4): where a registration of an existing run starts, the open park it stores, the id that a repeat keeps and the removal of the run file with the last registration. Also what `start` and `resume` do while they replace a run's container (§10.2): the launch lock, a new run's registration, the new launch and taking it back. |
 | `src/ralphd/cli/callbacks_reader.py` | Reading a run's record for callbacks (§3.3): the table of wake-ups, positions and launch endings, event ids and the checks on what is handed out. |
 | `src/ralphd/cli/callbacks_launches.py` | A run's launches and the one ending of each (§3.3): the launch list of a run file, adding a launch and taking it back, and the two looks at docker that find a dead container. |
 | `src/ralphd/cli/callbacks_caller.py` | One call of one inbox (§3.3): the caller process, the command's script, environment, time limit and process group, and the attempt, positions or failure it saves under the inbox lock. |
@@ -7597,6 +7597,7 @@ returns immediately.
 | `--model-strategy` (retired) | n/a | same shape as `--fast-model` above -- accepted-but-hidden, refused with exit `2` naming the replacement |
 | `--thinking LEVEL` | unset | `pi` thinking level |
 | `--price-strategy S` | `none` | derive a cost for routes the provider does not price (or prices with an implausible zero): `aws` uses the built-in Bedrock rate table (§8.6) |
+| `--on-event CMD` | none | registers `CMD` as a run callback of the new run (repeatable; below) |
 | `--notifier-url URL` | unset | endpoint the notify hat tool POSTs operator updates to (PRD requirement B.2, #197); written to `job.yaml` as `notifier_url` (§10.2 precedence: `RALPHD_NOTIFIER_URL` beats it; without the flag a `--template`'s own `notifier_url:` key (§6.7) or a hand-set key in the run's own `job.yaml` still reaches it; unset means unconfigured) |
 | `--review-clone-protocol PATH` | unset | workspace-relative executable the `review` and `verdict_gate` hats run inside their disposable clone to prove the clone is measuring itself, in place of the prompts' Python `pip install -e .` / `__file__` recipe (#208); written to `job.yaml` as `review_clone_protocol` (so `resume` replays it), and reachable without the flag via a `--template`'s own key (§6.7) or a hand-set key in the run's own `job.yaml`. Rendered to every hat as the `## Disposable-clone protocol (operator-authorized)` block; the engine neither runs nor validates it. Unset leaves the prompts' Python recipe in force, which a product with no `pyproject.toml` cannot satisfy |
 | `--llm PROFILE` | `host` | `host`, `none`, or a name under `<registry>/llm-profiles/` |
@@ -7718,6 +7719,41 @@ means something else, and only a run dir that recorded neither falls back to the
 default reference. Every step down from the recorded image is a warning on
 stderr naming what could not be reproduced; none of them refuses the resume
 (§3.2).
+
+**Run callbacks at launch** (`cli/callbacks_register.py`). `start --on-event CMD`
+(repeatable) puts a registration for each distinct command, and the run's first
+launch, on disk before `docker run`; the registration starts at the beginning of the
+record, so no event is missed, even when the run ends before `start` returns. `start
+--json` then adds `"callbacks": ["cb-…"]`, and without the option its output has no
+such field. An empty command or one longer than 8 KiB exits `2` before anything is
+created. A registration that cannot be stored exits `1` before `docker run`, after
+removing what `start` had created. A failed `docker run` removes the registrations
+and the run file with the run's directories. A callback process that cannot be
+started changes no exit code. While `--on-event` is given, no usage error of `start`
+repeats an argument, which can be part of an unquoted command.
+
+**The launch lock.** While `start` or `resume` replaces the container of a run that
+has registrations, it holds a `flock` for that run in the callbacks directory: from
+before `resume` checks whether the container is running, across the port retries of
+`docker run`, until the new container's id is in the run file, and never while it
+follows the run (`--no-detach`). A second `resume` waits for the lock and checks
+after it has it. While the lock is held, the process looks for no ending of that
+run. If the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a
+run that was registered and never got a container is reported as `container_died`.
+
+`resume` changes the run file just before `docker run`, in one write: the new
+launch, which makes idle registrations live again, and the previous launch's ending
+where one is due. A failed `docker run` takes back what it wrote; an ending that was
+there before stays. A `resume` that stops earlier has changed nothing in the run
+file. It then makes sure that the process runs. A callbacks directory it cannot use
+is named on stderr and changes no exit code. `doctor --fix` resumes through the same
+code. For a run without a registration, `resume` writes `recordOffset` (§3.3) and
+does nothing else of this.
+
+- **Stated limits:** register after `resume` has returned, since a first
+  registration that races one can take the previous launch's ending for the current
+  one. A resume by an older `ralphctl`, or from another user's account, adds no
+  launch: its wake-ups and its ending may not be delivered.
 
 **A resumed run always appends an explicit `running` state event.** The engine
 emits it unconditionally at startup (`src/ralphd/engine/loop.py`, carrying

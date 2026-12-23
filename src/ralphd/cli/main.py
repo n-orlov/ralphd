@@ -2595,6 +2595,22 @@ def _cap_source_suffix(entry) -> str:
     return f" ({source})" if source else ""
 
 
+def _launches(run_id: str):
+    """The run callbacks' side of a `start` or `resume` of `run_id`: nothing for
+    a run without a registration (`callbacks_register.Launches`)."""
+    from . import callbacks_register
+
+    return callbacks_register.Launches(
+        callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id),
+        lambda message: print(f"ralphctl: {message}", file=sys.stderr))
+
+
+def _say_callbacks_down(state) -> None:
+    """A process that cannot be started is told and changes no exit code."""
+    if state is not None:
+        _say_down(state)
+
+
 def cmd_start(args):
     _apply_template(args)
     # Task 006 (#60 pillar 4 cleanup): `--fast-model`/`--model-strategy` are
@@ -2613,6 +2629,13 @@ def cmd_start(args):
                 "-- an unnamed hat falls back to `model`.")
     if args.prd is None:
         die(2, "--prd is required (or use --template with a prd.md skeleton)")
+    # Run callbacks (PRD C.1): refused here, before anything is created.
+    on_event = getattr(args, "on_event", None) or []
+    for command in on_event:
+        from . import callbacks_register
+        problem = callbacks_register.command_problem(command)
+        if problem:
+            die(2, f"--on-event: {problem}")
     # Named LLM profile (docs/llm-profiles.md): resolved once, here (before any
     # run directory exists, so the spend-cap refusal below can name each hat's
     # model and still leave nothing behind), before
@@ -3056,13 +3079,29 @@ def cmd_start(args):
            "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
     record_offset = callbacks_reader.record_size(rdir)
-    res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
-                                      args.api_bind, bool(args.port))
-    if res.returncode != 0:
-        shutil.rmtree(rdir, ignore_errors=True)
-        shutil.rmtree(cdir, ignore_errors=True)
-        die(1, f"docker run failed: {res.stderr.strip()}")
-    container = res.stdout.strip()
+    launches = _launches(run_id)
+    callbacks: list[str] = []
+    if on_event:
+        # On disk before the container exists (PRD C.2), so that no event of
+        # a run that ends at once is missed.
+        try:
+            callbacks = launches.register(on_event, os.environ, record_offset)
+        except (OSError, callbacks_store.StoreError) as exc:
+            for created in (rdir, cdir, ccdir):
+                shutil.rmtree(created, ignore_errors=True)
+            die(1, "the callback cannot be stored: "
+                   f"{getattr(exc, 'strerror', None) or exc}")
+    with launches:
+        res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
+                                          args.api_bind, bool(args.port))
+        if res.returncode != 0:
+            if callbacks:
+                launches.remove()
+            shutil.rmtree(rdir, ignore_errors=True)
+            shutil.rmtree(cdir, ignore_errors=True)
+            die(1, f"docker run failed: {res.stderr.strip()}")
+        container = res.stdout.strip()
+        launches.container(container)
     meta = {"runId": run_id, "container": container, "port": port,
             "apiUrl": f"http://{args.api_bind}:{port}",
             "image": args.image,
@@ -3080,7 +3119,9 @@ def cmd_start(args):
     # not part of what the command prints
     (rdir / "host.json").write_text(
         json.dumps({**meta, "recordOffset": record_offset}, indent=2))
-    out(args, {**meta, "authenticated": bool(token)},
+    _say_callbacks_down(launches.ensure_process())
+    out(args, {**meta, "authenticated": bool(token),
+               **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
         # fatal=False: if the container/API dies right at job completion
@@ -4015,6 +4056,22 @@ def cmd_resume(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
+    # Run callbacks (PRD C.2): for a run that has some, its launch lock is held
+    # from before the running check until the new container's id is stored --
+    # a second `resume` waits here and checks after it has it -- and never
+    # while the run is followed.
+    with _launches(run_id) as launches:
+        launches.lock_if_registered()
+        container = _resume_container(args, launches)
+    if not args.detach:
+        _follow_to_the_end(args, run_id)
+        sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _resume_container(args, launches) -> str:
+    """`cmd_resume` from the running check to its output: the new container's id."""
+    run_id = args.run_id
+    rdir = run_root(run_id)
     cdir = config_root(run_id)
     name = job_container_name(run_id)
 
@@ -4189,10 +4246,14 @@ def cmd_resume(args):
     # read before the engine starts and writes: where this launch's part of
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
+    launches.add(record_offset)
     res, port = docker_run_publishing(cmd, name, port, args.api_bind,
                                       bool(args.port))
     if res.returncode != 0:
+        launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    launches.container(res.stdout.strip())
+    launches.release()
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
     # or a legacy run's absence of one -- exactly as it was.
@@ -4213,11 +4274,10 @@ def cmd_resume(args):
     # not part of what the command prints
     (rdir / "host.json").write_text(
         json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
-    if not args.detach:
-        _follow_to_the_end(args, run_id)
-        sys.exit(_no_detach_exit_code(run_id, rdir, container))
+    return container
 
 
 # ---------------------------------------------------------------- observation
@@ -10311,6 +10371,19 @@ _UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
                       "part of a command (quote the whole command as one argument)")
 
 
+def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser) -> None:
+    """Some of argparse's messages quote the argument they refuse, which beside
+    `--on-event` can be part of an unquoted command."""
+    refuse = parser.error
+
+    def error(message):
+        given = (a.split("=", 1)[0] for a in sys.argv[1:])
+        hide = any(len(a) >= 4 and "--on-event".startswith(a) for a in given)
+        refuse(_UNSHOWN_ARGUMENTS if hide else message)
+
+    parser.error = error
+
+
 def _place_leftover_positional(command: str, leftovers: list[str],
                                namespace: argparse.Namespace,
                                positional_fields: tuple[tuple[str, object, tuple[str, ...] | None], ...]) -> None:
@@ -10746,8 +10819,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "reach host-only/VPN/tailnet services; the API then "
                         "binds --api-bind directly instead of -p publishing)")
     s.add_argument("--api-token", help="token value, or 'auto'")
+    s.add_argument("--on-event", action="append", metavar="CMD",
+                   help="run CMD on this machine when the run needs attention "
+                        "or ends (repeatable; see `ralphctl on-event`). It "
+                        "shows in this argument list and the shell's history, "
+                        "so keep a secret in a file that CMD reads")
     s.add_argument("--no-detach", dest="detach", action="store_false")
     s.set_defaults(func=cmd_start, detach=True)
+    _hide_arguments_beside_on_event(s)
 
     s = sub.add_parser("runs", help="list runs (newest first)")
     s.add_argument("--state")
@@ -11349,6 +11428,8 @@ def main() -> None:
         # command gets argparse's own generic error, unchanged.
         fields = _LEFTOVER_POSITIONAL_FIELDS.get(args.command)
         if fields is None:
+            if args.command == "start" and args.on_event:
+                die(2, f"start: {_UNSHOWN_ARGUMENTS}")
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
     _start_callbacks_process(args)

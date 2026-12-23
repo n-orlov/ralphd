@@ -123,6 +123,7 @@ ralphctl start --prd <file|-> [options]
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
 | `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
+| `--on-event <cmd>` | none | register `CMD` as a [run callback](#run-callbacks-what-wakes-one-and-what-it-receives) of the new run; repeatable. The registration is stored before `docker run` and starts at the beginning of the record, so no event is missed, even when the run ends before `start` returns. With `--json`, `start` then also prints `"callbacks": ["cb-…"]`, one id per distinct command. The command is visible in the argument list of this `ralphctl` process and in the shell's history, so keep a secret in a file that the command reads; while `--on-event` is given, a usage error of `start` does not repeat its arguments. An empty command or one longer than 8 KiB exits `2` before anything is created; a registration that cannot be stored exits `1` before `docker run`, after removing what `start` had created; a failed `docker run` removes the registration with the run's directories; a callback process that cannot be started changes no exit code and stderr says why. See [`ralphctl on-event`](#ralphctl-on-event-run-id---exec-cmd----remove-id) |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
 set the job needs as a `<name>.env` file (`KEY=value` lines) in one directory:
@@ -2973,6 +2974,7 @@ what is registered, and remove it. What wakes it and what it reads on stdin is u
 
 | form | effect |
 |---|---|
+| [`ralphctl start … --on-event CMD`](#ralphctl-start) | registers `CMD` for the new run, from the beginning of its record |
 | `ralphctl on-event <run-id> --exec CMD` | registers `CMD` for an existing run |
 | `ralphctl on-event [<run-id>]` | lists the registrations, of all state directories or of one run |
 | `ralphctl on-event <run-id> --remove [ID]` | removes one registration of the run, or all of them |
@@ -3822,6 +3824,27 @@ startup. A bare `--forward-env`/`--llm-env`/`--env` from the *original*
 `start` is replayed too, from `env-wiring.json` (the bullet above) — and it
 has to be, since `resume` has no such flags of its own to pass those values
 again with.
+
+**A run with callbacks.** While `resume` replaces the container of a run that
+has a registration, it holds that run's **launch lock**, a `flock` in the
+callbacks directory: from before it checks whether the container is running,
+across the port retries of `docker run`, until the new container's id is stored,
+and never while it follows the run (`--no-detach`). A second `resume` waits for
+the lock and checks after it has it. While the lock is held, the
+[callback process](#the-callback-process) looks for no ending of the run. Just
+before `docker run`, in one write, `resume` adds the new launch, which makes idle
+registrations live again, and notes the previous launch's ending when the record
+holds none; a failed `docker run` takes both back, and an ending that was there
+before stays. A `resume` that stops earlier has written nothing for the callbacks.
+It then makes sure that the callback process runs. A `resume` that cannot update
+the callbacks says so on stderr and keeps its exit code. `doctor --fix` resumes
+the same way. If `resume` dies, the kernel releases the lock and docker is asked
+about the new container, so a run that never got one is reported as
+`container_died`. Limits: a first `on-event <run> --exec` that races a `resume`
+can take the previous launch's ending for the current one, so **register after
+`resume` has returned**; a resume by an older `ralphctl`, or from another user's
+account, adds no launch, so its wake-ups and ending may not be delivered. For a
+run without a registration, `resume` does nothing of this.
 
 Exit codes: `3` unknown run, `5` the run's container is still alive (a live
 engine already holds the run dir's flock; `abort`/`stop` it first), `2` a
