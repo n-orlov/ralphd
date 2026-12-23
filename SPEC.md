@@ -7818,13 +7818,10 @@ since, the callbacks directory could not be looked at when the id was used again
 no first line of the old record had been noted for it. In every other case the new
 record's first line shows that the run is another one (§3.3), and the old registration
 is removed; until the new record has that line, nothing is called for it. The worst case
-is one unwanted callback for the new run; the run itself is never touched. A callback
-here is a registration, not a single call: nothing tells the one that was left from one
-of the new run, so it stays with that run, and its command can be called for each of the
-run's wake-ups until it is removed (`on-event --remove`, `rm`). A deleted run that left
-several registrations leaves the new run as many. A first line is noted in a registration
-made when the record had one, else with the first successful call; the callback process
-also remembers the one it read, as long as it runs.
+is that what was left stays registered for the new run and is called for its wake-ups
+until it is removed (`on-event --remove`, `rm`); the run itself is never touched. A first
+line is noted in a registration made when the record had one, else with the first
+successful call; the callback process also remembers the one it read, as long as it runs.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from
