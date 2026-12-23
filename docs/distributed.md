@@ -90,7 +90,17 @@ the reason `unsupported_version`, before judging any other field, and the worker
 The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
 `reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
 type sent by the wrong side as `wrong_sender`. A refusal of a connection's first message is the close
-reason of the websocket; after the welcome, a refused frame ends the link.
+reason of the websocket.
+
+After the welcome two things are called a refusal, and only the first ends the link:
+
+- **A protocol error.** A frame of the link that is binary, or that the codec, its schema or the rules
+  above refuse, is not applied or acknowledged, and its receiver ends the link. Two kinds are dropped
+  instead and the link goes on: a superseded link's frame, and, at the controller while the stop stands,
+  a frame whose link id and attempt can be read ("Frame classification").
+- **The disposition `refused`.** A numbered frame that decodes, but that the controller disposes under a
+  hold or the stop or that raises either, is acknowledged `refused` in a `link_ack`. The link goes on, and
+  the frames behind it are judged in their turn, so another run's still commit ("Links").
 
 ### The transport
 
@@ -1125,9 +1135,10 @@ its verdict, a hold, the stop and the link) and its hand-off to that queue happe
 with no commit between (`send_revalidates`). The receiver (`ralphd.dist.protocol.ordering`) applies only
 the next number, *h*+1. It keeps a higher one until the gap fills and answers it with a `nack` naming the
 first missing number. A number that arrives again must be byte for byte what arrived first, else the link
-ends (`link_order`); a repeat of an applied one is acknowledged again. Each applied frame is answered by
-a `link_ack` with its disposition, `applied` or `refused`. A refused frame, of a held run or under the
-stop, advances the order like any other (`dispose_refused_frames`), so it never blocks another run's.
+ends (`link_order`); a repeat of one already disposed is acknowledged again. Each frame taken in its turn
+is answered by a `link_ack` with its disposition, `applied` or `refused`. A frame disposed `refused`, of a
+held run or under the stop, does not end the link and advances the order like any other
+(`dispose_refused_frames`), so it never blocks another run's.
 
 **Retransmission.** A sender keeps each numbered frame until its `link_ack` and sends it again, byte for
 byte the same, on the same link each retransmit interval: the worker's is `retransmit_interval`, the
@@ -1456,7 +1467,8 @@ A refused start serves nothing. A refused request changes no state.
 
 ### Wire refusals
 
-Nothing of a refused message is applied.
+Nothing of a refused message is applied. After the welcome each refused frame here ends the link, as a
+protocol error ("Versioning and reserved types"); a numbered frame disposed `refused` does not.
 
 | Situation | Refusal |
 |---|---|
