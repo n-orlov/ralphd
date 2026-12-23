@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import types
 from pathlib import Path
 
 import pytest
@@ -229,3 +230,42 @@ def test_one_look_of_the_process_removes_what_a_failed_removal_left(
     Scheduler(store).look()
 
     assert kept(store, run) == (0, False)
+
+
+def test_the_process_stays_until_what_a_delete_left_is_gone(
+        make_hub, store, started, monkeypatch, capsys):
+    """A run file that no registration leads to, which neither the hub nor the
+    first look of the process can remove."""
+    hub = make_hub()
+    hub.seed("hub-orphan", state="succeeded")
+    run = Run.at(hub.registry, "hub-orphan")
+    with store.registry() as reg:
+        reg.write_run(run, {"launches": []})
+    path = store._run_path(run, "json")
+    unlink = os.unlink
+    tried = []
+
+    def twice_not(removed, *args, **kwargs):
+        if str(removed) == str(path):
+            tried.append(path)
+            if len(tried) <= 2:
+                raise OSError(5, "Input/output error", str(path))
+        unlink(removed, *args, **kwargs)
+
+    monkeypatch.setattr(callbacks_store.os, "unlink", twice_not)
+    capsys.readouterr()
+
+    code, body = hub.delete("hub-orphan")
+
+    assert code == 200, body
+    said_left(capsys.readouterr().err, "hub-orphan", path)
+    assert len(started) == 1 and len(tried) == 1
+
+    with store.try_lock_process() as lock:
+        assert callbacks_process.serve(
+            store, lock, Scheduler(store),
+            types.SimpleNamespace(follow=lambda registrations, idle: None),
+            poll=0) == 0
+
+    assert len(tried) == 3
+    assert not path.exists()

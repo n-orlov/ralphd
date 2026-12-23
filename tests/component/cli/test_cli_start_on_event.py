@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_process
+from ralphd.cli import callbacks_process, callbacks_store
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_caller import make_call
 from ralphd.cli.callbacks_launches import DockerWatch
@@ -345,6 +345,31 @@ def test_a_registration_that_cannot_be_stored_stops_the_start(desk, broken):
     assert not (desk.registry / "control" / "my-run").exists()
     if broken == "registrations":
         assert not list(desk.store.root.glob("runs/*.json"))
+
+
+def test_what_a_failed_start_cannot_take_out_is_left_to_the_process(
+        desk, monkeypatch):
+    desk.hook("on-run", "echo no-such-image >&2; exit 125")
+    unlink = os.unlink
+
+    def stays(path, *args, **kwargs):
+        if (str(path).startswith(str(desk.store.root)) and str(path).endswith(".json")
+                and os.path.exists(path)):
+            raise OSError(5, "Input/output error", str(path))
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(callbacks_store.os, "unlink", stays)
+        result = desk.start(f"true {SECRET}")
+
+    assert result.returncode == 1 and "no-such-image" in result.stderr
+    assert "the callback process removes what is left" in result.stderr
+    assert len(desk.ensured) == 1 and not desk.rdir().exists()
+
+    Scheduler(desk.store).look()
+
+    assert desk.registrations() == []
+    assert desk.store.run_file(desk.run()) is None
 
 
 # -- a CLI that dies ----------------------------------------------------------

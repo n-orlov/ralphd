@@ -259,7 +259,7 @@ terminals see the same truth.
 | `ralphd-engine` | container, PID 1 | the job | `amain()`: takes the run-dir lock, checks `schemaVersion`, places creds and skills, builds the redaction set, copies the PRD if needed, then runs `LoopSupervisor.run_job()` and `uvicorn` as two asyncio tasks in one event loop. |
 | `pi` | container, child of the engine | one iteration | the coding agent. Fresh process per iteration; NDJSON on stdout is scrubbed and appended to `iterations/NNNN/output.jsonl`. Killed by process group on every exit path — never orphaned. |
 | `ralphctl ui` | host, foreground | until Ctrl-C | the hub: `/api/...` JSON over the registry, proxying each run's live API and degrading to the run dir; the static bundle on every other path, with unmatched paths falling back to `index.html`. |
-| the callback process (`python -m ralphd.cli.callbacks_process`) | host, detached | while a callback registration is live | one per user: reads the records of the runs that have a callback, asks docker about them and starts the calls (§3.3). `ralphctl` starts it on demand. |
+| the callback process (`python -m ralphd.cli.callbacks_process`) | host, detached | while a callback registration is live or a deleted run's callback file is left | one per user: reads the records of the runs that have a callback, asks docker about them and starts the calls (§3.3). `ralphctl` starts it on demand. |
 | sibling containers | host docker daemon | as the job decides | toolchains the thin image lacks (§3.4). Siblings of the job container, not children — the daemon knows no parentage between them. |
 
 `ralphd-engine` is configured entirely by `RALPHD_*` environment variables and the
@@ -687,14 +687,19 @@ registration of the user, in all state directories.
   call gets, plus `RALPHD_CALLBACKS_DIR`, made absolute, when it is set. The look changes
   neither the command's output nor its exit code, and with nothing registered it is one
   directory check. `on-event` looks again after it registers, since the process may have
-  ended in between.
+  ended in between. A command that could not remove a deleted run's callback files starts it
+  whatever is registered.
 - It looks at the records every 2 s (the pass above) and asks docker about each run that
   has a registration which is not idle, **in a thread of that run's own**, with the settings
   of its newest registration: at once, then 60 s after the previous look returned. A slow
   docker so delays no call.
-- **It exits when no registration is live.** It makes sure of that, and gives up its lock,
-  while it holds the registry lock, so nothing is registered in between. **SIGTERM** ends it
-  at once. A call under way is not touched: its caller has a session of its own.
+- **It exits when no registration is live** and nothing of a deleted run is left. A file that
+  could not be removed is tried again at every look, holds no other run's back and is logged
+  once; a registration or run file that cannot be read counts as one to come back to. It makes
+  sure of that, and gives up its lock, while it holds the registry lock, so nothing is
+  registered in between. **SIGTERM** ends it at once. A call under way is not touched: its
+  caller has a session of its own. A deleted run's file that was still left then goes once the
+  process runs again.
 - **Upgrades.** When the file this module was loaded from is replaced, the process checks
   that the new code can be imported and runs its own command line again (`exec`), with the
   lock held throughout, so that no command starts a second process meanwhile. When that
@@ -7590,7 +7595,9 @@ then, still under that lock, looks for the run directory: without it, it removes
 stored and exits `3`. So in either order of a delete and a first registration nothing is left.
 When the files cannot be removed, the run is deleted all the same: `rm` exits `0`, the hub
 answers as for any deletion, stderr (the hub's log) names the file in the way and the reason,
-and the callback process, started if it is not running, removes them at a later look.
+and the callback process, started if it is not running, removes them at a later look and does
+not end before (§3.3). A refused registration that cannot take out what it stored, and a
+failed `start --on-event`, report it and leave it to the process in the same way.
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare

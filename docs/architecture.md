@@ -2026,16 +2026,17 @@ with it: `remove_run_state`, the one removal sequence of `rm` and the hub's dele
 removes them once the run directory is gone (`callbacks_register.forget_deleted`). The
 deletion is one-way: no lock of the callbacks is held while the directory goes, and nothing is
 put back. A first registration that races it is caught by `register`, which looks for the run
-directory after storing, under the registry lock. What cannot be removed is told on stderr and
-left to the callback process. The
+directory after storing, under the registry lock. What either cannot remove is told on stderr
+and left to the callback process, which is started for it and stays until it is gone. The
 layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock
 `process.lock`, detached from the command that started it, and it lives only while a
-registration is live: it reads the records, asks docker in a thread per run and starts one
-short-lived caller process per call. It runs no job and recovers none. SPEC.md 3.1 and 3.3
-describe how it starts, ends and replaces itself after an upgrade.
+registration is live or a deleted run's file is still to be removed: it reads the records,
+asks docker in a thread per run and starts one short-lived caller process per call. It runs
+no job and recovers none. SPEC.md 3.1 and 3.3 describe how it starts, ends and replaces
+itself after an upgrade.
 
 ## 4. Container engine
 

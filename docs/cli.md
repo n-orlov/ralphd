@@ -2933,8 +2933,9 @@ afterwards, for example because the callbacks directory cannot be used, the run 
 the same: `rm` exits `0` and the hub's delete answers as for any deletion. The file in the way
 and the reason are said on stderr, the hub's log for the hub, and
 [the callback process](#the-callback-process), started if it is not running, removes what is
-left at a later look, once it can. `on-event --exec` for a run that is deleted meanwhile
-registers nothing and exits `3`.
+left at a later look, once it can, and does not end before. `on-event --exec` for a run that is
+deleted meanwhile registers nothing and exits `3`. If it cannot take out again what it had
+stored, it says so in the same way and leaves that to the callback process too.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
@@ -5716,7 +5717,8 @@ One background process per user makes the calls, for the runs of every state dir
 - It is detached: no terminal, the working directory `/`, and only the variables a call
   gets, plus `RALPHD_CALLBACKS_DIR` when it is set. It looks at the records every 2 s.
 - It exits when no registration is live: every run's latest launch has ended and all of it
-  has been delivered. SIGTERM ends it at once; a call under way goes on and keeps its result.
+  has been delivered. It also stays while a file of a deleted run could not be removed, or a
+  registration or run file cannot be read, and tries again at every look. SIGTERM ends it at once; a call under way goes on and keeps its result.
 - After an upgrade of `ralphctl` it replaces itself with the new code.
 - It logs to `log` in the callbacks directory (`~/.local/state/ralphd/callbacks/`), at most
   1 MiB plus one older `log.1`. The log never holds a command or text from an event.

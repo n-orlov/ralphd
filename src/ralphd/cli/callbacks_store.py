@@ -198,6 +198,7 @@ class Registry:
         self._lock.fileno()
         return self._store._remove(self._store._run_path(run, "json"))
 
+
 class Store:
     def __init__(self, root: Path | None = None) -> None:
         self.root = default_root() if root is None else Path(root)
@@ -214,8 +215,11 @@ class Store:
         except OSError:
             return False
 
-    def registrations(self, run: Run | None = None) -> list[dict[str, Any]]:
-        """The readable registrations, of one run or of all, ordered by id."""
+    def registrations(self, run: Run | None = None,
+                      unread: list[OSError] | None = None) -> list[dict[str, Any]]:
+        """The readable registrations, of one run or of all, ordered by id.
+        `unread` gets the error of each file that is there and cannot be read,
+        whose run is so not known."""
         try:
             names = sorted(os.listdir(self.root / "registrations"))
         except FileNotFoundError:
@@ -224,7 +228,8 @@ class Store:
         for name in names:
             if not name.endswith(".json"):
                 continue
-            record = self.registration(name[:-len(".json")])
+            path = self._registration_path(name[:-len(".json")])
+            record = None if path is None else self._read_json(path, unread)
             if record is None:
                 continue
             if run is None or (record.get("stateDir"), record.get("run")) == (
@@ -236,13 +241,14 @@ class Store:
         path = self._registration_path(registration_id)
         return None if path is None else self._read_json(path)
 
-    def runs_with_files(self) -> list[Run]:
-        """The runs that have a readable run file."""
+    def runs_with_files(self, unread: list[OSError] | None = None) -> list[Run]:
+        """The runs that have a readable run file; `unread` as in
+        `registrations`."""
         try:
             names = sorted(os.listdir(self.root / "runs"))
         except FileNotFoundError:
             return []
-        records = (self._read_json(self.root / "runs" / name) for name in names
+        records = (self._read_json(self.root / "runs" / name, unread) for name in names
                    if name.endswith(".json") and not name.startswith("."))
         return [Run(record["stateDir"], record["run"]) for record in records
                 if record is not None and isinstance(record.get("stateDir"), str)
@@ -250,6 +256,14 @@ class Store:
 
     def run_file(self, run: Run) -> dict[str, Any] | None:
         return self._read_json(self._run_path(run, "json"))
+
+    def has_run_file(self, run: Run) -> bool:
+        """Whether the run has a run file, readable or not."""
+        try:
+            os.lstat(self._run_path(run, "json"))
+        except FileNotFoundError:
+            return False
+        return True
 
     def inbox(self, command: str) -> dict[str, Any] | None:
         return self._read_json(self._inbox_path(command, "json"))
@@ -394,13 +408,16 @@ class Store:
             raise
         return FileLock(fd)
 
-    def _read_json(self, path: Path) -> dict[str, Any] | None:
+    def _read_json(self, path: Path,
+                   unread: list[OSError] | None = None) -> dict[str, Any] | None:
         try:
             data = path.read_bytes()
         except FileNotFoundError:
             return None
         except OSError as exc:
             self._name(path, f"cannot be read ({exc.strerror})")
+            if unread is not None:
+                unread.append(exc)
             return None
         record = _parse(data)
         schema = _schema(record)

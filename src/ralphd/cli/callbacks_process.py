@@ -8,10 +8,11 @@ its own caller. Docker is asked about each run in a thread of that run's own
 (`callbacks_launches.DockerWatch`), so a slow docker delays no call.
 
 **It starts on demand:** `ensure_process` starts it, detached, when a
-registration is live and the lock is free. **It exits** when no registration is
-live, deciding that and giving up its lock while it holds the registry lock, so
-that nothing is registered in between. SIGTERM ends it at once and touches no
-call: the callers are in sessions of their own.
+registration is live and the lock is free, and so does a command that could not
+remove a deleted run's files. **It exits** when no registration is live and no
+such file is left, deciding that and giving up its lock while it holds the
+registry lock, so that nothing is registered in between. SIGTERM ends it at once
+and touches no call: the callers are in sessions of their own.
 
 **An upgrade:** when the file this module was loaded from is replaced, the
 process replaces itself with the new code by running its own command line again.
@@ -105,11 +106,27 @@ class ProcessState:
 
 
 def ensure_process(store: Store) -> ProcessState:
-    """Start the process if a registration is live and nothing holds its lock."""
+    """Start the process if a registration is live, or a deleted run's file is
+    left, and nothing holds its lock."""
     if store.process_running():
         return ProcessState("running")
     if not any_live(store):
         return ProcessState("not needed")
+    return _started(store)
+
+
+def ensure_process_for_leftovers(store: Store) -> ProcessState:
+    """Start the process if nothing holds its lock, without a look at what there
+    is to do: a file was just found that cannot be removed, or not even read."""
+    try:
+        if store.process_running():
+            return ProcessState("running")
+    except OSError:
+        pass  # a second process ends by itself
+    return _started(store)
+
+
+def _started(store: Store) -> ProcessState:
     try:
         start_process(store)
     except OSError as exc:
@@ -221,7 +238,8 @@ def _replace_self(store: Store, lock: FileLock) -> int:
 def serve(store: Store, lock: FileLock, scheduler: Scheduler, watches: _Watches, *,
           poll: float = POLL_S,
           before_exit: Callable[[], None] | None = None) -> int:
-    """The looks, until no registration is live: the process's exit status.
+    """The looks, until no registration is live and no file of a deleted run is
+    left: the process's exit status.
     `lock` is the held process lock. `before_exit` runs when a look found
     nothing live, before the registry lock is taken to make sure."""
     failed = None

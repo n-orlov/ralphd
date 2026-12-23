@@ -3114,6 +3114,7 @@ def cmd_start(args):
         except (OSError, callbacks_store.StoreError) as exc:
             for created in (rdir, cdir, ccdir):
                 shutil.rmtree(created, ignore_errors=True)
+            _forget_callbacks(run_id)
             die(1, "the callback cannot be stored: "
                    f"{getattr(exc, 'strerror', None) or exc}")
     with launches:
@@ -3125,6 +3126,7 @@ def cmd_start(args):
             if callbacks:
                 shutil.rmtree(ccdir, ignore_errors=True)
                 launches.remove()
+                _forget_callbacks(run_id)  # again, if that failed
             die(1, f"docker run failed: {res.stderr.strip()}")
         container = res.stdout.strip()
         launches.container(container)
@@ -5131,12 +5133,16 @@ def _on_event_register(args, store: callbacks_store.Store) -> None:
     if problem:
         die(2, problem)
     run = _on_event_run(args)
+    left: list[Exception] = []
     with _callbacks_stored("the callback cannot be stored"):
         try:
             registration_id, created = callbacks_register.register(
-                store, run, args.exec_command, os.environ)
+                store, run, args.exec_command, os.environ, left)
         except callbacks_store.RunGone:
             die(3, "no such run")
+        finally:
+            for exc in left:
+                _leave_callbacks_to_process(store, run.run_id, exc)
         live = any(row["state"] == "live"
                    for row in callbacks_register.listing(store, run))
     state = callbacks_process.process_state(store, live=live,
@@ -8482,23 +8488,29 @@ def _forget_callbacks(run_id: str) -> None:
     (`stop`, `abort`, `pause` and `repair` delete no run and leave both). The
     run is already gone, so what cannot be removed changes no outcome: it is
     told, and the callback process is started, if need be, to remove it."""
-    from . import callbacks_process, callbacks_register
+    from . import callbacks_register
 
     store = callbacks_store.Store()
     try:
         callbacks_register.forget_deleted(
             store, callbacks_store.Run.at(registry(), run_id))
     except (OSError, callbacks_store.StoreError) as exc:
-        problem = getattr(exc, "strerror", None) or str(exc)
-        if getattr(exc, "filename", None):
-            problem = f"{exc.filename}: {problem}"
-        print(f"ralphctl: {run_id} is deleted, but its callback registrations "
-              f"and run file are not all removed ({problem}); the callback "
-              "process removes what is left", file=sys.stderr)
-        # not `ensure_process`: a run file alone makes nothing live
-        with contextlib.suppress(OSError):
-            if not store.process_running():
-                callbacks_process.start_process(store)
+        _leave_callbacks_to_process(store, run_id, exc)
+
+
+def _leave_callbacks_to_process(store: callbacks_store.Store, run_id: str,
+                                exc: Exception) -> None:
+    """Say that callback files of the deleted run `run_id` could not be removed
+    and see that the callback process runs, which removes them once it can."""
+    from . import callbacks_process
+
+    problem = getattr(exc, "strerror", None) or str(exc)
+    if getattr(exc, "filename", None):
+        problem = f"{exc.filename}: {problem}"
+    print(f"ralphctl: {run_id} is deleted, but its callback registrations "
+          f"and run file are not all removed ({problem}); the callback "
+          "process removes what is left", file=sys.stderr)
+    _say_down(callbacks_process.ensure_process_for_leftovers(store))
 
 
 def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:

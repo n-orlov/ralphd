@@ -49,7 +49,7 @@ from .callbacks_caller import (
 )
 from .callbacks_payload import CALL_BYTES, build_call
 from .callbacks_reader import Position, Reading, Wakeup, read_run, run_gone
-from .callbacks_store import FileLock, Run, Store, StoreError
+from .callbacks_store import FileLock, Registry, Run, Store, StoreError
 
 BURST_S = 45.0
 
@@ -139,11 +139,21 @@ def standing(store: Store, registration: dict[str, Any], *,
 
 
 def any_live(store: Store, *, now: datetime | None = None) -> bool:
-    """Whether some registration is not idle, or cannot be read."""
-    return any(standing(store, registration, now=now)[0]
-               for registration in store.registrations()
-               # as in `Scheduler.look`
-               if isinstance(registration.get("command"), str))
+    """Whether there is something to do for the process: some registration is
+    not idle or cannot be read, or a deleted run's file is still to be removed."""
+    unread: list[OSError] = []
+    return (any(standing(store, registration, now=now)[0]
+                for registration in store.registrations(unread=unread)
+                # as in `Scheduler.look`
+                if isinstance(registration.get("command"), str))
+            or bool(_left_run_files(store, unread)) or bool(unread))
+
+
+def _left_run_files(store: Store, unread: list[OSError] | None = None) -> list[Run]:
+    """The deleted runs that have a run file and no registration that leads to
+    it, which a failed removal can leave."""
+    return [run for run in store.runs_with_files(unread)
+            if run_gone(run) and not store.registrations(run)]
 
 
 @dataclass(frozen=True)
@@ -188,6 +198,8 @@ class Scheduler:
         self._first_line: dict[str, str] = {}
         self._skipped: dict[str, int] = {}
         self._unreadable: set[str] = set()  # ids logged as such
+        self._staying: set[tuple] = set()  # what this look could not remove
+        self._stayed: set[tuple] = set()  # and the one before
 
     def look(self) -> Look:
         now = self._clock()
@@ -278,6 +290,7 @@ class Scheduler:
                     live = True
             inboxes.append(inbox)
         self._forget(inboxes)
+        self._stayed, self._staying = self._staying, set()
         if gone:
             self._remove(gone)
         self._remove_run_files()
@@ -360,35 +373,47 @@ class Scheduler:
     def _remove(self, gone: list[tuple[dict, dict | None, str | None]]) -> None:
         """Remove the files of deleted runs. Each is looked at again under the
         lock: the run may have been started again meanwhile."""
-        runs = set()
+        runs: dict[Run, list[str]] = {}
         try:
             with self.store.registry() as reg:
                 for registration, saved, first_line in gone:
-                    key = registration["id"]
-                    if not read_registration(self.store, registration, saved,
-                                             now=self._clock(),
-                                             first_line=first_line)[1].deleted:
-                        continue
-                    run = Run(registration["stateDir"], registration["run"])
-                    runs.add(run)
-                    if reg.remove_registration(key):
-                        self.store.log(f"{key} removed: run {run.run_id} was deleted")
-                for run in runs:
-                    if not self.store.registrations(run):
-                        reg.remove_run(run)
+                    if read_registration(self.store, registration, saved,
+                                         now=self._clock(),
+                                         first_line=first_line)[1].deleted:
+                        run = Run(registration["stateDir"], registration["run"])
+                        runs.setdefault(run, []).append(registration["id"])
+                for run, keys in runs.items():
+                    self._remove_run(reg, run, keys)
         except (OSError, StoreError) as exc:
-            self.store.log(f"a deleted run's files stay: {type(exc).__name__}")
+            self._stays(exc)
+
+    def _remove_run(self, reg: Registry, run: Run, keys: list[str]) -> None:
+        """Remove registrations of a deleted run, and its run file with the last.
+        What stays is tried again at the next look and holds no other run back."""
+        try:
+            if {r["id"] for r in self.store.registrations(run)} <= set(keys):
+                # first: if it stays, a registration still leads to it
+                reg.remove_run(run)
+            for key in keys:
+                if reg.remove_registration(key):
+                    self.store.log(f"{key} removed: run {run.run_id} was deleted")
+        except (OSError, StoreError) as exc:
+            self._stays(exc)
 
     def _remove_run_files(self) -> None:
-        """Remove the run files of deleted runs that no registration is left
-        of, which a failed removal can leave: no registration leads to them."""
+        """Remove the run files of deleted runs that no registration leads to."""
         try:
-            gone = [run for run in self.store.runs_with_files() if run_gone(run)]
-            if not gone:
+            if not _left_run_files(self.store):
                 return
             with self.store.registry() as reg:
-                for run in gone:
-                    if run_gone(run) and not self.store.registrations(run):
-                        reg.remove_run(run)
+                for run in _left_run_files(self.store):  # again, under the lock
+                    self._remove_run(reg, run, [])
         except (OSError, StoreError) as exc:
-            self.store.log(f"a deleted run's files stay: {type(exc).__name__}")
+            self._stays(exc)
+
+    def _stays(self, exc: Exception) -> None:
+        """Log that a file could not be removed, once and not at every look."""
+        what = type(exc).__name__, getattr(exc, "filename", None)
+        if what not in self._stayed | self._staying:
+            self.store.log(f"a deleted run's files stay: {what[0]}")
+        self._staying.add(what)

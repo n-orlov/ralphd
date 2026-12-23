@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_register, callbacks_store
+from ralphd.cli import callbacks_process, callbacks_register, callbacks_store
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_reader import Position
 from ralphd.cli.callbacks_schedule import Scheduler
@@ -393,6 +393,150 @@ def test_a_run_file_without_a_registration_that_stays_is_removed_by_the_process(
     assert kept(desk) == (0, False)
 
 
+# -- the process stays until it has removed what was left ---------------------
+
+def serve(store) -> int:
+    """The background process from its start to its end, without its docker
+    threads and pauses."""
+    lock = store.try_lock_process()
+    assert lock is not None
+    try:
+        return callbacks_process.serve(
+            store, lock, Scheduler(store),
+            types.SimpleNamespace(follow=lambda registrations, idle: None), poll=0)
+    finally:
+        lock.release()
+
+
+def orphan(desk: Desk) -> Path:
+    """A run file that no registration leads to."""
+    with desk.store.registry() as reg:
+        reg.write_run(desk.run(), {"launches": []})
+    return desk.store._run_path(desk.run(), "json")
+
+
+@pytest.mark.parametrize("looks", [1, 3])
+def test_the_process_stays_until_an_orphan_run_file_is_gone(desk, monkeypatch, looks):
+    seed(desk)
+    path = orphan(desk)
+    tried = []
+
+    def fails(removed):
+        tried.append(removed)
+        return len(tried) <= 1 + looks  # the `rm`, then the looks
+
+    with monkeypatch.context() as patched:
+        removals(desk, patched, fails)
+        result = desk.cli("rm", "my-run", "--yes")
+        assert result.returncode == 0, result.stderr
+        said_left(result, path)
+
+        assert serve(desk.store) == 0
+
+    assert tried == [path] * (looks + 2)
+    assert callback_files(desk) == {}
+    log = (desk.store.root / "log").read_text()
+    assert log.count("a deleted run's files stay") == 1, "not at every look"
+
+
+@pytest.mark.parametrize("failing", ["run file", "registration"])
+def test_the_process_stays_until_a_registered_runs_files_are_gone(
+        desk, monkeypatch, failing):
+    seed(desk)
+    register(desk)
+    tried = []
+
+    def fails(path):
+        if (path.parent.name == "runs") == (failing == "run file"):
+            tried.append(path)
+            return len(tried) <= 3
+        return False
+
+    with monkeypatch.context() as patched:
+        removals(desk, patched, fails)
+        assert desk.cli("rm", "my-run", "--yes").returncode == 0
+        assert len(tried) == 1
+
+        assert serve(desk.store) == 0
+
+    assert len(tried) == 4
+    assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("folder", ["registrations", "runs"])
+def test_a_file_that_cannot_be_read_for_a_while_is_not_forgotten(
+        desk, monkeypatch, folder):
+    """Unread, it does not say whose it is: `rm` reports it, and the process
+    stays until it can tell."""
+    seed(desk)
+    if folder == "registrations":
+        register(desk)
+    else:
+        orphan(desk)
+    (path,) = desk.store.root.glob(f"{folder}/*.json")
+    if folder == "registrations":
+        desk.store._run_path(desk.run(), "json").unlink()
+    read = Path.read_bytes
+    failures = []
+
+    def reads(self):
+        # through the `rm`, the first look and its check before the exit
+        if self == path and len(failures) < 6:
+            failures.append(self)
+            raise OSError(5, "Input/output error", str(self))
+        return read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", reads)
+
+    result = desk.cli("rm", "my-run", "--yes")
+
+    assert result.returncode == 0, result.stderr
+    said_left(result, path)
+    assert path.exists() and 0 < len(failures) < 6
+    assert serve(desk.store) == 0
+    assert len(failures) == 6
+    assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_a_file_that_stays_holds_no_other_deleted_run_back(
+        desk, monkeypatch, registered):
+    runs = [desk.run(name) for name in ("run-a", "run-b", "run-c")]
+    for run in runs:
+        seed(desk, run.run_id)
+        if registered:
+            register(desk, run.run_id)
+        else:
+            with desk.store.registry() as reg:
+                reg.write_run(run, {"launches": []})
+        shutil.rmtree(desk.rdir(run.run_id))
+    stuck = desk.store._run_path(desk.store.runs_with_files()[0], "json")
+    with monkeypatch.context() as patched:
+        removals(desk, patched, lambda path: path == stuck)
+        Scheduler(desk.store).look()
+
+    assert [desk.store._run_path(run, "json") for run in runs
+            if kept(desk, run) != (0, False)] == [stuck]
+
+
+def test_a_process_that_cannot_be_started_is_said_and_changes_no_exit_code(
+        desk, monkeypatch):
+    seed(desk)
+    path = orphan(desk)
+
+    def cannot(store):
+        raise OSError(12, "no memory")
+
+    monkeypatch.setattr(callbacks_process, "start_process", cannot)
+    removals(desk, monkeypatch, lambda path: True)
+
+    result = desk.cli("rm", "my-run", "--yes")
+
+    assert result.returncode == 0, result.stderr
+    said_left(result, path)
+    assert "the callback process cannot be started: no memory" in result.stderr
+
+
 def test_a_start_that_uses_the_id_again_removes_what_was_left(desk, monkeypatch):
     seed(desk)
     register(desk)
@@ -533,7 +677,68 @@ def test_a_refused_registration_that_cannot_be_taken_out_is_left_to_the_process(
     assert result.returncode == 3, result.stderr
     assert "no such run" in result.stderr
     assert kept(desk) == (1, True)
+    said_left(result, desk.store._run_path(desk.run(), "json"))
+    assert len(desk.ensured) == 1
 
     Scheduler(desk.store).look()
 
     assert kept(desk) == (0, False)
+
+
+@pytest.mark.parametrize("failing", [1, 2])
+def test_an_rm_that_is_over_leaves_a_refused_registration_to_the_process(
+        desk, monkeypatch, failing):
+    """The `rm` ends before the registration writes a file, so nobody but the
+    process comes after a registration that cannot take one out again."""
+    seed(desk)
+    registry = callbacks_store.Store.registry
+    tried, deleted = [], []
+
+    def fails(path):
+        tried.append(path)
+        return len(tried) == failing
+
+    def after_the_rm(store):
+        if not deleted:
+            deleted.append(desk.spawn("rm", "my-run", "--yes"))
+            assert deleted[0].communicate(timeout=30)[1] == ""
+        return registry(store)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(callbacks_store.Store, "registry", after_the_rm)
+        removals(desk, patched, fails)
+        result = desk.cli("on-event", "my-run", "--exec", "true")
+
+    assert deleted[0].returncode == 0
+    assert result.returncode == 3, result.stderr
+    assert "no such run" in result.stderr
+    said_left(result, tried[-1])
+    assert tried[-1].exists()
+    assert len(desk.ensured) == 1
+
+    assert serve(desk.store) == 0
+    assert callback_files(desk) == {}
+
+
+def test_a_registration_that_cannot_be_stored_leaves_nothing_of_a_deleted_run(
+        desk, monkeypatch):
+    """The run file is stored, the registration is not, and the run is gone."""
+    seed(desk)
+
+    def cannot(reg, record):
+        shutil.rmtree(desk.rdir())
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(callbacks_store.Registry, "write_registration", cannot)
+        removals(desk, patched, lambda path: True)
+        result = desk.cli("on-event", "my-run", "--exec", "true")
+
+    assert result.returncode == 1, result.stderr
+    assert "No space left on device" in result.stderr
+    said_left(result, desk.store._run_path(desk.run(), "json"))
+    assert kept(desk) == (0, True)
+    assert len(desk.ensured) == 1
+
+    assert serve(desk.store) == 0
+    assert callback_files(desk) == {}
