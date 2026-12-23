@@ -118,39 +118,44 @@ missing_check_own_only cross_counted J5 evidence
 """
 
 # F.2's text on the guards outside the table: guard, category (or the refusal codes the page's refusal
-# matrix names, for a guard whose kill shows as a refusal), and the test that reaches it
+# matrix names, for a guard whose kill shows as a refusal), and the test_dist_guards_* module and variant
+# of its test_guard_<guard> witness
 OUTSIDE = """
-event_ack_recovery drain test_dist_links.py::test_a_lost_event_ack_is_recovered_by_a_position_query
-resend_only_if_assignable J1 test_dist_dispatch.py::test_authority_is_reissued_only_for_an_assignable_assignment[held-resend_only_if_assignable]
-send_revalidates J1 test_dist_dispatch.py::test_a_send_is_checked_again_as_it_is_queued[assignment]
-link_order J2 test_dist_events_faults.py::test_duplicated_reordered_and_delayed_frames_commit_each_event_once_in_order
-prefix_verified_before_send J2 test_distfake_tap.py::test_an_event_committed_under_a_mark_that_does_not_verify_it_violates_j2_alone[chain-first_event-disabled]
-unfinished_is_final J3 test_dist_commands_worker.py::test_a_begin_without_done_is_unfinished_for_good_after_a_restart[command]
-abort_effect_per_id J3 test_dist_commands_worker.py::test_two_aborts_one_disposition_two_answers[with_a_retry]
-epoch_check J3 test_dist_assignment.py::test_the_engine_applies_a_command_of_its_own_epoch_alone
-welcome_binding J3 test_dist_binding.py::test_without_the_binding_work_is_applied_unbound
-resume_needs_verdict J4 test_dist_resume_rules.py::test_resume_not_settled
-lock_held_across_decision J5 test_dist_launcher.py::test_a_never_started_decision_holds_the_run_lock_until_it_is_durable[invalid]
-record_equality J5 test_dist_manifest_admission.py::test_the_scenario_fails_without_the_guard[record_equality]
-manifest_digest_check J5 test_dist_manifest_admission.py::test_the_scenario_fails_without_the_guard[manifest_digest_check]
-other_root_is_copy J5 test_dist_refusal_matrix_holds.py::test_second_root_engine_is_conflicting_copy
-final_not_below_buffered J5 test_dist_completion.py::test_a_final_below_the_buffered_events_conflicts_at_a_finished_frame
-launcher_scoped J5 test_dist_launcher.py::test_a_second_launcher_of_the_run_root_is_refused
-launcher_probe_serialized J5 test_dist_launcher.py::test_without_a_marker_nothing_starts[None]
-failed_scan_header_only J5 test_dist_worker_scan.py::test_a_failed_scan_is_retried_after_the_backoff
-launcher_start_reconcile J6 test_dist_launcher_reconcile.py::test_a_free_lock_with_no_exit_record_is_ambiguous[live]
-pidfd_signal J6 test_dist_launcher_effects.py::test_begin_is_durable_before_the_signal_and_signalled_before_the_reply[cancel]
-completion_built_from_evidence J6 test_dist_ingest.py::test_ingestion_buffers_each_verified_line_and_resumes_after_a_restart
-holds_never_lift J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[holds_never_lift]
-stop_admission J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[stop_admission]
-stop_terminal J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[stop_terminal]
-abort_needs_live_link abort_unavailable_offline,abort_not_accepted,already_finished test_dist_abort.py::test_the_abort_refusals_are_the_live_link_decision[finished]
-codec_before_compare codec test_dist_classification.py::test_what_the_codec_refuses_waits_for_the_codec_class
-command_refused_offline node_unreachable test_dist_commands_controller.py::test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding[no-link]
-owner_check run_owned test_dist_admin.py::test_a_second_job_for_a_run_is_refused
-run_root_binding launcher_mismatch test_dist_worker_start.py::test_the_worker_checks_the_launchers_answer_and_sends_nothing_more[marker]
-welcome_catalogue_check catalogue_mismatch test_dist_binding.py::test_without_the_catalogue_check_another_catalogues_work_is_taken
-worker_locked worker_locked test_dist_worker_records.py::test_a_second_worker_on_a_state_directory_is_refused
+event_ack_recovery drain refusals lost_acks
+resend_only_if_assignable J1 once held_run_reported_pending
+send_revalidates J1 once held_before_the_send
+link_order J2 once reordered_events
+prefix_verified_before_send J2 once broken_chain
+unfinished_is_final J3 once begun_before_a_restart
+abort_effect_per_id J3 once second_abort
+epoch_check J3 once older_epoch
+welcome_binding J3 once command_before_the_binding
+resume_needs_verdict J4 once running_run
+lock_held_across_decision J5 causes cancel_before_start
+record_equality J5 causes assignment
+record_equality J5 causes binding
+record_equality J5 causes target
+record_equality J5 causes event
+record_equality J5 causes tuple
+manifest_digest_check J5 causes wrong_digest
+other_root_is_copy J5 causes lock_under_another_root
+final_not_below_buffered J5 causes tuple_below_the_buffer
+launcher_scoped J5 causes another_launcher_beside_it
+launcher_probe_serialized J5 causes query_during_a_decision
+failed_scan_header_only J5 causes unstable_reading
+launcher_start_reconcile J6 verdicts engine_gone_across_a_restart
+pidfd_signal J6 verdicts pid_reused
+completion_built_from_evidence J6 verdicts engine_running
+holds_never_lift J7 verdicts two_frames_of_a_held_run
+stop_admission J7 verdicts frame_under_the_stop
+stop_terminal J7 verdicts frame_under_the_stop
+abort_needs_live_link abort_unavailable_offline,abort_not_accepted,already_finished refusals three_refusals
+codec_before_compare codec refusals repeated_key
+command_refused_offline node_unreachable refusals no_link
+owner_check run_owned refusals second_job
+run_root_binding launcher_mismatch refusals another_marker
+welcome_catalogue_check catalogue_mismatch refusals other_catalogue
+worker_locked worker_locked refusals second_worker
 """
 TABLE_WITNESSES = 77  # 76 rows, row 72 with a command variant beside its event one
 
@@ -166,16 +171,25 @@ def table_rows() -> list[tuple[list[str], str, str]]:
     return found
 
 
+def outside_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
+    """The witnesses of the guards outside the table: guard, category, refusal codes and node."""
+    found = []
+    for line in OUTSIDE.strip().splitlines():
+        guard, shown, module, variant = line.split()
+        category, codes = (shown, ()) if shown in CATEGORIES else (REFUSAL, tuple(shown.split(",")))
+        found.append((guard, category, codes, f"test_dist_guards_{module}.py::test_guard_{guard}[{variant}]"))
+    return found
+
+
 def expected_map() -> dict[str, list[tuple]]:
     """Guard id -> what the registry must say of each of its witnesses: (node, category, codes)."""
     found: dict[str, list[tuple]] = {}
     for ids, category, node in table_rows():
         for guard in ids:
             found.setdefault(guard, []).append((node, category, ()))
-    outside = [line.split() for line in OUTSIDE.strip().splitlines()]
-    assert found.keys().isdisjoint(guard for guard, _, _ in outside), "a guard of the table is listed again"
-    for guard, shown, node in outside:
-        category, codes = (shown, ()) if shown in CATEGORIES else (REFUSAL, tuple(shown.split(",")))
+    outside = outside_rows()
+    assert found.keys().isdisjoint(guard for guard, *_ in outside), "a guard of the table is listed again"
+    for guard, category, codes, node in outside:
         found.setdefault(guard, []).append((node, category, codes))
     return found
 

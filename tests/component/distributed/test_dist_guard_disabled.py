@@ -1,4 +1,4 @@
-"""F.2's disabled runs, rows 1 to 76: each row's witness run again, under the same stimulus, with only
+"""F.2's disabled runs, rows 1 to 76 and the guards outside the table: each row's witness run again, under the same stimulus, with only
 the row's guard (two where the row names two) switched off through the seam.
 
 A run is a kill of the row only if the witness fails the one assertion nominated here for it, whose
@@ -8,6 +8,9 @@ witness that passes, another assertion, and whatever is not an assertion of the 
 a timeout, a failed setup, `pytest.fail`), which propagates and fails the run.
 
 Rows 77 and 78 are the oracle controls: they disable nothing and are not run here.
+
+The guards outside the table are run the same way, each witness also clean, and a kill counts only if
+the guard was asked at the witness's nominated transition (``ralphd.testing.distfake.nominated``).
 """
 
 from __future__ import annotations
@@ -21,7 +24,13 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import seam
-from tests.component.distributed.test_dist_guard_inventory import MODULES, run_witness, table_rows
+from ralphd.testing.distfake import nominated
+from tests.component.distributed.test_dist_guard_inventory import (
+    MODULES,
+    outside_rows,
+    run_witness,
+    table_rows,
+)
 
 pytestmark = pytest.mark.component
 
@@ -119,6 +128,45 @@ NOMINATED: dict[int, str] = {
 # row 72 has a second witness, its command frame: the assertion that one fails
 NOMINATED_COMMAND_FRAME = "drain: run-2's command never reached its worker"
 
+# the guards outside the table: (guard, variant of its witness) -> the assertion the disabled guard fails
+NOMINATED_OUTSIDE: dict[tuple[str, str], str] = {
+    ("abort_needs_live_link", "three_refusals"): "refusal: an abort was not refused abort_unavailable_offline, abort_not_accepted, already_finished",
+    ("codec_before_compare", "repeated_key"): "refusal: a frame the codec refuses was not classified codec",
+    ("command_refused_offline", "no_link"): "refusal: a command for an offline node was not refused node_unreachable",
+    ("owner_check", "second_job"): "refusal: a second job for a run was not refused run_owned",
+    ("run_root_binding", "another_marker"): "refusal: a launcher of another run root was not refused launcher_mismatch",
+    ("welcome_catalogue_check", "other_catalogue"): "refusal: a welcome of another catalogue was not refused catalogue_mismatch",
+    ("worker_locked", "second_worker"): "refusal: a second worker on a state directory was not refused worker_locked",
+    ("event_ack_recovery", "lost_acks"): "drain: a lost event ack was never recovered",
+    ("resend_only_if_assignable", "held_run_reported_pending"): "J1: launch authority was sent for the assignment of a held run",
+    ("send_revalidates", "held_before_the_send"): "J1: launch authority was sent after its run was held",
+    ("link_order", "reordered_events"): "J2: the engine's events were not committed as one stream in its order",
+    ("prefix_verified_before_send", "broken_chain"): "J2: an event was committed under a mark that does not verify it",
+    ("unfinished_is_final", "begun_before_a_restart"): "J3: a command left unfinished by a restart was answered otherwise than indeterminate",
+    ("abort_effect_per_id", "second_abort"): "J3: a second abort id acted on the engine the first one had signalled",
+    ("epoch_check", "older_epoch"): "J3: an engine applied a command of another epoch",
+    ("welcome_binding", "command_before_the_binding"): "J3: a command was admitted by a worker bound to no catalogue",
+    ("resume_needs_verdict", "running_run"): "J4: a later epoch was issued with no verdict of its predecessor",
+    ("lock_held_across_decision", "cancel_before_start"): "J5: a never-started decision was written while the run's lock was free for another holder",
+    ("record_equality", "assignment"): "J5: an assignment of another job passed for the committed one",
+    ("record_equality", "binding"): "J5: a binding with other arguments passed for the committed one",
+    ("record_equality", "target"): "J5: a result naming another run than its binding was taken for the binding's",
+    ("record_equality", "event"): "J5: other content at a committed position passed for the committed event",
+    ("record_equality", "tuple"): "J5: a tuple of another outcome passed for the committed one",
+    ("manifest_digest_check", "wrong_digest"): "J5: a manifest whose digest does not verify raised what its delivery cannot prove",
+    ("other_root_is_copy", "lock_under_another_root"): "J5: a lock held under another run root was delivered and its run is not held conflicting_copy",
+    ("final_not_below_buffered", "tuple_below_the_buffer"): "J5: a final below the buffered events was delivered and its run is not held",
+    ("launcher_scoped", "another_launcher_beside_it"): "J5: a launcher's start settled the engine of the run root beside it",
+    ("launcher_probe_serialized", "query_during_a_decision"): "J5: a query read the launcher's own decision lock as a holder of the run",
+    ("failed_scan_header_only", "unstable_reading"): "J5: a failed scan's hello carries entries of what it could not read",
+    ("launcher_start_reconcile", "engine_gone_across_a_restart"): "J6: an engine that ended with no exit record is still recorded live",
+    ("pidfd_signal", "pid_reused"): "J6: a process that is not shown to be the engine's was signalled",
+    ("completion_built_from_evidence", "engine_running"): "J6: a completion was built for an engine that still runs",
+    ("holds_never_lift", "two_frames_of_a_held_run"): "J7: a held run's hold was lifted and the run gained a position",
+    ("stop_admission", "frame_under_the_stop"): "J7: a run gained a position under the stop",
+    ("stop_terminal", "frame_under_the_stop"): "J7: the stop was lifted by a frame of clean evidence",
+}
+
 
 def kill_problems(
     category: str, guards: list[str], nominated: str, failed: list[AssertionError], bypassed: dict[str, int]
@@ -171,6 +219,45 @@ def test_disabled_guard_is_killed(
     failed = disabled_run(guards, node, request)
 
     assert kill_problems(category, guards, nominated, failed, seam.bypassed()) == []
+
+
+def outside() -> list:
+    found = []
+    for guard, category, codes, node in outside_rows():
+        variant = node.rpartition("[")[2].rstrip("]")
+        nominated_at = NOMINATED_OUTSIDE[guard, variant]
+        found.append(pytest.param(guard, category, codes, node, nominated_at, id=f"{guard}-{variant}"))
+    return found
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", outside())
+def test_disabled_guard_outside_the_table_is_killed(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    nominated.reset()
+    failed = disabled_run([guard], node, request)
+
+    assert kill_problems(category, [guard], expected, failed, seam.bypassed()) == []
+    assert guard in nominated.asked(), f"{guard} was not reached at the nominated transition"
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", outside())
+def test_the_witness_outside_the_table_passes_with_its_guard(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    seam.reset_hits()
+    nominated.reset()
+    run_witness(node, request)
+
+    assert guard in nominated.asked() and not seam.bypassed()
+    assert [code for code in codes if code != "codec" and code not in expected] == []
+
+
+def test_every_guard_outside_the_table_has_its_nomination_in_its_category() -> None:
+    rows_of = {(guard, node.rpartition("[")[2].rstrip("]")): category for guard, category, _, node in outside_rows()}
+    assert set(rows_of) == set(NOMINATED_OUTSIDE)
+    assert [key for key, category in rows_of.items() if not NOMINATED_OUTSIDE[key].startswith(f"{category}: ")] == []
+    assert len({guard for guard, _ in rows_of}) == 31
 
 
 def test_every_row_from_1_to_76_has_its_nomination_in_its_category() -> None:

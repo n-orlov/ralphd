@@ -1634,6 +1634,12 @@ with only the row's guard, or its two guards, switched off. A row is killed only
 fails the one assertion nominated for it, which names the row's category, and every disabled decision
 was reached. A scenario that passes, another assertion, a crash, a timeout or a failed setup is no kill.
 
+Each other guard has its own such scenario, `test_guard_<guard>[<variant>]`, and
+[`record_equality`] one for each record kind its equality functions compare: an assignment, a command
+binding, the target a result names, an event and a completion tuple. The same test module runs each
+one clean and then with its guard switched off, and a kill also needs the guard to have been asked at
+the transition the scenario nominates.
+
 ## The refusal and hold matrix (D.3)
 
 Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that

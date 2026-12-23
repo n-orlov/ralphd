@@ -6,7 +6,8 @@ id to one `Witness` per deterministic scenario:
 
 * a guard of F.2's table has one witness per row that names it, the test
   `test_guard_<guard>[<variant>]` (a row naming two guards is listed under both);
-* any other guard names the deterministic test that reaches it.
+* any other guard has one such test of its own, `record_equality` one for each record kind its
+  equality functions compare.
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
@@ -35,8 +36,8 @@ def _row(module: str, guard: str, variant: str, category: str, function: str = "
     return Witness(f"test_dist_guards_{module}.py::{name}[{variant}]", category)
 
 
-def _one(module: str, function: str, category: str, *codes: str) -> tuple[Witness, ...]:
-    return (Witness(f"test_{module}.py::{function}", category, codes),)
+def _refusal(guard: str, variant: str, *codes: str) -> Witness:
+    return _row("refusals", guard, variant, REFUSAL)._replace(codes=codes)
 
 
 # rows 25 and 30 name two guards
@@ -169,85 +170,50 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _row("resume", "worker_refuses_live_predecessor", "resend_to_restarted_worker", "J5"),
     ),
     # ---- the guards outside the table ----------------------------------------------------------
-    "abort_needs_live_link": _one(
-        "dist_abort", "test_the_abort_refusals_are_the_live_link_decision[finished]", REFUSAL,
-        "abort_unavailable_offline", "abort_not_accepted", "already_finished",
+    "event_ack_recovery": (_row("refusals", "event_ack_recovery", "lost_acks", DRAIN),),
+    "resend_only_if_assignable": (
+        _row("once", "resend_only_if_assignable", "held_run_reported_pending", "J1"),
     ),
-    "codec_before_compare": _one(
-        "dist_classification", "test_what_the_codec_refuses_waits_for_the_codec_class", REFUSAL, "codec",
+    "send_revalidates": (_row("once", "send_revalidates", "held_before_the_send", "J1"),),
+    "link_order": (_row("once", "link_order", "reordered_events", "J2"),),
+    "prefix_verified_before_send": (_row("once", "prefix_verified_before_send", "broken_chain", "J2"),),
+    "unfinished_is_final": (_row("once", "unfinished_is_final", "begun_before_a_restart", "J3"),),
+    "abort_effect_per_id": (_row("once", "abort_effect_per_id", "second_abort", "J3"),),
+    "epoch_check": (_row("once", "epoch_check", "older_epoch", "J3"),),
+    "welcome_binding": (_row("once", "welcome_binding", "command_before_the_binding", "J3"),),
+    "resume_needs_verdict": (_row("once", "resume_needs_verdict", "running_run", "J4"),),
+    "lock_held_across_decision": (_row("causes", "lock_held_across_decision", "cancel_before_start", "J5"),),
+    "record_equality": tuple(
+        _row("causes", "record_equality", kind, "J5")
+        for kind in ("assignment", "binding", "target", "event", "tuple")
     ),
-    "command_refused_offline": _one(
-        "dist_commands_controller", "test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding[no-link]",
-        REFUSAL, "node_unreachable",
+    "manifest_digest_check": (_row("causes", "manifest_digest_check", "wrong_digest", "J5"),),
+    "other_root_is_copy": (_row("causes", "other_root_is_copy", "lock_under_another_root", "J5"),),
+    "final_not_below_buffered": (_row("causes", "final_not_below_buffered", "tuple_below_the_buffer", "J5"),),
+    "launcher_scoped": (_row("causes", "launcher_scoped", "another_launcher_beside_it", "J5"),),
+    "launcher_probe_serialized": (
+        _row("causes", "launcher_probe_serialized", "query_during_a_decision", "J5"),
     ),
-    "owner_check": _one("dist_admin", "test_a_second_job_for_a_run_is_refused", REFUSAL, "run_owned"),
-    "run_root_binding": _one(
-        "dist_worker_start", "test_the_worker_checks_the_launchers_answer_and_sends_nothing_more[marker]",
-        REFUSAL, "launcher_mismatch",
+    "failed_scan_header_only": (_row("causes", "failed_scan_header_only", "unstable_reading", "J5"),),
+    "launcher_start_reconcile": (
+        _row("verdicts", "launcher_start_reconcile", "engine_gone_across_a_restart", "J6"),
     ),
-    "welcome_catalogue_check": _one(
-        "dist_binding", "test_without_the_catalogue_check_another_catalogues_work_is_taken",
-        REFUSAL, "catalogue_mismatch",
+    "pidfd_signal": (_row("verdicts", "pidfd_signal", "pid_reused", "J6"),),
+    "completion_built_from_evidence": (
+        _row("verdicts", "completion_built_from_evidence", "engine_running", "J6"),
     ),
-    "worker_locked": _one(
-        "dist_worker_records", "test_a_second_worker_on_a_state_directory_is_refused", REFUSAL, "worker_locked",
+    "holds_never_lift": (_row("verdicts", "holds_never_lift", "two_frames_of_a_held_run", "J7"),),
+    "stop_admission": (_row("verdicts", "stop_admission", "frame_under_the_stop", "J7"),),
+    "stop_terminal": (_row("verdicts", "stop_terminal", "frame_under_the_stop", "J7"),),
+    "abort_needs_live_link": (
+        _refusal("abort_needs_live_link", "three_refusals", "abort_unavailable_offline", "abort_not_accepted", "already_finished"),
     ),
-    "event_ack_recovery": _one("dist_links", "test_a_lost_event_ack_is_recovered_by_a_position_query", DRAIN),
-    "resend_only_if_assignable": _one(
-        "dist_dispatch",
-        "test_authority_is_reissued_only_for_an_assignable_assignment[held-resend_only_if_assignable]", "J1",
+    "codec_before_compare": (_refusal("codec_before_compare", "repeated_key", "codec"),),
+    "command_refused_offline": (_refusal("command_refused_offline", "no_link", "node_unreachable"),),
+    "owner_check": (_refusal("owner_check", "second_job", "run_owned"),),
+    "run_root_binding": (_refusal("run_root_binding", "another_marker", "launcher_mismatch"),),
+    "welcome_catalogue_check": (
+        _refusal("welcome_catalogue_check", "other_catalogue", "catalogue_mismatch"),
     ),
-    "send_revalidates": _one("dist_dispatch", "test_a_send_is_checked_again_as_it_is_queued[assignment]", "J1"),
-    "link_order": _one(
-        "dist_events_faults", "test_duplicated_reordered_and_delayed_frames_commit_each_event_once_in_order", "J2",
-    ),
-    "prefix_verified_before_send": _one(
-        "distfake_tap",
-        "test_an_event_committed_under_a_mark_that_does_not_verify_it_violates_j2_alone[chain-first_event-disabled]",
-        "J2",
-    ),
-    "unfinished_is_final": _one(
-        "dist_commands_worker", "test_a_begin_without_done_is_unfinished_for_good_after_a_restart[command]", "J3",
-    ),
-    "abort_effect_per_id": _one(
-        "dist_commands_worker", "test_two_aborts_one_disposition_two_answers[with_a_retry]", "J3",
-    ),
-    "epoch_check": _one("dist_assignment", "test_the_engine_applies_a_command_of_its_own_epoch_alone", "J3"),
-    "welcome_binding": _one("dist_binding", "test_without_the_binding_work_is_applied_unbound", "J3"),
-    "resume_needs_verdict": _one("dist_resume_rules", "test_resume_not_settled", "J4"),
-    "lock_held_across_decision": _one(
-        "dist_launcher", "test_a_never_started_decision_holds_the_run_lock_until_it_is_durable[invalid]", "J5",
-    ),
-    "record_equality": _one(
-        "dist_manifest_admission", "test_the_scenario_fails_without_the_guard[record_equality]", "J5",
-    ),
-    "manifest_digest_check": _one(
-        "dist_manifest_admission", "test_the_scenario_fails_without_the_guard[manifest_digest_check]", "J5",
-    ),
-    "other_root_is_copy": _one("dist_refusal_matrix_holds", "test_second_root_engine_is_conflicting_copy", "J5"),
-    "final_not_below_buffered": _one(
-        "dist_completion", "test_a_final_below_the_buffered_events_conflicts_at_a_finished_frame", "J5",
-    ),
-    "launcher_scoped": _one("dist_launcher", "test_a_second_launcher_of_the_run_root_is_refused", "J5"),
-    "launcher_probe_serialized": _one("dist_launcher", "test_without_a_marker_nothing_starts[None]", "J5"),
-    "failed_scan_header_only": _one("dist_worker_scan", "test_a_failed_scan_is_retried_after_the_backoff", "J5"),
-    "launcher_start_reconcile": _one(
-        "dist_launcher_reconcile", "test_a_free_lock_with_no_exit_record_is_ambiguous[live]", "J6",
-    ),
-    "pidfd_signal": _one(
-        "dist_launcher_effects", "test_begin_is_durable_before_the_signal_and_signalled_before_the_reply[cancel]",
-        "J6",
-    ),
-    "completion_built_from_evidence": _one(
-        "dist_ingest", "test_ingestion_buffers_each_verified_line_and_resumes_after_a_restart", "J6",
-    ),
-    "holds_never_lift": _one(
-        "dist_classification", "test_the_scenario_fails_without_the_guard[holds_never_lift]", "J7",
-    ),
-    "stop_admission": _one(
-        "dist_classification", "test_the_scenario_fails_without_the_guard[stop_admission]", "J7",
-    ),
-    "stop_terminal": _one(
-        "dist_classification", "test_the_scenario_fails_without_the_guard[stop_terminal]", "J7",
-    ),
+    "worker_locked": (_refusal("worker_locked", "second_worker", "worker_locked"),),
 }
