@@ -34,7 +34,9 @@ SECRET = "planted-secret-4711"
 CONTAINER = "f" * 64
 
 # `inspect` answers by the marks `running` and `exited`, else there is no such
-# container. `run` does `on-run`, then `rm` does `on-rm`, if the test wrote one.
+# container. Every image is there, unless the mark `uncached` says none is.
+# `build` does `on-build`, `run` does `on-run`, then `rm` does `on-rm`, if the
+# test wrote one.
 DOCKER = """#!/bin/sh
 D={dir}
 printf '%s\\n' "$*" >> "$D/calls"
@@ -47,6 +49,10 @@ case "$1" in
     else for name; do :; done
       echo "Error response from daemon: No such object: $name" >&2; exit 1
     fi ;;
+  image)
+    if [ -e "$D/uncached" ]; then exit 1; fi ;;
+  build)
+    if [ -e "$D/on-build" ]; then . "$D/on-build"; fi ;;
   run)
     if [ -e "$D/on-run" ]; then . "$D/on-run"; fi
     echo {container} ;;

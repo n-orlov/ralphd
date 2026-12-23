@@ -2031,7 +2031,7 @@ deletion is one-way: no lock of the callbacks is held while the directory goes, 
 put back. A first registration that races it is caught by `register`, which looks for the run
 directory after storing, under the registry lock. What either cannot remove is told on stderr
 and left to the callback process, which is started for it and stays until it is gone. Every
-`start` clears what a deleted run of its id left before it creates the run directory
+`start` clears what a deleted run of its id left before it resolves or builds the job image
 (`callbacks_register.forget_previous`), and does not start the run if it cannot. It looks
 for that run's run file alone: every removal takes the registrations first
 (`Registry.drop_run`), so an id without a run file has no callbacks. Without one, or when it

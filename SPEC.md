@@ -7616,8 +7616,8 @@ answers as for any deletion, stderr (the hub's log) names the file in the way an
 and the callback process, started if it is not running, removes them at a later look and does
 not end before (§3.3). A refused registration that cannot take out what it stored, and a
 failed `start --on-event`, report it and leave it to the process in the same way. A `start`
-that uses the id again, with `--on-event` or without, removes such leftovers before it creates
-the run directory, and exits `1` there when it cannot (§10.2).
+that uses the id again, with `--on-event` or without, removes such leftovers before it resolves
+or builds the job image, and exits `1` there when it cannot (§10.2).
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare
@@ -7801,15 +7801,16 @@ unquoted command.
 
 **An id used again.** Every `start`, with `--on-event` or without, removes the
 registrations and the run file that a deleted run of the same id left
-(`callbacks_register.forget_previous`), before it creates the run directory, so that
-no old callback is called for the new run. A registration has its run file (§3.3), so
+(`callbacks_register.forget_previous`), after it has found no run with that id and before
+it resolves or builds the job image, so that no old callback is called for the new run.
+A registration has its run file (§3.3), so
 the run file alone marks that an id has callbacks. Without one, or when it cannot be
 looked up, `start` lists and reads nothing else of the callbacks and goes on: what
 cannot be listed or read there changes neither its output nor its exit code, up to a
 callbacks directory without any access. With one, the files are a deleted run's:
 `start` removes the registrations of the id and then the run file. If it cannot, it
-exits `1` with nothing created, says that the callbacks are left from a deleted run of
-that id and names the path to remove: a file it cannot remove, a registration file it
+exits `1` with no image built and nothing created, says that the callbacks are left from
+a deleted run of that id and names the path to remove: a file it cannot remove, a registration file it
 cannot read, which may be one of them, or a directory it cannot list.
 
 **Stated limit:** a callback of a deleted run can be called for a new run with the same

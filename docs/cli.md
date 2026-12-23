@@ -2938,9 +2938,10 @@ deleted meanwhile registers nothing and exits `3`. If it cannot take out again w
 stored, it says so in the same way and leaves that to the callback process too.
 
 A `start` that uses the id of a deleted run again first removes what is still left of that
-run's callbacks, with `--on-event` or without, so none of them is called for the new run. If it
-cannot, it exits `1` before it creates anything, says that they are left from a deleted run of
-that id and names the path to remove. The run file is the last of them to go, so an id without
+run's callbacks, with `--on-event` or without, so none of them is called for the new run. It
+does so before it resolves or builds the job image. If it cannot, it exits `1` with no image
+built and nothing created, says that they are left from a deleted run of that id and names the
+path to remove. The run file is the last of them to go, so an id without
 one has no callbacks. Without a run file, or when it cannot be looked at, `start` behaves as
 without any callback, whatever else in the callbacks directory cannot be read or listed, up to
 a directory without any access. While the id has a run file, a registration file that cannot be

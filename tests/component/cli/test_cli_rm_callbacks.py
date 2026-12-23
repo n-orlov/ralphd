@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import types
 from pathlib import Path
@@ -607,6 +608,90 @@ def test_a_start_that_cannot_remove_what_was_left_starts_nothing(
 
     assert desk.start().returncode == 0
     assert callback_files(desk) == {}
+
+
+def image_to_build(desk, tmp_path: Path, recipe: str) -> tuple:
+    """No image is cached: the `start` options of a run that has to build its
+    job image, a base of its own first with `recipe`."""
+    desk.mark("uncached")
+    if recipe == "base image":
+        return ("--base-image", "example.invalid/base:1")
+    if recipe == "dockerfile":
+        context = tmp_path / "recipe"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM example.invalid/base:1\n")
+        return ("--dockerfile", str(context / "Dockerfile"))
+    return ()
+
+
+@pytest.mark.parametrize("build", ["true", "exit 37"])
+@pytest.mark.parametrize("recipe", ["own image", "base image", "dockerfile"])
+def test_a_start_that_is_refused_looks_at_no_image_and_builds_none(
+        desk, monkeypatch, tmp_path, recipe, build):
+    """The same refusal whether the image would have built or not."""
+    seed(desk)
+    register(desk)
+    shutil.rmtree(desk.rdir())
+    (registration,) = desk.store.root.glob("registrations/*.json")
+    more = image_to_build(desk, tmp_path, recipe)
+    desk.hook("on-build", build)
+
+    with monkeypatch.context() as patched:
+        removals(desk, patched, lambda path: True)
+        result = desk.start(more=more)
+
+    assert result.returncode == 1
+    assert "callbacks left from a deleted run my-run cannot be removed" in result.stderr
+    assert f"Remove {registration} and start again" in result.stderr
+    assert not desk.calls("image") and not desk.calls("build")
+    assert not desk.calls("run")
+    assert not desk.rdir().exists() and not desk.cdir().exists()
+    assert not (desk.registry / "control" / "my-run").exists()
+
+
+def test_a_start_for_a_run_that_is_there_removes_nothing(desk, tmp_path):
+    seed(desk)
+    register(desk)
+    before = callback_files(desk)
+
+    result = desk.start(more=image_to_build(desk, tmp_path, "own image"))
+
+    assert result.returncode == 2 and "run my-run already exists" in result.stderr
+    assert not desk.calls("build")
+    assert callback_files(desk) == before
+
+
+@pytest.mark.parametrize("recipe", ["own image", "base image", "dockerfile"])
+def test_what_was_left_is_gone_before_an_image_is_built(desk, tmp_path, recipe):
+    """Also for a `start` whose build then fails."""
+    seed(desk)
+    register(desk)
+    shutil.rmtree(desk.rdir())
+    more = image_to_build(desk, tmp_path, recipe)
+    left = shlex.quote(str(desk.store.root))
+    seen = shlex.quote(str(desk.dir / "left-at-build"))
+    desk.hook("on-build", f"ls {left}/registrations {left}/runs > {seen}; exit 37")
+
+    result = desk.start(more=more)
+
+    assert result.returncode == 1 and "build failed (exit 37)" in result.stderr
+    assert ".json" not in (desk.dir / "left-at-build").read_text()
+    assert callback_files(desk) == {}
+    assert not desk.rdir().exists() and not desk.cdir().exists()
+
+
+@pytest.mark.parametrize("recipe", ["own image", "base image", "dockerfile"])
+def test_an_unused_id_builds_its_image_and_starts(desk, tmp_path, recipe):
+    seed(desk, "other-run")
+    register(desk, "other-run")
+    before = callback_files(desk)
+
+    result = desk.start(more=image_to_build(desk, tmp_path, recipe))
+
+    assert result.returncode == 0, result.stderr
+    assert len(desk.calls("build")) == (2 if recipe == "dockerfile" else 1)
+    assert len(desk.calls("run")) == 1
+    assert callback_files(desk) == before
 
 
 def run_file_that_stays(desk, monkeypatch) -> Path:

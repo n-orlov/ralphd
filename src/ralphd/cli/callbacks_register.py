@@ -308,7 +308,7 @@ def forget_deleted(store: Store, run: Run) -> None:
 
 
 def forget_previous(store: Store, run: Run) -> None:
-    """For every `start`, before the directory of the new run exists: what a
+    """For every `start`, before it resolves the job image: what a
     deleted run of the same id left goes, or its registrations would be called
     for the new run. Raises OSError when it cannot be removed, its `filename`
     the path that is in the way.

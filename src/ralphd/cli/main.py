@@ -2689,6 +2689,10 @@ def cmd_start(args):
     rdir = run_root(run_id)
     if rdir.exists() and any(rdir.iterdir()):
         die(2, f"run {run_id} already exists")
+    # First the leftovers of a deleted run of this id: a start they refuse
+    # builds no image. While the id has no directory, nothing can be registered
+    # for the new run.
+    _forget_previous_callbacks(run_id)
     cdir = config_root(run_id)
     # Requirement H1/H4 (#20): resolve -- and, on a cache miss, BUILD -- the
     # job image *before* any run state exists, so a failed build aborts here
@@ -2698,8 +2702,6 @@ def cmd_start(args):
     resolved_image = resolve_job_image(args.image, base=args.base_image,
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
-    # While the id has no directory, nothing can be registered for the new run.
-    _forget_previous_callbacks(run_id)
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -8540,8 +8542,8 @@ def _forget_callbacks(run_id: str) -> None:
 def _forget_previous_callbacks(run_id: str) -> None:
     """PRD C.2: a `start` that uses the id of a deleted run again removes what
     that run's callbacks left, whether it registers one itself or not. If it
-    cannot, it stops before anything is created: the old callbacks would be
-    called for the new run. An id without a run file has none, and one whose run
+    cannot, it stops before an image is resolved or anything is created: the old
+    callbacks would be called for the new run. An id without a run file has none, and one whose run
     file cannot be looked at is not held up either."""
     from . import callbacks_register
 
