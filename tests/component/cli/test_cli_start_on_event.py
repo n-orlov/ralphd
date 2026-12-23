@@ -317,7 +317,8 @@ def test_a_refused_command_creates_nothing(desk, command):
     ("--on-event", "echo", SECRET),
     ("--on-event", "true", "--port", SECRET),
     ("--on-e=true", f"--token={SECRET}"),
-], ids=["unquoted", "bad-value", "unknown-option"])
+    ("--on-event", "true", f"--={SECRET}"),
+], ids=["unquoted", "bad-value", "unknown-option", "ambiguous-option"])
 def test_no_refusal_quotes_a_part_of_a_command(desk, argv):
     result = desk.cli("start", "--prd", str(desk.prd), *argv)
 
@@ -325,10 +326,19 @@ def test_no_refusal_quotes_a_part_of_a_command(desk, argv):
     assert not desk.calls("run")
 
 
-def test_start_without_the_option_still_says_what_it_refuses(desk):
-    result = desk.cli("start", "--prd", str(desk.prd), "--port", "many")
+def test_the_option_before_start_is_refused_without_its_command(desk):
+    result = desk.cli("--on-event", SECRET, "start", "--prd", str(desk.prd))
 
-    assert result.returncode == 2 and "'many'" in result.stderr
+    assert result.returncode == 2 and "not shown" in result.stderr
+    assert not desk.calls("run")
+
+
+@pytest.mark.parametrize("argv, refused", [
+    (("start", "--port", "many"), "'many'"), (("strat",), "'strat'")])
+def test_start_without_the_option_still_says_what_it_refuses(desk, argv, refused):
+    result = desk.cli(*argv)
+
+    assert result.returncode == 2 and refused in result.stderr
 
 
 @pytest.mark.parametrize("broken", ["registrations", "runs"])

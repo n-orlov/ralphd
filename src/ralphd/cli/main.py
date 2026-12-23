@@ -10547,13 +10547,14 @@ _UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
 
 
 def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser) -> None:
-    """Some of argparse's messages quote the argument they refuse, which beside
-    `--on-event` can be part of an unquoted command."""
+    """Some of argparse's messages quote the argument they refuse, which for
+    `on-event` and beside `--on-event` can be part of an unquoted command."""
     refuse = parser.error
 
     def error(message):
         given = (a.split("=", 1)[0] for a in sys.argv[1:])
-        hide = any(len(a) >= 4 and "--on-event".startswith(a) for a in given)
+        hide = "on-event" in sys.argv[1:] or any(
+            len(a) >= 4 and "--on-event".startswith(a) for a in given)
         refuse(_UNSHOWN_ARGUMENTS if hide else message)
 
     parser.error = error
@@ -10680,6 +10681,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="Operate ralphd autonomous coding jobs")
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    # this parser refuses what stands before the command, and in some versions
+    # of Python (3.11, 3.12.3) also an ambiguous option after it
+    _hide_arguments_beside_on_event(p)
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("start", help="launch a job container")

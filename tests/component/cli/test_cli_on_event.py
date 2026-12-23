@@ -303,11 +303,25 @@ def test_a_run_whose_directory_is_gone_can_still_be_listed_and_removed(desk):
     # argparse quotes these two in its own messages
     ("my-run", f"--={SECRET}"),
     ("my-run", f"--help={SECRET}"),
+    ("my-run", "--exec", "true", f"--={SECRET}"),
 ])
 def test_a_usage_error_exits_2_and_registers_nothing(desk, argv):
     result = desk.cli("on-event", *argv)
 
     assert result.returncode == 2 and result.stdout == ""
+    assert not desk.store.root.exists()
+
+
+@pytest.mark.parametrize("argv", [
+    ("--exec", SECRET, "on-event", "my-run"),
+    (f"--={SECRET}", "on-event", "my-run"),
+    (f"--json={SECRET}", "on-event", "my-run"),
+])
+def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
+    """ralphctl's own parser refuses it, not that of `on-event`."""
+    result = desk.cli(*argv)
+
+    assert result.returncode == 2 and "not shown" in result.stderr
     assert not desk.store.root.exists()
 
 
