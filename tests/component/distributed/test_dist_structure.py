@@ -11,14 +11,18 @@ Three things hold of it:
 The tables are written by hand. A call that moves is moved here too: nothing derives them from the
 source they are checked against.
 
-A call is a function's own body naming its callee, so a callback handed on counts as one; a nested
-function is a function of its own. Where the source does not say which class a receiver is, a method
-is known by its name alone.
+A call is a function's own body calling its callee. A body that hands it on as a callback says so in
+the tables (`&name`), and the function of the package it is handed to calls it by an edge of its own,
+`.name`. One that only names it, or looks it up and stops there, does neither (`Resolver.calls_of`). A
+nested function is a function of its own. Where the source does not say which class a receiver is, a
+method is known by its name alone. Who may write is judged more strictly: naming a writer is enough.
 """
 
 from __future__ import annotations
 
 import ast
+import builtins
+import functools
 import re
 from collections import Counter
 from collections.abc import Iterator
@@ -55,6 +59,8 @@ class Function:
     class's own statements, and a table (a dict a module or an ``__init__`` holds), are read as one too."""
 
     refs: set[str] = field(default_factory=set)  # names of the package, or `.name` for any other
+    # how often it calls each, `&name` how often it hands one on, `table[1]` for a column
+    called: Counter = field(default_factory=Counter)
     asks: Counter = field(default_factory=Counter)  # guard id -> how often the seam is asked about it
     transition_refs: set[str] = field(default_factory=set)  # those inside an argument of `.transition(`
     other_refs: set[str] = field(default_factory=set)  # those read anywhere else
@@ -86,7 +92,7 @@ def scopes(tree: ast.Module, module: str) -> dict[str, tuple[list[ast.AST], str 
                 visit_nested(statement.body, name, inside)
                 if in_class and statement.name == "__init__":
                     for target, value in tables(statement.body, "self"):
-                        found[f"{qual}.{target}"] = ([value], inside)
+                        found[f"{qual}.{target}"] = (value, inside)
             elif isinstance(statement, ast.ClassDef):
                 visit(statement.body, f"{qual}.{statement.name}", f"{qual}.{statement.name}", True)
             else:
@@ -105,19 +111,26 @@ def scopes(tree: ast.Module, module: str) -> dict[str, tuple[list[ast.AST], str 
 
     visit(tree.body, module, None, False)
     for target, value in tables(tree.body, None):
-        found[f"{module}.{target}"] = ([value], None)
+        found[f"{module}.{target}"] = (value, None)
     return found
 
 
-def tables(body: list[ast.stmt], owner: str | None) -> Iterator[tuple[str, ast.Dict]]:
-    """The dict displays assigned to a module's names, or to `owner`'s attributes."""
+def tables(body: list[ast.stmt], owner: str | None) -> Iterator[tuple[str, list[ast.AST]]]:
+    """The dict displays assigned to a module's names, or to `owner`'s attributes: each as its name and
+    the dict, and where every value is a tuple also as `name[i]` and its column `i`, one every row has."""
     for statement in body:
         if isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.Dict):
             for target in statement.targets if isinstance(statement, ast.Assign) else [statement.target]:
                 if owner is None and isinstance(target, ast.Name):
-                    yield target.id, statement.value
-                elif isinstance(target, ast.Attribute) and getattr(target.value, "id", None) == owner:
-                    yield target.attr, statement.value
+                    name = target.id
+                elif owner and isinstance(target, ast.Attribute) and getattr(target.value, "id", None) == owner:
+                    name = target.attr
+                else:
+                    continue
+                yield name, [statement.value]
+                rows = [row.elts for row in statement.value.values if isinstance(row, ast.Tuple)]
+                if rows and len(rows) == len(statement.value.values):
+                    yield from ((f"{name}[{i}]", list(column)) for i, column in enumerate(zip(*rows, strict=False)))
 
 
 def imports(tree: ast.Module) -> dict[str, str]:
@@ -151,6 +164,10 @@ def class_name(node: ast.AST | None) -> ast.AST | None:
     return node if last.lstrip("_")[:1].isupper() else None
 
 
+Way = tuple[str, list[ast.Call]]
+_Found = tuple[bool, str, list[ast.Call]]
+
+
 class Resolver:
     """How one module's names read."""
 
@@ -158,7 +175,10 @@ class Resolver:
         self.scopes = scopes(tree, module)
         self.module = module
         self.imported = imports(tree)
+        self._own: dict[str, list[ast.AST]] = {}
+        self.parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
         self.defined = set(self.scopes) | {name.rpartition(".")[0] for name in self.scopes}
+        self.tables = {name for name, (body, _) in self.scopes.items() if [type(one) for one in body] == [ast.Dict]}
         self.held: dict[str, dict[str, str]] = {}  # function or class -> name or attribute -> its class
         for node in ast.walk(tree):
             if isinstance(node, _DEFS):
@@ -231,6 +251,83 @@ class Resolver:
             return f"{held}.{node.attr}" if held and not held.startswith(".") else f".{node.attr}"
         return None
 
+    def own(self, scope: str) -> list[ast.AST]:
+        """The nodes of `scope` as they were when it was first asked for."""
+        if scope not in self._own:
+            roots = [root for root in self.scopes[scope][0] if not isinstance(root, (*_DEFS, ast.ClassDef))]
+            self._own[scope] = [node for root in roots for node in own_nodes(root)]
+        return self._own[scope]
+
+    def calls_of(self, node: ast.AST, scope: str) -> list[Way]:
+        """Each way `scope` calls the function `node` refers to, or hands it on: what `Function.called`
+        says of it, and the calls that takes, any `partial` first and the one that runs a lambda last. The
+        value is followed through a lookup, a dict display, a `partial`, a lambda, a parameter's default
+        and a name bound once. Anywhere else it is only named, and that is no call."""
+        name = self.reference(node, scope)
+        if scope.partition("[")[0] in self.tables:
+            return [(name, [])] if self._is_entry(node, scope) else []
+        return [(f"{'&' * handed}{name}{column}", calls)
+                for handed, column, calls in self._follow(node, scope, name in self.tables, False)]
+
+    def _is_entry(self, node: ast.AST, scope: str) -> bool:
+        """Whether a table holds `node`, itself or within a `partial` or a tuple: what its readers call."""
+        parent = self.parents[node]
+        while isinstance(parent, ast.Tuple) or (_is_partial(parent) and parent.func is not node):
+            node, parent = parent, self.parents[parent]
+        return isinstance(parent, ast.Dict) and node in parent.values
+
+    def _follow(self, node: ast.AST, scope: str, table: bool, looked_up: bool) -> Iterator[_Found]:
+        """(whether it is handed on and not called, the column looked up, the calls)"""
+        parent = self.parents.get(node)
+        if isinstance(parent, ast.keyword):
+            node, parent = parent, self.parents[parent]
+        if isinstance(parent, ast.Call):
+            if parent.func is not node and _is_partial(parent):
+                for handed, column, calls in self._follow(parent, scope, table, looked_up):
+                    yield handed, column, [parent, *calls]
+            elif table and not (looked_up and parent.func is node):
+                return  # a table is called by calling what is looked up in it
+            elif parent.func is node or getattr(parent.func, "id", None) not in dir(builtins):
+                around = parent
+                while around in self.parents and not isinstance(around, (*_DEFS, ast.Lambda)):
+                    around = self.parents[around]
+                if isinstance(around, ast.Lambda):  # nothing is called before the lambda is
+                    for _, _, calls in self._follow(around, scope, False, False):
+                        yield parent.func is not node, "", [parent, *calls]
+                else:
+                    yield parent.func is not node, "", [parent]
+        elif isinstance(parent, ast.Subscript) and parent.value is node:
+            yield from self._follow(parent, scope, table, True)
+        elif isinstance(parent, ast.Dict) and node in parent.values:
+            yield from self._follow(parent, scope, True, False)
+        elif isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node:
+            for target in parent.targets if isinstance(parent, ast.Assign) else [parent.target]:
+                if isinstance(target, ast.Name):
+                    yield from self._loads(target.id, scope, 1, table, looked_up)
+                elif isinstance(target, ast.Tuple) and looked_up:
+                    for i, one in enumerate(target.elts):
+                        if isinstance(one, ast.Name):
+                            for handed, _, calls in self._loads(one.id, scope, 1, table, looked_up):
+                                yield handed, f"[{i}]", calls
+        elif isinstance(parent, ast.arguments):
+            positional = [*parent.posonlyargs, *parent.args]
+            defaults = [*zip(reversed(positional), reversed(parent.defaults))]
+            defaults += zip(parent.kwonlyargs, parent.kw_defaults)
+            for argument in (argument for argument, default in defaults if default is node):
+                yield from self._loads(argument.arg, scope, 0, table, looked_up)
+
+    def _loads(self, name: str, scope: str, bound: int, table: bool, looked_up: bool) -> Iterator[_Found]:
+        """Follow each read of a local name that `scope` binds `bound` times and no more."""
+        found = [node for node in self.own(scope) if isinstance(node, ast.Name) and node.id == name]
+        reads = [node for node in found if isinstance(node.ctx, ast.Load)]
+        if len(found) - len(reads) == bound:
+            for node in reads:
+                yield from self._follow(node, scope, table, looked_up)
+
+
+def _is_partial(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", None)) == "partial"
+
 
 def asked(node: ast.AST) -> list[ast.Constant]:
     """The ids a call of the seam's `enabled` asks about, one for each branch of a conditional."""
@@ -248,14 +345,14 @@ def read_module(module: str, source: str) -> tuple[dict[str, Function], list[tup
     resolver = Resolver(tree, module)
     functions: dict[str, Function] = {}
     statements: list[tuple[str, str, bool]] = []
-    for name, (body, _) in resolver.scopes.items():
+    for name in resolver.scopes:
         found = functions[name] = Function()
         held: set[int] = set()  # the string nodes that are a `Write`'s statement
         handed: set[int] = set()  # the nodes inside an argument of `.transition(`
-        own = [root for root in body if not isinstance(root, (*_DEFS, ast.ClassDef))]
-        for node in (one for root in own for one in own_nodes(root)):
+        for node in resolver.own(name):
             if (reference := resolver.reference(node, name)) is not None:
                 found.refs.add(reference)
+                found.called.update(called for called, _ in resolver.calls_of(node, name))
                 if id(node) not in handed:
                     found.other_refs.add(reference)
             found.asks.update(one.value for one in asked(node))
@@ -317,18 +414,25 @@ class Package:
 
     def names(self, reference: str, callee: str) -> bool:
         """Whether `reference` can be `callee`: by name alone for a method of an object whose class the
-        source does not say, and for a `.name` callee (a callback or a field)."""
+        source does not say, and for a `.name` callee (a callback or a field). `&` marks both or neither."""
+        if reference.startswith("&") != callee.startswith("&"):
+            return False
+        reference, callee = reference.removeprefix("&"), callee.removeprefix("&")
         if reference == callee:
             return True
         if callee.startswith("."):
             return reference.endswith(callee)
-        return reference == f".{callee.rpartition('.')[2]}" and self.is_method(callee)
+        holder, _, method = reference.rpartition(".")
+        unsaid = not holder or holder in INTERFACES
+        return unsaid and method == callee.rpartition(".")[2] and self.is_method(callee)
 
-    def calls(self, caller: str, callee: str) -> bool:
-        found = self.functions.get(caller)
-        return found is not None and any(self.names(reference, callee) for reference in found.refs)
+    def calls(self, caller: str, callee: str) -> int:
+        """In how many places."""
+        called = self.functions.get(caller, Function()).called
+        return sum(times for reference, times in called.items() if self.names(reference, callee))
 
     def who_calls(self, callee: str) -> set[str]:
+        """Every function that so much as names it."""
         found = set(self.referrers.get(callee, ()))
         if self.is_method(callee):
             found |= self.referrers.get(f".{callee.rpartition('.')[2]}", set())
@@ -343,14 +447,19 @@ def package_sources() -> dict[str, str]:
 
 # caller: what its own body calls. A name is a sibling's in the caller's module unless it starts with a
 # module's; `.name` is a callback or a field, whoever holds it; `!id` is a guard the caller asks the seam
-# about, `!id*2` two such asks. `Class._name` of a dict is the table itself
+# about. `name*2` is called in two places, `!id*2` asked about in two. `&name` is one it does not call but
+# hands on, to a function that is declared too when it is the package's. `Class._name` of a dict is the
+# table itself, `_name[1]` the second column of one whose values are tuples
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
-    "controller.start.main": "serve_forever",
-    "controller.start.serve_forever": "controller.links.serve_link controller.admin_server.serve",
+    "controller.start.main": "&serve_forever _start",
+    "controller.start._start": ".serve",
+    "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
+    " protocol.transport.listen",
+    "protocol.transport.listen": "&.handler",
     "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link",
     "controller.links.accept_hello": "controller.manifest_transition.apply_hello",
-    "controller.manifest_transition.apply_hello": "apply_hello.decide controller.ledger.Ledger.transition"
+    "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
     "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
     "controller.manifest_transition._judge": "header_stop_causes entry_stop_causes self_conflicts"
@@ -369,7 +478,7 @@ CALLS: dict[str, str] = {
     "controller.manifest_entries._Entries.judge_records": "controller.compat.judge _Entries.apply"
     " !owned_by_reporter !causes_before_apply",
     "controller.manifest_entries._Entries.judge_owners": "!owned_by_reporter*2",
-    "controller.manifest_entries._Entries.judge_locks": "_Entries.judge_holder",
+    "controller.manifest_entries._Entries.judge_locks": "_Entries.judge_holder*2",
     "controller.manifest_entries._Entries.judge_holder": "!owned_by_reporter !other_root_is_copy"
     " !observation_beside_any_record",
     "controller.manifest_entries._Entries.judge_reports": "history_holds predecessor_holds ack_refusal_holds",
@@ -377,7 +486,7 @@ CALLS: dict[str, str] = {
     "controller.manifest_entries._Entries.judge_missing": "!missing_check_own_only !missing_record_after_tuple"
     " !missing_record_holds",
     "controller.manifest_entries._Entries.judge_own_causes": "_Entries.judge_tuple _Entries.judge_result"
-    " _Entries.judge_own_causes.judged",
+    " _Entries.judge_own_causes.judged &_Entries.judge_own_causes.judged",
     "controller.manifest_entries._Entries.judge_own_causes.judged": "!every_entry_cause",
     "controller.manifest_entries._Entries.judge_result": ".judged",
     "controller.manifest_entries._Entries.judge_tuple": "controller.completion.tuple_causes"
@@ -388,7 +497,7 @@ CALLS: dict[str, str] = {
     "controller.manifest_entries.predecessor_holds": "_report_holds",
     "controller.manifest_entries._report_holds": "!owned_by_reporter",
     "controller.manifest_entries.ack_refusal_holds": "!owned_by_reporter",
-    "controller.compat.judge": "_launcher_cause _is_free !live_vs_completion_pending !first_tuple_final"
+    "controller.compat.judge": "_launcher_cause*2 _is_free !live_vs_completion_pending !first_tuple_final"
     " !readopt_pending_live !live_vs_never_started !unlisted_pair_holds",
     "controller.compat._launcher_cause": "!entry_agrees_with_launcher",
     "controller.compat._is_free": "!lock_read_by_holder",
@@ -396,23 +505,23 @@ CALLS: dict[str, str] = {
     "controller.stop_holds.hold_writes": "!holds_never_lift",
     # -- the controller: a worker's frames --
     "controller.links.receive": "_take",
-    "controller.links._take": "_decoded _control controller.assignments.receive_frame"
+    "controller.links._take": "_decoded _control controller.assignments.receive_frame*2"
     " protocol.ordering.Inbound.offer protocol.ordering.Inbound.next !dispose_refused_frames",
     "controller.links._decoded": "protocol.frames.decode_frame",
     "controller.links._control": "controller.delivery.retransmit",
-    "controller.assignments.receive_frame": "receive_frame.stops receive_frame.holds receive_frame.duplicate"
-    " receive_frame.ordinary controller.classification.receive",
-    "controller.classification.receive": "receive.decide controller.ledger.Ledger.transition",
+    "controller.assignments.receive_frame": "&receive_frame.stops &receive_frame.holds &receive_frame.duplicate"
+    " &receive_frame.ordinary controller.classification.receive",
+    "controller.classification.receive": "&receive.decide controller.ledger.Ledger.transition",
     "controller.classification.receive.decide": "classify .ordinary",
-    "controller.classification.classify": "_decode .stop_evidence .contradictions .duplicate"
-    " controller.stop_holds.stop_writes controller.stop_holds.hold_writes !stop_admission"
+    "controller.classification.classify": "_decode*2 .stop_evidence*2 .contradictions*2 .duplicate"
+    " controller.stop_holds.stop_writes*3 controller.stop_holds.hold_writes*2 !stop_admission"
     " !held_evidence_still_judged !hold_admission",
     "controller.classification._decode": "protocol.frames.decode_frame",
     "controller.assignments.receive_frame.stops": "_answers_binding",
     "controller.assignments._answers_binding": "protocol.equality.same_target",
-    "controller.assignments.receive_frame.holds": "_REPORTS _finished_holds controller.events.contradiction"
+    "controller.assignments.receive_frame.holds": "_REPORTS[1] _finished_holds controller.events.contradiction"
     " !owned_by_reporter",
-    "controller.assignments._REPORTS": "controller.manifest_entries.history_holds"
+    "controller.assignments._REPORTS[1]": "controller.manifest_entries.history_holds"
     " controller.manifest_entries.predecessor_holds controller.manifest_entries.ack_refusal_holds",
     "controller.assignments.receive_frame.duplicate": "controller.events.repeats protocol.equality.same_tuple",
     "controller.assignments._finished_holds": "controller.completion.tuple_causes !owned_by_reporter"
@@ -422,47 +531,51 @@ CALLS: dict[str, str] = {
     "controller.events.contradiction": "protocol.equality.same_event !seq_gap_is_contradiction !nothing_above_final",
     # -- the controller: the welcome, dispatch and sends --
     "controller.links.admit": "welcome controller.assignments.resends_for controller.assignments.hand_out"
-    " controller.commands.hand_out controller.assignments.dispatch",
+    " controller.commands.hand_out controller.assignments.dispatch controller.ledger.Ledger.read*2",
     "controller.assignments.dispatch": "_assign hand_out controller.ledger.Ledger.transition",
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
-    "controller.ledger.Ledger.transition": "!ledger_atomic",
+    "controller.ledger.Ledger.transition": "Ledger._commit*2 !ledger_atomic",
+    "controller.ledger.Ledger._commit": ".decide",
+    "controller.ledger.Ledger.read": ".look",
     "controller.assignments.resends_for": "_may_resend",
     "controller.assignments._may_resend": "_abort_bars superseded !resend_only_if_assignable",
     "controller.assignments._abort_bars": "!abort_bars_launch",
     "controller.assignments.superseded": "!epoch_check",
-    "controller.assignments.hand_out": "hand_out.queue",
-    "controller.assignments.hand_out.queue": "sendable _still controller.delivery.send_numbered !send_revalidates",
+    "controller.assignments.hand_out": "&hand_out.queue controller.ledger.Ledger.read",
+    "controller.assignments.hand_out.queue": "sendable &_still controller.delivery.send_numbered !send_revalidates",
     "controller.assignments._still": "sendable _abort_bars",
     "controller.assignments.sendable": "_may_resend superseded",
     "controller.delivery.send_numbered": "arm",
-    "controller.delivery.arm": "_interval",
+    "controller.delivery.arm": "&_interval protocol.clock.SystemClock.call_later",
+    "protocol.clock.SystemClock.call_later": "&.callback",
     "controller.delivery._interval": "retransmit",
-    "controller.delivery.retransmit": "retransmit.look",
+    "controller.delivery.retransmit": "&retransmit.look controller.ledger.Ledger.read",
     "controller.delivery.retransmit.look": ".still !end_link_on_dead_frame",
-    "controller.commands.hand_out": "hand_out.queue",
-    "controller.commands.hand_out.queue": "_chosen _passes _still controller.delivery.send_numbered"
+    "controller.commands.hand_out": "&hand_out.queue controller.ledger.Ledger.read",
+    "controller.commands.hand_out.queue": "_chosen _passes &_still controller.delivery.send_numbered"
     " !send_revalidates",
     "controller.commands._still": "_chosen _passes",
     "controller.commands._chosen": "controller.assignments.superseded !stop_admission !hold_admission"
     " !command_state_at_send",
     "controller.commands._passes": "controller.assignments.sendable",
     # -- the controller: the admin verbs --
-    "controller.admin_server.serve": "_connection",
+    "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
     "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort",
-    "controller.admin_server.Admin._register": "Admin._register.decide",
+    "controller.admin_server.Admin._register": "&Admin._register.decide controller.ledger.Ledger.transition",
     "controller.admin_server.Admin._register.decide": "_refuse_under_stop",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._submit": "Admin._submit.decide controller.assignments.dispatch",
+    "controller.admin_server.Admin._submit": "&Admin._submit.decide controller.ledger.Ledger.transition"
+    " controller.assignments.dispatch",
     "controller.admin_server.Admin._submit.decide": "_refuse_under_stop !hold_admission !owner_check",
     "controller.admin_server.Admin._resume": "controller.assignments.resume",
-    "controller.assignments.resume": "_resume hand_out",
+    "controller.assignments.resume": "_resume hand_out controller.ledger.Ledger.transition",
     "controller.assignments._resume": "!stop_admission !hold_admission !owner_check !resume_needs_verdict",
     "controller.admin_server.Admin._command": "Admin._bound",
     "controller.admin_server.Admin._abort": "Admin._bound",
     "controller.admin_server.Admin._bound": "controller.commands.request",
-    "controller.commands.request": "_bind hand_out",
+    "controller.commands.request": "_bind hand_out controller.ledger.Ledger.transition",
     "controller.commands._bind": "protocol.equality.same_binding !id_bound_once !stop_admission !hold_admission"
     " !abort_needs_live_link !command_refused_offline",
     # -- the protocol's own decisions --
@@ -480,21 +593,24 @@ CALLS: dict[str, str] = {
     # -- the worker: start, link and scan --
     "worker.start.main": "sole_worker serve_forever",
     "worker.start.sole_worker": "!worker_locked",
-    "worker.start.serve_forever": "serve_forever.session worker.link.stay_linked worker.records.WorkerRecords.unfinish_begun"
-    " worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
+    "worker.start.serve_forever": "&serve_forever.session worker.link.stay_linked"
+    " worker.records.WorkerRecords.unfinish_begun"
+    " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
     " worker.launch.Launches.run",
     "worker.start.serve_forever.session": "worker.session.Session",
-    "worker.link.stay_linked": "worker.scan.greet .session worker.session.Session.handle",
+    "worker.link.stay_linked": "worker.scan.greet .session SocketLink.serve &worker.session.Session.handle",
+    "worker.link.SocketLink.serve": ".handle",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
-    "worker.scan.Scanner._scan": "Scanner._until_stable Scanner._entries !failed_scan_header_only",
-    "worker.scan.Scanner._until_stable": "Scanner._read !scan_until_stable",
+    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only",
+    "worker.scan.Scanner._until_stable": "Scanner._read*2 !scan_until_stable",
     "worker.scan.Scanner._read": "Scanner._observe",
     "worker.scan.Scanner._observe": "!log_every_foreign_lock !evidence_logged_before_send",
     "worker.scan.Scanner._entries": "protocol.manifest.record_digest !orphan_command_entries",
     "worker.launcher_client.LauncherClient.bind": "LauncherClient._connect",
     "worker.launcher_client.LauncherClient._connect": "!run_root_binding",
-    "worker.records.WorkerRecords.unfinish_begun": "WorkerRecords._unfinish_begun",
+    "worker.records.WorkerRecords.unfinish_begun": "&WorkerRecords._unfinish_begun worker.serializer.Serializer.write",
+    "worker.serializer.Serializer.write": ".step",
     "worker.records.WorkerRecords._unfinish_begun": "!unfinished_is_final",
     "worker.records.superseded": "!epoch_check",
     # -- the worker: the controller's frames --
@@ -506,13 +622,13 @@ CALLS: dict[str, str] = {
     "worker.session.Session._apply": "Session._assigned Session._commanded",
     "worker.session.Session._assigned": "protocol.manifest.record_digest worker.records.WorkerRecords.accept"
     " !worker_refuses_live_predecessor",
-    "worker.records.WorkerRecords.accept": "WorkerRecords._accept",
+    "worker.records.WorkerRecords.accept": "WorkerRecords._accept worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._accept": "superseded protocol.equality.same_assignment",
     "worker.session.Session._link_acked": "Session._arm",
     "worker.session.Session._event_acked": "Session._committed Session._arm",
     "worker.session.Session._committed": "Session._refuse_position !ack_range_check",
     "worker.session.Session._refuse_position": "!ack_refusal_reported",
-    "worker.session.Session._arm": "Session._waiting Session._interval",
+    "worker.session.Session._arm": "Session._waiting &Session._interval protocol.clock.SystemClock.call_later",
     "worker.session.Session._waiting": "!event_ack_recovery",
     "worker.session.Session._interval": "Session._repeat",
     "worker.session.Session._repeat": "!event_ack_recovery",
@@ -526,19 +642,19 @@ CALLS: dict[str, str] = {
     "worker.commands._negative": "!finished_record_answer",
     "worker.commands.Commands._start": "Commands._execute",
     "worker.commands.Commands._execute": "Commands._end Commands._apply",
-    "worker.commands.Commands._end": "Commands._ask_end !answer_from_evidence",
+    "worker.commands.Commands._end": "Commands._ask_end*2 !answer_from_evidence",
     "worker.commands.Commands._apply": "!answer_from_evidence",
     "worker.commands.Commands.reissue": "Commands._reissue !abort_reissued_at_start !reissue_every_start",
     "worker.commands.Commands._reissue": "Commands._ask_end",
     "worker.commands.Commands._ask_end": "!abort_request_retried",
     "worker.ingest.Ingestor.run": "Ingestor.ingest",
     "worker.ingest.Ingestor.ingest": "Ingestor._take",
-    "worker.ingest.Ingestor._take": "read_history Ingestor._complete",
+    "worker.ingest.Ingestor._take": "read_history Ingestor._complete*2",
     "worker.ingest.read_history": "!mark_required !final_mark_equals_source !ingest_within_mark"
     " !prefix_verified_before_send",
     "worker.ingest.Ingestor._complete": "worker.completion.construct Ingestor._write_completion",
     "worker.ingest.Ingestor._write_completion": "worker.records.WorkerRecords.finish",
-    "worker.records.WorkerRecords.finish": "WorkerRecords._complete",
+    "worker.records.WorkerRecords.finish": "WorkerRecords._complete worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._complete": "WorkerRecords._move",
     "worker.records.WorkerRecords._move": "protocol.equality.same_tuple",
     "worker.completion.construct": "!never_started_tuple !completion_built_from_evidence",
@@ -547,22 +663,22 @@ CALLS: dict[str, str] = {
     # -- the launcher --
     "launcher.server.main": "serve_forever launcher.launcher.Launcher.open",
     "launcher.server.serve_forever": "serve _poll_forever",
-    "launcher.server.serve": "_connection",
+    "launcher.server.serve": "&_connection",
     "launcher.server._connection": "launcher.launcher.Launcher.handle",
     "launcher.server._poll_forever": "launcher.launcher.Launcher.poll",
     "launcher.launcher.Launcher.open": "Launcher._reconcile !launcher_start_reconcile",
-    "launcher.launcher.Launcher._reconcile": "Launcher._reconcile_run_root !launcher_scoped",
+    "launcher.launcher.Launcher._reconcile": "Launcher._reconcile_run_root*2 !launcher_scoped",
     "launcher.launcher.Launcher._reconcile_run_root": "Launcher._settle_row Launcher._finish_begin",
     "launcher.launcher.Launcher._settle_row": "Launcher._observe_adopted",
     "launcher.launcher.Launcher._finish_begin": "Launcher._never_start",
-    "launcher.launcher.Launcher.handle": "Launcher._handle !launcher_probe_serialized",
+    "launcher.launcher.Launcher.handle": "Launcher._handle*2 !launcher_probe_serialized",
     "launcher.launcher.Launcher.poll": "Launcher._observe",
     "launcher.launcher.Launcher._handle": "Launcher._root Launcher._observe Launcher._start Launcher._end",
     "launcher.launcher.Launcher._root": "!run_root_binding",
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
     " !unmatched_exit_ambiguous",
     "launcher.launcher.Launcher._child_exit": "!signal_proves_abort",
-    "launcher.launcher.Launcher._end": "Launcher._never_start Launcher._signal !retry_keeps_command_id"
+    "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._signal !retry_keeps_command_id"
     " !abort_effect_per_id",
     "launcher.launcher.Launcher._signal": "!pidfd_signal",
     "launcher.launcher.Launcher._never_start": "Launcher._end_before_start",
@@ -692,6 +808,8 @@ CALLBACKS: dict[str, tuple[str, str, str]] = {
         "controller.assignments.receive_frame", "controller.classification.receive", "ordinary",
     ),
 }
+# an attribute of this class is one of any class that has its methods
+INTERFACES = {"protocol.clock.Clock"}
 # the fake engine stands for the engine, so no line of the package asks about these
 ENGINE_GUARDS = {"source_before_identity"}
 LEDGER_COMMIT = "controller.ledger.Ledger._commit"
@@ -708,24 +826,28 @@ BEFORE_THE_LEDGER: dict[str, str] = {
 
 
 def module_of(scope: str, package: Package) -> str:
-    parts = scope.split(".")
+    parts = scope.removeprefix("&").split(".")
     return next(m for n in range(len(parts), 0, -1) if (m := ".".join(parts[:n])) in package.sources)
 
 
 def spelled(caller: str, item: str, package: Package) -> str:
     """A table's name for a callee, in full."""
+    if item.startswith("&"):
+        return f"&{spelled(caller, item[1:], package)}"
     if item.startswith(".") or any(item.startswith(f"{module}.") for module in package.sources if "." in module):
         return item
     return f"{module_of(caller, package)}.{item}"
 
 
-def declared_calls(package: Package) -> list[tuple[str, str]]:
-    return [
-        (caller, spelled(caller, item, package))
-        for caller, listed in CALLS.items()
-        for item in listed.split()
-        if not item.startswith("!")
-    ]
+def declared_calls(package: Package) -> dict[tuple[str, str], int]:
+    """(caller, callee) -> in how many places it calls it, or more."""
+    found = {}
+    for caller, listed in CALLS.items():
+        for item in listed.split():
+            if not item.startswith("!"):
+                callee, _, times = item.partition("*")
+                found[caller, spelled(caller, callee, package)] = int(times or 1)
+    return found
 
 
 def declared_asks() -> dict[tuple[str, str], int]:
@@ -741,8 +863,10 @@ def declared_asks() -> dict[tuple[str, str], int]:
 
 def call_problems(package: Package) -> list[str]:
     """What `CALLS` says and the source does not, and each ask of the seam `CALLS` does not say."""
-    found = [f"{caller} no longer calls {callee}" for caller, callee in declared_calls(package)
-             if not package.calls(caller, callee)]
+    found = []
+    for (caller, callee), listed in declared_calls(package).items():
+        if (there := package.calls(caller, callee)) < listed:
+            found.append(f"{caller} no longer calls {callee}" + f" in {listed} places but {there}" * bool(there))
     declared = declared_asks()
     asks = {(name, guard): times for name, one in package.functions.items() for guard, times in one.asks.items()}
     for caller, guard in sorted(set(declared) | set(asks)):
@@ -757,7 +881,7 @@ def reached(package: Package, entry: str) -> set[str]:
     callees: dict[str, list[str]] = {}
     for caller, callee in declared_calls(package):
         if package.calls(caller, callee):
-            callees.setdefault(caller, []).append(callee)
+            callees.setdefault(caller, []).append(callee.removeprefix("&"))
     asks = declared_asks()
     seen, waiting = set(), [entry]
     while waiting:
@@ -790,7 +914,7 @@ def write_problems(package: Package) -> list[str]:
                   if ref.endswith((".executescript", ".executemany"))]
     for writer, caller in HANDED.items():
         holder = package.functions.get(caller, Function())
-        if not package.calls(caller, writer):
+        if not (package.calls(caller, writer) or package.calls(caller, f"&{writer}")):
             found.append(f"{caller} no longer calls {writer}")
         if writer not in holder.transition_refs:
             found.append(f"{caller} hands {writer} to no transition")
@@ -810,7 +934,7 @@ def write_problems(package: Package) -> list[str]:
                   for other in sorted(package.who_calls(writer) - {holder})]
         users = {name for name, one in package.functions.items()
                  if (name == receiver or name.startswith(f"{receiver}.")) and f".{parameter}" in one.refs}
-        if not users:
+        if not any(package.calls(user, f".{parameter}") for user in users):
             found.append(f"{receiver} no longer calls its {parameter}")
         found += [f"{user} calls {writer} outside a transition" for user in sorted(users - declared)]
     for writer, allowed in BEFORE_THE_LEDGER.items():
@@ -819,9 +943,14 @@ def write_problems(package: Package) -> list[str]:
     return found
 
 
+@functools.cache
+def whole_package() -> Package:
+    return Package(package_sources())
+
+
 @pytest.fixture(scope="module")
 def package() -> Package:
-    return Package(package_sources())
+    return whole_package()
 
 
 def test_each_declared_call_is_there_and_each_guard_asked_is_declared(package: Package) -> None:
@@ -850,7 +979,7 @@ def test_every_declared_caller_is_reached_from_an_entry_point(package: Package) 
         name = waiting.pop()
         if name not in seen:
             seen.add(name)
-            waiting += [callee for caller, callee in calls if caller == name]
+            waiting += [callee.removeprefix("&") for caller, callee in calls if caller == name]
     assert sorted(set(CALLS) - seen) == []
 
 
@@ -872,20 +1001,85 @@ def planted(package: Package, scope: str, change) -> Package:
     module = module_of(scope, package)
     tree = ast.parse(package.sources[module])
     resolver = Resolver(tree, module)
-    roots = [root for root in resolver.scopes[scope][0] if not isinstance(root, (*_DEFS, ast.ClassDef))]
-    assert change(resolver, [node for root in roots for node in own_nodes(root)]), "nothing was planted"
+    assert change(resolver, resolver.own(scope)), "nothing was planted"
     copy = package.changed(module, ast.unparse(tree))
     assert [name for name in copy.read if copy.read[name] is not package.read[name]] == [module]
     return copy
 
 
+def referring(package: Package, resolver: Resolver, scope: str, callee: str) -> list[ast.AST]:
+    """The nodes of `scope` that name `callee`, or the table it is a column of."""
+    named = callee.removeprefix("&").partition("[")[0]
+    return [node for node in resolver.own(scope)
+            if (ref := resolver.reference(node, scope)) is not None and package.names(ref, named)]
+
+
 def without_call(package: Package, scope: str, callee: str) -> Package:
+    """`scope` no longer names `callee`."""
     def change(resolver: Resolver, nodes: list[ast.AST]) -> int:
-        calls = [node for node in nodes
-                 if (ref := resolver.reference(node, scope)) is not None and package.names(ref, callee)]
+        calls = referring(package, resolver, scope, callee)
         for node in calls:
             setattr(node, "id" if isinstance(node, ast.Name) else "attr", REMOVED)
         return len(calls)
+
+    return planted(package, scope, change)
+
+
+def uncall(resolver: Resolver, call: ast.Call, arguments: bool = True) -> None:
+    """Put the callee of `call`, and its arguments with it, still evaluated, where the call was."""
+    left: ast.expr = call.func
+    if arguments:
+        left = ast.Tuple([call.func, *call.args, *(keyword.value for keyword in call.keywords)], ast.Load())
+    parent = resolver.parents[call]
+    for name, value in ast.iter_fields(parent):
+        if value is call:
+            setattr(parent, name, left)
+        elif isinstance(value, list):
+            value[:] = [left if one is call else one for one in value]
+    resolver.parents[left] = parent
+    resolver.parents.update((child, left) for child in ast.iter_child_nodes(left))
+
+
+@functools.cache
+def parsed(module: str, source: str) -> Resolver:
+    return Resolver(ast.parse(source), module)
+
+
+def ways(package: Package, resolver: Resolver, scope: str, callee: str) -> list[list[ast.Call]]:
+    """The calls of each way of `scope` to `callee`: of those that hand it on, for an `&` callee."""
+    return [calls for node in referring(package, resolver, scope, callee)
+            for called, calls in resolver.calls_of(node, scope) if called.startswith("&") or not callee.startswith("&")]
+
+
+def calls_on_the_way(package: Package, scope: str, callee: str) -> int:
+    """How many calls the longest way from the name of `callee` takes to be a call of it."""
+    module = module_of(scope, package)
+    resolver = parsed(module, package.sources[module])
+    return max(map(len, ways(package, resolver, scope, callee)))
+
+
+def with_name_only(
+    package: Package, scope: str, callee: str, which: int, arguments: bool, place: slice = slice(None)
+) -> Package:
+    """`scope` names `callee` as before, but on each way to a call of it (or those of `place`) the call
+    numbered `which` (or the last) is not made: its own callee stands there instead, with or without its
+    arguments."""
+    def change(resolver: Resolver, nodes: list[ast.AST]) -> int:
+        cut = {id(call): call for calls in ways(package, resolver, scope, callee)[place]
+               for call in [calls[min(which, len(calls) - 1)]]}
+        for call in cut.values():
+            uncall(resolver, call, arguments)
+        return len(cut)
+
+    return planted(package, scope, change)
+
+
+def without_asking(package: Package, scope: str, guard: str, which: int) -> Package:
+    """The guard's id and the seam's function are still there, and the one is not called with the other."""
+    def change(resolver: Resolver, nodes: list[ast.AST]) -> int:
+        asks = [node for node in nodes for one in asked(node) if one.value == guard]
+        uncall(resolver, asks[which])
+        return 1
 
     return planted(package, scope, change)
 
@@ -915,8 +1109,8 @@ def without_transition(package: Package, scope: str, writer: str) -> Package:
 
 def required_calls() -> list:
     """Every declared call, the writers' among them, as (caller, callee)."""
-    sources = Package(package_sources())
-    found = declared_calls(sources)
+    sources = whole_package()
+    found = list(declared_calls(sources))
     found += [(caller, writer) for writer, caller in HANDED.items()]
     found += [(spelled(writer, caller, sources), writer)
               for writer, callers in CALLERS.items() for caller in callers.split()]
@@ -924,10 +1118,79 @@ def required_calls() -> list:
     return [pytest.param(caller, callee, id=f"{caller}>{callee}") for caller, callee in sorted(set(found))]
 
 
+def calls_to_cut() -> list:
+    """Each required call with each call on the way to it. A table's entry has none: it is called where
+    the table is read."""
+    found = []
+    for param in required_calls():
+        caller, callee = param.values
+        found += [pytest.param(caller, callee, which, id=f"{param.id}-{which}")
+                  for which in range(calls_on_the_way(whole_package(), caller, callee))]
+    return found
+
+
 @pytest.mark.parametrize("caller, callee", required_calls())
 def test_a_removed_call_is_reported(package: Package, caller: str, callee: str) -> None:
     copy = without_call(package, caller, callee)
     assert f"{caller} no longer calls {callee}" in call_problems(copy) + write_problems(copy)
+
+
+@pytest.mark.parametrize("caller, callee, which", calls_to_cut())
+def test_a_callee_only_named_is_reported(package: Package, caller: str, callee: str, which: int) -> None:
+    for arguments in (True, False):
+        copy = with_name_only(package, caller, callee, which, arguments)
+        assert f"{caller} no longer calls {callee}" in call_problems(copy) + write_problems(copy)
+
+
+@pytest.mark.parametrize(
+    "caller, callee, times, place",
+    [pytest.param(caller, callee, times, place, id=f"{caller}>{callee}-{place}")
+     for (caller, callee), times in declared_calls(whole_package()).items() if times > 1 for place in range(times)],
+)
+def test_a_call_removed_in_one_place_is_reported(
+    package: Package, caller: str, callee: str, times: int, place: int
+) -> None:
+    copy = with_name_only(package, caller, callee, 0, True, slice(place, place + 1))
+    assert f"{caller} no longer calls {callee} in {times} places but {times - 1}" in call_problems(copy)
+
+
+def test_only_a_table_entry_is_called_elsewhere(package: Package) -> None:
+    cut = {param.values[:2] for param in calls_to_cut()}
+    entries = {param.values[0] for param in required_calls() if param.values not in cut}
+    assert entries == {"controller.admin_server.Admin._verbs", "controller.assignments._REPORTS[1]"}
+
+
+def test_what_a_callback_is_handed_to_is_declared(package: Package) -> None:
+    """A call on the way to a declared one goes to a function outside the package, or is declared too."""
+    found = []
+    # `HANDED` says of its callers that they call the ledger's transition
+    declared = {*declared_calls(package), *((one, "controller.ledger.Ledger.transition") for one in HANDED.values())}
+    for param in required_calls():
+        caller, callee = param.values
+        resolver = parsed(module_of(caller, package), package.sources[module_of(caller, package)])
+        for node in referring(package, resolver, caller, callee):
+            for call in (one for _, calls in resolver.calls_of(node, caller) for one in calls):
+                receiver = resolver.reference(call.func, caller)
+                local = isinstance(call.func, ast.Name) and str(receiver).startswith(".")  # `partial`, a parameter
+                own = str(receiver).rpartition(".")[2] == caller.rpartition(".")[2]  # what it wraps, of the same name
+                if call.func is node or receiver is None or local or own:
+                    continue
+                named = {name for name in package.functions if package.names(receiver, name)}
+                if named and not any((caller, name) in declared for name in named):
+                    found.append(f"{caller} hands {callee} to {receiver}")
+    assert found == []
+
+
+def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
+    source = package.sources["controller.admin_server"]
+    ran = "await self._verbs[verb](arguments)"
+    assert source.count(ran) == 1
+    entry = "controller.admin_server.Admin.handle"
+    for left in ("self._verbs[verb]", "(self._verbs[verb], arguments)", "dict(self._verbs, verb=arguments)"):
+        copy = package.changed("controller.admin_server", source.replace(ran, left))
+        assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
+        lost = {f"{entry} no longer reaches {guard}" for guard in ENTRIES[entry].split()}
+        assert lost <= set(reach_problems(copy))
 
 
 @pytest.mark.parametrize(
@@ -937,8 +1200,8 @@ def test_a_removed_call_is_reported(package: Package, caller: str, callee: str) 
 )
 def test_a_removed_ask_is_reported(package: Package, caller: str, guard: str, which: int) -> None:
     times = declared_asks()[caller, guard]
-    copy = without_ask(package, caller, guard, which)
-    assert f"{caller} asks about {guard} {times - 1} times, not {times}" in call_problems(copy)
+    for copy in (without_ask(package, caller, guard, which), without_asking(package, caller, guard, which)):
+        assert f"{caller} asks about {guard} {times - 1} times, not {times}" in call_problems(copy)
 
 
 @pytest.mark.parametrize("writer", sorted(HANDED))

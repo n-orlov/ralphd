@@ -1626,8 +1626,9 @@ categories stands in both.
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
 guards along calls the test names, with every place a guard is asked about among them; and whatever
-writes a catalogue table is called only from a ledger transition. It plants the removal of each named
-call in a copy and requires the check to report it. The fake engine holds `source_before_identity`,
+writes a catalogue table is called only from a ledger transition. A function that is only named, or
+looked up in a table and not run, is not called. The test plants the removal of each named call in a
+copy, of the callee's name and of the call alone, and requires the check to report both. The fake engine holds `source_before_identity`,
 so no line of the package asks about that one.
 
 A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] off.
