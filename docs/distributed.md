@@ -564,6 +564,32 @@ alone, never a worker's buffer or memory:
 - **J8, the abort gate.** No assignment or resend of an assignment is sent or retransmitted once an abort
   is bound to it.
 
+### The schedule driver
+
+`ralphd.testing.distfake.driver` runs fault schedules on the real parts, which the test that composes it
+hands over: the controller with its store and ledger, and two nodes, each the worker's own start and a
+launcher on its run root, in one process. Each process has a fake clock of its own, all reading the same
+time. The links are in memory, through the frame fault proxy, and each engine is a fake engine beside a
+stand-in process that shares its run lock, so a launcher sees a pid, a lock holder and a signal of its
+own. A process death discards that process's objects and opens new ones from what is on disk. A step
+with nothing to act on does nothing.
+
+A step is one of `ralphd.testing.distfake.schedule.STEPS`: cut, stall, black-hole, half-close or restore a
+link and reconnect the nodes in a chosen order; kill the controller between steps or around one of its
+commits (submission, assignment, acceptance, event, binding, completion, verdict, hold, stop); kill a
+worker or a launcher, between steps or at a named point; kill or detach an engine; take and release a run
+lock as an unrelated holder; truncate a source; duplicate, reorder, delay past a reconnect or drop a
+frame or an ack; submit (with or without its dispatch), dispatch, resume, abort, `note`, retry once or
+twice at once, finish an engine, advance the clock and inject evidence no honest worker sends.
+
+After each step the driver delivers, steps engines and polls launchers one transition at a time until
+nothing is left to do, going on by itself to a timer due within a second, and asks J1 to J8 after every
+transition. It asks J7 after each of the controller's commits too: one delivery can release several
+frames, and the events one of them commits before the next holds the run are not committed under the
+hold. The seed of a schedule is the first 8 bytes, big-endian, of the SHA-256 of `<base>:<index>`;
+the same seed gives the same ids, transitions and catalogue. A failed schedule prints its base seed, its
+index, the steps run and the command that replays it.
+
 ### Installations and provisioning
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
