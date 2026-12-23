@@ -589,13 +589,15 @@ detached, a source truncated, or a worker's record removed or its command log da
 starts again; a refused position, an unavailable history and a refused resume are logged in the worker's
 evidence log when planted beside another kind). Otherwise it is forged, as one frame on the node's current
 link or as a change to the manifest of its next `hello` (`ralphd.testing.distfake.injections`). A second
-kind goes into the same manifest, the two in the order named. A kind the state does not allow injects
+kind goes into the same manifest, two that are both told by an entry in the order named. A kind the state does not allow injects
 nothing.
 
 **The mix is stratified.** A fixed table from the index gives max(⌈N/4⌉, 100) of N schedules as
 contradiction schedules, spread evenly over the indexes, the kinds going round-robin, so that each comes
-at least five times from N = 300 on. Two in every twenty of them plant a second kind in one manifest, the
-pair taken in one order and then in the other, stops beside holds among them. A contradiction schedule
+at least five times from N = 300 on. Two in every twenty of them plant a second kind in one manifest. The
+pair is of kinds whose evidence is a manifest entry (`schedule.ENTRY_KINDS`), stops beside holds among
+them, and is taken in one order and then in the other: the entries the controller receives carry the
+evidence of the first kind before that of the second. A contradiction schedule
 begins with a reachable prefix for its kinds, which leaves no launch authority for their runs
 outstanding, and the injection; its remaining steps are drawn as any schedule's.
 

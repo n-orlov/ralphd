@@ -3,7 +3,8 @@
 The table is a function of a schedule's index alone, so the counts are checked at both sizes the suite
 may run at without running a schedule. Every contradiction schedule of the larger size is then started:
 its prefix and its injection, which must raise what each kind it plants requires, the oracles asked
-after every transition.
+after every transition. Of two kinds, the one manifest the controller was handed must carry the evidence
+of the first before that of the second.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ def test_the_table_gives_every_kind_its_quota(count, expected) -> None:
     assert [one.kinds[0] for one in planted[:19]] == list(scheduling.INJECTIONS)
 
     pairs = [one for one in planted if len(one.kinds) == 2]
+    assert {kind for one in pairs for kind in one.kinds} <= set(EVIDENCE)  # each has a place in the order
     assert len(pairs) >= math.ceil(expected / 10)
     orders = Counter(one.kinds for one in pairs)
     assert all(orders[later, earlier] == orders[earlier, later] for earlier, later in orders)
@@ -82,6 +84,52 @@ def test_a_contradiction_schedule_begins_with_its_prefix(count) -> None:
         assert steps[:len(begun)] == begun and begun[-1].name == "inject"
         assert begun[-1].args[0] == plan.kinds[0] and len(begun[-1].args) == (5 if len(plan.kinds) == 2 else 3)
     assert ordinal_of(count + 3, count) == ordinal_of(3, count)  # a replay may name any index
+
+
+def of_run(kind: str, run: str, found) -> bool:
+    return found["entry"] == kind and found["run"] == run
+
+
+# the manifest entry that is the evidence of each kind planted beside another: of the hello, an entry of it
+# and the run planted in
+EVIDENCE = {
+    "execution_mismatch": lambda hello, one, run: (
+        of_run("assignment", run, one) and one["launcher"]["state"] == "refused"
+    ),
+    "unknown_assignment": lambda hello, one, run: of_run("assignment", run, one) and one["assignment"] == "a-forged",
+    "unknown_binding": lambda hello, one, run: of_run("orphan_command", run, one),
+    "command_conflict": lambda hello, one, run: (
+        of_run("assignment", run, one) and any(each["state"] == "done" for each in one["commands"])
+    ),
+    "completion_unproven": lambda hello, one, run: (
+        of_run("assignment", run, one) and one["completion"] is not None and one["completion"]["evidence"] is None
+    ),
+    "launch_ambiguous": lambda hello, one, run: (
+        of_run("assignment", run, one) and one["launcher"]["state"] == "ambiguous"
+    ),
+    "unknown_run": lambda hello, one, run: of_run("lock", scheduling.UNKNOWN_RUN, one),
+    "conflicting_copy": lambda hello, one, run: (
+        of_run("assignment", run, one) and one["installation"] != hello["identity"]
+    ),
+    "rolled_back_record": lambda hello, one, run: (
+        of_run("assignment", run, one) and (one["state"], one["launcher"]["state"]) == ("live", "exited")
+    ),
+}
+
+
+def handed_over_in_order(one, plan: scheduling.Planting) -> None:
+    """The one manifest the controller was handed carries both kinds, in the order of the table."""
+    [hello] = [
+        record["frame"] for record in one.tap.records
+        if (record["event"], record["actor"]) == ("delivery", "controller")
+        and record["type"] == "hello" and record["injected"]
+    ]
+    assert hello["name"] == plan.node
+    places = []
+    for kind, run in zip(plan.kinds, plan.runs):
+        [place] = [at for at, entry in enumerate(hello["entries"]) if EVIDENCE[kind](hello, entry, run)]
+        places.append(place)
+    assert places[0] < places[1], (plan, hello["entries"])
 
 
 def required(one, plan: scheduling.Planting) -> None:
@@ -117,5 +165,7 @@ async def test_every_planting_raises_what_it_requires(tmp_path, monkeypatch, ord
         assert await one.apply(injection), "nothing was injected"
 
         required(one, plan)
+        if len(plan.kinds) == 2:
+            handed_over_in_order(one, plan)
     finally:
         await one.close()

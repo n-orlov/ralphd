@@ -13,9 +13,10 @@ replays it.
 
 **The mix is stratified.** Of the `count` schedules of a run, `contradictions(count)` are contradiction
 schedules, spread evenly over the indexes; `ordinal_of` numbers them and `planting` is the fixed table
-from that number. The kinds (`KINDS`, the refusal matrix's rows 11 to 15 and 17 to 30) go round-robin.
-Two in every twenty plant a second kind in the same manifest, its neighbour in `KINDS`: one the first
-kind then the second, the next the other way round. A contradiction schedule begins with the
+from that number. The kinds (`INJECTIONS`, the refusal matrix's rows 11 to 15 and 17 to 30) go
+round-robin. Two in every twenty, of the first 220, plant a second kind in the same manifest, its
+neighbour in `ENTRY_KINDS`: one the first kind then the second, the next the other way round, and the
+manifest's entries carry the evidence in that order. A contradiction schedule begins with the
 reachable `prefix` of its planting, which leaves no launch authority for its runs outstanding, and the
 `inject` that delivers the evidence; the rest of its steps are drawn as any schedule's.
 """
@@ -86,28 +87,33 @@ LAUNCHER_BARRIERS: tuple[str, ...] = (
 WORKER_BARRIERS: tuple[str, ...] = ("before_start", "before_source", "before_mark", "in_decision")
 
 DIRECTIONS: tuple[str, ...] = ("worker", "controller")
-# the injectable kinds, one per row of D.3 from 11 to 30 but 16, in the order the mix goes round them:
-# the neighbours the two-kind schedules plant together are stops and holds, both ways
-INJECTIONS: tuple[str, ...] = (
-    "unknown_run",  # row 17
-    "conflicting_copy",  # 18
-    "foreign_lock",  # 19
-    "history_conflict",  # 20
-    "completion_conflict",  # 21
-    "completion_unproven",  # 22
-    "holder_record_missing",  # 23
-    "rolled_back_record",  # 24
-    "gen_ahead",  # 11
-    "execution_mismatch",  # 27
+# the injectable kinds whose evidence is one entry of a manifest, so that the evidence of two of them comes
+# in either order: the neighbours the two-kind schedules plant together are stops and holds, both ways
+ENTRY_KINDS: tuple[str, ...] = (
+    "execution_mismatch",  # D.3 row 27
     "unknown_assignment",  # 12
-    "watermark_ahead",  # 13
-    "stale_epoch_live",  # 25
-    "launch_ambiguous",  # 26
     "unknown_binding",  # 14
-    "command_unproven",  # 29
-    "catalogue_mismatch",  # 15
-    "history_unavailable",  # 28
     "command_conflict",  # 30
+    "completion_unproven",  # 22
+    "launch_ambiguous",  # 26
+    "unknown_run",  # 17
+    "conflicting_copy",  # 18
+    "rolled_back_record",  # 24
+    "completion_conflict",  # 21
+    "command_unproven",  # 29
+    "foreign_lock",  # 19
+)
+# every injectable kind, one per row of D.3 from 11 to 30 but 16, in the order the mix goes round them. The
+# evidence of these last seven has a place of its own in a manifest, or is what the manifest lacks
+INJECTIONS: tuple[str, ...] = (
+    *ENTRY_KINDS,
+    "gen_ahead",  # 11
+    "history_conflict",  # 20
+    "watermark_ahead",  # 13
+    "holder_record_missing",  # 23
+    "catalogue_mismatch",  # 15
+    "stale_epoch_live",  # 25
+    "history_unavailable",  # 28
 )
 # the kinds whose evidence stops the controller; every other holds a run
 STOP_KINDS: frozenset[str] = frozenset(
@@ -222,13 +228,14 @@ class Planting(NamedTuple):
 
 def planting(ordinal: int) -> Planting:
     """The fixed table: what contradiction schedule `ordinal` plants."""
-    kinds = len(INJECTIONS)
-    first = ordinal % kinds
-    round_ = ordinal // kinds
+    round_, first = divmod(ordinal, len(INJECTIONS))
     node, run = NODES[ordinal % len(NODES)], round_ % len(RUNS)
     named = [INJECTIONS[first]]
-    if ordinal % 20 in (8, 9):  # a pair of neighbours, then the same pair the other way round
-        named.append(INJECTIONS[(first + (1 if ordinal % 20 == 8 else -1)) % kinds])
+    twentieth = ordinal % 20
+    if twentieth in (0, 1):  # a pair of neighbours, then the same pair the other way round
+        pair = ENTRY_KINDS[ordinal // 20:][:2]
+        if len(pair) == 2:
+            named = list(pair if twentieth == 0 else reversed(pair))
     runs = tuple(RUNS[(run + one) % len(RUNS)] for one in range(len(named)))
     return Planting(tuple(named), runs, node, round_ % 2)
 
@@ -248,7 +255,7 @@ def _reachable(kind: str, run: str, plan: Planting) -> list[Step]:
         return [submit, step("finish", run)]
     if kind == "command_conflict" or (kind == "command_unproven" and single):
         return [submit, step("note", run)]
-    if kind == "stale_epoch_live" and single:  # a failed first epoch, to be resumed
+    if kind == "stale_epoch_live":  # a failed first epoch, to be resumed
         return [submit, step("kill_engine", run), step("advance", 1)]
     return [submit]
 

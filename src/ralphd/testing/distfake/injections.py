@@ -4,7 +4,8 @@
 it where they can: a lock taken, an engine detached, a source truncated, or a record or command log of
 a worker's removed or damaged before the worker starts again. Otherwise it forges: a frame
 on the node's current link, or a change to the manifest of the node's next `hello`. Two kinds together
-are both planted in that one manifest, those a worker logs as evidence in its own evidence log.
+are both planted in that one manifest, those a worker logs as evidence in its own evidence log. Where the
+evidence of both is an entry (`schedule.ENTRY_KINDS`), the first kind's comes before the second's.
 
 A kind that the state does not allow injects nothing.
 """
@@ -82,23 +83,25 @@ def _built(catalogue: Any, name: str) -> dict[str, Any]:
 
 
 def _entry(hello: dict[str, Any], catalogue: Any, name: str) -> dict[str, Any]:
-    """The manifest's entry of the assignment, added when it has none."""
+    """The manifest's entry of the assignment, now its last, added when it has none."""
     for one in hello["entries"]:
         if one["entry"] == "assignment" and one["assignment"] == name:
-            return one
-    added = _built(catalogue, name)
-    hello["entries"].append(added)
-    return added
+            return _last(hello["entries"], one)
+    return _last(hello["entries"], _built(catalogue, name))
 
 
-def _add(entries: list[Any], added: dict[str, Any]) -> None:
-    if added not in entries:  # a manifest says each thing once
-        entries.append(added)
+def _last(entries: list[Any], one: dict[str, Any]) -> dict[str, Any]:
+    """`one` as the last of the entries, among which it is once: a manifest says each thing once."""
+    entries[:] = [other for other in entries if other != one]
+    entries.append(one)
+    return one
 
 
 def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str) -> bool:
     """Change the manifest `hello` of `node` so that it carries the evidence `kind` of `run`; whether
-    the catalogue allows it. A kind of `LOGGED` is not forged: a worker logs it."""
+    the catalogue allows it. The entry that is the evidence becomes the last one, whether it was there or
+    not, so that kinds forged one after the other are told in that order. A kind of `LOGGED` is not forged:
+    a worker logs it."""
     if kind == "gen_ahead":
         hello["generation"] = catalogue.generation + 1000
         return True
@@ -107,7 +110,7 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
         return True
     if kind == "unknown_run":
         lock = {"reading": "unidentified", "holder": None}
-        _add(hello["entries"], {"entry": "lock", "run": scheduling.UNKNOWN_RUN, "lock": lock})
+        _last(hello["entries"], {"entry": "lock", "run": scheduling.UNKNOWN_RUN, "lock": lock})
         return True
 
     current = _current(catalogue, run)
@@ -124,20 +127,20 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
             mark for mark in hello["watermarks"] if (mark["run"], mark["epoch"]) != (run, epoch)
         ] + [{"run": run, "epoch": epoch, "position": position + 10}]
     elif kind == "unknown_assignment":
-        _add(entries, {**_built(catalogue, name), "assignment": "a-forged"})
+        _last(entries, {**_built(catalogue, name), "assignment": "a-forged"})
     elif kind == "unknown_binding":
         command = {
             "command": "c-forged", "state": "begin",
             "binding": {**binding, "kind": "note", "arguments": "{}"}, "reply": None,
         }
-        _add(entries, {"entry": "orphan_command", "run": run, "assignment": name, "command": command})
+        _last(entries, {"entry": "orphan_command", "run": run, "assignment": name, "command": command})
     elif kind == "conflicting_copy":
         if row["installation"] == catalogue.nodes.get(node):
             return False
         _entry(hello, catalogue, name)
     elif kind == "foreign_lock":
-        if not any(one["entry"] == "lock" and one["run"] == run for one in entries):
-            _add(entries, {"entry": "lock", "run": run, "lock": {"reading": "unidentified", "holder": None}})
+        lock = {"entry": "lock", "run": run, "lock": {"reading": "unidentified", "holder": None}}
+        _last(entries, next((one for one in entries if one["entry"] == "lock" and one["run"] == run), lock))
     elif kind == "completion_conflict":
         settled = None if verdict is None else verdict.get("tuple")
         if settled is None or settled["evidence"] not in EXITED:
@@ -182,7 +185,7 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
     elif kind == "launch_ambiguous":
         _entry(hello, catalogue, name)["launcher"] = _launcher("ambiguous")
     elif kind == "command_unproven":
-        _add(
+        _last(
             _entry(hello, catalogue, name)["commands"],
             {"command": "c-unreadable", "state": "unreadable", "binding": None, "reply": None},
         )
