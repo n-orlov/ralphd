@@ -507,12 +507,14 @@ event per epoch, each command it applied with its id, and its start, lock, exit 
 
 The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:
 each start request, grant, command admission, spawn, send, retransmission, delivery, disposition, link
-acceptance, evidence-log write, run-lock take and release, and each process start and death, every one
-with the stop and holds committed as it was written. The package never imports it and never reads it.
+acceptance, evidence-log write, launcher state write, run-lock take and release, and each process start
+and death, every one with the stop, the holds and the abort bindings committed as it was written. The
+package never imports it and never reads it.
 `ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
 controller death, and gathers the engines' records, sources and marks and the launcher's state and effect
-records, those of an assignment only from the run root of its own installation. `ralphd.testing.distfake.oracles` judges those and the tap alone, never a worker's buffer or
-memory:
+records, those of an assignment only from the run root of its own installation.
+`ralphd.testing.distfake.oracles` and, for J5, `ralphd.testing.distfake.causes` judge those and the tap
+alone, never a worker's buffer or memory:
 
 - **J1, one launch.** No assignment is spawned twice and no two engines of a run are on its lock at once;
   no worker asks for a start without authority delivered since it started; no new assignment or resend is
@@ -533,6 +535,22 @@ memory:
   answer given too early reads as right once its evidence is there.
 - **J4, epochs.** Epochs run 1, 2, …, each after a `failed` or `aborted` verdict of the one before, and
   no issued assignment or command binding changes.
+- **J5, exact causes.** Each delivery to the controller commits every cause it requires and no cause it
+  does not permit, and none committed is lost. The prediction repeats the protocol's rules apart from the
+  controller's code; a numbered frame is judged when its link reaches its number. `launch_ambiguous` and
+  `execution_mismatch` are permitted after a launcher or engine death, and the missing record of a
+  running assignment is owed by the drain's end. No `cancelled` or `refused` is written while the run lock
+  has another holder, no resumed grant is given while another than its own engine holds it, and no
+  accepted link's attempt is at or below an earlier accepted or failed one.
+- **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its
+  outcome, a never-started form the launcher's never-started state and no engine. None stands while its
+  engine lives, and a committed one never changes.
+- **J7, stop and holds.** Neither is lifted. A held or stopped run gains no assignment, tuple, verdict,
+  position, event, command, answer or acceptance, judged by the generation of each commit that has one
+  and by the run before and after each transition. A worker with no authority since it started asks for
+  no start of it.
+- **J8, the abort gate.** No assignment or resend of an assignment is sent or retransmitted once an abort
+  is bound to it.
 
 ### Installations and provisioning
 

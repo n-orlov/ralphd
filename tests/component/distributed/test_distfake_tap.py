@@ -36,14 +36,18 @@ from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import tap as tapped
+from ralphd.testing.distfake.causes import Causes
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine, oracle_path
 from ralphd.testing.distfake.oracles import (
+    Standing,
     Streams,
+    Verdicts,
     j1_one_launch,
     j2_one_stream,
     j3_commands_once,
     j4_epochs,
+    j8_abort_gate,
 )
 from ralphd.testing.distfake.tap import EVENTS, Tap
 from tests.component.distributed.test_dist_dispatch import SCRIPT, Controlling, ask
@@ -90,6 +94,17 @@ class Cluster:
             WORKER, Launches(store=self.records, request=self.request, clock=FakeClock(), delay=lambda n: 1)
         )
         self.session: Session | None = None
+        # J5 to J7 look after every frame either end takes
+        self.causes = Causes(self.observer.catalogue())
+        self.verdicts, self.standing = Verdicts(), Standing()
+        self.looks: dict[str, list[str]] = {"J5": [], "J6": [], "J7": []}
+
+    def look(self) -> None:
+        durable = observed.read_durable(self.observer, [self.run_root])
+        records = self.tap.records
+        self.looks["J5"] += self.causes.observe(durable, records)
+        self.looks["J6"] += self.verdicts.observe(durable, records)
+        self.looks["J7"] += self.standing.observe(durable, records)
 
     def close(self) -> None:
         self.commands.close()
@@ -166,6 +181,7 @@ class Cluster:
             read_launcher=self._query, attempt=1, commands=self.commands,
         )
         await links.admit(self.controller, self.ledger, admission, number, connection)
+        self.look()
 
     async def pump(self) -> None:
         handle = self.tap.receiver(WORKER, self.session.handle)
@@ -180,7 +196,9 @@ class Cluster:
                 message = self.to_controller.popleft()
                 self.tap.delivered(tapped.CONTROLLER, message)
                 assert links.receive(self.controller, self.ledger, "node-a", "inst-a", message), message
+                self.look()
             else:
+                self.look()
                 return
         raise AssertionError("the link never fell quiet")
 
@@ -276,11 +294,18 @@ async def test_every_seam_writes_and_the_oracles_pass_the_real_run(cluster) -> N
     assert j2_one_stream(durable) == []
     assert j3_commands_once(durable, records) == []
     assert j4_epochs([durable.catalogue], records) == []
+    cluster.look()
+    assert cluster.looks == {"J5": [], "J6": [], "J7": []}
+    assert cluster.causes.drain_end(durable) == [] and j8_abort_gate(records) == []
 
 
 def judged(cluster: Cluster) -> tuple[observed.Durable, dict[str, list[str]]]:
+    cluster.look()
     durable, records = observed.read_durable(cluster.observer, [cluster.run_root]), cluster.tap.records
     return durable, {
+        **cluster.looks,
+        "J5": cluster.looks["J5"] + cluster.causes.drain_end(durable),
+        "J8": j8_abort_gate(records),
         "J1": j1_one_launch(durable, records),
         "J2": j2_one_stream(durable),
         "J3": j3_commands_once(durable, records),
@@ -360,7 +385,8 @@ async def test_a_command_applied_before_the_worker_is_bound_violates_j3_alone(cl
 
 ABORT_GUARDS = {
     "intact": ((), "stopped", set()),
-    "signal_proves_abort": (("signal_proves_abort",), "already_exited", {"J3"}),
+    # the launcher then calls the engine it signalled `failed`, which its verdict repeats
+    "signal_proves_abort": (("signal_proves_abort",), "already_exited", {"J3", "J6"}),
     "retry_keeps_command_id": (("retry_keeps_command_id",), "already_exited", {"J3"}),
     "answer_from_evidence": (("answer_from_evidence",), "stopped", {"J3"}),
 }
@@ -551,7 +577,7 @@ async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(clu
     cluster.controlling.conn = store.open_connection(cluster.observer.path)
     cluster.controlling.conn.execute("INSERT INTO runs (run_id, created_generation) VALUES ('run-9', 1)")
     cluster.controlling.conn.execute("INSERT INTO holds VALUES ('run-9', 'launch_ambiguous', NULL, '{}', 1)")
-    assert cluster.observer.admission() == {"stop": (), "holds": {"run-9": ("launch_ambiguous",)}}
+    assert cluster.observer.admission() == {"stop": (), "holds": {"run-9": ("launch_ambiguous",)}, "aborts": ()}
 
 
 def test_the_names_the_test_support_keeps_are_the_packages_own() -> None:

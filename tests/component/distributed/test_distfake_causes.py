@@ -1,0 +1,252 @@
+"""J5's predictions against the real controller: for each delivery the oracle requires and permits
+exactly what the controller commits.
+
+Manifests are the cases of the mixed-manifest matrix and each stop cause. Frames go through
+`links.receive` on a current link of the seeded catalogue, out of order too.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.controller import links, manifest_transition
+from ralphd.dist.controller.controller import Controller, NodeLink
+from ralphd.dist.protocol import codec, frames
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.causes import Causes
+from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.manifests import assignment_entry, completion, hello, launcher
+from ralphd.testing.distfake.observer import Durable, Observer
+from tests.component.distributed.test_dist_refusal_matrix_mixed import (  # noqa: F401  (world: fixture)
+    CASES,
+    World,
+    world,
+)
+
+pytestmark = pytest.mark.component
+
+CONTROLLER = "controller"
+
+
+class Judged:
+    """The catalogue of `world`, a J5 oracle over it, and the tap records the test writes."""
+
+    def __init__(self, world: World, path) -> None:
+        self.world = world
+        self.observer = Observer(path / "catalogue.db")
+        self.causes = Causes(self.observer.catalogue())
+        self.tap: list[dict[str, Any]] = []
+        self.controller = Controller(clock=FakeClock())
+
+    def write(self, event: str, **fields: Any) -> None:
+        self.tap.append({"event": event, "actor": CONTROLLER, "injected": False, **fields})
+
+    def delivered(self, message: str) -> None:
+        self.write("delivery", frame=codec.decode(message))
+
+    def look(self) -> list[str]:
+        durable = Durable(self.observer.catalogue())
+        return self.causes.observe(durable, self.tap) + self.causes.drain_end(durable)
+
+    def hello(self, message: str) -> list[str]:
+        self.delivered(message)
+        admission = manifest_transition.apply_hello(self.world.ledger, message)
+        if admission.outcome == "admitted":
+            self.write("link_acceptance", node=admission.manifest["name"], link=1, attempt=admission.manifest["attempt"])
+        return self.look()
+
+    def link(self) -> None:
+        self.controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1)
+        self.write("link_acceptance", node="node-a", link=1, attempt=1)
+
+    def frame(self, frame_type: str, number: int | None = None, *, link: int = 1, **fields: Any) -> list[str]:
+        if number is not None:
+            fields["number"] = number
+        message = frames.encode_frame(frame_type, link=link, attempt=1, **fields).decode()
+        self.delivered(message)
+        links.receive(self.controller, self.world.ledger, "node-a", "inst-a", message)
+        return self.look()
+
+    def committed(self) -> tuple[list[str], list[tuple[str, str]]]:
+        return sorted(self.world.stop), [tuple(one) for one in self.world.holds]
+
+
+@pytest.fixture
+def judged(world, tmp_path):  # noqa: F811
+    one = Judged(world, tmp_path)
+    yield one
+    one.observer.close()
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["forward", "backward"])
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_j5_predicts_each_manifest_of_the_mixed_matrix(world, tmp_path, case, order) -> None:  # noqa: F811
+    scenario = CASES[case]
+    for method, *arguments in scenario.before:
+        getattr(world, method)(*arguments)
+    judged = Judged(world, tmp_path)
+    assert judged.hello(hello(scenario.entries[::order], **scenario.header)) == []
+    stop, holds = judged.committed()
+    assert set(stop) == scenario.stop and holds == sorted(scenario.holds)
+    judged.observer.close()
+
+
+HEADERS = {
+    "gen_ahead": {"generation": 99},
+    "watermark_ahead": {"watermarks": [{"run": "run-1", "epoch": 1, "position": 4}]},
+    "catalogue_mismatch": {"catalogue": "cat-other"},
+    "unknown_assignment": {"watermarks": [{"run": "run-1", "epoch": 2, "position": 0}]},
+    "unknown_binding": {"evidence": [{"id": 1, "kind": "unknown_binding", "body": {}}]},
+}
+
+
+@pytest.mark.parametrize("cause", sorted(HEADERS))
+def test_j5_predicts_each_stop_and_nothing_after_it(judged, cause) -> None:
+    assert judged.hello(hello([], **HEADERS[cause])) == []
+    assert judged.committed() == ([cause], [])
+    assert judged.hello(hello([], attempt=2, generation=99)) == []  # refused: nothing more is read
+    assert judged.committed() == ([cause], [])
+
+
+REFUSED = {
+    "an_unregistered_name": {"name": "node-z"},
+    "another_identity": {"identity": "inst-z"},
+    "a_bad_digest": {"digest": "0", "generation": 99},
+    "an_old_attempt": {"attempt": 1, "generation": 99},
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED))
+def test_j5_requires_nothing_of_a_hello_step_1_refuses(judged, case) -> None:
+    if case == "an_old_attempt":
+        assert judged.hello(hello([assignment_entry(1)])) == []
+    assert judged.hello(hello([], **REFUSED[case])) == []
+    assert judged.committed()[0] == []
+
+
+# --- frames ------------------------------------------------------------------------------------------------
+
+RUN_1 = {"run": "run-1", "epoch": 1, "assignment": "a-1"}
+
+
+def events(*pairs: tuple[int, int]) -> dict[str, Any]:
+    return {**RUN_1, "events": [{"seq": seq, "content": content} for seq, content in pairs]}
+
+
+def finished(**changes: Any) -> dict[str, Any]:
+    reading = launcher("exited", outcome="succeeded", evidence="child")
+    return {"run": "run-1", "tuple": completion(1, **changes), "launcher": reading}
+
+
+def result(command: str = "c-1", value: int = 1, **changes: Any) -> dict[str, Any]:
+    return {**RUN_1, "command": command, "answer": "ok", "result": value, "source": "engine", **changes}
+
+
+def report(kind: str, **body: Any) -> dict[str, Any]:
+    return {"id": 1, "kind": kind, "body": {"run": "run-1", "epoch": 1, "case": "x", **body}}
+
+
+# name -> (the frames in order, the stop, the holds)
+FRAMES: dict[str, tuple[list[tuple[str, dict[str, Any]]], list[str], list[tuple[str, str]]]] = {
+    "a_clean_run": (
+        [("accepted", RUN_1), ("events", events((1, 1), (2, 2))), ("result", result()), ("finished", finished(final=2))],
+        [], [],
+    ),
+    "a_gap": ([("events", events((2, 2)))], [], [("run-1", "history_conflict")]),
+    "other_content": (
+        [("events", events((1, 1))), ("events", events((1, 9)))], [], [("run-1", "history_conflict")],
+    ),
+    "above_a_pending_final": (
+        [("finished", finished(final=1)), ("events", events((1, 1), (2, 2)))], [], [("run-1", "history_conflict")],
+    ),
+    "a_second_tuple_the_launcher_contradicts": (
+        [("finished", finished(final=2)), ("finished", finished(final=3, outcome="failed"))],
+        [], [("run-1", "completion_conflict"), ("run-1", "completion_unproven")],
+    ),
+    "a_final_below_the_committed_position": (
+        [("events", events((1, 1), (2, 2))), ("finished", finished(final=1))],
+        [], [("run-1", "completion_conflict")],
+    ),
+    "another_installations_assignment": (
+        [("accepted", {"run": "run-4", "epoch": 1, "assignment": "a-4"})], [], [("run-4", "conflicting_copy")],
+    ),
+    "another_run_than_the_assignments": (
+        [("accepted", {**RUN_1, "run": "run-2"})], [], [("run-1", "execution_mismatch")],
+    ),
+    "an_unequal_result": (
+        [("result", result(value=1)), ("result", result(value=2))], [], [("run-1", "command_conflict")],
+    ),
+    "a_result_of_an_unbound_id": ([("result", result("c-9"))], ["unknown_binding"], []),
+    "an_unknown_assignment": ([("accepted", {**RUN_1, "assignment": "a-9"})], ["unknown_assignment"], []),
+    "a_position_query_of_an_epoch_never_issued": (
+        [("position_query", {"run": "run-1", "epoch": 2})], ["unknown_assignment"], [],
+    ),
+    "unavailable_history": (
+        [("evidence", report("history_unavailable", assignment="a-1"))], [], [("run-1", "history_unavailable")],
+    ),
+    "a_refused_resume": (
+        [("evidence", report("stale_epoch_live", assignment="a-1"))], [], [("run-1", "stale_epoch_live")],
+    ),
+    "a_refused_position": (
+        [("evidence", report("ack_refusal", position=4))], [], [("run-1", "history_conflict")],
+    ),
+    "under_the_stop_both_are_recorded": (
+        [("result", result("c-9")), ("events", events((2, 2))), ("accepted", {**RUN_1, "assignment": "a-9"})],
+        ["unknown_assignment", "unknown_binding"], [("run-1", "history_conflict")],
+    ),
+    "a_held_run_is_still_judged": (
+        [("events", events((2, 2))), ("finished", finished(evidence=None))],
+        [], [("run-1", "completion_unproven"), ("run-1", "history_conflict")],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FRAMES))
+def test_j5_predicts_each_frame(judged, case) -> None:
+    sent, stop, holds = FRAMES[case]
+    judged.link()
+    numbers = 0
+    for kind, fields in sent:
+        number = None
+        if frames.is_numbered(kind):
+            number = numbers = numbers + 1
+        assert judged.frame(kind, number, **fields) == [], kind
+    assert judged.committed() == (stop, holds)
+
+
+def test_j5_judges_a_held_back_frame_when_its_link_reaches_it(judged) -> None:
+    judged.link()
+    assert judged.frame("events", 3, **events((3, 3))) == []
+    assert judged.frame("events", 2, **events((2, 2))) == []
+    assert judged.committed() == ([], [])
+    assert judged.frame("events", 1, **events((1, 1))) == []  # all three commit, with no gap
+    assert judged.committed() == ([], [])
+    assert judged.world.rows("SELECT cursor FROM event_cursors") == [(3,)]
+    assert judged.frame("events", 5, **events((9, 9))) == []
+    assert judged.frame("events", 4, **events((5, 5))) == []  # the gap is due only now, at 4
+    assert judged.committed() == ([], [("run-1", "history_conflict")])
+
+
+def test_j5_requires_nothing_of_a_superseded_links_frame(judged) -> None:
+    judged.link()
+    assert judged.frame("events", 1, link=7, **events((2, 2))) == []
+    assert judged.committed() == ([], [])
+
+
+def test_j5_refuses_a_cause_no_delivery_brought(judged) -> None:
+    judged.world.write("INSERT INTO holds VALUES ('run-1', 'launch_ambiguous', NULL, '{}', 9)")
+    assert judged.look() == ["J5: launch_ambiguous of run run-1 was committed and no delivery permits it"]
+    judged.world.write("DELETE FROM holds")
+    assert judged.look() == ["J5: launch_ambiguous of run run-1 is gone"]
+
+
+def test_the_seeded_catalogue_reads_as_the_oracle_expects(judged) -> None:
+    found = judged.observer.catalogue()
+    assert found.catalogue_id == manifests.CATALOGUE and found.nodes == manifests.NODES
+    assert found.delivery == dict.fromkeys(("a-1", "a-2", "a-3", "a-4"), "sent")

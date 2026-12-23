@@ -1,0 +1,336 @@
+"""The oracles J5-J8 on record sets written by hand (PRD F): each passes a clean set and names what
+is wrong in a violating one.
+
+The catalogue is one run, assigned once on node-a. J5 is given a delivered frame and the causes
+committed after it; J6 an ended engine and its verdict; J7 two looks at a held run; J8 the sends of
+launch authority.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from ralphd.dist.protocol import codec
+from ralphd.testing.distfake.causes import Causes
+from ralphd.testing.distfake.manifests import hello
+from ralphd.testing.distfake.observer import Catalogue, Durable
+from ralphd.testing.distfake.oracles import (
+    Standing,
+    Verdicts,
+    j6_verdicts,
+    j7_stop_and_holds,
+    j8_abort_gate,
+)
+
+WORKER, LAUNCHER, CONTROLLER = "worker:node-a", "launcher:node-a", "controller"
+TUPLE = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 0}
+ASSIGNMENT = {
+    "run": "run-1", "job": "job-1", "epoch": 1, "node": "node-a", "installation": "inst-a",
+    "catalogue": "cat-1", "payload": b"{}", "sha256": "digest",
+}
+CATALOGUE = Catalogue(
+    assignments={"a-1": ASSIGNMENT},
+    catalogue_id="cat-1",
+    generation=5,
+    nodes={"node-a": "inst-a"},
+    runs={"run-1": {"owner": "job-1", "node": "node-a", "installation": "inst-a"}},
+    delivery={"a-1": "accepted"},
+    issued={"a-1": 2},
+)
+
+
+def record(name: str, actor: str, **fields: Any) -> dict[str, Any]:
+    admission = {"stop": (), "holds": {}, "aborts": ()}
+    return {"event": name, "actor": actor, "injected": False, "admission": admission, "n": 0, **fields}
+
+
+def one_violation(found: list[str], *words: str) -> None:
+    assert found, "the violating record set passed"
+    assert any(all(word in problem for word in words) for problem in found), found
+
+
+# ---- J5 ------------------------------------------------------------------------------------------------
+
+LINK = record("link_acceptance", CONTROLLER, node="node-a", link=1, attempt=1)
+# a second tuple, with another final, and a launcher that says the engine failed
+SECOND = {
+    "type": "finished", "link": 1, "attempt": 1, "number": 1, "run": "run-1",
+    "tuple": {**TUPLE, "final": 1},
+    "launcher": {"state": "exited", "outcome": "failed", "evidence": "child", "mark": None},
+}
+DELIVERED = record("delivery", CONTROLLER, type="finished", frame=SECOND)
+PENDING = replace(CATALOGUE, pending={"a-1": TUPLE})
+BOTH_CAUSES = ("completion_conflict", "completion_unproven")
+
+
+def held(*causes: str, catalogue: Catalogue = PENDING) -> Durable:
+    return Durable(replace(catalogue, holds={"run-1": causes} if causes else {}))
+
+
+def judge(after: Durable, tap: tuple = (DELIVERED,), before: Catalogue = PENDING) -> list[str]:
+    causes = Causes(before, (LINK,))
+    return causes.observe(after, (LINK, *tap))
+
+
+def test_j5_passes_the_causes_its_delivery_calls_for() -> None:
+    assert judge(held(*BOTH_CAUSES)) == []
+    assert judge(held(), tap=()) == []
+
+
+@pytest.mark.parametrize("deleted", BOTH_CAUSES)
+def test_oracle_requires_each_cause(deleted: str) -> None:
+    """A changed tuple the launcher contradicts: the oracle fails with either of its causes gone."""
+    kept = [cause for cause in BOTH_CAUSES if cause != deleted]
+    one_violation(judge(held(*kept)), f"{deleted} of run run-1", "required")
+
+
+@pytest.mark.parametrize("extra", ["unknown_run", "history_conflict", "launch_ambiguous"])
+def test_oracle_refuses_extra_cause(extra: str) -> None:
+    one_violation(judge(held(*BOTH_CAUSES, extra)), f"{extra} of run run-1", "no delivery permits it")
+
+
+def test_j5_permits_crash_ambiguity_only_after_a_launcher_or_engine_died() -> None:
+    died = record("process_death", LAUNCHER)
+    assert judge(held(*BOTH_CAUSES, "launch_ambiguous"), tap=(died, DELIVERED)) == []
+    one_violation(judge(held(*BOTH_CAUSES, "history_conflict"), tap=(died, DELIVERED)), "history_conflict")
+
+
+def test_j5_refuses_a_lost_cause() -> None:
+    before = replace(PENDING, holds={"run-1": ("launch_ambiguous",)})
+    one_violation(judge(held(*BOTH_CAUSES), before=before), "launch_ambiguous", "is gone")
+
+
+def hello_of_an_empty_scan(*, generation: int) -> dict[str, Any]:
+    """node-a's delivered hello that lists nothing."""
+    frame = codec.decode(hello([], attempt=2, generation=generation, catalogue="cat-1"))
+    return record("delivery", CONTROLLER, type="hello", frame=frame)
+
+
+def test_j5_refuses_a_hold_beside_the_stop_a_hello_commits() -> None:
+    delivery = hello_of_an_empty_scan(generation=9)
+    stopped = replace(CATALOGUE, stop=("gen_ahead",))
+    causes = Causes(CATALOGUE)
+    assert causes.observe(Durable(stopped), (delivery,)) == []
+    also_held = replace(stopped, holds={"run-1": ("holder_record_missing",)})
+    one_violation(Causes(CATALOGUE).observe(Durable(also_held), (delivery,)), "holder_record_missing")
+
+
+def acquired(actor: str, event: str = "lock_acquire") -> dict[str, Any]:
+    return record(event, actor, run="run-1", run_dir="/root-a/run-1")
+
+
+def cancelled() -> dict[str, Any]:
+    return record(
+        "launcher_disposition", LAUNCHER, verb="write", assignment="a-1", run="run-1", run_dir="/root-a/run-1",
+        state="cancelled", effect=None, command=None,
+    )
+
+
+def test_j5_refuses_a_never_started_state_written_under_anothers_lock() -> None:
+    free = (acquired("holder:x"), acquired("holder:x", "lock_release"), acquired(LAUNCHER), cancelled())
+    assert judge(held(), tap=free) == []
+    one_violation(judge(held(), tap=(acquired("holder:x"), cancelled())), "wrote cancelled", "holder:x")
+
+
+@pytest.mark.parametrize("holder", ["engine:a-0", "holder:x"])
+def test_j5_refuses_a_resumed_grant_while_the_run_lock_is_held(holder: str) -> None:
+    resumed = replace(
+        CATALOGUE, assignments={"a-0": ASSIGNMENT, "a-1": {**ASSIGNMENT, "epoch": 2}},
+    )
+    after = Durable(resumed, installations={"/root-a": "inst-a"})
+    grant = record("grant", WORKER, assignment="a-1")
+    released = (acquired(holder), acquired(holder, "lock_release"), grant)
+    assert Causes(resumed).observe(after, released) == []
+    own = (acquired("engine:a-1"), grant)
+    assert Causes(resumed).observe(after, own) == []
+    one_violation(Causes(resumed).observe(after, (acquired(holder), grant)), "granted the resumed a-1", holder)
+
+
+def test_j5_refuses_an_accepted_attempt_no_higher_than_an_earlier_one() -> None:
+    again = record("link_acceptance", CONTROLLER, node="node-a", link=2, attempt=2)
+    assert judge(held(), tap=(again,)) == []
+    stale = record("link_acceptance", CONTROLLER, node="node-a", link=2, attempt=1)
+    one_violation(judge(held(), tap=(stale,)), "accepted at attempt 1")
+
+
+def test_j5_owes_a_running_assignments_missing_record_at_the_drains_end() -> None:
+    causes = Causes(CATALOGUE)
+    assert causes.observe(Durable(CATALOGUE), (hello_of_an_empty_scan(generation=5),)) == []
+    one_violation(causes.drain_end(Durable(CATALOGUE)), "holder_record_missing", "drain's end")
+    assert causes.drain_end(held("holder_record_missing", catalogue=CATALOGUE)) == []
+
+
+# ---- J6 ------------------------------------------------------------------------------------------------
+
+
+def engine(name: str, assignment: str = "a-1", **fields: Any) -> dict[str, Any]:
+    return {"record": name, "assignment": assignment, "epoch": 1, "at": 0.0, **fields}
+
+
+RAN = (engine("start", pid=7), engine("lock"), engine("exit", outcome="succeeded"))
+VERDICT = {"assignment": "a-1", "outcome": "succeeded", "final": 0, "tuple": TUPLE, "generation": 4}
+SETTLED = replace(CATALOGUE, verdicts={("run-1", 1): VERDICT})
+
+
+def settled(catalogue: Catalogue = SETTLED, records: tuple = RAN, **launched: Any) -> Durable:
+    state = {"assignment": "a-1", "state": "exited", "outcome": "succeeded", **launched}
+    return Durable(
+        catalogue, engines={("/root-a", "run-1"): records}, installations={"/root-a": "inst-a"},
+        launched={"a-1": state},
+    )
+
+
+def verdict_of(outcome: str, evidence: str) -> Catalogue:
+    tup = {**TUPLE, "outcome": outcome, "evidence": evidence}
+    return replace(CATALOGUE, verdicts={("run-1", 1): {**VERDICT, "outcome": outcome, "tuple": tup}})
+
+
+NEVER = verdict_of("aborted", "cancelled")
+
+J6 = {
+    "no_engine_ran": (settled(records=(engine("start"),)), ("no engine of a-1 ran",)),
+    "another_outcome_than_the_engines": (settled(verdict_of("failed", "child")), ("exited succeeded",)),
+    "a_killed_engine_said_to_succeed": (settled(records=RAN[:2] + (engine("kill"),)), ("killed",)),
+    "the_engine_still_lives": (settled(records=RAN[:2]), ("lives",)),
+    "the_launcher_has_no_exit": (settled(state="live"), ("the launcher has a-1 as live",)),
+    "a_cancelled_launch_that_ran": (settled(NEVER, state="cancelled"), ("engine of a-1 ran",)),
+    "a_never_started_form_without_its_disposition": (
+        settled(NEVER, records=(), state="refused"), ("has a-1 as refused",),
+    ),
+    "a_never_started_outcome": (
+        settled(verdict_of("failed", "cancelled"), records=(), state="cancelled"), ("which is aborted",),
+    ),
+    "another_epoch_than_issued": (
+        settled(replace(SETTLED, verdicts={("run-1", 2): VERDICT})), ("not issued at that epoch",),
+    ),
+    "no_evidence": (settled(verdict_of("succeeded", "none")), ("shows nothing",)),
+}
+
+
+@pytest.mark.parametrize("case", sorted(J6))
+def test_j6_names_a_verdict_the_engine_did_not_give(case: str) -> None:
+    durable, words = J6[case]
+    one_violation(j6_verdicts([durable]), *words)
+
+
+def test_j6_passes_true_verdicts() -> None:
+    assert j6_verdicts([settled(), settled()]) == []
+    assert j6_verdicts([settled(NEVER, records=(), state="cancelled")]) == []
+    killed = settled(verdict_of("failed", "child"), records=RAN[:2] + (engine("kill"),), outcome="failed")
+    assert j6_verdicts([killed]) == []
+    signal = record("launcher_disposition", LAUNCHER, assignment="a-1", effect="signalled")
+    aborted = settled(verdict_of("aborted", "child"), records=RAN[:2] + (engine("kill"),), outcome="aborted")
+    assert j6_verdicts([aborted], (signal,)) == []
+
+
+@pytest.mark.parametrize("later", ["gone", "changed"])
+def test_j6_keeps_a_committed_verdict_as_it_was_first_seen(later: str) -> None:
+    verdicts = Verdicts()
+    assert verdicts.observe(settled()) == []
+    other = replace(CATALOGUE) if later == "gone" else replace(
+        SETTLED, verdicts={("run-1", 1): {**VERDICT, "final": 3}}
+    )
+    one_violation(verdicts.observe(settled(other)), later)
+
+
+# ---- J7 ------------------------------------------------------------------------------------------------
+
+HELD = replace(CATALOGUE, holds={"run-1": ("launch_ambiguous",)}, held_since={"run-1": 6})
+STOPPED = replace(CATALOGUE, stop=("gen_ahead",), stopped_since=6)
+BINDING = {
+    "run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "answer": None,
+    "generation": 5,
+}
+BOUND = replace(HELD, bindings={"c-1": BINDING})
+
+GAINS = {
+    "assignments": {"assignments": {"a-1": ASSIGNMENT, "a-2": {**ASSIGNMENT, "epoch": 2}}},
+    "tuples": {"pending": {"a-1": TUPLE}},
+    "verdicts": {"verdicts": {("run-1", 1): VERDICT}},
+    "position": {"cursors": {("run-1", 1): 1}},
+    "events": {"events": {("run-1", 1): ((1, "{}"),)}},
+    "commands": {"bindings": {"c-1": BINDING}},
+    "delivery states": {"delivery": {"a-1": "sent"}},
+    "row": {"runs": {"run-1": {"owner": "job-2", "node": "node-a", "installation": "inst-a"}}},
+}
+
+
+def looks(*catalogues: Catalogue) -> list[Durable]:
+    return [Durable(one) for one in catalogues]
+
+
+@pytest.mark.parametrize("under", [HELD, STOPPED], ids=["a_hold", "the_stop"])
+@pytest.mark.parametrize("part", sorted(GAINS))
+def test_j7_names_what_a_held_or_stopped_run_gains(part: str, under: Catalogue) -> None:
+    assert j7_stop_and_holds(looks(under, under)) == []
+    one_violation(j7_stop_and_holds(looks(under, replace(under, **GAINS[part]))), f"changed its {part}")
+
+
+def test_j7_names_a_new_answer_under_a_hold() -> None:
+    answered = replace(BOUND, bindings={"c-1": {**BINDING, "answer": "{}"}})
+    one_violation(j7_stop_and_holds(looks(BOUND, answered)), "changed its answers")
+
+
+def test_j7_compares_the_look_before_the_hold_with_the_look_that_holds() -> None:
+    assert j7_stop_and_holds(looks(CATALOGUE, HELD)) == []
+    one_violation(j7_stop_and_holds(looks(CATALOGUE, replace(HELD, cursors={("run-1", 1): 1}))), "position")
+
+
+def test_j7_passes_the_run_row_of_an_unknown_runs_hold() -> None:
+    row = {"owner": None, "node": None, "installation": None}
+    unknown = replace(CATALOGUE, runs={**CATALOGUE.runs, "run-9": row}, holds={"run-9": ("unknown_run",)})
+    assert j7_stop_and_holds(looks(CATALOGUE, unknown)) == []
+
+
+@pytest.mark.parametrize("under", [HELD, STOPPED], ids=["a_hold", "the_stop"])
+def test_j7_names_a_lifted_hold_or_stop(under: Catalogue) -> None:
+    one_violation(j7_stop_and_holds(looks(under, CATALOGUE)), "was lifted")
+
+
+COMMITS = {
+    "verdict": {"verdicts": {("run-1", 1): {**VERDICT, "generation": 6}}},
+    "assignment": {"issued": {"a-1": 7}},
+    "command": {"bindings": {"c-1": {**BINDING, "generation": 6}}},
+}
+
+
+@pytest.mark.parametrize("under", [HELD, STOPPED], ids=["a_hold", "the_stop"])
+@pytest.mark.parametrize("what", sorted(COMMITS))
+def test_j7_checks_each_ordinary_commits_own_generation(what: str, under: Catalogue) -> None:
+    """Judged from one look, when the hold and the commit were never seen apart."""
+    earlier = replace(under, verdicts={("run-1", 1): VERDICT}, bindings={"c-1": BINDING})
+    assert Standing().observe(Durable(earlier)) == []
+    one_violation(Standing().observe(Durable(replace(earlier, **COMMITS[what]))), what, "held or stopped since 6")
+
+
+def test_j7_names_a_start_asked_for_under_a_hold_with_no_authority_since_the_restart() -> None:
+    admission = {"stop": (), "holds": {"run-1": ("launch_ambiguous",)}, "aborts": ()}
+    asked = record("start_request", WORKER, assignment="a-1", run="run-1", epoch=1)
+    asked["admission"] = admission
+    delivered = record("delivery", WORKER, type="assignment", frame={"assignment": "a-1"})
+    restarted = record("process_start", WORKER)
+    assert Standing().observe(Durable(HELD), (restarted, delivered, asked)) == []
+    one_violation(Standing().observe(Durable(HELD), (delivered, restarted, asked)), "asked to start a-1", "a hold")
+
+
+# ---- J8 ------------------------------------------------------------------------------------------------
+
+
+def authority(event: str, frame_type: str, *aborts: str) -> dict[str, Any]:
+    admission = {"stop": (), "holds": {}, "aborts": aborts}
+    return {**record(event, CONTROLLER, type=frame_type, frame={"assignment": "a-1"}), "admission": admission}
+
+
+def test_j8_passes_authority_sent_before_an_abort_binds() -> None:
+    other = authority("send", "assignment", "a-2")
+    command = authority("send", "command", "a-1")
+    assert j8_abort_gate((authority("send", "assignment"), other, command)) == []
+
+
+@pytest.mark.parametrize("event", ["send", "retransmission"])
+@pytest.mark.parametrize("frame_type", ["assignment", "resend"])
+def test_j8_names_authority_sent_after_an_abort_bound(event: str, frame_type: str) -> None:
+    one_violation(j8_abort_gate((authority(event, frame_type, "a-1"),)), frame_type, "a-1", "abort bound")

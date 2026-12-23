@@ -1,4 +1,5 @@
-"""The oracles J1-J4 (PRD F): each returns the violations it finds, none for a clean run.
+"""The oracles J1-J4 and J6-J8 (PRD F): each returns the violations it finds, none for a clean run.
+J5, the causes each delivery calls for, is ``ralphd.testing.distfake.causes``.
 
 They read the durable records (`ralphd.testing.distfake.observer.Durable`) and the observation tap
 (`ralphd.testing.distfake.tap.Tap.records`), never a worker's buffer or anything in memory. A tap
@@ -18,6 +19,11 @@ answered.
 Look after every transition: what was wrong for a moment may read as right later.
 * `j4_epochs` (`Epochs`, look by look): epochs in order, each after a resumable verdict, and what
   was once issued or bound never changes.
+* `j6_verdicts` (`Verdicts`, look by look): each verdict is what the engine truly did, none stands
+  while its engine lives, and a committed one never changes.
+* `j7_stop_and_holds` (`Standing`, look by look): neither is lifted, a held or stopped run gains
+  nothing, and a worker with no authority since its last start asks for no start of it.
+* `j8_abort_gate`: no launch authority for an assignment is sent once an abort is bound to it.
 """
 
 from __future__ import annotations
@@ -600,3 +606,189 @@ def j4_epochs(observed: Sequence[Catalogue], tap: Records = ()) -> list[str]:
     looks = Epochs()
     found = [problem for catalogue in observed for problem in looks.observe(catalogue)]
     return found + looks._frames(tap)
+
+
+# ---- J6 verdicts --------------------------------------------------------------------------------------
+
+
+class Verdicts:
+    """J6 over successive looks: a verdict's truth is judged when it is first seen, and whether its
+    engine lives and whether it changed at every look."""
+
+    def __init__(self) -> None:
+        self.first: dict[tuple[str, int], Mapping[str, Any]] = {}
+
+    def observe(self, durable: Durable, tap: Records = ()) -> list[str]:
+        """The violations of one look: `tap` is every record so far."""
+        found: list[str] = []
+        catalogue = durable.catalogue
+        signalled = {
+            one["assignment"] for one in tap
+            if one["event"] == "launcher_disposition" and one["effect"] == "signalled"
+        }
+        signalled |= {by for (by, _), one in durable.effects.items() if one["effect"] == "signalled"}
+        for key, first in self.first.items():
+            if catalogue.verdicts.get(key) != first:
+                was = "is gone" if key not in catalogue.verdicts else "changed"
+                found.append(f"J6: the verdict of run {key[0]} epoch {key[1]} {was}")
+        for key, verdict in sorted(catalogue.verdicts.items()):
+            name = f"J6: run {key[0]} epoch {key[1]}:"
+            assignment = verdict["assignment"]
+            records = [one for one in _own_engines(durable) if one["assignment"] == assignment]
+            kinds = {one["record"] for one in records}
+            if "lock" in kinds and not kinds & {"exit", "kill", "source_exists"}:
+                found.append(f"{name} a verdict stands while the engine of {assignment} lives")
+            if key in self.first:
+                continue
+            self.first[key] = verdict
+            row = catalogue.assignments.get(assignment)
+            if row is None or (row["run"], row["epoch"]) != key:
+                found.append(f"{name} the verdict is of {assignment}, which was not issued at that epoch")
+            problem = _untrue(durable, assignment, verdict, records, assignment in signalled)
+            if problem is not None:
+                found.append(f"{name} a verdict {verdict['outcome']} {problem}")
+        return found
+
+
+def _untrue(
+    durable: Durable, assignment: str, verdict: Mapping[str, Any], records: Sequence[Mapping[str, Any]],
+    signalled: bool,
+) -> str | None:
+    """What a verdict says that the engine did not do. An exited one needs an engine that ran and the
+    outcome it recorded, or with none the outcome of a killed one; a never-started one needs the
+    launcher's never-started disposition."""
+    evidence = (verdict.get("tuple") or {}).get("evidence")
+    outcome, launched = verdict["outcome"], _launched(durable, assignment)
+    ran = any(one["record"] == "lock" for one in records)
+    if evidence in ("child", "record"):
+        if not ran:
+            return f"of an exit and no engine of {assignment} ran"
+        if launched["state"] != "exited":
+            return f"of an exit and the launcher has {assignment} as {launched['state']}"
+        exits = [one["outcome"] for one in records if one["record"] == "exit"]
+        if exits:
+            return None if outcome == exits[-1] else f"and the engine exited {exits[-1]}"
+        died = "aborted" if signalled else "failed"
+        return None if outcome == died else f"and the engine was killed, which is {died}"
+    if evidence in ("cancelled", "refused"):
+        if ran:
+            return f"of a launch that was {evidence} and an engine of {assignment} ran"
+        if launched["state"] != evidence:
+            return f"of a launch that was {evidence} and the launcher has {assignment} as {launched['state']}"
+        expected = {"cancelled": "aborted", "refused": "failed"}[evidence]
+        return None if outcome == expected else f"of a launch that was {evidence}, which is {expected}"
+    return f"whose tuple has the evidence {evidence!r}, which shows nothing"
+
+
+def j6_verdicts(looks: Sequence[Durable], tap: Records = ()) -> list[str]:
+    """J6 over every look taken, oldest first."""
+    verdicts = Verdicts()
+    return [problem for one in looks for problem in verdicts.observe(one, tap)]
+
+
+# ---- J7 stop and holds --------------------------------------------------------------------------------
+
+
+def _projection(catalogue: Catalogue, run: str) -> dict[str, Any]:
+    """All a run has that a hold or the stop forbids it to gain."""
+    mine = {one for one, row in catalogue.assignments.items() if row["run"] == run}
+    bindings = {one: row for one, row in catalogue.bindings.items() if row["run"] == run}
+    return {
+        "row": catalogue.runs.get(run),
+        "assignments": mine,
+        "tuples": {one: tup for one, tup in catalogue.pending.items() if one in mine},
+        "verdicts": {key: row for key, row in catalogue.verdicts.items() if key[0] == run},
+        "position": {key: at for key, at in catalogue.cursors.items() if key[0] == run},
+        "events": {key: found for key, found in catalogue.events.items() if key[0] == run},
+        "commands": set(bindings),
+        "bindings": {one: (row["assignment"], row["kind"], row["arguments"]) for one, row in bindings.items()},
+        "answers": {one: row["answer"] for one, row in bindings.items() if row["answer"] is not None},
+        "delivery states": {one: state for one, state in catalogue.delivery.items() if one in mine},
+    }
+
+
+class Standing:
+    """J7 over successive looks, one after every transition."""
+
+    def __init__(self) -> None:
+        self.before: Catalogue | None = None
+        self.read = 0
+        self.received: defaultdict[str, set[str]] = defaultdict(set)  # worker -> authority since its start
+
+    def observe(self, durable: Durable, tap: Records = ()) -> list[str]:
+        """The violations of one look: `tap` is every record so far."""
+        catalogue, before = durable.catalogue, self.before
+        found = self._requests(tap[self.read:])
+        self.read, self.before = len(tap), catalogue
+        found += _ordinary_commits(catalogue)
+        if before is None:
+            return found
+        found += [f"J7: the stop's {cause} was lifted" for cause in sorted(set(before.stop) - set(catalogue.stop))]
+        for run, causes in sorted(before.holds.items()):
+            lifted = sorted(set(causes) - set(catalogue.holds.get(run, ())))
+            found += [f"J7: the hold {cause} of run {run} was lifted" for cause in lifted]
+        runs = set(catalogue.runs) | set(before.runs) if catalogue.stop else set(catalogue.holds)
+        for run in sorted(runs):
+            was, now = _projection(before, run), _projection(catalogue, run)
+            # a hold of a run never seen names it, with no owner and no node
+            if was["row"] is None and now["row"] == {"owner": None, "node": None, "installation": None}:
+                was["row"] = now["row"]
+            under = "the stop" if catalogue.stop else "a hold"
+            found += [f"J7: run {run} changed its {part} under {under}" for part in was if was[part] != now[part]]
+        return found
+
+    def _requests(self, tap: Records) -> list[str]:
+        found = []
+        for one in tap:
+            event, actor = one["event"], one["actor"]
+            if event == "process_start":
+                self.received.pop(actor, None)
+            elif event == "delivery" and one["type"] in AUTHORITY:
+                self.received[actor].add(one["frame"]["assignment"])
+            elif event == "start_request" and one["assignment"] not in self.received[actor]:
+                stop, held = one["admission"]["stop"], one["admission"]["holds"].get(one["run"])
+                if stop or held:
+                    found.append(
+                        f"J7: {actor} asked to start {one['assignment']} under {'the stop' if stop else 'a hold'}"
+                        " with no authority received since its start"
+                    )
+        return found
+
+
+def _ordinary_commits(catalogue: Catalogue) -> list[str]:
+    """What was committed, by its own generation, at or after the run's first hold or the stop."""
+    committed = [
+        (run, f"the verdict of epoch {epoch}", row.get("generation"))
+        for (run, epoch), row in catalogue.verdicts.items()
+    ]
+    committed += [
+        (row["run"], f"the assignment {one}", catalogue.issued.get(one)) for one, row in catalogue.assignments.items()
+    ]
+    committed += [
+        (row["run"], f"the command {one}", row.get("generation")) for one, row in catalogue.bindings.items()
+    ]
+    found = []
+    for run, what, generation in committed:
+        since = [at for at in (catalogue.held_since.get(run), catalogue.stopped_since) if at is not None]
+        if since and generation is not None and generation >= min(since):
+            found.append(f"J7: run {run} gained {what} at generation {generation}, held or stopped since {min(since)}")
+    return sorted(found)
+
+
+def j7_stop_and_holds(looks: Sequence[Durable], tap: Records = ()) -> list[str]:
+    """J7 over every look taken, oldest first, and the start requests in `tap`."""
+    standing = Standing()
+    return [problem for one in looks for problem in standing.observe(one, tap)]
+
+
+# ---- J8 the abort gate --------------------------------------------------------------------------------
+
+
+def j8_abort_gate(tap: Records) -> list[str]:
+    """Each send and retransmission of launch authority, against the aborts bound as it was queued."""
+    return [
+        f"J8: a {one['type']} of {one['frame']['assignment']} was sent after an abort bound it (record {one['n']})"
+        for one in _own(tap)
+        if one["event"] in ("send", "retransmission") and one["type"] in AUTHORITY
+        and one["frame"]["assignment"] in one["admission"].get("aborts", ())
+    ]

@@ -15,7 +15,7 @@ launcher or an engine, and passes each call on unchanged.
 | `Tap.store` | a worker's records | `admission` of a command, executed or answered in the negative |
 | `Tap.launcher` | the launcher's `handle` | `launcher_disposition` |
 | `Tap.spawn` | the launcher's `spawn` | `spawn` |
-| `Tap.filesystem` | a process's filesystem | `lock_acquire`, `lock_release`, `evidence_write` |
+| `Tap.filesystem` | a process's filesystem | `lock_acquire`, `lock_release`, `evidence_write`, `launcher_disposition` of a state written |
 
 `Tap.started` and `Tap.died` are the test's to call as it builds and discards a process.
 
@@ -60,6 +60,8 @@ EVENTS: tuple[str, ...] = (
 CONTROLLER = "controller"
 # the directory of a worker's evidence log under its state directory
 EVIDENCE_DIR = "evidence"
+# where a launcher keeps its state records under its run root
+STATE_DIR = os.path.join(".launcher", "state")
 
 
 def _decoded(message: str | bytes) -> dict[str, Any] | None:
@@ -336,7 +338,8 @@ class _Lock(RunLock):
 
 
 class _Filesystem(Filesystem):
-    """`inner`, with each run lock taken or released and each evidence record written noted."""
+    """`inner`, with each run lock taken or released, each evidence record written and each launcher
+    state written noted. A state is noted as a `launcher_disposition` of verb ``write``."""
 
     def __init__(self, tap: Tap, actor: str, inner: Filesystem) -> None:
         self.tap = tap
@@ -363,6 +366,14 @@ class _Filesystem(Filesystem):
     def rename(self, source: str, target: str) -> None:
         self.inner.rename(source, target)
         directory, name = os.path.split(target)
+        if directory.endswith(os.sep + STATE_DIR) and name.endswith(".json"):
+            record = _decoded(self.inner.read(target)) or {}
+            run_root = directory[: -len(os.sep + STATE_DIR)]
+            self.tap.write(
+                "launcher_disposition", self.actor, verb="write", assignment=record.get("assignment"),
+                run=record.get("run"), run_dir=os.path.join(run_root, str(record.get("run"))), command=None,
+                ok=True, state=record.get("state"), effect=None,
+            )
         if os.path.basename(directory) == EVIDENCE_DIR and name.endswith(".json"):
             record = _decoded(self.inner.read(target)) or {}
             self.tap.write(

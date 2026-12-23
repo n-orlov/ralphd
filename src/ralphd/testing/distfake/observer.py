@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ralphd.dist.protocol import engine_records
+from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.durable import UnreadableRecord, is_temporary, read_record
 from ralphd.testing.distfake.engine import read_oracle
 
@@ -37,15 +37,27 @@ class Catalogue:
     # assignment id -> run, job, epoch, node, installation, catalogue, payload, sha256
     assignments: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     owners: Mapping[str, str | None] = field(default_factory=dict)  # run -> owner job
-    # command id -> run, epoch, assignment, kind, arguments, answer (the answer record, or None)
+    # command id -> run, epoch, assignment, kind, arguments, answer (the answer record, or None),
+    # generation (of the binding commit)
     bindings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # (run, epoch) -> (seq, content as committed), in seq order
     events: Mapping[tuple[str, int], tuple[tuple[int, str], ...]] = field(default_factory=dict)
     cursors: Mapping[tuple[str, int], int] = field(default_factory=dict)
-    # (run, epoch) -> assignment, outcome, final
+    # (run, epoch) -> assignment, outcome, final, tuple, generation
     verdicts: Mapping[tuple[str, int], Mapping[str, Any]] = field(default_factory=dict)
     holds: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # run -> causes
     stop: tuple[str, ...] = ()
+    catalogue_id: str = ""
+    generation: int = 0
+    nodes: Mapping[str, str] = field(default_factory=dict)  # name -> registered installation
+    attempts: Mapping[str, int] = field(default_factory=dict)  # installation -> last counted attempt
+    runs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # run -> owner, node, installation
+    delivery: Mapping[str, str] = field(default_factory=dict)  # assignment id -> sent or accepted
+    issued: Mapping[str, int] = field(default_factory=dict)  # assignment id -> issue generation
+    pending: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # assignment id -> pending tuple
+    advertised: Mapping[tuple[str, int], int] = field(default_factory=dict)  # (run, epoch) -> buffered seq
+    held_since: Mapping[str, int] = field(default_factory=dict)  # run -> its first hold's generation
+    stopped_since: int | None = None  # the stop's generation
 
 
 @dataclass(frozen=True)
@@ -87,9 +99,11 @@ class Observer:
         return self._conn.execute(sql).fetchall()
 
     def admission(self) -> dict[str, Any]:
-        """The stop's causes and each held run's, as committed now."""
+        """The stop's causes, each held run's, and the assignments an abort is bound to, as committed
+        now."""
         with _Reading(self):
-            return {"stop": self._stop(), "holds": self._holds()}
+            aborts = self._rows("SELECT assignment_id FROM command_bindings WHERE kind = 'abort' ORDER BY 1")
+            return {"stop": self._stop(), "holds": self._holds(), "aborts": tuple(one for (one,) in aborts)}
 
     def _stop(self) -> tuple[str, ...]:
         return tuple(cause for (causes,) in self._rows("SELECT cause FROM stop") for cause in causes.split(","))
@@ -113,9 +127,12 @@ class Observer:
                 )
             }
             bindings = {
-                row[0]: dict(zip(("run", "epoch", "assignment", "kind", "arguments", "answer"), row[1:], strict=True))
+                row[0]: dict(zip(
+                    ("run", "epoch", "assignment", "kind", "arguments", "answer", "generation"), row[1:], strict=True
+                ))
                 for row in self._rows(
-                    "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer FROM command_bindings"
+                    "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer, bound_generation"
+                    " FROM command_bindings"
                 )
             }
             events: defaultdict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
@@ -124,11 +141,17 @@ class Observer:
             ):
                 events[run, epoch].append((seq, content))
             verdicts = {
-                (run, epoch): {"assignment": assignment, "outcome": outcome, "final": final}
-                for run, epoch, assignment, outcome, final in self._rows(
-                    "SELECT run_id, epoch, assignment_id, outcome, final_position FROM verdicts"
+                (run, epoch): {
+                    "assignment": assignment, "outcome": outcome, "final": final, "tuple": _decoded(tup),
+                    "generation": generation,
+                }
+                for run, epoch, assignment, outcome, final, tup, generation in self._rows(
+                    "SELECT run_id, epoch, assignment_id, outcome, final_position, tuple_json,"
+                    " committed_generation FROM verdicts"
                 )
             }
+            [(catalogue_id, generation)] = self._rows("SELECT catalogue_id, generation FROM catalogue_meta")
+            stopped = self._rows("SELECT generation FROM stop")
             return Catalogue(
                 assignments=assignments,
                 owners=dict(self._rows("SELECT run_id, owner_job FROM runs")),
@@ -140,6 +163,27 @@ class Observer:
                 verdicts=verdicts,
                 holds=self._holds(),
                 stop=self._stop(),
+                catalogue_id=catalogue_id,
+                generation=generation,
+                nodes=dict(self._rows("SELECT name, installation FROM nodes")),
+                attempts=dict(self._rows("SELECT installation, attempt FROM connection_attempts")),
+                runs={
+                    run: {"owner": owner, "node": node, "installation": installation}
+                    for run, owner, node, installation in self._rows(
+                        "SELECT run_id, owner_job, node, installation FROM runs"
+                    )
+                },
+                delivery=dict(self._rows("SELECT assignment_id, delivery FROM assignments")),
+                issued=dict(self._rows("SELECT assignment_id, issue_generation FROM assignments")),
+                pending={
+                    assignment: _decoded(tup)
+                    for assignment, tup in self._rows("SELECT assignment_id, tuple_json FROM completion_pending")
+                },
+                advertised={(run, epoch): seq for run, epoch, seq in self._rows(
+                    "SELECT run_id, epoch, seq FROM advertised_seqs"
+                )},
+                held_since=dict(self._rows("SELECT run_id, MIN(generation) FROM holds GROUP BY run_id")),
+                stopped_since=stopped[0][0] if stopped else None,
             )
 
 
@@ -154,6 +198,10 @@ class _Reading:
 
     def __exit__(self, *exc: object) -> None:
         self.observer._rows("COMMIT")
+
+
+def _decoded(tup: str) -> dict[str, Any]:
+    return codec.decode_canonical(tup.encode("utf-8"))
 
 
 def _entries(directory: str) -> list[str]:
