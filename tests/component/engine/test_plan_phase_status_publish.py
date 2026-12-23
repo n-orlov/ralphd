@@ -18,6 +18,7 @@ from ralphd.engine.state import REMOVE_STATUS_KEY, RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _init_workspace, _ok, _plan, _worker)
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="plan-phase-status-publish", run_root="run", workspace="workspace",
@@ -124,7 +125,7 @@ def test_every_publication_during_a_phased_run_carries_the_key(tmp_path):
         return out
     RunDir.update_status = spy
     try:
-        final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+        final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     finally:
         RunDir.update_status = real
     assert final == "succeeded", sup.run.read_status()

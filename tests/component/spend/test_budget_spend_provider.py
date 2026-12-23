@@ -22,6 +22,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from tests.component.spend import test_spend_provider_enforcement as enf
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 AIGW = "aigw-openai"
 BEDROCK = "amazon-bedrock"
@@ -433,7 +434,7 @@ def test_the_provider_hats_are_dispatched_again_once_the_cap_is_lifted(tmp_path)
                     models=models, spend_caps=enf._caps(overall={AIGW: 1.0}),
                     max_approaches=3)
     enf.RunDir(root=root).update_status(state="starting")
-    assert asyncio.run(asyncio.wait_for(first._run_job_core(), 120)) == "exhausted"
+    assert asyncio.run(asyncio.wait_for(first._run_job_core(), scaled(120))) == "exhausted"
     assert first.runner.calls["worker"] == 2
     status = json.loads((root / "status.json").read_text())
     assert status["exhaustedBudget"] == f"spend:{AIGW}"
@@ -446,7 +447,7 @@ def test_the_provider_hats_are_dispatched_again_once_the_cap_is_lifted(tmp_path)
     assert not spend_caps.spent_caps(lifted, status["spend"], status["approach"])
     second = sup_for(root, {"worker": [enf._work(0.6)]}, models=models,
                      spend_caps=lifted, max_approaches=3)
-    final = asyncio.run(asyncio.wait_for(second._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(second._run_job_core(), scaled(120)))
     assert second.runner.calls["worker"] >= 1, "the provider's hat was not dispatched"
     status = json.loads((root / "status.json").read_text())
     assert status["spend"]["providers"]["overall"][AIGW] > 1.2

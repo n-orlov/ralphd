@@ -28,6 +28,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine import petitions, state, transitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 HELD = "001"
 DEP = "002"
@@ -156,7 +157,7 @@ def _run_worker(sup, handlers):
     runner = attach_runner(sup, ScriptedRunner(handlers))
     _no_park(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     except _Parked:
         pass
     return runner
@@ -424,18 +425,18 @@ def test_a_final_verified_verdict_that_carries_the_refutation_is_deferred_until_
         "worker": [lambda s, p: _ok({"verdict": "plan_complete"})]}))
     _no_park(sup)
 
-    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert first == ("advance", "worker", "form_reverify_pending_at_verified")
     assert sup.run.read_status().get("state") != "succeeded"
     assert _tasks(sup)[HELD]["status"] == "petitioned"
     assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     assert _tasks(sup)[HELD]["status"] == "validated"
     assert len(verify.seen) == 1
 
-    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert second == ("done", "succeeded")
     assert runner.phases_seen.count("review") == 2
     assert len(sup.run.read_debt()) == 1
@@ -498,7 +499,7 @@ def test_a_decision_recorded_after_the_refutation_is_cancelled_before_final_succ
         "verify": [verify]}))
     _no_park(sup)
 
-    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert edge == ("done", "succeeded"), edge
     assert sup.run.read_status().get("state") == "succeeded"
@@ -653,7 +654,7 @@ def _resume_from_pause(sup):
         await asyncio.sleep(0)
         sup.resume()
         return await paused
-    return asyncio.run(asyncio.wait_for(go(), 3.0))
+    return asyncio.run(asyncio.wait_for(go(), scaled(3.0)))
 
 
 @pytest.mark.parametrize("settle", [False, True],
@@ -672,7 +673,7 @@ def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_reject_elsewhere_and_refute, _checkpoint_then_timeout]}))
 
-    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert first == ("advance", "paused", "operator_input_needed"), first
     assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
     if settle:
@@ -680,7 +681,7 @@ def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
                            finding="operator accepts petition", judge="review")
     assert _resume_from_pause(sup)[:2] == ("advance", "review")
 
-    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     held = _tasks(sup)[HELD]
     cancelled = _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)
@@ -719,7 +720,7 @@ def test_a_stale_record_is_cancelled_once_on_the_early_verdict_success_edge(
         "review": [_checkpoint_then_timeout], "verify": [verify]}))
     _no_park(sup)
 
-    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert edge == ("done", "succeeded"), edge
     status_doc = sup.run.read_status()
@@ -748,7 +749,7 @@ def test_a_checkpoint_deferred_for_a_reverify_cannot_conclude_after_it_fails(
         "verify": [verify]}))
     _no_park(sup)
 
-    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert first == ("advance", "worker", "form_reverify_pending_at_verified")
     assert not sup.run.review_early_verdict_file.exists()
     assert sup._decisive_review_checkpoint(1) is None
@@ -756,7 +757,7 @@ def test_a_checkpoint_deferred_for_a_reverify_cannot_conclude_after_it_fails(
     assert asyncio.run(sup._reverify_pending_form_remedies()) is True
     assert _tasks(sup)[HELD]["status"] == "failed"
 
-    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert second != ("done", "succeeded"), second
     assert sup.run.read_status().get("state") != "succeeded"
@@ -778,7 +779,7 @@ def test_an_ordinary_verified_deferral_for_a_reverify_drops_the_checkpoint(
     attach_runner(sup, ScriptedRunner({"review": [verified_with_checkpoint]}))
     _no_park(sup)
 
-    edge = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    edge = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert edge == ("advance", "worker", "form_reverify_pending_at_verified")
     assert petitions.FORM_REVERIFY_KEY in _tasks(sup)[HELD]
@@ -797,7 +798,7 @@ def test_a_waiver_recorded_while_the_peer_gate_runs_is_cancelled_at_its_approval
     _no_park(sup)
     sup._advance("review", "verdict_gate", "verified_peer_verdict_gate_enabled")
 
-    edge = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 30.0))
+    edge = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), scaled(30.0)))
 
     assert edge == ("done", "succeeded"), edge
     held = _tasks(sup)[HELD]
@@ -969,7 +970,7 @@ def test_a_real_hold_survives_a_verifier_fault_and_a_fresh_supervisor_retries_it
         "resolver": [lambda s, p: _ok({"escalate": {"question": "q"}})]}))
     _no_park(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     except _Parked:
         pass
 

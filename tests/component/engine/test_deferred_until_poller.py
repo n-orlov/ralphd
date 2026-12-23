@@ -52,6 +52,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult, PiRunner
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 M = "001"
 OTHER = "002"
@@ -158,7 +159,7 @@ def _sup(root: Path, handlers: dict, tasks: list[dict], polls: Polls,
 
 
 def _go(sup: LoopSupervisor) -> str:
-    return asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    return asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
 
 
 def _events(root: Path, *names: str) -> list[dict]:
@@ -2343,7 +2344,7 @@ def test_a_poll_running_when_the_worker_ends_is_recorded_first(tmp_path):
 
     async def run():
         holder.append(gate())
-        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+        return await asyncio.wait_for(sup._run_job_core(), scaled(30.0))
 
     assert asyncio.run(run()) == "succeeded", sup.run.read_status()
     assert len(polls.calls) == 1 and seen[0][0] == 1
@@ -2392,7 +2393,7 @@ def _stagnant_run(tmp_path, *, deferred: bool):
     sup = _sup(tmp_path / "run", handlers, tasks, polls, clock,
                max_approaches=1, dead_end="pause")
     passes = _stuck_worker(sup, clock, polls, slots=deferred)
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     return sup, polls, passes
 
 
@@ -2500,7 +2501,7 @@ def _open(gate: list):
 def _run_gated(sup: LoopSupervisor, gate: list) -> str:
     async def run():
         gate.append(asyncio.Event())
-        return await asyncio.wait_for(sup._run_job_core(), 30.0)
+        return await asyncio.wait_for(sup._run_job_core(), scaled(30.0))
     return asyncio.run(run())
 
 
@@ -3650,7 +3651,7 @@ def _record_write_run(tmp_path, monkeypatch, script, *, arm_at: int,
     _active_worker(sup, clock, polls, offsets, [])
     failed = _fail_record_writes_from_poll(monkeypatch, arm_at, armed,
                                            lock=lock)
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     return sup, polls, failed, outcome
 
 
@@ -3731,7 +3732,7 @@ def test_resume_after_a_poll_record_write_fault_uses_the_committed_record(
     again, left = _resume_after_fault(sup, 91)
     committed = next(t for t in left["tasks"] if t["id"] == M)
     assert committed["deferredCondition"]["pollCount"] == 1
-    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(again.run_job(), scaled(30.0))) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
 
 
@@ -3813,7 +3814,7 @@ def _two_polls_run(tmp_path, monkeypatch, *, record_at: int, emit_fails: str,
     failed = _fail_record_writes_from_poll(monkeypatch, record_at, armed,
                                            lock=lock)
     appends = _fail_one_poll_event(sup, emit_fails)
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     return sup, failed, appends, outcome
 
 
@@ -3874,7 +3875,7 @@ def test_at_the_selection_boundary_a_sibling_fault_never_hides_the_record_fault(
         committed = next(t for t in left["tasks"] if t["id"] == tid)
         assert not committed["deferredCondition"].get("pollCount")
     sup._polls.script[:] = [_exit(0, "ready")]
-    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(again.run_job(), scaled(30.0))) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
 
 
@@ -3894,7 +3895,7 @@ def test_a_record_fault_still_queued_when_the_job_ends_is_the_fault(tmp_path):
         return "succeeded"
 
     sup._run_job_core = core  # type: ignore[method-assign]
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     status = sup.run.read_status()
     assert (outcome, status["state"], status.get("faultClass")) == (
         "aborted", "aborted", "record_write")
@@ -3943,7 +3944,7 @@ def test_a_queued_record_fault_outranks_an_ordinary_core_error(
     sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
                Polls(_exit(1)), Clock())
     _core_ending(sup, None, _fault_of(sup), error=error)
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     _fault_ending(sup, outcome)
 
 
@@ -3956,7 +3957,7 @@ def test_a_record_fault_queued_behind_an_ordinary_failure_outranks_the_error(
                Polls(_exit(1)), Clock())
     _core_ending(sup, None, OSError(5, "event append failed"),
                  _fault_of(sup), error=RuntimeError("core bug"))
-    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), 30.0)))
+    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0))))
 
 
 @pytest.mark.parametrize("queue", [(), ("ordinary",)], ids=["empty", "ordinary"])
@@ -3970,7 +3971,7 @@ def test_an_ordinary_core_error_without_a_queued_fault_stays_that_error(
     _core_ending(sup, None, *[OSError(5, "poll event failed") for _ in queue],
                  error=OSError(5, "core event append failed"))
     with pytest.raises(OSError, match="core event append failed"):
-        asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+        asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     assert not _events(sup.run.root, "run.fault")
     assert sup.run.read_status().get("faultClass") is None
     assert sup._poll_failures == [] and not sup._poll_futures
@@ -3983,7 +3984,7 @@ def test_a_core_that_is_already_ending_in_the_fault_emits_one_run_fault(
     sup = _sup(tmp_path / "run", {"worker": [], "review": []}, _tasks(M),
                Polls(_exit(1)), Clock())
     _core_ending(sup, None, _fault_of(sup), error=_fault_of(sup))
-    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), 30.0)))
+    _fault_ending(sup, asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0))))
 
 
 def test_a_cancelled_core_with_a_queued_fault_is_still_a_cancel(tmp_path):
@@ -3993,7 +3994,7 @@ def test_a_cancelled_core_with_a_queued_fault_is_still_a_cancel(tmp_path):
                Polls(_exit(1)), Clock())
     _core_ending(sup, None, _fault_of(sup), error=asyncio.CancelledError())
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+        asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     assert not _events(sup.run.root, "run.fault")
     assert sup._poll_failures == [] and not sup._poll_futures
 
@@ -4049,7 +4050,7 @@ def test_a_real_poll_fault_queued_at_shutdown_ends_record_write_and_resumes(
 
     sup._raise_poll_failure = leave_it_queued  # type: ignore[method-assign]
     sup._run_job_core = core  # type: ignore[method-assign]
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     assert failed == [sup.run.protected_tasks_file] * 2
     status = sup.run.read_status()
     assert (outcome, status["state"], status.get("faultClass")) == (
@@ -4060,7 +4061,7 @@ def test_a_real_poll_fault_queued_at_shutdown_ends_record_write_and_resumes(
     assert not next(t for t in left["tasks"] if t["id"] == M)[
         "deferredCondition"].get("pollCount")
     sup._polls.script[:] = [_exit(0, "ready")]
-    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(again.run_job(), scaled(30.0))) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
 
 
@@ -4149,7 +4150,7 @@ def test_resume_after_an_unreadable_record_fault_uses_the_committed_record(
     again, left = _resume_after_fault(sup, 91)
     committed = next(t for t in left["tasks"] if t["id"] == M)
     assert committed["deferredCondition"]["pollCount"] == 1
-    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(again.run_job(), scaled(30.0))) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
 
 
@@ -4204,7 +4205,7 @@ def _post_commit_timeout_fault(tmp_path, monkeypatch):
 
     monkeypatch.setattr(privsep, "_write_protected_once", write)
     monkeypatch.setattr(privsep.os, "chmod", chmod)
-    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
     monkeypatch.undo()
     legacy = sup.run.protected_tasks_dir
     assert seen == {"attempts": 2, "landed": 1, "chmod_failed": 1,
@@ -4255,7 +4256,7 @@ def test_an_unreadable_legacy_record_is_repaired_and_migrated_not_reseeded(
     again, left = _resume_after_fault(sup, 91)
     assert _m(left)["deferralTimedOut"]["deadlineAt"] == _at(60)
     assert "deferredCondition" not in _m(left)
-    assert asyncio.run(asyncio.wait_for(again.run_job(), 30.0)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(again.run_job(), scaled(30.0))) == "succeeded"
     assert again.run.read_status().get("faultClass") is None
     assert len(sup._polls.calls) == polled
     final = _record(again)
@@ -4343,7 +4344,7 @@ def _engine_entrypoint(tmp_path, monkeypatch, sup, built: list):
 
     monkeypatch.setattr(main_mod, "LoopSupervisor", _Resumed)
     _patch_sleep_for_this_test()
-    return lambda: asyncio.run(asyncio.wait_for(main_mod.amain(), 30.0))
+    return lambda: asyncio.run(asyncio.wait_for(main_mod.amain(), scaled(30.0)))
 
 
 def test_a_denied_legacy_repair_ends_the_real_startup_with_record_write(

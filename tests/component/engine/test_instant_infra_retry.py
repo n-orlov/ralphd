@@ -29,6 +29,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import ScriptedRunner, make_supervisor, supervisor_factory
+from tests.event_wait import scaled
 
 __all__ = ["engine_factory"]
 
@@ -394,7 +395,7 @@ def test_instant_refused_connection_recovers_and_the_job_completes(tmp_path):
         infra_outage_budget_s=60.0)
     sup.runner.sup = sup
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "succeeded"
     status = sup.run.read_status()
@@ -434,7 +435,7 @@ def test_broken_credentials_still_fail_fast_not_after_the_outage_budget(tmp_path
         infra_outage_budget_s=14_400.0)
     sup.runner.sup = sup
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "aborted"
     status = sup.run.read_status()

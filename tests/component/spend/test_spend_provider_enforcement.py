@@ -17,6 +17,7 @@ from ralphd.engine.loop import _SpendCapSpent
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor, scripted_supervisor
+from tests.event_wait import scaled
 
 _AIGW = "aigw-openai"
 _MODELS = {"planning": "anthropic/claude-opus-5", "worker": "aigw-openai/gpt-5",
@@ -64,7 +65,7 @@ def _run(tmp_path, handlers, **cfg):
     root = tmp_path / "run"
     sup = _supervisor(root, handlers, models=dict(_MODELS), **cfg)
     RunDir(root=root).update_status(state="starting")
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     return sup, final, json.loads((root / "status.json").read_text())
 
 

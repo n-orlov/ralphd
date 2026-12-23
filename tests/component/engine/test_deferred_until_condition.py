@@ -32,6 +32,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 TASK_1 = "001"
 TASK_2 = "002"
@@ -87,7 +88,7 @@ def _run(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:
     sup.iterations_used = 1
     sup._now_epoch = lambda: NOW  # type: ignore[method-assign]
     sup._deadline_epoch = NOW + cfg_kw.get("job_timeout_s", 10**9)
-    return sup, asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    return sup, asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
 
 
 def _events(root: Path) -> list[dict]:

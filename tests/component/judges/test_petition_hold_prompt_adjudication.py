@@ -28,6 +28,7 @@ import pytest
 from ralphd.engine import transitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 HELD = "001"
 DEP_A = "002"
@@ -275,7 +276,7 @@ def test_a_refuted_form_outcome_is_reverified_and_does_not_park(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)         # a regression parks (and fails) at once
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert runner.phases_seen[:3] == ["review", "verify", "worker"], \
         runner.phases_seen

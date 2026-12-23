@@ -446,7 +446,7 @@ async def test_the_pause_holds_past_timeouts_and_credits_the_wall_clock_on_resum
     parked_for = 0.05
     await asyncio.sleep(parked_for)
     sup.resume()
-    waited_s = await asyncio.wait_for(task, timeout=5)
+    waited_s = await asyncio.wait_for(task, timeout=scaled(5))
 
     # The credit is the wall clock the run sat parked, as the gate measured it: positive, and never more than the
     # test's own clock saw between the park and the resume. (This module's `asyncio.sleep` is the conftest's instant

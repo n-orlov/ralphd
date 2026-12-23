@@ -6,7 +6,8 @@ pytest-timeout bound -- is that bound times `RALPHD_TEST_WAIT_SCALE`, and unchan
 that bypasses the scale fails on a slow agent for no reason the commit owns. This guard scans the extended
 path's sources (tests/e2e, tests/docker_*.py, tests/conftest.py): a leaf call's bound (a `subprocess.*`
 call, `.communicate`, `.wait`) and each `deadline = time.X() + E` must be wrapped in `scaled(...)`, and the
-helpers that forward a bound pass it on unscaled so it is scaled exactly once, at the leaf.
+helpers that forward a bound pass it on unscaled so it is scaled exactly once, at the leaf. The same holds
+below it: a `wait_for(x, <number>)` hang guard in tests/component or tests/unit is `scaled(<number>)`.
 """
 
 from __future__ import annotations
@@ -61,6 +62,117 @@ def unscaled_bounds(source: str) -> list[tuple[int, str]]:
                     and left.func.attr in ("time", "monotonic") and not _is_scaled(node.value.right):
                 out.append((node.lineno, ast.unparse(node)))
     return out
+
+
+# --- the hang guards below the extended path: `wait_for(x, <literal>)` in tests/component and tests/unit ---
+# An `asyncio.wait_for(x, 30.0)` that only guards against a hang is a wait like any other: on a slow agent the
+# subject takes longer, and a literal bound fires on that agent for no reason the commit owns (extended build 7
+# of v043-cures-converge-2: a 60 s literal beside a wait scale of 3). Its number is `scaled(N)` from
+# tests/event_wait.py, unchanged at scale 1. A literal stays only where the bound is the subject of the test
+# (one the test expects to expire) and then it is listed here, naming the module and the call and giving the
+# reason; an entry that matches no literal bound fails too, so the list cannot outlive the bound it excuses.
+LITERAL_WAIT_FOR_ALLOWLIST: dict[tuple[str, str], str] = {}
+
+
+def below_e2e_sources(repo: Path = REPO) -> list[Path]:
+    return sorted(repo.glob("tests/component/**/*.py")) + sorted(repo.glob("tests/unit/**/*.py"))
+
+
+def _is_number_literal(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
+    if isinstance(node, ast.UnaryOp):
+        return _is_number_literal(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_number_literal(node.left) and _is_number_literal(node.right)
+    return False
+
+
+def literal_wait_for_bounds(source: str) -> list[tuple[int, str]]:
+    """(line, call text) of each `wait_for(x, <number>)` / `wait_for(x, timeout=<number>)` in `source`:
+    asyncio's and `Condition.wait_for`, a bound that is a bare number rather than `scaled(...)`."""
+    out = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if not ((isinstance(fn, ast.Attribute) and fn.attr == "wait_for")
+                or (isinstance(fn, ast.Name) and fn.id == "wait_for")):
+            continue
+        bound = node.args[1] if len(node.args) >= 2 else next(
+            (kw.value for kw in node.keywords if kw.arg == "timeout"), None)
+        if bound is not None and _is_number_literal(bound):
+            out.append((node.lineno, ast.unparse(node)))
+    return out
+
+
+def literal_wait_for_problems(sources: dict[str, str],
+                              allowlist: dict[tuple[str, str], str]) -> list[str]:
+    """The literal bounds in `sources` (module path -> text) that the allowlist does not excuse, then the
+    allowlist entries that excuse nothing or give no reason."""
+    problems, used = [], set()
+    for rel, text in sources.items():
+        for line, call in literal_wait_for_bounds(text):
+            if (rel, call) in allowlist:
+                used.add((rel, call))
+            else:
+                problems.append(f"{rel}:{line}: {call}")
+    for key, reason in allowlist.items():
+        if key not in used:
+            problems.append(f"allowlist entry {key[0]}: {key[1]} matches no literal wait_for bound")
+        elif not str(reason).strip():
+            problems.append(f"allowlist entry {key[0]}: {key[1]} gives no reason")
+    return problems
+
+
+def test_no_hang_guard_wait_for_bound_below_e2e_is_a_bare_literal():
+    sources = {str(p.relative_to(REPO)): p.read_text() for p in below_e2e_sources()}
+    problems = literal_wait_for_problems(sources, LITERAL_WAIT_FOR_ALLOWLIST)
+    assert not problems, ("wait_for bounds that bypass the wait scale (wrap the number in scaled() from "
+                          "tests/event_wait.py, or allowlist a bound that is the subject of the test, with "
+                          "a reason):\n" + "\n".join(problems))
+
+
+@pytest.mark.parametrize("source", [
+    "asyncio.wait_for(x, 30.0)",
+    "asyncio.wait_for(sup._run_job_core(), 60)",
+    "asyncio.wait_for(task, timeout=5)",
+    "await asyncio.wait_for(x, 2 * 30)",
+    "cond.wait_for(lambda: ready, timeout=30)",
+    "wait_for(x, 10)",
+])
+def test_the_wait_for_guard_goes_red_on_a_planted_literal_bound(source):
+    planted = {"tests/component/engine/test_planted.py": source}
+    assert literal_wait_for_problems(planted, {}) == [
+        f"tests/component/engine/test_planted.py:1: {ast.unparse(ast.parse(source.removeprefix('await ')))}"]
+
+
+@pytest.mark.parametrize("source", [
+    "asyncio.wait_for(x, scaled(30.0))",
+    "asyncio.wait_for(task, timeout=scaled(5))",
+    "asyncio.wait_for(x, event_wait.scaled(60))",
+    "asyncio.wait_for(coro, timeout)",  # a forwarding helper: scaled once, where it is called
+    "asyncio.wait_for(x, None)",
+    "asyncio.wait_for(x)",
+    "asyncio.wait_for(x, scaled(30) * 2)",
+])
+def test_the_wait_for_guard_stays_green_on_a_scaled_or_forwarded_bound(source):
+    assert literal_wait_for_problems({"tests/component/engine/test_planted.py": source}, {}) == []
+
+
+def test_the_wait_for_allowlist_excuses_only_a_named_call_with_a_reason_and_goes_stale_with_it():
+    rel, call = "tests/component/engine/test_planted.py", "asyncio.wait_for(x, 0.01)"
+    sources = {rel: "async def f():\n    with pytest.raises(TimeoutError):\n        await asyncio.wait_for(x, 0.01)\n"}
+    assert literal_wait_for_problems(sources, {(rel, call): "the bound is the subject: the test expects it to expire"}) == []
+    assert literal_wait_for_problems(sources, {(rel, call): "  "}) == [f"allowlist entry {rel}: {call} gives no reason"]
+    # another call in the same module is not excused by it
+    other = {rel: "async def f():\n    await asyncio.wait_for(y, 0.01)\n"}
+    problems = literal_wait_for_problems(other, {(rel, call): "reason"})
+    assert problems == [f"{rel}:2: asyncio.wait_for(y, 0.01)", f"allowlist entry {rel}: {call} matches no literal wait_for bound"]
+    # the bound was scaled later: the entry excuses nothing any more and fails
+    fixed = {rel: "async def f():\n    await asyncio.wait_for(x, scaled(0.01))\n"}
+    assert literal_wait_for_problems(fixed, {(rel, call): "reason"}) == [
+        f"allowlist entry {rel}: {call} matches no literal wait_for bound"]
 
 
 # The modules whose fixed waits stopped build 30's hub mutation shards at their clean pass, on a node under one

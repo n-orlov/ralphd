@@ -42,6 +42,7 @@ from tests.component.judges import test_rejection_ladder as ladder
 from tests.component.engine import test_self_heal_stagnation_graph as heal
 from tests.component.engine import test_stop_routing_faults as stops
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -163,7 +164,7 @@ def _stagnation(tmp_path):
                "worker": [heal._QuietWorker()]},
         max_approaches=2, workspace="ws")
     RunDir(root=root).update_status(state="starting")
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     status = sup.run.read_status()
     assert status["exhaustedBudget"] == "approaches"
     assert sorted(d.name for d in (root / "approaches").iterdir()) == ["01", "02"]
@@ -173,7 +174,7 @@ def _stagnation(tmp_path):
 def _graph(kind):
     def drive(tmp_path):
         sup, _script, _root = heal._graph_run(tmp_path, kind, rebreak=True)
-        asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+        asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
         status = sup.run.read_status()
         assert status["ending"] == "unschedulable_task_graph"
         return status["state"]
@@ -308,7 +309,7 @@ def test_an_operator_pause_is_persisted_before_the_engine_waits_on_it(
         await asyncio.sleep(0.01)
         assert not waiting.done()
         sup.resume()
-        await asyncio.wait_for(waiting, 5)
+        await asyncio.wait_for(waiting, scaled(5))
 
     asyncio.run(hold_then_release())
     assert parks == ["paused"], "the state was on disk when the engine waited"

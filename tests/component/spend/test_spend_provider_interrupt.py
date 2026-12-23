@@ -23,6 +23,7 @@ from ralphd.engine.runner import COMPLETE, IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.component.spend import test_spend_interrupt as base
 from tests.conftest import ScriptedRunner, scripted_supervisor
+from tests.event_wait import scaled
 
 _AIGW = "aigw-openai"
 _MODEL = f"{_AIGW}/gpt-5"
@@ -208,7 +209,7 @@ def _drive(tmp_path, **cfg):
     sup.runner = _EditingRunner({"planning": [_plan]})
     sup.runner.sup = sup
     RunDir(root=root).update_status(state="starting")
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     rows = [json.loads(x) for x in (root / "events.jsonl").read_text().splitlines()
             if x.strip()]
     return sup, final, json.loads((root / "status.json").read_text()), rows

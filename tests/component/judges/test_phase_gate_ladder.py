@@ -29,7 +29,7 @@ import pytest
 
 from ralphd.engine import state
 from ralphd.engine.runner import IterationResult
-from tests.event_wait import StatusWatch
+from tests.event_wait import StatusWatch, scaled
 from tests.component.judges.test_phase_gate_cure import (
     _cure_ids,
     _finding,
@@ -604,7 +604,7 @@ def test_a_parked_phase_is_answered_through_the_dispatch_loop(tmp_path):
         sup.answer(waive=[f["id"] for f in question["findings"]])
         return await job
 
-    assert asyncio.run(asyncio.wait_for(drive(), 90)) == "succeeded"
+    assert asyncio.run(asyncio.wait_for(drive(), scaled(90))) == "succeeded"
     assert _gate(sup, "one") == "passed"
     assert [e["planPhase"] for e in _events(sup, "phase_gate.passed")] == ["one"]
     assert [e["planPhase"] for e in _events(sup, "input.parked")] == ["one"]

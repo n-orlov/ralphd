@@ -39,6 +39,7 @@ from pathlib import Path
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import ruling_entries, write_ruling
 from tests.conftest import make_supervisor, supervisor_factory
+from tests.event_wait import scaled
 
 _supervisor = supervisor_factory(run_id="unit", run_root="run", workspace="ws")
 
@@ -245,7 +246,7 @@ def test_step_review_itself_builds_a_prompt_carrying_the_ruling(tmp_path):
             json.dumps({"verdict": "verified"})))
     write_ruling(sup.run.root, ruling, signature="wall-review")
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert outcome == ("done", "succeeded"), outcome
 
     prompt = sup.runner.prompts[0]

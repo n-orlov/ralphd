@@ -30,6 +30,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, read_events
+from tests.event_wait import scaled
 
 AMBIGUOUS_STATE = "task018_ambiguous_engine_state"
 AMBIGUOUS_HAT = "task018_ambiguous_engine_hat"
@@ -279,7 +280,7 @@ def test_a_hanging_router_call_cannot_stall_the_loop(tmp_path, registered_ambigu
         return seconds, False
     sup._wait_out_backoff = no_backoff  # type: ignore[method-assign]
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), timeout=10))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), timeout=scaled(10)))
     assert final == "succeeded"
     assert agent.phases[1:] == ["planning", "worker", "review"]  # fell back
 

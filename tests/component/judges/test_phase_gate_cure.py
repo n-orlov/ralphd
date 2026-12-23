@@ -18,6 +18,7 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _git, _init_workspace, _ok, _plan, _worker)
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="phase-gate-cure", run_root="run", workspace="workspace",
@@ -156,7 +157,7 @@ def _run(tmp_path, judges, plan=_plan, **cfg):
     RunDir(root=tmp_path / "run").update_status(state="starting")
     sup = _supervisor(tmp_path, {"planning": [plan], "worker": [_worker],
                                  "review": [judges.review]}, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 90))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(90)))
     return sup, final
 
 

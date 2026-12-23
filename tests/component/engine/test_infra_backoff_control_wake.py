@@ -47,6 +47,7 @@ from tests.component.engine.test_infra_retry_schedule import (
     _supervisor,
 )
 from tests.component.engine.test_retry_now import _skewed_clock
+from tests.event_wait import scaled
 
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import read_events
@@ -162,7 +163,7 @@ async def test_real_abort_during_real_backoff_ends_within_5s_no_second_child(
     started = time.monotonic()
     result, _ = await asyncio.wait_for(
         asyncio.gather(sup.run_iteration("worker"), _abort_soon()),
-        timeout=5.0)
+        timeout=scaled(5.0))
     elapsed = time.monotonic() - started
 
     assert elapsed < 5.0, (
@@ -191,7 +192,7 @@ async def test_real_steer_during_real_backoff_returns_promptly_no_second_child(
     started = time.monotonic()
     result, _ = await asyncio.wait_for(
         asyncio.gather(sup.run_iteration("worker"), _steer_soon()),
-        timeout=5.0)
+        timeout=scaled(5.0))
     elapsed = time.monotonic() - started
 
     assert elapsed < 5.0, (

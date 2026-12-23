@@ -51,6 +51,7 @@ from pathlib import Path
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import iteration_detail
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 TASK_ID = "007"
 
@@ -78,7 +79,7 @@ def test_complete_verdicts_end_write_agrees_with_its_own_dispatch_values(
         approach=1, tasks=_plan(), iterations=2)
     attach_runner(sup, ScriptedRunner({"worker": [_complete_worker]}))
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 10))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(10)))
 
     n = sup.iterations_used
     assert n >= 1, "expected at least one worker iteration to have run"

@@ -27,6 +27,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, read_events
 from tests.conftest import call_ralphctl_in_process  # noqa: F401
 from tests.component.engine.test_router_engine import registered_ambiguous_hat  # noqa: F401
+from tests.event_wait import scaled
 
 
 def _ok(text: str) -> IterationResult:
@@ -216,7 +217,7 @@ def test_an_answer_past_the_timeout_falls_back_to_the_deterministic_pick(tmp_pat
     agent = _RoutingAgent(run, router_answers=[0.3])  # hangs past 0.05s
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), timeout=10))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), timeout=scaled(10)))
 
     assert agent.router_calls == 1
     tasks = {t["id"]: t["status"] for t in run.read_tasks()["tasks"]}
