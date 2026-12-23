@@ -31,10 +31,19 @@ from tests.conftest import with_ralphd_importable
 from tests.event_wait import wait_bound, wait_for_event
 
 # The background process with the test's timings. It notes each look, so that a
-# test can tell that it has seen what was written before.
+# test can tell that it has seen what was written before. While the file
+# `crash-before-save` exists it starts its callers as CALLER, else as they are.
 PROCESS = """
-import json, sys
-from ralphd.cli import callbacks_process as process
+import json, os, subprocess, sys, types
+from ralphd.cli import callbacks_caller, callbacks_process as process
+crash, program = sys.argv[3:]
+def popen(argv, **options):
+    if os.path.exists(crash):
+        assert argv[-2:] == ["-m", "ralphd.cli.callbacks_caller"]
+        argv = [*argv[:-2], "-c", program, crash]
+    return subprocess.Popen(argv, **options)
+callbacks_caller.subprocess = types.SimpleNamespace(
+    **{**vars(subprocess), "Popen": popen})
 from ralphd.cli.callbacks_schedule import Scheduler
 look = Scheduler.look
 def noted(self):
@@ -44,6 +53,24 @@ def noted(self):
     return result
 Scheduler.look = noted
 sys.exit(process.main(**json.loads(sys.argv[1])))
+"""
+# The caller, killed once: its shell has ended with exit code 0 and has been waited
+# for, and nothing of that is saved yet. It says so among the command's own marks.
+CALLER = """
+import os, signal, sys
+from ralphd.cli import callbacks_caller as caller
+crash = sys.argv[1]
+run_command = caller.run_command
+def killed_after(*args, **options):
+    last = run_command(*args, **options)
+    if last is None:
+        os.unlink(crash)
+        with open(os.path.join(os.path.dirname(crash), "marks"), "a") as marks:
+            marks.write("crashed\\n")
+        os.kill(os.getpid(), signal.SIGKILL)
+    return last
+caller.run_command = killed_after
+sys.exit(caller.main())
 """
 SMALL = {"poll": 0.05, "burst": 0.05, "gap": 0.05, "pauses": [0.05]}
 
@@ -126,7 +153,8 @@ if [ -e "$D/kill-caller" ]; then rm "$D/kill-caller"; kill -KILL $PPID; fi
 
     def process_command(self) -> list[str]:
         return [sys.executable, *FROM_SOURCE, "-P", "-c", PROCESS,
-                json.dumps(self.timings), str(self.dir / "looks")]
+                json.dumps(self.timings), str(self.dir / "looks"),
+                str(self.dir / "crash-before-save"), CALLER]
 
     def running_process(self) -> None:
         wait_for_event(lambda: True if self.store.process_running() else None,
@@ -207,7 +235,7 @@ if [ -e "$D/kill-caller" ]; then rm "$D/kill-caller"; kill -KILL $PPID; fi
                 ids.setdefault(key_of(event), set()).add(event["id"])
         assert all(len(of_one) == 1 for of_one in ids.values()), ids
         assert len(set().union(*ids.values())) == len(ids)
-        marks = [mark for mark in self.marks() if mark != "refused"]
+        marks = [mark for mark in self.marks() if mark in ("start", "end")]
         assert marks == ["start", "end"] * (len(marks) // 2), "calls overlapped"
 
     def stop(self) -> None:
@@ -301,13 +329,21 @@ def test_no_event_is_lost_when_the_process_or_a_caller_is_killed(promise):
     promise.arrive(meanwhile)
     promise.saved()
 
-    (promise.dir / "kill-caller").touch()  # after the command, before the save
-    unsaved = promise.failed(*run, "004")
+    (promise.dir / "kill-caller").touch()  # by the command, as its last act
+    unfinished = promise.failed(*run, "004")
+    promise.arrive(unfinished, count=2)
+    promise.saved()
+    assert not (promise.dir / "kill-caller").exists()
+
+    # the command has succeeded and ended, and its caller dies before the save
+    (promise.dir / "crash-before-save").touch()
+    unsaved = promise.failed(*run, "005")
     promise.arrive(unsaved, count=2)
     promise.saved()
+    assert promise.marks()[-5:] == ["start", "end", "crashed", "start", "end"]
+    assert promise.times()[unsaved] == 2, "made again once, and then saved"
 
-    promise.check(before, during, meanwhile, unsaved)
-    assert not (promise.dir / "kill-caller").exists()
+    promise.check(before, during, meanwhile, unfinished, unsaved)
 
 
 # -- 3 ------------------------------------------------------------------------
