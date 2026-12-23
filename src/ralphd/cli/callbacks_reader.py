@@ -291,15 +291,15 @@ def record_size(directory: Path) -> int:
         return 0 if handle is None else os.fstat(handle.fileno()).st_size
 
 
-def _events_from(run: Run, offset: int) -> Iterator[tuple[int, dict]]:
-    """`(start, event)` of each complete line from `offset` that is one."""
+def _events_from(run: Run, offset: int) -> Iterator[tuple[int, dict, bytes]]:
+    """`(start, event, bytes)` of each complete line from `offset` that is one."""
     with _open_regular(run_directory(run) / "events.jsonl") as handle:
         if handle is None:
             return
         for begin, _end, _digest, content in _lines(handle, offset):
             event = _event(content)
             if event is not None:
-                yield begin, event
+                yield begin, event, content
 
 
 def _ending_of(event: dict) -> str | None:
@@ -311,7 +311,7 @@ def _ending_of(event: dict) -> str | None:
 def record_ending(run: Run, offset: int, end: int | None = None) -> str | None:
     """The first ending a line that starts in `[offset, end)` holds, or None:
     with `end` None, up to the end of the record."""
-    for begin, event in _events_from(run, offset):
+    for begin, event, _content in _events_from(run, offset):
         if end is not None and begin >= end:
             break
         ending = _ending_of(event)
@@ -323,10 +323,48 @@ def record_ending(run: Run, offset: int, end: int | None = None) -> str | None:
 def last_line_start(run: Run, type_: str) -> int | None:
     """The offset of the last line whose event is of `type_`, or None."""
     found = None
-    for begin, event in _events_from(run, 0):
+    for begin, event, _content in _events_from(run, 0):
         if event["type"] == type_:
             found = begin
     return found
+
+
+def check_readable(run: Run) -> None:
+    """Raise OSError when the run directory or its record may not be read. A
+    record that counts as missing is no error."""
+    directory = run_directory(run)
+    os.listdir(directory)
+    try:
+        os.close(os.open(directory / "events.jsonl",
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+    except PermissionError:
+        raise
+    except OSError:
+        pass
+
+
+def open_park(run: Run, end: int, *, now: datetime) -> Wakeup | None:
+    """The wake-up of the park that is open at offset `end`: the last
+    `input.parked` before it that waits for an answer, if neither an answer, a
+    timeout nor another state follows it. A resume of a parked run writes
+    `awaiting_input` again, which leaves the question open."""
+    park = None
+    for begin, event, content in _events_from(run, 0):
+        if begin >= end:
+            break
+        match event["type"]:
+            case "input.parked" if event.get("timeoutAtPark") is not True:
+                park = event, content
+            case "input.answered" | "input.timed_out":
+                park = None
+            case "state" if event.get("state") != "awaiting_input":
+                park = None
+    if park is None:
+        return None
+    event, content = park
+    return Wakeup(_event_id(run, b"line", content),
+                  _checked_time(event.get("ts"), now) or _format_time(now),
+                  "input_needed", _park_reason(event))
 
 
 # -- reading ------------------------------------------------------------------

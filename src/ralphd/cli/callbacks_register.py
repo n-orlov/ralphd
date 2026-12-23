@@ -1,0 +1,141 @@
+"""Registering a command for a run, listing the registrations and removing them.
+
+A registration of an existing run starts at the end of the record's complete
+lines. What is still in force there is delivered too, and only that: the open
+park, which is decided here once and stored in the registration, and the latest
+launch's ending, which the start position leaves uncovered.
+
+Nothing here puts a command, or part of one, into a result or an error.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import secrets
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+
+from .callbacks_caller import call_environment
+from .callbacks_launches import ensure_run_file
+from .callbacks_reader import Position, open_park, read_run
+from .callbacks_schedule import read_registration, standing
+from .callbacks_store import Registry, Run, Store, StoreError
+
+COMMAND_MAX_BYTES = 8 * 1024
+
+
+def command_problem(command: str) -> str | None:
+    """Why `command` cannot be registered, or None."""
+    if not command:
+        return "the command is empty"
+    if len(os.fsencode(command)) > COMMAND_MAX_BYTES:
+        return "the command is longer than 8 KiB"
+    return None
+
+
+def register(store: Store, run: Run, command: str,
+             environ: Mapping[str, str]) -> tuple[str, bool]:
+    """Register `command` for the existing run `run`: the registration's id,
+    and False when that command already was, which changes nothing."""
+    with store.registry() as reg:
+        existing = _current(store, reg, run)
+        for registration in existing:
+            if registration.get("command") == command:
+                return registration["id"], False
+        launches = ensure_run_file(store, reg, run)["launches"]
+        try:
+            now = datetime.now(UTC)
+            end = read_run(run, Position(), now=now).position
+            park = open_park(run, end.offset, now=now)
+            registration_id = _new_id(store)
+            reg.write_registration({
+                "id": registration_id, "command": command,
+                "stateDir": run.state_dir, "run": run.run_id,
+                "createdAt": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "env": call_environment(environ),
+                # every ending but the latest launch's counts as covered
+                "start": replace(end, endings=max(0, len(launches) - 1)).to_json(),
+                "park": None if park is None else
+                        {"id": park.id, "time": park.time, "reason": park.reason},
+            })
+        except (OSError, StoreError):
+            if not existing:  # no run file without a registration
+                with contextlib.suppress(OSError, StoreError):
+                    reg.remove_run(run)
+            raise
+    return registration_id, True
+
+
+def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:
+    """The registrations of the run. Those left from a deleted run with the same
+    id, which the process has not seen yet, are removed, with their run file."""
+    current, gone = [], []
+    for registration in store.registrations(run):
+        try:
+            saved = (store.inbox(registration["command"]) or {}).get("positions", {})
+            reading = read_registration(store, registration,
+                                        saved.get(registration["id"]),
+                                        now=datetime.now(UTC))[1]
+        except (KeyError, TypeError, ValueError, OSError):
+            current.append(registration)
+            continue
+        (gone if reading.deleted else current).append(registration)
+    for registration in gone:
+        reg.remove_registration(registration["id"])
+    if gone and not current:
+        reg.remove_run(run)
+    return current
+
+
+def _new_id(store: Store) -> str:
+    while True:
+        registration_id = f"cb-{secrets.token_hex(4)}"
+        if store.registration(registration_id) is None:
+            return registration_id
+
+
+def remove(store: Store, run: Run, registration_id: str | None = None) -> list[str]:
+    """Remove one registration of the run, or with None all of them: the ids
+    removed. The last one takes the run file with it. A call under way goes
+    on."""
+    if not store.registrations(run):
+        return []  # nothing is created for a user with no callback
+    with store.registry() as reg:
+        mine = [r["id"] for r in store.registrations(run)]
+        removed = [key for key in mine
+                   if registration_id in (None, key) and reg.remove_registration(key)]
+        if removed and not store.registrations(run):
+            reg.remove_run(run)
+    return removed
+
+
+def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:
+    """What is listed of the registrations, of one run or of all."""
+    rows = []
+    for registration in store.registrations(run):
+        command = registration.get("command")
+        if not isinstance(command, str):
+            continue
+        live, waiting = standing(store, registration)
+        rows.append({
+            "id": registration["id"], "run": registration.get("run"),
+            "stateDir": _text(registration.get("stateDir")),
+            "state": "live" if live else "idle",
+            "createdAt": registration.get("createdAt"), "waiting": waiting,
+            "failing": (store.inbox(command) or {}).get("failure"),
+        })
+    return rows
+
+
+def _text(state_dir: Any) -> Any:
+    """A state directory as text that can always be printed."""
+    if not isinstance(state_dir, str):
+        return state_dir
+    return os.fsencode(state_dir).decode("utf-8", "replace")
+
+
+def shown_state_dir(run: Run) -> str:
+    return _text(run.state_dir)

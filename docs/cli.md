@@ -2965,6 +2965,68 @@ path (siblings reaped, both directories deleted), so a zombie run dir still
 recording `running` remains deletable as before. `--json` prints
 `{"removed": "<run-id>", "stoppedContainer": true|false}`.
 
+### `ralphctl on-event [<run-id>] [--exec CMD | --remove [ID]]`
+
+Register a command that is called on this machine when a run needs attention or ends, list
+what is registered, and remove it. What wakes it and what it reads on stdin is under
+[Run callbacks](#run-callbacks-what-wakes-one-and-what-it-receives).
+
+| form | effect |
+|---|---|
+| `ralphctl on-event <run-id> --exec CMD` | registers `CMD` for an existing run |
+| `ralphctl on-event [<run-id>]` | lists the registrations, of all state directories or of one run |
+| `ralphctl on-event <run-id> --remove [ID]` | removes one registration of the run, or all of them |
+
+`CMD` is run by `/bin/sh`. **It is visible in the argument list of the `ralphctl` process,
+and in the shell's history, when it is registered, so keep a secret in a file that the
+command reads**, not in the command. No command prints a registered command or a part of
+it, and an error about `on-event`'s arguments does not repeat them.
+
+A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same command
+for the same run again changes nothing and gives the same id. After a removal, registering
+gives a new one. Registering needs only the right to read the run directory, and returns at
+once: it waits for neither the callback process nor a call. It records the
+[variables a call gets](#run-callbacks-what-wakes-one-and-what-it-receives) as they are now.
+
+**Where it starts.** At the end of the record's complete lines: what has happened is not
+sent. A condition still in force is, and only that: the question a parked run is waiting
+on, and the ending of the latest launch if it has one. This is decided once, when you
+register, so an answer given before the first call takes nothing back. Register after
+`resume` has returned: a first registration that races one can take the previous launch's
+ending for the current one and then miss what follows.
+
+**What a callback does not do.** It works only while this machine is on, and what was not
+delivered before `rm` is lost. A call is a hint, not the source of truth: it can repeat,
+and it says nothing a model or a job wrote. It cannot answer or change a run. There is no
+webhook and no remote target.
+
+The listing shows, per registration, its id, run, state directory, creation time, how many
+events wait, `live` or `idle` (the latest launch has ended and all of it was delivered) and,
+for a failing command, the failure. The first line says what the
+[callback process](#the-callback-process) is: `running`; `restarted` when this command found
+it down and started it; `down`, with the reason, when it could not; or `not needed` when
+every listed registration is idle.
+
+With `--json`:
+
+| form | output |
+|---|---|
+| `--exec` | `{"id", "run", "stateDir", "created", "process"}`; `created` is false for a repeat |
+| listing | `{"process", "callbacks": [{"id", "run", "stateDir", "state", "createdAt", "waiting", "failing"}]}`; `waiting` counts the undelivered events before folding, `failing` is null or `{"since", "tries", "last", "nextTryAt"}` |
+| `--remove` | `{"removed": ["cb-…"]}` |
+
+When `process` is `down`, an `error` field stands beside it.
+
+| exit code | when |
+|---|---|
+| `0` | success, also when the process cannot be started: the registration stands and stderr says why |
+| `1` | the registration cannot be stored or removed, or the callbacks directory cannot be read |
+| `2` | a usage error, an empty command or one longer than 8 KiB |
+| `3` | an unknown run or registration id, or a run directory that cannot be read |
+
+Removing a registration does not stop a call under way. A run whose directory is gone but
+that still has registrations can be listed and cleared.
+
 ### `ralphctl repair <run-id>`
 
 Non-interactive diagnosis (task 008; PRD requirement E) for a run dir left in

@@ -118,6 +118,24 @@ def ensure_process(store: Store) -> ProcessState:
     return ProcessState("restarted")
 
 
+def process_state(store: Store, *, live: bool,
+                  found: ProcessState | None) -> ProcessState:
+    """What a command says of the process that serves some registrations.
+    `live` is whether one of them is, `found` what the look before the command
+    ran saw: a process it started is told as `restarted`. Otherwise the process
+    is looked for again, and started if need be, since it may have ended before
+    what the command has just registered."""
+    if not live:
+        return ProcessState("not needed")
+    if found is not None and found.state == "restarted":
+        return found
+    try:
+        return ensure_process(store)
+    except OSError as exc:
+        return ProcessState("down", "the callback process cannot be looked for: "
+                                    f"{exc.strerror or type(exc).__name__}")
+
+
 # -- docker -------------------------------------------------------------------
 
 @dataclass

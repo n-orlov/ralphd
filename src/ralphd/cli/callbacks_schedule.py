@@ -74,23 +74,26 @@ def read_registration(store: Store, registration: dict[str, Any],
     return events, reading
 
 
+def standing(store: Store, registration: dict[str, Any], *,
+             now: datetime | None = None) -> tuple[bool, int]:
+    """Whether a registration is live and how many of its events wait. One that
+    cannot be read is live, with none counted. The files of a deleted run count
+    as live: they are still to be removed. It only reads."""
+    try:
+        saved = (store.inbox(registration["command"]) or {}).get("positions", {})
+        events, reading = read_registration(
+            store, registration, saved.get(registration["id"]), now=now or _now())
+    except (KeyError, TypeError, ValueError, OSError):
+        return True, 0
+    return reading.deleted or bool(events) or not reading.latest_ended, len(events)
+
+
 def any_live(store: Store, *, now: datetime | None = None) -> bool:
-    """Whether some registration is not idle, or cannot be read. The files of a
-    deleted run count: they are still to be removed. It only reads."""
-    for registration in store.registrations():
-        command = registration.get("command")
-        if not isinstance(command, str):
-            continue  # as in `Scheduler.look`
-        try:
-            saved = (store.inbox(command) or {}).get("positions", {})
-            events, reading = read_registration(
-                store, registration, saved.get(registration["id"]),
-                now=now or _now())
-        except (KeyError, TypeError, ValueError, OSError):
-            return True
-        if reading.deleted or events or not reading.latest_ended:
-            return True
-    return False
+    """Whether some registration is not idle, or cannot be read."""
+    return any(standing(store, registration, now=now)[0]
+               for registration in store.registrations()
+               # as in `Scheduler.look`
+               if isinstance(registration.get("command"), str))
 
 
 @dataclass(frozen=True)

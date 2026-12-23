@@ -4991,6 +4991,125 @@ def _format_startup_failure_lines(status: dict) -> list[str]:
     return lines
 
 
+def _on_event_run(args, *, registered: callbacks_store.Store | None = None
+                  ) -> callbacks_store.Run:
+    """The run `on-event` names, exit 3 when there is none. With `registered`, a
+    run whose directory is gone is still known by its registrations there. No
+    message here names an argument: one can be part of a command that was not
+    quoted."""
+    run_id = args.run_id
+    if run_id in ("", ".", "..") or "/" in run_id:
+        die(3, "no such run")
+    try:
+        run = callbacks_store.Run.at(registry(), run_id)
+        if not run_root(run_id).is_dir() and not (
+                registered is not None and registered.registrations(run)):
+            die(3, "no such run")
+    except (OSError, ValueError) as exc:
+        die(3, "the run directory cannot be read: "
+               f"{getattr(exc, 'strerror', None) or type(exc).__name__}")
+    return run
+
+
+@contextlib.contextmanager
+def _callbacks_stored(doing: str):
+    """Exit 1 when the callbacks directory cannot be used."""
+    try:
+        yield
+    except (OSError, callbacks_store.StoreError) as exc:
+        die(1, f"{doing}: {getattr(exc, 'strerror', None) or exc}")
+
+
+def _process_line(state) -> str:
+    return f"process: {state.state}" + (f" ({state.error})" if state.error else "")
+
+
+def _say_down(state) -> None:
+    if state.state == "down":
+        print(f"ralphctl: {state.error}", file=sys.stderr)
+
+
+def _on_event_register(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_process, callbacks_register
+
+    problem = callbacks_register.command_problem(args.exec_command)
+    if problem:
+        die(2, problem)
+    run = _on_event_run(args)
+    try:
+        callbacks_reader.check_readable(run)
+    except OSError as exc:
+        die(3, f"the run directory cannot be read: {exc.strerror}")
+    with _callbacks_stored("the callback cannot be stored"):
+        registration_id, created = callbacks_register.register(
+            store, run, args.exec_command, os.environ)
+        live = any(row["state"] == "live"
+                   for row in callbacks_register.listing(store, run))
+    state = callbacks_process.process_state(store, live=live,
+                                            found=args.callbacks_process)
+    obj = {"id": registration_id, "run": run.run_id,
+           "stateDir": callbacks_register.shown_state_dir(run),
+           "created": created, "process": state.state}
+    if state.error:
+        obj["error"] = state.error
+    what = "registered" if created else "is already registered"
+    out(args, obj, f"{registration_id} {what} for {run.run_id}\n{_process_line(state)}")
+    _say_down(state)
+
+
+def _on_event_remove(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_register
+
+    run = _on_event_run(args, registered=store)
+    wanted = None if args.remove is True else args.remove
+    with _callbacks_stored("the callback cannot be removed"):
+        removed = callbacks_register.remove(store, run, wanted)
+    if wanted is not None and not removed:
+        die(3, "the run has no registration with that id")
+    out(args, {"removed": removed},
+        "\n".join(f"removed {key}" for key in removed) or "nothing to remove")
+
+
+def _on_event_list(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_process, callbacks_register
+
+    run = None if args.run_id is None else _on_event_run(args, registered=store)
+    with _callbacks_stored("the callbacks cannot be read"):
+        rows = callbacks_register.listing(store, run)
+    state = callbacks_process.process_state(
+        store, live=any(row["state"] == "live" for row in rows),
+        found=args.callbacks_process)
+    obj = {"process": state.state, "callbacks": rows}
+    if state.error:
+        obj["error"] = state.error
+    lines = [_process_line(state)]
+    for row in rows:
+        line = (f"{row['id']}  {row['run']}  {row['state']}  waiting {row['waiting']}  "
+                f"created {row['createdAt']}  in {row['stateDir']}")
+        failing = row["failing"]
+        if failing:
+            line += (f"  failing: {failing.get('last')}, {failing.get('tries')} tries "
+                     f"since {failing.get('since')}, next {failing.get('nextTryAt')}")
+        lines.append(line)
+    if not rows:
+        lines.append("no callbacks registered")
+    out(args, obj, "\n".join(lines))
+    _say_down(state)
+
+
+def cmd_on_event(args):
+    registering, removing = args.exec_command is not None, args.remove is not None
+    if (registering or removing) and args.run_id is None:
+        die(2, "on-event --exec and --remove need a run")
+    store = callbacks_store.Store()
+    if registering:
+        _on_event_register(args, store)
+    elif removing:
+        _on_event_remove(args, store)
+    else:
+        _on_event_list(args, store)
+
+
 def cmd_status(args):
     live = True
     try:
@@ -10166,7 +10285,10 @@ _LEFTOVER_POSITIONAL_FIELDS: dict[str, tuple[tuple[str, object, tuple[str, ...] 
     "rule": (("message", None, None),),
     "budget": (("iterations", None, None),),
     "suggestions": (("action", "show", ("show", "apply")),),
+    "on-event": (("run_id", None, None),),
 }
+# leftover tokens of these are never printed: they can be part of a command
+_UNSHOWN_LEFTOVERS = ("on-event",)
 
 
 def _place_leftover_positional(command: str, leftovers: list[str],
@@ -10206,6 +10328,9 @@ def _place_leftover_positional(command: str, leftovers: list[str],
         return
     unfilled = [(field, choices) for field, default, choices in positional_fields
                 if getattr(namespace, field, None) == default]
+    if command in _UNSHOWN_LEFTOVERS and (len(leftovers), len(unfilled)) != (1, 1):
+        die(2, f"{command}: unexpected arguments, not shown since they can be "
+               "part of a command (quote the whole command as one argument)")
     if len(leftovers) > 1 and len(leftovers) == len(unfilled):
         # #182 item 3 (task 074): argparse can drop MORE than one
         # `nargs="?"` positional at once (`amend s1 --wave 007 text` on
@@ -11042,6 +11167,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("run_id")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_stop)
+
+    s = sub.add_parser("on-event", help="run a command on this machine when a "
+                       "run needs attention or ends: register, list, remove")
+    s.add_argument("run_id", nargs="?", metavar="run",
+                   help="without it, list the registrations of all runs")
+    how = s.add_mutually_exclusive_group()
+    how.add_argument("--exec", dest="exec_command", metavar="CMD",
+                     help="register CMD for the run; it is run by /bin/sh and "
+                          "reads one line of JSON on stdin. It shows in this "
+                          "argument list and the shell's history, so keep a "
+                          "secret in a file that CMD reads")
+    how.add_argument("--remove", nargs="?", const=True, metavar="ID",
+                     help="remove one registration of the run, or all of them")
+    s.set_defaults(func=cmd_on_event)
 
     s = sub.add_parser("rm", help="delete a run's state")
     s.add_argument("run_id")

@@ -664,7 +664,8 @@ registration of the user, in all state directories.
   `/dev/null`, no other descriptor of the command's, and only the environment variables a
   call gets, plus `RALPHD_CALLBACKS_DIR`, made absolute, when it is set. The look changes
   neither the command's output nor its exit code, and with nothing registered it is one
-  directory check.
+  directory check. `on-event` looks again after it registers, since the process may have
+  ended in between.
 - It looks at the records every 2 s (the pass above) and asks docker about each run that
   has a registration which is not idle, **in a thread of that run's own**, with the settings
   of its newest registration: at once, then 60 s after the previous look returned. A slow
@@ -850,6 +851,7 @@ out of scope (#319 item 2).
 | `src/ralphd/cli/image.py` | The job image, declaratively and docker-free: which files are inputs (`IMAGE_INPUTS`), how they hash to a tag, the packaged-inputs fallback for an install with no checkout (`PACKAGED_FILES`), and the text of the generated derived recipe (§3.2). Runs no builds — `cli/main.py` does that. |
 | `src/ralphd/cli/patch.py` | Reading a reflect phase's `suggestions.diff` (§16): parse a unified diff, select a subset of its files up front (`select_patches`, §17 entry 2), plan it against a target tree (which paths it would touch, the new content, one structured rejection per hunk that does not fit — naming the file and the `@@` header), and write only under a separate `apply_plan()` call, all-or-nothing. No `git`/`patch` subprocess, no fuzzy matching, no renames: a diff this cannot apply is refused, never guessed at. Prints nothing and reads no run directory — `cli/main.py` owns the verb. |
 | `src/ralphd/cli/versions.py` | The one dotted-version helper (`parse_version`, `compare_versions`; a malformed version parses to `None` and compares as unknown). Pure and stdlib-only; `cli/ui_server.py` uses it for the run payload's `undeferAvailable` and the missing-undefer-route message (§11.3), and the `claude-code` and `codex` wrappers' version gates compare the CLI version to their minimum with `compare_versions` (each only extracts the dotted version from its CLI's output). |
+| `src/ralphd/cli/callbacks_register.py` | Registering a command for a run, listing and removing (§10.4): where a registration of an existing run starts, the open park it stores, the id that a repeat keeps and the removal of the run file with the last registration. |
 | `src/ralphd/cli/callbacks_reader.py` | Reading a run's record for callbacks (§3.3): the table of wake-ups, positions and launch endings, event ids and the checks on what is handed out. |
 | `src/ralphd/cli/callbacks_launches.py` | A run's launches and the one ending of each (§3.3): the launch list of a run file, adding a launch and taking it back, and the two looks at docker that find a dead container. |
 | `src/ralphd/cli/callbacks_caller.py` | One call of one inbox (§3.3): the caller process, the command's script, environment, time limit and process group, and the attempt, positions or failure it saves under the inbox lock. |
@@ -7459,6 +7461,7 @@ containers, follows them, steers them, and reads their run dirs. It lives in
 `image.py` for the job-image hash, `patch.py` for reading a reflect phase's
 proposed diff, `versions.py` for the one dotted-version comparison,
 `callbacks_store.py` for the callbacks directory (§3.3),
+`callbacks_register.py` for registering a callback, listing and removing,
 `callbacks_reader.py` for what of a run's record wakes a callback,
 `callbacks_launches.py` for a run's launches and their endings,
 `callbacks_caller.py` for one call of one callback command,
@@ -7520,6 +7523,7 @@ subcommand is mandatory.
 | `abort <id>` | terminate the job, recording state `aborted` |
 | `stop <id>` | shut down and remove an idle finished container |
 | `rm <id>` | delete a run's registry dir (`--force` stops a leftover container first) |
+| `on-event [<id>]` | register a command that is called on this machine when the run needs attention or ends (`--exec CMD`), list the registrations, remove them (`--remove [ID]`); exit `0`/`1`/`2`/`3`, §10.4 |
 | `repair <id>` | diagnose (or, guarded, patch) an inconsistent run dir |
 | `artifacts <id> …` | `ls`/`pull` the run's artifacts straight off disk |
 | `router <id> [ls\|show] [N]` | this run's router calls: which legal edge the router picked for an ambiguous state, and its own cost/tokens -- never a work iteration |
@@ -8101,6 +8105,32 @@ check, and the remedy text it prints, are one implementation shared with
 three surfaces can never disagree about whether a run is a zombie or recommend
 different next commands.
 
+**Run callbacks (`on-event`).** `on-event <id> --exec CMD` registers a command for an
+existing run, `on-event [<id>]` lists the registrations and `on-event <id> --remove [ID]`
+removes one or all of the run's. It works from the run directory and the callbacks
+directory (§3.3) alone, calls no API, and writes nothing into the run or config directory.
+
+- A registration starts at the end of the record's complete lines. What is still in force
+  there is delivered too, and only that: the open park (the last `input.parked` without
+  `timeoutAtPark: true` that no `input.answered`, `input.timed_out` or `state` other than
+  `awaiting_input` follows) and the latest launch's ending. Both are fixed at registration:
+  the park is stored in the registration, and its start position counts every ending but
+  the latest launch's as covered.
+- The same command for the same run keeps its id and changes nothing. It returns without
+  waiting for the callback process or a call.
+- Exit codes: `0`, also when the process cannot be started (the registration stands and
+  stderr says why); `1` when the callbacks directory cannot be used; `2` for a usage error,
+  an empty command or one over 8 KiB; `3` for an unknown run or registration id, or a run
+  directory that cannot be read.
+- No output or error holds a registered command, not even part of it, and an argument
+  error of `on-event` repeats no argument. The command is visible in the argument list of
+  the registering `ralphctl` and in the shell's history, so a secret belongs in a file that
+  the command reads.
+- A callback works only while the client machine is on; what was not delivered before `rm`
+  is lost. A call is a hint, not the source of truth: it may repeat, carries no text written
+  by a model or a job, and can neither answer nor change a run. There is no webhook and no
+  remote target.
+
 ### 10.5 Inspecting a finished job
 
 `ralphctl status <id>` is the one-screen answer. It prefers the live API and
@@ -8255,7 +8285,7 @@ it is what an external orchestrator drives ralphd through, and it is
 deliberately sufficient to run a job end to end without ever parsing human
 output. It is honoured by `start`, `runs`, `status`, `tasks`, `watch`,
 `resume`, `steer` (including `--list`), `interrupt`, `pause`, `unpause`,
-`retry`, `budget`, `abort`, `stop`, `rm`, `repair`, `iteration`, `fault`,
+`retry`, `budget`, `abort`, `stop`, `rm`, `on-event`, `repair`, `iteration`, `fault`,
 `cost`, `docs`, `artifacts`, `doctor`, `config`, and the `ls`-style actions of
 `skills`, `creds`, `prompts` and `llm`. `logs` uses `--raw`
 instead, since its machine form is the engine's own NDJSON.
