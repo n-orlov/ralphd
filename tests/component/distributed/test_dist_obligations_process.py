@@ -399,6 +399,14 @@ class Obliged(chain.Aborting):
             self.hellos.append(frame)
         return super()._tap(data)
 
+    def scanned(self, before: int) -> dict:
+        """The first hello past `before` whose scan succeeded. A failed scan sends its header alone,
+        reports nothing and is made again on another dial (P.6)."""
+        after = self.hellos[before:]
+        found = next((hello for hello in after if hello["scan"] == "ok"), None)
+        assert found is not None, (after, self.log("worker"), self.log("launcher"))
+        return found
+
     def causes(self) -> list[tuple]:
         return self.rows("SELECT run_id, cause FROM holds ORDER BY run_id, cause")
 
@@ -450,12 +458,13 @@ async def test_a_detaching_engine_is_ambiguous_and_logged_as_an_unidentified_hol
             before = len(one.hellos)
             one.kill_worker()
             await one.restart_worker()
-            hello = one.hellos[before]
+            hello = one.scanned(before)
 
             unidentified = {"reading": "unidentified", "holder": None}
             logged = [e["body"] for e in hello["evidence"] if e["kind"] == manifest.OBSERVATION_KIND]
             # one per read of the scan that saw it
-            assert logged and all(body == {"run": chain.FAULTED, "lock": unidentified} for body in logged)
+            seen = one.hellos[before:], one.log("worker"), one.log("launcher")
+            assert logged and all(body == {"run": chain.FAULTED, "lock": unidentified} for body in logged), seen
             [entry] = hello["entries"]
             assert entry["lock"] == unidentified and entry["launcher"]["state"] == "ambiguous"
             await wait_for_event_async(lambda: one.causes() or None, what="the hold")
@@ -779,7 +788,7 @@ async def between_a_tuple_and_its_send(one: Obliged, port: int) -> None:
     before = len(one.hellos)
     await one.restart_worker()
 
-    [entry] = one.hellos[before]["entries"]
+    [entry] = one.scanned(before)["entries"]
     assert entry["completion"] == record["completion"]
     await outcomes(one, {chain.FAULTED: "succeeded"})
     assert one.records()[0]["completion"] == record["completion"]
@@ -820,7 +829,7 @@ async def between_an_evidence_write_and_its_report(one: Obliged, port: int) -> N
     before = len(one.hellos)
     await one.restart_worker()
 
-    assert [(e["id"], e["kind"]) for e in one.hellos[before]["evidence"]] == [(logged["id"], logged["kind"])]
+    assert [(e["id"], e["kind"]) for e in one.scanned(before)["evidence"]] == [(logged["id"], logged["kind"])]
     await wait_for_event_async(lambda: one.causes() or None, what="the hold")
     assert one.causes() == [(chain.FAULTED, "history_unavailable")] and one.verdicts() == []
     await wait_for_event_async(
@@ -843,7 +852,7 @@ async def between_a_probe_and_its_second_read(one: Obliged, port: int) -> None:
     await lock_given_up(one, chain.FAULTED)
     await one.restart_worker()
 
-    hello = one.hellos[before]
+    hello = one.scanned(before)
     [entry] = hello["entries"]
     assert (hello["scan"], entry["launcher"]["state"], entry["lock"]["reading"]) == ("ok", "exited", "free")
     await outcomes(one, {chain.FAULTED: "succeeded"})
@@ -950,7 +959,7 @@ async def between_an_engines_own_source_and_zero_mark(one: Obliged, port: int) -
     kill_engine(*spawned_engine(one, both))
     await outcomes(one, {both: "failed"})
 
-    hello = one.hellos[before]
+    hello = one.scanned(before)
     assert hello["scan"] == "ok"
 
     def seen(run: str) -> dict[str, Any]:
