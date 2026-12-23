@@ -1177,7 +1177,12 @@ reason: an iteration's stream (`--iteration n`) ends with its iteration, and a
 held run that can be resumed (`exhausted`) ends the whole log. When the stream
 is cut instead, while the run's `status.json` has no terminal state, the
 command exits `4` with one line on stderr, `ralphctl: output is incomplete: the
-connection to the run's API ended`. It does not reconnect; run it again.
+connection to the run's API ended`. It does not reconnect; run it again. The
+command reads from the HTTP framing whether a response is whole: the last chunk
+of a chunked body arrived, or all the bytes its `Content-Length` declares. A
+response that ends short of that, or has neither framing, counts as cut. This
+holds for the followed stream and for the backlog a pretty follow fetches
+first.
 
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no

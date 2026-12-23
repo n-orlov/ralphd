@@ -237,10 +237,15 @@ def _event_line(text: str) -> bytes:
 
 
 @contextlib.contextmanager
-def _engine(run_dir: Path, *, stream_end: str = "normal", slow_status: bool = False):
+def _engine(run_dir: Path, *, stream_end: str = "normal", slow_status: bool = False,
+            backlog_end: str = "sized"):
     """A stand-in engine API for `run_dir`. A followed stream sends one line
-    of backlog and one new line, chunked, and then ends as `stream_end` says:
-    `normal`, or cut `between` two chunks or `inside` one. With `slow_status`,
+    of backlog and one new line and then ends as `stream_end` says. Chunked:
+    `normal`, or cut `between` two chunks or `inside` one. With a
+    `Content-Length`: all of it (`sized`), or bytes short of it, after a line
+    (`short`) or inside a character of an unfinished one (`short-inside`).
+    With neither: `unframed`. The backlog a pretty follow fetches first ends as
+    `backlog_end` says (`sized`, `short`, `unframed`). With `slow_status`,
     `GET /status` is not answered before the block is left."""
     release = threading.Event()
     backlog, live = _event_line("backlog line"), _event_line("live line")
@@ -251,9 +256,11 @@ def _engine(run_dir: Path, *, stream_end: str = "normal", slow_status: bool = Fa
         def log_message(self, *args):
             pass
 
-        def _reply(self, body: bytes):
+        def _reply(self, body: bytes, end: str = "sized"):
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
+            if end != "unframed":
+                missing = 32 if end.startswith("short") else 0
+                self.send_header("Content-Length", str(len(body) + missing))
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
@@ -265,7 +272,10 @@ def _engine(run_dir: Path, *, stream_end: str = "normal", slow_status: bool = Fa
                 with contextlib.suppress(OSError):  # the probe has given up
                     self._reply(b"{}")
             elif "follow=true" not in self.path:
-                self._reply(backlog)
+                self._reply(backlog, backlog_end)
+            elif stream_end in ("sized", "short", "short-inside", "unframed"):
+                half = "half \u00e9".encode()[:-1] if stream_end == "short-inside" else b""
+                self._reply(backlog + live + half, stream_end)
             else:
                 self.send_response(200)
                 self.send_header("Transfer-Encoding", "chunked")
@@ -329,7 +339,8 @@ def test_logs_follow_prints_the_snapshot_of_a_finished_run_that_answers_late(
     assert "nothing to follow" in res.stderr
 
 
-@pytest.mark.parametrize("stream_end", ["between", "inside"])
+@pytest.mark.parametrize("stream_end", ["between", "inside", "short",
+                                        "short-inside", "unframed"])
 @pytest.mark.parametrize("mode", [[], ["--raw"], ["--iteration", "1"]],
                          ids=["pretty", "raw", "iteration"])
 def test_logs_follow_of_a_cut_stream_exits_4_and_says_so(tmp_path, mode, stream_end):
@@ -345,14 +356,29 @@ def test_logs_follow_of_a_cut_stream_exits_4_and_says_so(tmp_path, mode, stream_
     assert "connection" in res.stderr
 
 
+@pytest.mark.parametrize("backlog_end", ["short", "unframed"])
+@pytest.mark.parametrize("mode", [[], ["--iteration", "1"]],
+                         ids=["pretty", "iteration"])
+def test_logs_follow_with_a_cut_backlog_exits_4_and_says_so(tmp_path, mode, backlog_end):
+    registry, run_dir = _dead_run(tmp_path)
+
+    with _engine(run_dir, backlog_end=backlog_end):
+        res = _ctl(registry, "logs", "deadlogs", "--follow", *mode)
+
+    assert res.returncode == 4, (res.stdout, res.stderr)
+    assert len(res.stderr.splitlines()) == 1, res.stderr
+    assert "output is incomplete" in res.stderr
+
+
+@pytest.mark.parametrize("stream_end", ["normal", "sized"])
 @pytest.mark.parametrize("mode", [[], ["--raw"], ["--iteration", "1"]],
                          ids=["pretty", "raw", "iteration"])
-def test_logs_follow_of_a_stream_the_engine_ends_exits_0(tmp_path, mode):
+def test_logs_follow_of_a_stream_the_engine_ends_exits_0(tmp_path, mode, stream_end):
     """Also while `status.json` still says `running`: an iteration's stream
     ends before the run does, and the run's state turns terminal late."""
     registry, run_dir = _dead_run(tmp_path)
 
-    with _engine(run_dir):
+    with _engine(run_dir, stream_end=stream_end):
         res = _ctl(registry, "logs", "deadlogs", "--follow", *mode)
 
     assert res.returncode == 0, (res.stdout, res.stderr)

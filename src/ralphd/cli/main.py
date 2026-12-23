@@ -542,7 +542,8 @@ def _read_json(path: Path, default=None):
 
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
-        raw: bool = False, binary: bool = False, timeout: int = 30):
+        raw: bool = False, binary: bool = False, timeout: int = 30,
+        read=None):
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {run_id}")
@@ -571,7 +572,7 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
         req.data = json.dumps(body).encode()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_data = resp.read()
+            resp_data = read(resp) if read else resp.read()
             if binary:
                 return resp_data
             return resp_data.decode() if raw else (json.loads(resp_data) if resp_data else {})
@@ -6550,12 +6551,46 @@ class _StreamCut(Exception):
     """A followed stream broke off before the engine ended it."""
 
 
+def _body_is_whole(resp) -> bool:
+    """Whether the framing of a response that has been read to its end says
+    that all of its body arrived.
+
+    Reading raises for a chunked body that stops before its last chunk, but
+    `read1` ends silently on one shorter than its `Content-Length`, which
+    leaves `length` above 0. A response with neither framing cannot tell a cut
+    from its end, so it is not known to be whole.
+    """
+    return resp.chunked or resp.length == 0
+
+
+def _die_if_cut(run_id: str) -> None:
+    """A follow's response was not whole: exit 4 with the one line that says
+    so, unless the run is over."""
+    if not _run_is_over(run_id):
+        die(4, "output is incomplete: the connection to the run's API ended")
+
+
+def _read_backlog(run_id: str, resp) -> bytes:
+    """`resp.read()` for the backlog of a follow, under the follow's rule for
+    a response that is not whole."""
+    try:
+        data = resp.read()
+    except (OSError, http.client.HTTPException):
+        _die_if_cut(run_id)
+        raise
+    if not _body_is_whole(resp):
+        _die_if_cut(run_id)
+    return data
+
+
 def _follow_lines(resp):
     """The lines of a followed response, each as soon as it has arrived.
 
     Not `for line in resp`: that ends silently on a chunked stream cut between
     two chunks, as if the engine had ended it. `read1` raises for every
-    chunked stream that stops before its last chunk.
+    chunked stream that stops before its last chunk. Raises `_StreamCut` also
+    when the reading ends and the body is not whole (`_body_is_whole`); an
+    unfinished last line is then not handed out.
     """
     pending = bytearray()
     while True:
@@ -6570,6 +6605,8 @@ def _follow_lines(resp):
         if b"\n" in data:
             *lines, pending = pending.split(b"\n")
             yield from lines
+    if not _body_is_whole(resp):
+        raise _StreamCut
     if pending:
         yield pending
 
@@ -6586,8 +6623,9 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     delivered as its own HTTP chunk, and a line is returned as soon as it is
     complete, not only at EOF.
 
-    A stream the engine ends returns. One that is cut while the run is not
-    over exits 4 with one line on stderr; nothing is reconnected.
+    A stream the engine ends returns. One that is cut, or whose framing does
+    not say that it is whole, while the run is not over exits 4 with one line
+    on stderr; nothing is reconnected.
 
     `skip_lines`, if given, discards that many raw lines off the front of
     the stream before rendering/printing anything -- used by
@@ -6638,8 +6676,7 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     except _StreamCut:
         if watcher is not None and watcher.quit:
             return  # our own close, see below
-        if not _run_is_over(args.run_id):
-            die(4, "output is incomplete: the connection to the run's API ended")
+        _die_if_cut(args.run_id)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
             ValueError, AttributeError, http.client.HTTPException) as e:
         if watcher is not None and watcher.quit:
@@ -6676,7 +6713,8 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     `skip_lines` accounting above would eat genuinely-new content. A tail
     value far larger than any real transcript forces both endpoints to
     replay their full current backlog uniformly before continuing live."""
-    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30)
+    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30,
+                    read=functools.partial(_read_backlog, args.run_id))
     already_raw_lines = len(full_text.splitlines()) if full_text else 0
     state = _new_render_state()
     backlog = _render_to_lines(full_text, tty, state)
