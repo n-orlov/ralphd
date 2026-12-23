@@ -59,7 +59,6 @@ tests/component/engine/test_hub_steering.py
 tests/component/engine/test_inband_error_retry.py
 tests/component/engine/test_infra_deadline_extension.py
 tests/component/engine/test_infra_retry_all_phases.py
-tests/component/engine/test_instant_infra_retry.py
 tests/component/engine/test_iteration_timeout_contained.py
 tests/component/engine/test_llm_api.py
 tests/component/engine/test_llm_test_real_path.py

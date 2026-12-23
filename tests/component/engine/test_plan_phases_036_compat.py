@@ -19,6 +19,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json, read_events
 
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 PHASE_HEADINGS = ("## Phase review", "## Earlier phase reviews")
 
@@ -129,7 +130,7 @@ def test_a_036_run_dir_stopped_mid_worker_continues_as_a_no_phase_plan(tmp_path)
                   _status_036(state="running", phase="worker"),
                   _tasks_036("in-progress"),
                   {"worker": [_complete], "review": [_verified]})
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     assert final == "succeeded", sup.run.read_status()
     # planning is not redone; the interrupted task finishes, then review
     assert sup.runner.phases == ["worker", "review"]
@@ -171,7 +172,7 @@ def test_a_036_run_dir_parked_in_awaiting_input_continues_as_a_no_phase_plan(tmp
         return sup._pause.is_set()
     sup._wait_pause_event = wait             # type: ignore[method-assign]
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
 
     # the 0.36 question is kept as parked, not rewritten as a phase question
     assert seen["state"] == "awaiting_input"
@@ -188,7 +189,7 @@ def test_a_036_run_dir_held_exhausted_continues_as_a_no_phase_plan(tmp_path):
                   _tasks_036("pending"),
                   {"worker": [_complete], "review": [_verified]},
                   iterations=16)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     assert final == "succeeded", sup.run.read_status()
     assert sup.runner.phases == ["worker", "review"]
     assert "exhaustedBudget" not in sup.run.read_status()

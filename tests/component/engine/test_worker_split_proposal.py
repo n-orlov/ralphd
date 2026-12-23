@@ -98,6 +98,7 @@ from ralphd.engine.state import (
 from tests.component.engine.test_worker_hat import (
     _drive_until_exhausted,
 )
+from tests.event_wait import scaled
 
 REPO = Path(__file__).resolve().parents[3]
 WORKER_MD = (REPO / "src" / "ralphd" / "prompts" / "worker.md").read_text()
@@ -917,7 +918,7 @@ def test_the_repoint_rides_the_real_dispatch_after_the_split(tmp_path):
         "working\n" + json.dumps(payload))]})
     sup.runner.sup = sup                 # type: ignore[attr-defined]
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     tasks = sup.run.read_tasks()["tasks"]
     assert any(t["id"] == "021a" and is_worker_origin(t) for t in tasks)

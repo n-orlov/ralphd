@@ -10,7 +10,10 @@
 
 L2_CONTROLLER names the route a command goes through (a scenario's own fault-proxy route, or the
 controller). A transport failure, which a fault on that route causes, prints one JSON line
-``{"fault": true, "error": ...}`` and exits 3.
+``{"fault": true, "error": ...}`` and exits 3. On the direct controller route (a scenario without a
+fault route, which never sets L2_FAULT_ROUTE) nothing injects a failure, so a read timeout on one
+poll of a job only means a slow answer: `submit` counts it as a missed poll and keeps following
+until the job is terminal or its own deadline logic ends it.
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ import time
 import httpx
 
 BASE = os.environ.get("L2_CONTROLLER", "http://controller:8000")
+FAULT_ROUTE = bool(os.environ.get("L2_FAULT_ROUTE"))   # set by a scenario that has a fault route
 TERMINAL = ("succeeded", "completed", "failed", "aborted")
 
 
@@ -76,8 +80,14 @@ def submit(spec: dict, deadline: float, poll: float = 0.2) -> int:
         state, assigned_at, j = None, None, r.json()
         timed_out = False
         while True:
-            j = c.get(f"/jobs/{job_id}").json()
-            state = j["state"]
+            try:
+                j = c.get(f"/jobs/{job_id}").json()
+            except httpx.ReadTimeout:
+                if FAULT_ROUTE:
+                    raise
+                pass   # one missed poll on the direct route: the last answer we had stands
+            else:
+                state = j["state"]
             if assigned_at is None and j.get("worker_id"):
                 assigned_at = time.monotonic() - t0
             if state in TERMINAL:
@@ -85,8 +95,12 @@ def submit(spec: dict, deadline: float, poll: float = 0.2) -> int:
             if not timed_out and time.monotonic() - t0 >= deadline:
                 timed_out = True
                 out["deadline_at_s"] = round(time.monotonic() - t0, 3)
-                c.post(f"/jobs/{job_id}/commands",
-                       json={"id": f"deadline-{job_id}", "type": "abort", "epoch": j["epoch"]})
+                try:
+                    c.post(f"/jobs/{job_id}/commands",
+                           json={"id": f"deadline-{job_id}", "type": "abort", "epoch": j["epoch"]})
+                except httpx.ReadTimeout:
+                    if FAULT_ROUTE:
+                        raise   # the stop at deadline + 30 still bounds the wait
             if timed_out and time.monotonic() - t0 >= deadline + 30:
                 out["stuck_after_abort"] = True
                 break

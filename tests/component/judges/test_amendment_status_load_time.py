@@ -49,6 +49,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, write_amendment
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +438,7 @@ def test_a_ruling_recorded_after_the_episode_started_is_applied_at_the_review_bo
     seen: list[str] = []
     sup._run_review_iteration = _review_iteration_recording(sup, seen)
 
-    asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert seen == ["skipped"], seen
     events = _events(sup.run.root)
@@ -485,7 +486,7 @@ def test_a_ruling_recorded_after_the_episode_started_is_applied_at_the_worker_bo
                 + json.dumps({"verdict": "plan_complete"}))),
     }
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert seen[:1] == ["skipped"], seen
     worker_prompts = [p for phase, p in zip(sup.runner.phases, sup.runner.prompts)
@@ -518,8 +519,8 @@ def test_a_live_ruling_the_table_refuses_is_reported_once_not_once_per_boundary(
     seen: list[str] = []
     sup._run_review_iteration = _review_iteration_recording(sup, seen)
 
-    asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
-    asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
+    asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert seen == ["in-progress", "in-progress"], seen
     assert sup.run.read_tasks()["tasks"][0]["status"] == "in-progress"

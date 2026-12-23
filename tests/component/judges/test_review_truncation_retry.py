@@ -21,7 +21,7 @@ from ralphd.engine import state
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
-from tests.event_wait import StatusWatch
+from tests.event_wait import StatusWatch, scaled
 from tests.conftest import scripted_supervisor
 
 TASK_1 = "001"
@@ -106,7 +106,7 @@ def _build(root: Path, review_steps: list, *, gate_steps=None, **cfg):
 
 def _run(root: Path, review_steps: list, **kw):
     sup = _build(root, review_steps, **kw)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     return sup, final
 
 
@@ -419,7 +419,7 @@ def test_a_gate_rejection_with_curable_findings_still_takes_the_cure_edge(
     orig = LoopSupervisor.run_iteration
     LoopSupervisor.run_iteration = gate_rejects
     try:
-        outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 30.0))
+        outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), scaled(30.0)))
     finally:
         LoopSupervisor.run_iteration = orig
     assert outcome == ("advance", "cure",

@@ -25,6 +25,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import ruling_entries
 from tests.conftest import (
     make_supervisor, review_rewrites_its_findings, supervisor_factory)
+from tests.event_wait import scaled
 
 
 def _finding(severity: str, curable: bool, clause: str, evidence: str,
@@ -545,7 +546,7 @@ def _step_review_spent(sup):
     contract fault (v0.36 F.3) is an infra fault, so the run ends `failed`
     (`("tail",)`) rather than pausing."""
     sup.cfg.infra_outage_budget_s = 0
-    return asyncio.run(asyncio.wait_for(sup._step_review(), 120))
+    return asyncio.run(asyncio.wait_for(sup._step_review(), scaled(120)))
 
 
 def _second_cycle_supervisor(root: Path, max_approaches: int):

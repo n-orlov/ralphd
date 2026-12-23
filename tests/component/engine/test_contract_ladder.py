@@ -61,6 +61,7 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import (
     review_rewrites_its_findings, scripted_supervisor, supervisor_factory,
     supervisor_with_runner)
+from tests.event_wait import scaled
 
 # A recognisable fragment of the worker hat's own task prompt body (from
 # `src/ralphd/prompts/worker.md`) -- must never leak into a contract re-ask.
@@ -834,7 +835,7 @@ def test_a_legible_rejected_verdict_with_a_schema_slip_elsewhere_now_pauses(
     sup = _supervisor_review_ladder(tmp_path, [_ok(reply)])
     root = sup.run.root
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     # the ladder genuinely exhausted -- the full attempt count and the
     # `contract.agent_fault` are both here -- and the outcome is now the
@@ -913,7 +914,7 @@ def test_the_second_ladder_flag_separates_unusable_findings_from_an_unreadable_v
     sup.run.findings_json_file.write_text('[{"severity": "blocking"}]')
     review_rewrites_its_findings(sup)
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     # task 011: now the discriminating pause, not the ordinary rejection.
     assert outcome == ("tail",)
@@ -932,7 +933,7 @@ def test_the_second_ladder_flag_separates_unusable_findings_from_an_unreadable_v
     sup2 = _supervisor_review_ladder(tmp_path / "verdict-unreadable",
                                      [_ok(prose)])
 
-    outcome2 = asyncio.run(asyncio.wait_for(sup2._step_review(), 30.0))
+    outcome2 = asyncio.run(asyncio.wait_for(sup2._step_review(), scaled(30.0)))
 
     assert outcome2 == ("tail",)
     assert sup2._review_contract_unrepaired is True
@@ -958,7 +959,7 @@ def test_review_findings_unusable_pauses_and_never_archives_or_cures(tmp_path):
                                    "reason": "the deck never renders"})
 
     def _assert_paused_with_no_side_effects(sup, root):
-        outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+        outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
         assert outcome == ("tail",)
         assert sup._review_findings_unusable is True
         assert sup._review_contract_unrepaired is False
@@ -995,7 +996,7 @@ def test_review_findings_unusable_pauses_and_never_archives_or_cures(tmp_path):
         {"severity": "blocking", "curable": False,
          "clause": "requirement C", "evidence": "still broken"}])
     review_rewrites_its_findings(sup2)
-    outcome2 = asyncio.run(asyncio.wait_for(sup2._step_review(), 30.0))
+    outcome2 = asyncio.run(asyncio.wait_for(sup2._step_review(), scaled(30.0)))
     assert outcome2 == ("tail",)
     assert sup2._review_findings_unusable is True
     assert sup2._review_contract_unrepaired is False
@@ -1047,7 +1048,7 @@ def test_a_fail_verdict_is_normalised_to_rejected_without_a_single_reask(
     sup = _supervisor_review_ladder(tmp_path, [_ok(reply)])
     root = sup.run.root
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert outcome == ("advance", "replan", "rejected_approach_left")
     assert sup.runner.calls == 1          # no re-ask at all
@@ -1088,7 +1089,7 @@ def test_a_pass_verdict_is_never_normalised_toward_success(tmp_path):
     sup = _supervisor_review_ladder(tmp_path, [_ok(reply)])
     root = sup.run.root
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert outcome == ("tail",)
     # v0.36 F.3: the full ladder on the first attempt and on each of
@@ -1134,7 +1135,7 @@ def test_a_normalised_fail_inherits_the_all_residual_recomputation(tmp_path):
         {"severity": "residual", "clause": "requirement C",
          "evidence": "a cosmetic gap remains", "curable": False}])
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert outcome == ("done", "succeeded")
     events = _events(root)
@@ -1171,7 +1172,7 @@ def test_a_repaired_reask_clears_the_unrepaired_flag_for_the_next_pass(
     sup = _supervisor_review_ladder(tmp_path, [_ok(prose)])
     root = sup.run.root
 
-    first = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    first = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert first == ("tail",)
     assert sup._review_contract_unrepaired is True
 
@@ -1180,7 +1181,7 @@ def test_a_repaired_reask_clears_the_unrepaired_flag_for_the_next_pass(
     # rejection path runs, archive and composite PRD included.
     sup.runner.results = [_ok(good)]
     sup.resume()
-    second = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    second = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
     assert second == ("advance", "replan", "rejected_approach_left")
     assert sup._review_contract_unrepaired is False
     assert (root / "approaches" / "01").exists()
@@ -1209,7 +1210,7 @@ def test_a_petition_adjudication_in_an_unrepairable_payload_is_still_recorded(
     sup = _supervisor_review_ladder(tmp_path, [_ok(reply)])
     root = sup.run.root
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert outcome == ("tail",)
     entries, tampered = petitions.read_confirmed_adjudications(sup.run)

@@ -25,7 +25,7 @@ import pytest
 
 from ralphd.engine import state as engine_state
 from ralphd.engine.runner import IterationResult
-from tests.event_wait import EXPIRED_DEADLINE
+from tests.event_wait import EXPIRED_DEADLINE, scaled
 from tests.component.judges import test_review_state_key_edges as edges
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 
@@ -108,7 +108,7 @@ async def _drive(sup, start: str, limit: int = 40):
 
 
 def _run(sup, start: str):
-    return asyncio.run(asyncio.wait_for(_drive(sup, start), 30.0))
+    return asyncio.run(asyncio.wait_for(_drive(sup, start), scaled(30.0)))
 
 
 def _status_of(sup, task_id: str) -> str:
@@ -125,7 +125,7 @@ def _set_status(sup, task_id: str, status: str) -> None:
 
 
 def _step_review(sup):
-    return asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    return asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
 
 def test_the_key_is_recorded_per_dispatch_and_stored_with_a_deferred_verified(

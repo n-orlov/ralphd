@@ -20,6 +20,7 @@ from pathlib import Path
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 
 def _result(text: str = "ok", cost: float = 0.0, **fields) -> IterationResult:
@@ -96,7 +97,7 @@ def _run(tmp_path, handlers, *, seed=None, **cfg):
         sup.run.update_status(approach=1)
         for phase, cost in seed.items():
             sup.run.record_spend(1, phase, {"costUSD": cost})
-    final = asyncio.run(asyncio.wait_for(sup.run_job(), 120))
+    final = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(120)))
     return sup, final, json.loads((root / "status.json").read_text())
 
 

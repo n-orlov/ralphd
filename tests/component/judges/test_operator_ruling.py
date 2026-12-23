@@ -37,6 +37,7 @@ from ralphd.engine.state import (AMENDMENT_WAVE_TARGET, RunDir,
                                  amendment_entries, write_amendment)
 from tests.conftest import supervisor_factory
 from tests.conftest import RALPHCTL
+from tests.event_wait import scaled
 
 
 # The shared harness (tests/conftest.py, G.1): this module's run dir and
@@ -457,7 +458,7 @@ def test_wave_scoped_ruling_reaches_the_peer_verdict_gate_after_a_replan(tmp_pat
         return r
 
     monkeypatch.setattr(LoopSupervisor, "run_iteration", spying_run_iteration)
-    outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 10))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), scaled(10)))
 
     assert outcome == ("done", "succeeded")
     assert [phase for phase, _ in calls] == ["verdict_gate"]
@@ -512,7 +513,7 @@ def test_task_scoped_approach_mismatch_stays_historical_for_the_peer_verdict_gat
         return r
 
     monkeypatch.setattr(LoopSupervisor, "run_iteration", spying_run_iteration)
-    outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 10))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), scaled(10)))
 
     assert outcome == ("done", "succeeded")
     assert [phase for phase, _ in calls] == ["verdict_gate"]

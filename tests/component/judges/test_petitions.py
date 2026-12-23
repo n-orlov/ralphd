@@ -126,6 +126,7 @@ from tests.component.judges.test_midrun_adjudication_episode import (
     _ScriptedAgent as _EpisodeScriptedAgent,
     _worker_supervisor as _episode_worker_supervisor,
 )
+from tests.event_wait import scaled
 
 HISTORY_OBLIGATION = "Task 1: awaiting an adjudication episode"
 
@@ -547,7 +548,7 @@ def test_repeated_held_passes_never_trip_the_stagnation_counter(tmp_path):
 
     sup._park_until_resumed = parked
     with pytest.raises(_Parked):
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert agent.calls.get("worker") is None
     assert sup.run.read_status()["inputQuestion"]["kind"] == "petition_hold"

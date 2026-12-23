@@ -20,6 +20,7 @@ import pytest
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.covers import covers
+from tests.event_wait import scaled
 
 pytestmark = covers("SPEC §4.6", reference=True)
 
@@ -818,7 +819,7 @@ def test_a_fresh_engine_over_a_park_a_recorded_reopen_released_goes_to_the_worke
 
     restarted._run_step = step_spy
     assert asyncio.run(asyncio.wait_for(restarted._run_job_core(),
-                                        timeout=30.0)) == "stopped"
+                                        timeout=scaled(30.0))) == "stopped"
 
     assert steps == ["worker", "review"], steps
     row = _task_row(restarted, "001")
@@ -1048,7 +1049,7 @@ async def _abort_a_parked_engine(entry, built: list):
     seen["abort_status"] = resp.status_code
     # a normal engine exit: amain() itself returns, it does not hang in the
     # API shutdown or the shutdown funnel
-    seen["exit_code"] = await asyncio.wait_for(engine, 30)
+    seen["exit_code"] = await asyncio.wait_for(engine, scaled(30))
     seen["port_open_after_exit"] = _port_is_open(seen["port"])
     seen["lock_held_after_exit"] = _lock_is_held(root)
     return sup, seen

@@ -34,6 +34,7 @@ from ralphd.engine.state import read_events
 from tests.component.judges.test_rejection_ladder import (
     APPROACH_LEFT_EDGE, CURE_EDGE, JUDGES, _drive, _finding, _make, _status,
     _supervisor)
+from tests.event_wait import scaled
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -42,7 +43,7 @@ def _step_paused(sup) -> tuple:
     """Run the parked step and check the way the dispatch loop proceeds: it
     moves on from `paused` by the edge the step returns, so that edge must be
     declared (a live run failed with an illegal `paused -> cure` otherwise)."""
-    outcome = asyncio.run(asyncio.wait_for(sup._step_paused(), 30))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_paused(), scaled(30)))
     if outcome[0] == "advance":
         assert sup._advance("paused", outcome[1], outcome[2]) == outcome[1]
     return outcome
@@ -313,7 +314,7 @@ def _review_rules_on(sup, adjudications: list[dict]) -> tuple:
     async def review_run(prompt, transcript, **kw):
         return reply()
     sup.runner.run = review_run  # type: ignore[method-assign]
-    return asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+    return asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30)))
 
 
 # The ruling is a `substance` one: it fails 002, which is the "ruled, and gone
@@ -455,7 +456,7 @@ def _faulted_pass_then(sup, retry_payload: dict, *, restart=None,
             "petition_adjudications": first or _REFUTE_002}))
     sup._judge_fault_backoff = no_wait  # type: ignore[method-assign]
     sup.runner.run = faulted  # type: ignore[method-assign]
-    outcome1 = asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+    outcome1 = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30)))
     assert outcome1 == ("advance", "review", "review_judge_fault_retry")
     by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
     assert (by_id["002"], by_id["003"]) == statuses
@@ -472,7 +473,7 @@ def _faulted_pass_then(sup, retry_payload: dict, *, restart=None,
             if retry_payload.get("verdict") == "rejected" else [])
         return _result(json.dumps(retry_payload))
     engine.runner.run = retried  # type: ignore[method-assign]
-    outcome = asyncio.run(asyncio.wait_for(engine._step_review(), 30))
+    outcome = asyncio.run(asyncio.wait_for(engine._step_review(), scaled(30)))
     return engine, outcome, prompts
 
 

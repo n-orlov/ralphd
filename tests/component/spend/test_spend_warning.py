@@ -19,6 +19,7 @@ from ralphd.engine import hat_tools, spend_caps
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 from tests.component.spend.test_spend_enforcement import _caps, _plan, _work
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="spend-warn", iterations=60, vigilant=False, on_complete="exit",
@@ -33,7 +34,7 @@ def _run(tmp_path, handlers, **cfg):
     root = tmp_path / "run"
     sup = _supervisor(root, handlers, **cfg)
     RunDir(root=root).update_status(state="starting")
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     return sup, final, json.loads((root / "status.json").read_text())
 
 

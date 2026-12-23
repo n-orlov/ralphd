@@ -32,7 +32,6 @@ tests/component/engine/test_flow_infra_ladder.py
 tests/component/engine/test_flowlib_status_barrier.py
 tests/component/engine/test_hub_steering.py
 tests/component/engine/test_infra_backoff_control_wake.py
-tests/component/engine/test_instant_infra_retry.py
 tests/component/engine/test_interrupt_wake_task028b.py
 tests/component/engine/test_iteration_timeout_contained.py
 tests/component/engine/test_llm_api.py

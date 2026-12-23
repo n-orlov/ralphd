@@ -33,6 +33,7 @@ from tests.component.spend.test_spend_interrupt import (
     _message,
     install_fake_spawn,
 )
+from tests.event_wait import scaled
 
 INFRA_ERROR = "502 Bad Gateway: upstream connect error"
 
@@ -79,7 +80,7 @@ def _spend(sup) -> dict:
 
 
 def _run(sup, coro):
-    return asyncio.run(asyncio.wait_for(coro, 60))
+    return asyncio.run(asyncio.wait_for(coro, scaled(60)))
 
 
 # -- a paid failing attempt, then an internal retry -------------------------------

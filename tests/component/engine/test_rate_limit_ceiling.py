@@ -23,6 +23,7 @@ from ralphd.engine.faults import FAULT_CLASS_RATE_LIMIT, RATE_LIMIT_CEILING_REAS
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import utc_from_epoch
 from tests.conftest import ScriptedRunner, make_supervisor
+from tests.event_wait import scaled
 
 NOW = 1_790_000_000.0
 RL_ERROR = ('429 rate_limit: API Error: 429 {"type":"error","error":'
@@ -217,7 +218,7 @@ async def test_the_ceiling_returns_promptly_without_parking(tmp_path):
     sup._rate_limit_jitter_s = lambda: 0.0               # type: ignore[method-assign]
     sup.runner = ScriptedRunner({"worker": [_step(_rate_limited()), _step(_ok())]})
     sup.runner.sup = sup
-    result = await asyncio.wait_for(sup.run_iteration("worker"), timeout=10)
+    result = await asyncio.wait_for(sup.run_iteration("worker"), timeout=scaled(10))
     assert result.final_text != "done"
     assert sup.runner.calls == {"worker": 1}
     assert _status(sup).get("state") != "paused"

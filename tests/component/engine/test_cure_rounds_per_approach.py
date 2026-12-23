@@ -23,6 +23,7 @@ from tests.component.engine.test_cure_pass import (
     _rejects_with,
     _supervisor_bounded,
 )
+from tests.event_wait import scaled
 
 from ralphd.engine import findings
 from ralphd.engine.state import atomic_write_json
@@ -35,7 +36,7 @@ def _curable(clause: str) -> list[dict]:
 
 
 def _step(sup):
-    return asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+    return asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30)))
 
 
 def _reject_with(sup, items):

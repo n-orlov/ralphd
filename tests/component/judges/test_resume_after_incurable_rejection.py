@@ -41,6 +41,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import (
     RunDir, atomic_write_json, read_events, write_amendment)
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 AMENDMENT_MARKER = "Operator rulings (task 028, #26)"
 
@@ -198,7 +199,7 @@ def test_a_restart_over_the_park_stays_parked_and_a_ruling_does_not_release_it(
         raise AssertionError("a restart over a park runs no judge")
     sup2.runner.run = _no_judge_runs  # type: ignore[method-assign]
 
-    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), 60))
+    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), scaled(60)))
 
     assert seen["state"] == "awaiting_input"
     assert seen["question"] == parked_question
@@ -230,7 +231,7 @@ def test_a_restart_over_an_expired_park_takes_the_timeout_outcome_not_a_rejudge(
         raise AssertionError("an expired park is not judged again")
     sup2.runner.run = _no_judge_runs  # type: ignore[method-assign]
 
-    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), 60))
+    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), scaled(60)))
 
     assert state == "exhausted" and not calls
     status = sup2.run.read_status()

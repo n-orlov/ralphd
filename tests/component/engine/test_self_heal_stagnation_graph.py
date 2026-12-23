@@ -32,6 +32,7 @@ from ralphd.engine import transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor, scripted_supervisor
+from tests.event_wait import scaled
 
 STAGNATION_LOG = "3 iterations with no task progress"
 PARKED_STATES = {"paused", "awaiting_input"}
@@ -129,7 +130,7 @@ def test_stagnation_archives_and_replans_then_holds_exhausted_with_no_approach_l
         max_approaches=2, workspace="ws")
     RunDir(root=root).update_status(state="starting")
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
 
     status = json.loads((root / "status.json").read_text())
     assert final == "exhausted", status
@@ -162,7 +163,7 @@ def test_stagnation_on_the_last_approach_with_the_same_wall_holds_exhausted_not_
         max_approaches=2)
     RunDir(root=root).update_status(state="starting")
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
 
     status = json.loads((root / "status.json").read_text())
     assert final == "exhausted", status
@@ -402,7 +403,7 @@ def test_a_second_graph_fault_on_the_same_approach_ends_failed(tmp_path, kind):
     sup, script, root = _graph_run(tmp_path, kind, rebreak=True)
     edge_text = GRAPH_CASES[kind][1]
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
 
     status = json.loads((root / "status.json").read_text())
     assert final == "failed", status
@@ -437,7 +438,7 @@ def test_the_failed_graph_fault_run_resumes_at_the_worker_after_a_repair(tmp_pat
     approach (planning skipped) and the stale `ending` is cleared when the
     new episode starts."""
     sup, script, root = _graph_run(tmp_path, "cycle", rebreak=True)
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     assert json.loads((root / "status.json").read_text())["ending"] == \
         "unschedulable_task_graph"
 

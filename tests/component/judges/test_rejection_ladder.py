@@ -31,7 +31,7 @@ from ralphd.engine import findings, ladder
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json, read_events
-from tests.event_wait import EXPIRED_DEADLINE
+from tests.event_wait import EXPIRED_DEADLINE, scaled
 from tests.conftest import supervisor_factory
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -101,14 +101,14 @@ def _drive(sup: LoopSupervisor, judge: str, items: list[dict], *,
         async def review_run(prompt, transcript, **kw):
             return _reply()
         sup.runner.run = review_run  # type: ignore[method-assign]
-        return asyncio.run(asyncio.wait_for(sup._step_review(), 30))
+        return asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30)))
 
     async def gate_run(self, phase, extra="", *a, **kw):
         return _reply()
     original = LoopSupervisor.run_iteration
     LoopSupervisor.run_iteration = gate_run  # type: ignore[method-assign]
     try:
-        return asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), 30))
+        return asyncio.run(asyncio.wait_for(sup._step_verdict_gate(), scaled(30)))
     finally:
         LoopSupervisor.run_iteration = original  # type: ignore[method-assign]
 

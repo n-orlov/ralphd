@@ -24,6 +24,7 @@ import json
 
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 TASK_ID = "001"
 
@@ -53,7 +54,7 @@ def test_no_verdict_worker_iteration_still_carries_assigned_task_id(tmp_path):
         approach=1, tasks=_plan(), iterations=1)
     attach_runner(sup, ScriptedRunner({"worker": [_no_verdict_worker]}))
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 10))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(10)))
 
     n = sup.iterations_used
     assert n >= 1, "expected at least one worker iteration to have run"

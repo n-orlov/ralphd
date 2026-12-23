@@ -30,6 +30,7 @@ from ralphd.engine.runner import (
 )
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import ScriptedRunner, scripted_supervisor
+from tests.event_wait import scaled
 
 # $0.40 a message: 100k output tokens at $4 per million.
 PER_MESSAGE_USD = 0.4
@@ -368,7 +369,7 @@ def _drive(tmp_path, tokens=True, **cfg):
                                      tokens=tokens)
     sup.runner.sup = sup
     RunDir(root=root).update_status(state="starting")
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     rows = [json.loads(x) for x in (root / "events.jsonl").read_text().splitlines()
             if x.strip()]
     return sup, final, json.loads((root / "status.json").read_text()), rows
