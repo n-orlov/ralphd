@@ -163,10 +163,10 @@ def _entries(directory: str) -> list[str]:
         return []
 
 
-def _record(path: str) -> dict[str, Any] | None:
-    """A record that cannot be read says nothing."""
+def _record(path: str, fields: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """A record that cannot be read, or lacks the form `fields` gives, says nothing."""
     try:
-        return read_record(path)
+        return read_record(path, fields)
     except UnreadableRecord:
         return None
 
@@ -203,7 +203,7 @@ def read_durable(observer: Observer, run_roots: Iterable[str | os.PathLike[str]]
                 if not own(of_epoch.get((run, epoch))):
                     continue
                 for held, one in (
-                    (found.marks, _record(engine_records.mark_path(run_dir, epoch))),
+                    (found.marks, _record(engine_records.mark_path(run_dir, epoch), engine_records.MARK_FIELDS)),
                     (found.sources, _source(engine_records.source_path(run_dir, epoch))),
                 ):
                     if one is not None:

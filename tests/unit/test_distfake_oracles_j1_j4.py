@@ -12,9 +12,11 @@ from typing import Any
 
 import pytest
 
+from ralphd.dist.protocol.engine_records import EMPTY_CHAIN, chain_hash
 from ralphd.testing.distfake.observer import Catalogue, Durable
 from ralphd.testing.distfake.oracles import (
     Epochs,
+    Streams,
     j1_one_launch,
     j2_one_stream,
     j3_commands_once,
@@ -56,7 +58,10 @@ ENGINE = (
 
 LINES = 16  # the bytes of the engine's two events
 SOURCE = {"device": "1", "inode": "7", "length": LINES}
-MARK = {**SOURCE, "count": 2, "chain": "digest"}
+ONE = chain_hash(EMPTY_CHAIN, b'{"n":1}\n')
+MARK = {**SOURCE, "count": 2, "chain": chain_hash(ONE, b'{"n":2}\n')}
+MARK_OF_ONE = {**MARK, "length": LINES // 2, "count": 1, "chain": ONE}
+ZERO_MARK = {**MARK, "length": 0, "count": 0, "chain": EMPTY_CHAIN}
 
 
 def launched(state: str = "exited", outcome: str | None = None, mark: Any = None) -> dict[str, Any]:
@@ -91,7 +96,7 @@ COMMANDED = {"command": "c-1", "run": "run-1", "epoch": 1, "assignment": "a-1", 
 def admission(command: str = "c-1", **changes: Any) -> dict[str, Any]:
     fields = {
         "command": command, "assignment": "a-1", "run": "run-1", "epoch": 1, "kind": "note", "state": "live",
-        "superseded": False, "admitted": True, "answer": None, "failed": False,
+        "superseded": False, "bound": "cat-1", "admitted": True, "answer": None, "failed": False,
     }
     return event("admission", WORKER, **{**fields, **changes})
 
@@ -194,13 +199,31 @@ def history(*events: tuple[int, str], cursor: int | None = None, final: int | No
     )
 
 
+def marked(**changes: Any) -> Durable:
+    """Both events committed with no verdict yet, under a mark with these fields changed."""
+    return durable(history(FIRST, SECOND, final=None), marks={("run-1", 1): {**MARK, **changes}})
+
+
 FIRST, SECOND = (1, '{"n":1}'), (2, '{"n":2}')
 J2 = {
     "a_gap": (durable(history(SECOND, final=None)), "not positions"),
     "other_content": (durable(history(FIRST, (2, '{"n":3}'))), "position 2 is not what the engine wrote"),
     "nothing_wrote_it": (durable(records=()), "not what the engine wrote"),
-    "past_the_mark": (durable(marks={("run-1", 1): {**MARK, "count": 1}}), "past the mark 1"),
+    "past_the_mark": (durable(marks={("run-1", 1): MARK_OF_ONE}), "past the mark 1"),
     "no_mark": (durable(marks={}), "past the mark 0"),
+    "past_a_mark_of_another_chain": (marked(chain=EMPTY_CHAIN), "by its chain it is not one"),
+    "past_a_mark_of_the_chain_before": (marked(chain=ONE), "by its chain it is not one"),
+    "past_a_mark_of_another_length": (marked(length=LINES + 1), "by its length it is not one"),
+    "past_a_mark_that_counts_too_few": (marked(count=1), "past the mark 0, by its length and chain"),
+    "past_a_mark_that_counts_too_many": (marked(count=3), "past the mark 0, it counts 3 events"),
+    "past_the_mark_of_another_source": (marked(inode="8"), "past the mark 0, it is the mark of another source"),
+    "verdict_of_an_empty_history_with_an_unverified_mark": (
+        durable(
+            history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): {**ZERO_MARK, "chain": ONE}},
+            sources={("run-1", 1): {**SOURCE, "length": 0}},
+        ),
+        "a mark that verifies nothing",
+    ),
     "cursor_over_a_missing_event": (durable(history(FIRST, cursor=2, final=None)), "the cursor is 2"),
     "verdict_over_a_part": (durable(history(FIRST, final=1)), "1 committed of 2"),
     "verdict_of_another_final": (durable(history(FIRST, SECOND, final=3)), "final 3"),
@@ -212,7 +235,7 @@ J2 = {
     ),
     "verdict_over_an_unmarked_tail_of_an_empty_history": (
         durable(
-            history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): {**MARK, "length": 0, "count": 0}},
+            history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): ZERO_MARK},
             sources={("run-1", 1): {**SOURCE, "length": 6}},
         ),
         "uncertain tail: 6 bytes of source, 0",
@@ -236,12 +259,21 @@ def test_j2_names_a_broken_stream(case: str) -> None:
 
 J2_ALLOWED = {
     "a_prefix_without_a_verdict": durable(history(FIRST, final=None)),
+    "a_prefix_that_is_all_the_mark_covers": durable(
+        history(FIRST, final=None), marks={("run-1", 1): MARK_OF_ONE}
+    ),
+    "a_source_cut_short_under_its_mark": durable(
+        history(FIRST, final=None), sources={("run-1", 1): {**SOURCE, "length": 3}}
+    ),
+    "nothing_committed_under_a_mark_of_another_chain": durable(
+        history(final=None), marks={("run-1", 1): {**MARK, "chain": EMPTY_CHAIN}}
+    ),
     "an_uncertain_tail_without_a_verdict": durable(
         history(FIRST, SECOND, final=None), sources={("run-1", 1): {**SOURCE, "length": LINES + 6}}
     ),
     "a_source_cut_short_after_its_verdict": durable(sources={("run-1", 1): {**SOURCE, "length": 3}}),
     "an_empty_source_with_its_zero_mark": durable(
-        history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): {**MARK, "length": 0, "count": 0}},
+        history(final=0), (*ENGINE[:2], ENGINE[-1]), marks={("run-1", 1): ZERO_MARK},
         sources={("run-1", 1): {**SOURCE, "length": 0}},
     ),
     "an_assignment_that_never_started": durable(history(final=0), (), marks={}, sources={}),
@@ -257,6 +289,30 @@ J2_ALLOWED = {
 @pytest.mark.parametrize("case", sorted(J2_ALLOWED))
 def test_j2_allows_a_certain_stream(case: str) -> None:
     assert j2_one_stream(J2_ALLOWED[case]) == []
+
+
+BROKEN = {("run-1", 1): {**MARK, "chain": EMPTY_CHAIN}}
+
+
+def test_j2_judges_a_position_by_the_mark_it_was_committed_under() -> None:
+    looks = Streams()
+    assert looks.observe(durable(history(FIRST, final=None), marks={("run-1", 1): MARK_OF_ONE})) == []
+    assert looks.observe(durable(history(FIRST, final=None), marks=BROKEN)) == []  # broken after it
+    for _ in range(2):  # and it stays wrong
+        one_violation(
+            looks.observe(durable(history(FIRST, SECOND, final=None), marks=BROKEN)), "2 events", "past the mark 1"
+        )
+
+
+def test_j2_judges_a_tail_by_the_look_its_verdict_is_first_seen_in() -> None:
+    longer = {("run-1", 1): {**SOURCE, "length": LINES + 6}}
+    looks = Streams()
+    assert looks.observe(durable()) == []
+    assert looks.observe(durable(marks=BROKEN, sources=longer)) == []  # both changed after it
+    looks = Streams()
+    assert looks.observe(durable(history(FIRST, SECOND, final=None), sources=longer)) == []
+    one_violation(looks.observe(durable(sources=longer)), "uncertain tail")
+    one_violation(looks.observe(durable()), "uncertain tail")
 
 
 # ---- J3 ------------------------------------------------------------------------------------------------
@@ -318,6 +374,7 @@ J3 = {
     "abort_admitted_when_finished": (
         durable(records=WITHOUT), (admission(kind="abort", state="finished"),), "admitted with",
     ),
+    "admitted_before_the_binding": (durable(), PLAIN[:7] + (admission(bound=None),), "bound to no catalogue"),
     "admitted_superseded": (durable(), PLAIN[:7] + (admission(superseded=True),), "superseded"),
     "ok_never_applied": (durable(records=WITHOUT), TAP, "never applied"),
     "superseded_after_applying": (durable(commanded("superseded")), PLAIN, "was applied"),

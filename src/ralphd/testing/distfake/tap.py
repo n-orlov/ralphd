@@ -223,7 +223,8 @@ class Tap:
         return store
 
     def _judged(self, store: Any, command: str, binding: Mapping[str, Any]) -> dict[str, Any]:
-        """The command, and the record of its assignment as it stands now."""
+        """The command, the record of its assignment as it stands now, and the catalogue the worker's
+        installation is durably bound to."""
         record = store.assignment(binding["assignment"])
         if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
             record = None  # as the worker reads it
@@ -234,6 +235,7 @@ class Tap:
             "command": command, "assignment": binding["assignment"], "run": binding["run"],
             "epoch": binding["epoch"], "kind": binding["kind"],
             "state": None if record is None else record["state"], "superseded": later,
+            "bound": store.binding()["catalogue"],
         }
 
     # ---- the launcher --------------------------------------------------------------------------

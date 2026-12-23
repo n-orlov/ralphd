@@ -8,9 +8,9 @@ answered.
 * `j1_one_launch`: one launch per assignment and one engine per run on its lock; no start request
   without authority received since the worker started; no new authority under a hold or the stop.
   An engine spawned for an injected copy of an assignment is counted apart.
-* `j2_one_stream`: the committed history is a prefix of the engine's durable events, within its
-  mark, and all of them at a verdict, over a source that ends at its mark: nothing settles over an
-  uncertain tail.
+* `j2_one_stream` (`Streams`, look by look): the committed history is a prefix of the engine's durable
+  events, each position within a mark that verified it as it was committed, and all of them at a
+  verdict, over a source that ends at its mark: nothing settles over an uncertain tail.
 * `j3_commands_once`: one binding, one answer and one effect per command id, admitted and applied only
   where it may be, and each answer the one P.12 gives for what the records show.
 
@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, engine_records
 from ralphd.testing.distfake.observer import Catalogue, Durable
 
 Records = Sequence[Mapping[str, Any]]
@@ -130,8 +130,33 @@ def _produced(durable: Durable) -> dict[tuple[str, int], dict[int, str]]:
     return found
 
 
-def _tail(durable: Durable, key: tuple[str, int], assignment: str) -> str | None:
+def _verified(durable: Durable, key: tuple[str, int], engine: Mapping[int, str]) -> tuple[int, str]:
+    """How many of the engine's events the mark verifies as it stands, and what a mark that verifies
+    none is.
+
+    The mark's length and chain must be those of the engine's first ``count`` events. They are computed
+    from what the engine wrote, so a source cut short afterwards says nothing against it.
+    """
+    source, mark = durable.sources.get(key), durable.marks.get(key)
+    if mark is None:
+        return 0, ", there is none"
+    if source is not None and (mark["device"], mark["inode"]) != (source["device"], source["inode"]):
+        return 0, ", it is the mark of another source"
+    length, chain = 0, engine_records.EMPTY_CHAIN
+    for seq in range(1, mark["count"] + 1):
+        if seq not in engine:
+            return 0, f", it counts {mark['count']} events and the engine wrote no {seq}"
+        line = engine[seq].encode() + b"\n"
+        length, chain = length + len(line), engine_records.chain_hash(chain, line)
+    wrong = [name for name, value in (("length", length), ("chain", chain)) if mark[name] != value]
+    if wrong:
+        return 0, f", by its {' and '.join(wrong)} it is not one of the engine's first {mark['count']} events"
+    return mark["count"], ""
+
+
+def _tail(durable: Durable, key: tuple[str, int], assignment: str, unverified: str) -> str | None:
     """Why the end of a settled epoch's source is uncertain, ``None`` when its mark covers it all.
+    `unverified` is what `_verified` said of the mark.
 
     A source shorter than its mark lost what was committed before, and says nothing of a tail.
     """
@@ -142,42 +167,61 @@ def _tail(durable: Durable, key: tuple[str, int], assignment: str) -> str | None
         return "has no source"
     if mark is None:
         return "has a source with no mark"
-    if (mark["device"], mark["inode"]) != (source["device"], source["inode"]):
-        return "has the mark of another source"
+    if unverified:
+        return f"has a mark that verifies nothing{unverified}"
     if source["length"] > mark["length"]:
         return f"has an uncertain tail: {source['length']} bytes of source, {mark['length']} of them marked"
     return None
 
 
+class Streams:
+    """J2 over successive looks: a position is judged by the mark of the look it is first committed in,
+    and the tail of a source by the look its verdict is first seen in. A mark or a source changed later
+    is a later fault, and says nothing against what was committed before it."""
+
+    def __init__(self) -> None:
+        self.marked: dict[tuple[str, int], int] = {}  # the committed positions a mark verified
+        self.tails: dict[tuple[str, int], str | None] = {}
+
+    def observe(self, durable: Durable) -> list[str]:
+        """The violations of one look."""
+        found: list[str] = []
+        catalogue, produced = durable.catalogue, _produced(durable)
+        keys = catalogue.events.keys() | catalogue.cursors.keys() | catalogue.verdicts.keys()
+        for key in sorted(keys):
+            name = f"J2: run {key[0]} epoch {key[1]}:"
+            history = catalogue.events.get(key, ())
+            engine = produced.get(key, {})
+            count = len(history)
+            if [seq for seq, _ in history] != list(range(1, count + 1)):
+                found.append(f"{name} the history is not positions 1 to {count}")
+            for seq, content in history:
+                if engine.get(seq) != content:
+                    found.append(f"{name} position {seq} is not what the engine wrote there")
+            verified, unverified = _verified(durable, key, engine)
+            marked = self.marked[key] = max(self.marked.get(key, 0), min(count, verified))
+            if count > marked:
+                found.append(f"{name} {count} events are committed past the mark {marked}{unverified}")
+            if catalogue.cursors.get(key, 0) != count:
+                found.append(f"{name} the cursor is {catalogue.cursors.get(key, 0)}, the history holds {count}")
+            verdict = catalogue.verdicts.get(key)
+            if verdict is None:
+                continue
+            if key not in self.tails:
+                self.tails[key] = _tail(durable, key, verdict["assignment"], unverified)
+            if self.tails[key] is not None:
+                found.append(f"{name} a verdict stands and the epoch {self.tails[key]}")
+            if not count == verdict["final"] == len(engine):
+                found.append(
+                    f"{name} a verdict of final {verdict['final']} stands with {count} committed of"
+                    f" {len(engine)} the engine wrote"
+                )
+        return found
+
+
 def j2_one_stream(durable: Durable) -> list[str]:
-    found: list[str] = []
-    catalogue, produced = durable.catalogue, _produced(durable)
-    keys = catalogue.events.keys() | catalogue.cursors.keys() | catalogue.verdicts.keys()
-    for key in sorted(keys):
-        name = f"J2: run {key[0]} epoch {key[1]}:"
-        history = catalogue.events.get(key, ())
-        engine = produced.get(key, {})
-        count = len(history)
-        if [seq for seq, _ in history] != list(range(1, count + 1)):
-            found.append(f"{name} the history is not positions 1 to {count}")
-        for seq, content in history:
-            if engine.get(seq) != content:
-                found.append(f"{name} position {seq} is not what the engine wrote there")
-        marked = durable.marks[key]["count"] if key in durable.marks else 0
-        if count > marked:
-            found.append(f"{name} {count} events are committed past the mark {marked}")
-        if catalogue.cursors.get(key, 0) != count:
-            found.append(f"{name} the cursor is {catalogue.cursors.get(key, 0)}, the history holds {count}")
-        verdict = catalogue.verdicts.get(key)
-        tail = None if verdict is None else _tail(durable, key, verdict["assignment"])
-        if tail is not None:
-            found.append(f"{name} a verdict stands and the epoch {tail}")
-        if verdict is not None and not count == verdict["final"] == len(engine):
-            found.append(
-                f"{name} a verdict of final {verdict['final']} stands with {count} committed of"
-                f" {len(engine)} the engine wrote"
-            )
-    return found
+    """J2 of a single look, by the marks and sources as they are now."""
+    return Streams().observe(durable)
 
 
 # ---- J3 commands once ---------------------------------------------------------------------------------
@@ -293,6 +337,8 @@ def _admissions(tap: Records, bindings: Mapping[str, Mapping[str, Any]]) -> list
         command, state, abort = one["command"], one["state"], one["kind"] == ABORT
         frame = brought.get((one["actor"], command))
         may_run = state in (("pending", "live") if abort else ("live",)) and not one["superseded"]
+        if one["bound"] is None:
+            found.append(f"J3: {command} was judged by a worker bound to no catalogue")
         if not one["admitted"]:
             if frame == "command" and may_run:
                 found.append(f"J3: {command} was refused {one['answer']} with its assignment {state}")

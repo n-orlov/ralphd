@@ -506,12 +506,14 @@ memory:
   no worker asks for a start without authority delivered since it started; no new assignment or resend is
   sent for a held run or under the stop. The spawn of an injected copy is counted apart.
 - **J2, one stream.** Each committed history is a prefix of the engine's events, in content and order,
-  within its mark, and all of them where there is a verdict. No verdict stands over an uncertain tail: a
-  source that is missing, has no mark of its own, or is longer than its mark. One shorter than its mark
-  after the verdict is a later fault.
+  within its mark, and all of them where there is a verdict. A mark covers a position only if its length,
+  count and chain are those of the events the engine wrote up to it and it names their source. No verdict
+  stands over an uncertain tail: a source that is missing, has no mark that verifies it, or is longer than
+  its mark. The look that first sees a position or a verdict committed judges it by the mark and source of
+  that moment: one changed later, or a source cut short, is a later fault.
 - **J3, commands once.** One binding, one answer and one effect per command id, begun and admitted once
-  and only while its assignment may run, a non-abort applied at most once, and each answer the one the
-  evidence gives: of a refused id, that of its frame and record; of an abort, that of its own effect
+  and only while its assignment may run and its worker is bound to a catalogue, a non-abort applied at
+  most once, and each answer the one the evidence gives: of a refused id, that of its frame and record; of an abort, that of its own effect
   record and the assignment's end, so `stopped` only where its own signal left the assignment `exited`
   with outcome `aborted`. The oracles are asked after every transition: an answer given too early reads
   as right once its evidence is there.

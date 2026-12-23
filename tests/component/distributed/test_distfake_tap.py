@@ -24,7 +24,7 @@ needs.require_websockets()
 from ralphd.dist.controller import links
 from ralphd.dist.launcher.launcher import EFFECTS_DIR, STATE_DIR, Launcher
 from ralphd.dist.protocol import codec, engine_records, seam
-from ralphd.dist.protocol.durable import write_record
+from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker.commands import REPLY_PAUSE, Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
@@ -36,9 +36,15 @@ from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import tap as tapped
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine
-from ralphd.testing.distfake.oracles import j1_one_launch, j2_one_stream, j3_commands_once, j4_epochs
+from ralphd.testing.distfake.oracles import (
+    Streams,
+    j1_one_launch,
+    j2_one_stream,
+    j3_commands_once,
+    j4_epochs,
+)
 from ralphd.testing.distfake.tap import EVENTS, Tap
-from tests.component.distributed.test_dist_dispatch import Controlling
+from tests.component.distributed.test_dist_dispatch import SCRIPT, Controlling, ask
 
 pytestmark = pytest.mark.component
 
@@ -197,8 +203,8 @@ def cluster(tmp_path):
     one.close()
 
 
-async def run_live(cluster: Cluster) -> str:
-    await cluster.controlling.submit("run-1")
+async def run_live(cluster: Cluster, script=SCRIPT) -> str:
+    await ask(cluster.controlling.admin, "submit", run="run-1", payload=script, node=None)
     await cluster.connect()
     cluster.controller.clock.advance(INTERVAL)  # nothing acknowledged yet: the assignment goes again
     await cluster.pump()
@@ -305,6 +311,51 @@ async def test_a_verdict_over_an_uncertain_tail_violates_j2_alone(cluster, disab
         assert violated(found) == set(), found
 
 
+@pytest.mark.parametrize("disabled", [(), ("prefix_verified_before_send",)], ids=["intact", "disabled"])
+@pytest.mark.parametrize("before", [0, 1], ids=["first_event", "later_event"])
+@pytest.mark.parametrize("wrong", ["chain", "count"])
+async def test_an_event_committed_under_a_mark_that_does_not_verify_it_violates_j2_alone(
+    cluster, wrong, before, disabled
+) -> None:
+    """The mark's chain or count is changed after `before` events are committed, the source untouched."""
+    assignment = await run_live(cluster, {**SCRIPT, "events": 2, "hold_at": 2})
+    engine, looks = cluster.engines[assignment], Streams()
+
+    def look() -> tuple[observed.Durable, set[str]]:
+        durable, found = judged(cluster)
+        return durable, violated({**found, "J2": looks.observe(durable)})
+
+    for _ in range(before):
+        assert engine.step()
+        await cluster.ingest()
+        assert look()[1] == set()
+    assert engine.step()
+    assert look()[1] == set()
+    path = engine_records.mark_path(cluster.run_root / "run-1", 1)
+    mark = read_record(path, engine_records.MARK_FIELDS)
+    write_record(path, {**mark, **{"chain": {"chain": engine_records.EMPTY_CHAIN}, "count": {"count": 9}}[wrong]})
+    assert look()[1] == set()  # what was committed before stands
+    with seam.disabled(*disabled):
+        await cluster.ingest()
+    durable, found = look()
+    committed = len(durable.catalogue.events.get(("run-1", 1), ()))
+    if disabled:
+        assert (committed, durable.catalogue.holds) == (before + 1, {})
+        assert found == {"J2"} and j2_one_stream(durable)
+    else:
+        assert (committed, durable.catalogue.holds) == (before, {"run-1": ("history_unavailable",)})
+        assert found == set()
+
+
+@pytest.mark.parametrize("disabled", [(), ("welcome_binding",)], ids=["intact", "disabled"])
+async def test_a_command_applied_before_the_worker_is_bound_violates_j3_alone(cluster, disabled) -> None:
+    with seam.disabled(*disabled):
+        await run_to_its_verdict(cluster)
+    durable, found = judged(cluster)
+    assert durable.catalogue.verdicts["run-1", 1]["outcome"] == "succeeded"
+    assert violated(found) == ({"J3"} if disabled else set()), found
+
+
 ABORT_GUARDS = {
     "intact": ((), "stopped", set()),
     "signal_proves_abort": (("signal_proves_abort",), "already_exited", {"J3"}),
@@ -366,7 +417,7 @@ async def test_a_refused_admission_whose_write_failed_answered_nothing(tmp_path)
 
     store = SimpleNamespace(
         begin_command=failing, answer_command=failing, command=lambda command: None,
-        assignment=lambda assignment: None, assignments=list,
+        assignment=lambda assignment: None, assignments=list, binding=lambda: {"catalogue": "cat-1"},
     )
     tap = Tap(clock=FakeClock(), snapshot=dict)
     tap.store(WORKER, store)
