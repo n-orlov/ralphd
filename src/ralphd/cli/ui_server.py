@@ -2808,8 +2808,9 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
         cli.remove_run_state(run_id, job=job,
                              reason=DELETE_TERMINATION_REASON)
     except cli.RunRemovalError as exc:
-        return 500, {"error": str(exc), "runId": run_id,
-                     "state": status.get("state")}
+        code = 409 if isinstance(exc, cli.RunRemovalRefused) else 500
+        return code, {"error": str(exc), "runId": run_id,
+                      "state": status.get("state")}
     # Task 004 (A.2): a deleted run's directory is gone -- forget its
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.

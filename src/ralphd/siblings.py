@@ -235,10 +235,12 @@ def list_candidates(run_id: str, runner: Runner,
 @dataclass
 class ReapResult:
     """Outcome of one reap: how many containers were removed, and a
-    `{container id: message}` entry for every one that was not."""
+    `{container id: message}` entry for every one that was not. `refused` says
+    why a `job`-role container it found kept it from removing anything."""
     count: int = 0
     errors: dict = field(default_factory=dict)
     listing_error: str | None = None
+    refused: str | None = None
 
     def event_fields(self) -> dict:
         """The payload of the engine's `siblings.reaped` event."""
@@ -256,10 +258,11 @@ def reap_siblings(run_id: str, runner: Runner, *,
     """Best-effort removal of a run's containers; never raises.
 
     `sibling_only=False` (the host's `stop`/`rm`) filters on the run label
-    alone and leaves containers labelled `<prefix>.reap=no`. One with the role
-    `job` goes only if `job_problem(id)` returns None; otherwise what it
-    returns is the container's error. `sibling_only=True` (the engine) also
-    requires `ralphd.role=sibling`, so the job container survives.
+    alone and leaves containers labelled `<prefix>.reap=no`. Every other one
+    with the role `job` is put to `job_problem(id)` before the first removal:
+    if that names a problem for any of them, nothing is removed and it is the
+    result's `refused`. `sibling_only=True` (the engine) also requires
+    `ralphd.role=sibling`, so the job container survives.
     """
     result = ReapResult()
     if sibling_only:
@@ -277,16 +280,20 @@ def reap_siblings(run_id: str, runner: Runner, *,
         found = [Candidate(cid, SIBLING_ROLE) for cid in str(res.stdout).split()]
     else:
         found, result.listing_error = list_candidates(run_id, runner, prefix)
+    found = [candidate for candidate in found if not candidate.kept]
+    if job_problem is not None:
+        for candidate in found:
+            if candidate.role != JOB_ROLE:
+                continue
+            try:
+                result.refused = job_problem(candidate.id)
+            except Exception as exc:  # not known to be this run's
+                result.refused = f"{type(exc).__name__}: {exc}"
+            if result.refused:
+                return result
     for candidate in found:
         cid = candidate.id
-        if candidate.kept:
-            continue
         try:
-            if candidate.role == JOB_ROLE and job_problem is not None:
-                problem = job_problem(cid)
-                if problem:
-                    result.errors[cid] = problem
-                    continue
             rm = runner(["rm", "-f", cid])
         except Exception as exc:
             result.errors[cid] = f"{type(exc).__name__}: {exc}"

@@ -443,6 +443,33 @@ def test_delete_refuses_a_job_role_container_that_fails_the_check(make_hub, monk
     assert hub.run_dir("hub-theirs").exists() and hub.config_dir("hub-theirs").exists()
 
 
+@pytest.mark.parametrize("there", [True, False], ids=["job container", "no job container"])
+def test_delete_refuses_a_job_role_container_that_appears_at_the_reap(make_hub, monkeypatch, there):
+    hub = make_hub(container=True)
+    hub.seed("hub-late", state="succeeded")
+    _sibling(hub, "hub-late", "sibL", role="sibling")
+    if not there:
+        hub.fake.containers.remove(hub.fake.named("ralphd-hub-late"))
+    listing, asked = hub.fake._ps, []
+
+    def ps(args):
+        asked.append(args)
+        if len(asked) == 2:
+            _sibling(hub, "hub-late", "nested", role="job")
+        return listing(args)
+
+    monkeypatch.setattr(hub.fake, "_ps", ps)
+    steps = _steps(hub, monkeypatch)
+
+    code, body = hub.delete("hub-late")
+
+    assert code == 409, body
+    assert "has the role job" in body["error"] and "was not deleted" in body["error"]
+    assert [c.id for c in hub.fake.containers] == ["sibL", "nested"]
+    assert not [s for s in steps if s[0] in ("rmtree", "callbacks")]
+    assert hub.run_dir("hub-late").exists() and hub.config_dir("hub-late").exists()
+
+
 def test_delete_leaves_a_kept_job_role_container_out(make_hub):
     hub = make_hub(container=True)
     hub.seed("hub-kept", state="succeeded")

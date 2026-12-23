@@ -149,7 +149,12 @@ also remove every container that carries `<prefix>.run=<run-id>`. Those labelled
 `<prefix>.reap=no` are left out. Each remaining one with the role `job` must pass
 the owner check too, or the whole command refuses (exit `5`, `409` from the hub)
 before it calls the engine, writes or removes anything. It refuses in the same
-way when docker cannot list the run's containers.
+way when docker cannot list the run's containers. The reap itself lists the
+containers again and checks them all before it removes the first: if a container
+with the role `job` that fails the check has turned up meanwhile, the command
+ends with the same exit code, none of the listed containers is removed, and `rm`
+and the hub's delete keep the run. Only the run's own job container, which
+passed its check, may be gone by then.
 
 <a id="removal-order"></a>**The order of a removal** (`rm`, `rm --force`, the
 hub's delete): the checks above; the job container's teardown, or the reap alone

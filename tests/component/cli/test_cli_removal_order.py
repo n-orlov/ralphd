@@ -269,20 +269,59 @@ def test_a_job_role_container_docker_will_not_inspect_refuses(ctl, monkeypatch):
     assert "docker did not answer" in _refused(ctl, monkeypatch, REAPERS["rm"])
 
 
-def test_a_job_role_container_that_appears_after_the_check_is_left_and_stops_the_removal(ctl, monkeypatch):
-    _seed(ctl, job=False)
+@pytest.mark.parametrize("bind", [None, "/elsewhere/runs/r1"], ids=["no bind", "another registry"])
+@pytest.mark.parametrize("command", REAPERS)
+def test_a_job_role_container_that_appears_after_the_check_refuses_the_whole_reap(
+        ctl, monkeypatch, command, bind):
+    _seed(ctl, job=command != "rm")
     listing, asked = ctl.fake._ps, []
 
     def ps(args):
         asked.append(args)
         if len(asked) == 2:
-            _job_role(ctl)
+            # listed after the siblings and between them: its place must not matter
+            ctl.fake.containers.insert(-1, _appeared(ctl, bind))
         return listing(args)
 
     monkeypatch.setattr(ctl.fake, "_ps", ps)
+    steps = _steps(ctl, monkeypatch)
 
-    assert "has the role job" in _stopped_part_way(ctl, monkeypatch, COMMANDS["rm"][0])
-    assert _held(ctl) == ["nested"]
+    res = ctl.run(*REAPERS[command])
+
+    assert res.returncode == 5, (res.stdout, res.stderr)
+    assert "has the role job" in res.stderr and "docker rm -f nested" in res.stderr
+    assert sorted(_held(ctl)) == ["nested", "sib1", "sib2"]
+    # the run's own job container, which passed its check, is all that went
+    assert [s for s in steps if s[0] == "rm"] == ([] if command == "rm" else [("rm", CID)])
+    assert not [s for s in steps if s[0] in ("rmtree", "callbacks")]
+    assert _kept(ctl)
+    if command != "rm":
+        marker = ctl.registry / "runs" / RUN / "operator-termination.json"
+        assert marker.is_file()
+
+
+def _appeared(ctl, bind):
+    nested = _job_role(ctl, bind=bind)
+    ctl.fake.containers.remove(nested)
+    return nested
+
+
+def test_the_reap_removes_nothing_when_docker_will_not_inspect_a_job_role_container(ctl, monkeypatch):
+    """The container passes `check_reap`; docker stops answering about it before the reap."""
+    _seed(ctl, job=False)
+    _job_role(ctl, bind=f"{ctl.registry}/runs/{RUN}")
+    inspect, asked = ctl.fake._inspect, []
+
+    def once(args):
+        if args[-1] != "nested":
+            return inspect(args)
+        asked.append(args)
+        return inspect(args) if len(asked) == 1 else ("", 1, "permission denied")
+
+    monkeypatch.setattr(ctl.fake, "_inspect", once)
+
+    assert "docker did not answer" in _stopped_part_way(ctl, monkeypatch, COMMANDS["rm"][0])
+    assert _held(ctl) == ["sib1", "sib2", "nested"]
 
 
 # ---------------------------------------------------------------- the retry after a taken port

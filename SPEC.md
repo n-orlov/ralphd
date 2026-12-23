@@ -384,8 +384,10 @@ docker run -d --name ralphd-<run-id> --init \
   the hub's delete calls the engine, writes or removes anything, `check_reap`
   runs that listing, leaves out `reap=no`, and holds every other container with
   the role `job` to the owner check; a failure, a failed inspection or a failed
-  listing exits `5` (`409`). The reap repeats the check on any `job` container
-  it finds and leaves one that fails. `remove_run_state`, the one removal
+  listing exits `5` (`409`). The reap lists again and repeats the check on
+  every `job` container before its first removal: if one fails, it removes
+  nothing, the command ends with exit `5` (`409`), and a run being deleted
+  is kept. `remove_run_state`, the one removal
   sequence, then goes: teardown (or the reap alone), run directory, config
   directory, run callbacks. A job container or sibling docker would not remove,
   or a refused listing, raises `RunRemovalError` before any directory is
@@ -869,8 +871,8 @@ Host-side, the filter is the opposite by design. `_reap_siblings()` — used by
 `ralphctl stop` and `ralphctl rm` — matches the **run label alone** (under the run's
 recorded prefix, once the job container passed the owner check of §3.2), because there
 "take this run down" genuinely includes the job container. It leaves containers
-labelled `<prefix>.reap=no`, and removes one with the role `job` only if it passes
-the same check (§3.2). For `stop` it is best-effort once that check has passed; for
+labelled `<prefix>.reap=no`, and removes nothing when another one with the role `job`
+fails the same check (§3.2). For `stop` it is best-effort once that check has passed; for
 `rm` and the hub's delete a reap that fails part way keeps the run. `ralphctl doctor` reports stray labelled containers whose run id
 has no registry directory, report-only. Reaping is containers only: labelled *images*
 and *volumes* survive `stop`/`rm` deliberately, and anything the job left unlabelled

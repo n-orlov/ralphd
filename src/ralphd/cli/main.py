@@ -808,6 +808,11 @@ def job_container_name(run_id: str) -> str:
     return siblings_mod.container_name(run_id, label_prefix())
 
 
+class ReapRefused(RuntimeError):
+    """A reap by label removed nothing: it found a container with the role
+    `job` that does not pass F.3's check."""
+
+
 def _reap_siblings(run_id: str, prefix: str) -> str | None:
     """Best-effort removal of containers labeled <prefix>.run=<run_id>, the
     run's own prefix.
@@ -820,17 +825,22 @@ def _reap_siblings(run_id: str, prefix: str) -> str | None:
     --filter label=ralphd.role=sibling, since the same query run from there
     would destroy the container it is running in (task 035, #7).
 
-    Containers labelled <prefix>.reap=no are left, and one with the role
-    `job` goes only if it passes F.3's check.
+    Containers labelled <prefix>.reap=no are left. Every other one with the
+    role `job` must pass F.3's check, those that appeared since `check_reap`
+    included: else `ReapRefused` is raised before anything is removed.
 
     The logic lives in `ralphd.siblings`, which the engine imports too (it
-    reaps with `sibling_only=True` when its run ends). Never raises; returns
-    what it could not do, or None.
+    reaps with `sibling_only=True` when its run ends). Returns what it could
+    not do, or None.
     """
     result = siblings_mod.reap_siblings(
         run_id, lambda argv: sh([DOCKER, *argv]), sibling_only=False,
         prefix=prefix,
-        job_problem=lambda cid: _job_role_problem(run_id, prefix, cid))
+        job_problem=lambda cid: _job_role_problem(
+            run_id, prefix, cid,
+            outcome="none of the run's other containers is removed"))
+    if result.refused:
+        raise ReapRefused(result.refused)
     if result.listing_error:
         return f"cannot list the run's containers: {result.listing_error}"
     left = [f"could not remove container {cid[:12]}: {message}"
@@ -839,9 +849,12 @@ def _reap_siblings(run_id: str, prefix: str) -> str | None:
     return "; ".join(left) or None
 
 
-def _job_role_problem(run_id: str, prefix: str, cid: str) -> str | None:
+def _job_role_problem(run_id: str, prefix: str, cid: str, *,
+                      outcome: str = "nothing is removed or changed"
+                      ) -> str | None:
     """F.3 for one container with the role `job` that a reap by label found:
-    why it may not be removed, or None when it passes the check or is gone."""
+    why it may not be removed, or None when it passes the check or is gone.
+    `outcome` is what the message says of the refusal."""
     res = sh([DOCKER, "inspect", "--type", "container", cid])
     found = (siblings_mod.parse_inspection(res.stdout)
              if res.returncode == 0 else None)
@@ -849,8 +862,8 @@ def _job_role_problem(run_id: str, prefix: str, cid: str) -> str | None:
         if res.returncode != 0 and _is_missing_container_answer(res.stderr, cid):
             return None
         return (f"cannot tell whose container {cid[:12]} with the role job is "
-                "(docker did not answer) — nothing is removed or changed; fix "
-                "docker access and retry")
+                f"(docker did not answer) — {outcome}; fix docker access and "
+                "retry")
     problem = siblings_mod.owner_problem(
         found, run_id, str(run_root(run_id)), prefix,
         _run_namespace(run_id).container_id)
@@ -858,8 +871,8 @@ def _job_role_problem(run_id: str, prefix: str, cid: str) -> str | None:
         return None
     return (f"container {cid[:12]} has the role job and the label of run "
             f"{run_id}, but is not the container of that run in this "
-            f"installation: {problem} — nothing is removed or changed. If it "
-            f"is this run's, remove it by hand: docker rm -f {cid[:12]}")
+            f"installation: {problem} — {outcome}. If it is this run's, remove "
+            f"it by hand: docker rm -f {cid[:12]}")
 
 
 def check_reap(run_id: str, job: JobContainer) -> str | None:
@@ -8789,7 +8802,8 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     Returns what could not be removed, or None. `stop` ignores it, as it
     always did; the removal sequence keeps the run's state then, and passes
     `stop_on_failed_removal` so that a job container docker would not remove
-    ends the sequence before the reap (E.2, F.3).
+    ends the sequence before the reap (E.2, F.3). A `ReapRefused` goes to the
+    caller, after the marker: the job container is gone by then.
     """
     try:
         api(run_id, "POST", "/shutdown")
@@ -8806,8 +8820,10 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
         return problem
-    left = _reap_siblings(run_id, job.prefix)
-    _record_operator_termination(run_id, "stop", reason)
+    try:
+        left = _reap_siblings(run_id, job.prefix)
+    finally:
+        _record_operator_termination(run_id, "stop", reason)
     return problem or left
 
 
@@ -8846,8 +8862,11 @@ def cmd_stop(args):
             time.sleep(2)
         except SystemExit:
             pass
-    _teardown_container(args.run_id, "stopped by operator (`ralphctl stop`)",
-                        job)
+    try:
+        _teardown_container(args.run_id,
+                            "stopped by operator (`ralphctl stop`)", job)
+    except ReapRefused as exc:
+        die(5, str(exc))
     out(args, {"stopped": args.run_id}, f"stopped {args.run_id} (run dir kept)")
 
 
@@ -8877,6 +8896,11 @@ class RunRemovalError(RuntimeError):
     """The run was not deleted: a container could not be removed."""
 
 
+class RunRemovalRefused(RunRemovalError):
+    """The run was not deleted: the reap found a container with the role
+    `job` that is not this run's."""
+
+
 def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     """Take a run's containers and both of its directories away.
 
@@ -8897,22 +8921,27 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     the run callbacks last. A teardown or reap that fails part way (a job
     container or a sibling docker would not remove, a listing it refused)
     raises `RunRemovalError` before any directory is touched: what was removed
-    stays removed, the run's state and callbacks stay.
+    stays removed, the run's state and callbacks stay. `RunRemovalRefused` is
+    the one for a `job`-role container that turned up after `check_reap` and
+    does not pass; the reap then removes nothing.
 
     PRD C.2: the run's callback registrations and run file go once the run dir
     is gone. Deletion is one-way: callbacks that cannot be removed then are
     told on stderr and left to the callback process.
     """
     record_adopted_container(run_id, job)
-    if job.exists:
-        # Exactly `stop`'s path (shutdown, job container, siblings, marker),
-        # so a forced removal cannot drift from `stop` -- see
-        # _teardown_container.
-        problem = _teardown_container(run_id, reason, job,
-                                      stop_on_failed_removal=True)
-    else:
-        # No container record: nothing to stop, but siblings can outlive it.
-        problem = _reap_siblings(run_id, job.prefix)
+    try:
+        if job.exists:
+            # Exactly `stop`'s path (shutdown, job container, siblings,
+            # marker), so a forced removal cannot drift from `stop` -- see
+            # _teardown_container.
+            problem = _teardown_container(run_id, reason, job,
+                                          stop_on_failed_removal=True)
+        else:
+            # No container record: nothing to stop, but siblings can outlive it.
+            problem = _reap_siblings(run_id, job.prefix)
+    except ReapRefused as exc:
+        raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
         raise RunRemovalError(f"{problem} — {run_id} was not deleted")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
@@ -9061,13 +9090,13 @@ def cmd_rm(args):
         die(5, f"job container is still running (state: {state}) — wait for "
                "it to reach a terminal state, or `stop` it first (`stop --force` "
                "while it still works), then `rm --force`")
-    refusal = check_reap(run_id, job)
-    if refusal:
-        die(5, refusal)
     if not args.yes and sys.stdin.isatty():
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":
             sys.exit(1)
+    refusal = check_reap(run_id, job)  # after the question, which can wait long
+    if refusal:
+        die(5, refusal)
     try:
         remove_run_state(run_id, job=job,
                          reason="stopped by operator (`ralphctl rm --force`)")
