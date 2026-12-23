@@ -648,6 +648,24 @@ verdict or its run a hold. Under the stop: every worker and launcher is up and n
 controls is alive; a detached one is not waited for, and commands may stay unanswered. Every cause J5
 holds due by the drain's end must be committed.
 
+### The schedule suite
+
+`tests/component/distributed/test_dist_schedules*.py` run 300 schedules of 30 steps over the two nodes and
+three runs, in batches of four: batch *b* holds the indexes `[4b, 4b + 4)`, one test each, named
+`test_batch[batchNN]` (`ralphd.testing.distfake.batches`). Each schedule asks J1 and J3 to J8 after every
+transition, and J2 of the history as far as it goes after every transition and in full at each verdict.
+
+It meets the drain contract three times: from its last state, and from two different earlier ones, drawn
+from its initial state on, the states inside a step included. The two are drawn by the first 8 bytes,
+big-endian, of the SHA-256 of `drains:<base>:<index>`, a stream apart from the one that draws the steps.
+The drain from the last state is made by the run that reached it; each earlier state is reached again by
+a replay of its own, and no drain stands for another.
+
+A failure prints the base seed, the index, the state it was drained from, the states drawn, the steps run
+and the command that replays it. `RALPHD_DIST_SEED=<base>` runs the suite from another base seed, and
+`RALPHD_DIST_SCHEDULE=<base>:<index>`, naming the batch that holds the index, runs that schedule alone,
+drained from the same states.
+
 ### Installations and provisioning
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
