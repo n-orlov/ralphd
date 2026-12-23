@@ -200,6 +200,100 @@ def test_a_run_without_a_registration_gets_only_the_record_offset(desk):
     assert not desk.store.root.exists() and not desk.ensured
 
 
+@contextlib.contextmanager
+def unsearchable_runs(desk: Desk):
+    """`runs/` leads through a directory that cannot be searched, so no run
+    file can be looked up, and ralphctl cannot give itself the permission."""
+    runs = desk.store.root / "runs"
+    locked = desk.dir / "locked"
+    locked.mkdir()
+    if runs.exists():
+        runs.rename(locked / "runs")
+    else:
+        (locked / "runs").mkdir(parents=True)
+    desk.store.root.mkdir(exist_ok=True)
+    runs.symlink_to(locked / "runs")
+    locked.chmod(0)
+    try:
+        yield
+    finally:
+        locked.chmod(0o700)
+
+
+@contextlib.contextmanager
+def runs_is_a_file(desk: Desk):
+    desk.store.root.mkdir(exist_ok=True)
+    (desk.store.root / "runs").write_text("in the way")
+    yield
+
+
+def said(result) -> tuple[dict, str]:
+    """What a `resume` printed, without what differs from one to the next."""
+    printed = json.loads(result.stdout)
+    for name in ("port", "apiUrl", "startedAt"):
+        printed.pop(name)
+    return printed, result.stderr
+
+
+@pytest.mark.parametrize("registered", ["nothing", "another-run"])
+@pytest.mark.parametrize("broken", [unsearchable_runs, runs_is_a_file])
+def test_a_run_without_a_registration_needs_no_run_file_lookup(desk, registered, broken):
+    assert desk.start().returncode == 0
+    desk.append("state", state="running")
+    desk.mark("exited")
+    before = resume(desk)  # with no callbacks directory at all
+    assert before.returncode == 0, before.stderr
+    (desk.store.root / "registrations").mkdir(parents=True)
+    if registered == "another-run":
+        with desk.store.registry() as reg:
+            reg.write_registration({
+                "id": "cb-0000000a", "command": "true", "run": "another-run",
+                "stateDir": desk.run().state_dir})
+    desk.append("state", state="running")
+    desk.mark("exited")
+
+    with broken(desk):
+        result = resume(desk)
+
+    assert result.returncode == 0, result.stderr
+    assert said(result) == said(before)
+    assert len(desk.calls("run")) == 3, "the start's and two resumes'"
+    host = json.loads((desk.rdir() / "host.json").read_text())
+    assert host["recordOffset"] == (desk.rdir() / "events.jsonl").stat().st_size
+
+
+@pytest.mark.parametrize("broken", [unsearchable_runs, runs_is_a_file])
+def test_a_run_with_a_registration_says_that_it_cannot_be_updated(desk, broken):
+    begun(desk)
+    if broken is runs_is_a_file:
+        (desk.store.root / "runs").rename(desk.store.root / "set-aside")
+
+    with broken(desk):
+        result = resume(desk)
+
+    assert result.returncode == 0, result.stderr
+    assert "the callbacks of this run cannot be updated" in result.stderr
+    assert len(desk.calls("run")) == 2
+
+
+def test_a_registration_that_cannot_be_read_still_gets_the_launch(desk):
+    """With a run file it can be this run's, which the process reads again."""
+    begun(desk)
+    [path] = (desk.store.root / "registrations").iterdir()
+    path.chmod(0)
+    try:
+        result = resume(desk)
+    finally:
+        path.chmod(0o600)
+
+    assert result.returncode == 0, result.stderr
+    assert "callbacks" not in result.stderr
+    before, after = desk.launches()
+    assert before["ending"]["reason"] == "container_died"
+    assert after["take"] and after["container"] == "f" * 64
+    assert desk.deliver() == [("run_ended", "container_died")]
+
+
 # -- beside other processes ---------------------------------------------------
 
 def test_a_second_resume_waits_for_the_lock_and_checks_after_it(desk):

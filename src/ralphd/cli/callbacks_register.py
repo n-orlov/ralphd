@@ -117,7 +117,8 @@ class Launches:
     For a run with a registration its launch lock is held from `register` or
     `lock_if_registered` until `release`, so the process looks for no ending of
     it meanwhile, and the new launch is in the run file before its `docker run`.
-    For a run without one every method does nothing.
+    For a run without one every method does nothing. A registration that cannot
+    be read counts as this run's when the run has a run file.
 
     `resume` changes no exit code for a callbacks directory that cannot be
     used: `warn` is told and it goes on."""
@@ -172,11 +173,19 @@ class Launches:
         self.release()
 
     def lock_if_registered(self) -> None:
-        """`resume`: wait for the launch lock if the run has a registration."""
+        """`resume`: wait for the launch lock if the run has a registration.
+        A run file that cannot be looked up says nothing either way, so only
+        the registrations that can be read tell then."""
         try:
-            # without a run file the run has no registration: nothing is listed
-            if (self.store.has_run_file(self.run)
-                    and self.store.registrations(self.run)):
+            try:
+                # without a run file the run has no registration: nothing is listed
+                if not self.store.has_run_file(self.run):
+                    return
+                marked = True
+            except OSError:
+                marked = False
+            unread: list[OSError] = []
+            if self.store.registrations(self.run, unread) or (marked and unread):
                 self._lock = self.store.launch_lock(self.run)
         except (OSError, StoreError) as exc:
             self._cannot("updated", exc)
@@ -188,7 +197,9 @@ class Launches:
             return
         try:
             with self.store.registry() as reg:
-                if self.store.registrations(self.run):  # not all removed meanwhile
+                unread: list[OSError] = []  # one of them can be this run's
+                # not all removed meanwhile
+                if self.store.registrations(self.run, unread) or unread:
                     self._added = add_launch(self.store, reg, self.run, offset)
         except (OSError, StoreError) as exc:
             self._cannot("updated", exc)

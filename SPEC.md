@@ -7848,6 +7848,12 @@ cannot use is named on stderr and changes no exit code. `doctor --fix` resumes
 through the same code. For a run without a registration, `resume` writes
 `recordOffset` (§3.3) and does nothing else of this.
 
+`resume` tells a run with a registration by its run file and the registrations that can
+be read. A run file that cannot be looked up says nothing either way: without a readable
+registration of the run, `resume` then goes on as for a run without one and names
+nothing. A registration file that cannot be read can be this run's, so beside a run file
+it counts as one: the launch lock is taken and the launch added.
+
 - **Stated limits:** register after `resume` has returned, since a first
   registration that races one can take the previous launch's ending for the current
   one. A resume by an older `ralphctl`, or from another user's account, adds no

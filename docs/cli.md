@@ -3912,7 +3912,10 @@ one is reported as `container_died`. Limits: a first `on-event <run> --exec`
 that races a `resume` can take the previous launch's ending for the current one,
 so **register after `resume` has returned**; a resume by an older `ralphctl`, or
 from another user's account, adds no launch, so its wake-ups and ending may not
-be delivered. For a run without a registration, `resume` does nothing of this.
+be delivered. For a run without a registration, `resume` does nothing of this,
+also when its run file in the callbacks directory cannot be looked up: it then
+goes by the registrations it can read. Beside a run file, a registration that
+cannot be read counts as the run's.
 
 Exit codes: `3` unknown run, `5` the run's container is still alive (a live
 engine already holds the run dir's flock; `abort`/`stop` it first), `2` a
