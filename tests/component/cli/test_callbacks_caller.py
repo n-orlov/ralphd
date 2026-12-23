@@ -338,10 +338,24 @@ wait""")
     "echo term > \"$D/term\"",           # goes on: only SIGKILL ends it
     "echo term > \"$D/term\"; exit 0",   # a success too late is none
 ])
-def test_the_shell_gets_sigterm_at_the_limit_and_sigkill_after_the_grace(desk, on_term):
-    desk.script(f"trap '{on_term}' TERM\n{UNTIL_RELEASED}")
+def test_the_shell_gets_sigterm_at_the_limit_and_sigkill_after_the_grace(
+        desk, monkeypatch, on_term):
+    """The limit begins once the shell has its trap, and the grace once the trap
+    has run, so that a slow machine does not kill the shell before either."""
+    wait_for_group = caller_module._wait_for_group
+
+    def grace_after_the_trap(shell, seconds):
+        wait_for_event(lambda: (desk.dir / "term").exists()
+                       and desk.read("term") == "term\n" or None, what="the trap to run")
+        wait_for_group(shell, seconds)
+
+    monkeypatch.setattr(caller_module, "_wait_for_group", grace_after_the_trap)
+    monkeypatch.setattr(Call, "release", lambda _call: wait_for_event(  # the shell runs
+        lambda: (desk.dir / "trapped").exists() or None, what="the shell's trap"))
+    desk.script(f"trap '{on_term}' TERM\n: > \"$D/trapped\"\n{UNTIL_RELEASED}")
     desk.register()
-    desk.finish(desk.start(desk.call("ev-1"), limit=scaled(2.0), grace=scaled(1.0)))
+    assert make_call(desk.store, desk.call("ev-1"),
+                     limit=scaled(2.0), grace=scaled(1.0)) == "timeout"
     assert desk.read("term") == "term\n"
     assert not (desk.dir / "release").exists()
     assert desk.inbox()["failure"]["last"] == "timeout"
