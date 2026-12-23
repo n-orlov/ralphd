@@ -1,7 +1,8 @@
 """`ralphctl rm --force` -- stop then delete in one command (task 029, #19), and
 `rm` on a run whose engine died at startup (v0.43 E.2).
 
-Two tiers:
+The docker argv and exit codes here; the effect on real containers is in
+`tests/e2e/test_cli_rm_force_docker.py`.
 
 * an in-process fake docker (tests/docker_boundary.py's `FakeDocker`, which
   answers a missing container the way a daemon does, with a missing-container
@@ -9,11 +10,7 @@ Two tiers:
   get removed, in which order relative to `stop`'s own sequence, and what is
   left untouched on a refusal. The container is in one of four states -- absent,
   exited, running, unknown (a daemon that will not say) -- and each is driven
-  for `rm`;
-* the real docker daemon (same style as test_cli_docker_integration.py), for
-  the actual effect: a started run's job container, sibling, run dir and
-  config dir are all gone afterwards -- and none of them is touched when the
-  run's recorded state says the job is still working.
+  for `rm`.
 
 The invariant under test is deliberately narrow: `--force` is a shortcut past
 a *stale* container, never a way to kill live work (PRD G / issue #19).
@@ -26,7 +23,6 @@ import os
 import shutil
 import subprocess
 import types
-import uuid
 from pathlib import Path
 
 import pytest
@@ -36,8 +32,6 @@ from tests.conftest import call_ralphctl_in_process
 from tests.docker_boundary import DOCKER_NAME, fake_docker_installed
 
 REPO = Path(__file__).parent.parent.parent.parent
-DOCKER_SOCK = "/var/run/docker.sock"
-IMAGE = "alpine:3"  # tiny stand-in for the job image
 
 
 class Ctl:
@@ -660,96 +654,3 @@ def test_rm_force_is_advertised_in_help(ctl):
     res = ctl.run("rm", "--help")
     assert "--force" in res.stdout
     assert res.returncode == 0
-
-
-# --------------------------------------------------------------------------
-# real-daemon tier: the actual effect on real containers
-# --------------------------------------------------------------------------
-def _docker_available() -> bool:
-    if not shutil.which("docker") or not Path(DOCKER_SOCK).is_socket():
-        return False
-    return subprocess.run(["docker", "version"], capture_output=True).returncode == 0
-
-
-def docker(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *argv], capture_output=True, text=True,
-                          timeout=120)
-
-
-class RealCtl(Ctl):
-    """Same runner, real docker daemon (RALPHD_DOCKER unset)."""
-
-    def __init__(self, tmp: Path, capsys):
-        super().__init__(tmp, capsys)
-        self.prd = tmp / "prd.md"
-        self.prd.write_text("# rm --force PRD\n\nDo the thing.\n")
-        self.cleanup: list[str] = []
-
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        full_env = {**os.environ, "RALPHD_REGISTRY": str(self.registry),
-                    **(env or {})}
-        full_env.pop("RALPHD_DOCKER", None)
-        return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
-
-    def start(self, run_id: str, *extra: str) -> subprocess.CompletedProcess:
-        self.cleanup.append(f"ralphd-{run_id}")
-        return self.run("start", "--prd", str(self.prd), "--llm", "none",
-                        "--run-id", run_id, "--image", IMAGE, *extra)
-
-    def record_state(self, run_id: str, state: str) -> None:
-        (self.run_dir(run_id) / "status.json").write_text(
-            json.dumps({"state": state, "schemaVersion": 1}))
-
-
-@pytest.fixture
-def real_ctl(tmp_path, capsys):
-    c = RealCtl(tmp_path, capsys)
-    yield c
-    for name in c.cleanup:
-        docker("rm", "-f", name)
-
-
-real_docker = pytest.mark.skipif(not _docker_available(),
-                                 reason="real docker daemon not available")
-
-
-def rid(prefix: str) -> str:
-    return f"{prefix}-{uuid.uuid4().hex[:8]}"
-
-
-@real_docker
-def test_real_rm_force_leaves_no_container_run_dir_or_config_dir(real_ctl):
-    run_id = rid("itg-rmf")
-    assert real_ctl.start(run_id).returncode == 0
-    sib = f"sib-{run_id}"
-    real_ctl.cleanup.append(sib)
-    res = docker("run", "-d", "--name", sib, "--label", f"ralphd.run={run_id}",
-                 "busybox:stable", "sleep", "300")
-    assert res.returncode == 0, res.stderr
-    real_ctl.record_state(run_id, "succeeded")
-
-    # plain rm refuses while the container record is there
-    res = real_ctl.run("rm", run_id, "--yes")
-    assert res.returncode == 5, res.stdout
-    assert docker("inspect", f"ralphd-{run_id}").returncode == 0
-
-    res = real_ctl.run("rm", run_id, "--yes", "--force")
-    assert res.returncode == 0, res.stderr
-    assert docker("inspect", f"ralphd-{run_id}").returncode != 0
-    assert docker("inspect", sib).returncode != 0
-    assert not real_ctl.run_dir(run_id).exists()
-    assert not real_ctl.config_dir(run_id).exists()
-
-
-@real_docker
-def test_real_rm_force_on_a_working_job_touches_nothing(real_ctl):
-    run_id = rid("itg-rmlive")
-    assert real_ctl.start(run_id).returncode == 0
-    real_ctl.record_state(run_id, "running")
-
-    res = real_ctl.run("rm", run_id, "--yes", "--force")
-    assert res.returncode == 5, res.stdout
-    assert "job still running" in res.stderr
-    assert docker("inspect", f"ralphd-{run_id}").returncode == 0
-    assert real_ctl.run_dir(run_id).exists()
-    assert real_ctl.config_dir(run_id).exists()

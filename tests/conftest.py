@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import docker_default as _docker_default
 from tests import event_wait as _event_wait  # (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
 from tests import mockmodel_clients as _mockmodel_clients  # noqa: F401  (reads RALPHD_REQUIRE_CODEX at import, before the hermetic fixture drops it)
 from tests import tier_layers as _tier_layers
@@ -293,6 +294,11 @@ def call_ralphctl_in_process(argv: list[str], *, env: dict | None,
     # five real sibling containers on the host daemon before this patch was
     # added -- cleaned up by exact container id, never by label/pattern).
     # Patched here, not just `os.environ`, and restored in the same `finally`.
+    # Below e2e, a call that names no docker client gets the fake one, not the host's.
+    given = dict(os.environ) if env is None else env
+    defaulted = _docker_default.with_default_client(given)
+    if defaulted is not given:
+        env = defaulted
     old_argv = sys.argv
     old_environ = dict(os.environ)
     old_docker = cli_main.DOCKER
@@ -742,6 +748,9 @@ def ambient_task_record_dir_unusable(default: Path) -> bool:
 #   does not exist, which is what a developer host has, so the record falls
 #   back to `legacy_protected_tasks_dir()` inside the run dir.
 #
+# * docker: below e2e, `cli.main.DOCKER` names the fake client (`tests/docker_default.py`), so
+#   that a direct call of the CLI never asks the host's daemon.
+#
 # The registry is `~/.ralphd` (`cli.main.registry()`), so it lands in the temp
 # home with no variable of its own: a test that names a different HOME for a
 # spawned child gets that child's own registry, as it always did.
@@ -783,6 +792,7 @@ def hermetic_environment(request, tmp_path_factory):
             and _tier_layers.layer_of(request.node.nodeid) == "e2e"):
         yield None
         return
+    from ralphd.cli import main as cli_main
     from ralphd.engine import config as config_mod
     from ralphd.engine import loop as loop_mod
     from ralphd.engine import privsep
@@ -803,6 +813,10 @@ def hermetic_environment(request, tmp_path_factory):
         mp.setenv(privsep.TASK_RECORD_DIR_ENV, str(env.record))
         mp.setattr(config_mod, "CONFIG_DIR", env.config)
         mp.setattr(loop_mod, "CONFIG_DIR", env.config)
+        if _docker_default.below_e2e():
+            # A direct call of `cli.main` (`cmd_status`) asks the fake client, not the host's.
+            mp.setattr(cli_main, "DOCKER", str(_docker_default.FAKE_CLIENT))
+            mp.setenv("PATH", _docker_default.path_with_a_client(os.environ.get("PATH", os.defpath)))
         yield env
     finally:
         mp.undo()
@@ -1372,8 +1386,8 @@ class LiveRun:
         # Wrapped too, not only the engine: `ralphctl` is the same package
         # behind a different console script, so any test that hands it a
         # different HOME hides `ralphd` from it in exactly the same way (#67).
-        env = with_ralphd_importable(
-            {**_without_notifier_env(os.environ), "RALPHD_REGISTRY": str(self.registry)})
+        env = _docker_default.with_default_client(with_ralphd_importable(
+            {**_without_notifier_env(os.environ), "RALPHD_REGISTRY": str(self.registry)}))
         return subprocess.run([str(RALPHCTL), *argv], env=env,
                               capture_output=True, text=True, timeout=_event_wait.scaled(60))
 

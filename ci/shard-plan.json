@@ -248,7 +248,7 @@
     "tests/component/cli/test_cli_dead_end.py": 14.77,
     "tests/component/cli/test_cli_docker.py": 15.64,
     "tests/component/cli/test_cli_docker_access_replay.py": 55.21,
-    "tests/component/cli/test_cli_docker_integration.py": 0.01,
+    "tests/component/cli/test_cli_docker_default.py": 1.5,
     "tests/component/cli/test_cli_doctor_enriched.py": 27.72,
     "tests/component/cli/test_cli_doctor_fix.py": 61.05,
     "tests/component/cli/test_cli_doctor_notifier_config.py": 14.48,
@@ -3281,10 +3281,10 @@
     {
      "id": "component-38",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.6,
      "modules": [
       "tests/component/cli/test_cli_creds.py",
-      "tests/component/cli/test_cli_docker_integration.py",
+      "tests/component/cli/test_cli_docker_default.py",
       "tests/component/docs/conformance/test_spec_sections.py",
       "tests/component/docs/test_risky_paths.py",
       "tests/component/engine/test_config_overlay.py",

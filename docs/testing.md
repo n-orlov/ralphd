@@ -1041,6 +1041,17 @@ below pytest's base temp and, for the whole test:
   the container is read), and the task-record directory is a path that does not exist
   (`$RALPHD_TASK_RECORD_DIR`, see the next section).
 
+**The docker client.** Below `tests/e2e/`, a test that names no docker client gets a fake one,
+`tests/fake-docker/docker`, never the host's (`tests/docker_default.py`): a daemon that holds no
+container and no image and starts nothing. `LiveRun.ralphctl` and `call_ralphctl_in_process` pass
+it as `RALPHD_DOCKER`, and for a direct call of the CLI (`cmd_status`) the fixture points
+`cli.main.DOCKER` at it. What a test sets itself is kept: a `RALPHD_DOCKER`, a patched
+`cli.main.DOCKER` for a direct call, a `docker` of its own on PATH, or a missing client. On a host
+with no docker client the fixture ends PATH with the fake one's directory, so that every host reads
+the same. An engine a test spawns with docker access (`RALPHD_HOST_*`) reaps through
+`RALPHD_DOCKER`: give it `stub_client_env(tmp_path)` and read `stub_client_calls(tmp_path)`.
+`tests/component/cli/test_cli_docker_default.py` holds these rules.
+
 The fixture returns a `HermeticEnv` (`root`, `home`, `registry`, `config`, `record`). It holds its
 own `MonkeyPatch`, so a test body's `monkeypatch.undo()` cannot hand the ambient values back, and
 a test that sets one of these names itself afterwards still wins. `tests.conftest.AMBIENT_ENVIRON`

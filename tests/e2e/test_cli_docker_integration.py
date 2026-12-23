@@ -6,7 +6,10 @@ contracts), these drive `ralphctl` in-process through `cli.main.main()` +
 assert on the actual effects: labels on created containers, socket binds,
 group-add, env, and label-based reaping. `docker` itself stays a real
 subprocess spawn throughout -- only the `ralphctl` process boundary is
-removed. Skipped automatically when docker is unavailable.
+removed.
+
+The module creates and reaps job containers, so it never uses the host's daemon:
+it waits for the isolated one (PRD A.7) and skips until that fixture exists.
 
 testcontainers-python was considered and deliberately not used: the subject
 under test IS a container launcher (ralphctl runs `docker run` itself), so a
@@ -19,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -27,24 +29,24 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import call_ralphctl_in_process
+from tests.event_wait import scaled
 
 DOCKER_SOCK = "/var/run/docker.sock"
 IMAGE = "alpine:3"  # tiny stand-in for the job image; entrypoint exits at once
 
 
-def _docker_available() -> bool:
-    if not shutil.which("docker") or not Path(DOCKER_SOCK).is_socket():
-        return False
-    return subprocess.run(["docker", "version"], capture_output=True).returncode == 0
+pytestmark = pytest.mark.docker
 
 
-pytestmark = pytest.mark.skipif(not _docker_available(),
-                                reason="real docker daemon not available")
+@pytest.fixture(autouse=True)
+def isolated_daemon():
+    pytest.skip("needs the isolated docker daemon (PRD A.7, tests/e2e/isolated_docker.py, "
+                "not there yet); these tests never use the host's daemon")
 
 
 def docker(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *argv], capture_output=True, text=True,
-                          timeout=120)
+                          timeout=scaled(120))
 
 
 def inspect(name: str) -> dict:
@@ -77,7 +79,7 @@ class Ctl:
 
 
 @pytest.fixture
-def ctl(tmp_path, capsys):
+def ctl(isolated_daemon, tmp_path, capsys):
     c = Ctl(tmp_path, capsys)
     yield c
     for name in c.cleanup:

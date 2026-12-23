@@ -161,10 +161,12 @@
      "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 950.0,
+     "recorded_seconds": 950.7,
      "modules": [
+      "tests/e2e/test_cli_docker_integration.py",
       "tests/e2e/test_cli_logs_pty_termios.py",
       "tests/e2e/test_cli_logs_signal.py",
+      "tests/e2e/test_cli_rm_force_docker.py",
       "tests/e2e/test_docker_sibling_e2e.py",
       "tests/e2e/test_llm_test_pi_docker.py",
       "tests/e2e/test_root_owned_record_operability_docker.py",

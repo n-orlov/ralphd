@@ -55,6 +55,13 @@ def _docker_available() -> bool:
                           capture_output=True, timeout=scaled(10)).returncode == 0
 
 
+@pytest.fixture(scope="module", autouse=True)
+def docker_daemon():
+    """Asked when the first test runs, never at import: collection asks no daemon."""
+    if not _docker_available():
+        pytest.skip("docker socket not available")
+
+
 def _local_image() -> str | None:
     for image in CANDIDATE_IMAGES:
         if subprocess.run([REAL_DOCKER, "image", "inspect", image],
@@ -63,9 +70,7 @@ def _local_image() -> str | None:
     return None
 
 
-pytestmark = [pytest.mark.docker, pytest.mark.ambient,
-              pytest.mark.skipif(not _docker_available(),
-                                 reason="docker socket not available")]
+pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
 
 def d(*argv: str) -> subprocess.CompletedProcess:
@@ -83,7 +88,7 @@ def _running(name: str) -> bool:
 
 
 @pytest.fixture(scope="module")
-def image():
+def image(docker_daemon):
     img = _local_image()
     if not img:
         pytest.skip("no small image available locally (refusing to pull)")
