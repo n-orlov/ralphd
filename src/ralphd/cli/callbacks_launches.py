@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from .. import siblings
 from ..engine.state import OPERATOR_TERMINATION_FILE, is_operator_termination
 from .callbacks_reader import (
     last_line_start,
@@ -189,7 +190,8 @@ def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float,
     the container's name. `started` is called once the docker command runs."""
     from . import main as cli  # which imports this module
 
-    name = container_id(launch.get("container")) or cli.job_container_name(run.run_id)
+    # The default name, not the one of this process's label prefix (F.4).
+    name = container_id(launch.get("container")) or siblings.container_name(run.run_id)
     try:
         return cli._container_liveness(
             name, strict=True, docker=env.get("RALPHD_DOCKER") or "docker",

@@ -5845,7 +5845,8 @@ class LoopSupervisor:
         `ralphd.run=<run>` AND `ralphd.role=sibling`, never the run label
         alone -- this process runs inside the job container, which carries
         the first label too. Best effort: it emits `siblings.reaped` with the
-        count and any per-container error, and never changes the outcome.
+        count and any per-container error, and never changes the outcome. Both
+        labels carry the run's prefix (`siblings.job_label_prefix()`).
         `self.docker_runner` is the seam a test replaces with a fake client.
         """
         if final_state not in self._SIBLING_REAP_STATES:
@@ -5855,7 +5856,8 @@ class LoopSupervisor:
         try:
             runner = self.docker_runner or siblings.docker_runner()
             result = siblings.reap_siblings(self.cfg.run_id, runner,
-                                            sibling_only=True)
+                                            sibling_only=True,
+                                            prefix=siblings.job_label_prefix())
             self.run.emit("siblings.reaped", state=final_state,
                           **result.event_fields())
         except Exception as exc:  # never let a reap change the outcome

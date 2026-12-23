@@ -150,6 +150,19 @@ def test_failed_run_with_a_labelled_sibling_leaves_none(
     assert "sibling-1" not in fake.ids()
 
 
+def test_under_another_prefix_the_reap_takes_that_prefixs_siblings_only(
+        tmp_path, docker_access, monkeypatch):
+    monkeypatch.setenv("RALPHD_RUN_LABEL_PREFIX", "worker")
+    mine = {"id": "mine", "running": True,
+            "labels": {"worker.run": RUN, "worker.role": "sibling"}}
+    my_job = {"id": "my-job", "running": True,
+              "labels": {"worker.run": RUN, "worker.role": "job"}}
+    fake = FakeDocker([mine, my_job, _c("default-prefix-sibling")])
+    _sup, final = _failed_run(tmp_path, fake)
+    assert final == "failed"
+    assert fake.ids() == {"my-job", "default-prefix-sibling"}
+
+
 def test_failed_run_emits_siblings_reaped_with_count_one(
         tmp_path, docker_access):
     fake = FakeDocker([_c("sibling-1"), _c("job", role="job")])

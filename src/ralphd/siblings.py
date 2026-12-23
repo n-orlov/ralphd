@@ -1,4 +1,8 @@
-"""Sibling-container reaping, shared by `ralphctl` and the engine (v0.38 E).
+"""A run's container name and labels, and sibling-container reaping (v0.38 E),
+shared by `ralphctl` and the engine.
+
+Names and labels start with the installation's label prefix, `ralphd` by default
+(below, written with the default).
 
 A job that was granted the host docker socket starts SIBLING containers on the
 host daemon. Each carries `ralphd.run=<run>` and `ralphd.role=sibling`; the job
@@ -21,13 +25,16 @@ here talks to a daemon by itself.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-RUN_LABEL = "ralphd.run"
-ROLE_LABEL = "ralphd.role"
+DEFAULT_LABEL_PREFIX = "ralphd"
+#: 1 to 32 characters. No hyphen, so `<prefix>-<run-id>` reads only one way.
+_LABEL_PREFIX = re.compile(r"[a-z](?:[a-z0-9_.]{0,30}[a-z0-9])?")
+JOB_ROLE = "job"
 SIBLING_ROLE = "sibling"
 
 #: How long one docker call may take inside the engine before it counts as a
@@ -36,6 +43,43 @@ SIBLING_ROLE = "sibling"
 DOCKER_CALL_TIMEOUT_S = 30.0
 
 Runner = Callable[[list], Any]
+
+
+def valid_label_prefix(value: object) -> bool:
+    return isinstance(value, str) and _LABEL_PREFIX.fullmatch(value) is not None
+
+
+def job_label_prefix(environ=None) -> str:
+    """The prefix of the run this process is the engine of: the launcher sets
+    `RALPHD_RUN_LABEL_PREFIX` when it is not the default."""
+    env = os.environ if environ is None else environ
+    return env.get("RALPHD_RUN_LABEL_PREFIX") or DEFAULT_LABEL_PREFIX
+
+
+def label_key(name: str, prefix: str = DEFAULT_LABEL_PREFIX) -> str:
+    return f"{prefix}.{name}"
+
+
+def container_name(run_id: str, prefix: str = DEFAULT_LABEL_PREFIX) -> str:
+    """The docker name of a run's job container."""
+    return f"{prefix}-{run_id}"
+
+
+def run_labels(run_id: str, role: str,
+               prefix: str = DEFAULT_LABEL_PREFIX) -> dict[str, str]:
+    """The labels of a run's container with this role."""
+    return {label_key("run", prefix): run_id, label_key("role", prefix): role}
+
+
+def job_label_args(run_id: str, prefix: str = DEFAULT_LABEL_PREFIX) -> list[str]:
+    """The `--label` arguments of a run's job container. Under another prefix
+    the default run and role labels are set to the empty string, so those the
+    image may carry do not count the container as the default installation's."""
+    labels = run_labels(run_id, JOB_ROLE, prefix)
+    if prefix != DEFAULT_LABEL_PREFIX:
+        labels.update(dict.fromkeys(run_labels("", "", DEFAULT_LABEL_PREFIX), ""))
+    return [arg for key, value in labels.items()
+            for arg in ("--label", f"{key}={value}")]
 
 
 def docker_runner(docker: str | None = None,
@@ -66,23 +110,26 @@ def docker_runner(docker: str | None = None,
     return run
 
 
-def run_filter_args(run_id: str, *, sibling_only: bool) -> list[str]:
+def run_filter_args(run_id: str, *, sibling_only: bool,
+                    prefix: str = DEFAULT_LABEL_PREFIX) -> list[str]:
     """The `--filter` arguments selecting a run's containers."""
-    args = ["--filter", f"label={RUN_LABEL}={run_id}"]
-    if sibling_only:
-        args += ["--filter", f"label={ROLE_LABEL}={SIBLING_ROLE}"]
-    return args
+    args: list[str] = []
+    for key, value in run_labels(run_id, SIBLING_ROLE, prefix).items():
+        args += ["--filter", f"label={key}={value}"]
+    return args if sibling_only else args[:2]
 
 
 def list_containers(run_id: str, runner: Runner, *, sibling_only: bool,
-                    all_states: bool = True) -> list[str] | None:
+                    all_states: bool = True,
+                    prefix: str = DEFAULT_LABEL_PREFIX) -> list[str] | None:
     """Container ids labelled for this run; None when the listing failed.
 
     `all_states` includes stopped containers (`ps -a`); the live-sibling
     warning asks for running ones only.
     """
     res = runner(["ps", "-aq" if all_states else "-q",
-                  *run_filter_args(run_id, sibling_only=sibling_only)])
+                  *run_filter_args(run_id, sibling_only=sibling_only,
+                                   prefix=prefix)])
     if res.returncode != 0:
         return None
     return str(res.stdout).split()
@@ -105,7 +152,8 @@ class ReapResult:
 
 
 def reap_siblings(run_id: str, runner: Runner, *,
-                  sibling_only: bool = False) -> ReapResult:
+                  sibling_only: bool = False,
+                  prefix: str = DEFAULT_LABEL_PREFIX) -> ReapResult:
     """Best-effort removal of a run's containers; never raises.
 
     `sibling_only=False` (the host's `stop`/`rm`) filters on the run label
@@ -115,7 +163,8 @@ def reap_siblings(run_id: str, runner: Runner, *,
     result = ReapResult()
     try:
         res = runner(["ps", "-aq",
-                      *run_filter_args(run_id, sibling_only=sibling_only)])
+                      *run_filter_args(run_id, sibling_only=sibling_only,
+                                       prefix=prefix)])
     except Exception as exc:  # a fake or odd runner: still best effort
         result.listing_error = f"{type(exc).__name__}: {exc}"
         return result
@@ -137,12 +186,13 @@ def reap_siblings(run_id: str, runner: Runner, *,
     return result
 
 
-def live_container_count(run_id: str, runner: Runner) -> int | None:
+def live_container_count(run_id: str, runner: Runner,
+                         prefix: str = DEFAULT_LABEL_PREFIX) -> int | None:
     """How many RUNNING containers carry `ralphd.run=<run_id>` (any role);
     None when docker could not answer."""
     try:
         ids = list_containers(run_id, runner, sibling_only=False,
-                              all_states=False)
+                              all_states=False, prefix=prefix)
     except Exception:
         return None
     return None if ids is None else len(ids)

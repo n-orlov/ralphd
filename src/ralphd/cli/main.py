@@ -492,6 +492,17 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
     return res, port
 
 
+def _job_identity_args(run_id: str, docker_args: list[str],
+                       env_args: list[str]) -> None:
+    """The job container's labels, and the variables that tell it its own name
+    and, when it is not the default, its run's label prefix."""
+    prefix = label_prefix()
+    docker_args += siblings_mod.job_label_args(run_id, prefix)
+    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={job_container_name(run_id)}"]
+    if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
+        env_args += ["-e", f"RALPHD_RUN_LABEL_PREFIX={prefix}"]
+
+
 def _network_args(network: str | None, api_bind: str, port: int,
                   docker_args: list[str], env_args: list[str]) -> list[str]:
     """Docker networking wiring shared by start/resume.
@@ -721,19 +732,43 @@ def docker_sock() -> str:
     return os.environ.get("RALPHD_DOCKER_SOCK", "/var/run/docker.sock")
 
 
+def label_prefix() -> str:
+    """This installation's label prefix: `RALPHD_LABEL_PREFIX`, else
+    `label_prefix` in `<registry>/config.yaml`, else `ralphd`. A value that is
+    not a valid prefix, or a file that cannot be read, ends the command with
+    exit 2."""
+    setting = "RALPHD_LABEL_PREFIX"
+    value: object = os.environ.get(setting)
+    if value is None:
+        path = registry() / "config.yaml"
+        setting = f"label_prefix in {path}"
+        try:
+            cfg = _registry_config(registry())
+        except (OSError, UnicodeDecodeError) as exc:
+            die(2, f"cannot read {setting}: {exc}")
+        value = cfg.get("label_prefix") if isinstance(cfg, dict) else None
+        if value is None:
+            return siblings_mod.DEFAULT_LABEL_PREFIX
+    if not siblings_mod.valid_label_prefix(value):
+        die(2, f"invalid {setting}: {value!r} (1 to 32 characters: a lower-case "
+               "letter first, then lower-case letters, digits, '_' or '.', "
+               "ending in a letter or digit)")
+    return str(value)
+
+
 def job_container_name(run_id: str) -> str:
-    """The one place the job container's docker name is spelled.
+    """The job container's docker name under this installation's prefix.
 
     Also the value exported as RALPHD_SELF_CONTAINER_ID: the real 64-hex id
     is not known until `docker run` has already returned, and docker accepts
     a name anywhere an id is accepted, so the name we chose ourselves is the
     identifier we can hand to the agent *before* the container exists.
     """
-    return f"ralphd-{run_id}"
+    return siblings_mod.container_name(run_id, label_prefix())
 
 
 def _reap_siblings(run_id: str) -> None:
-    """Best-effort removal of containers labeled ralphd.run=<run_id>.
+    """Best-effort removal of containers labeled <prefix>.run=<run_id>.
 
     Deliberately filters on the run label ALONE -- ralphctl reaps the job
     container together with its siblings (both carry ralphd.run=<run_id>;
@@ -747,7 +782,7 @@ def _reap_siblings(run_id: str) -> None:
     reaps with `sibling_only=True` when its run ends). Never fails the caller.
     """
     siblings_mod.reap_siblings(run_id, lambda argv: sh([DOCKER, *argv]),
-                               sibling_only=False)
+                               sibling_only=False, prefix=label_prefix())
 
 
 def _resolve_pi_apikeys(models_json: Path) -> None:
@@ -3002,12 +3037,11 @@ def cmd_start(args):
     _print_rubric_status(prd, ws if ws is not None else
                           (next(iter(ws_named.values())) if ws_named else Path.cwd()))
 
-    # ralphd.run reaps the whole run; ralphd.role distinguishes THIS
+    # The run label reaps the whole run; the role label distinguishes THIS
     # container from siblings the job starts, so cleanup guidance handed to
     # the agent can exclude it (task 034, #7).
-    docker_args: list[str] = ["--label", f"ralphd.run={run_id}",
-                              "--label", "ralphd.role=job"]
-    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={job_container_name(run_id)}"]
+    docker_args: list[str] = []
+    _job_identity_args(run_id, docker_args, env_args)
     port_args = _network_args(args.network, args.api_bind, port,
                               docker_args, env_args)
     if args.allow_docker:
@@ -4252,9 +4286,8 @@ def _resume_container(args, launches) -> str:
     for entry in _read_extra_env_wiring(cdir):
         env_args += ["-e", entry]
 
-    docker_args = ["--label", f"ralphd.run={run_id}",
-                   "--label", "ralphd.role=job"]
-    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={name}"]
+    docker_args: list[str] = []
+    _job_identity_args(run_id, docker_args, env_args)
     # --network on resume overrides; otherwise reuse what start recorded so a
     # resumed job keeps the same connectivity its PRD was written against.
     network = args.network or prev_meta.get("network")
@@ -5499,11 +5532,11 @@ def cmd_status(args):
     # v0.38 E.2 (#319 item 3): a run that is not running should have no
     # containers left. Ask docker only then (a running run's own siblings are
     # expected), and say so on the status itself: the count of RUNNING
-    # `ralphd.run=<run>` containers, `null` while the run is still going or
+    # `<prefix>.run=<run>` containers, `null` while the run is still going or
     # docker could not answer.
     status["liveSiblings"] = (
         siblings_mod.live_container_count(
-            args.run_id, lambda argv: sh([DOCKER, *argv]))
+            args.run_id, lambda argv: sh([DOCKER, *argv]), label_prefix())
         if status.get("state") in _SIBLING_WARNING_STATES else None)
 
     # Duration fields (PRD steering 051): a single `durationSeconds` covers
@@ -5667,7 +5700,8 @@ def cmd_status(args):
     if status.get("liveSiblings"):
         lines.append(
             f"warning:   {status['liveSiblings']} container(s) labelled "
-            f"ralphd.run={args.run_id} still running although the run is "
+            f"{siblings_mod.label_key('run', label_prefix())}={args.run_id} "
+            "still running although the run is "
             f"{state_display}; `ralphctl stop {args.run_id}` removes them")
     # Task 010 (#79, PRD requirement O): the resolved hat -> model mapping
     # (`provisioningLines`, computed above from job.yaml through the ONE
@@ -7392,7 +7426,8 @@ def _cmd_llm_test(args):
         for harness, model in pairs:
             cmd = [DOCKER, "run", "--rm", "-i",
                    "--user", str(privsep.DEFAULT_AGENT_UID),
-                   "--label", f"ralphd.llm-test={args.name}",
+                   "--label",
+                   f"{siblings_mod.label_key('llm-test', label_prefix())}={args.name}",
                    *(["--network", network] if network else []),
                    *env_args, *mount_args,
                    image_ref, "--llm-ping", "--harness", harness]
@@ -11717,6 +11752,7 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    label_prefix()  # an invalid setting ends every command, before it does anything
     _start_callbacks_process(args)
     args.func(args)
 

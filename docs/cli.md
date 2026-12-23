@@ -52,6 +52,51 @@ Global exit codes: `0` success · `1` generic error · `2` usage error ·
 `3` run not found · `4` container/API unreachable · `5` operation invalid in
 current job state · `130` follow interrupted by Ctrl+C (see `logs -f` below).
 
+## Installations and the label prefix
+
+Two settings make an installation:
+
+| setting | environment | `<registry>/config.yaml` | default |
+|---|---|---|---|
+| state directory (the registry) | `RALPHD_REGISTRY` | none: this directory holds the file | `~/.ralphd` |
+| label prefix | `RALPHD_LABEL_PREFIX` | `label_prefix` | `ralphd` |
+
+The environment wins over the file. `label_prefix` is edited in `config.yaml`
+directly; `ralphctl config set` has no key for it. A prefix is 1 to 32
+characters: a lower-case letter first, then lower-case letters, digits, `_` or
+`.`, ending in a letter or digit. A hyphen is not allowed, so
+`<prefix>-<run-id>` reads only one way. An invalid value ends every command
+with exit `2`, naming the setting.
+
+The prefix names the job container `<prefix>-<run-id>` and its labels
+`<prefix>.run` and `<prefix>.role`, and it labels `llm test`'s container
+`<prefix>.llm-test`. Where this document writes `ralphd-<run-id>`, `ralphd.run`
+or `ralphd.role`, it writes the default. Under another prefix the job container
+also gets `RALPHD_RUN_LABEL_PREFIX`, which the engine's end-of-run reap reads,
+and empty `ralphd.run` and `ralphd.role` labels, so that labels its image may
+carry do not make it the default installation's. That variable is not the
+setting: a `ralphctl` running inside a job uses the default unless it is given
+its own.
+
+**One state directory is one installation.** Two installations on one host need
+different state directories **and** different prefixes, for example a
+standalone ralphd with nothing set and a second one for a worker:
+
+```bash
+ralphctl start --prd task.md --run-id nightly        # container ralphd-nightly
+
+export RALPHD_REGISTRY=~/.ralphd-worker RALPHD_LABEL_PREFIX=worker
+ralphctl start --prd task.md --run-id nightly        # container worker-nightly
+```
+
+A prefix belongs to one installation until the last container that carries it
+is gone, siblings included. That holds for a prefix it used earlier, too.
+
+**Images are shared** between installations: their tags are derived from their
+content, and `ralphctl` never removes them. A container inherits its image's
+labels, so an image that installations share must not carry the run or role
+label (`<prefix>.run`, `<prefix>.role`) of a prefix other than `ralphd`.
+
 ## Commands
 
 ### `ralphctl start`
@@ -3649,7 +3694,7 @@ pair the run would use, each through the runner an iteration uses, in a
 throwaway container from the run image, as the agent uid:
 
 ```
-docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
+docker run --rm -i --user 1000 --label <prefix>.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
 ```
 
 The command goes through the image's entrypoint, which forwards its arguments to the engine.
