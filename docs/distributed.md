@@ -598,14 +598,17 @@ driver stands at after one of its transitions; a copy of it is made by replaying
 transition (`reach`). The drain lifts every fault (what a fault kept is delivered), starts a process that
 is down, never an engine, and takes no operator command and no injection. It moves in this order, a move
 only when none before it is left: the frames that wait at the controller, each `hello`, the frames that
-wait at a worker, each link in send order; the controller's dispatch of queued jobs; a
-worker's look for a command's answer, when anything was written since its last; a worker's dial; a
-launcher's answer to a worker, or its look; an engine's step; the scan of a new link; and last the clocks,
-on to the next deadline that does anything. What a process does by itself on a frame, a reply or a timer
-is part of that move. Every node the controller does not refuse is let through. Each move is a transition,
+wait at a worker, each link in send order; the controller's sends (a welcome with the resends, commands
+and assignments that follow it at once, a retransmission, the dispatch of queued jobs); a worker's step on
+a command, which handles one that arrived or looks for the answer of one it carries out, when that is due
+or anything was written since its last look; a worker's other steps (an ingestion, the events a frame made
+room for, a retransmission) and its dial; a launcher's answer to a worker, or its look; an engine's step;
+the scan of a new link; and last the clocks, on to the next deadline that does anything. A delivered frame
+is judged, recorded and acknowledged with its delivery; what else follows from it, or from a deadline,
+waits for its place in the order. Every node the controller does not refuse is let through. Each move is a transition,
 and J1 to J8 are asked after it.
 
-A heartbeat is no transition, nor is a timer, a look or an answer that changes nothing, a reconnect
+A heartbeat is no transition, nor is a timer, a worker's step or an answer that changes nothing, a reconnect
 under the stop, or a reconnect of a refused installation whose run root holds what it did when it last
 said `hello`. A retry the protocol has enabled counts. An engine that holds ends its hold when the clocks
 reach the time its script gives. A state in which no such hold is left and a minute of the clocks does

@@ -8,18 +8,21 @@ only when nothing before it in the list is left to do:
 
 1. a frame is delivered: what waits at the controller, then each `hello`, then what waits at a worker,
    each link in send order;
-2. the controller sends the assignments of the jobs queued;
-3. a worker that waits for a command's answer looks for it, when anything was written since its last look;
-4. a worker without a link dials;
+2. the controller sends: a welcome, with the resends, the commands and the queued jobs' assignments that
+   follow it at once; a frame again; the assignments of the jobs queued;
+3. a worker takes a step on a command: it handles one that arrived, or looks for the answer of one it
+   carries out when that is due or anything was written since its last look;
+4. a worker takes another step: it looks at what its engines wrote, sends the events a frame made room
+   for, or sends a frame again; or one without a link dials;
 5. a launcher answers the request that has waited longest, or looks at its engines;
 6. an engine takes its next step;
 7. the scan of a link just dialled begins;
 8. the clocks go on to the next deadline that does anything.
 
-What a process does by itself on the frame, the reply or the timer it is given belongs to that move:
-the frames it sends, a command it begins, its ingestion of what an engine wrote. It ends where the
-process waits for another, for its turn or for the time. So a retransmission, a reconnect's backoff and
-the end of a hold an engine's script sets are deadlines of 8.
+A frame delivered is judged, recorded and acknowledged with that move; what else its reader does because
+of it is a move of 2, 3 or 4. So is what a process does at a deadline, but for a heartbeat, the end of a
+link that fell silent and the end of a hold an engine's script sets. A step a process is let take ends
+where the process waits for another, for its turn or for the time.
 
 Each node the controller does not refuse gets a link. What is no work is taken and not counted: a
 heartbeat, a timer, a worker's look or a launcher's answer that changes nothing, a reconnect the stop
@@ -219,8 +222,8 @@ class _Drain:
 
     async def _lift(self) -> None:
         """Take every fault away: what a fault kept is delivered, late where its link is gone, and what
-        is down is started again, an engine never. From here on a launcher's answers and a new link's
-        scan take their turn."""
+        is down is started again, an engine never. From here on what a process does by itself takes its
+        turn."""
         driver = self.driver
         driver._armed = None
         for node in driver.nodes.values():
@@ -250,14 +253,16 @@ class _Drain:
 
     def _move(self) -> tuple[str | None, bool]:
         """Make the first move there is, in the order of PRD F: its label, and whether it is a
-        transition whatever it changes. A heartbeat, a worker's look for a command's answer and a
-        launcher's answer to a worker that only asks are one only when they change something."""
+        transition whatever it changes. A heartbeat, a worker's step and a launcher's answer to a worker
+        that only asks are one only when they change something."""
         for move in (
             lambda: self._deliver("controller", hellos=False),
             lambda: self._deliver("controller", hellos=True),
             lambda: self._deliver("worker"),
+            self._send,
             self._dispatch,
             self._command,
+            self._step,
             self._reconnect,
             self._answer,
             self._look,
@@ -266,7 +271,8 @@ class _Drain:
         ):
             label = move()
             if label is not None:
-                return label, move not in (self._command, self._answer) and not label.startswith("deliver heartbeat ")
+                unsure = move in (self._send, self._command, self._step, self._answer)
+                return label, not unsure and not label.startswith("deliver heartbeat ")
         return None, False
 
     def _deliver(self, side: str, *, hellos: bool | None = None) -> str | None:
@@ -283,24 +289,30 @@ class _Drain:
                 return f"deliver {kind} to the {side} of {wire.node}'s link"
         return None
 
+    def _send(self) -> str | None:
+        sent = self.driver.turn("send")
+        return None if sent is None else f"the controller sends {sent[0]} {sent[1]}"
+
     def _dispatch(self) -> str | None:
-        """The controller sends what it has not: the assignments of the jobs queued."""
+        """The controller sends the assignments of the jobs queued."""
         driver = self.driver
         controller = driver.control.controller
         eligible = {(name, link.link) for name, link in controller.links.items() if link.eligible}
         stands = (driver.observer.admission()["generation"], eligible)
         if stands == self._dispatched:
             return None
-        written = len(driver.tap.records)
-        driver.parts.assignments.dispatch(controller, driver.control.ledger)
-        if len(driver.tap.records) != written:
+        if driver.dispatch():
             return "the controller dispatches"
         self._dispatched = stands
         return None
 
     def _command(self) -> str | None:
         name = self.driver.command_turn()
-        return None if name is None else f"{name} looks for a command's answer"
+        return None if name is None else f"{name} takes a step on a command"
+
+    def _step(self) -> str | None:
+        worked = self.driver.turn("work")
+        return None if worked is None else " ".join(worked)
 
     def _reconnect(self) -> str | None:
         """Let one worker dial, but not under the stop, and not an installation whose last `hello` was
@@ -313,12 +325,12 @@ class _Drain:
         for name in waiting:
             node = driver.nodes[name]
             if name not in turned_away or node.said != driver.root_of(name):
-                node.gate.set()
+                driver.let_dial(name)
                 return f"{name} dials"
         return None
 
     def _answer(self) -> str | None:
-        answered = self.driver.launcher_turn()
+        answered = self.driver.turn("launcher")
         return None if answered is None else "the launcher of {} answers a {}".format(*answered)
 
     def _look(self) -> str | None:

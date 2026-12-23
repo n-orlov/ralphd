@@ -34,7 +34,7 @@ import sqlite3
 import subprocess
 import uuid
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,6 +77,10 @@ TURNS = 10_000
 
 ACKS = ("link_ack", "event_ack", "evidence_ack")
 DATA = ("assignment", "resend", "command", "lookup", "accepted", "live", "events", "finished", "result", "evidence")
+
+# whose turns there are to wait for: the controller's sends, a worker's steps on a command, its other
+# steps, a launcher's answers
+STAGES = ("send", "command", "work", "launcher")
 
 _CLOSED = None  # a queue item: the connection is gone, or its peer sends nothing more
 
@@ -157,10 +161,11 @@ class Driver:
         self.observer: Any = None
         self.standing: Standing | None = None  # J7, asked after each commit too
         self._found: list[str] = []  # what it found between two looks
-        # True: a worker's request to its launcher and the scan of a new link wait for their turn, which
-        # the drain gives them (`launcher_turn`, `scan_turn`)
+        # True: what a process would do next by itself waits for its turn, which the drain gives it
+        # (`turn`, `command_turn`, `scan_turn`)
         self.paced = False
-        self._turns: deque[tuple[str, str, asyncio.Future[None]]] = deque()  # (node, verb, the turn)
+        self.turns: dict[str, deque[_Turn]] = {stage: deque() for stage in STAGES}
+        self._failed: list[Exception] = []  # what failed in a worker's step taken at its turn
 
     # ---- the composition -------------------------------------------------------------------------
 
@@ -176,6 +181,12 @@ class Driver:
         self.patch(self.parts.worker_start, "Launches", self._launches)
         self._real_commands = self.parts.worker_start.Commands
         self.patch(self.parts.worker_start, "Commands", self._command_work)
+        self._real_ingestor = self.parts.worker_start.Ingestor
+        self.patch(self.parts.worker_start, "Ingestor", self._ingestion)
+        self._real_session = self.parts.worker_start.Session
+        self.patch(self.parts.worker_start, "Session", self._session)
+        delivery = self.parts.links.delivery
+        self.patch(delivery, "retransmit", self._retransmitting(delivery.retransmit))
 
         lock = self.parts.controller_start.take_lock(self.catalogue)
         try:
@@ -370,6 +381,8 @@ class Driver:
 
     def _crashed(self) -> None:
         """A process or a link handler that ended by an error of its own fails the schedule."""
+        for error in self._failed:
+            raise AssertionError(f"a process failed by itself: {error!r}") from error
         ran = [node.task for node in self.nodes.values() if node.task is not None]
         if self.control is not None:
             ran += self.control.tasks + self.asked
@@ -404,31 +417,44 @@ class Driver:
             self.tap.delivered(actor, message, injected=message in wire.forged)
             end.inbox.put_nowait(message)
 
-    async def _turn(self, node: str, verb: str) -> None:
-        """Wait for the launcher's turn to answer a request of `node`'s worker."""
+    async def _turn(self, stage: str, node: str, what: str) -> None:
+        """Wait for the turn of `stage`, one of `STAGES`, to do `what`."""
         if self.paced:
-            turn = asyncio.get_running_loop().create_future()
-            self._turns.append((node, verb, turn))
-            await turn
+            turn = _Turn(node, what)
+            self.turns[stage].append(turn)
+            await turn.come
 
-    def launcher_turn(self) -> tuple[str, str] | None:
-        """Let the launcher asked first answer; its node and the request's verb."""
-        while self._turns:
-            node, verb, turn = self._turns.popleft()
-            if not turn.done():  # else who asked is gone
-                turn.set_result(None)
-                return node, verb
+    def turn(self, stage: str) -> tuple[str, str] | None:
+        """Let what has waited longest for a turn of `stage` go on; its node and what it does."""
+        while self.turns[stage]:
+            turn = self.turns[stage].popleft()
+            if turn.waits:
+                turn.come.set_result(None)
+                return turn.node, turn.what
         return None
 
     def command_turn(self) -> str | None:
-        """Let a worker that waits for a command's answer look for it now, when anything was written
-        since it last did; its node."""
+        """Let a worker take one step on a command: handle one that arrived, or look for the answer of
+        one it carries out, when its next look is due or anything was written since its last; its node."""
+        if (taken := self.turn("command")) is not None:
+            return taken[0]
         for node in self.nodes.values():
             for look in node.looks:
-                if look.written != self.tap.written and not look.woken.done():
+                if (look.due or look.written != self.tap.written) and not look.woken.done():
                     look.woken.set_result(None)
                     return node.name
         return None
+
+    def dispatch(self) -> bool:
+        """The controller dispatches what is queued, as it does after a submission or a welcome; whether
+        there was anything."""
+        written = len(self.tap.records)
+        self.parts.assignments.dispatch(self.control.controller, self.control.ledger)
+        return len(self.tap.records) != written
+
+    def let_dial(self, name: str) -> None:
+        """Let the node's worker dial."""
+        self.nodes[name].gate.set()
 
     def scan_turn(self) -> str | None:
         """Let the scan of one new link begin; its node."""
@@ -441,7 +467,10 @@ class Driver:
     def unpaced(self) -> None:
         """Nothing waits for a turn any more."""
         self.paced = False
-        while self.launcher_turn() is not None or self.scan_turn() is not None:
+        for stage in STAGES:
+            while self.turn(stage) is not None:
+                pass
+        while self.command_turn() is not None or self.scan_turn() is not None:
             pass
 
     def _step_an_engine(self) -> bool:
@@ -698,15 +727,90 @@ class Driver:
         self._start_worker(node)
 
     def _launches(self, **options: Any) -> Any:
-        node = next(one for one in self.nodes.values() if str(one.state) == options["store"].state_dir)
+        node = self._node_of(options["store"])
         node.wake_ingestor = options.get("taken")
         return self.tap.launches(f"worker:{node.name}", self.parts.launches(**options))
 
     def _command_work(self, **options: Any) -> Any:
-        """A worker's command work, on a clock whose sleeps `command_turn` ends early."""
-        node = next(one for one in self.nodes.values() if str(one.state) == options["store"].state_dir)
+        """A worker's command work, on a clock whose sleeps `command_turn` ends early. A command that
+        arrived is handled at its turn."""
+        node = self._node_of(options["store"])
         node.looks = []
-        return self._real_commands(**{**options, "clock": _Looking(self, node, options["clock"])})
+        commands = self._real_commands(**{**options, "clock": _Looking(self, node, options["clock"])})
+        received = commands._received
+
+        async def at_its_turn(*frame: Any) -> Any:
+            await self._turn("command", node.name, "handles a command")
+            return await received(*frame)
+
+        commands._received = at_its_turn
+        return commands
+
+    def _ingestion(self, **options: Any) -> Any:
+        """A worker's ingestion, each look of which waits for its turn."""
+        node = self._node_of(options["store"])
+        ingestor = self._real_ingestor(**options)
+        ingest = ingestor.ingest
+
+        async def at_its_turn() -> bool:
+            if self.paced:
+                await self._turn("work", node.name, "ingests")
+                ingestor._wake.clear()  # this look comes after every wake so far
+            return await ingest()
+
+        ingestor.ingest = at_its_turn
+        return ingestor
+
+    def _session(self, **options: Any) -> Any:
+        """A link's session. What it says of its own on a frame (the events the frame made room for, a
+        frame asked for again) and what it repeats at an interval waits for the worker's turn; the
+        acknowledgement of a frame does not."""
+        node = self._node_of(options["store"])
+        session = self._real_session(**options)
+        handle, publish, repeat = session.handle, session.publish, session._repeat
+        handling: asyncio.Task[Any] | None = None
+        publishing = False
+
+        async def later(what: str, step: Callable[[], Awaitable[None]]) -> None:
+            nonlocal publishing
+            await self._turn("work", node.name, what)
+            if step is publish:
+                publishing = False
+            try:
+                await step()
+            except (*transport.LINK_ERRORS, transport.TransportRefusal):
+                pass  # the link is over, as whoever serves it finds
+            except Exception as exc:
+                self._failed.append(exc)
+
+        async def handled(message: str) -> None:
+            nonlocal handling
+            if self.paced and of_type("nack")(message):
+                session._spawn(later("sends again", lambda: handle(message)))
+                return
+            handling = asyncio.current_task()
+            try:
+                await handle(message)
+            finally:
+                handling = None
+
+        async def published() -> None:
+            nonlocal publishing
+            if not self.paced or asyncio.current_task() is not handling:
+                await publish()
+            elif not publishing:
+                publishing = True
+                session._spawn(later("publishes", publish))
+
+        async def repeated() -> None:
+            await self._turn("work", node.name, "repeats")
+            await repeat()
+
+        session.handle, session.publish, session._repeat = handled, published, repeated
+        return session
+
+    def _node_of(self, store: Any) -> _Node:
+        return next(one for one in self.nodes.values() if str(one.state) == store.state_dir)
 
     def _client(self, *, socket_path: str, run_root: str, identity: str) -> _Client:
         return _Client(self, self.nodes[os.fspath(socket_path)], identity)
@@ -731,8 +835,8 @@ class Driver:
         self.wires.append(wire)
         control = self.control
         serving = self.parts.links.serve_link(
-            control.controller, control.ledger, DEADLINE, self.tap.connection(wire.ends["controller"]),
-            interval=HEARTBEAT,
+            control.controller, control.ledger, DEADLINE,
+            _Welcoming(self, node.name, self.tap.connection(wire.ends["controller"])), interval=HEARTBEAT,
         )
         control.tasks.append(asyncio.ensure_future(serving))
         if self.paced:
@@ -742,6 +846,22 @@ class Driver:
             finally:
                 node.scan = None
         return wire.ends["worker"]
+
+    def _retransmitting(self, retransmit: Callable[..., bool]) -> Callable[..., bool]:
+        """The controller's retransmissions, for a nack or at an interval: sends, each at its turn."""
+
+        def sending(controller: Any, ledger: Any, node: str, link: Any, numbers: Iterable[int]) -> bool:
+            if not self.paced:
+                return retransmit(controller, ledger, node, link, numbers)
+
+            async def later() -> None:
+                await self._turn("send", node, "a retransmission")
+                retransmit(controller, ledger, node, link, numbers)
+
+            self.control.tasks.append(asyncio.ensure_future(later()))
+            return True
+
+        return sending
 
     def root_of(self, name: str) -> tuple[Any, ...]:
         """What a node's run root holds and which of its locks are held: what a `hello`'s entries are
@@ -951,15 +1071,10 @@ class Driver:
         return reply["ok"]
 
     async def _step_dispatch(self) -> bool:
-        """The controller dispatches what is queued, as it does after a submission or a welcome."""
-        control = self.control
-        written = len(self.tap.records)
         try:
-            self.parts.assignments.dispatch(control.controller, control.ledger)
+            return self.dispatch()
         except ProcessDied:
             return True
-        await self._quiet()
-        return len(self.tap.records) != written
 
     async def _step_resume(self, run: str) -> bool:
         reply = await self._ask("resume", run=run)
@@ -1120,24 +1235,60 @@ class _Barrier:
             raise ProcessDied(f"the launcher of {self.node.name} at {name}")
 
 
+class _Turn:
+    """What a process waits to do."""
+
+    def __init__(self, node: str, what: str) -> None:
+        self.node, self.what = node, what
+        self.come: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    @property
+    def waits(self) -> bool:
+        return not self.come.done()  # else its process is gone
+
+
+class _Welcoming:
+    """The controller's end of a link, over which a welcome waits for the controller's turn to send, and
+    with it all the controller sends after it: resends, commands and the assignments of queued jobs."""
+
+    def __init__(self, driver: Driver, node: str, inner: Any) -> None:
+        self._driver, self._node, self._inner = driver, node, inner
+
+    async def send(self, message: str, *args: Any, **options: Any) -> None:
+        if of_type("welcome")(message):
+            await self._driver._turn("send", self._node, "a welcome")
+        await self._inner.send(message, *args, **options)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class _Look:
     """One wait of a worker for a command's answer: what ends it, and what was written as it began."""
 
     def __init__(self, written: int) -> None:
         self.written = written
+        self.due = False  # its time came, and it waits for `Driver.command_turn`
         self.woken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
 
 class _Looking:
     """The clock a worker's command work sleeps on between two looks for an answer. A sleep ends at its
-    time, or at `Driver.command_turn`."""
+    time or before it, at `Driver.command_turn`; a paced one only there."""
 
     def __init__(self, driver: Driver, node: _Node, inner: FakeClock) -> None:
         self.driver, self.node, self.inner = driver, node, inner
 
     async def sleep(self, delay: float) -> None:
         look = _Look(self.driver.tap.written)
-        timer = self.inner.call_later(delay, lambda: look.woken.done() or look.woken.set_result(None))
+
+        def ring() -> None:
+            if self.driver.paced:
+                look.due = True
+            elif not look.woken.done():
+                look.woken.set_result(None)
+
+        timer = self.inner.call_later(delay, ring)
         self.node.looks.append(look)
         try:
             await look.woken
@@ -1168,7 +1319,7 @@ class _Client:
     async def _request(self, message: Any) -> Any:
         await asyncio.sleep(0)
         driver, node = self.driver, self.node
-        await driver._turn(node.name, message["verb"])
+        await driver._turn("launcher", node.name, message["verb"])
         worker = ("worker", node.name)
         if message["verb"] == "start":
             driver._reach_worker(node, "before_start")

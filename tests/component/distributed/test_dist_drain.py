@@ -18,7 +18,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import manifest, seam
 from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.dist.worker import records as worker_records
 from ralphd.dist.worker import start as worker_start
@@ -86,12 +86,25 @@ async def driver(tmp_path, monkeypatch):
         await one.close()
 
 
-# PRD F's order. What a process does on a frame, a timer or a reply it does at once, with that move
+# PRD F's order. A frame is judged, recorded and acknowledged as it is delivered; what else follows from
+# it, or from a deadline, is a move of its own kind
 ORDER = (
-    "a frame to the controller", "a hello", "a frame to a worker", "a job to dispatch",
-    "a look for a command's answer", "a dial",
+    "a frame to the controller", "a hello", "a frame to a worker", "a send of the controller",
+    "a step on a command", "another step of a worker",
     "a request to a launcher", "a launcher's look", "an engine", "a scan", "the clocks",
 )
+DELIVERIES = ORDER[:3]
+# what a process sends of its own, or for a frame but not to acknowledge it
+SENT_AT_A_TURN = {
+    "controller": {"welcome", "assignment", "resend", "command", "lookup"},
+    "worker": {"events", "live", "finished", "result"},
+}
+
+
+KIND_OF = {
+    "send": "a send of the controller", "command": "a step on a command", "work": "another step of a worker",
+    "launcher": "a request to a launcher",
+}
 
 
 def waiting(one: Driver) -> set[str]:
@@ -111,16 +124,17 @@ def waiting(one: Driver) -> set[str]:
             and (job["node"] in eligible if job["node"] else eligible)
             for job in catalogue.jobs.values()
         ):
-            found.add("a job to dispatch")
+            found.add("a send of the controller")
         if any(
             node.dialling and not node.gate.is_set() and name not in refused_nodes(one)
             for name, node in one.nodes.items()
         ):
-            found.add("a dial")
-    if any(look.written != one.tap.written for node in one.nodes.values() for look in node.looks):
-        found.add("a look for a command's answer")
-    if any(not turn.done() for _, _, turn in one._turns):
-        found.add("a request to a launcher")
+            found.add("another step of a worker")
+    if any(look.due or look.written != one.tap.written for node in one.nodes.values() for look in node.looks):
+        found.add("a step on a command")
+    for stage, kind in KIND_OF.items():
+        if any(turn.waits for turn in one.turns[stage]):
+            found.add(kind)
     if any(
         engine.alive and not (engine.started and (engine.engine.held or engine.engine.at_barrier))
         for engine in one.engines
@@ -139,9 +153,11 @@ def head_of(wire, side: str) -> str:
 
 
 def in_order(one: Driver) -> list[str]:
-    """Fail a drain of `one` at a move made while one that comes before it waits. The moves made,
-    except the dispatches and the dials."""
+    """Fail a drain of `one` at a move made while one that comes before it waits, and at a command
+    admitted and a frame sent, or sent again, that is no acknowledgement, as another is delivered. The moves
+    made."""
     made: list[str] = []
+    standing: list[str | None] = [None]  # the kind of the latest move, whatever it did
 
     def ordered(name: str, kind) -> None:
         real = getattr(one, name)
@@ -149,23 +165,42 @@ def in_order(one: Driver) -> list[str]:
         def move(*args):
             if not one.paced:
                 return real(*args)
-            before, one_of = waiting(one), kind(*args)
+            before, one_of, was = waiting(one), kind(*args), standing[0]
+            standing[0] = one_of
             done = real(*args)
-            if done or name in ("_hand", "_advance_clocks"):  # the others say whether they moved
+            if done or name in ("_hand", "let_dial", "_advance_clocks"):  # the others say whether they moved
                 early = [other for other in ORDER[: ORDER.index(one_of)] if other in before]
                 assert not early, f"{one_of} is moved while there is {', '.join(early)}, after {made[-5:]}"
                 made.append(one_of)
+            else:
+                standing[0] = was
             return done
 
         setattr(one, name, move)
 
     ordered("_hand", head_of)
-    ordered("command_turn", lambda: "a look for a command's answer")
-    ordered("launcher_turn", lambda: "a request to a launcher")
+    ordered("turn", KIND_OF.__getitem__)
+    ordered("dispatch", lambda: "a send of the controller")
+    ordered("command_turn", lambda: "a step on a command")
+    ordered("let_dial", lambda name: "another step of a worker")
     ordered("_poll_launchers", lambda: "a launcher's look")
     ordered("_step_an_engine", lambda: "an engine")
     ordered("scan_turn", lambda: "a scan")
     ordered("_advance_clocks", lambda deadline: "the clocks")
+    write = one.tap.write
+
+    def written(event: str, actor: str, **fields) -> None:
+        write(event, actor, **fields)
+        if one.paced and standing[0] in DELIVERIES:
+            own = event == "send" and (
+                fields["type"] in SENT_AT_A_TURN[actor.partition(":")[0]]
+                or fields["frame"].get("kind") == manifest.HISTORY_KIND
+            )
+            assert not own and event not in ("retransmission", "admission"), (
+                f"{event} of {actor}, {fields.get('type')}, as {standing[0]} is delivered"
+            )
+
+    one.tap.write = written
     return made
 
 
@@ -217,7 +252,7 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
         async def drained(one: Driver, state: int = state) -> bool:
             await reach(one, steps, state)
             waits = waiting(one)
-            assert "a job to dispatch" in waits
+            assert "a send of the controller" in waits
             in_order(one)
             moves = await drain(one)
             assert outcomes(one) == {("run-1", 1): "succeeded", ("run-2", 1): "succeeded"}
@@ -227,6 +262,100 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
 
         both += await copies.of(drained)
     assert both
+
+
+async def test_the_admission_of_a_hello_sends_nothing_before_the_frames_that_wait_are_delivered(driver) -> None:
+    """node-b's `hello` waits at the controller and a note at node-a's worker. What the admission has to
+    send, the welcome, the launch resend of run-3 and the first assignment of run-2, goes after the note."""
+    await driver.run([
+        SUBMIT,
+        step("stall", "node-b", "controller"),
+        step("submit", "run-3", "node-b", False),
+        step("cut", "node-b"),
+        step("submit", "run-2", "node-a", True),
+        step("stall", "node-a", "controller"),
+        step("note", "run-1"),
+        step("restore", "node-b"),
+        step("stall", "node-b", "worker"),
+        step("reconnect", ("node-b",)),
+    ])
+    first = len(driver.tap.records)
+    in_order(driver)
+    moves = await drain(driver)
+    fresh = [
+        (record["event"], record["actor"], record["type"]) for record in driver.tap.since(first)
+        if record["event"] in ("send", "delivery") and record["type"] != "heartbeat"
+    ]
+    assert fresh[:5] == [
+        ("delivery", "controller", "hello"), ("delivery", "worker:node-a", "command"),
+        ("send", "controller", "welcome"), ("send", "controller", "resend"), ("send", "controller", "assignment"),
+    ], moves
+    assert outcomes(driver) == {(run, 1): "succeeded" for run in ("run-1", "run-2", "run-3")}
+
+
+BUFFERED = [step("submit", "run-2", "node-a", True), FINISH]
+LOST = [step("truncate_source", "run-1"), step("advance", 2)]
+
+
+@pytest.mark.parametrize(
+    ("unlinked", "said", "goes", "behind"),
+    [(BUFFERED, "events", True, "assignment"), (LOST, "evidence", False, "evidence_ack")],
+    ids=["buffered_events", "a_logged_report"],
+)
+async def test_a_worker_sends_what_a_welcome_lets_it_after_the_frames_behind_the_welcome(
+    driver, unlinked, said, goes, behind
+) -> None:
+    """What the worker recorded while it had no link goes once the frame behind the welcome is there: a
+    report the `hello` carried is acknowledged by that frame, and does not go again."""
+    await driver.run([SUBMIT, step("cut", "node-a"), *unlinked])
+    first = len(driver.tap.records)
+    in_order(driver)
+    moves = await drain(driver)
+    fresh = [
+        (record["event"], record["actor"], record["type"]) for record in driver.tap.since(first)
+        if record["event"] in ("send", "delivery")
+    ]
+    assert ("delivery", "worker:node-a", behind) in fresh, moves
+    arrived = fresh.index(("delivery", "worker:node-a", behind))
+    assert ("send", "worker:node-a", said) not in fresh[:arrived], moves
+    assert (("send", "worker:node-a", said) in fresh[arrived:]) is goes, moves
+
+
+COMMAND_LOST = [
+    step("drop_frame", "node-a"), step("note", "run-1"), step("stall", "node-a", "worker"), step("note", "run-1"),
+]
+EVENTS_LOST = [step("stall", "node-a", "controller"), step("drop_frame", "node-a"), FINISH]
+
+
+@pytest.mark.parametrize(
+    ("lost", "sender", "again"),
+    [(COMMAND_LOST, "controller", "command"), (EVENTS_LOST, "worker:node-a", "events")],
+    ids=["the_controllers", "a_workers"],
+)
+async def test_a_frame_asked_for_again_is_sent_after_the_frames_that_wait(driver, lost, sender, again) -> None:
+    """A nack and, over the other node's link, a note wait: the note is delivered before the nack is met."""
+    await driver.run([
+        SUBMIT,
+        step("submit", "run-2", "node-b", False),
+        step("stall", "node-b", "controller"),
+        step("note", "run-2"),
+        *lost,
+    ])
+    first = len(driver.tap.records)
+    in_order(driver)
+    moves = await drain(driver)
+    fresh = [
+        (record["event"], record["actor"], record["type"]) for record in driver.tap.since(first)
+        if record["event"] in ("retransmission", "delivery") and record["type"] != "heartbeat"
+    ]
+    assert ("delivery", sender, "nack") in fresh, moves
+    waited = [
+        fresh.index(one)
+        for one in (
+            ("delivery", sender, "nack"), ("delivery", "worker:node-b", "command"), ("retransmission", sender, again),
+        )
+    ]
+    assert waited == sorted(waited), fresh
 
 
 async def test_each_kind_of_move_waits_for_those_before_it(driver) -> None:
@@ -243,11 +372,8 @@ async def test_each_kind_of_move_waits_for_those_before_it(driver) -> None:
     ])
     made = in_order(driver)
     moves = await drain(driver)
-    # a dispatch and a dial are told by their labels. The engine is gone before the note arrives, so none
-    # looks for its answer; the worker asks after each exit, so none is left to a launcher's own look
-    assert set(ORDER) - set(made) == {
-        "a job to dispatch", "a look for a command's answer", "a dial", "a launcher's look",
-    }
+    # the engine is gone before the note arrives, and the worker asks after each exit
+    assert set(ORDER) - set(made) == {"a launcher's look"}
     first = [
         next(number for number, move in enumerate(moves) if move.startswith(start) and move.endswith(end))
         for start, end in (
@@ -297,7 +423,7 @@ async def test_a_commands_answer_is_reported_before_its_engine_goes_on(driver) -
     answered = next(number for number, move in enumerate(moves) if move.startswith("deliver result to the controller"))
     # its one step so far took the note; the other two events and its exit come after
     assert moves[:answered].count("an engine steps") == 1, moves
-    assert moves[answered:].count("an engine steps") == 3 and "a look for a command's answer" in made
+    assert moves[answered:].count("an engine steps") == 3 and "a step on a command" in made
 
 
 # ---- what settles -------------------------------------------------------------------------------------
