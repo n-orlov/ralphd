@@ -160,9 +160,10 @@ def test_stop_force_records_the_marker_and_blocks_auto_resume(ctl):
     _start(ctl, "tst-stopped")
     _write_status(ctl, "tst-stopped", "running")
 
-    res = ctl.run("stop", "tst-stopped", "--force")
+    res = ctl.run("stop", "tst-stopped", "--force",
+                  env={"STUB_DOCKER_CONTAINERS": "ralphd-tst-stopped"})
     assert res.returncode == 0, res.stderr
-    assert ["rm", "-f", "ralphd-tst-stopped"] in ctl.recorded()
+    assert ["rm", "-f", "f" * 64] in ctl.recorded()
 
     term = read_operator_termination(ctl.registry / "runs" / "tst-stopped")
     assert term is not None and term["action"] == "stop"

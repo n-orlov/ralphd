@@ -24,7 +24,7 @@ from pathlib import Path
 
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
-from tests.docker_boundary import FakeDocker, InProcessCtl, fake_docker_installed
+from tests.docker_boundary import FakeDocker, InProcessCtl, add_job_container, fake_docker_installed
 from tests.event_wait import scaled
 
 
@@ -89,7 +89,7 @@ class Hub:
 
     def seed(self, run_id: str, **kw) -> Path:
         if self._container:
-            self.fake.records.add(f"ralphd-{run_id}")
+            add_job_container(self.fake, self.registry, run_id)
         return seed_run(self.registry, run_id, **kw)
 
     def delete(self, run_id: str) -> tuple[int, dict]:

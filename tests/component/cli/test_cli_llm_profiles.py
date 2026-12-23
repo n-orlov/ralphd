@@ -25,7 +25,7 @@ import yaml
 from tests.conftest import call_ralphctl_in_process
 
 REPO = Path(__file__).parent.parent.parent.parent
-STUB_DOCKER = REPO / "tests" / "stub-docker" / "docker"
+STUB_DOCKER = REPO / "tests" / "stub-docker-daemon" / "docker"
 
 sys.path.insert(0, str(REPO / "src"))
 from ralphd.cli import llm_profiles

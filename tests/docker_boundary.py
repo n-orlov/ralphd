@@ -38,6 +38,22 @@ from pathlib import Path
 DOCKER_NAME = "docker"
 
 
+def job_container_id(name: str) -> str:
+    """The id `add_job_container` gives the container of this name."""
+    return hashlib.sha256(f"job container {name}".encode()).hexdigest()
+
+
+def add_job_container(fake: "FakeDocker", registry: Path, run_id: str, *, state: str = "exited",
+                      prefix: str = "ralphd") -> "FakeContainer":
+    """The job container that `start` of this registry left for `run_id`: its name, its labels and
+    its /run/ralphd bind, which are what the owner check reads."""
+    name = f"{prefix}-{run_id}"
+    return fake.add_container(
+        name, state=state, cid=job_container_id(name),
+        labels={f"{prefix}.run": run_id, f"{prefix}.role": "job"},
+        binds=[f"{registry}/runs/{run_id}:/run/ralphd"])
+
+
 class DockerLaunched(AssertionError):
     """A test below e2e tried to start the docker client itself."""
 
@@ -172,7 +188,9 @@ class FakeDocker:
         self.logs_err = ""                    # ... and on stderr
         self.ps_error: str | None = None      # `docker ps` exits 1 with this stderr
         self.inspect_error: str | bytes | None = None  # a daemon that refuses every inspect with this stderr
-        self.running_reply: str | bytes | None = None  # what `inspect --format {{.State.Running}}` prints for a known container, whatever its state
+        # what `inspect` of a known container prints instead, whatever its state: the
+        # `{{.State.Running}}` form and the whole description alike
+        self.running_reply: str | bytes | None = None
         self.rm_error: str | None = None      # `docker rm` exits 1 with this stderr (the container stays)
 
     def add_container(self, name: str, *, state: str = "running",
@@ -359,7 +377,9 @@ class FakeDocker:
                 errors.append(f"Error response from daemon: No such object: {ref}")
             else:
                 found.append(c)
-        if fmt is None:
+        if fmt is None and found and self.running_reply is not None:
+            out = self.running_reply
+        elif fmt is None:
             out = json.dumps([self.inspection(c) for c in found], indent=4) + "\n"
         else:
             answers = [self._render(fmt, c) for c in found]

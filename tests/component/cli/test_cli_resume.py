@@ -114,7 +114,7 @@ def test_resume_removes_stopped_container_and_reuses_mounts(ctl, tmp_path):
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
     # the stale (stopped) container is removed before the new one starts
-    rm_idx = rec.index(["rm", "-f", "ralphd-tst-dead"])
+    rm_idx = rec.index(["rm", "-f", "f" * 64])
     run_idx = next(i for i, a in enumerate(rec) if a[:2] == ["run", "-d"])
     assert rm_idx < run_idx
 

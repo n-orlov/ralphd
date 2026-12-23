@@ -88,10 +88,13 @@ launches under the recorded prefix, whatever the setting is by then. Beside it,
 `docker-reap.json` holds the run's [`docker_reap`](#docker-reap) setting. A run
 started by an older version has neither file and is read as `ralphd` while the
 installation's prefix is `ralphd`; its `resume` then writes both. A run with a
-`docker-reap.json` and no `namespace.json` has lost its prefix, and one whose
-`namespace.json` cannot be read or holds an invalid prefix does not say it:
-`resume` of such a run, or of an older run under another prefix, exits `5`
-before it changes anything, naming the record to write and its content.
+`docker-reap.json` and no `namespace.json` has lost its prefix. For such a run,
+and for an older run under another prefix, `stop`, `rm`, `resume` and the hub's
+delete go ahead only if the container `ralphd-<run-id>` exists and passes the
+[owner check](#owner-check), and then write the record. Otherwise they exit `5`
+before they change anything, also when the container is gone, and name the
+record to write and its content. A `namespace.json` that cannot be read or
+holds an invalid prefix refuses the same way under any setting.
 
 <a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
 `all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in
@@ -121,6 +124,40 @@ is gone, siblings included. That holds for a prefix it used earlier, too.
 content, and `ralphctl` never removes them. A container inherits its image's
 labels, so an image that installations share must not carry the run or role
 label (`<prefix>.run`, `<prefix>.role`) of a prefix other than `ralphd`.
+
+<a id="owner-check"></a>**The owner check.** No command acts on a job container
+that is provably another installation's. Before `stop`, `stop --force`, `rm`,
+`rm --force`, `resume` (automatic resume included) or the hub's delete stops,
+removes or replaces one, it inspects the container under the run's name once,
+before any call to the engine or any write, and then acts on the id it
+inspected. The container passes if its label `<prefix>.run` holds the run's id
+**and** either its id is the one recorded in `namespace.json`, or the source of
+its bind at `/run/ralphd` is this registry's directory for the run (the same
+string or the same directory, so a symlinked registry passes). Otherwise the
+command exits `5` (`409` from the hub) with a message naming the container and
+changes nothing. No container means there is nothing to check; if docker cannot
+answer, nothing is removed. `repair` removes no container, and refuses (exit
+`5`) a run whose container name another installation holds.
+
+What this changes for a user who sets nothing:
+
+- After a state directory was moved to another path, containers from before
+  0.44.0 no longer pass; the message says how to remove one by hand
+  (`docker rm -f <id>`). A run with a recorded container id still passes.
+- `stop` with an id the registry does not hold and no container exits `3`
+  ("run not found") and no longer reaps by label.
+- `stop` and `resume` no longer go on when docker cannot answer the
+  inspection.
+- A run of this version whose `namespace.json` was lost is refused as above
+  unless its own container `ralphd-<run-id>` still exists.
+
+Two installations that do not differ in both the state directory and the
+prefix are not supported. With one prefix and two state directories, the check
+keeps each command off the other's job container, but nothing tells whose a
+sibling is, and a reap for the same run id can take the other's siblings. With
+one state directory and two prefixes, they are one installation that changed
+its setting: each run keeps its recorded prefix, and either can stop, resume or
+remove any run.
 
 ## Commands
 
@@ -3006,11 +3043,17 @@ stopped run in a terminal state is: the hold means a budget ran out and the
 iteration in flight already finished, so there is nothing live to interrupt.
 Run dir is never deleted by `stop`.
 
+The job container must pass the [owner check](#owner-check) (exit `5`
+otherwise). For an id the registry does not hold, `stop` behaves the same if
+the container passes, exits `5` if it does not and `3` if there is no
+container; neither removes anything.
+
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
 persisted config dir, and reap any containers still labeled `ralphd.run=<run-id>`.
-Asks confirmation unless `--yes`.
+Asks confirmation unless `--yes`. A job container under the run's name must
+pass the [owner check](#owner-check) first (exit `5`, nothing removed).
 
 The run directory is deleted first. Only once it is gone does `rm` remove the run's
 [callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
@@ -3205,7 +3248,8 @@ reports every issue found (malformed JSON, missing required fields,
 unrecognized `state`/task `status` values, a `schemaVersion` newer than
 this build knows, duplicate task ids) -- it never guesses at a fix on its
 own; that's what the (separate, guarded) `--set-state`/`--env` flags are
-for.
+for. It removes no container, and refuses (exit `5`) a run whose container
+name another installation holds (the [owner check](#owner-check)).
 
 It also checks the **dangling-container condition** (task 021): a run whose
 `status.json` records a non-terminal state (`starting`/`running`) while no
@@ -3243,7 +3287,8 @@ for the cause differs even though the remedy does not.
   issues were found, `1` otherwise (mirrors `doctor`'s `ok`-based exit
   code).
 
-Exit codes: `3` unknown run, `5` container still running.
+Exit codes: `3` unknown run, `5` container still running, or another
+installation's container under the run's name.
 
 **`--set-state <state>`** (task 009) is a guarded escape hatch for a run
 whose container died without the engine ever writing a terminal state to
@@ -5473,7 +5518,8 @@ JSON endpoints served under `/api/`:
   `<registry>/runs/`, e.g. a percent-encoded `..` — answers `404`.
 
   Once the state gate passes, the job container is read the way `rm` reads it
-  (v0.43 E.2): a container docker neither shows nor reports missing (an
+  (v0.43 E.2, and it must pass the [owner check](#owner-check), else `409`
+  naming the container): a container docker neither shows nor reports missing (an
   unreachable or refusing daemon) answers `409` "cannot tell whether this run's
   container exists …" with nothing deleted, and a container docker will not
   remove answers `500` with the run kept. Callback registrations that cannot be removed

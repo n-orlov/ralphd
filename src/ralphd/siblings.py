@@ -24,6 +24,7 @@ here talks to a daemon by itself.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -80,6 +81,66 @@ def job_label_args(run_id: str, prefix: str = DEFAULT_LABEL_PREFIX) -> list[str]
         labels.update(dict.fromkeys(run_labels("", "", DEFAULT_LABEL_PREFIX), ""))
     return [arg for key, value in labels.items()
             for arg in ("--label", f"{key}={value}")]
+
+
+#: Where every job container binds its run directory.
+RUN_MOUNT = "/run/ralphd"
+
+
+@dataclass(frozen=True)
+class Inspection:
+    """What the owner check reads of one `docker inspect` of a container."""
+    id: str
+    running: bool
+    labels: dict
+    binds: list
+
+
+def parse_inspection(stdout: str) -> Inspection | None:
+    """The one container `docker inspect` described; None for an answer that
+    is not that."""
+    try:
+        (doc,) = json.loads(stdout)
+        cid = doc["Id"]
+        running = doc["State"]["Running"]
+        labels = doc["Config"]["Labels"] or {}
+        binds = doc["HostConfig"]["Binds"] or []
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
+    if not (isinstance(cid, str) and cid and isinstance(running, bool)
+            and isinstance(labels, dict) and isinstance(binds, list)
+            and all(isinstance(bind, str) for bind in binds)):
+        return None
+    return Inspection(cid, running, labels, binds)
+
+
+def _same_directory(source: str, directory: str) -> bool:
+    if source == directory:
+        return True
+    try:
+        return os.path.isabs(source) and os.path.samefile(source, directory)
+    except (OSError, ValueError):
+        return False
+
+
+def owner_problem(found: Inspection, run_id: str, run_dir: str,
+                  prefix: str = DEFAULT_LABEL_PREFIX,
+                  recorded_id: str | None = None) -> str | None:
+    """Why a job container is not this run's in this registry, or None when it
+    is: its run label holds the run id, and it is either the recorded
+    container or binds `run_dir` at `/run/ralphd`."""
+    key = label_key("run", prefix)
+    if found.labels.get(key) != run_id:
+        return f"its label {key} does not name the run"
+    if found.id == recorded_id:
+        return None
+    for bind in found.binds:
+        source, _, rest = bind.partition(":")
+        if (rest.split(":")[0].rstrip("/") == RUN_MOUNT
+                and _same_directory(source, run_dir)):
+            return None
+    return (f"it is not the recorded container, and its {RUN_MOUNT} is not "
+            f"{run_dir}")
 
 
 def docker_runner(docker: str | None = None,

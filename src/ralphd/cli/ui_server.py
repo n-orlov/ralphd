@@ -2793,15 +2793,15 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     if cli.registry().resolve() != reg.resolve():
         return 500, {"error": "hub registry does not match RALPHD_REGISTRY — "
                               "refusing to delete", "runId": run_id}
-    container = cli.container_state(run_id)
-    if container == cli.CONTAINER_LIVENESS_UNKNOWN:
+    job = cli.inspect_job_container(run_id)
+    if job.refusal:
         # E.2: docker neither showed the container nor said it is missing, so
-        # nothing is deleted on a guess.
-        return 409, {"error": DELETE_REFUSED_CONTAINER_UNKNOWN,
+        # nothing is deleted on a guess. F.3: nor is another installation's.
+        return 409, {"error": (DELETE_REFUSED_CONTAINER_UNKNOWN
+                               if job.unanswered else job.refusal),
                      "runId": run_id, "state": status.get("state")}
-    container_exists = container != cli.CONTAINER_ABSENT
     try:
-        cli.remove_run_state(run_id, container_exists=container_exists,
+        cli.remove_run_state(run_id, job=job,
                              reason=DELETE_TERMINATION_REASON)
     except cli.RunRemovalError as exc:
         return 500, {"error": str(exc), "runId": run_id,
@@ -2810,7 +2810,7 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.
     _drop_run_detail_caches(run_id)
-    return 200, {"removed": run_id, "stoppedContainer": container_exists}
+    return 200, {"removed": run_id, "stoppedContainer": job.exists}
 
 
 class Handler(BaseHTTPRequestHandler):

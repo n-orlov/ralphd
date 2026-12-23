@@ -243,6 +243,7 @@
     "tests/component/cli/test_cli_auto_resume_operator_terminated.py": 34.98,
     "tests/component/cli/test_cli_budget.py": 9.97,
     "tests/component/cli/test_cli_config.py": 16.18,
+    "tests/component/cli/test_cli_container_owner.py": 3.4,
     "tests/component/cli/test_cli_creds.py": 1.39,
     "tests/component/cli/test_cli_creds_crud.py": 17.17,
     "tests/component/cli/test_cli_dead_end.py": 14.77,
@@ -2544,8 +2545,9 @@
     {
      "id": "component-17",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.5,
      "modules": [
+      "tests/component/cli/test_cli_container_owner.py",
       "tests/component/cli/test_cli_rm_force.py",
       "tests/component/docs/test_lane_flag_guard.py",
       "tests/component/engine/test_commit_scan_escalation_digest.py",

@@ -360,10 +360,24 @@ docker run -d --name ralphd-<run-id> --init \
   not yet change which containers are removed. `read_run_namespace`
   (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
   (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
-  (a `docker_reap` record and no `namespace.json`) and `invalid`. Where the
-  prefix is not known, `resume` refuses with exit `5` before it changes
-  anything, naming the record to write and its content.
-  A `start` that reuses an id replaces both files.
+  (a `docker_reap` record and no `namespace.json`) and `invalid`. A `start`
+  that reuses an id replaces both files.
+- **The owner check** (`inspect_job_container` in `cli/main.py`,
+  `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
+  `resume`, the hub's delete and `repair` run one `docker inspect --type
+  container` of the run's container name, under the run's recorded prefix,
+  before any engine call or write, and then remove only the id it answered.
+  The container passes when its `<prefix>.run` label holds the run id and it
+  is the recorded `containerId` or binds this registry's run directory (same
+  string or same directory) at `/run/ralphd`. A failing container, a failed
+  or malformed inspection (only docker's missing-container answer means
+  absent) and an `invalid` record exit `5` (`409` from the hub) with nothing
+  changed. A run whose prefix is not known (`lost`, or `older` under another
+  prefix) goes ahead only if `ralphd-<run-id>` exists and passes, which then
+  writes its record; otherwise the refusal names the record and its content.
+  An id the registry does not hold is looked for under the installation's
+  prefix, and `stop` of one with no container exits `3`. `repair` refuses only
+  a present container that fails, or a running one.
 - **Environment wiring** injected by the CLI: `RALPHD_RUN_DIR`, `RALPHD_CONFIG_DIR`,
   `RALPHD_WORKSPACE_DIR` (baked into the image), `RALPHD_WORKSPACES`,
   `RALPHD_SELF_CONTAINER_ID`, `RALPHD_API_TOKEN`, `RALPHD_PORT`/`RALPHD_BIND` for
@@ -836,7 +850,8 @@ example, and docs — because an unexplained rule reads as optional advice to a 
 model. In-container cleanup is optional anyway: **reaping is `ralphctl`'s job.**
 
 Host-side, the filter is the opposite by design. `_reap_siblings()` — used by
-`ralphctl stop` and `ralphctl rm` — matches the **run label alone**, because there
+`ralphctl stop` and `ralphctl rm` — matches the **run label alone** (under the run's
+recorded prefix, once the job container passed the owner check of §3.2), because there
 "take this run down" genuinely includes the job container. It is best-effort and never
 fails the command. `ralphctl doctor` reports stray labelled containers whose run id
 has no registry directory, report-only. Reaping is containers only: labelled *images*
@@ -9204,8 +9219,9 @@ panel's own name/text fields are cleared on a successful answer.
   sentence when it would not), and pressing it opens a confirm dialog that
   requires the run id to be **typed back** before `DELETE /api/runs/<id>` is
   sent. A non-terminal run is refused by the server, not merely hidden by the
-  UI, and the deletion runs through the CLI's own removal code rather than a
-  second implementation.
+  UI, and so is one whose job container fails the owner check of §3.2 (`409`);
+  the deletion runs through the CLI's own removal code rather than a second
+  implementation.
 
 Only one dialog exists at a time and closing it removes it, so the refresh
 loop running behind it — 4 seconds normally, backed off to 20 once the poll

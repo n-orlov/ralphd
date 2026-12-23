@@ -44,10 +44,17 @@ printf '%s\\n' "$@" >> "$D/argv"
 env >> "$D/env"
 case "$1" in
   inspect)
-    if [ -e "$D/running" ]; then echo true
-    elif [ -e "$D/exited" ]; then echo false
-    else for name; do :; done
-      echo "Error response from daemon: No such object: $name" >&2; exit 1
+    for name; do :; done
+    if [ -e "$D/running" ]; then up=true
+    elif [ -e "$D/exited" ]; then up=false
+    else echo "Error response from daemon: No such object: $name" >&2; exit 1
+    fi
+    if [ "$2" = --type ]; then  # the owner check: this registry's own job container
+      run=${{name#ralphd-}}
+      printf '[{{"Id": "{container}", "State": {{"Running": %s}},' "$up"
+      printf ' "Config": {{"Labels": {{"ralphd.run": "%s"}}}},' "$run"
+      printf ' "HostConfig": {{"Binds": ["%s/runs/%s:/run/ralphd"]}}}}]\\n' "$RALPHD_REGISTRY" "$run"
+    else echo $up
     fi ;;
   image)
     if [ -e "$D/uncached" ]; then exit 1; fi ;;

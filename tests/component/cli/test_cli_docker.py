@@ -221,10 +221,11 @@ def test_stop_reaps_labeled_siblings(ctl):
     (run_dir / "status.json").write_text(json.dumps({"state": "succeeded"}))
 
     res = ctl.run("stop", "tst-stop",
-                  env={"STUB_DOCKER_PS_IDS": "sib1,sib2"})
+                  env={"STUB_DOCKER_PS_IDS": "sib1,sib2",
+                       "STUB_DOCKER_CONTAINERS": "ralphd-tst-stop"})
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-stop"] in rec
+    assert ["rm", "-f", "f" * 64] in rec
     assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-stop"] in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
@@ -239,13 +240,14 @@ def test_stop_reap_failure_is_non_fatal(ctl):
     run_dir = ctl.registry / "runs" / "tst-quiet"
     run_dir.mkdir(parents=True)
     (run_dir / "status.json").write_text(json.dumps({"state": "failed"}))
-    res = ctl.run("stop", "tst-quiet")  # STUB_DOCKER_PS_IDS unset -> no ids
+    res = ctl.run("stop", "tst-quiet",  # STUB_DOCKER_PS_IDS unset -> no ids
+                  env={"STUB_DOCKER_CONTAINERS": "ralphd-tst-quiet"})
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
     assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-quiet"] in rec
     # only the job container itself was rm'd
     rms = [a for a in rec if a[0] == "rm"]
-    assert rms == [["rm", "-f", "ralphd-tst-quiet"]]
+    assert rms == [["rm", "-f", "f" * 64]]
 
 
 def test_doctor_reports_stray_containers(ctl):

@@ -277,7 +277,7 @@ def test_auto_resume_resumes_a_run_whose_container_exited(ctl: Ctl):
     assert "ralphd-tst-x-fix" in runs[1]
     # the stale container occupying the name is removed first (`resume` does
     # this, which is why the auto-resume path needed no change of its own)
-    assert ["rm", "-f", "ralphd-tst-x-fix"] in ctl.recorded()
+    assert ["rm", "-f", "f" * 64] in ctl.recorded()
 
 
 def test_a_live_container_is_still_never_dangling_on_any_surface(ctl: Ctl):

@@ -314,7 +314,7 @@ def test_a_run_started_under_the_default_stays_under_it(ctl):
 
 
 @pytest.mark.parametrize("state", ["lost", "older under another prefix", "invalid"])
-def test_resume_guesses_no_prefix_and_changes_nothing(ctl, state):
+def test_resume_guesses_no_prefix_without_the_container_and_changes_nothing(ctl, state):
     _start(ctl)
     path = ctl.config_dir(RUN) / "namespace.json"
     if state == "older under another prefix":
@@ -326,14 +326,15 @@ def test_resume_guesses_no_prefix_and_changes_nothing(ctl, state):
     _config(ctl, label_prefix="worker")
     config = ctl.config_dir(RUN)
     before = {p.name: p.read_text() for p in config.iterdir() if p.is_file()}
-    held = _job_id(ctl)
+    ctl.fake.containers.clear()
     ctl.forget()
 
     res = _resume(ctl, "--iterations", "+5", "--docker-reap", "all", returncode=5)
 
     assert str(path) in res.stderr and '"labelPrefix"' in res.stderr
     assert {p.name: p.read_text() for p in config.iterdir() if p.is_file()} == before
-    assert _job_id(ctl) == held and ctl.recorded() == []
+    looked = [] if state == "invalid" else [["inspect", "--type", "container", f"ralphd-{RUN}"]]
+    assert ctl.recorded() == looked
 
 
 # ---------------------------------------------------------------- a reused id

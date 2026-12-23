@@ -25,8 +25,10 @@ import json
 
 import pytest
 
+from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
-from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES
+from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES, write_docker_reap, write_run_namespace
+from tests.docker_boundary import add_job_container, job_container_id
 from tests.hub_inprocess import seed_run as _seed
 
 
@@ -112,7 +114,7 @@ def test_delete_stops_the_container_then_removes_everything(make_hub):
     assert code == 200, body
     assert body == {"removed": "hub-done", "stoppedContainer": True}
     rec = hub.recorded()
-    assert ["rm", "-f", "ralphd-hub-done"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-hub-done")] in rec
     assert ["ps", "-aq", "--filter", "label=ralphd.run=hub-done"] in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
@@ -132,7 +134,7 @@ def test_delete_of_a_run_with_no_container_still_reaps_siblings(make_hub):
     assert code == 200, body
     assert body == {"removed": "hub-nocont", "stoppedContainer": False}
     rec = hub.recorded()
-    assert ["rm", "-f", "ralphd-hub-nocont"] not in rec
+    assert ["rm", "-f", job_container_id("ralphd-hub-nocont")] not in rec
     assert ["rm", "-f", "sib7"] in rec          # siblings still reaped
     assert not hub.run_dir("hub-nocont").exists()
     assert not hub.config_dir("hub-nocont").exists()
@@ -149,13 +151,14 @@ def test_delete_uses_the_cli_removal_sequence(make_hub):
 
     hub.ctl.forget()
     _seed(hub.registry, "cli-seq", state="succeeded")
-    hub.fake.records.add("ralphd-cli-seq")
+    add_job_container(hub.fake, hub.registry, "cli-seq")
     res = hub.ctl.run("rm", "cli-seq", "--yes", "--force")
     assert res.returncode == 0, res.stderr
     cli_argv = hub.recorded()
 
     # identical modulo the run id each surface was given
-    assert [[x.replace("hub-seq", "cli-seq") for x in a] for a in hub_argv] \
+    ids = [job_container_id(f"ralphd-{run}") for run in ("hub-seq", "cli-seq")]
+    assert [[x.replace("hub-seq", "cli-seq").replace(*ids) for x in a] for a in hub_argv] \
         == cli_argv
 
 
@@ -200,7 +203,7 @@ def test_an_idle_finished_run_with_a_live_container_is_still_deletable(make_hub)
 
     assert code == 200, body
     assert body == {"removed": "hub-idle-done", "stoppedContainer": True}
-    assert ["rm", "-f", "ralphd-hub-idle-done"] in hub.recorded()
+    assert ["rm", "-f", job_container_id("ralphd-hub-idle-done")] in hub.recorded()
     assert not rdir.exists()
     assert not cdir.exists()
 
@@ -240,6 +243,103 @@ def test_delete_refuses_when_docker_cannot_say_whether_the_container_exists(make
     assert rm_targets(hub.recorded()) == []
     assert hub.run_dir("hub-unknown").exists()
     assert hub.config_dir("hub-unknown").exists()
+
+
+# --------------------------------------------------------------------------
+# F.3: the container under the run's name must be this run's, in this registry
+# --------------------------------------------------------------------------
+FOREIGN = {
+    "missing label": {"labels": {}},
+    "another run's label": {"labels": {"ralphd.run": "hub-other", "ralphd.role": "job"}},
+    "another registry's bind": {"binds": ["/elsewhere/runs/hub-theirs:/run/ralphd"]},
+    "no bind": {"binds": []},
+}
+
+
+def _owned(hub, monkeypatch, run_id: str = "hub-theirs"):
+    """A finished run, its job container, and the engine calls made from here on."""
+    hub.seed(run_id, state="succeeded")
+    calls: list[str] = []
+    monkeypatch.setattr(cli_main, "api", lambda run, method, path, *a, **kw: calls.append(path))
+    return hub.fake.named(f"ralphd-{run_id}"), calls
+
+
+def _assert_refused(hub, calls, run_id: str = "hub-theirs") -> str:
+    held = [(c.id, c.name, c.state) for c in hub.fake.containers]
+    job = (hub.config_dir(run_id) / "job.yaml").read_text()
+
+    code, body = hub.delete(run_id)
+
+    assert code == 409, body
+    assert hub.recorded() == [["inspect", "--type", "container", f"ralphd-{run_id}"]]
+    assert calls == []
+    assert [(c.id, c.name, c.state) for c in hub.fake.containers] == held
+    assert (hub.config_dir(run_id) / "job.yaml").read_text() == job
+    assert hub.run_dir(run_id).exists()
+    return body["error"]
+
+
+@pytest.mark.parametrize("case", FOREIGN)
+def test_delete_refuses_a_container_that_fails_the_owner_check(make_hub, monkeypatch, case):
+    hub = make_hub(container=True, siblings=('sibF',))
+    container, calls = _owned(hub, monkeypatch)
+    for attribute, value in FOREIGN[case].items():
+        setattr(container, attribute, value)
+
+    error = _assert_refused(hub, calls)
+
+    assert "ralphd-hub-theirs" in error and f"docker rm -f {container.id[:12]}" in error
+
+
+def test_delete_of_an_unanswered_inspection_calls_no_engine_and_removes_nothing(make_hub, monkeypatch):
+    hub = make_hub(container=True, siblings=('sibF',))
+    _, calls = _owned(hub, monkeypatch)
+    hub.fake.inspect_error = "permission denied"
+
+    assert _assert_refused(hub, calls) == ui_server.DELETE_REFUSED_CONTAINER_UNKNOWN
+
+
+def test_delete_passes_a_symlinked_registry(make_hub, monkeypatch, tmp_path):
+    hub = make_hub(container=True)
+    container, _ = _owned(hub, monkeypatch)
+    link = tmp_path / "link"
+    link.symlink_to(hub.registry)
+    container.binds = [f"{link}/runs/hub-theirs:/run/ralphd"]
+
+    code, body = hub.delete("hub-theirs")
+
+    assert code == 200, body
+    assert ["rm", "-f", container.id] in hub.recorded()
+
+
+def test_delete_passes_the_recorded_id_with_a_rewritten_bind(make_hub, monkeypatch):
+    hub = make_hub(container=True)
+    container, _ = _owned(hub, monkeypatch)
+    container.binds = ["/rewritten/elsewhere:/run/ralphd"]
+    write_run_namespace(hub.config_dir("hub-theirs"), "ralphd", container.id)
+
+    code, body = hub.delete("hub-theirs")
+
+    assert code == 200, body
+    assert ["rm", "-f", container.id] in hub.recorded()
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_delete_of_a_run_that_lost_its_record(make_hub, monkeypatch, there):
+    hub = make_hub(container=True)
+    _, calls = _owned(hub, monkeypatch)
+    write_docker_reap(hub.config_dir("hub-theirs"), "caller", "start")
+    if not there:
+        hub.fake.containers.clear()
+        error = _assert_refused(hub, calls)
+        assert str(hub.config_dir("hub-theirs") / "namespace.json") in error
+        assert '{"labelPrefix": ' in error
+        return
+
+    code, body = hub.delete("hub-theirs")
+
+    assert code == 200, body
+    assert not hub.config_dir("hub-theirs").exists()
 
 
 def test_delete_keeps_the_run_when_the_container_cannot_be_removed(make_hub):

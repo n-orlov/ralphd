@@ -797,8 +797,9 @@ def job_container_name(run_id: str) -> str:
     return siblings_mod.container_name(run_id, label_prefix())
 
 
-def _reap_siblings(run_id: str) -> None:
-    """Best-effort removal of containers labeled <prefix>.run=<run_id>.
+def _reap_siblings(run_id: str, prefix: str) -> None:
+    """Best-effort removal of containers labeled <prefix>.run=<run_id>, the
+    run's own prefix.
 
     Deliberately filters on the run label ALONE -- ralphctl reaps the job
     container together with its siblings (both carry ralphd.run=<run_id>;
@@ -812,7 +813,7 @@ def _reap_siblings(run_id: str) -> None:
     reaps with `sibling_only=True` when its run ends). Never fails the caller.
     """
     siblings_mod.reap_siblings(run_id, lambda argv: sh([DOCKER, *argv]),
-                               sibling_only=False, prefix=label_prefix())
+                               sibling_only=False, prefix=prefix)
 
 
 def _resolve_pi_apikeys(models_json: Path) -> None:
@@ -1059,18 +1060,105 @@ def _run_namespace(run_id: str) -> RunNamespace:
     return read_run_namespace(config_root(run_id), label_prefix())
 
 
-def _refuse_unknown_prefix(run_id: str, namespace: RunNamespace) -> None:
-    """F.2: a command that replaces a run's container never guesses its prefix.
-    Exit 5, with the record's path and what to write there."""
+def _unknown_prefix_refusal(run_id: str, namespace: RunNamespace) -> str:
+    """F.2: why the run's prefix is not known, with the record's path and what
+    to write there."""
     why = {"lost": "its record is missing",
            "older": "it has no record, which reads as ralphd only while the "
                     "installation's prefix is ralphd"}.get(
         namespace.status, f"its record {namespace.problem}")
     prefix = ("ralphd" if namespace.status == "older"
               else "<the prefix the run was started with>")
-    die(5, f"the label prefix of run {run_id} is not known: {why}. Write "
-           f"{config_root(run_id) / NAMESPACE_FILE} with "
-           f'{{"labelPrefix": "{prefix}", "containerId": null}} and try again')
+    return (f"the label prefix of run {run_id} is not known: {why}. Write "
+            f"{config_root(run_id) / NAMESPACE_FILE} with "
+            f'{{"labelPrefix": "{prefix}", "containerId": null}} and try again')
+
+
+@dataclasses.dataclass(frozen=True)
+class JobContainer:
+    """A run's job container as one inspection found it, and F.3's verdict on
+    it. A command that stops, removes or replaces it acts on `id`."""
+    name: str
+    prefix: str
+    state: str                  # CONTAINER_ABSENT/_RUNNING/_EXITED/_LIVENESS_UNKNOWN
+    id: str | None = None
+    refusal: str | None = None  # why nothing may be stopped, removed or replaced
+    adopt: bool = False         # the run's record is missing and this container settles it
+    unanswered: bool = False    # refused only because docker did not answer
+
+    @property
+    def running(self) -> bool:
+        return self.state == CONTAINER_RUNNING
+
+    @property
+    def exists(self) -> bool:
+        return self.state in (CONTAINER_RUNNING, CONTAINER_EXITED)
+
+
+def inspect_job_container(run_id: str) -> JobContainer:
+    """F.3's check, with F.2's rule for a run whose prefix is not recorded:
+    one `docker inspect` of the run's container name.
+
+    A container passes with the run's id in its run label and either the
+    recorded id or this registry's run directory bound at /run/ralphd. A run
+    whose prefix is not known (its record lost, or older under another prefix)
+    is looked for as `ralphd-<run-id>`, and goes ahead only if that exists and
+    passes. An id the registry does not hold has no record to miss: it is
+    looked for under the installation's prefix, and no container is no run."""
+    namespace = _run_namespace(run_id)
+    known = run_root(run_id).exists()
+    prefix = namespace.prefix
+    unknown_prefix = None
+    if not known:
+        if namespace.status != "recorded":
+            prefix = label_prefix()
+    elif namespace.status == "invalid":
+        # an unreadable or invalid record says nothing to ask docker about
+        return JobContainer(
+            siblings_mod.container_name(run_id, label_prefix()), label_prefix(),
+            CONTAINER_LIVENESS_UNKNOWN,
+            refusal=_unknown_prefix_refusal(run_id, namespace))
+    elif prefix is None:
+        unknown_prefix = _unknown_prefix_refusal(run_id, namespace)
+        prefix = siblings_mod.DEFAULT_LABEL_PREFIX
+    name = siblings_mod.container_name(run_id, prefix)
+
+    res = sh([DOCKER, "inspect", "--type", "container", name])
+    found = (siblings_mod.parse_inspection(res.stdout)
+             if res.returncode == 0 else None)
+    if found is None:
+        if res.returncode != 0 and _is_missing_container_answer(res.stderr, name):
+            return JobContainer(name, prefix, CONTAINER_ABSENT,
+                                refusal=unknown_prefix)
+        refusal = ("cannot tell whether the job container exists (docker did "
+                   f"not answer for {name} with the container or a "
+                   "missing-container response) — nothing is removed or "
+                   "changed; fix docker access and retry")
+        if unknown_prefix:
+            refusal = f"{refusal}. Also, {unknown_prefix}"
+        return JobContainer(name, prefix, CONTAINER_LIVENESS_UNKNOWN,
+                            refusal=refusal, unanswered=unknown_prefix is None)
+
+    state = CONTAINER_RUNNING if found.running else CONTAINER_EXITED
+    problem = siblings_mod.owner_problem(
+        found, run_id, str(run_root(run_id)), prefix, namespace.container_id)
+    refusal = None
+    if problem:
+        refusal = unknown_prefix or (
+            f"container {name} ({found.id[:12]}) is not the container of run "
+            f"{run_id} in this installation: {problem} — nothing is removed or "
+            "changed. If it is this run's, from before the state directory "
+            f"was moved, remove it by hand: docker rm -f {found.id[:12]}")
+    return JobContainer(name, prefix, state, found.id, refusal,
+                        adopt=unknown_prefix is not None and not problem)
+
+
+def record_adopted_container(run_id: str, job: JobContainer) -> None:
+    """F.2: a run with no record that passed the check gets it, before the
+    command goes ahead."""
+    if job.adopt:
+        config_root(run_id).mkdir(parents=True, exist_ok=True)
+        write_run_namespace(config_root(run_id), job.prefix, job.id)
 
 
 def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, int]:
@@ -4229,17 +4317,15 @@ def _resume_container(args, launches) -> str:
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
-    # The run keeps the prefix it was started with.
-    namespace = _run_namespace(run_id)
-    if namespace.prefix is None:
-        _refuse_unknown_prefix(run_id, namespace)
-    prefix = namespace.prefix
-    name = siblings_mod.container_name(run_id, prefix)
-
-    running = _container_running(name)
-    if running:
+    # One inspection, under the prefix the run keeps: the running container,
+    # then F.2's record and F.3's check, before anything is changed.
+    job_container = inspect_job_container(run_id)
+    prefix, name = job_container.prefix, job_container.name
+    if job_container.running and job_container.refusal is None:
         die(5, f"container {name} is still running -- a live engine already "
                f"holds this run dir's lock; `abort` or `stop` it first")
+    if job_container.refusal:
+        die(5, job_container.refusal)
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.
@@ -4276,10 +4362,11 @@ def _resume_container(args, launches) -> str:
         run_id, _read_json(rdir / "status.json", {}) or {}, args)
     if refusal:
         die(2, f"resume refused -- {refusal}")
-    if running is False:
+    record_adopted_container(run_id, job_container)
+    if job_container.id is not None:
         # exited/stopped container occupying the name -- `docker run --name`
         # refuses to reuse a name already in use by any container.
-        sh([DOCKER, "rm", "-f", name])
+        sh([DOCKER, "rm", "-f", job_container.id])
     prev_meta = host_meta(run_id)
     # `--image` on resume pins as always; with no flag, reproduce the image this
     # run started on from its own run state (task 036, H4), falling back to the
@@ -8618,7 +8705,7 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
                                source="cli")
 
 
-def _teardown_container(run_id: str, reason: str, *,
+def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
                         stop_on_failed_removal: bool = False) -> bool:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
@@ -8642,15 +8729,16 @@ def _teardown_container(run_id: str, reason: str, *,
     except SystemExit:
         pass
     time.sleep(1)
-    removal = sh([DOCKER, "rm", "-f", job_container_name(run_id)])
-    removed = (removal.returncode == 0
-               or _is_missing_container_answer(removal.stderr,
-                                               job_container_name(run_id)))
+    removed = True
+    if job.id is not None:  # only the container that was inspected
+        removal = sh([DOCKER, "rm", "-f", job.id])
+        removed = (removal.returncode == 0
+                   or _is_missing_container_answer(removal.stderr, job.id))
     if not removed and stop_on_failed_removal:
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
         return False
-    _reap_siblings(run_id)
+    _reap_siblings(run_id, job.prefix)
     _record_operator_termination(run_id, "stop", reason)
     return removed
 
@@ -8669,16 +8757,26 @@ def cmd_stop(args):
     # reading it as still-holding) -- this gate is the one place the hold and
     # a stopped run are deliberately treated alike, which is what B.1 asks
     # for. `rm`'s own guard (cmd_rm) carries the same carve-out.
+    # F.3: the check comes before any engine call or write.
+    job = inspect_job_container(args.run_id)
+    if job.state == CONTAINER_ABSENT and not run_root(args.run_id).exists():
+        die(3, f"run {args.run_id} not found")
+    if job.refusal:
+        die(5, job.refusal)
     if (state not in TERMINAL_STATES
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         if not args.force:
             die(5, "job still running — use `abort` first or `stop --force`")
+    record_adopted_container(args.run_id, job)
+    if (state not in TERMINAL_STATES
+            and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         try:
             api(args.run_id, "POST", "/abort", {"reason": "stop --force"})
             time.sleep(2)
         except SystemExit:
             pass
-    _teardown_container(args.run_id, "stopped by operator (`ralphctl stop`)")
+    _teardown_container(args.run_id, "stopped by operator (`ralphctl stop`)",
+                        job)
     out(args, {"stopped": args.run_id}, f"stopped {args.run_id} (run dir kept)")
 
 
@@ -8708,8 +8806,7 @@ class RunRemovalError(RuntimeError):
     """The run was not deleted: its job container could not be removed."""
 
 
-def remove_run_state(run_id: str, *, container_exists: bool,
-                     reason: str) -> None:
+def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     """Take a run's containers and both of its directories away.
 
     The ONE removal sequence (task 030, #19), shared by `ralphctl rm` and the
@@ -8719,7 +8816,8 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     job config dir.
 
     Deliberately gate-free: whether this run MAY be deleted is the caller's
-    question, and the two callers ask it differently on purpose -- `rm`
+    question (F.3's check included: `job` is the inspection that passed it),
+    and the two callers ask it differently on purpose -- `rm`
     accepts a zombie dir whose container is already gone, the hub insists on
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
@@ -8732,18 +8830,19 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     is gone. Deletion is one-way: callbacks that cannot be removed then are
     told on stderr and left to the callback process.
     """
-    if container_exists:
+    record_adopted_container(run_id, job)
+    if job.exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
         # so a forced removal cannot drift from `stop` -- see
         # _teardown_container.
-        if not _teardown_container(run_id, reason,
+        if not _teardown_container(run_id, reason, job,
                                    stop_on_failed_removal=True):
             raise RunRemovalError(
-                f"could not remove container {job_container_name(run_id)} "
+                f"could not remove container {job.name} "
                 f"— {run_id} was not deleted")
     else:
         # No container record: nothing to stop, but siblings can outlive it.
-        _reap_siblings(run_id)
+        _reap_siblings(run_id, job.prefix)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
@@ -8867,12 +8966,10 @@ def cmd_rm(args):
         die(5, f"status.json of {run_id} is unreadable or malformed — "
                "refusing to delete a run whose state cannot be read "
                "(`repair` can rebuild it)")
-    container = container_state(run_id)
-    if container == CONTAINER_LIVENESS_UNKNOWN:
-        die(5, "cannot tell whether the job container exists (docker did not "
-               "answer with the container or a missing-container response) "
-               "— refusing to delete; fix docker access and retry")
-    container_exists = container != CONTAINER_ABSENT
+    job = inspect_job_container(run_id)
+    if job.refusal:
+        die(5, job.refusal)
+    container, container_exists = job.state, job.exists
     if container_exists and not args.force:
         die(5, "container still exists — `stop` first (or `rm --force`)")
     # A container that has exited under a run that never wrote status.json is
@@ -8897,7 +8994,7 @@ def cmd_rm(args):
         if reply.lower() != "y":
             sys.exit(1)
     try:
-        remove_run_state(run_id, container_exists=container_exists,
+        remove_run_state(run_id, job=job,
                          reason="stopped by operator (`ralphctl rm --force`)")
     except RunRemovalError as exc:
         die(5, str(exc))
@@ -9129,10 +9226,12 @@ def cmd_repair(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
-    name = job_container_name(run_id)
-    running = _container_running(name)
-    if running:
-        die(5, f"container {name} is running -- repair refuses to touch a "
+    job = inspect_job_container(run_id)
+    if job.exists and job.refusal:
+        # another installation holds the name
+        die(5, job.refusal)
+    if job.running:
+        die(5, f"container {job.name} is running -- repair refuses to touch a "
                f"live run; `abort` or `stop` it first")
 
     set_state = getattr(args, "set_state", None)

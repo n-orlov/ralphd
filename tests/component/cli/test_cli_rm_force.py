@@ -29,7 +29,12 @@ import pytest
 
 from ralphd.cli import main as cli_main
 from tests.conftest import call_ralphctl_in_process
-from tests.docker_boundary import DOCKER_NAME, fake_docker_installed
+from tests.docker_boundary import (
+    DOCKER_NAME,
+    add_job_container,
+    fake_docker_installed,
+    job_container_id,
+)
 
 REPO = Path(__file__).parent.parent.parent.parent
 
@@ -74,11 +79,8 @@ class FakeCtl(Ctl):
         self.fake = fake
 
     def container(self, run_id: str, state: str) -> None:
-        name = f"ralphd-{run_id}"
-        if state == "exited":
-            self.fake.exited.add(name)
-        elif state == "running":
-            self.fake.live.add(name)
+        if state in ("exited", "running"):
+            add_job_container(self.fake, self.registry, run_id, state=state)
         elif state == "unknown":
             self.fake.inspect_error = ("Cannot connect to the Docker daemon at "
                                        "unix:///var/run/docker.sock. Is the "
@@ -112,7 +114,7 @@ def rm_targets(rec: list[list[str]]) -> list[str]:
 
 
 def inspects(run_id: str) -> list[list[str]]:
-    return [["inspect", "--format", "{{.State.Running}}", f"ralphd-{run_id}"]]
+    return [["inspect", "--type", "container", f"ralphd-{run_id}"]]
 
 
 # --------------------------------------------------------------------------
@@ -152,7 +154,7 @@ def test_rm_force_stops_the_container_then_deletes_everything(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-force")] in rec
     assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-force"] in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
@@ -179,7 +181,8 @@ def test_rm_force_reuses_stops_container_teardown_sequence(ctl):
     rm_argv = [a for a in ctl.recorded() if a[0] != "inspect"]
 
     # identical modulo the run id the two commands were given
-    assert [[x.replace("tst-seq2", "tst-seq") for x in a] for a in rm_argv] \
+    ids = [job_container_id(f"ralphd-{run}") for run in ("tst-seq2", "tst-seq")]
+    assert [[x.replace("tst-seq2", "tst-seq").replace(*ids) for x in a] for a in rm_argv] \
         == stop_argv
 
 
@@ -269,7 +272,7 @@ def test_rm_force_on_a_run_with_no_container_is_plain_rm(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-nocont"] not in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-nocont")] not in rec
     assert ["rm", "-f", "sib7"] in rec          # siblings still reaped
     assert not ctl.run_dir("tst-nocont").exists()
     assert not ctl.config_dir("tst-nocont").exists()
@@ -305,7 +308,7 @@ def test_rm_force_removes_the_exited_container_then_the_run_when_no_status_json(
     res = ctl.run("rm", "tst-dead", "--yes", "--force")
 
     assert res.returncode == 0, res.stderr
-    assert seen["removed_before_the_run"] == ["ralphd-tst-dead", "sibD"]
+    assert seen["removed_before_the_run"] == [job_container_id("ralphd-tst-dead"), "sibD"]
     assert not ctl.run_dir("tst-dead").exists()
     assert not ctl.config_dir("tst-dead").exists()
     assert "stopped and removed tst-dead" in res.stdout
@@ -552,7 +555,7 @@ def test_rm_force_deletes_a_finishing_run_whose_container_has_exited(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-finish-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-finish-force")] in rec
     assert ["rm", "-f", "sibF"] in rec
     assert not ctl.run_dir("tst-finish-force").exists()
     assert not ctl.config_dir("tst-finish-force").exists()
@@ -591,7 +594,7 @@ def test_rm_force_still_removes_a_terminal_run_whose_container_is_running(
     res = ctl.run("rm", "tst-idle-done", "--yes", "--force")
 
     assert res.returncode == 0, res.stderr
-    assert ["rm", "-f", "ralphd-tst-idle-done"] in ctl.recorded()
+    assert ["rm", "-f", job_container_id("ralphd-tst-idle-done")] in ctl.recorded()
     assert not ctl.run_dir("tst-idle-done").exists()
 
 
