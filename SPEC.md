@@ -8262,7 +8262,9 @@ directory (§3.3) alone, calls no API, and writes nothing into the run or config
   error of `on-event` repeats no argument, also when an option or a command line was put
   before the verb. Arguments are hidden only from a usage error that addresses `on-event`
   or tries to give `start` its `--on-event`; every other one says what it refuses, also
-  where an argument is spelled like the verb or the option. The command is visible in the
+  where an argument is spelled like the verb or the option. The first word that is a command
+  of `ralphctl` says which one is addressed, whatever option stands before it:
+  `--remove status on-event` is a `status` of the run `on-event`. The command is visible in the
   argument list of the registering `ralphctl` and in the shell's history, so a secret
   belongs in a file that the command reads.
 - A callback works only while the client machine is on; what was not delivered before `rm`

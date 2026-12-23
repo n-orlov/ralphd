@@ -3037,7 +3037,8 @@ with one of them the word is a run id.
 and in the shell's history, when it is registered, so keep a secret in a file that the
 command reads**, not in the command. No command prints a registered command or a part of
 it, and an error about `on-event`'s arguments does not repeat them. A usage error of another
-command says what it refuses, also where an argument is the word `on-event` or `--on-event`.
+command says what it refuses, also where an argument is the word `on-event` or `--on-event`,
+before the command or after it.
 
 A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same command
 for the same run again changes nothing and gives the same id. After a removal, registering

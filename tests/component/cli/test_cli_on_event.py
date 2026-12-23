@@ -318,8 +318,9 @@ def test_a_usage_error_exits_2_and_registers_nothing(desk, argv):
     (f"--json={SECRET}", "on-event", "my-run"),
     # the value of an option put before the verb is read as the command
     ("--token", SECRET, "on-event", "my-run"),
-    ("--exec", "stop", "on-event", "my-run", f"--token={SECRET}"),
-    ("--remove", "stop", "on-event", f"--token={SECRET}"),
+    ("--exec", SECRET, "on-event", "stop"),
+    ("--exec", "echo", "on-event", "my-run", f"--token={SECRET}"),
+    (f"--exec=echo {SECRET}", "on-event", "stop", f"--token={SECRET}"),
     # a command line put before the verb
     (f"notify --token={SECRET}", "on-event", "my-run"),
 ])
@@ -342,6 +343,15 @@ def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
     (("status", "my-run", "on-event"), "unrecognized arguments: on-event"),
     (("abort", "my-run", "--exec", "on-event"),
      "unrecognized arguments: --exec on-event"),
+    # the option before the command: the first word that is a command counts
+    (("--remove", "status", "on-event"), "unrecognized arguments: --remove"),
+    (("--on-event", "status", "my-run"), "unrecognized arguments: --on-event"),
+    (("--on-event=data", "abort", "on-event"),
+     "unrecognized arguments: --on-event=data"),
+    (("--exec", "stop", "on-event", "my-run", "--bogus=1"),
+     "unrecognized arguments: --exec my-run --bogus=1"),
+    (("--on-event", "status", "start"), "unrecognized arguments: --on-event"),
+    (("--remove", "logsf", "on-event"), "unrecognized arguments: --remove"),
 ])
 def test_another_commands_usage_error_says_what_it_refuses(desk, argv, message):
     """The verb or the option as the data of another command."""
@@ -351,10 +361,18 @@ def test_another_commands_usage_error_says_what_it_refuses(desk, argv, message):
     assert result.stderr.endswith(f"error: {message}\n")
 
 
-def test_a_misspelled_command_is_named_although_on_event_follows_it(desk):
-    result = desk.cli("stautus", "on-event")
+@pytest.mark.parametrize("argv", [
+    ("stautus", "on-event"),
+    ("Status", "on-event"),
+    ("stautus", "my-run", "--on-event", "data"),
+    ("--bogus", "stautus", "my-run", "--on-event", "data"),
+    ("--on-event", "stautus", "status", "on-event"),
+])
+def test_a_misspelled_command_is_named_beside_the_verb_or_the_option(desk, argv):
+    result = desk.cli(*argv)
 
-    assert result.returncode == 2 and "'stautus'" in result.stderr
+    refused = next(arg for arg in argv if arg.lower().startswith("sta"))
+    assert result.returncode == 2 and f"invalid choice: '{refused}'" in result.stderr
 
 
 @pytest.mark.parametrize("argv", [

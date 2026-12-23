@@ -349,6 +349,18 @@ def test_the_option_before_start_is_refused_without_its_command(desk, before):
     assert not desk.calls("run")
 
 
+@pytest.mark.parametrize("argv", [
+    ("--on-event", SECRET, "--prd", "prd.md"),
+    (f"--on-event echo {SECRET}", "--prd", "prd.md"),
+    ("--on-event", "echo", "start", f"--token={SECRET}"),
+], ids=["no-command", "no-command-quoted-together", "unquoted-before-start"])
+def test_a_start_that_is_not_the_first_word_hides_the_command_too(desk, argv):
+    result = desk.cli(*argv)
+
+    assert result.returncode == 2 and "not shown" in result.stderr
+    assert not desk.calls("run")
+
+
 @pytest.mark.parametrize("argv, refused", [
     (("start", "--port", "many"), "'many'"), (("strat",), "'strat'"),
     (("start", "--run-id", "on-event", "--bogus"), "arguments: --bogus"),

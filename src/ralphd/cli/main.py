@@ -10548,51 +10548,53 @@ _UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
                       "part of a command (quote the whole command as one argument)")
 
 
-def _spells(arg: str, option: str) -> bool:
-    """Whether argparse would read `arg` as `option`, possibly abbreviated."""
-    name = arg.split("=", 1)[0]
-    return len(name) >= 4 and option.startswith(name)
+def _begins(arg: str, option: str) -> bool:
+    """Whether `arg` is `option` or the start of it, with or without a value."""
+    return option.startswith(arg.split("=", 1)[0])
+
+
+def _spells_on_event(arg: str) -> bool:
+    """Whether argparse would read `arg` as `--on-event`, possibly abbreviated."""
+    return len(arg.split("=", 1)[0]) >= 4 and _begins(arg, "--on-event")
 
 
 def _passes_on_event(arg: str, message: str) -> bool:
-    if _spells(arg, "--on-event"):
+    if _spells_on_event(arg):
         return True
     # `--on-event` and its command quoted as one argument is data to argparse,
     # so it matters only to a refusal that quotes it
     words = arg.split(maxsplit=1)
-    return (len(words) == 2 and _spells(words[0], "--on-event")
+    return (len(words) == 2 and _spells_on_event(words[0])
             and (arg in message or repr(arg)[1:-1] in message))
 
 
 def _concerns_a_callback(argv: list[str], commands, message: str) -> bool:
     """Whether the refused `argv` addresses `on-event` or tries to give `start`
-    its `--on-event`. The same words as the data of another command do not."""
+    its `--on-event`. The first word that is a command of ralphctl says which one
+    is addressed, whatever stands before it: the same words as the data of
+    another command, or as stray options before it, do not count."""
     words = [i for i, arg in enumerate(argv) if not arg.startswith("-")]
-    first = words[0] if words else len(argv)
-    before = argv[:first]
-    if any(_passes_on_event(arg, message) for arg in before):
-        return True
-    if "on-event" in argv[first:] and any(
-            _spells(arg, "--exec") or _spells(arg, "--remove") for arg in before):
-        return True
     verb = next((i for i in words if argv[i] in commands), None)
-    if verb is None:
+    if verb is not None and argv[verb] not in ("on-event", "start"):
         return False
-    if verb != first:
-        # argparse refuses argv[first] as the command. It is a misspelled one,
-        # unless it can be the value of an option put before the verb, or a
-        # command line that was put there itself.
-        stray = any(
-            arg != "-h" and not any(
-                flag.startswith(arg.split("=", 1)[0])
-                for flag in ("--json", "--help", "--version"))
-            for arg in before)
-        if not stray and re.fullmatch(r"[a-z][a-z-]*", argv[first]):
+    if verb is None or argv[verb] == "start":
+        if not any(_passes_on_event(arg, message) for arg in argv):
             return False
-    if argv[verb] == "on-event":
+    if not words or words[0] == verb:
         return True
-    return argv[verb] == "start" and any(
-        _passes_on_event(arg, message) for arg in argv[verb + 1:])
+    # argparse refuses the first word as the command. It is named as a misspelled
+    # one, unless it can be the value of an option put before it, or is a command
+    # line that was put there itself.
+    first = argv[words[0]]
+    before = argv[:words[0]]
+    if verb is None:  # only the value of `--on-event` can be a callback's
+        before = [arg for arg in before if _passes_on_event(arg, message)]
+    known = ("--json", "--help", "--version")
+    stray = any(arg != "-h" and not any(_begins(arg, option) for option in known)
+                for arg in before)
+    named = (not stray and f"invalid choice: {first!r}" in message
+             and re.fullmatch(r"[a-z][a-z-]*", first, re.IGNORECASE))
+    return not named
 
 
 def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser,
@@ -10603,7 +10605,8 @@ def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser,
     refuse = parser.error
 
     def error(message):
-        hide = _concerns_a_callback(sys.argv[1:], commands, message)
+        argv = _preprocess_logs_argv(sys.argv[1:])  # as main() parses it
+        hide = _concerns_a_callback(argv, commands, message)
         refuse(_UNSHOWN_ARGUMENTS if hide else message)
 
     parser.error = error
