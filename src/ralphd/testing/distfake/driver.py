@@ -567,7 +567,8 @@ class Driver:
         clock = self._clock()
         controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT)
         self.tap.links(controller)
-        ledger = parts.ledger(conn, die=self._commit_failed)
+        # counted, so that J5 knows of a commit that wrote nothing in a delivery the controller died in
+        ledger = parts.ledger(observed.counted(conn), die=self._commit_failed)
         admin = parts.admin_server.Admin(controller, ledger, catalogue=self.catalogue)
         self.control = _Control(lock, conn, clock, controller, ledger, admin)
         self.tap.started(CONTROLLER)

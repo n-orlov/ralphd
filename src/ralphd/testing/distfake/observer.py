@@ -83,8 +83,9 @@ class Durable:
 def counted(conn: Any, *, counting: Callable[[], bool] = lambda: True) -> Any:
     """The catalogue connection to make a ledger of, each transaction the ledger commits counted by the
     commit itself (in the file's ``user_version``, which the package neither reads nor writes), while
-    `counting` says so."""
-    return _Counted(conn, counting)
+    `counting` says so. A connection counted already is returned as it is, so a commit counts once,
+    as the first to ask says."""
+    return conn if isinstance(conn, _Counted) else _Counted(conn, counting)
 
 
 class _Counted:

@@ -547,8 +547,10 @@ alone, never a worker's buffer or memory:
   given above the engine's events are owed by the drain's end. A delivery the controller dies in has each
   of its commits whole or not at all, one for each frame it released. How many were made is read from the
   number of transactions, never from the causes that are judged: a cause that a made commit lacks is a
-  violation, and nothing is owed of a commit that was not made. The test's connection counts each
-  transaction as part of its commit (`observer.counted`), one that writes nothing included. Without
+  violation, and nothing is owed of a commit that was not made. The controller's connection counts
+  each transaction as part of its commit (`observer.counted`), one that writes nothing included: the
+  schedule driver counts its own wherever it is composed, the distributed component tests every other
+  controller's in their own process, and a commit is counted once where both would. Of a tap without
   that count the generation tells, and a commit that wrote nothing is not seen. J5 judges every
   delivery the distributed component tests make to a controller in their own process. No `cancelled` or
   `refused` is written while the run lock has another holder, no resumed grant is given while another

@@ -22,12 +22,13 @@ from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher import launcher
 from ralphd.dist.lock import LockState, read_lock, try_lock
+from ralphd.dist.protocol import frames
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import schedule as scheduling
-from ralphd.testing.distfake.driver import CONTROLLER, Driver, Parts
+from ralphd.testing.distfake.driver import CONTROLLER, Driver, Parts, ProcessDied
 from ralphd.testing.distfake.schedule import (
     SETTINGS,
     Schedule,
@@ -396,6 +397,102 @@ async def test_the_worker_dies_at_each_of_its_points(driver, barrier) -> None:
         cancelled(driver)
     else:
         succeeded(driver)
+
+
+def dying_at(driver, patch, side: str, commit: int) -> None:
+    """Have the controller die just `side` its `commit`-th commit from here."""
+    name = {"before": "_reach_commit", "after": "_committed"}[side]
+    real, made = getattr(driver, name), []
+
+    def hook(*args) -> None:
+        if side == "after" or args[0] == "before":
+            made.append(args)
+            if len(made) == commit:
+                driver._die(CONTROLLER)
+                raise ProcessDied(f"{side} commit {commit}")
+        real(*args)
+
+    patch.setattr(driver, name, hook)
+
+
+def handed_evidence(driver, buffered: bool) -> tuple[Callable[[], None], list[str | None]]:
+    """A report that the run's history is unavailable, ready to hand to the controller, and the hold each
+    commit of its delivery calls for. Alone, or `buffered`: kept with a gap in history behind it until a
+    frame that writes no row arrives before them, each then a commit of its own."""
+    control, node = driver.control, driver.nodes["node-a"]
+    link = control.controller.links[node.name]
+    catalogue = driver.observer.catalogue()
+    [assignment] = catalogue.assignments
+    binding = {"run": "run-1", "epoch": 1, "assignment": assignment}
+    first = link.inbound.applied + 1
+
+    def frame(frame_type: str, number: int, **payload) -> str:
+        return frames.encode_frame(frame_type, link=link.link, attempt=link.attempt, number=number, **payload).decode()
+
+    def report(number: int) -> str:
+        body = {**binding, "case": "x"}
+        return frame("evidence", number, id=999, kind="history_unavailable", body=body)
+
+    if buffered:
+        gap = {"seq": catalogue.cursors.get(("run-1", 1), 0) + 3, "content": 1}
+        messages = [frame("events", first + 2, **binding, events=[gap]), report(first + 1), frame("live", first, **binding)]
+        calls_for = [None, "history_unavailable", "history_conflict"]
+    else:
+        messages, calls_for = [report(first)], ["history_unavailable"]
+
+    def hand() -> None:
+        for message in messages:
+            driver.tap.delivered(CONTROLLER, message)
+            assert links.receive(control.controller, control.ledger, node.name, node.identity, message)
+
+    return hand, calls_for
+
+
+@pytest.mark.parametrize(
+    "buffered,side,commit",
+    [(False, "before", 1), (False, "after", 1), (True, "before", 2), (True, "after", 2), (True, "before", 3),
+     (True, "after", 3)],
+    ids=["before", "after", "buffered-before", "buffered-after", "buffered-before-next", "buffered-after-next"],
+)
+@pytest.mark.parametrize("omitted", [False, True], ids=["correct", "omitted"])
+async def test_the_driver_counts_each_commit_of_a_delivery_its_controller_dies_in(
+    driver, judging, monkeypatch, buffered, side, commit, omitted
+) -> None:
+    """J5 requires what the commits made call for, one that wrote no row included, and nothing of a frame
+    rolled back or not reached. The driver's own count tells them: the fixture's is off."""
+    judging.counting = False
+    assert await driver.apply(SUBMIT)
+    hand, calls_for = handed_evidence(driver, buffered)
+    if omitted:  # the report's commit then writes no row
+        stops, _ = assignments._REPORTS["history_unavailable"]
+        monkeypatch.setitem(assignments._REPORTS, "history_unavailable", (stops, lambda *args: []))
+    statements: list[str] = []
+    driver.control.conn.set_trace_callback(statements.append)
+    before = driver.observer.admission()
+    with monkeypatch.context() as patch:
+        dying_at(driver, patch, side, commit)
+        with pytest.raises(ProcessDied):
+            hand()
+    await driver._bury()
+    after = driver.observer.admission()
+
+    made = commit - 1 if side == "before" else commit
+    owed = [cause for cause in calls_for[:made] if cause]
+    committed = tuple(sorted(cause for cause in owed if not (omitted and cause == "history_unavailable")))
+    assert statements.count("COMMIT") == made == after["commits"] - before["commits"]
+    assert after["generation"] - before["generation"] == len(committed)
+    assert after["holds"] == ({"run-1": committed} if committed else {})
+    lost = omitted and "history_unavailable" in owed
+    assert driver.look() == (["J5: history_unavailable of run run-1 was required and is not committed"] if lost else [])
+    judging.found.clear()  # it judged the sabotaged report too, without a count
+
+
+async def test_a_commit_of_the_driver_counts_once_under_the_fixtures_count_too(driver) -> None:
+    statements: list[str] = []
+    driver.control.conn.set_trace_callback(statements.append)
+    before = driver.observer.admission()["commits"]
+    await driver.run([SUBMIT, FINISH])
+    assert driver.observer.admission()["commits"] - before == statements.count("COMMIT") > 0
 
 
 async def test_an_event_applied_before_the_frame_that_holds_its_run_is_not_gained_under_the_hold(driver) -> None:
