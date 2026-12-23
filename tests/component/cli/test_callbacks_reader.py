@@ -239,6 +239,30 @@ def test_a_record_emptied_for_a_moment_is_not_a_deleted_run(record):
     assert (reading.events, reading.deleted, reading.position) == ([], False, position)
 
 
+@pytest.mark.parametrize("without_a_line", [
+    lambda path: path.unlink(),
+    lambda path: path.write_text(""),
+    lambda path: path.write_text('{"id": 1, "ty'),
+], ids=["missing", "empty", "half a line"])
+def test_nothing_is_handed_out_while_a_noted_first_line_is_missing(record, without_a_line):
+    """The run can be a new one with the id: its first complete line tells."""
+    record.write(line(1))
+    position = record.read().position
+    ended = [{"id": "launch-1", "offset": 0,
+              "ending": {"reason": "container_died", "time": TS}}]
+    without_a_line(record.path)
+    reading = record.read(position, launches=ended)
+    assert (reading.events, reading.deleted, reading.untold) == ([], False, True)
+    assert (reading.position, reading.latest_ended) == (position, False)
+
+    record.write(line(1))
+    same = record.read(position, launches=ended)
+    assert (reasons(same), same.untold) == (["container_died"], False)
+    record.write(line(1, attempt="second run of the id"))
+    other = record.read(position, launches=ended)
+    assert (other.events, other.deleted) == ([], True)
+
+
 def test_a_symlink_in_place_of_the_record_counts_as_missing(record, tmp_path):
     target = tmp_path / "elsewhere"
     target.write_text(line(1) + "\n")

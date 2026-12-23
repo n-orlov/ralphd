@@ -2950,8 +2950,14 @@ One limit: a callback of a deleted run can be called for a new run with the same
 delete could not remove it, the background process has not removed it since, the callbacks
 directory could not be looked at when the id was used again, and no first line of the old
 record had been noted for it. In every other case the new record's first line shows that the
-run is another one, and the old registration is removed. The worst case is one unwanted
-callback for the new run; the run itself is never touched.
+run is another one, and the old registration is removed; until the new record has that line,
+nothing is called for it. The worst case is one unwanted callback for the new run; the run
+itself is never touched. A callback here is a registration, not a single call: the one that was
+left counts as the new run's from then on, and its command can be called for each of that run's
+wake-ups. `on-event <run-id>` lists it and `on-event <run-id> --remove <id>` ends it. A deleted
+run that left several registrations leaves the new run as many. A first line is noted in a
+registration made when the record had one, else with the first successful call; the callback
+process also remembers the one it read, as long as it runs.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".

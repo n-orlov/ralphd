@@ -1046,6 +1046,71 @@ def test_a_callback_with_a_noted_first_line_is_removed_and_not_called(
     assert callback_files(desk) == {}
 
 
+def an_open_park(desk) -> None:
+    seed(desk, state="running")
+    desk.append("input.parked", kind="secret")
+    register(desk, command=desk.noting())
+    assert desk.registrations()[0]["park"]
+
+
+def an_ending_in_the_run_file(desk) -> None:
+    seed(desk, state="running")
+    register(desk, command=desk.noting())
+    assert desk.watch() == "container_died"
+
+
+def an_ending_found_during_the_new_run(desk) -> None:
+    seed(desk, state="running")
+    register(desk, command=desk.noting())
+
+
+@pytest.mark.parametrize("waiting", [
+    an_open_park, an_ending_in_the_run_file, an_ending_found_during_the_new_run])
+def test_what_waited_for_a_deleted_run_is_not_called_before_the_new_first_line(
+        desk, monkeypatch, waiting):
+    """The delete cannot remove the registration, and the new run's record has
+    no line yet."""
+    waiting(desk)
+    with monkeypatch.context() as patched:
+        removals(desk, patched, lambda path: path.parent.name == "registrations")
+        assert desk.cli("rm", "my-run", "--yes").returncode == 0
+    with directory_of_mode_000(desk, monkeypatch):
+        assert desk.start().returncode == 0
+    assert desk.watch() == "container_died", "of the container it knows"
+
+    record = desk.rdir() / "events.jsonl"
+    assert not record.exists()
+    assert desk.deliver() == []
+    record.write_text('{"id": 1, "ty')
+    assert desk.deliver() == []
+    assert len(desk.registrations()) == 1
+
+    record.unlink()
+    desk.append("plan_review.rejected")
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
+
+
+def test_a_callback_that_nothing_tells_from_the_new_runs_can_be_removed(
+        desk, monkeypatch):
+    """The stated limit: no first line of the old record was noted."""
+    assert desk.start(desk.noting()).returncode == 0
+    [left] = desk.registrations()
+    shutil.rmtree(desk.rdir())
+    with directory_of_mode_000(desk, monkeypatch):
+        assert desk.start().returncode == 0
+    desk.append("state", state="running")
+
+    listed = json.loads(desk.cli("--json", "on-event", "my-run").stdout)
+    assert left["id"] in json.dumps(listed)
+    assert desk.cli("on-event", "my-run", "--remove", left["id"]).returncode == 0
+
+    desk.append("plan_review.rejected")
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
+    assert desk.rdir().exists()
+
+
 def test_the_first_launch_of_a_used_id_is_the_new_runs(desk, monkeypatch):
     """The run file of the old one can be read only once the start is past the
     look for what was left, and a registration of it cannot be read."""

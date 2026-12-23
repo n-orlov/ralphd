@@ -535,6 +535,11 @@ launch.
   the beginning if that is gone, so events can be repeated, with the same ids.
 - **Deleted:** the first line is a different one, or the run directory is gone. A record
   that was empty, or holds no complete line for the moment, is neither.
+- **A first line is noted and the record holds no complete line:** the run can be a new one
+  with the id of a deleted one (§10.2), so nothing is handed out, neither an ending stored in
+  the run file nor the open park a registration began with, and nothing is covered. The
+  record's first complete line decides: the noted one, and what waits goes out; another one,
+  and the run was deleted.
 - **Stated limit:** a change further up that leaves both remembered lines in place is not
   noticed, and after a cut before the latest launch's offset an ending can be missed.
 
@@ -7812,8 +7817,14 @@ id only if the delete could not remove it, the background process has not remove
 since, the callbacks directory could not be looked at when the id was used again, and
 no first line of the old record had been noted for it. In every other case the new
 record's first line shows that the run is another one (§3.3), and the old registration
-is removed. The worst case is one unwanted callback for the new run; the run itself is
-never touched.
+is removed; until the new record has that line, nothing is called for it. The worst case
+is one unwanted callback for the new run; the run itself is never touched. A callback
+here is a registration, not a single call: nothing tells the one that was left from one
+of the new run, so it stays with that run, and its command can be called for each of the
+run's wake-ups until it is removed (`on-event --remove`, `rm`). A deleted run that left
+several registrations leaves the new run as many. A first line is noted in a registration
+made when the record had one, else with the first successful call; the callback process
+also remembers the one it read, as long as it runs.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from

@@ -13,7 +13,10 @@ in the future.
 SHA-256 of that line and of the record's first line, and the number of launch
 endings covered. When the line before the offset is no longer that line, the
 record was cut or rewritten and is read again from the start position; when the
-first line differs, or the run directory is gone, the run was deleted.
+first line differs, or the run directory is gone, the run was deleted. While a
+first line is noted and the record holds no complete line, the run can be a new
+one with the id of a deleted one, so nothing of it is handed out until its first
+line tells.
 
 **Launches** are passed in, in order, as the run file lists them: `id`,
 `offset` and, for an ending the record does not hold, `ending` (`reason`,
@@ -148,6 +151,8 @@ class Reading:
     size: int = 0            # of the record, in bytes
     skipped: int = 0         # bad lines after the position
     deleted: bool = False    # the run is gone, or its id is used again
+    # a first line is noted and the record has none: whose it is cannot be told
+    untold: bool = False
 
 
 def event_object(run: Run, wakeup: Wakeup) -> dict[str, str]:
@@ -482,6 +487,9 @@ def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
             first = next((line[2] for line in _lines(handle, 0)), None)
         if first is not None and position.first not in (None, first):
             return Reading([], position, False, size=size, deleted=True)
+        if first is None and position.first is not None:
+            return Reading([], position, 0 < len(launches) <= position.endings,
+                           size=size, untold=True)
         if (first is not None and position.offset
                 and _line_before(handle, position.offset, size) != position.line):
             position = _rewound(handle, size, start, first)

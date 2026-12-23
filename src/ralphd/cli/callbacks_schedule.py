@@ -91,7 +91,7 @@ def _waiting(run: Run, registration: dict[str, Any], saved: dict | None,
                        start=start, now=now, first_seen=first_seen)
     events = reading.events
     park = registration.get("park")
-    if saved is None and park and not reading.deleted:
+    if saved is None and park and not (reading.deleted or reading.untold):
         # its line lies before the start position, so it is the run's first
         events = [Wakeup(park["id"], park["time"], "input_needed",
                          park["reason"]), *events]
@@ -275,8 +275,10 @@ class Scheduler:
                                  self._first_line.get(key)))
                     continue
                 self._note(key, run, reading)
-                if saved.get(key) is None and _start_is_open(
-                        self.store, registration, settled=settled):
+                if saved.get(key) is None and (reading.untold or _start_is_open(
+                        self.store, registration, settled=settled)):
+                    # a position saved now would drop the park, or keep a start
+                    # that is yet to change
                     inbox.positions[key] = (None, None)
                     live = True
                     continue
@@ -289,10 +291,16 @@ class Scheduler:
                 else:
                     live = True
             inboxes.append(inbox)
-        self._forget(inboxes)
+        self._forget(inboxes, [registration["id"] for registration, _, _ in gone])
         self._stayed, self._staying = self._staying, set()
         if gone:
             self._remove(gone)
+            inbox_of = {inbox.command: inbox for inbox in inboxes}
+            for registration, position, _ in gone:
+                # the caller counts one that stays too, as above
+                if self.store.registration(registration["id"]) is not None:
+                    inbox_of[registration["command"]].positions[
+                        registration["id"]] = (position, position)
         self._remove_run_files()
         return inboxes, idle, live
 
@@ -359,13 +367,15 @@ class Scheduler:
                            "of the record skipped")
         self._skipped[key] = reading.skipped
 
-    def _forget(self, inboxes: list[_Inbox]) -> None:
-        """Drop what is remembered of events and registrations no longer there."""
+    def _forget(self, inboxes: list[_Inbox], gone: list[str]) -> None:
+        """Drop what is remembered of events and registrations no longer there.
+        Those in `gone` still are: if they cannot be removed, their first line
+        tells a new run with the id from theirs."""
         waiting = {key for inbox in inboxes
                    for events in inbox.runs.values() for key in events}
         for key in [k for k in self._first_seen if k not in waiting]:
             del self._first_seen[key]
-        registered = {key for inbox in inboxes for key in inbox.positions}
+        registered = {key for inbox in inboxes for key in inbox.positions} | {*gone}
         for memory in (self._first_line, self._skipped):
             for key in [k for k in memory if k not in registered]:
                 del memory[key]

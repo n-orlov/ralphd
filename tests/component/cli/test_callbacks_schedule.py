@@ -8,6 +8,7 @@ calls are made by the caller's own code, in this process.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -23,7 +24,7 @@ import pytest
 from ralphd.cli.callbacks_caller import Call, caller_environment, make_call
 from ralphd.cli.callbacks_launches import add_launch
 from ralphd.cli.callbacks_reader import Position, read_run, record_size
-from ralphd.cli.callbacks_schedule import Scheduler
+from ralphd.cli.callbacks_schedule import Scheduler, standing
 from ralphd.cli.callbacks_store import Run, Store
 from tests.conftest import with_ralphd_importable
 from tests.event_wait import wait_bound
@@ -527,6 +528,28 @@ def test_the_park_a_registration_began_with_is_delivered_once(desk):
     assert desk.look(at=500).started == []
 
 
+def test_a_park_is_kept_while_the_record_is_empty(desk):
+    """It is not called then, and a call of another run does not cover it."""
+    desk.append("input.parked", kind="secret")
+    first = _digest(desk.record())
+    line = desk.record().read_bytes()
+    desk.register(start={"offset": len(line), "line": first, "first": first,
+                         "endings": 0},
+                  park={"id": "ev-000000000000000000000000", "time": stamp(NOW),
+                        "reason": "secret"})
+    desk.register("other", 2)
+    desk.failed("001", "other")
+    desk.record().write_bytes(b"")
+    assert standing(desk.store, desk.store.registration("cb-00000001")) == (True, 0)
+    assert desk.look(at=45).live
+    assert [desk.delivered(call) for call in range(len(desk.calls()))] == [
+        [("other", "001")]]
+
+    desk.record().write_bytes(line)
+    desk.look(at=50)
+    assert desk.delivered() == [("my-run", "input_needed")]
+
+
 def _digest(record: Path) -> str:
     return hashlib.sha256(record.read_bytes().rstrip(b"\n")).hexdigest()
 
@@ -572,6 +595,49 @@ def test_the_files_of_a_deleted_run_are_removed(desk):
     assert desk.store.run_file(desk.run("gone")) is None
     assert desk.store.run_file(desk.run("reused")) is None
     assert desk.store.run_file(desk.run("kept")) is not None
+
+
+@contextlib.contextmanager
+def _nothing_can_be_removed(monkeypatch):
+    """No callback file: they go by `os.unlink`."""
+    def refused(path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "unlink", refused)
+        yield
+
+
+def test_a_registration_that_cannot_be_removed_holds_no_other_run_back(
+        desk, monkeypatch):
+    left = desk.register("gone", 1)
+    kept = desk.register("kept", 2)
+    desk.failed("001", "gone")
+    desk.failed("002", "kept")
+    shutil.rmtree(desk.record("gone").parent)
+    with _nothing_can_be_removed(monkeypatch):
+        desk.look(at=45)
+        assert desk.store.registration(left) is not None
+        assert desk.delivered() == [("kept", "002")]
+    desk.look(at=50)
+    assert [r["id"] for r in desk.store.registrations()] == [kept]
+
+
+def test_the_first_line_a_look_read_outlasts_a_failed_removal(desk, monkeypatch):
+    """Registered before the record had a line, and never called: only the
+    process knows the first line when the id is used again."""
+    desk.register()
+    desk.append("state", state="running")
+    assert desk.look(at=0).started == []
+    shutil.rmtree(desk.record().parent)
+    with _nothing_can_be_removed(monkeypatch):
+        desk.look(at=1)
+        desk.look(at=2)
+        assert len(desk.store.registrations()) == 1
+    desk.failed("001")  # the record of a new run with the id
+    desk.look(at=100)
+    assert desk.calls() == []
+    assert desk.store.registrations() == []
 
 
 def test_a_run_that_is_there_again_keeps_its_callbacks(desk, monkeypatch):
