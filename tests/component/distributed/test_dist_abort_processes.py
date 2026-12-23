@@ -329,10 +329,13 @@ class Aborting(Node):
         self.kill(self.worker)
 
     async def restart_worker(self) -> None:
-        """Start the next worker and wait for its link to be welcomed."""
-        welcomed = len(self.welcomes)
+        """Start the next worker and wait for a link it dialled itself to be welcomed. The welcome of
+        a `hello` the killed one sent may still be on its way through the relay."""
+        dialled = WorkerRecords(self.directory / "state").attempt()
         self.start_worker("none")
-        await wait_for_event_async(lambda: len(self.welcomes) > welcomed or None, what="the next welcome")
+        await wait_for_event_async(
+            lambda: any(one["attempt"] > dialled for one in self.welcomes) or None, what="the next welcome"
+        )
 
     # ---- the run and its engine -------------------------------------------------------------------
 
