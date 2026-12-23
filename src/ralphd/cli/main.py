@@ -5216,6 +5216,37 @@ def _unreadable_run(run: callbacks_store.Run, reason: str | None) -> str:
             "its waiting events are not counted")
 
 
+@contextlib.contextmanager
+def _service_managed(doing: str):
+    """Exit 1 when the service of the callback process cannot be changed."""
+    from . import callbacks_service
+
+    try:
+        yield callbacks_service
+    except callbacks_service.ServiceError as exc:
+        die(1, str(exc))
+    except OSError as exc:
+        die(1, f"{doing}: {exc.strerror}")
+
+
+def _on_event_install(args) -> None:
+    with _service_managed("the service cannot be installed") as service:
+        manager, path = service.install()
+    obj = {"manager": manager, "installed": str(path)}
+    lines = [f"installed and started: {path}"]
+    if manager == service.SYSTEMD:
+        obj["note"] = service.LINGERING
+        lines.append(f"note: {service.LINGERING}")
+    out(args, obj, "\n".join(lines))
+
+
+def _on_event_uninstall(args) -> None:
+    with _service_managed("the service cannot be uninstalled") as service:
+        path = service.uninstall()
+    out(args, {"removed": [] if path is None else [str(path)]},
+        "nothing to uninstall" if path is None else f"removed {path}")
+
+
 def cmd_on_event(args):
     registering, removing = args.exec_command is not None, args.remove is not None
     if (registering or removing) and args.run_id is None:
@@ -5225,6 +5256,10 @@ def cmd_on_event(args):
         _on_event_register(args, store)
     elif removing:
         _on_event_remove(args, store)
+    elif args.run_id == "install":  # the verbs only without either option
+        _on_event_install(args)
+    elif args.run_id == "uninstall":
+        _on_event_uninstall(args)
     else:
         _on_event_list(args, store)
 
@@ -11406,9 +11441,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_stop)
 
     s = sub.add_parser("on-event", help="run a command on this machine when a "
-                       "run needs attention or ends: register, list, remove")
+                       "run needs attention or ends: register, list, remove; "
+                       "install or uninstall the process that makes the calls")
     s.add_argument("run_id", nargs="?", metavar="run",
-                   help="without it, list the registrations of all runs")
+                   help="without it, list the registrations of all runs. "
+                        "Without --exec and --remove, `install` sets the "
+                        "callback process up as a service of the user (systemd "
+                        "or launchd) and `uninstall` takes that away")
     how = s.add_mutually_exclusive_group()
     how.add_argument("--exec", dest="exec_command", metavar="CMD",
                      help="register CMD for the run; it is run by /bin/sh and "

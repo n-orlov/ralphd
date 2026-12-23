@@ -2038,7 +2038,8 @@ layout is in SPEC.md 3.3.
 registration is live or a deleted run's file is still to be removed: it reads the records,
 asks docker in a thread per run and starts one short-lived caller process per call. It runs
 no job and recovers none. SPEC.md 3.1 and 3.3 describe how it starts, ends and replaces
-itself after an upgrade.
+itself after an upgrade. `on-event install` can also have the user's systemd or launchd run
+it at login (`cli/callbacks_service.py`).
 
 ## 4. Container engine
 

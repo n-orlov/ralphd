@@ -86,11 +86,17 @@ def process_environment(store: Store, environ: Mapping[str, str]) -> dict[str, s
     return env
 
 
+def process_command() -> list[str]:
+    """The command line of the process, for `start_process` and for the service
+    that `on-event install` defines."""
+    return [sys.executable, *FROM_SOURCE, "-P", "-m", "ralphd.cli.callbacks_process"]
+
+
 def start_process(store: Store) -> subprocess.Popen:
     """Start the process, detached: a session of its own, no terminal, `/` as
     its directory and no descriptor of the caller's."""
     return subprocess.Popen(
-        [sys.executable, *FROM_SOURCE, "-P", "-m", "ralphd.cli.callbacks_process"],
+        process_command(),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
         env=process_environment(store, os.environ))

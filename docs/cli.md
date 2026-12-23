@@ -3013,6 +3013,10 @@ what is registered, and remove it. What wakes it and what it reads on stdin is u
 | `ralphctl on-event <run-id> --exec CMD` | registers `CMD` for an existing run |
 | `ralphctl on-event [<run-id>]` | lists the registrations, of all state directories or of one run |
 | `ralphctl on-event <run-id> --remove [ID]` | removes one registration of the run, or all of them |
+| `ralphctl on-event install`, `uninstall` | sets the [callback process](#the-callback-process) up as [a service of your user](#on-event-install-and-uninstall), or takes that away |
+
+`install` and `uninstall` are these verbs only when neither `--exec` nor `--remove` is given;
+with one of them the word is a run id.
 
 `CMD` is run by `/bin/sh`. **It is visible in the argument list of the `ralphctl` process,
 and in the shell's history, when it is registered, so keep a secret in a file that the
@@ -5728,6 +5732,41 @@ One background process per user makes the calls, for the runs of every state dir
 - After an upgrade of `ralphctl` it replaces itself with the new code.
 - It logs to `log` in the callbacks directory (`~/.local/state/ralphd/callbacks/`), at most
   1 MiB plus one older `log.1`. The log never holds a command or text from an event.
+
+#### `on-event install` and `uninstall`
+
+Without a service, calls that are due after a crash or a reboot wait for your next `ralphctl`
+command. `ralphctl on-event install` has the service manager of your user start the process
+at login:
+
+- **systemd** (a user manager that `systemctl --user` reaches): it writes
+  `ralphd-callbacks.service` in your unit directory (`$XDG_CONFIG_HOME/systemd/user`, else
+  `~/.config/systemd/user`), enables it and starts it.
+- **macOS**: it writes the launchd agent `ralphd.callbacks`
+  (`~/Library/LaunchAgents/ralphd.callbacks.plist`) and loads it.
+- **Neither**: it installs nothing, says that callbacks continue with the next `ralphctl`
+  command, and exits `1`.
+
+The definition runs the same process as `ralphctl` starts, with the Python that ran
+`install`, and restarts it only after a failure. It holds no registered command and no
+environment, so the service uses the default callbacks directory. A service that finds
+nothing registered, or a process already running, ends at once; `ralphctl` starts the
+process on demand as ever. When the process ends, systemd leaves alone what a command left
+running outside its process group.
+
+A systemd user service starts at boot, without a login, only with lingering enabled
+(`loginctl enable-linger`). `install` says so and does not enable it.
+
+`ralphctl on-event uninstall` disables and removes what `install` wrote, and exits `0` when
+there is nothing. Both verbs can be repeated; a repeat of `install` restarts a running
+service only when its definition changed. **A stop by the service manager, for example at
+logout or shutdown, may kill a call under way. That call is then made again,** with the same
+event ids.
+
+With `--json`, `install` prints `{"manager": "systemd"|"launchd", "installed": "<file>"}`,
+with a `note` about lingering for systemd, and `uninstall` prints `{"removed": ["<file>"]}`,
+an empty list when there was nothing. Both exit `1` when the service manager refuses a step
+or cannot be reached to disable a definition that is there, which then stays.
 
 ## Notes for AI agents driving ralphctl
 

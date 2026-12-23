@@ -56,6 +56,14 @@ AMBIENT_HOME_ALLOWLIST: list[dict[str, str]] = [
                    "the default has to be that account's home."),
     },
     {
+        "path": "cli/callbacks_service.py",
+        "line": "68",
+        "code": "home = Path.home()",
+        "reason": ("`on-event install` puts the service definition where the service "
+                   "manager of the operator's own account reads it: its launchd "
+                   "agents, or its systemd user units, where XDG_CONFIG_HOME wins."),
+    },
+    {
         "path": "cli/main.py",
         # Task 028 (#157, requirement D.4) added the `est` column's
         # `task_progress_budget_estimate` import above this read, shifting
