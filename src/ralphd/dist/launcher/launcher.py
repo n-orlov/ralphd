@@ -297,6 +297,9 @@ class Launcher:
             self._standing_effects.clear()
             if seam.enabled("launcher_start_reconcile"):
                 self._reconcile()
+            else:  # disabled: an engine of an earlier launcher is taken to have died with it
+                for path in _records_of(states):
+                    self._settle_row(path, looked_at=False)
         except BaseException:
             lock.release()
             raise
@@ -450,7 +453,7 @@ class Launcher:
         for directory in _records_of(os.path.join(self.run_root, EFFECTS_DIR)):
             self._finish_begin(directory)
 
-    def _settle_row(self, path: str) -> None:
+    def _settle_row(self, path: str, *, looked_at: bool = True) -> None:
         try:
             row = read_record(path, RECORD_FIELDS, self.fs)
             if row is None or path != state_path(self.run_root, row["assignment"]):
@@ -459,7 +462,10 @@ class Launcher:
         except UnreadableRecord:  # answered `unreadable`, never written over
             return
         if record is not None and record["state"] in ("starting", "live") and engine_records.is_run_id(record["run"]):
-            self._observe_adopted(record)
+            if looked_at:
+                self._observe_adopted(record)
+            else:
+                self._write_exit(record, "failed", "record", None)
 
     def _finish_begin(self, directory: str) -> None:
         """The never-started decision of the assignment of `directory` that a `begin` alone left open."""

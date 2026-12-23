@@ -69,18 +69,13 @@ class Cluster:
         self.to_controller: deque[str] = deque()
         self.engines: dict[str, FakeEngine] = {}
         self.killed: dict[str, int] = {}  # assignment -> the signal its engine died of
-        for actor in (tapped.CONTROLLER, WORKER, LAUNCHER):
+        for actor in (tapped.CONTROLLER, WORKER):
             self.tap.started(actor)
 
         self.run_root = path / "runs"
         self.run_root.mkdir()
         write_record(engine_records.run_root_marker_path(self.run_root), {"identity": "inst-a"})
-        launcher = Launcher(
-            run_root=self.run_root, engine_command=["engine"], launch_timeout=30, clock=FakeClock(),
-            fs=self.tap.filesystem(LAUNCHER), spawn=self.tap.spawn(LAUNCHER, self._spawn),
-        )
-        launcher.open()
-        self.launcher = self.tap.launcher(LAUNCHER, launcher)
+        self.open_launcher()
 
         (path / "state").mkdir()
         self.records = self.tap.store(WORKER, WorkerRecords(path / "state", fs=self.tap.filesystem(WORKER)))
@@ -118,6 +113,19 @@ class Cluster:
 
     # ---- the launcher and its engines --------------------------------------------------------------
 
+    def open_launcher(self) -> None:
+        self.tap.started(LAUNCHER)
+        launcher = Launcher(
+            run_root=self.run_root, engine_command=["engine"], launch_timeout=30, clock=FakeClock(),
+            fs=self.tap.filesystem(LAUNCHER), spawn=self.tap.spawn(LAUNCHER, self._spawn),
+        )
+        launcher.open()
+        self.launcher = self.tap.launcher(LAUNCHER, launcher)
+
+    def end_launcher(self) -> None:
+        self.launcher.close()
+        self.tap.died(LAUNCHER)
+
     def _spawn(self, argv):
         launch = engine_records.read_launch_argument(argv[-1])
         engine = FakeEngine(
@@ -140,6 +148,10 @@ class Cluster:
     async def _query(self, run: str, assignment: str):
         return self.launcher.handle({"verb": "query", "run": run, "assignment": assignment})
 
+    async def _report(self, entry) -> None:
+        if self.session is not None:
+            await self.session.report(entry)
+
     async def _bind(self) -> None:
         return None
 
@@ -148,7 +160,17 @@ class Cluster:
 
     # ---- the link ----------------------------------------------------------------------------------
 
-    async def connect(self) -> None:
+    def cut(self) -> None:
+        """The link ends, with what it still carried."""
+        self.session.close()
+        self.session = None
+        delivery.end_link(
+            self.controller, self.ledger, "node-a", self.controller.links["node-a"].link, "closed"
+        )
+        self.to_worker.clear()
+        self.to_controller.clear()
+
+    async def connect(self, attempt: int = 1) -> None:
         sent: list[str] = []
 
         async def keep(message: str) -> None:
@@ -158,7 +180,7 @@ class Cluster:
             store=self.records, bind=self._bind, query=self._query, run_root=str(self.run_root),
             node="node-a", identity="inst-a", clock=FakeClock(),
         )
-        assert (await scanner.hello(1, keep)).failed is None
+        assert (await scanner.hello(attempt, keep)).failed is None
         self.tap.sent(WORKER, sent[0])
 
         async def deliver(message: str, text=None) -> None:
@@ -178,7 +200,7 @@ class Cluster:
             store=self.records, launches=self.launches, send=self.tap.sender(WORKER, send), node="node-a",
             identity="inst-a", clock=self.controller.clock, retransmit_interval=INTERVAL,
             read_event=lambda event: read_event(str(self.run_root / event["run"]), event),
-            read_launcher=self._query, attempt=1, commands=self.commands,
+            read_launcher=self._query, attempt=attempt, commands=self.commands,
         )
         await links.admit(self.controller, self.ledger, admission, number, connection)
         self.look()
@@ -203,12 +225,18 @@ class Cluster:
         raise AssertionError("the link never fell quiet")
 
     async def ingest(self) -> None:
-        self.launcher.poll()
-        await Ingestor(
-            store=self.records, query=self._query, report=self.session.report, run_root=self.run_root,
-            clock=FakeClock(), buffered=self.session.publish, live=self.session.live,
-        ).ingest()
+        await self.look_at_the_source()
         await self.pump()
+
+    async def look_at_the_source(self) -> None:
+        """One look of the worker's ingestion, told to its session if it has one."""
+        self.launcher.poll()
+        session = self.session
+        told = {} if session is None else {"buffered": session.publish, "live": session.live}
+        await Ingestor(
+            store=self.records, query=self._query, report=self._report, run_root=self.run_root,
+            clock=FakeClock(), **told,
+        ).ingest()
 
 
 async def turns() -> None:
@@ -223,13 +251,19 @@ def cluster(tmp_path):
     one.close()
 
 
-async def run_live(cluster: Cluster, script=SCRIPT) -> str:
+async def run_started(cluster: Cluster, script=SCRIPT) -> str:
+    """The run's engine runs, and the worker has not looked at it."""
     await ask(cluster.controlling.admin, "submit", run="run-1", payload=script, node=None)
     await cluster.connect()
     cluster.controller.clock.advance(INTERVAL)  # nothing acknowledged yet: the assignment goes again
     await cluster.pump()
     assert await cluster.launches.start_pending()
     [assignment] = cluster.engines
+    return assignment
+
+
+async def run_live(cluster: Cluster, script=SCRIPT) -> str:
+    assignment = await run_started(cluster, script)
     await cluster.ingest()
     return assignment
 

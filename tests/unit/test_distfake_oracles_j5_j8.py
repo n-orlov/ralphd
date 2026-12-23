@@ -404,6 +404,9 @@ J6 = {
     "no_engine_ran": (settled(records=(engine("start"),)), ("no engine of a-1 ran",)),
     "another_outcome_than_the_engines": (settled(verdict_of("failed", "child")), ("exited succeeded",)),
     "a_killed_engine_said_to_succeed": (settled(records=RAN[:2] + (engine("kill"),)), ("killed",)),
+    "an_end_before_the_engines_last_event": (
+        settled(records=(*RAN[:2], engine("event", seq=1, content={}), RAN[2])), ("after 0 events", "ended after 1"),
+    ),
     "the_engine_still_lives": (settled(records=RAN[:2]), ("lives",)),
     "the_launcher_has_no_exit": (settled(state="live"), ("the launcher has a-1 as live",)),
     "a_cancelled_launch_that_ran": (settled(NEVER, state="cancelled"), ("engine of a-1 ran",)),

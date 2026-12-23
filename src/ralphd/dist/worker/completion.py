@@ -72,7 +72,8 @@ def construct(
     if state != "exited" or outcome not in frames.EXIT_OUTCOMES or evidence not in frames.EXIT_EVIDENCE:
         if seam.enabled("completion_built_from_evidence"):
             return None
-        outcome, evidence = "succeeded", "child"  # what no evidence says
+        # disabled: an engine with no evidence of its end is taken for one that died and recorded none
+        outcome, evidence = "failed", "child"
     final = buffered[-1]["seq"] if buffered else 0  # the last record is never trimmed
     return "finished", _tuple(assignment, epoch, outcome, evidence, final)
 

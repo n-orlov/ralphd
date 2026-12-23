@@ -557,8 +557,8 @@ alone, never a worker's buffer or memory:
   than its own engine holds it, and no accepted link's attempt is at or below an earlier accepted or
   failed one.
 - **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its
-  outcome, a never-started form the launcher's never-started state and no engine. None stands while its
-  engine lives, and a committed one never changes.
+  outcome, after all the events it wrote, a never-started form the launcher's never-started state and no
+  engine. None stands while its engine lives, and a committed one never changes.
 - **J7, stop and holds.** Neither is lifted. A held or stopped run gains no assignment, tuple, verdict,
   position, event, command, answer or acceptance, judged by the generation of each commit that has one
   and by the run before and after each transition. A worker with no authority since it started asks for

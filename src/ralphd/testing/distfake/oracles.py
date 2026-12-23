@@ -667,8 +667,8 @@ def _untrue(
     signalled: bool,
 ) -> str | None:
     """What a verdict says that the engine did not do. An exited one needs an engine that ran and the
-    outcome it recorded, or with none the outcome of a killed one; a never-started one needs the
-    launcher's never-started disposition."""
+    outcome it recorded, or with none the outcome of a killed one, and all the events it wrote; a
+    never-started one needs the launcher's never-started disposition."""
     evidence = (verdict.get("tuple") or {}).get("evidence")
     outcome, launched = verdict["outcome"], _launched(durable, assignment)
     ran = any(one["record"] == "lock" for one in records)
@@ -678,10 +678,15 @@ def _untrue(
         if launched["state"] != "exited":
             return f"of an exit and the launcher has {assignment} as {launched['state']}"
         exits = [one["outcome"] for one in records if one["record"] == "exit"]
-        if exits:
-            return None if outcome == exits[-1] else f"and the engine exited {exits[-1]}"
         died = "aborted" if signalled else "failed"
-        return None if outcome == died else f"and the engine was killed, which is {died}"
+        if exits and outcome != exits[-1]:
+            return f"and the engine exited {exits[-1]}"
+        if not exits and outcome != died:
+            return f"and the engine was killed, which is {died}"
+        wrote = sum(one["record"] == "event" for one in records)
+        if verdict["final"] != wrote:
+            return f"after {verdict['final']} events and the engine ended after {wrote}"
+        return None
     if evidence in ("cancelled", "refused"):
         if ran:
             return f"of a launch that was {evidence} and an engine of {assignment} ran"

@@ -196,7 +196,7 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "failed_scan_header_only": (_row("causes", "failed_scan_header_only", "unstable_reading", "J5"),),
     "launcher_start_reconcile": (
-        _row("verdicts", "launcher_start_reconcile", "engine_gone_across_a_restart", "J6"),
+        _row("verdicts", "launcher_start_reconcile", "engine_succeeded_across_a_restart", "J6"),
     ),
     "pidfd_signal": (_row("verdicts", "pidfd_signal", "pid_reused", "J6"),),
     "completion_built_from_evidence": (

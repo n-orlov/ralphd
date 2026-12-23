@@ -143,7 +143,7 @@ final_not_below_buffered J5 causes tuple_below_the_buffer
 launcher_scoped J5 causes another_launcher_beside_it
 launcher_probe_serialized J5 causes query_during_a_decision
 failed_scan_header_only J5 causes unstable_reading
-launcher_start_reconcile J6 verdicts engine_gone_across_a_restart
+launcher_start_reconcile J6 verdicts engine_succeeded_across_a_restart
 pidfd_signal J6 verdicts pid_reused
 completion_built_from_evidence J6 verdicts engine_running
 holds_never_lift J7 verdicts two_frames_of_a_held_run
