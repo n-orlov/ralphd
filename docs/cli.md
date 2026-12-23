@@ -3027,7 +3027,7 @@ A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same
 for the same run again changes nothing and gives the same id. After a removal, registering
 gives a new one. Registering needs only the right to read the run directory, and returns at
 once: it waits for neither the callback process nor a call. It records the
-[variables a call gets](#run-callbacks-what-wakes-one-and-what-it-receives) as they are now.
+[variables a call gets](#how-the-command-is-run) as they are now.
 
 **Where it starts.** At the end of the record's complete lines: what has happened is not
 sent. A condition still in force is, and only that: the question a parked run is waiting
@@ -3037,9 +3037,11 @@ register, so an answer given before the first call takes nothing back. Register 
 ending for the current one and then miss what follows.
 
 **What a callback does not do.** It works only while this machine is on, and what was not
-delivered before `rm` is lost. A call is a hint, not the source of truth: it can repeat,
-and it says nothing a model or a job wrote. It cannot answer or change a run. There is no
-webhook and no remote target.
+delivered before `rm` is lost. The engine's
+[`on_complete_cmd`](architecture.md#completion-hook-prd-req-26) and its notifier are something else and
+stay as they are. A call is a hint, not the source of truth: it can repeat, and it says
+nothing a model or a job wrote. It cannot answer or change a run. There is no webhook and no
+remote target. See also [the limits](#limits-of-a-callback).
 
 The listing shows, per registration, its id, run, state directory, creation time, how many
 events wait, `live` or `idle` (the latest launch has ended and all of it was delivered) and,
@@ -5718,14 +5720,33 @@ runs.
 - The same event can be delivered twice, for example after a crash between the command's
   success and its being noted. It has the same `id` then.
 
+### How the command is run
+
+- `/bin/sh` runs it from a script file in the callbacks directory, so the registered text is
+  in no argument list of a process that ralphd starts. The JSON is on stdin only, never in an
+  argument or an environment variable. The output is discarded.
+- The working directory is your home.
+- The environment holds only these variables, as they were when the callback was registered:
+  `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`,
+  `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `RALPHD_DOCKER`,
+  `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG` (the shell may add its own, such as
+  `PWD`). Registrations of the same command share their calls, which use the variables of the
+  newest one. A command that needs a secret reads it from its own file.
+- After 120 s its process group gets SIGTERM, and SIGKILL 10 s later; that is a failure.
+- Success is exit code 0. A busy receiver exits non-zero and is tried again.
+- A call ends when its shell ends, and what is left of its process group is then killed. Work
+  that is meant to outlive the call has to leave the group.
+- One call at a time per command; different commands do not wait for each other. Removing a
+  registration does not stop a call under way.
+
 ### The callback process
 
 One background process per user makes the calls, for the runs of every state directory.
 
 - While a registration is live, every `ralphctl` command starts it if it is not running. The
   command's output and exit code stay as they are. A crash or a reboot needs no clean-up.
-- It is detached: no terminal, the working directory `/`, and only the variables a call
-  gets, plus `RALPHD_CALLBACKS_DIR` when it is set. It looks at the records every 2 s.
+- It is detached: no terminal, the working directory `/`, and only the
+  [variables a call gets](#how-the-command-is-run), plus `RALPHD_CALLBACKS_DIR` when it is set. It looks at the records every 2 s.
 - It exits when no registration is live: every run's latest launch has ended and all of it
   has been delivered. It also stays while a file of a deleted run could not be removed, or a
   registration or run file cannot be read, and tries again at every look. SIGTERM ends it at once; a call under way goes on and keeps its result.
@@ -5768,6 +5789,32 @@ with a `note` about lingering for systemd, and `uninstall` prints `{"removed": [
 an empty list when there was nothing. Both exit `1` when the service manager refuses a step
 or does not answer. A definition that `uninstall` could not disable then stays, and one that
 `install` was about to change is put back; repeat the command when the manager answers again.
+
+### Limits of a callback
+
+- Calls are made only while the client machine is on, and a wake-up not delivered before
+  `rm` is lost.
+- Delivery can repeat, with the same event ids. One exception to "same": removing a run's
+  last registration removes what ralphd noted of its launches, so registering again can give
+  the run's current ending a new id.
+- **Register after `resume` has returned.** A first registration that races a `resume`, or
+  comes before the first `budget_seeded` line of a container that an older `ralphctl`
+  launched, can take the previous launch's ending for the current one and go idle. Wake-ups
+  and the ending of that launch may then be missed.
+- A `resume` by an older `ralphctl`, or from another user's account, is not seen as a new
+  launch: its wake-ups and its ending may not be delivered.
+- A record whose end was cut off is read again, so events can repeat. A change further up
+  that leaves the first and the last read line in place is not noticed, and after a cut back
+  into an earlier launch an ending can be missed.
+- If the process that makes one call is killed, the command has no time limit any more, and
+  the next call waits until every process that kept the inherited lock file open has ended,
+  a detached one included. A command or child that closes or unlocks that file, for example a
+  program that replaces the shell and closes what it does not know, is not waited for, so a
+  retry can run beside it.
+- A stop by the service manager may kill a call under way, which is then made again.
+- A workspace that contains your home shows the callbacks directory, the registered commands
+  included, to the job, as it does every other file there. Which directories a run mounts is
+  not checked for this.
 
 ## Notes for AI agents driving ralphctl
 

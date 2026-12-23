@@ -5247,6 +5247,10 @@ def _on_event_uninstall(args) -> None:
         "nothing to uninstall" if path is None else f"removed {path}")
 
 
+# what `on-event <word>` does instead of listing the registrations of a run <word>
+_ON_EVENT_VERBS = {"install": _on_event_install, "uninstall": _on_event_uninstall}
+
+
 def cmd_on_event(args):
     registering, removing = args.exec_command is not None, args.remove is not None
     if (registering or removing) and args.run_id is None:
@@ -5256,10 +5260,8 @@ def cmd_on_event(args):
         _on_event_register(args, store)
     elif removing:
         _on_event_remove(args, store)
-    elif args.run_id == "install":  # the verbs only without either option
-        _on_event_install(args)
-    elif args.run_id == "uninstall":
-        _on_event_uninstall(args)
+    elif args.run_id in _ON_EVENT_VERBS:  # the verbs only without either option
+        _ON_EVENT_VERBS[args.run_id](args)
     else:
         _on_event_list(args, store)
 
