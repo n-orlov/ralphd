@@ -134,6 +134,14 @@ class InboxLock(FileLock):
         self.fileno()
         self._store._write_json(self._store._inbox_path(self._command, "json"), record)
 
+    def write_script(self) -> Path:
+        """Write the script of the inbox, which holds the command as it was
+        given, so that no argument list has to hold it."""
+        self.fileno()
+        path = self._store.script_path(self._command)
+        self._store._replace(path, os.fsencode(self._command) + b"\n")
+        return path
+
 
 class Registry:
     """Writes and removals of registration and run files, under the registry
@@ -352,7 +360,9 @@ class Store:
     def _write_json(self, path: Path, record: dict[str, Any]) -> None:
         if self._newer(path):
             raise NewerSchema(f"{path} is of a newer ralphctl and is left alone")
-        data = (json.dumps({**record, "schema": SCHEMA}) + "\n").encode("ascii")
+        self._replace(path, (json.dumps({**record, "schema": SCHEMA}) + "\n").encode("ascii"))
+
+    def _replace(self, path: Path, data: bytes) -> None:
         self._ensure_dir(path.parent)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
         try:
