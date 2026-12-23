@@ -1417,3 +1417,123 @@ def test_a_registration_that_cannot_be_stored_leaves_nothing_of_a_deleted_run(
 
     assert serve(desk.store) == 0
     assert callback_files(desk) == {}
+
+
+# -- a registration that is skipped keeps the run file ------------------------
+
+def rewrite(desk: Desk, change, run: Run | None = None) -> Path:
+    """Put `change` of what the newest registration of `run` holds in its place."""
+    run = run or desk.run()
+    newest = max(desk.store.registrations(run), key=lambda record: record["createdAt"])
+    path = desk.store.root / "registrations" / f"{newest['id']}.json"
+    path.write_text(change(json.loads(path.read_text())))
+    return path
+
+
+def newer(record: dict) -> str:
+    return json.dumps({**record, "schema": 2})
+
+
+SKIPPED = {
+    "newer": newer,
+    "newer that names no run": lambda record: json.dumps({"schema": 7}),
+    "newer that names half a run": lambda record: json.dumps(
+        {"schema": 2, "stateDir": record["stateDir"]}),
+    "damaged": lambda record: "not json",
+    "without a schema": lambda record: json.dumps({**record, "schema": None}),
+    "of this schema that names no run": lambda record: json.dumps({"schema": 1}),
+}
+
+
+@pytest.mark.parametrize("change", SKIPPED.values(), ids=SKIPPED.keys())
+def test_rm_keeps_the_run_file_while_a_registration_it_skips_is_left(desk, change):
+    """And the look after that file is gone removes the run file."""
+    seed(desk)
+    register(desk)
+    register(desk, command="false")
+    path = rewrite(desk, change)
+    content = path.read_bytes()
+    marker = desk.store.run_file_path(desk.run())
+    desk.mark("exited")
+
+    result = desk.cli("rm", "my-run", "--yes", "--force")
+
+    assert result.returncode == 0, result.stderr
+    said_left(result, path)
+    assert not desk.rdir().exists()
+    assert desk.store.registrations(desk.run()) == []
+    assert marker.is_file()
+    Scheduler(desk.store).look()
+    assert marker.is_file()
+    assert path.read_bytes() == content
+    if content != b'{"schema": 1}':  # that one is read as any file of its schema
+        log = (desk.store.root / "log").read_text()
+        assert f"registrations/{path.name} " in log
+
+    path.unlink()
+    Scheduler(desk.store).look()
+
+    assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("by_id", [True, False])
+def test_removing_the_registrations_keeps_the_run_file_of_a_newer_one(desk, by_id):
+    seed(desk)
+    register(desk)
+    register(desk, command="false")
+    path = rewrite(desk, newer)
+    content = path.read_bytes()
+    (mine,) = desk.store.registrations(desk.run())
+
+    result = desk.cli("on-event", "my-run", "--remove",
+                      *((mine["id"],) if by_id else ()))
+
+    assert result.returncode == 0, result.stderr
+    assert kept(desk) == (0, True)
+    assert path.read_bytes() == content
+
+    # once it is gone, the next removal of the last one takes the run file
+    path.unlink()
+    register(desk)
+    (mine,) = desk.store.registrations(desk.run())
+    assert desk.cli("on-event", "my-run", "--remove", mine["id"]).returncode == 0
+    assert callback_files(desk) == {}
+
+
+def test_a_newer_registration_of_another_run_keeps_no_run_file(desk):
+    seed(desk)
+    seed(desk, "other-run")
+    register(desk)
+    register(desk, "other-run")
+    path = rewrite(desk, newer, desk.run("other-run"))
+    content = path.read_bytes()
+
+    result = desk.cli("rm", "my-run", "--yes")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert not desk.store.run_file_path(desk.run()).exists()
+    assert desk.store.run_file_path(desk.run("other-run")).is_file()
+    assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("commands", [(), ("false",)])
+def test_a_start_is_refused_for_a_newer_registration_of_the_deleted_run(desk, commands):
+    seed(desk)
+    register(desk)
+    path = rewrite(desk, newer)
+    content = path.read_bytes()
+    assert desk.cli("rm", "my-run", "--yes").returncode == 0
+
+    result = desk.start(*commands)
+
+    assert result.returncode == 1
+    assert f"Remove {path} and start again" in result.stderr
+    assert not desk.calls("run")
+    assert not desk.rdir().exists() and not desk.cdir().exists()
+    assert path.read_bytes() == content
+    assert desk.store.run_file_path(desk.run()).is_file()
+
+    path.unlink()
+    assert desk.start().returncode == 0
+    assert callback_files(desk) == {}

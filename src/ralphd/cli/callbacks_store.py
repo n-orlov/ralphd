@@ -24,8 +24,9 @@ compared byte for byte. Both keys are SHA-256 digests, so no file name holds
 command text.
 
 JSON files are replaced atomically and carry `"schema": 1`. One with a higher
-number is left alone: not read, not overwritten, not removed, and named in the
-log. Lock files are never replaced or removed.
+number is left alone: not used, not overwritten, not removed, and named in the
+log. Of such a registration only the run it names is read, when a run file is to
+be removed. Lock files are never replaced or removed.
 
 Nothing is created until something is written or locked, so a user with no
 callback has no directory. Nothing here is ever written into a run or config
@@ -35,6 +36,7 @@ directory, and no error or log line quotes a file's content.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -202,11 +204,14 @@ class Registry:
     def drop_run(self, run: Run) -> OSError | None:
         """Remove the run file once no registration of the run is left, and
         never before: `start` looks for nothing but that file to tell whether a
-        used id has callbacks. A registration that cannot be read can be this
-        run's, so the run file stays and the error is given."""
+        used id has callbacks. A registration that cannot be read, or that is
+        skipped and not known to be another run's, can be this run's, so the run
+        file stays and the error is given."""
         unread: list[OSError] = []
         if self._store.registrations(run, unread) or unread:
             return unread[0] if unread else None
+        if (skipped := self._store.skipped_registration(run)) is not None:
+            return skipped
         self.remove_run(run)
         return None
 
@@ -232,22 +237,32 @@ class Store:
         """The readable registrations, of one run or of all, ordered by id.
         `unread` gets the error of each file that is there and cannot be read,
         whose run is so not known."""
-        try:
-            names = sorted(os.listdir(self.root / "registrations"))
-        except FileNotFoundError:
-            return []
         records = []
-        for name in names:
-            if not name.endswith(".json"):
-                continue
-            path = self._registration_path(name[:-len(".json")])
-            record = None if path is None else self._read_json(path, unread)
+        for path in self._registration_files():
+            record = self._read_json(path, unread)
             if record is None:
                 continue
             if run is None or (record.get("stateDir"), record.get("run")) == (
                     run.state_dir, run.run_id):
                 records.append(record)
         return records
+
+    def skipped_registration(self, run: Run) -> OSError | None:
+        """For `run` with no registration that `registrations` gives: the error
+        of a file it passes over, for a higher schema or for what is in it, that
+        names `run` or no run, so it is not known to be another run's."""
+        for path in self._registration_files():
+            try:
+                record = _parse(path.read_bytes())
+            except FileNotFoundError:
+                continue
+            named = ((record.get("stateDir"), record.get("run"))
+                     if isinstance(record, dict) else (None, None))
+            if (named == (run.state_dir, run.run_id)
+                    or not all(isinstance(part, str) for part in named)):
+                return OSError(errno.EPERM, "a registration of a newer ralphctl, "
+                               "or a damaged one, is left alone", str(path))
+        return None
 
     def registration(self, registration_id: str) -> dict[str, Any] | None:
         path = self._registration_path(registration_id)
@@ -392,6 +407,15 @@ class Store:
         if not _REGISTRATION_ID.fullmatch(registration_id):
             return None
         return self.root / "registrations" / f"{registration_id}.json"
+
+    def _registration_files(self) -> list[Path]:
+        try:
+            names = sorted(os.listdir(self.root / "registrations"))
+        except FileNotFoundError:
+            return []
+        paths = (self._registration_path(name[:-len(".json")])
+                 for name in names if name.endswith(".json"))
+        return [path for path in paths if path is not None]
 
     def _run_path(self, run: Run, suffix: str) -> Path:
         return self.root / "runs" / f"{run.key}.{suffix}"

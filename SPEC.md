@@ -503,7 +503,9 @@ A **run** there is its state directory, resolved to a real path, plus its run id
 run id in two registries is two runs. An **inbox** is a command string, compared byte for
 byte, across runs and registries. Both keys are SHA-256 digests. JSON files are replaced
 atomically, so a reader sees a whole file, and carry `"schema": 1`; a file with a higher
-number is neither read, overwritten nor removed, and is named in the log. The locks are
+number is neither used, overwritten nor removed, and is named in the log. Of a
+registration with a higher number only the run it names (`stateDir`, `run`) is read, to
+tell whether a run file is still needed. The locks are
 `flock`s, which the kernel frees when their holder dies, and a lock file is never replaced
 or removed. A `start` or `resume` takes a run's launch lock exclusively and grows its file
 by one byte; the callback process takes it shared. No command and no trace of a callback
@@ -682,8 +684,9 @@ then starts, for each inbox, the call that is due.
   left of. Bad record lines and a registration that cannot be read are counted in the log once.
 - A run with a registration has a run file. The run file is written before the first
   registration, and every removal takes the registrations first: the run file goes only once
-  none of the run is left and every registration file could be read, since one that cannot be
-  read may be the run's.
+  none of the run is left, one of a higher schema included, and none may be the run's: a
+  registration file that cannot be read, and a damaged one or one of a higher schema that
+  names no run, keeps it.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.
@@ -7810,8 +7813,8 @@ cannot be listed or read there changes neither its output nor its exit code, up 
 callbacks directory without any access. With one, the files are a deleted run's:
 `start` removes the registrations of the id and then the run file. If it cannot, it
 exits `1` with no image built and nothing created, says that the callbacks are left from
-a deleted run of that id and names the path to remove: a file it cannot remove, a registration file it
-cannot read, which may be one of them, or a directory it cannot list.
+a deleted run of that id and names the path to remove: a file it cannot remove, a registration file
+that keeps the run file (§3.3), or a directory it cannot list.
 
 **Stated limit:** a callback of a deleted run can be called for a new run with the same
 id only if the delete could not remove it, the background process has not removed it
