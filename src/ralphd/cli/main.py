@@ -8541,20 +8541,22 @@ def _forget_previous_callbacks(run_id: str, *, chosen: bool) -> None:
     """PRD C.2: a `start` that uses the id of a deleted run again removes what
     that run's callbacks left, whether it registers one itself or not. If it
     cannot, it stops before anything is created: the old callbacks would be
-    called for the new run. A file that cannot be read does not say whose it is,
-    so it stops only a start whose id was `chosen`, not one with a new id."""
+    called for the new run. An id without a run file has none, whatever else of
+    the callbacks cannot be read. When neither that file nor the registrations
+    can be looked at, only a start whose id was `chosen` is stopped, not one
+    with a new id."""
     from . import callbacks_register
 
     try:
-        unread = callbacks_register.forget_previous(
+        unknown = callbacks_register.forget_previous(
             callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id))
     except (OSError, callbacks_store.StoreError) as exc:
         die(1, f"callbacks left from a deleted run {run_id} cannot be removed "
                f"({_callbacks_problem(exc)}); the run is not started")
-    if unread is not None and chosen:
-        die(1, f"a callback file cannot be read ({_callbacks_problem(unread)}) "
-               f"and may be left from a deleted run {run_id}; the run is not "
-               "started. A start without --run-id is not held up by it")
+    if unknown is not None and chosen:
+        die(1, f"it cannot be told whether callbacks are left from a deleted run "
+               f"{run_id} ({_callbacks_problem(unknown)}); the run is not started. "
+               "A start without --run-id is not held up by it")
 
 
 def _callbacks_problem(exc: Exception) -> str:

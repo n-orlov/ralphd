@@ -489,7 +489,7 @@ umask. Nothing creates it before something is written or locked there.
 ~/.local/state/ralphd/callbacks/     # RALPHD_CALLBACKS_DIR overrides
 ├── registry.lock                    # held for every write or removal of the next two
 ├── registrations/cb-<8 hex>.json    # one registration: one command for one run
-├── runs/<run key>.json              # one run file per run that has registrations
+├── runs/<run key>.json              # one run file per run: there while it has registrations
 ├── runs/<run key>.lock              # that run's launch lock
 ├── inboxes/<inbox key>.json         # one inbox, written only under its lock
 ├── inboxes/<inbox key>.lock         # the inbox lock
@@ -675,6 +675,10 @@ then starts, for each inbox, the call that is due.
 - The registrations and run file of a deleted run are removed, after a second look under the
   registry lock: the run may be there again. So is a deleted run's file that no registration is
   left of. Bad record lines and a registration that cannot be read are counted in the log once.
+- A run with a registration has a run file. The run file is written before the first
+  registration, and every removal takes the registrations first: the run file goes only once
+  none of the run is left and every registration file could be read, since one that cannot be
+  read may be the run's.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.
@@ -7793,9 +7797,14 @@ unquoted command.
 **An id used again.** Every `start`, with `--on-event` or without, removes the
 registrations and the run file that a deleted run of the same id left
 (`callbacks_register.forget_previous`), before it creates the run directory, so that
-no old callback is called for the new run. When they cannot be removed it exits `1`
-with nothing created. A callback file that cannot be read does not say whose it is:
-it stops a `start` with `--run-id` in the same way, and none that generates its id.
+no old callback is called for the new run. A registration has its run file (§3.3), so
+an id without one has no callbacks: `start` then lists and reads nothing else, and what
+cannot be listed or read of other runs changes neither its output nor its exit code.
+When the id has a run file and it or a registration of the run cannot be removed, or a
+registration file cannot be read and so may be the run's, `start` exits `1` with
+nothing created. When the run file cannot be looked up, the registrations answer: if
+they can all be read and none is of the id, `start` goes on. If they do not tell
+either, a `start` with `--run-id` exits `1`, and one that generates its id goes on.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from

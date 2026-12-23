@@ -5,7 +5,8 @@ every file 0600:
 
     registry.lock             held for every write or removal of the two below
     registrations/<id>.json   one per registration (`cb-` + 8 hex)
-    runs/<run key>.json       one per run that has registrations
+    runs/<run key>.json       one per run that has registrations, there before
+                              the first of them and until after the last
     runs/<run key>.lock       the run's launch lock
     inboxes/<inbox key>.json  one per inbox, written only under its lock
     inboxes/<inbox key>.lock  the inbox lock
@@ -197,6 +198,17 @@ class Registry:
     def remove_run(self, run: Run) -> bool:
         self._lock.fileno()
         return self._store._remove(self._store._run_path(run, "json"))
+
+    def drop_run(self, run: Run) -> OSError | None:
+        """Remove the run file once no registration of the run is left, and
+        never before: `start` looks for nothing but that file to tell whether a
+        used id has callbacks. A registration that cannot be read can be this
+        run's, so the run file stays and the error is given."""
+        unread: list[OSError] = []
+        if self._store.registrations(run, unread) or unread:
+            return unread[0] if unread else None
+        self.remove_run(run)
+        return None
 
 
 class Store:

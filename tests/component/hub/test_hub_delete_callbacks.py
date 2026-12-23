@@ -225,7 +225,7 @@ def test_one_look_of_the_process_removes_what_a_failed_removal_left(
     said_left(said, "hub-half", tried[-1])
     assert f"({tried[-1]}: Input/output error)" in said
     assert not hub.run_dir("hub-half").exists()
-    assert kept(store, run) == (1, False)
+    assert kept(store, run) == (1, True), "the run file goes after the last one"
 
     Scheduler(store).look()
 

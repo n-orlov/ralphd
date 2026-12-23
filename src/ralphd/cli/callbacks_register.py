@@ -10,6 +10,7 @@ Nothing here puts a command, or part of one, into a result or an error.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -22,6 +23,7 @@ from .callbacks_launches import (
     Added,
     add_launch,
     ensure_run_file,
+    first_launch,
     set_container,
     take_back,
 )
@@ -63,7 +65,11 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
                 return registration["id"], False
         registration_id = None
         try:
-            launches = ensure_run_file(store, reg, run)["launches"]
+            if existing:
+                launches = ensure_run_file(store, reg, run)["launches"]
+            else:  # no launch is tracked without one: what is there is stale
+                launches = [first_launch(run)]
+                reg.write_run(run, {"launches": launches})
             now = datetime.now(UTC)
             end = read_run(run, Position(), now=now).position
             park = open_park(run, end.offset, now=now)
@@ -77,11 +83,10 @@ def register(store: Store, run: Run, command: str, environ: Mapping[str, str],
                 raise RunGone("the run was deleted")
         except (OSError, StoreError) as failed:
             try:
-                if not existing:  # no run file without a registration
-                    # first: if it stays, the registration still leads to it
-                    reg.remove_run(run)
                 if registration_id is not None:
                     reg.remove_registration(registration_id)
+                if not existing and (unread := reg.drop_run(run)) is not None:
+                    raise unread
             except (OSError, StoreError) as exc:
                 if left is not None and (isinstance(failed, RunGone) or run_gone(run)):
                     left.append(exc)
@@ -165,7 +170,9 @@ class Launches:
     def lock_if_registered(self) -> None:
         """`resume`: wait for the launch lock if the run has a registration."""
         try:
-            if self.store.registrations(self.run):
+            # without a run file the run has no registration: nothing is listed
+            if (self.store.has_run_file(self.run)
+                    and self.store.registrations(self.run)):
                 self._lock = self.store.launch_lock(self.run)
         except (OSError, StoreError) as exc:
             self._cannot("updated", exc)
@@ -235,7 +242,7 @@ class Launches:
 
 def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:
     """The registrations of the run. Those left from a deleted run with the same
-    id, which the process has not seen yet, are removed, with their run file."""
+    id, which the process has not seen yet, are removed."""
     current, gone = [], []
     for registration in store.registrations(run):
         try:
@@ -247,8 +254,6 @@ def _current(store: Store, reg: Registry, run: Run) -> list[dict[str, Any]]:
             current.append(registration)
             continue
         (gone if reading.deleted else current).append(registration)
-    if gone and not current:
-        reg.remove_run(run)  # first: if it stays, a registration leads to it
     for registration in gone:
         reg.remove_registration(registration["id"])
     return current
@@ -271,8 +276,8 @@ def remove(store: Store, run: Run, registration_id: str | None = None) -> list[s
         mine = [r["id"] for r in store.registrations(run)]
         removed = [key for key in mine
                    if registration_id in (None, key) and reg.remove_registration(key)]
-        if removed and not store.registrations(run):
-            reg.remove_run(run)
+        if removed:
+            reg.drop_run(run)
     return removed
 
 
@@ -283,7 +288,13 @@ def forget_deleted(store: Store, run: Run) -> None:
     if not run_gone(run):
         return
     unread: list[OSError] = []
-    if not (store.registrations(run, unread) or unread or store.has_run_file(run)):
+    try:
+        found = store.registrations(run, unread)
+    except OSError:
+        if not store.has_run_file(run):
+            return  # no run file, so no registration of this run
+        raise
+    if not (found or unread or store.has_run_file(run)):
         return  # nothing is created for a user with no callback
     with store.registry() as reg:
         if run_gone(run):  # under the lock: not started again meanwhile
@@ -295,28 +306,38 @@ def forget_deleted(store: Store, run: Run) -> None:
 def forget_previous(store: Store, run: Run) -> OSError | None:
     """For every `start`, before the directory of the new run exists: what a
     deleted run of the same id left goes, or its registrations would be called
-    for the new run. Raises when it cannot be removed. Gives the error of a file
-    that cannot be read, which may be such a registration."""
-    unread: list[OSError] = []
+    for the new run. Raises when it cannot be removed.
+
+    A registration has its run file, so without one there is nothing to remove,
+    and the other runs' files are not looked at. Gives the error when neither
+    that file nor the registrations tell whether there is something."""
     try:
-        left = bool(store.registrations(run, unread)) or store.has_run_file(run)
+        if not store.has_run_file(run):
+            return None
     except NotADirectoryError:
         return None  # there is no callback
     except OSError as exc:
+        unread: list[OSError] = []
+        with contextlib.suppress(OSError):
+            if not (store.registrations(run, unread) or unread):
+                return None
         return exc
-    if left:
-        with store.registry() as reg:
-            _forget(store, reg, run, unread := [])
-    return unread[0] if unread else None
+    with store.registry() as reg:
+        _forget(store, reg, run, unread := [])
+    if unread:
+        raise unread[0]
+    return None
 
 
 def _forget(store: Store, reg: Registry, run: Run,
             unread: list[OSError] | None = None) -> None:
-    # first: listing can fail where this does not, and if it stays, a
-    # registration leads to it
-    reg.remove_run(run)
+    """Remove the registrations of the run and then its run file. `unread` gets
+    the errors of the files that keep the run file there."""
     for registration in store.registrations(run, unread):
         reg.remove_registration(registration["id"])
+    kept = reg.drop_run(run)
+    if kept is not None and unread is not None:
+        unread.append(kept)
 
 
 def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:

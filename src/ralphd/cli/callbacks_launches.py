@@ -177,10 +177,9 @@ def take_back(store: Store, reg: Registry, run: Run, added: Added) -> None:
     for launch in launches:
         if launch["id"] == added.ended:
             launch.pop("ending", None)
-    if launches:
-        reg.write_run(run, {**record, "launches": launches})
-    else:
-        reg.remove_run(run)
+    reg.write_run(run, {**record, "launches": launches})
+    if not launches:
+        reg.drop_run(run)
 
 
 def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float,

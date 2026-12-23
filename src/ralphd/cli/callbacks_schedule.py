@@ -391,12 +391,11 @@ class Scheduler:
         """Remove registrations of a deleted run, and its run file with the last.
         What stays is tried again at the next look and holds no other run back."""
         try:
-            if {r["id"] for r in self.store.registrations(run)} <= set(keys):
-                # first: if it stays, a registration still leads to it
-                reg.remove_run(run)
             for key in keys:
                 if reg.remove_registration(key):
                     self.store.log(f"{key} removed: run {run.run_id} was deleted")
+            if (unread := reg.drop_run(run)) is not None:
+                self._stays(unread)
         except (OSError, StoreError) as exc:
             self._stays(exc)
 
