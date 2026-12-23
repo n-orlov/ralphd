@@ -10,9 +10,11 @@ the oracles judge it, also with the guard disabled that kept them satisfied.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +37,7 @@ from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import tap as tapped
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.engine import FakeEngine
+from ralphd.testing.distfake.engine import FakeEngine, oracle_path
 from ralphd.testing.distfake.oracles import (
     Streams,
     j1_one_launch,
@@ -430,29 +432,110 @@ async def test_a_refused_admission_whose_write_failed_answered_nothing(tmp_path)
     assert [(one["admitted"], one["failed"]) for one in tap.records] == [(True, False), (True, True)]
 
 
-async def test_another_installations_copy_never_stands_for_the_assignments_own_records(cluster, tmp_path) -> None:
-    assignment = await run_to_its_verdict(cluster)
-    alone = observed.read_durable(cluster.observer, [cluster.run_root])
-    other = tmp_path / "other"
-    other.mkdir()
-    write_record(engine_records.run_root_marker_path(other), {"identity": "inst-b"})
+def copy_on_node_b(cluster: Cluster, root, assignment: str) -> FakeEngine:
+    """An injected copy of the assignment, started by a launcher on another installation's run root."""
+    root.mkdir()
+    write_record(engine_records.run_root_marker_path(root), {"identity": "inst-b"})
     launcher = Launcher(
-        run_root=other, engine_command=["engine"], launch_timeout=30, clock=FakeClock(),
+        run_root=root, engine_command=["engine"], launch_timeout=30, clock=FakeClock(),
         spawn=cluster.tap.spawn("launcher:node-b", cluster._spawn),
     )
     launcher.open()
     cluster.tap.copy_injected("launcher:node-b", assignment)
     launcher.handle({
         "verb": "start", "run": "run-1", "assignment": assignment, "epoch": 1,
-        "payload": alone.catalogue.assignments[assignment]["payload"].decode(),
+        "payload": cluster.observer.catalogue().assignments[assignment]["payload"].decode(),
     })
     launcher.close()
+    return cluster.engines[assignment]
+
+
+async def test_another_installations_copy_never_stands_for_the_assignments_own_records(cluster, tmp_path) -> None:
+    assignment = await run_to_its_verdict(cluster)
+    alone = observed.read_durable(cluster.observer, [cluster.run_root])
+    other = tmp_path / "other"
+    copy_on_node_b(cluster, other, assignment)
     both = observed.read_durable(cluster.observer, [cluster.run_root, other])
     assert set(both.engines) == {(str(cluster.run_root), "run-1"), (str(other), "run-1")}
     assert (both.marks, both.sources, both.launched, both.effects) == (
         alone.marks, alone.sources, alone.launched, alone.effects
     )
     assert j1_one_launch(both, cluster.tap.records) == [] and j2_one_stream(both) == []
+
+
+def forget_application(run_dir, command: str) -> None:
+    """Take the line of `command`'s application out of the run's oracle file."""
+    kept = [
+        line for line in Path(oracle_path(run_dir)).read_bytes().splitlines(keepends=True)
+        if json.loads(line).get("command") != command
+    ]
+    Path(oracle_path(run_dir)).write_bytes(b"".join(kept))
+
+
+# case -> whether inst-a's engine applied c-1, inst-b's did, and inst-b's root kept its marker
+APPLICATIONS = {
+    "assigned_only": (True, False, True),
+    "foreign_only": (False, True, True),
+    "assigned_and_foreign": (True, True, True),
+    "unmarked_root_only": (False, True, False),
+    "assigned_and_unmarked_root": (True, True, False),
+}
+
+
+@pytest.mark.parametrize("case", list(APPLICATIONS))
+async def test_j3_credits_only_an_application_under_the_assigned_installation(cluster, tmp_path, case) -> None:
+    assigned, foreign, marked = APPLICATIONS[case]
+    assignment = await run_to_its_verdict(cluster)
+    other = tmp_path / "other"
+    engine = copy_on_node_b(cluster, other, assignment)
+    if foreign:
+        engine_records.send_command(
+            other / "run-1", inbox=1, command="c-1", assignment=assignment, epoch=1, kind="note"
+        )
+        assert engine.step()
+    engine.release()
+    while not engine.done:
+        engine.step()
+    if not assigned:
+        forget_application(cluster.run_root / "run-1", "c-1")
+    if not marked:
+        os.unlink(engine_records.run_root_marker_path(other))
+
+    durable = observed.read_durable(cluster.observer, [cluster.run_root, other])
+    expected = []
+    if foreign:
+        expected.append(
+            f"J3: c-1 was applied in run run-1 by installation {'inst-b' if marked else None},"
+            " not the one its assignment was issued to"
+        )
+    if assigned and foreign:
+        expected.append("J3: c-1 was applied 2 times")
+    if not assigned:
+        expected.append("J3: c-1 is answered ok and was never applied by its assignment's engine")
+    assert j3_commands_once(durable, cluster.tap.records) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        ("indeterminate", "J3: c-1 is answered indeterminate with nothing that leaves it uncertain"),
+        ("engine_gone", "J3: c-1 is answered engine_gone and no engine of {} was spawned"),
+    ],
+)
+async def test_j3_takes_no_engines_start_or_end_from_another_installation(cluster, tmp_path, answer, problem) -> None:
+    """Only a foreign engine of the assignment is left to have started and ended."""
+    assignment = await run_to_its_verdict(cluster)
+    other = tmp_path / "other"
+    engine = copy_on_node_b(cluster, other, assignment)
+    engine.release()
+    while not engine.done:
+        engine.step()
+    durable = observed.read_durable(cluster.observer, [cluster.run_root, other])
+    del durable.engines[str(cluster.run_root), "run-1"]
+    binding = durable.catalogue.bindings["c-1"]
+    binding["answer"] = codec.canonical_dumps({**codec.decode(binding["answer"]), "answer": answer}).decode()
+    tap = [one for one in cluster.tap.records if one["event"] != "spawn" or one["injected"]]
+    assert problem.format(assignment) in j3_commands_once(durable, tap)
 
 
 async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(cluster) -> None:

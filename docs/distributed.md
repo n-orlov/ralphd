@@ -527,8 +527,10 @@ memory:
   and only while its assignment may run and its worker is bound to a catalogue, a non-abort applied at
   most once, and each answer the one the evidence gives: of a refused id, that of its frame and record; of an abort, that of its own effect
   record and the assignment's end, so `stopped` only where its own signal left the assignment `exited`
-  with outcome `aborted`. The oracles are asked after every transition: an answer given too early reads
-  as right once its evidence is there.
+  with outcome `aborted`. An application counts for its command only where the run root is that of the
+  installation the bound assignment was issued to: one anywhere else, a root with no installation
+  included, is a violation and no evidence for `ok`. The oracles are asked after every transition: an
+  answer given too early reads as right once its evidence is there.
 - **J4, epochs.** Epochs run 1, 2, …, each after a `failed` or `aborted` verdict of the one before, and
   no issued assignment or command binding changes.
 

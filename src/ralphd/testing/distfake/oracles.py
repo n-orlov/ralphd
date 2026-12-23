@@ -12,7 +12,8 @@ answered.
   events, each position within a mark that verified it as it was committed, and all of them at a
   verdict, over a source that ends at its mark: nothing settles over an uncertain tail.
 * `j3_commands_once`: one binding, one answer and one effect per command id, admitted and applied only
-  where it may be, and each answer the one P.12 gives for what the records show.
+  where it may be, and each answer the one P.12 gives for what the records show. An application is the
+  bound assignment's only under a run root of that assignment's installation.
 
 Look after every transition: what was wrong for a moment may read as right later.
 * `j4_epochs` (`Epochs`, look by look): epochs in order, each after a resumable verdict, and what
@@ -110,13 +111,18 @@ def _on_the_lock(run: str, records: Sequence[Mapping[str, Any]]) -> list[str]:
 # ---- J2 one stream ------------------------------------------------------------------------------------
 
 
+def _foreign(durable: Durable, root: str, assignment: str) -> bool:
+    """Whether the run root is not one of the installation `assignment` was issued to, a root with no
+    durable installation included: what an engine there did is not the assignment's."""
+    assigned = durable.catalogue.assignments.get(assignment)
+    return assigned is not None and durable.installations.get(root) != assigned["installation"]
+
+
 def _own_engines(durable: Durable) -> Iterable[Mapping[str, Any]]:
     """Every record of an engine under the run root of its assignment's own installation."""
     for (root, _), records in durable.engines.items():
-        identity = durable.installations.get(root)
         for one in records:
-            assigned = durable.catalogue.assignments.get(one["assignment"])
-            if identity is None or assigned is None or assigned["installation"] == identity:
+            if not _foreign(durable, root, one["assignment"]):
                 yield one
 
 
@@ -256,13 +262,22 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
     bindings = durable.catalogue.bindings
     settled = {one["assignment"] for one in durable.catalogue.verdicts.values()}
     applied: defaultdict[str, list[str]] = defaultdict(list)  # command -> the assignments that applied it
-    for (_, run), records in sorted(durable.engines.items()):
+    by_its_own: set[str] = set()  # the ids their bound assignment applied, under its own installation
+    for (root, run), records in sorted(durable.engines.items()):
         ended: set[str] = set()
         for one in records:
             if one["record"] in ("exit", "kill"):
                 ended.add(one["assignment"])
             elif one["record"] == "command":
                 applied[one["command"]].append(one["assignment"])
+                binding = bindings.get(one["command"])
+                if _foreign(durable, root, (binding or one)["assignment"]):
+                    found.append(
+                        f"J3: {one['command']} was applied in run {run} by installation"
+                        f" {durable.installations.get(root)}, not the one its assignment was issued to"
+                    )
+                elif binding is not None and binding["assignment"] == one["assignment"]:
+                    by_its_own.add(one["command"])
                 if one["assignment"] in ended:
                     found.append(f"J3: {one['command']} was applied in run {run} after the engine ended")
         for one in records:
@@ -292,7 +307,9 @@ def j3_commands_once(durable: Durable, tap: Records) -> list[str]:
             if binding["kind"] == ABORT:
                 problem = _abort_answer(durable, tap, command, binding["assignment"], word)
             else:
-                problem = _command_answer(durable, tap, command, binding, word, command in applied)
+                problem = _command_answer(
+                    durable, tap, command, binding, word, command in applied, command in by_its_own
+                )
             if problem is not None:
                 found.append(f"{name}{problem}")
             if binding["kind"] == ABORT and word in ENDED_IT:
@@ -386,14 +403,16 @@ def _effects(durable: Durable, tap: Records) -> list[str]:
 
 
 def _command_answer(
-    durable: Durable, tap: Records, command: str, binding: Mapping[str, Any], word: str, applied: bool
+    durable: Durable, tap: Records, command: str, binding: Mapping[str, Any], word: str, applied: bool,
+    by_its_own: bool,
 ) -> str | None:
-    """What is wrong with one answer of a bound id that is no abort."""
+    """What is wrong with one answer of a bound id that is no abort. Any application speaks against a
+    negative answer, and only its assignment's own (`by_its_own`) for ``ok``."""
     assignment = binding["assignment"]
     if word not in COMMAND_ANSWERS:
         return f", which is no answer of a {binding['kind']}"
-    if word == "ok" and not applied:
-        return " and was never applied"
+    if word == "ok" and not by_its_own:
+        return " and was never applied by its assignment's engine"
     if word in NEGATIVE and applied:
         return " and was applied"
     if word in ("engine_gone", "refused") and not _spawned(durable, tap, assignment):
@@ -467,13 +486,10 @@ def _began(tap: Records, command: str) -> Mapping[str, Any] | None:
 
 
 def _spawned(durable: Durable, tap: Records, assignment: str) -> bool:
-    if any(one["event"] == "spawn" and one["assignment"] == assignment for one in tap):
+    """An engine spawned for an injected copy of the assignment is not its engine."""
+    if any(one["event"] == "spawn" and one["assignment"] == assignment for one in _own(tap)):
         return True
-    return any(
-        one["record"] == "start" and one["assignment"] == assignment
-        for records in durable.engines.values()
-        for one in records
-    )
+    return any(one["record"] == "start" and one["assignment"] == assignment for one in _own_engines(durable))
 
 
 def _may_be_indeterminate(durable: Durable, tap: Records, command: str, assignment: str, abort: bool) -> bool:
@@ -499,11 +515,7 @@ def _may_be_indeterminate(durable: Durable, tap: Records, command: str, assignme
         own = durable.effects.get((assignment, command), {})
         ends = own if own.get("effect") != "none" else durable.effects.get((assignment, own["acting"]), {})
         return ends.get("effect") in UNCERTAIN
-    return any(
-        one["record"] in ("exit", "kill") and one["assignment"] == assignment
-        for records in durable.engines.values()
-        for one in records
-    )
+    return any(one["record"] in ("exit", "kill") and one["assignment"] == assignment for one in _own_engines(durable))
 
 
 # ---- J4 epochs ----------------------------------------------------------------------------------------
