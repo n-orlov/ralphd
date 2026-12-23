@@ -513,6 +513,11 @@ def test_a_resume_waits_for_a_call_to_start_and_not_for_its_command(desk, tmp_pa
         assert resuming.returncode == 0, err
         assert len(desk.launches()) == 2
         wait_for_event(lambda: started.exists() or None, what="the command")
+        with desk.store.try_lock_process():  # one that starts while the command runs
+            again = desk.spawn("resume", "my-run")
+            _out, err = again.communicate(timeout=wait_bound())
+        assert again.returncode == 0, err
+        assert len(desk.launches()) == 3
         assert desk.store.inbox(command)["attempt"]["callId"] == call.id, "it runs on"
         go.write_text("\n")
         assert callers[0].wait(wait_bound()) == 0
