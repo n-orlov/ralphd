@@ -36,6 +36,7 @@ import tty as tty_module
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
@@ -176,7 +177,7 @@ from ..engine.state import (
 from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
-from . import image, llm_profiles, patch, ui_server
+from . import callbacks_reader, callbacks_store, image, llm_profiles, patch, ui_server
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -541,7 +542,8 @@ def _read_json(path: Path, default=None):
 
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
-        raw: bool = False, binary: bool = False, timeout: int = 30):
+        raw: bool = False, binary: bool = False, timeout: int = 30,
+        read=None):
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {run_id}")
@@ -570,15 +572,18 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
         req.data = json.dumps(body).encode()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_data = resp.read()
+            resp_data = read(resp) if read else resp.read()
             if binary:
                 return resp_data
             return resp_data.decode() if raw else (json.loads(resp_data) if resp_data else {})
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
         die(5 if e.code == 409 else 1, f"API {e.code}: {detail}")
-    except (urllib.error.URLError, TimeoutError) as e:
-        die(4, f"API unreachable: {e}")
+    except (urllib.error.URLError, TimeoutError, ConnectionError,
+            http.client.HTTPException) as e:
+        # the last two: something accepted the connection and then broke it off
+        # or answered with no HTTP, as another program on a dead run's port does
+        die(4, f"API unreachable: {e or type(e).__name__}")
 
 
 def _require_run(run_id: str) -> None:
@@ -615,6 +620,7 @@ def out(args, obj, human: str | None = None):
 
 
 def sh(cmd: list[str], *, keep_line_ends: bool = False,
+       started: Callable[[], None] | None = None,
        **kw) -> subprocess.CompletedProcess:
     """THE one call site for a docker-or-any-other-external-binary invocation
     in this file (steer 013 section 2, #183): a bare `subprocess.run` used to
@@ -646,16 +652,36 @@ def sh(cmd: list[str], *, keep_line_ends: bool = False,
     child wrote them (E.2): `_dead_container_facts` joins a container's two
     log streams before it normalises them, because a CRLF split across the
     two (CR ending stdout, LF opening stderr) is ONE line break of the log,
-    and translating each stream on its own reads it as two."""
+    and translating each stream on its own reads it as two.
+
+    `started` is called once the command runs and before its answer is waited
+    for; not when it could not be run at all."""
     if isinstance(kw.get("input"), str):
         kw["input"] = kw["input"].encode("utf-8")
     try:
-        res = subprocess.run(cmd, capture_output=True, **kw)
+        res = (subprocess.run(cmd, capture_output=True, **kw) if started is None
+               else _run_telling(cmd, started, **kw))
     except FileNotFoundError:
         return subprocess.CompletedProcess(
             cmd, 127, stdout="",
             stderr=f"{cmd[0]}: command not found")
     return decoded_process(res, keep_line_ends=keep_line_ends)
+
+
+def _run_telling(cmd: list[str], started: Callable[[], None], *,
+                 timeout: float | None = None,
+                 **kw) -> subprocess.CompletedProcess:
+    """`subprocess.run` with its output captured, which calls `started` as soon
+    as the command runs."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          **kw) as child:
+        try:
+            started()
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            child.kill()  # and leaving the block reaps it
+            raise
+    return subprocess.CompletedProcess(cmd, child.returncode, stdout, stderr)
 
 
 def _decode_output(data, *, keep_line_ends: bool = False) -> str:
@@ -2595,6 +2621,22 @@ def _cap_source_suffix(entry) -> str:
     return f" ({source})" if source else ""
 
 
+def _launches(run_id: str):
+    """The run callbacks' side of a `start` or `resume` of `run_id`: nothing for
+    a run without a registration (`callbacks_register.Launches`)."""
+    from . import callbacks_register
+
+    return callbacks_register.Launches(
+        callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id),
+        lambda message: print(f"ralphctl: {message}", file=sys.stderr))
+
+
+def _say_callbacks_down(state) -> None:
+    """A process that cannot be started is told and changes no exit code."""
+    if state is not None:
+        _say_down(state)
+
+
 def cmd_start(args):
     _apply_template(args)
     # Task 006 (#60 pillar 4 cleanup): `--fast-model`/`--model-strategy` are
@@ -2613,6 +2655,13 @@ def cmd_start(args):
                 "-- an unnamed hat falls back to `model`.")
     if args.prd is None:
         die(2, "--prd is required (or use --template with a prd.md skeleton)")
+    # Run callbacks (PRD C.1): refused here, before anything is created.
+    on_event = getattr(args, "on_event", None) or []
+    for command in on_event:
+        from . import callbacks_register
+        problem = callbacks_register.command_problem(command)
+        if problem:
+            die(2, f"--on-event: {problem}")
     # Named LLM profile (docs/llm-profiles.md): resolved once, here (before any
     # run directory exists, so the spend-cap refusal below can name each hat's
     # model and still leave nothing behind), before
@@ -2641,6 +2690,10 @@ def cmd_start(args):
     rdir = run_root(run_id)
     if rdir.exists() and any(rdir.iterdir()):
         die(2, f"run {run_id} already exists")
+    # First the leftovers of a deleted run of this id: a start they refuse
+    # builds no image. While the id has no directory, nothing can be registered
+    # for the new run.
+    _forget_previous_callbacks(run_id)
     cdir = config_root(run_id)
     # Requirement H1/H4 (#20): resolve -- and, on a cache miss, BUILD -- the
     # job image *before* any run state exists, so a failed build aborts here
@@ -3055,13 +3108,33 @@ def cmd_start(args):
     cmd = [DOCKER, "run", "-d", "--name", job_container_name(run_id),
            "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
-    res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
-                                      args.api_bind, bool(args.port))
-    if res.returncode != 0:
-        shutil.rmtree(rdir, ignore_errors=True)
-        shutil.rmtree(cdir, ignore_errors=True)
-        die(1, f"docker run failed: {res.stderr.strip()}")
-    container = res.stdout.strip()
+    record_offset = callbacks_reader.record_size(rdir)
+    launches = _launches(run_id)
+    callbacks: list[str] = []
+    if on_event:
+        # On disk before the container exists (PRD C.2), so that no event of
+        # a run that ends at once is missed.
+        try:
+            callbacks = launches.register(on_event, os.environ, record_offset)
+        except (OSError, callbacks_store.StoreError) as exc:
+            for created in (rdir, cdir, ccdir):
+                shutil.rmtree(created, ignore_errors=True)
+            _forget_callbacks(run_id)
+            die(1, "the callback cannot be stored: "
+                   f"{getattr(exc, 'strerror', None) or exc}")
+    with launches:
+        res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
+                                          args.api_bind, bool(args.port))
+        if res.returncode != 0:
+            shutil.rmtree(rdir, ignore_errors=True)
+            shutil.rmtree(cdir, ignore_errors=True)
+            if callbacks:
+                shutil.rmtree(ccdir, ignore_errors=True)
+                launches.remove()
+                _forget_callbacks(run_id)  # again, if that failed
+            die(1, f"docker run failed: {res.stderr.strip()}")
+        container = res.stdout.strip()
+        launches.container(container)
     meta = {"runId": run_id, "container": container, "port": port,
             "apiUrl": f"http://{args.api_bind}:{port}",
             "image": args.image,
@@ -3076,8 +3149,12 @@ def cmd_start(args):
         meta["workspace"] = str(ws)
     elif ws_named:
         meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
-    (rdir / "host.json").write_text(json.dumps(meta, indent=2))
-    out(args, {**meta, "authenticated": bool(token)},
+    # not part of what the command prints
+    (rdir / "host.json").write_text(
+        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    _say_callbacks_down(launches.ensure_process())
+    out(args, {**meta, "authenticated": bool(token),
+               **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
         # fatal=False: if the container/API dies right at job completion
@@ -3544,7 +3621,10 @@ def _is_missing_container_answer(stderr: str, name: str) -> bool:
                         re.IGNORECASE) is not None
 
 
-def _container_liveness(name: str, *, strict: bool = False) -> str:
+def _container_liveness(name: str, *, strict: bool = False,
+                        docker: str | None = None, env: dict | None = None,
+                        timeout: float | None = None,
+                        started: Callable[[], None] | None = None) -> str:
     """THE liveness question, in its three-valued form (task 021, #31): one
     of `CONTAINER_ABSENT` / `CONTAINER_RUNNING` / `CONTAINER_EXITED`.
 
@@ -3586,10 +3666,18 @@ def _container_liveness(name: str, *, strict: bool = False) -> str:
     whole of stderr (`_is_missing_container_answer`), and any other failed
     or malformed inspect is UNKNOWN. `_dangling_run_entry` takes it too, so
     `status`, `repair` and `doctor` never call a container gone on a refusal.
-    The default keeps the older readings above for the other viewers."""
-    res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
+    The default keeps the older readings above for the other viewers.
+
+    `docker` and `env` are the client and the environment to ask with in place
+    of this process's own, and `timeout` a limit in seconds; past it
+    `subprocess.TimeoutExpired` is the caller's to read. `started` is `sh`'s."""
+    docker = DOCKER if docker is None else docker
+    res = sh([docker, "inspect", "--format", "{{.State.Running}}", name],
+             env=env, timeout=timeout, started=started)
     if res.returncode != 0:
-        if not shutil.which(DOCKER):
+        client = (shutil.which(docker) if env is None
+                  else shutil.which(docker, path=env.get("PATH", os.defpath)))
+        if not client:
             return CONTAINER_LIVENESS_UNKNOWN
         if not strict:
             return CONTAINER_ABSENT
@@ -4002,6 +4090,22 @@ def cmd_resume(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
+    # Run callbacks (PRD C.2): for a run that has some, its launch lock is held
+    # from before the running check until the new container's id is stored --
+    # a second `resume` waits here and checks after it has it -- and never
+    # while the run is followed.
+    with _launches(run_id) as launches:
+        launches.lock_if_registered()
+        container = _resume_container(args, launches)
+    if not args.detach:
+        _follow_to_the_end(args, run_id)
+        sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _resume_container(args, launches) -> str:
+    """`cmd_resume` from the running check to its output: the new container's id."""
+    run_id = args.run_id
+    rdir = run_root(run_id)
     cdir = config_root(run_id)
     name = job_container_name(run_id)
 
@@ -4173,10 +4277,17 @@ def cmd_resume(args):
 
     cmd = [DOCKER, "run", "-d", "--name", name, "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    # read before the engine starts and writes: where this launch's part of
+    # the record begins, kept for a callback registered later
+    record_offset = callbacks_reader.record_size(rdir)
+    launches.add(record_offset)
     res, port = docker_run_publishing(cmd, name, port, args.api_bind,
                                       bool(args.port))
     if res.returncode != 0:
+        launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    launches.container(res.stdout.strip())
+    launches.release()
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
     # or a legacy run's absence of one -- exactly as it was.
@@ -4194,12 +4305,13 @@ def cmd_resume(args):
         meta["workspace"] = ws
     elif ws_named:
         meta["workspaces"] = ws_named
-    (rdir / "host.json").write_text(json.dumps(meta, indent=2))
+    # not part of what the command prints
+    (rdir / "host.json").write_text(
+        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
-    if not args.detach:
-        _follow_to_the_end(args, run_id)
-        sys.exit(_no_detach_exit_code(run_id, rdir, container))
+    return container
 
 
 # ---------------------------------------------------------------- observation
@@ -4973,6 +5085,226 @@ def _format_startup_failure_lines(status: dict) -> list[str]:
     return lines
 
 
+def _on_event_run(args, *, registered: callbacks_store.Store | None = None
+                  ) -> callbacks_store.Run:
+    """The run `on-event` names, exit 3 when there is none or its directory
+    cannot be read. With `registered`, a run whose directory is gone is still
+    known by its registrations there, and to `--remove` by its run file. No
+    message here names an argument: one can be part of a command that was not
+    quoted."""
+    run_id = args.run_id
+    if run_id in ("", ".", "..") or "/" in run_id:
+        die(3, "no such run")
+    run = callbacks_store.Run.at(registry(), run_id)
+    if callbacks_reader.run_gone(run):
+        with _callbacks_stored("the callbacks cannot be read"):
+            known = registered is not None and (
+                registered.registrations(run)
+                or args.remove is not None and registered.has_run_file(run))
+        if not known:
+            die(3, "no such run")
+        return run
+    try:
+        callbacks_reader.check_readable(run)
+    except OSError as exc:
+        die(3, f"the run directory cannot be read: {exc.strerror}")
+    return run
+
+
+@contextlib.contextmanager
+def _callbacks_stored(doing: str):
+    """Exit 1 when the callbacks directory cannot be used."""
+    try:
+        yield
+    except (OSError, callbacks_store.StoreError) as exc:
+        die(1, f"{doing}: {getattr(exc, 'strerror', None) or exc}")
+
+
+def _process_line(state) -> str:
+    return f"process: {state.state}" + (f" ({state.error})" if state.error else "")
+
+
+def _failing_text(failing: dict) -> str:
+    return (f"failing: {failing.get('last')}, {failing.get('tries')} tries "
+            f"since {failing.get('since')}, next {failing.get('nextTryAt')}")
+
+
+def _say_down(state) -> None:
+    if state.state == "down":
+        print(f"ralphctl: {state.error}", file=sys.stderr)
+
+
+def _on_event_register(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_process, callbacks_register
+
+    problem = callbacks_register.command_problem(args.exec_command)
+    if problem:
+        die(2, problem)
+    run = _on_event_run(args)
+    left: list[Exception] = []
+    with _callbacks_stored("the callback cannot be stored"):
+        try:
+            registration_id, created = callbacks_register.register(
+                store, run, args.exec_command, os.environ, left)
+        except callbacks_store.RunGone:
+            die(3, "no such run")
+        finally:
+            for exc in left:
+                _leave_callbacks_to_process(store, run.run_id, exc)
+        live = any(row["state"] == "live"
+                   for row in callbacks_register.listing(store, run))
+    state = callbacks_process.process_state(store, live=live,
+                                            found=args.callbacks_process)
+    obj = {"id": registration_id, "run": run.run_id,
+           "stateDir": callbacks_register.shown_state_dir(run),
+           "created": created, "process": state.state}
+    if state.error:
+        obj["error"] = state.error
+    what = "registered" if created else "is already registered"
+    out(args, obj, f"{registration_id} {what} for {run.run_id}\n{_process_line(state)}")
+    _say_down(state)
+
+
+def _on_event_remove(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_register
+
+    run = _on_event_run(args, registered=store)
+    wanted = None if args.remove is True else args.remove
+    with _callbacks_stored("the callback cannot be removed"):
+        removed = callbacks_register.remove(store, run, wanted)
+    if wanted is not None and not removed:
+        die(3, "the run has no registration with that id")
+    out(args, {"removed": removed},
+        "\n".join(f"removed {key}" for key in removed) or "nothing to remove")
+
+
+def _on_event_list(args, store: callbacks_store.Store) -> None:
+    from . import callbacks_process, callbacks_register
+
+    run = None if args.run_id is None else _on_event_run(args, registered=store)
+    with _callbacks_stored("the callbacks cannot be read"):
+        rows = callbacks_register.listing(store, run)
+    state = callbacks_process.process_state(
+        store, live=any(row["state"] == "live" for row in rows),
+        found=args.callbacks_process)
+    obj = {"process": state.state, "callbacks": rows}
+    if state.error:
+        obj["error"] = state.error
+    lines = [_process_line(state)]
+    for row in rows:
+        line = (f"{row['id']}  {row['run']}  {row['state']}  waiting {row['waiting']}  "
+                f"created {row['createdAt']}  in {row['stateDir']}")
+        if row["failing"]:
+            line += "  " + _failing_text(row["failing"])
+        lines.append(line)
+    if not rows:
+        lines.append("no callbacks registered")
+    out(args, obj, "\n".join(lines))
+    _say_down(state)
+    if run is None:
+        _refuse_unreadable_runs(store)
+
+
+def _refuse_unreadable_runs(store: callbacks_store.Store) -> None:
+    """After the listing of all runs: exit 3 when the directory of one cannot
+    be read, since how many of its events wait is then not known."""
+    from . import callbacks_register
+
+    unreadable = callbacks_register.unreadable_runs(store)
+    for run, reason in unreadable[:-1]:
+        print(f"ralphctl: {_unreadable_run(run, reason)}", file=sys.stderr)
+    if unreadable:
+        die(3, _unreadable_run(*unreadable[-1]))
+
+
+def _unreadable_run(run: callbacks_store.Run, reason: str | None) -> str:
+    return (f"the directory of run {run.run_id} cannot be read: {reason}; "
+            "its waiting events are not counted")
+
+
+@contextlib.contextmanager
+def _service_managed(doing: str):
+    """Exit 1 when the service of the callback process cannot be changed."""
+    from . import callbacks_service
+
+    try:
+        yield callbacks_service
+    except callbacks_service.ServiceError as exc:
+        die(1, str(exc))
+    except OSError as exc:
+        die(1, f"{doing}: {exc.strerror}")
+
+
+def _on_event_install(args) -> None:
+    with _service_managed("the service cannot be installed") as service:
+        manager, path = service.install()
+    obj = {"manager": manager, "installed": str(path)}
+    lines = [f"installed and started: {path}"]
+    if manager == service.SYSTEMD:
+        obj["note"] = service.LINGERING
+        lines.append(f"note: {service.LINGERING}")
+    out(args, obj, "\n".join(lines))
+
+
+def _on_event_uninstall(args) -> None:
+    with _service_managed("the service cannot be uninstalled") as service:
+        path = service.uninstall()
+    out(args, {"removed": [] if path is None else [str(path)]},
+        "nothing to uninstall" if path is None else f"removed {path}")
+
+
+# what `on-event <word>` does instead of listing the registrations of a run <word>
+_ON_EVENT_VERBS = {"install": _on_event_install, "uninstall": _on_event_uninstall}
+
+
+def cmd_on_event(args):
+    registering, removing = args.exec_command is not None, args.remove is not None
+    if (registering or removing) and args.run_id is None:
+        die(2, "on-event --exec and --remove need a run")
+    store = callbacks_store.Store()
+    if registering:
+        _on_event_register(args, store)
+    elif removing:
+        _on_event_remove(args, store)
+    elif args.run_id in _ON_EVENT_VERBS:  # the verbs only without either option
+        _ON_EVENT_VERBS[args.run_id](args)
+    else:
+        _on_event_list(args, store)
+
+
+def _status_callbacks(args) -> dict | None:
+    """PRD E.3: what `status` says of the run's callbacks, None for a run
+    without a registration, whose output so stays as it is."""
+    store = callbacks_store.Store()
+    if not store.any_registrations():
+        return None
+    from . import callbacks_process, callbacks_register
+
+    try:
+        rows = callbacks_register.listing(
+            store, callbacks_store.Run.at(registry(), args.run_id))
+    except OSError as exc:
+        print(f"ralphctl: the callbacks cannot be read: {exc.strerror}", file=sys.stderr)
+        return None
+    if not rows:
+        return None
+    state = callbacks_process.process_state(
+        store, live=any(row["state"] == "live" for row in rows),
+        found=getattr(args, "callbacks_process", None))
+    said = {"registered": len(rows), "process": state.state,
+            "failing": [row["failing"] for row in rows if row["failing"]]}
+    if state.error:
+        said["error"] = state.error
+    return said
+
+
+def _status_callbacks_line(said: dict) -> str:
+    line = f"callbacks: {said['registered']} registered, process {said['process']}"
+    if "error" in said:
+        line += f" ({said['error']})"
+    return "; ".join([line, *map(_failing_text, said["failing"])])
+
+
 def cmd_status(args):
     live = True
     try:
@@ -5472,6 +5804,10 @@ def cmd_status(args):
     # Task 028 (#8): ... and a run automatic recovery has given up on says so,
     # naming the crash loop, instead of looking merely forgotten.
     lines.extend(_format_auto_resume_lines(status.get("autoResume")))
+    callbacks = _status_callbacks(args)
+    if callbacks is not None:
+        status["callbacks"] = callbacks
+        lines.append(_status_callbacks_line(callbacks))
     # Task 006: a terminal run (failed/aborted/succeeded) that still has
     # unconsumed steering files is a silent-drop hazard -- a terminal run
     # never reads pending steering again, so this is the operator's only
@@ -5795,16 +6131,29 @@ def _logs_text(args, path: str, tail: int) -> tuple[bool, str]:
         return False, _snapshot_raw_text(args.run_id, args.iteration, tail)
 
 
+def _run_is_over(run_id: str) -> bool:
+    """Whether the run's `status.json` has a terminal state."""
+    try:
+        status = _read_json(run_root(run_id) / "status.json", {})
+    except (OSError, ValueError):
+        return False
+    return isinstance(status, dict) and status.get("state") in TERMINAL_STATES
+
+
 def _api_reachable(run_id: str, timeout: int = 5) -> bool:
-    """Cheap liveness probe for a run's container API (task 040, #6).
+    """Whether `logs --follow` follows the run's API or prints the on-disk
+    snapshot (task 040, #6).
 
     Needed by the *follow* paths only: a follow cannot discover
     unreachability the way a snapshot fetch does (`_logs_text`), because
     `_stream_logs` would have to fail mid-stream. `GET /status` is the
     smallest reply the engine serves, so a live run pays one tiny extra
-    request and keeps its behaviour byte-identical. An HTTP *error* still
-    counts as reachable -- something answered, so the container is alive and
-    the real follow should run and report that error itself.
+    request. An HTTP *error* still counts as reachable -- something answered,
+    so the real follow should run and report that error itself.
+
+    The snapshot ends the command with exit 0, so it is chosen only when
+    nothing listens (no address recorded, connection refused) or the run is
+    over: the slow engine of a run that goes on is followed.
     """
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
@@ -5818,8 +6167,11 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
             return True
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
+    except (OSError, http.client.HTTPException) as e:
+        # `URLError` and `TimeoutError` are both `OSError`s
+        if isinstance(getattr(e, "reason", e), ConnectionRefusedError):
+            return False
+        return not _run_is_over(run_id)
 
 
 def _print_log_snapshot(args, tail: int, tty: bool, following: bool) -> None:
@@ -6195,17 +6547,85 @@ class _QuitWatcher:
             return
 
 
+class _StreamCut(Exception):
+    """A followed stream broke off before the engine ended it."""
+
+
+def _body_is_whole(resp) -> bool:
+    """Whether the framing of a response that has been read to its end says
+    that all of its body arrived.
+
+    Reading raises for a chunked body that stops before its last chunk, but
+    `read1` ends silently on one shorter than its `Content-Length`, which
+    leaves `length` above 0. A response with neither framing cannot tell a cut
+    from its end, so it is not known to be whole.
+    """
+    return resp.chunked or resp.length == 0
+
+
+def _die_if_cut(run_id: str) -> None:
+    """A follow's response was not whole: exit 4 with the one line that says
+    so, unless the run is over."""
+    if not _run_is_over(run_id):
+        die(4, "output is incomplete: the connection to the run's API ended")
+
+
+def _read_backlog(run_id: str, resp) -> bytes:
+    """`resp.read()` for the backlog of a follow, under the follow's rule for
+    a response that is not whole."""
+    try:
+        data = resp.read()
+    except (OSError, http.client.HTTPException):
+        _die_if_cut(run_id)
+        raise
+    if not _body_is_whole(resp):
+        _die_if_cut(run_id)
+    return data
+
+
+def _follow_lines(resp):
+    """The lines of a followed response, each as soon as it has arrived.
+
+    Not `for line in resp`: that ends silently on a chunked stream cut between
+    two chunks, as if the engine had ended it. `read1` raises for every
+    chunked stream that stops before its last chunk. Raises `_StreamCut` also
+    when the reading ends and the body is not whole (`_body_is_whole`); an
+    unfinished last line is then not handed out.
+    """
+    pending = bytearray()
+    while True:
+        try:
+            data = resp.read1(65536)
+        except (OSError, ValueError, AttributeError,
+                http.client.HTTPException) as e:
+            raise _StreamCut from e
+        if not data:
+            break
+        pending += data
+        if b"\n" in data:
+            *lines, pending = pending.split(b"\n")
+            yield from lines
+    if not _body_is_whole(resp):
+        raise _StreamCut
+    if pending:
+        yield pending
+
+
 def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                   skip_lines: int = 0) -> None:
     """Open `path` (a `/logs...follow=true...` or
     `/iterations/N/output...follow=true...` URL) and render/print each
     NDJSON line as it arrives off the open connection, instead of waiting
     for the response body to finish (which -- for follow=true -- only
-    happens once the job itself terminates). Iterating the urllib response
-    object line-by-line (rather than calling `.read()`) is what makes this
+    happens once the job itself terminates). Reading what has arrived
+    (`_follow_lines`, rather than calling `.read()`) is what makes this
     genuinely live: each `yield` on the engine's StreamingResponse side is
-    delivered as its own HTTP chunk, and `http.client`'s line iteration
-    returns a line as soon as it has one, not only at EOF.
+    delivered as its own HTTP chunk, and a line is returned as soon as it is
+    complete, not only at EOF.
+
+    A stream the engine ends returns. One that is cut, or whose framing does
+    not say that it is whole, while the run is not over exits 4 with one line
+    on stderr; nothing is reconnected.
 
     `skip_lines`, if given, discards that many raw lines off the front of
     the stream before rendering/printing anything -- used by
@@ -6238,7 +6658,7 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                 watcher = _QuitWatcher(resp)
                 watcher.start()
             try:
-                for raw_bytes in resp:
+                for raw_bytes in _follow_lines(resp):
                     if skipped < skip_lines:
                         skipped += 1
                         continue
@@ -6253,8 +6673,12 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
             finally:
                 if watcher is not None:
                     watcher.stop()
-    except (urllib.error.URLError, TimeoutError, ConnectionError,
-            OSError, ValueError, AttributeError) as e:
+    except _StreamCut:
+        if watcher is not None and watcher.quit:
+            return  # our own close, see below
+        _die_if_cut(args.run_id)
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
+            ValueError, AttributeError, http.client.HTTPException) as e:
         if watcher is not None and watcher.quit:
             return  # 'q' pressed -- closing resp to unblock the loop
                     # above is expected to surface as exactly this kind
@@ -6262,8 +6686,8 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                     # per Python's chunked-transfer decoder, a bare
                     # AttributeError (`self.fp` -- the underlying socket
                     # file object -- can already be None by the time the
-                    # main thread's blocking `for raw_bytes in resp:`
-                    # loop notices the close, if the watcher thread's
+                    # main thread's blocking `read1` notices the
+                    # close, if the watcher thread's
                     # `resp.close()` lands mid-chunk-read) -- not an
                     # error. AttributeError is only ever swallowed here
                     # when `watcher.quit` is set, i.e. genuinely caused by
@@ -6289,7 +6713,8 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     `skip_lines` accounting above would eat genuinely-new content. A tail
     value far larger than any real transcript forces both endpoints to
     replay their full current backlog uniformly before continuing live."""
-    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30)
+    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30,
+                    read=functools.partial(_read_backlog, args.run_id))
     already_raw_lines = len(full_text.splitlines()) if full_text else 0
     state = _new_render_state()
     backlog = _render_to_lines(full_text, tty, state)
@@ -8148,7 +8573,7 @@ def container_record_exists(run_id: str) -> bool:
 
 
 class RunRemovalError(RuntimeError):
-    """The run's job container could not be removed, so nothing was deleted."""
+    """The run was not deleted: its job container could not be removed."""
 
 
 def remove_run_state(run_id: str, *, container_exists: bool,
@@ -8170,6 +8595,10 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     E.2: a job container docker would not remove raises `RunRemovalError`
     before any directory is touched -- a run whose container is still there
     keeps its state.
+
+    PRD C.2: the run's callback registrations and run file go once the run dir
+    is gone. Deletion is one-way: callbacks that cannot be removed then are
+    told on stderr and left to the callback process.
     """
     if container_exists:
         # Exactly `stop`'s path (shutdown, job container, siblings, marker),
@@ -8185,6 +8614,62 @@ def remove_run_state(run_id: str, *, container_exists: bool,
         _reap_siblings(run_id)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+    _forget_callbacks(run_id)
+
+
+def _forget_callbacks(run_id: str) -> None:
+    """PRD C.2: a deleted run takes its registrations and run file with it
+    (`stop`, `abort`, `pause` and `repair` delete no run and leave both). The
+    run is already gone, so what cannot be removed changes no outcome: it is
+    told, and the callback process is started, if need be, to remove it."""
+    from . import callbacks_register
+
+    store = callbacks_store.Store()
+    try:
+        callbacks_register.forget_deleted(
+            store, callbacks_store.Run.at(registry(), run_id))
+    except (OSError, callbacks_store.StoreError) as exc:
+        _leave_callbacks_to_process(store, run_id, exc)
+
+
+def _forget_previous_callbacks(run_id: str) -> None:
+    """PRD C.2: a `start` that uses the id of a deleted run again removes what
+    that run's callbacks left, whether it registers one itself or not. If it
+    cannot, it stops before an image is resolved or anything is created: the old
+    callbacks would be called for the new run. An id without a run file has none, and one whose run
+    file cannot be looked at is not held up either."""
+    from . import callbacks_register
+
+    store = callbacks_store.Store()
+    try:
+        callbacks_register.forget_previous(
+            store, callbacks_store.Run.at(registry(), run_id))
+    except OSError as exc:
+        shared = (store.root, store.root / "registrations", store.root / "runs")
+        others = (" (it holds the callbacks of other runs too)"
+                  if Path(exc.filename) in shared else "")
+        die(1, f"callbacks left from a deleted run {run_id} cannot be removed "
+               f"({exc.strerror}). Remove {exc.filename}{others} and start "
+               "again; the run is not started")
+
+
+def _callbacks_problem(exc: Exception) -> str:
+    problem = getattr(exc, "strerror", None) or str(exc)
+    if getattr(exc, "filename", None):
+        problem = f"{exc.filename}: {problem}"
+    return problem
+
+
+def _leave_callbacks_to_process(store: callbacks_store.Store, run_id: str,
+                                exc: Exception) -> None:
+    """Say that callback files of the deleted run `run_id` could not be removed
+    and see that the callback process runs, which removes them once it can."""
+    from . import callbacks_process
+
+    print(f"ralphctl: {run_id} is deleted, but its callback registrations "
+          f"and run file are not all removed ({_callbacks_problem(exc)}); the callback "
+          "process removes what is left", file=sys.stderr)
+    _say_down(callbacks_process.ensure_process_for_leftovers(store))
 
 
 def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
@@ -10148,7 +10633,37 @@ _LEFTOVER_POSITIONAL_FIELDS: dict[str, tuple[tuple[str, object, tuple[str, ...] 
     "rule": (("message", None, None),),
     "budget": (("iterations", None, None),),
     "suggestions": (("action", "show", ("show", "apply")),),
+    "on-event": (("run_id", None, None),),
 }
+# leftover tokens of these are never printed: they can be part of a command
+_UNSHOWN_LEFTOVERS = ("on-event",)
+_UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
+                      "part of a command (quote the whole command as one argument)")
+
+
+def _hides_arguments(argv: list[str], commands) -> bool:
+    """Whether a usage error of ralphctl hides the arguments it would quote. The
+    arguments alone decide: the first one that is a command is the command, and
+    for `start`, or without a command, one that begins like `--on-event` counts
+    wherever it stands. docs/cli.md states the limit of this."""
+    verb = next((arg for arg in argv if arg in commands or arg == "logsf"), "start")
+    # `--on-e` is the shortest abbreviation of `--on-event` that `start` accepts
+    return verb == "on-event" or (
+        verb == "start" and any(arg.startswith("--on-e") for arg in argv))
+
+
+def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser,
+                                    commands) -> None:
+    """Some of argparse's messages quote the argument they refuse, which for
+    `on-event` and beside `--on-event` can be part of an unquoted command.
+    `commands` are the names ralphctl's own parser knows."""
+    refuse = parser.error
+
+    def error(message):
+        hide = _hides_arguments(sys.argv[1:], commands)
+        refuse(_UNSHOWN_ARGUMENTS if hide else message)
+
+    parser.error = error
 
 
 def _place_leftover_positional(command: str, leftovers: list[str],
@@ -10188,6 +10703,10 @@ def _place_leftover_positional(command: str, leftovers: list[str],
         return
     unfilled = [(field, choices) for field, default, choices in positional_fields
                 if getattr(namespace, field, None) == default]
+    if command in _UNSHOWN_LEFTOVERS and (
+            (len(leftovers), len(unfilled)) != (1, 1)
+            or leftovers[0].startswith("-")):  # an unknown option is no run
+        die(2, f"{command}: {_UNSHOWN_ARGUMENTS}")
     if len(leftovers) > 1 and len(leftovers) == len(unfilled):
         # #182 item 3 (task 074): argparse can drop MORE than one
         # `nargs="?"` positional at once (`amend s1 --wave 007 text` on
@@ -10269,6 +10788,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--json", action="store_true", help="machine-readable output")
     sub = p.add_subparsers(dest="command", required=True)
+    # this parser refuses what stands before the command, and in some versions
+    # of Python (3.11, 3.12.3) also an ambiguous option after it
+    _hide_arguments_beside_on_event(p, sub.choices)
 
     s = sub.add_parser("start", help="launch a job container")
     s.add_argument("--prd", default=None,
@@ -10582,8 +11104,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "reach host-only/VPN/tailnet services; the API then "
                         "binds --api-bind directly instead of -p publishing)")
     s.add_argument("--api-token", help="token value, or 'auto'")
+    s.add_argument("--on-event", action="append", metavar="CMD",
+                   help="run CMD on this machine when the run needs attention "
+                        "or ends (repeatable; see `ralphctl on-event`). It "
+                        "shows in this argument list and the shell's history, "
+                        "so keep a secret in a file that CMD reads")
     s.add_argument("--no-detach", dest="detach", action="store_false")
     s.set_defaults(func=cmd_start, detach=True)
+    _hide_arguments_beside_on_event(s, sub.choices)
 
     s = sub.add_parser("runs", help="list runs (newest first)")
     s.add_argument("--state")
@@ -11025,6 +11553,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_stop)
 
+    s = sub.add_parser("on-event", help="run a command on this machine when a "
+                       "run needs attention or ends: register, list, remove; "
+                       "install or uninstall the process that makes the calls")
+    s.add_argument("run_id", nargs="?", metavar="run",
+                   help="without it, list the registrations of all runs. "
+                        "Without --exec and --remove, `install` sets the "
+                        "callback process up as a service of the user (systemd "
+                        "or launchd) and `uninstall` takes that away")
+    how = s.add_mutually_exclusive_group()
+    how.add_argument("--exec", dest="exec_command", metavar="CMD",
+                     help="register CMD for the run; it is run by /bin/sh and "
+                          "reads one line of JSON on stdin. It shows in this "
+                          "argument list and the shell's history, so keep a "
+                          "secret in a file that CMD reads")
+    how.add_argument("--remove", nargs="?", const=True, metavar="ID",
+                     help="remove one registration of the run, or all of them")
+    _hide_arguments_beside_on_event(s, sub.choices)
+    s.set_defaults(func=cmd_on_event)
+
     s = sub.add_parser("rm", help="delete a run's state")
     s.add_argument("run_id")
     s.add_argument("--yes", action="store_true")
@@ -11145,6 +11692,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _start_callbacks_process(args) -> None:
+    """Every command looks, between parsing and running, whether the process
+    of the run callbacks has to be started: a live registration and a free lock.
+    With nothing registered that is one directory check. The look changes neither
+    the command's output nor its exit code, so it fails in silence."""
+    args.callbacks_process = None
+    with contextlib.suppress(Exception):
+        store = callbacks_store.Store()
+        if store.any_registrations():
+            from . import callbacks_process
+            args.callbacks_process = callbacks_process.ensure_process(store)
+
+
 def main() -> None:
     parser = build_parser()
     args, extras = parser.parse_known_args(_preprocess_logs_argv(sys.argv[1:]))
@@ -11157,6 +11717,7 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    _start_callbacks_process(args)
     args.func(args)
 
 

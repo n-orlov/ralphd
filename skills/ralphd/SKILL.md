@@ -89,6 +89,43 @@ Read these together, not one at a time:
   regression: a cure pass re-opens every validated sweep task so the final
   sweep repeats on the cured sha.
 
+## Being called back
+
+Instead of polling, register a command that is run on your machine when a run
+needs attention or ends:
+
+```bash
+ralphctl start --prd PRD.md --on-event 'my-chat send session-7 -'   # a new run
+ralphctl on-event <run> --exec 'my-chat send session-7 -'           # an existing one, after any resume has returned
+ralphctl on-event <run>                                             # what is registered, waiting and failing
+ralphctl on-event <run> --remove                                    # stop being called
+```
+
+The command reads one line of JSON on stdin. Each of its `events` has an `id`,
+`run`, `time` and `type`, some a `reason` or a `task`, and a `stateDir` when the
+run is not under `~/.ralphd` (set `RALPHD_REGISTRY` to it for the commands
+below); a very large backlog also has `folded` counts. It carries no text written
+by the job. Keep secrets out of the command line and in a file the command reads.
+
+- **A call is a hint; the run's own record is the truth.** Look before you act:
+  the question may be answered, or the run resumed, by the time you read it.
+- **An id can repeat.** A retried event keeps its id, so skip the ids you have
+  already handled.
+- **A receiver that is busy exits non-zero.** Only exit `0` counts as received;
+  anything else is tried again later with everything that waits by then.
+- Calls go out only while this machine is on, and what was not delivered before
+  `ralphctl rm` is lost. The engine's `on_complete_cmd` and notifier are
+  separate things.
+
+What to do for each event type:
+
+- `input_needed`: `ralphctl status <run>` for the question; if the run still waits, `ralphctl answer <run>`.
+- `task_failed`: `ralphctl tasks <run>` (`task` names it, when given); redirect with `ralphctl steer <run>` if the run does not recover.
+- `plan_rejected`: `ralphctl docs <run>`; the planner normally revises by itself, else `ralphctl steer <run>`.
+- `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.
+- `budget_near`: `ralphctl status <run>` and `ralphctl cost <run>`; raise what is running out with `ralphctl budget <run>`.
+- `run_ended`: `ralphctl status <run>`, and `ralphctl fault <run>` when the `reason` is not `succeeded`; continue with `ralphctl resume <run>` (an `exhausted` run needs a top-up, such as `--iterations +N`).
+
 ## Writing a PRD
 
 **Read [writing-a-prd.md](writing-a-prd.md) before drafting or editing any

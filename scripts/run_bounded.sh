@@ -195,14 +195,13 @@ record_expiry() {
 # then blocked in `subprocess.communicate()` until its own 20s harness
 # timeout, on both `python:3.11-slim` cells of nightly run 34940379416 (and
 # identically on the operator's own pre-flight run 34938497478, same code).
-# `/proc/<pid>/task/<pid>/children` is a Linux kernel feature (since 3.5),
-# not a userspace tool, so it needs nothing installed on the image; it is
-# used here as the primary source, with the old `pgrep -P` kept only as a
-# fallback for a `/proc` that is unexpectedly unreadable. Task 009 (M.3):
-# that fallback itself used to swallow a missing `pgrep` behind
-# `2>/dev/null`, which is the exact same missing-tool-reads-as-absent-result
-# shape one level down; it now checks `command -v pgrep` first and reports
-# the absence loudly on stderr instead of silently returning no children.
+# `/proc/<pid>/task/<pid>/children` needs nothing installed on the image and is
+# the primary source, but a kernel has it only when built with
+# CONFIG_PROC_CHILDREN. Without it `pgrep -P` is asked, and without `pgrep`
+# too, bash alone reads the parent pid of every process from `/proc/<n>/stat`.
+# Task 009 (M.3): a missing tool must never read as an absent result, so a pid
+# whose own `stat` cannot be read is reported on stderr, not answered with
+# silence.
 children_of() {
   pid="$1"
   children_file="/proc/${pid}/task/${pid}/children"
@@ -211,19 +210,30 @@ children_of() {
   elif command -v pgrep >/dev/null 2>&1; then
     pgrep -P "$pid" 2>/dev/null
   else
-    # /proc is unreadable (unexpected on Linux) AND the pgrep fallback is
-    # not installed: say so loudly on stderr instead of the old
-    # `pgrep -P ... 2>/dev/null`, which turned "pgrep: command not found"
-    # into a silent empty result indistinguishable from "this pid has no
-    # children" -- exactly the missing-tool-reads-as-absent-result defect
-    # (operator steer 008) this function exists to not repeat.
-    echo "children_of: /proc/${pid}/task/${pid}/children is unreadable and pgrep is not installed; cannot find children of pid ${pid}" >&2
+    stat=""
+    { IFS= read -r -d '' stat <"/proc/${pid}/stat"; } 2>/dev/null
+    if [ -z "$stat" ]; then
+      echo "children_of: /proc/${pid}/task/${pid}/children is unreadable and pgrep is not installed; cannot find children of pid ${pid}" >&2
+      return
+    fi
+    for entry in /proc/[0-9]*; do
+      # A process that has exited since the listing leaves `stat` empty.
+      stat=""
+      { IFS= read -r -d '' stat <"${entry}/stat"; } 2>/dev/null
+      # "<pid> (<name>) <state> <ppid> ...": the name can hold anything, so
+      # the fields are counted from the last ")".
+      stat="${stat##*) }"
+      stat="${stat#* }"
+      if [ "${stat%% *}" = "$pid" ]; then
+        echo "${entry#/proc/}"
+      fi
+    done
   fi
 }
 
 kill_tree() {
-  sig="$1"
-  pid="$2"
+  # Local, or the walk of a child would overwrite the pid still to be signalled.
+  local sig="$1" pid="$2" child
   for child in $(children_of "$pid"); do
     kill_tree "$sig" "$child"
   done

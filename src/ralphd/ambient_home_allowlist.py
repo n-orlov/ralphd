@@ -40,6 +40,30 @@ AMBIENT_HOME_ALLOWLIST: list[dict[str, str]] = [
     # (`RALPHD_REGISTRY`, `--llm host`'s own trust boundary) before falling
     # back to the invoking user's real `$HOME`.
     {
+        "path": "cli/callbacks_store.py",
+        "line": "63",
+        "code": "return Path.home() / \".local\" / \"state\" / \"ralphd\" / \"callbacks\"",
+        "reason": ("The callbacks directory of the operator's own user account: "
+                   "overridable via RALPHD_CALLBACKS_DIR; the ambient fallback is "
+                   "where the user's own registrations live."),
+    },
+    {
+        "path": "cli/callbacks_reader.py",
+        "line": "168",
+        "code": "if run.state_dir == os.path.realpath(Path.home() / \".ralphd\"):",
+        "reason": ("A callback's JSON names a run's state directory only when it is "
+                   "not the default `~/.ralphd` of the operator's own account, so "
+                   "the default has to be that account's home."),
+    },
+    {
+        "path": "cli/callbacks_service.py",
+        "line": "68",
+        "code": "home = Path.home()",
+        "reason": ("`on-event install` puts the service definition where the service "
+                   "manager of the operator's own account reads it: its launchd "
+                   "agents, or its systemd user units, where XDG_CONFIG_HOME wins."),
+    },
+    {
         "path": "cli/main.py",
         # Task 028 (#157, requirement D.4) added the `est` column's
         # `task_progress_budget_estimate` import above this read, shifting

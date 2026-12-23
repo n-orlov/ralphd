@@ -2051,7 +2051,7 @@ def test_a_planted_shard_stage_that_builds_an_image_fails(tmp_path, name, source
      '    scripts/run_bounded.sh 300 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
      '    python3 -m venv .venv\n    .venv/bin/python -m pip install -e ".[dev]"\n    export PATH'),
     ("lint-lane-installs-from-an-index", TIER_SCRIPT,
-     '    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh\n',
+     '    scripts/run_bounded.sh 180 "lint venv build" -- ci/jenkins-venv.sh\n',
      '    .venv/bin/python -m pip install "ruff>=0.4" -e .\n'),
     ("browser-lane-installs-from-an-index", TIER_SCRIPT,
      '    scripts/run_bounded.sh 600 "venv build" -- ci/jenkins-venv.sh\n    export PATH',
@@ -2987,7 +2987,7 @@ def test_the_lint_lane_runs_the_layout_guard_and_fails_on_a_layout_problem_when_
 
 
 @pytest.mark.parametrize("name,old,new", [
-    ("layout-guard-removed", '    scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
+    ("layout-guard-removed", '    scripts/run_bounded.sh 180 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1\n', ""),
     ("layout-guard-failure-swallowed", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1", "ci/check_layout.py 2>&1 | tee -a ruff-report.txt || true"),
     ("layout-guard-replaced-by-an-echo", ".venv/bin/python ci/check_layout.py", "echo ci/check_layout.py"),
     ("layout-guard-points-at-nothing", "ci/check_layout.py 2>&1", "ci/no_such_layout.py 2>&1 || true; true 2>&1"),

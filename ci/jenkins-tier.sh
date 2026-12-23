@@ -31,7 +31,7 @@ case "$tier" in
   lint)
     # The full venv (offline, like a shard's): the layout guard's collect-only session imports
     # the test tree's conftests, so it needs pytest and the project, not only ruff.
-    scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh
+    scripts/run_bounded.sh 180 "lint venv build" -- ci/jenkins-venv.sh
     # The CI summary shows ruff's own output (ci/jenkins-report.sh).
     # Both checks always run, so one failing never hides the other; the lane fails if either does.
     status=0
@@ -40,7 +40,7 @@ case "$tier" in
     # marker that contradicts its directory fails lint even when ruff passes. The first run reads
     # the source (standard library only). The second asks a real collect-only session which items
     # carry a layer marker other than their directory's, whatever spelling applied it.
-    scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1
+    scripts/run_bounded.sh 180 "layout guard" -- .venv/bin/python ci/check_layout.py 2>&1 | tee -a ruff-report.txt || status=1
     scripts/run_bounded.sh 180 "layout guard, collected markers" -- .venv/bin/python ci/check_layout.py --collect 2>&1 | tee -a ruff-report.txt || status=1
     exit "$status"
     ;;

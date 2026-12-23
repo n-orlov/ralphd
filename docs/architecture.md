@@ -1829,7 +1829,8 @@ container and lets the CLI read state even when the container is dead.
 ~/.ralphd/runs/<run-id>/          # mounted at /run/ralphd in the container
 ├── status.json         # engine-maintained: phase, iteration, approach, verdict
 ├── host.json           # host-side facts ralphctl recorded: apiUrl, container,
-│                       #   workspace path(s), network, resolved image
+│                       #   workspace path(s), network, resolved image,
+│                       #   the record's size at the launch (recordOffset)
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
 ├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
@@ -1999,6 +2000,53 @@ the agent never has to guess what's under `/workspace` from a directory
 listing. `host.json` records the mapping as `workspaces` (name→host path)
 instead of the single-mode `workspace` key, and `ralphctl resume` remounts
 every named workspace the same way on the fresh container.
+
+### Run callbacks: the client's own directory
+
+What a client machine knows about run callbacks is not run state and is not in the run
+directory, which the agent can write. It lives in
+`~/.local/state/ralphd/callbacks/` (`RALPHD_CALLBACKS_DIR` overrides it), one per user,
+mode 0700 with every file 0600, and `cli/callbacks_store.py` is the one module that
+reads and writes its JSON files:
+
+| file | one per | written under |
+|---|---|---|
+| `registrations/cb-<8 hex>.json` | command registered for a run | the registry lock (`registry.lock`) |
+| `runs/<run key>.json` | run with registrations | the registry lock |
+| `inboxes/<inbox key>.json` | command, across runs and registries | that inbox's lock (`inboxes/<inbox key>.lock`) |
+
+Beside them are a launch lock per run (`runs/<run key>.lock`), the script of each inbox
+(`inboxes/<inbox key>.sh`) and the log (`log`, at most 1 MiB, plus one older `log.1`). A
+run is its resolved state directory plus its run id; an inbox is the command, compared
+byte for byte. The JSON files are replaced atomically and carry `"schema": 1`, and one with a
+higher number is left alone and named in the log. The other files have no schema: the script
+is the command's text, also replaced atomically; the log is text to which lines are appended,
+renamed to `log.1` when it is full; and of a lock file only its size can mean something, which
+for a launch lock counts how often it was taken exclusively. All locks are `flock`s, so a
+killed holder frees them, and their files stay. Nothing about a callback reaches a run directory,
+a config directory or a container. A deleted run takes its registrations and run file
+with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
+removes them once the run directory is gone (`callbacks_register.forget_deleted`). The
+deletion is one-way: no lock of the callbacks is held while the directory goes, and nothing is
+put back. A first registration that races it is caught by `register`, which looks for the run
+directory after storing, under the registry lock. What either cannot remove is told on stderr
+and left to the callback process, which is started for it and stays until it is gone. Every
+`start` clears what a deleted run of its id left before it resolves or builds the job image
+(`callbacks_register.forget_previous`), and does not start the run if it cannot. It looks
+for that run's run file alone: every removal takes the registrations first
+(`Registry.drop_run`), so an id without a run file has no callbacks. Without one, or when it
+cannot be looked at, nothing else of the callbacks is read and the start is not held up; what
+that leaves of a deleted run is told from the new one by the first line of the record, within
+the limit in SPEC.md 10.2. The layout is in SPEC.md 3.3.
+
+**The callback process** (`cli/callbacks_process.py`) is the one long-lived process
+`ralphctl` starts on the host. There is one per user, held to that by the lock
+`process.lock`, detached from the command that started it, and it lives only while a
+registration is live or a deleted run's file is still to be removed: it reads the records,
+asks docker in a thread per run and starts one short-lived caller process per call. It runs
+no job and recovers none. SPEC.md 3.1 and 3.3 describe how it starts, ends and replaces
+itself after an upgrade. `on-event install` can also have the user's systemd or launchd run
+it at login (`cli/callbacks_service.py`).
 
 ## 4. Container engine
 

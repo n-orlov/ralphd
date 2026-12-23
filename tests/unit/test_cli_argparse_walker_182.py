@@ -105,7 +105,7 @@ def test_every_optional_positional_beside_a_flag_is_routed_through_placement():
     _assert_all_routed(build_parser(), _LEFTOVER_POSITIONAL_FIELDS)
 
 
-def test_the_walk_discovers_exactly_the_four_known_affected_subcommands():
+def test_the_walk_discovers_exactly_the_known_affected_subcommands():
     """Not just "no unrouted ones" -- pin the discovered set itself, so a
     future subcommand that adds a fifth affected shape is surfaced here
     too (the routedness check above would then fail for it on its own,
@@ -114,10 +114,10 @@ def test_the_walk_discovers_exactly_the_four_known_affected_subcommands():
     `rule`, whose own `message` positional exists only so `cmd_rule` can
     detect and refuse a bare positional ruling message -- it is still an
     `nargs="?"` positional beside a flag, so the same #182 workaround has
-    to cover it too."""
+    to cover it too. `on-event` has its run as such a positional."""
     affected = _find_affected(build_parser())
     assert {path[0] for path in affected if len(path) == 1} == {
-        "steer", "amend", "budget", "suggestions", "rule",
+        "steer", "amend", "budget", "suggestions", "rule", "on-event",
     }
 
 
@@ -239,3 +239,25 @@ def test_suggestions_with_no_leftover_is_a_pure_no_op():
     _place_leftover_positional("suggestions", [], ns,
                                 _LEFTOVER_POSITIONAL_FIELDS["suggestions"])
     assert ns.action == "apply"
+
+
+def test_on_event_flag_before_trailing_run_is_folded_in():
+    ns = argparse.Namespace(command="on-event", run_id=None, exec_command="true")
+    _place_leftover_positional("on-event", ["s1"], ns,
+                                _LEFTOVER_POSITIONAL_FIELDS["on-event"])
+    assert ns.run_id == "s1"
+
+
+@pytest.mark.parametrize("run_id, leftovers", [
+    ("s1", ["--token=planted-secret"]),
+    (None, ["planted-secret", "more"]),
+    (None, ["--token=planted-secret"]),
+])
+def test_on_event_never_prints_a_leftover_argument(run_id, leftovers, capsys):
+    """A leftover can be part of a command that was not quoted."""
+    ns = argparse.Namespace(command="on-event", run_id=run_id, exec_command="true")
+    with pytest.raises(SystemExit) as exc:
+        _place_leftover_positional("on-event", leftovers, ns,
+                                    _LEFTOVER_POSITIONAL_FIELDS["on-event"])
+    assert exc.value.code == 2
+    assert "planted-secret" not in capsys.readouterr().err

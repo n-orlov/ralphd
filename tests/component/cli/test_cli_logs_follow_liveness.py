@@ -23,6 +23,7 @@ after it had already finished and the whole response got flushed at once.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -49,12 +50,29 @@ def _stub_env_with_hold(tmp_path, name: str):
     return env, hold_file
 
 
-def _spawn(run, *extra_args: str) -> subprocess.Popen:
+@contextlib.contextmanager
+def _follower(run, *argv: str):
+    """`ralphctl <argv>` on `run`, stopped when the block is left. A failure
+    inside the block is reported with the command's stderr."""
     env = {**os.environ, "RALPHD_REGISTRY": str(run.registry)}
-    return subprocess.Popen(
-        [str(RALPHCTL), "logs", run.run_id, "--follow", *extra_args],
+    proc = subprocess.Popen(
+        [str(RALPHCTL), *argv],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, bufsize=1)
+
+    def stop() -> None:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+    try:
+        yield proc
+    except BaseException as e:
+        stop()
+        e.add_note(f"ralphctl stderr:\n{proc.stderr.read()}")
+        raise
+    finally:
+        stop()
 
 
 def _read_first_nonblank_line(proc: subprocess.Popen, timeout: float) -> str:
@@ -80,39 +98,34 @@ def _job_state(run) -> str | None:
 
 def _assert_liveness_and_drain(run, proc: subprocess.Popen, *, raw: bool,
                                hold_file=None) -> str:
-    try:
-        first_line = _read_first_nonblank_line(proc, timeout=30)
-        # The check happens as close as possible to the moment the line
-        # arrived -- there is no sleep/poll loop between readline() and
-        # this assertion, so a state of "running" here is only possible if
-        # the CLI genuinely delivered the line mid-job.
-        state = _job_state(run)
-        assert state not in ("succeeded", "failed", "aborted"), (
-            f"first {'raw' if raw else 'rendered'} line only arrived after "
-            f"the job had already reached a terminal state ({state!r}) -- "
-            "ralphctl buffered the whole response instead of following it "
-            "live"
-        )
+    first_line = _read_first_nonblank_line(proc, timeout=30)
+    # The check happens as close as possible to the moment the line
+    # arrived -- there is no sleep/poll loop between readline() and
+    # this assertion, so a state of "running" here is only possible if
+    # the CLI genuinely delivered the line mid-job.
+    state = _job_state(run)
+    assert state not in ("succeeded", "failed", "aborted"), (
+        f"first {'raw' if raw else 'rendered'} line only arrived after "
+        f"the job had already reached a terminal state ({state!r}) -- "
+        "ralphctl buffered the whole response instead of following it "
+        "live"
+    )
 
-        if hold_file is not None:
-            # task 009 (B.3): release the held worker iteration now that
-            # the immediate liveness check above has already run against a
-            # deterministically-still-running job -- the hold, not a real
-            # sleep, was what kept it from reaching a terminal state early.
-            hold_file.touch()
+    if hold_file is not None:
+        # task 009 (B.3): release the held worker iteration now that
+        # the immediate liveness check above has already run against a
+        # deterministically-still-running job -- the hold, not a real
+        # sleep, was what kept it from reaching a terminal state early.
+        hold_file.touch()
 
-        # Let the job finish naturally, then confirm the CLI itself exits
-        # cleanly once the underlying stream closes, with the full expected
-        # content present.
-        run.wait_terminal(timeout=60)
-        rest = proc.stdout.read()
-        rc = proc.wait(timeout=15)
-        assert rc == 0, (rc, proc.stderr.read())
-        return first_line + rest
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+    # Let the job finish naturally, then confirm the CLI itself exits
+    # cleanly once the underlying stream closes, with the full expected
+    # content present.
+    run.wait_terminal(timeout=60)
+    rest = proc.stdout.read()
+    rc = proc.wait(timeout=15)
+    assert rc == 0, rc
+    return first_line + rest
 
 
 def test_logs_follow_streams_live_pretty(live, tmp_path):
@@ -121,13 +134,13 @@ def test_logs_follow_streams_live_pretty(live, tmp_path):
                stub_env=stub_env)
     run.wait_api()
 
-    proc = _spawn(run)
-    full = _assert_liveness_and_drain(run, proc, raw=False, hold_file=hold_file)
+    with _follower(run, "logs", run.run_id, "--follow") as proc:
+        full = _assert_liveness_and_drain(run, proc, raw=False, hold_file=hold_file)
 
-    assert "iteration 1" in full and "phase=planning" in full
-    assert "planning done" in full
-    assert "everything finished" in full
-    assert "tokens=" in full
+        assert "iteration 1" in full and "phase=planning" in full
+        assert "planning done" in full
+        assert "everything finished" in full
+        assert "tokens=" in full
 
 
 def test_logs_follow_streams_live_raw(live, tmp_path):
@@ -136,17 +149,17 @@ def test_logs_follow_streams_live_raw(live, tmp_path):
                stub_env=stub_env)
     run.wait_api()
 
-    proc = _spawn(run, "--raw")
-    full = _assert_liveness_and_drain(run, proc, raw=True, hold_file=hold_file)
+    with _follower(run, "logs", run.run_id, "--follow", "--raw") as proc:
+        full = _assert_liveness_and_drain(run, proc, raw=True, hold_file=hold_file)
 
-    lines = [l for l in full.splitlines() if l.strip()]
-    assert lines, "no raw NDJSON lines received"
-    parsed = 0
-    for l in lines:
-        json.loads(l)  # every raw line must be valid NDJSON (no rendering)
-        parsed += 1
-    assert parsed == len(lines)
-    assert any(json.loads(l).get("type") == "ralphd.iteration" for l in lines)
+        lines = [l for l in full.splitlines() if l.strip()]
+        assert lines, "no raw NDJSON lines received"
+        parsed = 0
+        for l in lines:
+            json.loads(l)  # every raw line must be valid NDJSON (no rendering)
+            parsed += 1
+        assert parsed == len(lines)
+        assert any(json.loads(l).get("type") == "ralphd.iteration" for l in lines)
 
 
 def test_logsf_alias_also_streams_live(live, tmp_path):
@@ -157,13 +170,9 @@ def test_logsf_alias_also_streams_live(live, tmp_path):
                stub_env=stub_env)
     run.wait_api()
 
-    env = {**os.environ, "RALPHD_REGISTRY": str(run.registry)}
-    proc = subprocess.Popen(
-        [str(RALPHCTL), "logsf", run.run_id],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1)
-    full = _assert_liveness_and_drain(run, proc, raw=False, hold_file=hold_file)
-    assert "iteration 1" in full and "phase=planning" in full
+    with _follower(run, "logsf", run.run_id) as proc:
+        full = _assert_liveness_and_drain(run, proc, raw=False, hold_file=hold_file)
+        assert "iteration 1" in full and "phase=planning" in full
 
 
 def _try_read_line(proc: subprocess.Popen, timeout: float) -> str | None:
@@ -267,8 +276,7 @@ def test_logs_follow_shows_tool_invocation_before_tool_ends(live, tmp_path):
                stub_env=stub_env)
     run.wait_api()
 
-    proc = _spawn(run)
-    try:
+    with _follower(run, "logs", run.run_id, "--follow") as proc:
         invocation_line = None
         seen: list[str] = []
         started = time.time()
@@ -329,11 +337,7 @@ def test_logs_follow_shows_tool_invocation_before_tool_ends(live, tmp_path):
 
         run.wait_terminal(timeout=60)
         rc = proc.wait(timeout=15)
-        assert rc == 0, (rc, proc.stderr.read())
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        assert rc == 0, rc
 
 
 # --- moved here verbatim from tests/test_cli_logs_rendered_tail.py by task
@@ -375,12 +379,7 @@ def test_follow_pretty_tail_shows_backlog_live_then_keeps_streaming(live, tmp_pa
     else:
         raise TimeoutError("job never produced enough backlog to exercise tail_n")
 
-    env = {**os.environ, "RALPHD_REGISTRY": str(run.registry)}
-    proc = subprocess.Popen(
-        [str(RALPHCTL), "logs", run.run_id, f"-{tail_n}f"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1)
-    try:
+    with _follower(run, "logs", run.run_id, f"-{tail_n}f") as proc:
         deadline = time.time() + 15
         first_line = ""
         while time.time() < deadline:
@@ -412,13 +411,9 @@ def test_follow_pretty_tail_shows_backlog_live_then_keeps_streaming(live, tmp_pa
         run.wait_terminal(timeout=60)
         rest = proc.stdout.read()
         rc = proc.wait(timeout=15)
-        assert rc == 0, (rc, proc.stderr.read())
+        assert rc == 0, rc
 
         total_lines = (first_line + rest).splitlines()
         # more than tail_n lines total: the backlog (tail_n lines) plus at
         # least some genuinely new lines that arrived live afterwards.
         assert len(total_lines) > tail_n, total_lines
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)

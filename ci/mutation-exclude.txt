@@ -4,6 +4,11 @@
 # out. One entry per line: a test module, or `module::[Class::]test` (no parameter ids).
 # `ci/mutation.py excludes` checks the list against the tests, `excludes --write` regenerates it.
 # An entry is never added to hide a surviving mutant.
+tests/component/cli/test_callbacks_process.py::test_a_module_file_replaced_while_it_loads_is_run
+tests/component/cli/test_callbacks_process.py::test_a_replaced_module_file_is_run_and_one_that_cannot_start_ends_it
+tests/component/cli/test_callbacks_process.py::test_a_start_after_an_upgrade_runs_no_old_bytecode
+tests/component/cli/test_callbacks_process.py::test_it_keeps_its_lock_while_it_replaces_itself
+tests/component/cli/test_callbacks_process.py::test_new_code_is_run_when_the_old_bytecode_looks_current
 tests/component/cli/test_cli_auto_resume.py::test_default_literal_appears_exactly_once_in_the_source
 tests/component/cli/test_cli_exited_container_dangling.py::test_the_condition_is_decided_at_the_helper_not_in_the_callers
 tests/component/cli/test_cli_repair.py::test_dangling_remedy_text_has_one_implementation
@@ -19,6 +24,11 @@ tests/component/distributed/test_l2_stack.py::test_the_harness_runs_no_filtered_
 tests/component/distributed/test_l2_stack.py::test_the_stack_module_imports_nothing_that_could_reach_docker_but_the_cli_wrapper
 tests/component/docs/conformance/test_name_claims.py
 tests/component/docs/conformance/test_spec_sections.py
+tests/component/docs/test_callback_docs.py::test_a_changed_list_in_the_code_is_found
+tests/component/docs/test_callback_docs.py::test_a_changed_row_in_the_code_is_found
+tests/component/docs/test_callback_docs.py::test_a_dropped_wakeup_row_is_found
+tests/component/docs/test_callback_docs.py::test_a_renamed_wakeup_in_the_document_is_found
+tests/component/docs/test_callback_docs.py::test_the_wakeups_of_the_document_are_those_of_the_code
 tests/component/docs/test_ci_deps_cache.py::test_the_hash_inputs_of_the_wheelhouse_and_the_images_exclude_the_index_settings
 tests/component/docs/test_docs_semantics.py::test_every_hub_endpoint_segment_is_documented_in_the_ui_section
 tests/component/docs/test_docs_semantics.py::test_every_status_field_the_engine_writes_is_documented

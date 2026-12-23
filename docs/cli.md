@@ -123,6 +123,7 @@ ralphctl start --prd <file|-> [options]
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
 | `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
+| `--on-event <cmd>` | none | register `CMD` as a [run callback](#run-callbacks-what-wakes-one-and-what-it-receives) of the new run; repeatable. The registration is stored before `docker run` and starts at the beginning of the record, so no event is missed, even when the run ends before `start` returns. With `--json`, `start` then also prints `"callbacks": ["cb-…"]`, one id per distinct command. The command is visible in the argument list of this `ralphctl` process and in the shell's history, so keep a secret in a file that the command reads; a usage error of `start` does not repeat its arguments when one of them begins with `--on-event` or an accepted abbreviation of it (see [the limit of this](#ralphctl-on-event-run-id---exec-cmd----remove-id)). An empty command or one longer than 8 KiB exits `2` before anything is created; a registration that cannot be stored exits `1` before `docker run`, after removing what `start` had created; a failed `docker run` removes the registration with the run's directories, its control directory included; a callback process that cannot be started changes no exit code and stderr says why. See [`ralphctl on-event`](#ralphctl-on-event-run-id---exec-cmd----remove-id) |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
 set the job needs as a `<name>.env` file (`KEY=value` lines) in one directory:
@@ -566,6 +567,20 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
+
+For a run with [registered callbacks](#ralphctl-on-event-run-id---exec-cmd----remove-id), and
+only then, `status` adds a `callbacks` line and, with `--json`, a `callbacks` object:
+
+```
+callbacks: 2 registered, process running; failing: exit 3, 4 tries since <time>, next <time>
+```
+
+`{"registered", "process", "failing"}`: `registered` counts the run's registrations; `process`
+is what [the callback process](#the-callback-process) is for them, `running`, `restarted` (this
+command found it down and started it), `down` (with the reason in an `error` field beside it,
+and in brackets on the line) or `not needed` (every registration of the run is idle); `failing`
+lists `{"since", "tries", "last", "nextTryAt"}` for each of its commands that is failing, and is
+empty otherwise. No command text is shown, and the exit code is the same as without callbacks.
 
 A run dir whose engine never wrote a `status.json` is a run that died at
 startup, and `status` says so instead of "not found" (v0.43 E.2). It asks docker
@@ -1157,6 +1172,20 @@ real terminus — the same liveness contract `ralphctl watch` follows. Unlike
 was never subject to the stale-terminal early close (#13); the behaviour is
 pinned by `tests/component/cli/test_cli_logs_resumed_run.py`.
 
+A follow also exits `0` when the engine ends the stream itself for another
+reason: an iteration's stream (`--iteration n`) ends with its iteration, and a
+held run that can be resumed (`exhausted`) ends the whole log. When the stream
+is cut instead, while the run's `status.json` has no terminal state, the
+command exits `4` with one line on stderr, `ralphctl: output is incomplete: the
+connection to the run's API ended`. It does not reconnect; run it again. The
+command reads from the HTTP framing whether a response is whole: the last chunk
+of a chunked body arrived, or all the bytes its `Content-Length` declares. A
+response that ends short of that, or has neither framing, counts as cut. This
+holds for the followed stream and for the backlog a pretty follow fetches
+first. A connection that breaks after the `0` of the last chunk, inside the line
+breaks that follow it, counts as a normal end, because every byte of the output
+has arrived by then.
+
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
   extra output, exit code `0`. This never touches stdin on a non-TTY
@@ -1317,12 +1346,17 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
   byte-for-byte the merge, tailed with the engine's own raw `tail=N`
   semantics), so piping into `jq`/`tee` works exactly as for a live run.
 - `-f`/`--follow` (and `logsf`) print that snapshot and return cleanly with
-  `… (nothing to follow)` appended to the notice, instead of hanging on a
-  container that will never answer or dying on connection-refused.
+  `… (nothing to follow)` appended to the notice, instead of dying on
+  connection-refused. They do so only when nothing listens at the run's API
+  (connection refused, or no API address recorded) or the run is over (its
+  `status.json` has a terminal state). An API that is only slow to answer
+  `GET /status`, or that fails it in another way, while the run is not over is
+  followed, so a follow never exits `0` with a snapshot of a run that goes on
+  behind it.
 - `--iteration n` reads that iteration's transcript from disk the same way.
 - A run id with no run dir is still an error: exit `3` ("run not found").
-- A reachable run's behaviour and output are unchanged, and nothing is ever
-  written to stderr for it. Pinned by `tests/component/cli/test_cli_logs_dead_run.py`.
+- A reachable run's output is unchanged, and nothing is written to stderr for
+  it unless its followed stream is cut (above). Pinned by `tests/component/cli/test_cli_logs_dead_run.py`.
 
 **Empty transcript (task 041).** A run whose `iterations/` dir is empty (it
 just started, or it died before its first iteration was recorded) prints the
@@ -2907,6 +2941,50 @@ Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
 persisted config dir, and reap any containers still labeled `ralphd.run=<run-id>`.
 Asks confirmation unless `--yes`.
 
+The run directory is deleted first. Only once it is gone does `rm` remove the run's
+[callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
+what they had not delivered is lost. The hub's delete does the same. A refused `rm`, or a run
+directory that could not be removed, keeps them, and `stop`, `abort`, `pause` and `repair`
+touch neither.
+
+Deleting a run is one-way. When the registrations or the run file cannot be removed
+afterwards, for example because the callbacks directory cannot be used, the run is deleted all
+the same: `rm` exits `0` and the hub's delete answers as for any deletion. The file in the way
+and the reason are said on stderr, the hub's log for the hub, and
+[the callback process](#the-callback-process), started if it is not running, removes what is
+left at a later look, once it can, and does not end before. `on-event --exec` for a run that is
+deleted meanwhile registers nothing and exits `3`. If it cannot take out again what it had
+stored, it says so in the same way and leaves that to the callback process too.
+
+A `start` that uses the id of a deleted run again first removes what is still left of that
+run's callbacks, with `--on-event` or without, so none of them is called for the new run. It
+does so before it resolves or builds the job image. If it cannot, it exits `1` with no image
+built and nothing created, says that they are left from a deleted run of that id and names the
+path to remove. The run file is the last of them to go, so an id without
+one has no callbacks. Without a run file, or when it cannot be looked at, `start` behaves as
+without any callback, whatever else in the callbacks directory cannot be read or listed, up to
+a directory without any access. While the id has a run file, a registration file that may be one
+of the leftovers stops the `start` in the same way: one that cannot be read, or a damaged one
+(one that lacks or garbles what `ralphctl` writes into a registration) or one of a newer `ralphctl`
+that does not name another run id. Such a file is left as it is
+and named in the callbacks log, and the run file stays as long as it does, also after `rm` or
+`on-event --remove`. Once no such file is left, the next `on-event <run-id> --remove` removes the
+run file, and for a deleted run the callback process does. Stated limit: a skipped or damaged registration that names the same run id
+under another state directory, or no run id, keeps the run file as well, so a later `start` with
+that id can be refused until the file it names is removed; this errs on the safe side and is not a
+defect.
+
+One limit: a callback of a deleted run can be called for a new run with the same id only if the
+delete could not remove it, the background process has not removed it since, the callbacks
+directory could not be looked at when the id was used again, and no first line of the old
+record had been noted for it. In every other case the new record's first line shows that the
+run is another one, and the old registration is removed; until the new record has that line,
+nothing is called for it. The worst case is that what was left stays registered for the new run
+and is called for its wake-ups until it is removed; the run itself is never touched.
+`on-event <run-id>` lists what is registered and `on-event <run-id> --remove <id>` removes it.
+A first line is noted in a registration made when the record had one, else with the first
+successful call; the callback process also remembers the one it read, as long as it runs.
+
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
 
@@ -2964,6 +3042,86 @@ A run with no container record is unaffected by `--force`: it takes the plain
 path (siblings reaped, both directories deleted), so a zombie run dir still
 recording `running` remains deletable as before. `--json` prints
 `{"removed": "<run-id>", "stoppedContainer": true|false}`.
+
+### `ralphctl on-event [<run-id>] [--exec CMD | --remove [ID]]`
+
+Register a command that is called on this machine when a run needs attention or ends, list
+what is registered, and remove it. What wakes it and what it reads on stdin is under
+[Run callbacks](#run-callbacks-what-wakes-one-and-what-it-receives).
+
+| form | effect |
+|---|---|
+| [`ralphctl start … --on-event CMD`](#ralphctl-start) | registers `CMD` for the new run, from the beginning of its record |
+| `ralphctl on-event <run-id> --exec CMD` | registers `CMD` for an existing run |
+| `ralphctl on-event [<run-id>]` | lists the registrations, of all state directories or of one run |
+| `ralphctl on-event <run-id> --remove [ID]` | removes one registration of the run, or all of them |
+| `ralphctl on-event install`, `uninstall` | sets the [callback process](#the-callback-process) up as [a service of your user](#on-event-install-and-uninstall), or takes that away |
+
+`install` and `uninstall` are these verbs only when neither `--exec` nor `--remove` is given;
+with one of them the word is a run id.
+
+`CMD` is run by `/bin/sh`. **It is visible in the argument list of the `ralphctl` process,
+and in the shell's history, when it is registered, so keep a secret in a file that the
+command reads**, not in the command. No command prints a registered command or a part of
+it. A usage error does not repeat the arguments of `on-event`, nor those of `start`, or of a
+command line that names no command, when one of them begins with `--on-event` or an accepted
+abbreviation of it. The first argument that is a command of `ralphctl` counts as the command,
+and a usage error of any other command says what it refuses, whatever its arguments are.
+Stated limit: a usage error of `start` can hide its arguments although no callback was meant,
+when another option's value begins with `--on-event`, and the other way round, a command line
+that names another command of `ralphctl` first is treated as that command's.
+
+A registration's id is `cb-` plus 8 hexadecimal characters. Registering the same command
+for the same run again changes nothing and gives the same id. After a removal, registering
+gives a new one. Registering needs only the right to read the run directory, and returns at
+once: it waits for neither the callback process nor a call. It records the
+[variables a call gets](#how-the-command-is-run) as they are now.
+
+**Where it starts.** At the end of the record's complete lines: what has happened is not
+sent. A condition still in force is, and only that: the question a parked run is waiting
+on, and the ending of the latest launch if it has one. This is decided once, when you
+register, so an answer given before the first call takes nothing back. Register after
+`resume` has returned: a first registration that races one can take the previous launch's
+ending for the current one and then miss what follows.
+
+**What a callback does not do.** It works only while this machine is on, and what was not
+delivered before `rm` is lost. The engine's
+[`on_complete_cmd`](architecture.md#completion-hook-prd-req-26) and its notifier are something else and
+stay as they are. A call is a hint, not the source of truth: it can repeat, and it says
+nothing a model or a job wrote. It cannot answer or change a run. There is no webhook and no
+remote target. See also [the limits](#limits-of-a-callback).
+
+The listing shows, per registration, its id, run, state directory, creation time, how many
+events wait, `live` or `idle` (the latest launch has ended and all of it was delivered) and,
+for a failing command, the failure. The first line says what the
+[callback process](#the-callback-process) is: `running`; `restarted` when this command found
+it down and started it; `down`, with the reason, when it could not; or `not needed` when
+every listed registration is idle.
+
+With `--json`:
+
+| form | output |
+|---|---|
+| `--exec` | `{"id", "run", "stateDir", "created", "process"}`; `created` is false for a repeat |
+| listing | `{"process", "callbacks": [{"id", "run", "stateDir", "state", "createdAt", "waiting", "failing"}]}`; `waiting` counts the undelivered events before folding, `failing` is null or `{"since", "tries", "last", "nextTryAt"}` |
+| `--remove` | `{"removed": ["cb-…"]}` |
+
+When `process` is `down`, an `error` field stands beside it.
+
+| exit code | when |
+|---|---|
+| `0` | success, also when the process cannot be started: the registration stands and stderr says why |
+| `1` | the registration cannot be stored or removed, or the callbacks directory cannot be read |
+| `2` | a usage error, an unknown option included, an empty command or one longer than 8 KiB |
+| `3` | an unknown run or registration id, or a run directory that cannot be read |
+
+A run directory that cannot be read refuses all three forms for that run, so nothing is
+registered or removed. The listing of all runs is still printed in full before it exits `3`,
+and stderr names each run that cannot be read: its waiting events are not counted.
+
+`ralphctl rm` and the hub's delete remove a run's registrations with the run.
+Removing a registration does not stop a call under way. A run whose directory is gone but
+that still has registrations can be listed and cleared.
 
 ### `ralphctl repair <run-id>`
 
@@ -3757,6 +3915,41 @@ startup. A bare `--forward-env`/`--llm-env`/`--env` from the *original*
 has to be, since `resume` has no such flags of its own to pass those values
 again with.
 
+**A run with callbacks.** While `resume` replaces the container of a run that
+has a registration, it holds that run's **launch lock**, a `flock` in the
+callbacks directory: from before it checks whether the container is running,
+across the port retries of `docker run`, until the new container's id is stored,
+and never while it follows the run (`--no-detach`). A second `resume` waits for
+the lock and checks after it has it. While the lock is held, the [callback
+process](#the-callback-process) looks for no ending of the run and decides on no
+call that delivers one. A call with an ending that was decided before is started
+first, and `resume` waits for that, not for the command. In the same way it waits
+for a look at docker to be started, not for docker's answer, and a look that is
+under way when `resume` takes the lock is discarded. The run's other events go out
+as usual, except to a callback registered meanwhile, whose first call waits for
+the lock. Just before `docker run`, in one write, `resume` adds the new launch,
+which makes idle registrations live again, and notes the previous launch's
+ending when the record holds none; a failed `docker run` takes both back, and an
+ending that was there before stays. A `resume` that stops earlier has written
+nothing for the callbacks. It then makes sure that the callback process runs. A
+`resume` that cannot update the callbacks says so on stderr and keeps its exit
+code. `doctor --fix` resumes the same way. If `resume` dies, the kernel releases
+the lock and docker is asked about the new container, so a run that never got
+one is reported as `container_died`. Limits: a first `on-event <run> --exec`
+that races a `resume` can take the previous launch's ending for the current one,
+so **register after `resume` has returned**; a resume by an older `ralphctl`, or
+from another user's account, adds no launch, so its wake-ups and ending may not
+be delivered. For a run without a registration, `resume` does nothing of this and
+says nothing, also when the callbacks directory cannot be used: if the run file
+cannot be looked up, only a registration of the run that can be read tells it that
+the run has callbacks. If there is none to be read, a run that has callbacks is
+resumed like one without, and its wake-ups and ending may not be delivered. Beside
+a run file, a registration that cannot be read counts as the run's. Stated limit:
+`resume` relies on the callbacks directory being laid out as `ralphctl` made it, so
+when a part of it was replaced or removed by hand, for example `runs` by a link that
+leads nowhere, `resume` may leave out the warning or print one that is not needed,
+while the run itself resumes as usual.
+
 Exit codes: `3` unknown run, `5` the run's container is still alive (a live
 engine already holds the run dir's flock; `abort`/`stop` it first), `2` a
 malformed `--iterations` value, both docker flags, or recorded/requested docker
@@ -4485,9 +4678,11 @@ gaveUp, reason}` and:
 
 The sweep is idempotent and cheap (one registry scan plus one `docker
 inspect` per run), so **the intended deployment is a periodic `ralphctl
-doctor --fix` from cron or a systemd timer** — deliberately *not* a new
-ralphd daemon, which keeps the process model at "one container per job,
-nothing long-lived on the host":
+doctor --fix` from cron or a systemd timer** — deliberately *not* a ralphd
+daemon that runs or recovers jobs. (The one long-lived process `ralphctl` starts
+on the host only delivers [run callbacks](#the-callback-process), while one is
+registered; a `ralphctl` command that runs as a systemd unit takes a process it
+started with it when the unit ends.)
 
 ```cron
 * * * * * ralphctl doctor --fix >/dev/null 2>&1
@@ -5206,7 +5401,9 @@ JSON endpoints served under `/api/`:
   (v0.43 E.2): a container docker neither shows nor reports missing (an
   unreachable or refusing daemon) answers `409` "cannot tell whether this run's
   container exists …" with nothing deleted, and a container docker will not
-  remove answers `500` with the run kept.
+  remove answers `500` with the run kept. Callback registrations that cannot be removed
+  change no answer: they are removed after the run, and what stays is said in the hub's log
+  ([`rm`](#ralphctl-rm-run-id---force)).
 
   Which of the two answers a run would get is also *published*, as
   `deletable`/`deleteRefusal` on `GET /api/runs`' rows and on
@@ -5474,6 +5671,207 @@ the run's `steering/` directory. Screenshots of each view are saved to
   above via `fetch()`, and ships as-is inside the wheel (verified by
   building the wheel and listing its contents — no `package.json`/
   `node_modules`/bundler output anywhere in the tree).
+
+## Run callbacks: what wakes one and what it receives
+
+A callback is a command on the client machine that is told when a run needs attention or
+ends. It gets ids, times, and a type and reason from the lists below, never text written by
+a model or a job. A call is a hint: the run's own record is the truth, so look up the rest
+with `ralphctl`.
+
+Each wake-up comes from a line of the run's `events.jsonl`, except the endings that no line
+tells. **An event the table does not name wakes nobody**, and `notification.*` events change
+nothing.
+
+| `type` | `reason` | source | when |
+|---|---|---|---|
+| `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
+| `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected`, by `kind` (`no_selectable`, `stagnation`) | each detection, also when the engine goes on by itself |
+| `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
+| `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
+| `review_rejected` | `final_review`, `peer_gate` | `approach.verdict_recorded` with `verdict: "rejected"`, by `channel` (`review`, `verdictGate`) | each such event |
+| `review_rejected` | `phase_review`, `phase_peer_gate` | `phase_gate.rejected`, by `judge` (`review`, `verdict_gate`) | each such event; a phase rejection that parks the run instead is `input_needed` |
+| `review_rejected` | `mid_plan_review` | `approach.mid_plan_review_cure` | each such event, whatever its `admitted` says |
+| `budget_near` | `iterations`, `deadline` | `budget.warning`, by `budget` (`iterations`, `deadline`) | each such event |
+| `budget_near` | `spend` | `spend.warning` | each such event |
+| `run_ended` | `succeeded`, `failed`, `aborted`, `exhausted` | `state`, by `state` (`succeeded`, `failed`, `aborted`, `exhausted`) | the ending of a launch |
+| `run_ended` | `container_died`, `stopped` | no event | the ending of a launch whose container is gone |
+
+- **The reason of a park:** for kind `findings`, its `trigger`: `incurable`,
+  `reviewer_escalation`, `last_cure_pass`, and `cure_rounds_spent` as `cure_ceiling`. For
+  the other kinds: `secret`, `petition_hold`, `verified_unchanged`, and for `dead_end` its
+  `deadEndKind`: `unreachable` as `unreachable_tasks`, `no_selectable` as
+  `no_selectable_tasks`, `stagnation`, `validation_exhausted`.
+- **`other`** is the reason when an event meets its row but its value for the reason is not
+  listed. The value itself is never delivered. A `state` or `dead_end.detected` event with a
+  value the table does not name meets no row.
+- A **launch** is one job container of a run: `start` makes the first, each `resume`
+  another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
+  resumable with a top-up; it is an ending because the container ends.
+- **A container that is gone without an ending in the record** is `stopped` when an operator
+  stopped or aborted the run after that launch began, else `container_died`. A `resume`
+  notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
+  exited or absent, at least 60 seconds apart, with nothing added to the record in between.
+  A docker that does not answer decides nothing.
+- One situation can give two wake-ups, for example a rejection and the park that follows.
+
+A callback reads one line of UTF-8 JSON on stdin, then end of file:
+
+```json
+{"id": "call-…", "time": "2026-01-02T03:04:05Z", "events": [
+  {"id": "ev-…", "run": "my-run", "time": "2026-01-02T03:03:20Z", "type": "task_failed", "task": "020"},
+  {"id": "ev-…", "run": "my-run", "time": "2026-01-02T03:03:58Z", "type": "input_needed", "reason": "cure_ceiling"}]}
+```
+
+| field | meaning |
+|---|---|
+| `id` | the call's id |
+| `time` | the call's time, UTC |
+| `events` | the wake-ups; each run's stay in the order of its record, and the runs are merged: next comes the run whose first remaining event has the earliest time, then by state directory and run id |
+| `folded` | only in a call over 64 KiB: the events that are not listed one by one (below) |
+| `events[].id` | `ev-` plus 24 hexadecimal characters; the same whenever the event is delivered again, and different for one run id in two state directories |
+| `events[].run` | the run id |
+| `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read, which stays the same while the event waits, until the [callback process](#the-callback-process) is started again and reads it anew |
+| `events[].type` | from the table |
+| `events[].reason` | from the table, where it gives one |
+| `events[].task` | the failed task's id, only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`; else find it with `ralphctl tasks` |
+| `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
+
+The record is written inside the job, so nothing in it is copied unchecked.
+
+**The call's id** is `call-` plus 24 hexadecimal characters of a SHA-256 over the ids of all
+the events it covers, folded ones included, so a retry that covers the same events has the
+same id.
+
+**A backlog is never split over several calls.** When the line would be larger than 64 KiB,
+events are folded until it fits or nothing is left to fold: first those that are neither
+`input_needed` nor `run_ended`, in the order above, then those two. A folded group is one
+entry per run and type, and is never dropped, so a call of folded groups alone can be larger
+than 64 KiB:
+
+```json
+{"id": "call-…", "time": "2026-01-02T03:04:05Z", "events": [],
+ "folded": [{"run": "my-run", "type": "task_failed", "count": 812,
+             "firstId": "ev-…", "lastId": "ev-…"}]}
+```
+
+`stateDir` is in a group as it is in an event. Look up what a group stands for with
+`ralphctl`.
+
+**When a call is made.** One call covers everything that waits for one command, over all its
+runs.
+
+- A burst is one call: it goes out 45 s after the time of the earliest waiting event, or at
+  once if that moment is past.
+- `run_ended` goes at once, with everything that waits.
+- After time offline everything waiting goes out as one call. A container's death needs its
+  two looks at docker and can follow as a call of its own.
+- Events that arrive during a call wait for the next one.
+- A successful call (exit code 0) covers its events for good. A failed one covers nothing:
+  the next try comes after 30 s, then 1, 2, 4, 8 and from then on every 10 minutes, without
+  an end, and sends everything that waits by then. New events, `run_ended` included, do not
+  shorten a pause. A success resets the pauses, and a restart of the process keeps them.
+- A failing command is shown as `{"since", "tries", "last", "nextTryAt"}`. `last` is
+  `exit <n>`, `signal <n>`, `timeout` (the command ran over 120 s), `interrupted` (the
+  process that made the call died) or `not started`.
+- The same event can be delivered twice, for example after a crash between the command's
+  success and its being noted. It has the same `id` then.
+
+### How the command is run
+
+- `/bin/sh` runs it from a script file in the callbacks directory, so the registered text is
+  in no argument list of a process that ralphd starts. The JSON is on stdin only, never in an
+  argument or an environment variable. The output is discarded.
+- The working directory is your home.
+- The environment holds only these variables, as they were when the callback was registered:
+  `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`,
+  `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `RALPHD_DOCKER`,
+  `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG` (the shell may add its own, such as
+  `PWD`). Registrations of the same command share their calls, which use the variables of the
+  newest one. A command that needs a secret reads it from its own file.
+- After 120 s its process group gets SIGTERM, and SIGKILL 10 s later; that is a failure.
+- Success is exit code 0. A busy receiver exits non-zero and is tried again.
+- A call ends when its shell ends, and what is left of its process group is then killed. Work
+  that is meant to outlive the call has to leave the group.
+- One call at a time per command; different commands do not wait for each other. Removing a
+  registration does not stop a call under way.
+
+### The callback process
+
+One background process per user makes the calls, for the runs of every state directory.
+
+- While a registration is live, every `ralphctl` command starts it if it is not running. The
+  command's output and exit code stay as they are. A crash or a reboot needs no clean-up.
+- It is detached: no terminal, the working directory `/`, and only the
+  [variables a call gets](#how-the-command-is-run), plus `RALPHD_CALLBACKS_DIR` when it is set. It looks at the records every 2 s.
+- It exits when no registration is live: every run's latest launch has ended and all of it
+  has been delivered. It also stays while a file of a deleted run could not be removed, or a
+  registration or run file cannot be read, and tries again at every look. SIGTERM ends it at once; a call under way goes on and keeps its result.
+- After an upgrade of `ralphctl` it replaces itself with the new code.
+- It logs to `log` in the callbacks directory (`~/.local/state/ralphd/callbacks/`), at most
+  1 MiB plus one older `log.1`. The log never holds a command or text from an event.
+
+#### `on-event install` and `uninstall`
+
+Without a service, calls that are due after a crash or a reboot wait for your next `ralphctl`
+command. `ralphctl on-event install` has the service manager of your user start the process
+at login:
+
+- **systemd** (a user manager that `systemctl --user` reaches): it writes
+  `ralphd-callbacks.service` in your unit directory (`$XDG_CONFIG_HOME/systemd/user`, else
+  `~/.config/systemd/user`), enables it and starts it.
+- **macOS**: it writes the launchd agent `ralphd.callbacks`
+  (`~/Library/LaunchAgents/ralphd.callbacks.plist`) and loads it.
+- **Neither**: it installs nothing, says that callbacks continue with the next `ralphctl`
+  command, and exits `1`.
+
+The definition runs the same process as `ralphctl` starts, with the Python that ran
+`install`, and restarts it only after a failure. It holds no registered command and no
+environment, so the service uses the default callbacks directory. A service that finds
+nothing registered, or a process already running, ends at once; `ralphctl` starts the
+process on demand as ever. When the process ends, systemd leaves alone what a command left
+running outside its process group.
+
+A systemd user service starts at boot, without a login, only with lingering enabled
+(`loginctl enable-linger`). `install` says so and does not enable it.
+
+`ralphctl on-event uninstall` disables and removes what `install` wrote, and exits `0` when
+there is nothing. Both verbs can be repeated; a repeat of `install` restarts a running
+service only when its definition changed. **A stop by the service manager, for example at
+logout or shutdown, may kill a call under way. That call is then made again,** with the same
+event ids.
+
+With `--json`, `install` prints `{"manager": "systemd"|"launchd", "installed": "<file>"}`,
+with a `note` about lingering for systemd, and `uninstall` prints `{"removed": ["<file>"]}`,
+an empty list when there was nothing. Both exit `1` when the service manager refuses a step
+or does not answer. A definition that `uninstall` could not disable then stays, and one that
+`install` was about to change is put back; repeat the command when the manager answers again.
+
+### Limits of a callback
+
+- Calls are made only while the client machine is on, and a wake-up not delivered before
+  `rm` is lost.
+- Delivery can repeat, with the same event ids. One exception to "same": removing a run's
+  last registration removes what ralphd noted of its launches, so registering again can give
+  the run's current ending a new id.
+- **Register after `resume` has returned.** A first registration that races a `resume`, or
+  comes before the first `budget_seeded` line of a container that an older `ralphctl`
+  launched, can take the previous launch's ending for the current one and go idle. Wake-ups
+  and the ending of that launch may then be missed.
+- A `resume` by an older `ralphctl`, or from another user's account, is not seen as a new
+  launch: its wake-ups and its ending may not be delivered.
+- A record whose end was cut off is read again, so events can repeat. A change further up
+  that leaves the first and the last read line in place is not noticed, and after a cut back
+  into an earlier launch an ending can be missed.
+- If the process that makes one call is killed, the command has no time limit any more, and
+  the next call waits until every process that kept the inherited lock file open has ended,
+  a detached one included. A command or child that closes or unlocks that file, for example a
+  program that replaces the shell and closes what it does not know, is not waited for, so a
+  retry can run beside it.
+- A stop by the service manager may kill a call under way, which is then made again.
+- A workspace that contains your home shows the callbacks directory, the registered commands
+  included, to the job, as it does every other file there. Which directories a run mounts is
+  not checked for this.
 
 ## Notes for AI agents driving ralphctl
 

@@ -982,7 +982,10 @@ class LoopSupervisor:
         # recorded, so its first diff logs real moves only, never every task
         # again as a creation (`state.logged_task_statuses`).
         self._last_task_snapshot: dict = state.logged_task_statuses(run.root)
-        self.deadline = time.monotonic() + cfg.job_timeout_s
+        # The monotonic instant this launch started: `budget.warning` measures
+        # the deadline window from here to the current deadline.
+        self._launch_started_at = time.monotonic()
+        self.deadline = self._launch_started_at + cfg.job_timeout_s
         # Task 011 (#5): wall-clock twin of self.deadline (published as
         # status.json's deadlineAt) plus the running total of time this run
         # spent sitting out infra outages. DECISION: an outage must not eat
@@ -4332,6 +4335,8 @@ class LoopSupervisor:
                                   prompt_name: str | None = None,
                                   tier: str | None = None,
                                   task_id: str | None = None):
+        # The iteration boundary: before this iteration is counted.
+        self._warn_near_budgets()
         n = self.iterations_used + 1
         # Task 003 (#11): a POST /interrupt shields only the iteration it
         # actually interrupted -- re-arm for this attempt (an abort, which
@@ -5143,13 +5148,44 @@ class LoopSupervisor:
         self.run.emit("deadline_set", deadlineAt=deadline_at,
                       reason="operator set_job_deadline")
 
-    def budget_left(self) -> bool:
+    def _iterations_against_budget(self) -> int:
+        """The iterations counted against `cfg.iterations`."""
         # Task 001a: iterations refunded after an infra-classified retry
         # (see _run_iteration_with_infra_retry) never count against the
         # configured budget. Task 014 (requirement J, #98): a steer hat's
         # own iteration joins the subtraction for the same reason.
-        charged = (self.iterations_used - self._infra_refunded
-                  - self._steer_refunded - self._adjudication_refunded)
+        return (self.iterations_used - self._infra_refunded
+                - self._steer_refunded - self._adjudication_refunded)
+
+    def _warn_near_budgets(self) -> None:
+        """`budget.warning` (PRD run-callbacks A.2), at an iteration boundary:
+        `iterations` once 80 % of the limit is used, `deadline` once no more
+        than 20 % of the time from this launch's start to the current deadline
+        is left. status.json's `budgetWarned` (absent while empty) names the
+        budgets already warned about, so each crossing writes one event; a
+        budget that is no longer near leaves the list and can warn again. It
+        changes no decision."""
+        near: dict[str, dict] = {}
+        used = self._iterations_against_budget()
+        if used * 5 >= self.cfg.iterations * 4:
+            near["iterations"] = {"used": used, "limit": self.cfg.iterations}
+        remaining = self.deadline - time.monotonic()
+        if remaining * 5 <= self.deadline - self._launch_started_at:
+            near["deadline"] = {
+                "deadlineAt": utc_from_epoch(self._deadline_epoch),
+                "remainingS": round(max(0.0, remaining), 3)}
+        raw = self.run.read_status().get("budgetWarned")
+        warned = set(raw) if isinstance(raw, list) else set()
+        if set(near) == warned:
+            return
+        self.run.update_status(
+            budgetWarned=sorted(near) or state.REMOVE_STATUS_KEY)
+        for budget, data in near.items():
+            if budget not in warned:
+                self.run.emit("budget.warning", budget=budget, **data)
+
+    def budget_left(self) -> bool:
+        charged = self._iterations_against_budget()
         return (charged < self.cfg.iterations
                 and time.monotonic() < self.deadline
                 and self._abort_reason is None)
@@ -12311,6 +12347,10 @@ class LoopSupervisor:
         used = int(revisions.get(str(approach), 0))
         revision_available = used < self.cfg.peer_plan_review_max_revisions
 
+        def rejected(revisions_used: int, *, settled: bool) -> None:
+            self.run.emit("plan_review.rejected", approach=approach,
+                          revisionsUsed=revisions_used, settled=settled)
+
         if revision_available and self._approach_has_recorded_work():
             # #161: a revision re-ingests a fresh proposal with every
             # status `pending`. Over a plan that already has validated or
@@ -12329,6 +12369,7 @@ class LoopSupervisor:
                     "task to pending (#161). Objection: "
                     + (reason or "; ".join(parse_errors) or "(none)")))
             self._record_plan_review_settled(approach)
+            rejected(used, settled=True)
             return ("advance", "worker",
                     "plan_review_revision_refused_work_recorded")
 
@@ -12336,6 +12377,7 @@ class LoopSupervisor:
             revisions[str(approach)] = used + 1
             self.run.update_status(planReviewRevisions=revisions)
             self._pending_plan_review_objection = objection
+            rejected(used + 1, settled=False)
             return ("advance", "planning",
                     "plan_review_objected_revision_available")
 
@@ -12357,6 +12399,7 @@ class LoopSupervisor:
             return spend_revision(
                 reason or "plan review objected with no reason given")
         self._record_plan_review_settled(approach)
+        rejected(used, settled=True)
         return ("advance", "worker", "plan_review_revision_bound_reached")
 
     async def _step_verdict_gate(self) -> tuple:
