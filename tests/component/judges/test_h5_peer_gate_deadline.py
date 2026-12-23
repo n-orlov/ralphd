@@ -57,7 +57,7 @@ import json
 from ralphd.engine import findings
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import read_events
-from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
+from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH, scaled
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 
 
@@ -123,7 +123,7 @@ def test_peer_gate_on_post_deadline_pass_holds_exhausted_without_the_gate(
         "precondition: the deadline is still ordinarily in the future "
         "before review is ever dispatched")
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert sup.budget_left() is False, (
         "precondition actually exercised: the deadline is genuinely in "
@@ -186,7 +186,7 @@ def test_peer_gate_on_post_deadline_rejection_still_holds_unchanged(tmp_path):
         "precondition: the deadline is still ordinarily in the future "
         "before review is ever dispatched")
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert sup.budget_left() is False
     assert state == "exhausted", (

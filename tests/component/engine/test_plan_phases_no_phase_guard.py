@@ -25,6 +25,7 @@ from ralphd.engine.state import RunDir, atomic_write_json, read_events
 from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _init_workspace, _ok, _worker)
+from tests.event_wait import scaled
 
 HEADINGS = ("## Phase review", "## Earlier phase reviews")
 
@@ -72,7 +73,7 @@ def _run_no_phase_loop(tmp_path):
                                        "reason": "fine"})],
         "verdict_gate": [seen.hat("verdict_gate", {"verdict": "verified",
                                                    "reason": "agreed"})]})
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     assert final == "succeeded", sup.run.read_status()
     return sup, seen
 

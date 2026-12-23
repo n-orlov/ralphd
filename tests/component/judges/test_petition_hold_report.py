@@ -25,6 +25,7 @@ import pytest
 from ralphd.engine import state
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 HELD_TASK_ID = "001"
 DIRECT_DEP_A = "002"
@@ -80,7 +81,7 @@ def _park_run(sup):
 
     sup._park_until_resumed = parked
     with pytest.raises(_Parked):
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
 
 def _petition_held_events(root) -> list[dict]:

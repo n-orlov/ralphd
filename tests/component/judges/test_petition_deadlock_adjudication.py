@@ -45,6 +45,7 @@ import pytest
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import VALIDATION_ATTEMPT_LIMIT, atomic_write_json
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 TASK_ID = "001"
 DIRECT_DEP_ID = "002"
@@ -189,7 +190,7 @@ def test_step_worker_dispatches_adjudication_not_a_no_task_worker_iteration(tmp_
 
     sup._park_until_resumed = parked
     with pytest.raises(_Parked):
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     phases = runner.phases_seen
     assert "review" in phases, (

@@ -35,6 +35,7 @@ from tests.component.judges.test_phase_gate_cure import _finding as _cure_findin
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _git, _init_workspace)
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 CMD = "make strict-gate"
 CURE = "cure-01-01"
@@ -188,7 +189,7 @@ class World:
 
     # -- driving ---------------------------------------------------------
     def run(self):
-        outcome = asyncio.run(asyncio.wait_for(self.sup._step_worker(), 60))
+        outcome = asyncio.run(asyncio.wait_for(self.sup._step_worker(), scaled(60)))
         return outcome
 
     def tasks(self) -> dict:
@@ -454,7 +455,7 @@ BIG = "".join(f"line {i:04d} of the gate output\n" for i in range(400))
 def _confirm(w):
     """Dispatch the final confirmation review and return its prompt."""
     w.prompts.clear()
-    asyncio.run(asyncio.wait_for(w.sup._step_review(), 60))
+    asyncio.run(asyncio.wait_for(w.sup._step_review(), scaled(60)))
     (prompt,) = w.prompts[-1:]
     return prompt
 

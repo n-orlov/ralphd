@@ -46,6 +46,7 @@ from tests.component.judges.test_review_interrupted_not_rejection import (
     _plan as _rir_plan,
     _supervisor as _rir_supervisor,
 )
+from tests.event_wait import scaled
 
 
 # ===========================================================================
@@ -260,7 +261,7 @@ async def test_pause_credits_only_the_actually_parked_time(tmp_path, monkeypatch
     await asyncio.sleep(0)
     assert not task.done(), "the gate must stay parked until resume()"
     sup.resume()
-    waited_s = await asyncio.wait_for(task, timeout=5)
+    waited_s = await asyncio.wait_for(task, timeout=scaled(5))
 
     # The credited amount is exactly the parked interval -- not the interval
     # since the test started (parked_for + 0.03), not zero.
@@ -445,7 +446,7 @@ async def test_pause_mid_flight_iteration_credits_only_the_real_park(
     # Driven entirely by the `parked` event above: resolves only once the
     # driving task has actually finished the iteration and reached the
     # real parked await inside `_park_until_resumed`.
-    await asyncio.wait_for(parked.wait(), timeout=5)
+    await asyncio.wait_for(parked.wait(), timeout=scaled(5))
 
     # Still not credited: `_park_until_resumed` has captured its own
     # `started` reading, but `resume()` has not been called yet, so nothing
@@ -460,7 +461,7 @@ async def test_pause_mid_flight_iteration_credits_only_the_real_park(
     # may move the clock.
     fake_time.advance(37.0)
     sup.resume()
-    waited_s = await asyncio.wait_for(task, timeout=5)
+    waited_s = await asyncio.wait_for(task, timeout=scaled(5))
 
     assert waited_s == pytest.approx(37.0)
     assert sup._paused_wait_total_s == pytest.approx(37.0)
@@ -544,7 +545,7 @@ async def test_deadline_expiring_mid_flight_leaves_the_iterations_own_outcome_un
     sup.runner = _BlockingCompleteRunner()  # type: ignore[assignment]
 
     task = asyncio.ensure_future(sup._step_worker())
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=scaled(5))
 
     # The iteration is genuinely in flight -- blocked inside the runner,
     # nothing recorded yet -- when the deadline itself expires.
@@ -556,7 +557,7 @@ async def test_deadline_expiring_mid_flight_leaves_the_iterations_own_outcome_un
     assert not task.done(), "the in-flight iteration must not be disturbed"
 
     release.set()
-    advanced = await asyncio.wait_for(task, timeout=5)
+    advanced = await asyncio.wait_for(task, timeout=scaled(5))
 
     # The iteration ended on its OWN exit code, never the engine's: no
     # signal-shaped cutoff, no timeout, and the fault classifier's verdict
@@ -817,7 +818,7 @@ def test_the_wall_clock_deadline_ends_the_cycle_before_the_iteration_count_does_
     monkeypatch.setattr(main_mod, "LoopSupervisor", _FakeClockSupervisor)
     _patch_sleep_for_this_test()
 
-    assert asyncio.run(asyncio.wait_for(main_mod.amain(), 30.0)) == 1, (
+    assert asyncio.run(asyncio.wait_for(main_mod.amain(), scaled(30.0))) == 1, (
         "flow budget/deadline/grace (deadline): the engine must exit "
         "non-zero once the wall-clock deadline ends the cycle")
     assert len(built) == 1
@@ -984,7 +985,7 @@ def test_exhausted_freezes_on_the_spot_no_reflect_no_accounting(tmp_path):
     iterations_dir = sup.run.root / "iterations"
     before = sorted(p.name for p in iterations_dir.glob("*")) if iterations_dir.exists() else []
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "exhausted"
     assert reflect_calls == [], (
@@ -1095,7 +1096,7 @@ def test_iteration_budget_exhaustion_holds_exhausted_through_the_real_worker_loo
 
     iterations_dir = sup.run.root / "iterations"
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "exhausted"
     assert sup._budget_exhausted_tail is True, (
@@ -1250,7 +1251,7 @@ def test_review_post_rejection_tail_exhausts_max_approaches_to_the_exhausted_hol
         "review": [_task012_review_rejects("no budget left to try again")],
     }))
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "exhausted"
     assert sup._budget_exhausted_tail is False, (
@@ -1354,7 +1355,7 @@ def test_a_passing_verdict_after_the_deadline_holds_the_run_exhausted(tmp_path):
         "precondition: the deadline is still ordinarily in the future "
         "before review is ever dispatched")
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert sup.budget_left() is False, (
         "precondition actually exercised: the deadline really is in the "
@@ -1469,7 +1470,7 @@ def test_a_rejecting_verdict_after_the_deadline_holds_the_run(tmp_path):
         "precondition: the deadline is still ordinarily in the future "
         "before review is ever dispatched")
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert sup.budget_left() is False, (
         "precondition actually exercised: the deadline really is in the "
@@ -1560,7 +1561,7 @@ def test_no_new_review_iteration_starts_at_an_already_expired_boundary(
         "worker": [_complete_task],
         "review": [_interrupted],
     }, iterations=3)
-    assert asyncio.run(asyncio.wait_for(sup1._run_job_core(), 30.0)) == "failed"
+    assert asyncio.run(asyncio.wait_for(sup1._run_job_core(), scaled(30.0))) == "failed"
     assert sup1.run.read_status()["verdict"] is None
     iterations_before = len(read_events(root, types=("iteration.start",)))
     assert iterations_before == 3
@@ -1587,7 +1588,7 @@ def test_no_new_review_iteration_starts_at_an_already_expired_boundary(
         assert real_time.monotonic() < sup2.deadline
         assert sup2.iterations_used == sup2.cfg.iterations
 
-    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), scaled(30.0)))
 
     # 1. NO new review iteration was dispatched: the scripted agent (which
     # would have returned an ordinary `verified` verdict, concluding the
@@ -1747,7 +1748,7 @@ def test_operator_input_gate_rejection_after_the_deadline_holds_never_parks(tmp_
         "precondition: the deadline is still ordinarily in the future "
         "before review is ever dispatched")
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 5.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(5.0)))
 
     assert sup.budget_left() is False
     assert state == "exhausted", (
@@ -1847,7 +1848,7 @@ def test_operator_input_gate_pause_still_parks_normally_in_budget(tmp_path):
         results = await asyncio.gather(sup.run_job(), _resume_once_paused())
         return results[0]
 
-    result = asyncio.run(asyncio.wait_for(_drive(), 10.0))
+    result = asyncio.run(asyncio.wait_for(_drive(), scaled(10.0)))
     status = sup.run.read_status()
     assert result == "succeeded", (
         f"an in-budget operator_input_needed pause must still park and "
@@ -2005,7 +2006,7 @@ def test_resumed_exhausted_run_continues_at_the_task_and_iteration_it_stopped_at
         "review": [_task017_reviews_verified()],
     }))
 
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), 30.0))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30.0)))
 
     assert state == "succeeded"
     status = sup.run.read_status()

@@ -153,7 +153,8 @@ class Scenario:
             self.stack.fault_proxy().mode(self.id, "pass")
 
     def _client(self, *args: str, input: str | None = None, timeout: float = 120):
-        env = {"L2_CONTROLLER": f"http://127.0.0.1:{self._route['port']}"} if self._route else None
+        env = ({"L2_CONTROLLER": f"http://127.0.0.1:{self._route['port']}", "L2_FAULT_ROUTE": "1"}
+               if self._route else None)
         r = self.stack.exec("cli", "python", "/app/l2client.py", *args, input=input,
                             timeout=timeout, check=False, env=env)
         if r.returncode == FAULT_EXIT:

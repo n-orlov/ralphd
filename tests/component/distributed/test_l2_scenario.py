@@ -622,3 +622,128 @@ def test_wait_workers_reports_a_timeout_when_the_body_never_becomes_json(monkeyp
         line = json.loads(stream.strip().splitlines()[-1])
         assert "fewer than 2 workers online" in line["error"]
         assert "HTTP 200, 0 bytes" in line["last_seen"], "what the controller last answered"
+
+
+# ---- the in-image client: a slow poll on the direct route is a missed poll, not a route fault ----
+class _Clock:
+    """A fake clock for l2client: sleeping advances time and nothing really waits."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+        self.slept += s
+
+
+def _l2client(monkeypatch, handler, *, fault_route: bool):
+    """The shipped l2client module, its HTTP client on a fake transport and its clock fake."""
+    import importlib.util
+    import httpx
+    from ralphd.testing.l2 import images as images_mod
+    spec = importlib.util.spec_from_file_location("l2client_under_test", images_mod.IMAGES / "l2client.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    clock = _Clock()
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "FAULT_ROUTE", fault_route, raising=False)
+    monkeypatch.setattr(
+        mod, "client",
+        lambda: httpx.Client(base_url="http://controller.invalid", transport=httpx.MockTransport(handler)))
+    return mod, clock
+
+
+def _controller(polls: list, seen: list):
+    """POST /jobs answers once; each GET /jobs/ID answers the next item of ``polls``: an exception is
+    raised (a slow answer), a dict is the job."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/jobs":
+            return httpx.Response(200, json={"job_id": "j1", "state": "queued", "epoch": 1})
+        if request.method == "POST":
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/jobs/j1":
+            item = polls.pop(0) if len(polls) > 1 else polls[0]
+            if isinstance(item, Exception):
+                raise item
+            return httpx.Response(200, json=item)
+        return httpx.Response(200, json=[])
+    return handler
+
+
+def _timeout():
+    import httpx
+    return httpx.ReadTimeout("timed out")
+
+
+def _submit(mod, capsys, deadline=60.0):
+    rc = mod.submit({"job_id": "j1", "run_id": "r1"}, deadline)
+    lines = capsys.readouterr().out.strip().splitlines()
+    return rc, json.loads(lines[-1])
+
+
+def test_a_timed_out_poll_on_the_direct_route_is_one_missed_poll_and_the_job_is_followed_to_its_end(
+        monkeypatch, capsys):
+    done = {"state": "succeeded", "epoch": 1, "worker_id": "w1", "reason": None, "events": []}
+    seen: list = []
+    mod, _clock = _l2client(monkeypatch, _controller(
+        [_timeout(), {"state": "running", "epoch": 1, "worker_id": "w1"}, _timeout(), done], seen),
+        fault_route=False)
+    rc, out = _submit(mod, capsys)
+    assert rc == 0
+    assert out["state"] == "succeeded" and out["kind"] == "succeeded" and "fault" not in out
+    assert [p for p in seen if p[0] == "GET" and p[1] == "/jobs/j1"].__len__() == 4
+    assert ("POST", "/jobs") in seen and seen.count(("POST", "/jobs")) == 1, "the POST is not repeated"
+
+
+def test_polls_that_keep_timing_out_on_the_direct_route_end_at_the_deadline_with_a_timeout_result(
+        monkeypatch, capsys):
+    seen: list = []
+    mod, clock = _l2client(monkeypatch, _controller([_timeout()], seen), fault_route=False)
+    rc, out = _submit(mod, capsys, deadline=5.0)
+    assert rc == 0
+    assert out["kind"] == "timeout" and out["state"] is None and out["stuck_after_abort"] is True
+    assert out["deadline_at_s"] >= 5.0
+    assert 5.0 + 30 - 1e-6 <= clock.slept < 5.0 + 30 + 1.0, "bounded by the existing deadline + 30 stop"
+    assert any(p[0] == "POST" and p[1].endswith("/commands") for p in seen), "the abort is still sent"
+
+
+def test_a_timed_out_poll_on_a_scenarios_fault_route_is_still_a_fault(monkeypatch, capsys):
+    mod, _clock = _l2client(monkeypatch, _controller([_timeout()], []), fault_route=True)
+    monkeypatch.setattr(mod, "run", lambda: mod.submit({"job_id": "j1", "run_id": "r1"}, 60.0))
+    assert mod.main() == mod.FAULT_EXIT == 3
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["fault"] is True and "ReadTimeout" in out["error"]
+
+
+def test_a_failed_first_post_keeps_its_behaviour_and_is_never_repeated(monkeypatch, capsys):
+    import httpx
+    seen: list = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        raise httpx.ReadTimeout("timed out")
+    mod, _clock = _l2client(monkeypatch, handler, fault_route=False)
+    monkeypatch.setattr(mod, "run", lambda: mod.submit({"job_id": "j1", "run_id": "r1"}, 60.0))
+    assert mod.main() == mod.FAULT_EXIT
+    assert seen == [("POST", "/jobs")]
+
+
+def test_a_scenario_marks_only_its_fault_route_for_the_client(rig):
+    daemon, stack = rig
+    with stack.scenario() as sc:
+        sc.get("/health")
+        sc.route()
+        sc.get("/health")
+    gets = [c for c in daemon.calls if c["kind"] == "l2client" and c["sub"][0] == "get"]
+    assert "L2_FAULT_ROUTE" not in gets[0]["env"]
+    assert gets[1]["env"]["L2_FAULT_ROUTE"] == "1" and "L2_CONTROLLER" in gets[1]["env"]

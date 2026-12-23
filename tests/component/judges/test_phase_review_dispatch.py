@@ -16,6 +16,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="phase-review-dispatch", run_root="run", workspace="workspace",
@@ -102,7 +103,7 @@ def _run(tmp_path, hats: _Hats, worker=_worker, **cfg):
     sup = _supervisor(
         tmp_path, {"planning": [_plan], "worker": [worker],
                    "review": [hats.review]}, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final, head0
 
 
@@ -170,7 +171,7 @@ def test_last_phase_is_never_gate_dispatched(tmp_path):
     assert state.due_phase_id(data) == "two"      # due by B.4 ...
     assert sup._due_phase_for_review() is None    # ... but never dispatched
     sup._approach = 1
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30)))
     after = sup.run.read_tasks()
     assert [p["gate"] for p in after["phases"]] == ["passed", "closed"]
     for itdir in sorted(sup.run.root.glob("iterations/*/meta.json")):

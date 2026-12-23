@@ -33,6 +33,7 @@ from ralphd.engine.faults import (
 )
 from ralphd.engine.runner import ClaudeCodeRunner, IterationResult, PiRunner
 from tests.conftest import ScriptedRunner, make_supervisor
+from tests.event_wait import scaled
 
 REPO = Path(__file__).resolve().parents[3]
 STUB_PI = REPO / "tests" / "stub-pi" / "pi"
@@ -324,7 +325,7 @@ async def test_a_refusal_returns_promptly_without_parking(real_results, tmp_path
     sup.runner = ScriptedRunner({"worker": [lambda s, p: refused,
                                             lambda s, p: _ok()]})
     sup.runner.sup = sup
-    result = await asyncio.wait_for(sup.run_iteration("worker"), timeout=10)
+    result = await asyncio.wait_for(sup.run_iteration("worker"), timeout=scaled(10))
     assert result is refused
     assert sup.runner.calls == {"worker": 1}
     assert _status(sup).get("state") != "paused"

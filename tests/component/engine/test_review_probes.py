@@ -26,7 +26,7 @@ from ralphd.engine.state import atomic_write_json
 from tests.component.judges.test_phase_gate_cure import (
     _seeded_sup, _two_findings)
 from tests.conftest import supervisor_factory
-from tests.event_wait import wait_for_event_async
+from tests.event_wait import wait_for_event_async, scaled
 
 _supervisor = supervisor_factory(
     run_id="review-probes", cfg_defaults=False, status={"state": "running"},
@@ -1763,7 +1763,7 @@ def _cancel_the_episode(sup, holder):
         holder["started"] = asyncio.Event()
         episode = asyncio.ensure_future(
             sup._maybe_run_midrun_adjudication_episode())
-        await asyncio.wait_for(holder["started"].wait(), 10)
+        await asyncio.wait_for(holder["started"].wait(), scaled(10))
         episode.cancel()
         try:
             await episode
@@ -2454,7 +2454,7 @@ async def _cancel_the_running_episode(sup, events):
         events[name] = asyncio.Event()
     episode = asyncio.ensure_future(
         sup._maybe_run_midrun_adjudication_episode())
-    await asyncio.wait_for(events["reask_started"].wait(), 10)
+    await asyncio.wait_for(events["reask_started"].wait(), scaled(10))
     episode.cancel()
     with pytest.raises(asyncio.CancelledError):
         await episode
@@ -2655,7 +2655,7 @@ def test_once_the_cancelled_reask_has_ended_the_next_review_is_credited_again(
     async def drive():
         await _cancel_the_running_episode(sup, events)
         events["ordinary_started"].set()
-        await asyncio.wait_for(events["reask_done"].wait(), 10)
+        await asyncio.wait_for(events["reask_done"].wait(), scaled(10))
         await _the_cancelled_ladder_returned(sup, reasks)
         sup._approach = 1
         sup.runner.run = ordinary  # type: ignore[method-assign]

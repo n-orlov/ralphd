@@ -76,6 +76,7 @@ from ralphd.engine.state import (RunDir, atomic_write_json,  # noqa: E402
                                  read_events, task_blocked_by)
 from tests.conftest import (make_supervisor, scripted_supervisor,  # noqa: E402
                             supervisor_factory, supervisor_with_runner)
+from tests.event_wait import scaled
 
 ARCHITECTURE_DOC = REPO_ROOT / "docs" / "architecture.md"
 
@@ -1636,7 +1637,7 @@ def test_a_doomed_subset_with_actionable_work_left_behaves_exactly_as_today(
     RunDir(root=root).update_status(state="starting")
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
     sup.iterations_used = 1
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
 
     status = sup.run.read_status()
     assert status.get("state") == "exhausted", status

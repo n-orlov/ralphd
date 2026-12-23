@@ -34,6 +34,7 @@ from ralphd.engine.faults import FAULT_CLASS_RATE_LIMIT
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import ScriptedRunner, make_supervisor, scripted_supervisor
+from tests.event_wait import scaled
 
 TASK_1 = "001"
 
@@ -110,7 +111,7 @@ async def _drive(sup):
         if status.get("state") in ("paused", "awaiting_input"):
             seen.append(status)
         await asyncio.sleep(0.005)
-    return await asyncio.wait_for(task, 30.0), seen
+    return await asyncio.wait_for(task, scaled(30.0)), seen
 
 
 def _run(root: Path, **kw):

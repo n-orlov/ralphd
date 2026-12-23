@@ -18,6 +18,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, read_events, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 
 class _Clock:
@@ -86,7 +87,7 @@ def _sup(tmp_path, handlers=None, **cfg):
 
 def _iterate(sup, times: int = 1) -> None:
     for _ in range(times):
-        asyncio.run(asyncio.wait_for(sup.run_iteration("worker"), 30))
+        asyncio.run(asyncio.wait_for(sup.run_iteration("worker"), scaled(30)))
 
 
 def _warnings(sup) -> list[dict]:
@@ -243,7 +244,7 @@ def _run_job(tmp_path, worker, **cfg):
     sup = _supervisor(root, {"planning": [_plan], "worker": worker,
                              "review": [_verifies]}, **cfg)
     RunDir(root=root).update_status(state="starting")
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final
 
 

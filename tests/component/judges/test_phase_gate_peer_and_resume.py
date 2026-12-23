@@ -19,6 +19,7 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _git, _init_workspace, _ok, _plan, _worker)
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="phase-gate-peer", run_root="run", workspace="workspace",
@@ -58,7 +59,7 @@ def _run(tmp_path, judges, extra_hats=None, **cfg):
             "review": [judges.review], "verdict_gate": [judges.peer],
             **(extra_hats or {})}
     sup = _supervisor(tmp_path, hats, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final
 
 
