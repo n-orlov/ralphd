@@ -9,6 +9,10 @@ asks to be done, the same socket for what it reads) and read-only probes of the 
 identity and start records, the owner of the run's lock, liveness by recorded pid and start time, and
 the ``note`` counter. A run's verdict is read from ``resume``, which refuses a run with no verdict
 ``not_settled`` and one that succeeded ``succeeded``, and changes nothing either way.
+
+A cut off worker is one whose link the relay swallows both ways: each end aborts it at its heartbeat
+deadline, and each link dialled after it gets no welcome within one. The worker says so each time, and
+the cut's length is counted in those deadlines.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import socket
@@ -37,7 +42,7 @@ from ralphd.dist.protocol import codec, engine_records
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy
 from ralphd.testing.distfake.relay import FrameRelay
-from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
+from tests.event_wait import scaled, wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -48,6 +53,11 @@ EVENTS = 5
 HOLD_AT = 2
 # the engine releases itself after `hold_timeout`, so one a failed test left behind ends
 HELD = {"events": EVENTS, "hold_at": HOLD_AT, "hold_timeout": 600}
+# the cut: whole seconds of heartbeat deadline, how many of them it lasts, and events enough that the
+# ones emitted in it do not fit the worker's window of unacknowledged frames (32)
+CUT_DEADLINE = math.ceil(scaled(2))
+CUT_DEADLINES = 5
+CUT_EVENTS = 40
 
 
 def _default_sigint() -> None:
@@ -57,7 +67,7 @@ def _default_sigint() -> None:
 class Loopback:
     """One controller and node-a's worker and launcher, each a child process, and the relay."""
 
-    def __init__(self, directory: Path, relay: FrameRelay) -> None:
+    def __init__(self, directory: Path, relay: FrameRelay, *, heartbeat_deadline: int = 30) -> None:
         self.directory = directory
         self.relay = relay
         self.admin = str(directory / "admin.sock")
@@ -72,7 +82,7 @@ class Loopback:
             catalogue=str(directory / "catalogue.db"),
             admin_socket=self.admin,
             heartbeat_interval=1,
-            heartbeat_deadline=30,
+            heartbeat_deadline=heartbeat_deadline,
         )
         self.configure(
             "worker",
@@ -82,7 +92,7 @@ class Loopback:
             run_root=str(self.root),
             launcher_socket=str(directory / "launcher.sock"),
             heartbeat_interval=1,
-            heartbeat_deadline=30,
+            heartbeat_deadline=heartbeat_deadline,
             backoff_base=1,
             backoff_ceiling=2,
             retransmit_interval=2,
@@ -214,6 +224,23 @@ class Loopback:
         assert self.look("catalogue")["assignments"] == [assignment]
         self.assert_history(final)
 
+    def deadlines_missed(self) -> int:
+        """How often a link of the worker's has passed its heartbeat deadline in silence."""
+        return sum(
+            " ended: " in line and line.endswith(("heartbeat_timeout", "handshake_timeout"))
+            for log in self.directory.glob("worker-*.log")
+            for line in log.read_text().splitlines()
+        )
+
+    async def verdict_epoch_and_holds(self) -> dict:
+        """What the catalogue says of the run's verdict, epoch and holds, and how far its history goes."""
+        catalogue = self.look("catalogue")
+        return {
+            **{name: catalogue[name] for name in ("id", "stop", "holds", "assignments", "completion_pending")},
+            "resume": await self.ask("resume", run=RUN),
+            "events": self.items("events", run=RUN),
+        }
+
     def assert_history(self, count: int) -> None:
         """``events`` holds exactly the lines of the engine's source, ``events/1.jsonl``."""
         events = self.items("events", run=RUN)
@@ -275,12 +302,12 @@ class Loopback:
 
 
 @contextlib.asynccontextmanager
-async def loopback() -> AsyncIterator[Loopback]:
+async def loopback(**options: Any) -> AsyncIterator[Loopback]:
     """An initialised catalogue with its controller up, behind the relay. No node has joined."""
     with tempfile.TemporaryDirectory(prefix="dl-") as short:  # a socket path is short
         # no fault is set: the relay is the link's path, and its target follows the controller's port
         async with FrameRelay(FrameProxy(seed=98), "", name=NODE) as relay:
-            one = Loopback(Path(os.path.realpath(short)), relay)
+            one = Loopback(Path(os.path.realpath(short)), relay, **options)
             try:
                 status, output = await one.run(*one.command_line("controller", "--init"))
                 assert status == 0, output
@@ -336,6 +363,40 @@ async def test_a_restart_during_a_live_run_keeps_the_engine(restarted: str) -> N
             what="the engine to end",
         )
         assert read_lock(one.run_dir) is LockState.FREE
+
+
+async def test_a_worker_cut_off_while_its_engine_emits_delivers_every_event_once() -> None:
+    async with loopback(heartbeat_deadline=CUT_DEADLINE) as one:
+        await one.join()
+        await one.linked()
+        await one.ask("submit", run=RUN, payload={**HELD, "events": CUT_EVENTS}, node=NODE)
+        engine = await one.held()
+        before = await one.verdict_epoch_and_holds()
+        assert before["resume"] == {"ok": False, "status": 409, "reason": "not_settled"}
+        assert [a["epoch"] for a in before["assignments"]] == [1]
+        assert (before["stop"], before["holds"], before["completion_pending"]) == (None, [], [])
+
+        missed = one.deadlines_missed()
+        one.relay.proxy.set_mode("blackhole", name=NODE)
+        await one.unlinked()
+        # no command reaches the engine over a cut link: its release goes straight into its inbox
+        engine_records.send_command(
+            one.run_dir, inbox=1, command="offline", assignment=engine["assignment"], epoch=1, kind="release"
+        )
+        await wait_for_event_async(lambda: one.identity()["exit"], what="the engine to exit")
+        source = Path(engine_records.source_path(one.run_dir, 1)).read_bytes()
+        assert source.count(b"\n") == CUT_EVENTS
+        for deadline in range(1, CUT_DEADLINES + 1):
+            await wait_for_event_async(
+                lambda: one.deadlines_missed() >= missed + deadline or None, what=f"{deadline} deadlines missed"
+            )
+            assert one.node() is None
+            assert await one.verdict_epoch_and_holds() == before, deadline
+
+        one.relay.proxy.set_mode("pass", name=NODE)
+        await one.completed(final=CUT_EVENTS)
+        assert {**one.identity(), "exit": None} == engine
+        assert one.starts() == [("start", 1), ("lock", 1)]
 
 
 async def test_a_job_for_an_absent_node_waits_across_a_controller_restart() -> None:
