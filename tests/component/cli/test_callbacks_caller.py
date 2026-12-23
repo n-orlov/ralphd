@@ -317,6 +317,22 @@ fi""")
     desk.check_marks("ev-1", killed=1)
 
 
+def test_a_child_has_the_whole_grace_although_its_shell_ended_on_sigterm(desk):
+    # the child starts its clean-up once the shell is gone, and takes a while
+    desk.script("""(clean_up() {
+   while kill -0 $$ 2>/dev/null; do sleep 0.02; done
+   i=0; while [ $i -lt 20 ]; do sleep 0.02; i=$((i+1)); done
+   : > "$D/cleaned-up"; exit 0; }
+ trap clean_up TERM; : > "$D/child-up"
+ while :; do sleep 0.02; done) &
+wait""")
+    desk.register()
+    desk.finish(desk.start(desk.call("ev-1"), limit=scaled(2.0), grace=scaled(10.0)))
+    assert (desk.dir / "child-up").exists()
+    assert (desk.dir / "cleaned-up").exists()
+    assert desk.inbox()["failure"]["last"] == "timeout"
+
+
 @pytest.mark.parametrize("on_term", [
     "echo term > \"$D/term\"",           # goes on: only SIGKILL ends it
     "echo term > \"$D/term\"; exit 0",   # a success too late is none

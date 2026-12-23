@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -50,6 +51,7 @@ ENV_NAMES = (
     "DOCKER_CONFIG")
 TIME_LIMIT_S = 120.0
 KILL_GRACE_S = 10.0  # from SIGTERM to SIGKILL
+_GROUP_POLL_S = 0.05
 # after the first failure, the second and so on; the last one repeats
 PAUSES_S = (30.0, 60.0, 120.0, 240.0, 480.0, 600.0)
 
@@ -155,11 +157,26 @@ def _signal_group(group: int, signum: int) -> None:
         os.killpg(group, signum)
 
 
+def _wait_for_group(shell: subprocess.Popen, seconds: float) -> None:
+    """Wait until the shell and all of its process group have ended, for at most
+    `seconds`. The shell alone does not count: a child may still clean up."""
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        if shell.poll() is not None:
+            try:
+                os.killpg(shell.pid, 0)
+            except OSError:  # as in _signal_group
+                return
+        time.sleep(min(_GROUP_POLL_S, left))
+
+
 def run_command(script: Path, env: Mapping[str, str], payload: bytes,
                 lock_fd: int, *, limit: float = TIME_LIMIT_S,
                 grace: float = KILL_GRACE_S) -> str | None:
     """Run the script once: None for exit code 0, else how it failed. The call
-    ends when the shell ends, and what is left of its process group is killed."""
+    ends when the shell ends, and what is left of its process group is killed.
+    At the time limit the whole group gets SIGTERM and has `grace` to end, also
+    when the shell ends before the rest of it."""
     try:
         home = env.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
         # a file without a name, not a pipe: the command can read all of it
@@ -180,8 +197,7 @@ def run_command(script: Path, env: Mapping[str, str], payload: bytes,
         except subprocess.TimeoutExpired:
             timed_out = True
             _signal_group(shell.pid, signal.SIGTERM)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                shell.wait(grace)
+            _wait_for_group(shell, grace)
     finally:
         _signal_group(shell.pid, signal.SIGKILL)
         shell.wait()

@@ -604,11 +604,13 @@ result.
   own, such as `PWD`). An inbox uses those of its newest registration. A command that needs
   a secret reads it from its own file.
 - **Time limit:** 120 s. Then the command's process group gets SIGTERM, and SIGKILL 10 s
-  later; that is a failure, whatever the exit code.
+  later; that is a failure, whatever the exit code. The 10 s are for the whole group: a
+  child still has them when its shell has ended on SIGTERM. The call ends sooner only when
+  nothing of the group is left.
 - **Success is exit code 0.** A failure is `exit <n>`, `signal <n>`, `timeout`,
   `interrupted` (the caller died) or `not started`.
-- **A call ends when its shell ends**, and what is left of its process group is then
-  killed. Work that is meant to outlive the call has to leave the group.
+- **A call ends when its shell ends** within the time limit, and what is left of its
+  process group is then killed. Work that is meant to outlive the call has to leave the group.
 - **One at a time.** The caller takes the inbox's `flock`, or makes no call. It makes none
   either unless the inbox's registrations and saved positions are still those the call was
   made up from and no pause after a failure runs. It records the attempt, runs the command,
