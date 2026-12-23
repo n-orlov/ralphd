@@ -2699,7 +2699,37 @@ def cmd_start(args):
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
     # While the id has no directory, nothing can be registered for the new run.
-    _forget_previous_callbacks(run_id, chosen=bool(args.run_id))
+    _forget_previous_callbacks(run_id)
+
+    # Task 003 (requirement A, #201): `.api-token`/`.control-token` are
+    # HOST-ONLY from here on -- `control_creds_dir` is never bind-mounted
+    # into any container this run starts (unlike `rdir`, the pre-task-003
+    # location, mounted whole at `/run/ralphd`), so a fully dropped agent
+    # child has no container-namespace path to either value at all. The
+    # in-container copy that authenticates the engine's own API is the
+    # `-e RALPHD_API_TOKEN=`/`-e RALPHD_CONTROL_TOKEN=` env vars below,
+    # already stripped from every spawned iteration's own environment
+    # (`engine.config.CONTROL_PLANE_ENV_VARS`, `engine.runner.PiRunner.run`).
+    ccdir = control_creds_dir(run_id)
+    ccdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(ccdir, 0o700)
+
+    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate's
+    # secret. Provisioned unconditionally -- NOT gated on `--api-token` --
+    # so a real run closes `/abort`, `/pause`, `/resume`, `/retry`,
+    # `/shutdown`, `PATCH /config/budget` and every `PUT`/`DELETE` under
+    # `/config` to an iteration by default, whether or not the operator
+    # ever opted into `--api-token`. `.control-token` lives beside
+    # `.api-token` in `control_creds_dir` for the same reason `.api-token`
+    # does now (task 003, requirement A: neither is ever written into a
+    # directory this module bind-mounts into a container).
+    control_token = secrets.token_urlsafe(24)
+    ctf = ccdir / ".control-token"
+    ctf.write_text(control_token)
+    os.chmod(ctf, 0o600)
+    # Before the run directory exists: the token is new for each `start`, and is
+    # how a callback left of a deleted run tells that its id is used again
+    # (`callbacks_reader.run_incarnation`).
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -2723,39 +2753,12 @@ def cmd_start(args):
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
     (cdir / "prd.md").write_text(prd)
 
-    # Task 003 (requirement A, #201): `.api-token`/`.control-token` are
-    # HOST-ONLY from here on -- `control_creds_dir` is never bind-mounted
-    # into any container this run starts (unlike `rdir`, the pre-task-003
-    # location, mounted whole at `/run/ralphd`), so a fully dropped agent
-    # child has no container-namespace path to either value at all. The
-    # in-container copy that authenticates the engine's own API is the
-    # `-e RALPHD_API_TOKEN=`/`-e RALPHD_CONTROL_TOKEN=` env vars below,
-    # already stripped from every spawned iteration's own environment
-    # (`engine.config.CONTROL_PLANE_ENV_VARS`, `engine.runner.PiRunner.run`).
-    ccdir = control_creds_dir(run_id)
-    ccdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(ccdir, 0o700)
-
     token = None
     if args.api_token:
         token = secrets.token_urlsafe(24) if args.api_token == "auto" else args.api_token
         tf = ccdir / ".api-token"
         tf.write_text(token)
         os.chmod(tf, 0o600)
-
-    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate's
-    # secret. Provisioned unconditionally -- NOT gated on `--api-token` --
-    # so a real run closes `/abort`, `/pause`, `/resume`, `/retry`,
-    # `/shutdown`, `PATCH /config/budget` and every `PUT`/`DELETE` under
-    # `/config` to an iteration by default, whether or not the operator
-    # ever opted into `--api-token`. `.control-token` lives beside
-    # `.api-token` in `control_creds_dir` for the same reason `.api-token`
-    # does now (task 003, requirement A: neither is ever written into a
-    # directory this module bind-mounts into a container).
-    control_token = secrets.token_urlsafe(24)
-    ctf = ccdir / ".control-token"
-    ctf.write_text(control_token)
-    os.chmod(ctf, 0o600)
 
     # #298: the registry `billing:` block (for `--llm host` and the
     # subscription label), validated once for every --llm value.
@@ -8537,26 +8540,20 @@ def _forget_callbacks(run_id: str) -> None:
         _leave_callbacks_to_process(store, run_id, exc)
 
 
-def _forget_previous_callbacks(run_id: str, *, chosen: bool) -> None:
+def _forget_previous_callbacks(run_id: str) -> None:
     """PRD C.2: a `start` that uses the id of a deleted run again removes what
     that run's callbacks left, whether it registers one itself or not. If it
-    cannot, it stops before anything is created: the old callbacks would be
-    called for the new run. An id without a run file has none, whatever else of
-    the callbacks cannot be read. When neither that file nor the registrations
-    can be looked at, only a start whose id was `chosen` is stopped, not one
-    with a new id."""
+    finds something and cannot remove it, it stops before anything is created.
+    What it cannot read stops nothing: it need not be of this id, and what is
+    left of a deleted run is never called for the new one."""
     from . import callbacks_register
 
     try:
-        unknown = callbacks_register.forget_previous(
+        callbacks_register.forget_previous(
             callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id))
     except (OSError, callbacks_store.StoreError) as exc:
         die(1, f"callbacks left from a deleted run {run_id} cannot be removed "
                f"({_callbacks_problem(exc)}); the run is not started")
-    if unknown is not None and chosen:
-        die(1, f"it cannot be told whether callbacks are left from a deleted run "
-               f"{run_id} ({_callbacks_problem(unknown)}); the run is not started. "
-               "A start without --run-id is not held up by it")
 
 
 def _callbacks_problem(exc: Exception) -> str:

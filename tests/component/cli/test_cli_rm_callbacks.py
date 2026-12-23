@@ -8,6 +8,7 @@ that nothing but the command under test removes a file.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -608,32 +609,25 @@ def test_a_start_that_cannot_remove_what_was_left_starts_nothing(
 
 
 @pytest.mark.parametrize("chosen", [True, False])
-def test_a_registration_that_cannot_be_read_stops_only_a_start_with_a_chosen_id(
-        desk, monkeypatch, chosen):
-    """It can be the old run's, and be read again later."""
+def test_a_registration_that_cannot_be_read_stops_no_start(desk, monkeypatch, chosen):
+    """Whose it is cannot be told, and the old run's is not called for the new one."""
     seed(desk)
-    register(desk)
+    register(desk, command=desk.noting())
     shutil.rmtree(desk.rdir())
     (path,) = desk.store.root.glob("registrations/*.json")
-    read = Path.read_bytes
-
-    def reads(self):
-        if self == path:
-            raise OSError(5, "Input/output error", str(self))
-        return read(self)
 
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "read_bytes", reads)
+        cannot_read(patched, path)
         result = desk.cli("--json", "start", "--prd", str(desk.prd), "--llm", "none",
                           *(("--run-id", "my-run") if chosen else ()))
 
-    if chosen:
-        assert result.returncode == 1 and str(path) in result.stderr
-        assert not desk.calls("run") and not desk.rdir().exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout)["runId"] != "my-run"
+    assert (result.returncode, result.stderr) == (0, "rubric: engine default\n")
+    assert (json.loads(result.stdout)["runId"] == "my-run") is chosen
     assert path.exists()
+    if chosen:
+        desk.append("plan_review.rejected")
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
 
 
 def test_a_start_leaves_the_callbacks_of_other_runs(desk):
@@ -765,48 +759,236 @@ def test_resume_and_rm_of_a_run_without_callbacks_say_nothing_of_the_others(
     assert callback_files(desk) == before
 
 
-@pytest.mark.parametrize("chosen", [True, False])
-def test_a_start_that_nothing_can_tell_about_its_id(desk, monkeypatch, chosen):
-    """Neither the run file nor the registrations can be looked at: a used id
-    may have callbacks, a new one has none."""
-    seed(desk)
-    register(desk)
-    shutil.rmtree(desk.rdir())
+@contextlib.contextmanager
+def closed(path: Path):
+    """No access to `path` by its mode. As root it does nothing, and what is
+    asserted holds all the same."""
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        yield
+    finally:
+        path.chmod(mode)
+
+
+@pytest.mark.parametrize("others", [True, False])
+@pytest.mark.parametrize("folder", [".", "registrations", "runs"])
+def test_a_start_of_an_id_without_callbacks_with_a_closed_directory(
+        desk, folder, others):
+    (desk.store.root / "registrations").mkdir(parents=True)
+    (desk.store.root / "runs").mkdir()
+    if others:
+        another_run_has_a_callback(desk)
+    before = callback_files(desk)
+
+    with closed(desk.store.root / folder):
+        result = desk.start()
+
+    assert (result.returncode, result.stderr) == (0, "rubric: engine default\n")
+    assert "callbacks" not in json.loads(result.stdout)
+    assert len(desk.calls("run")) == 1
+    assert callback_files(desk) == before
+
+
+# -- a used id whose old callbacks a start could not see ----------------------
+
+@contextlib.contextmanager
+def registration_unreadable(desk, monkeypatch):
+    (path,) = desk.store.root.glob("registrations/*.json")
+    with monkeypatch.context() as patched:
+        cannot_read(patched, path)
+        yield
+
+
+@contextlib.contextmanager
+def registrations_unlisted(desk, monkeypatch):
+    with monkeypatch.context() as patched:
+        cannot_list(patched, desk.store.root / "registrations")
+        yield
+
+
+@contextlib.contextmanager
+def nothing_told(desk, monkeypatch):
     with monkeypatch.context() as patched:
         cannot_list(patched, desk.store.root / "registrations")
         cannot_look_up(patched, desk.store.root / "runs")
-        result = desk.cli("--json", "start", "--prd", str(desk.prd), "--llm", "none",
-                          *(("--run-id", "my-run") if chosen else ()))
-
-    if chosen:
-        assert result.returncode == 1
-        assert "cannot be told whether callbacks are left" in result.stderr
-        assert not desk.calls("run") and not desk.rdir().exists()
-    else:
-        assert (result.returncode, result.stderr) == (0, "rubric: engine default\n")
+        yield
 
 
-@pytest.mark.parametrize("run_files", ["found", "not found"])
-def test_a_used_id_is_not_started_while_its_callbacks_cannot_be_listed(
-        desk, monkeypatch, run_files):
+@contextlib.contextmanager
+def directory_closed(desk, monkeypatch):
+    with closed(desk.store.root):
+        yield
+
+
+def left_of_a_start(desk):
+    """Never called, and with no line of the record known: only the run itself
+    can be told from the next one."""
+    assert desk.start(desk.noting()).returncode == 0
+
+
+def left_of_a_registration(desk):
+    assert desk.start().returncode == 0
+    register(desk, command=desk.noting())
+
+
+def left_of_an_older_start(desk):
+    """Which gave its run no control token."""
+    desk.rdir().mkdir(parents=True)
+    register(desk, command=desk.noting())
+
+
+def left_with_a_first_line(desk):
     seed(desk)
     register(desk, command=desk.noting())
+
+
+USED = [left_of_a_start, left_of_a_registration, left_of_an_older_start,
+        left_with_a_first_line]
+
+
+@pytest.mark.parametrize("left", USED)
+@pytest.mark.parametrize("unread", [registration_unreadable, registrations_unlisted,
+                                    nothing_told, directory_closed])
+def test_a_used_id_does_not_inherit_callbacks_that_could_not_be_read(
+        desk, monkeypatch, left, unread):
+    left(desk)
     shutil.rmtree(desk.rdir())
-    before = callback_files(desk)
-    with monkeypatch.context() as patched:
-        cannot_list(patched, desk.store.root / "registrations")
-        if run_files == "not found":
-            cannot_look_up(patched, desk.store.root / "runs")
+    with unread(desk, monkeypatch):
         result = desk.start()
 
-    assert result.returncode == 1 and "Permission denied" in result.stderr
-    assert not desk.calls("run") and not desk.rdir().exists()
-    assert callback_files(desk) == before
-
-    assert desk.start().returncode == 0
+    assert (result.returncode, result.stderr) == (0, "rubric: engine default\n")
+    # beside an event of the new run, and the end of its container
     desk.append("plan_review.rejected")
+    desk.append("state", state="succeeded")
     assert desk.deliver() == []
     assert callback_files(desk) == {}
+
+
+@pytest.mark.parametrize("left", USED)
+def test_callbacks_that_cannot_be_removed_either_are_not_inherited(
+        desk, monkeypatch, left):
+    """The process cannot remove them, however often it looks, and no command
+    tells them as the new run's."""
+    left(desk)
+    shutil.rmtree(desk.rdir())
+    with directory_closed(desk, monkeypatch), nothing_told(desk, monkeypatch):
+        assert desk.start().returncode == 0
+    desk.append("plan_review.rejected")
+    with monkeypatch.context() as patched:
+        removals(desk, patched, lambda path: True)
+        assert desk.deliver() == desk.deliver() == []
+        assert len(desk.registrations()) == 1
+        assert json.loads(desk.cli("--json", "on-event", "my-run").stdout)[
+            "callbacks"] == []
+        assert "callbacks: " not in desk.cli("status", "my-run").stdout
+
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
+
+
+def test_the_new_runs_own_callback_is_called_beside_one_left(desk, monkeypatch):
+    left_of_a_start(desk)
+    shutil.rmtree(desk.rdir())
+    with registration_unreadable(desk, monkeypatch):
+        assert desk.start(desk.noting("new-calls")).returncode == 0
+        [launch] = desk.launches()
+        assert launch.get("ending") is None, "it is no launch of the old run"
+    desk.append("plan_review.rejected")
+
+    assert desk.deliver("new-calls") == [("plan_rejected", "peer_plan_review")]
+    assert desk.deliver() == []
+    assert kept(desk) == (1, True)
+
+
+def test_the_first_launch_of_a_used_id_is_the_new_runs(desk, monkeypatch):
+    """The run file of the old one can be read only once the start is past the
+    look for what was left."""
+    left_of_a_start(desk)
+    shutil.rmtree(desk.rdir())
+    [old] = desk.launches()
+    monkeypatch.setattr(callbacks_register, "forget_previous", lambda *args: None)
+    with registration_unreadable(desk, monkeypatch):
+        assert desk.start(desk.noting("new-calls")).returncode == 0
+
+    [launch] = desk.launches()
+    assert launch["id"] != old["id"]
+
+
+def test_an_old_ending_is_not_called_once_the_new_run_has_its_directory(
+        desk, monkeypatch):
+    """The process can look between any two steps of a start."""
+    left_of_a_start(desk)
+    assert desk.watch() == "container_died"
+    shutil.rmtree(desk.rdir())
+    monkeypatch.setattr(callbacks_register, "forget_previous", lambda *args: None)
+    owned, looks = cli_main._ensure_run_dir_agent_owned, []
+
+    def looked_at(directory):
+        assert desk.rdir().is_dir()
+        looks.append(desk.deliver())
+        return owned(directory)
+
+    monkeypatch.setattr(cli_main, "_ensure_run_dir_agent_owned", looked_at)
+    assert desk.start().returncode == 0
+
+    assert looks and not any(looks)
+    assert callback_files(desk) == {}
+
+
+def test_nothing_is_called_while_it_cannot_be_told_whose_the_id_is(desk):
+    """Neither for the old run nor for the new one, and nothing is lost."""
+    assert desk.start(desk.noting()).returncode == 0
+    desk.append("plan_review.rejected")
+    token = desk.registry / "control" / "my-run" / ".control-token"
+    aside = token.rename(token.with_name("aside"))
+    token.mkdir()
+
+    assert desk.deliver() == []
+    assert len(desk.registrations()) == 1
+    assert desk.cli("on-event", "my-run", "--exec", "true").returncode == 1
+
+    token.rmdir()
+    aside.rename(token)
+    assert desk.deliver() == [("plan_rejected", "peer_plan_review")]
+
+
+def test_a_registration_during_which_the_id_changes_hands_is_not_the_new_runs(
+        desk, monkeypatch):
+    assert desk.start().returncode == 0
+    first_launch = callbacks_register.first_launch
+
+    def another_run_meanwhile(run):
+        launch = first_launch(run)
+        shutil.rmtree(desk.rdir())
+        assert desk.cli("start", "--prd", str(desk.prd), "--llm", "none",
+                        "--run-id", "my-run").returncode == 0
+        return launch
+
+    # it looks before the registry lock is free, as when it cannot read
+    monkeypatch.setattr(callbacks_register, "forget_previous", lambda *args: None)
+    monkeypatch.setattr(callbacks_register, "first_launch", another_run_meanwhile)
+    desk.cli("on-event", "my-run", "--exec", desk.noting())
+    desk.append("plan_review.rejected")
+
+    assert desk.deliver() == []
+    assert callback_files(desk) == {}
+
+
+def test_a_resumed_run_stays_the_one_registered_for(desk):
+    """Also one whose control token `resume` moves out of the run directory."""
+    assert desk.start().returncode == 0
+    token = desk.registry / "control" / "my-run" / ".control-token"
+    token.rename(desk.rdir() / ".control-token")
+    register(desk, command=desk.noting())
+    desk.mark("exited")
+
+    assert desk.cli("resume", "my-run").returncode == 0
+    assert token.exists()
+    desk.append("plan_review.rejected")
+
+    assert ("plan_rejected", "peer_plan_review") in desk.deliver()
+    assert len(desk.registrations()) == 1
 
 
 def test_a_registration_that_rm_cannot_read_is_not_inherited(desk, monkeypatch):
@@ -819,10 +1001,8 @@ def test_a_registration_that_rm_cannot_read_is_not_inherited(desk, monkeypatch):
         assert result.returncode == 0
         said_left(result, path)
         assert kept(desk) == (0, True), "the run file stays with it"
-        assert desk.start().returncode == 1
-        assert not desk.calls("run")
+        assert desk.start().returncode == 0
 
-    assert desk.start().returncode == 0
     desk.append("plan_review.rejected")
     assert desk.deliver() == []
     assert callback_files(desk) == {}

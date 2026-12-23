@@ -534,7 +534,13 @@ launch.
   first line is. The record is read again from the registration's start position, or from
   the beginning if that is gone, so events can be repeated, with the same ids.
 - **Deleted:** the first line is a different one, or the run directory is gone. A record
-  that was empty, or holds no complete line for the moment, is neither.
+  that was empty, or holds no complete line for the moment, is neither. The id is also used
+  by another run when its control token (`control/<run-id>/.control-token`) is a different
+  one: each `start` makes a new token before it creates the run directory, and no later
+  command changes it. A registration holds the token's SHA-256 as `incarnation`: empty for a
+  run without a token, null where it could not be read, which tells nothing. This is looked
+  at after the record was read, so no line of a new run is taken for one of the registered
+  run. While the token cannot be read, nothing is called for the registration.
 - **Stated limit:** a change further up that leaves both remembered lines in place is not
   noticed, and after a cut before the latest launch's offset an ending can be missed.
 
@@ -7798,13 +7804,14 @@ unquoted command.
 registrations and the run file that a deleted run of the same id left
 (`callbacks_register.forget_previous`), before it creates the run directory, so that
 no old callback is called for the new run. A registration has its run file (§3.3), so
-an id without one has no callbacks: `start` then lists and reads nothing else, and what
-cannot be listed or read of other runs changes neither its output nor its exit code.
-When the id has a run file and it or a registration of the run cannot be removed, or a
-registration file cannot be read and so may be the run's, `start` exits `1` with
-nothing created. When the run file cannot be looked up, the registrations answer: if
-they can all be read and none is of the id, `start` goes on. If they do not tell
-either, a `start` with `--run-id` exits `1`, and one that generates its id goes on.
+an id without one has no callbacks: `start` then lists and reads nothing else. When the
+run file or a registration of the id is found and cannot be removed, `start` exits `1`
+with nothing created. What cannot be looked up, listed or read stops no `start` and
+changes neither its output nor its exit code, up to a callbacks directory without any
+access: it need not be of this id. Where it is, the old callback is still not called for
+the new run. Its registration names the deleted run (`incarnation`, §3.3), so it is never
+read against the new record nor listed for the new run, and the callback process removes
+it once it can.
 
 **The launch lock.** While `start` or `resume` replaces the container of a run that
 has registrations, it holds a `flock` for that run in the callbacks directory: from

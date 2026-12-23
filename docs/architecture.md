@@ -2032,10 +2032,12 @@ put back. A first registration that races it is caught by `register`, which look
 directory after storing, under the registry lock. What either cannot remove is told on stderr
 and left to the callback process, which is started for it and stays until it is gone. Every
 `start` clears what a deleted run of its id left before it creates the run directory
-(`callbacks_register.forget_previous`), and does not start the run if it cannot. It looks
-for that run's run file alone: every removal takes the registrations first
-(`Registry.drop_run`), so an id without a run file has no callbacks, and other runs' files that
-cannot be listed or read do not hold the start up. The layout is in SPEC.md 3.3.
+(`callbacks_register.forget_previous`), and does not start the run if it finds something it
+cannot remove. It looks for that run's run file first: every removal takes the registrations
+before it (`Registry.drop_run`), so an id without a run file has no callbacks. What cannot be
+read does not hold the start up, since a registration that is left is not called for the new
+run: it holds the SHA-256 of the control token of its own run, and every `start` makes a new
+token before the run directory (`callbacks_reader.run_replaced`). The layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

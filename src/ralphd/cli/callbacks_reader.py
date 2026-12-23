@@ -13,7 +13,9 @@ in the future.
 SHA-256 of that line and of the record's first line, and the number of launch
 endings covered. When the line before the offset is no longer that line, the
 record was cut or rewritten and is read again from the start position; when the
-first line differs, or the run directory is gone, the run was deleted.
+first line differs, or the run directory is gone, the run was deleted. So it
+was when its control token is not the one it had (`run_incarnation`): that tells
+a new run with the id of a deleted one also before a first line is known.
 
 **Launches** are passed in, in order, as the run file lists them: `id`,
 `offset` and, for an ending the record does not hold, `ending` (`reason`,
@@ -458,6 +460,31 @@ def run_gone(run: Run) -> bool:
         return True
     except OSError:
         return False
+
+
+def run_incarnation(run: Run) -> str | None:
+    """What tells the run from any other that ever has its id: the SHA-256 of
+    the control token, which `start` makes anew before the run directory and no
+    later command changes. Empty for a run of an older `start`, which has none,
+    and None for a token that is empty for the moment or not yet moved out of
+    the run directory. Raises OSError when it cannot be read."""
+    path = Path(run.state_dir) / "control" / run.run_id / ".control-token"
+    try:
+        token = path.read_bytes()
+    except FileNotFoundError:
+        legacy = run_directory(run) / ".control-token"  # `resume` moves it
+        return None if os.path.lexists(legacy) else ""
+    return hashlib.sha256(token).hexdigest() if token else None
+
+
+def run_replaced(run: Run, incarnation: object) -> bool:
+    """Whether the id is used by another run than the one that `incarnation`
+    was taken of. A run that has no token now is not known to be another one,
+    and neither is any without a known `incarnation`. Raises OSError when it
+    cannot be told for the moment."""
+    if not isinstance(incarnation, str):
+        return False
+    return bool(now := run_incarnation(run)) and now != incarnation
 
 
 def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),

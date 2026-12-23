@@ -2938,13 +2938,12 @@ deleted meanwhile registers nothing and exits `3`. If it cannot take out again w
 stored, it says so in the same way and leaves that to the callback process too.
 
 A `start` that uses the id of a deleted run again first removes what is still left of that
-run's callbacks, with `--on-event` or without, so none of them is called for the new run. If it
-cannot, it exits `1` before it creates anything and names the file and the reason. The run file
-is the last of them to go, so an id without one has no callbacks: `start` then behaves as
-without any callback, whatever cannot be listed or read of other runs' files. While the id has
-a run file, a registration file that cannot be read may be one of the leftovers and stops the
-`start` in the same way. When neither the run file nor the registrations can be looked at, a
-`start` with `--run-id` exits `1`, and one that makes up its id goes on.
+run's callbacks, with `--on-event` or without. If it finds some and cannot remove them, it
+exits `1` before it creates anything and names the file and the reason. A callback file or
+directory that cannot be read stops no `start`: without `--on-event` it then prints and exits as
+if there were no callbacks at all. If callbacks of the deleted run are among what could not be
+read, they are not called for the new run and not listed for it: a registration belongs to one
+run, not to its id. The callback process removes them once it can.
 
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
