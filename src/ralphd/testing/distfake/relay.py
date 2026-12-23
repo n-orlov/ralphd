@@ -6,18 +6,31 @@ real sockets. Point a worker at `relay.url` instead of the controller's URL. A `
 aborts that side's transport, and an `eof` half-closes its TCP stream. A connection made while the
 node is cut is aborted before the controller hears of it.
 
+A worker process goes on dialling a relay that has closed until the test ends it, and a relay a
+controller that was killed. The port may be another test's server by then, on a machine that runs
+several at once, so both listen on an address of this process's own (`own_host`), as does any server
+a test closes under a worker that dials again.
+
 It needs `websockets`; a test module that imports it calls `needs.require_websockets()` first.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import Self
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from ralphd.dist.protocol import frames, transport
 from ralphd.testing.distfake.proxy import Data, FrameProxy, Link, LinkRefused
+
+
+def own_host() -> str:
+    """The loopback address no other process's test listens on: this process's id, in 127.0.0.0/8 and
+    never 127.0.0.1."""
+    pid = os.getpid()
+    return f"127.{1 + pid // 65536 % 254}.{pid // 256 % 256}.{pid % 256}"
 
 
 class _End:
@@ -52,11 +65,11 @@ class _End:
 
 
 class FrameRelay:
-    def __init__(self, proxy: FrameProxy, target: str, *, name: str, host: str = "127.0.0.1") -> None:
+    def __init__(self, proxy: FrameProxy, target: str, *, name: str) -> None:
         self.proxy = proxy
         self.target = target
         self.name = name
-        self.host = host
+        self.host = own_host()
         self.url = ""
         self._server = None
         self._connections: set = set()

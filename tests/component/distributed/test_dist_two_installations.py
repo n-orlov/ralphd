@@ -38,7 +38,7 @@ from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake.engine import read_oracle
 from ralphd.testing.distfake.proxy import Data, FrameProxy
-from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.component.distributed.test_dist_links import ANSWERS, Answering, decoded
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -360,7 +360,7 @@ class Cluster:
     async def start_controller(self) -> int:
         config = self.directory / "controller.json"
         config.write_bytes(codec.canonical_dumps({
-            "listen_host": "127.0.0.1",
+            "listen_host": own_host(),
             "listen_port": 0,
             "catalogue": str(self.catalogue),
             "admin_socket": str(self.directory / "admin.sock"),
@@ -427,7 +427,7 @@ async def cluster():
         one = Cluster(Path(short))
         try:
             port = await one.start_controller()
-            url = f"ws://127.0.0.1:{port}"
+            url = f"ws://{own_host()}:{port}"
             async with (
                 FrameRelay(one.a.proxy, url, name="node-a") as relay_a,
                 FrameRelay(one.b.proxy, url, name="node-b") as relay_b,

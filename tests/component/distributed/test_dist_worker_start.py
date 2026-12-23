@@ -39,6 +39,7 @@ from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.relay import own_host
 from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -206,8 +207,8 @@ class Admitting:
     @contextlib.asynccontextmanager
     async def listening(self, port: int = 0):
         handler = functools.partial(links.serve_link, self.controller, self.ledger, wait_bound())
-        async with transport.listen(handler, "127.0.0.1", port) as server:
-            yield f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with transport.listen(handler, own_host(), port) as server:
+            yield f"ws://{own_host()}:{server.sockets[0].getsockname()[1]}"
 
     def eligible(self) -> bool:
         link = self.controller.links.get("node-a")
@@ -462,9 +463,9 @@ async def test_the_worker_checks_the_launchers_answer_and_sends_nothing_more(nod
 async def test_a_failed_dial_and_a_link_that_ends_are_redialled_after_a_growing_backoff(node, controller) -> None:
     await node.take_assignments()
     with socket.socket() as taken:  # bound and not listening: every dial is refused
-        taken.bind(("127.0.0.1", 0))
+        taken.bind((own_host(), 0))
         port = taken.getsockname()[1]
-        async with node.launching(), node.running(f"ws://127.0.0.1:{port}"):
+        async with node.launching(), node.running(f"ws://{own_host()}:{port}"):
             waited = []
             for _ in range(4):
                 waited.append(await node.backoff())

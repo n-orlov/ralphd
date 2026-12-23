@@ -42,6 +42,7 @@ from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.proxy import Data
+from ralphd.testing.distfake.relay import own_host
 from tests.component.distributed import test_dist_redelivery_processes as processes
 from tests.component.distributed.test_dist_ledger_barriers import Node, node
 from tests.component.distributed.test_dist_redelivery_processes import (
@@ -284,7 +285,7 @@ async def test_a_resend_revalidates_after_a_hold_committed_while_the_holder_was_
             await one.admin("register", node="node-b", identity="inst-b")
             catalogue = await one.standing_at_the_socket()
             lock = {"entry": "lock", "run": FAULTED, "lock": {"reading": "unidentified", "holder": None}}
-            connection = await transport.dial(f"ws://127.0.0.1:{port}")
+            connection = await transport.dial(f"ws://{own_host()}:{port}")
             try:
                 await transport.send_text(connection, manifests.hello(
                     [lock], name="node-b", identity="inst-b", catalogue=catalogue["id"],

@@ -30,7 +30,7 @@ from ralphd.dist.worker.scan import Scanned
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
-from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.component.distributed.test_dist_worker_start import Admitting, Node
 from tests.event_wait import wait_for_event_async
 
@@ -198,7 +198,7 @@ class Cluster:
 async def clustered(node: Beating, controller: Admitting, monkeypatch, capsys):
     one = Cluster(node, controller, Ends(monkeypatch))
     config = {
-        "listen_host": "127.0.0.1",
+        "listen_host": own_host(),
         "listen_port": 0,
         "catalogue": str(node.path / "catalogue.db"),
         "admin_socket": str(node.socket.parent / "admin.sock"),
@@ -212,12 +212,12 @@ async def clustered(node: Beating, controller: Admitting, monkeypatch, capsys):
 
     def listening():
         printed.append(capsys.readouterr().out)
-        found = "".join(printed).partition("controller: listening on 127.0.0.1:")[2]
+        found = "".join(printed).partition(f"controller: listening on {own_host()}:")[2]
         return int(found.split()[0]) if "\n" in found else None
 
     try:
         port = await wait_for_event_async(listening, what="the controller to listen")
-        async with node.launching(), FrameRelay(one.proxy, f"ws://127.0.0.1:{port}", name="node-a") as relay:
+        async with node.launching(), FrameRelay(one.proxy, f"ws://{own_host()}:{port}", name="node-a") as relay:
             one.url = relay.url
             yield one
     finally:
@@ -547,8 +547,8 @@ async def redialling(url: str, draw=lambda: 0.0):
 def refused_url() -> str:
     """A URL nothing listens on."""
     with socket.socket() as unused:
-        unused.bind(("127.0.0.1", 0))
-        return f"ws://127.0.0.1:{unused.getsockname()[1]}"
+        unused.bind((own_host(), 0))
+        return f"ws://{own_host()}:{unused.getsockname()[1]}"
 
 
 async def backoffs(url: str, draw, count: int) -> list[float]:
@@ -597,10 +597,10 @@ async def test_a_stalled_upgrade_ends_in_a_handshake_timeout(capsys, scheme) -> 
         closed.append(writer)
         writer.close()
 
-    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    server = await asyncio.start_server(silent, own_host(), 0)
     err: list[str] = []
     try:
-        async with redialling(f"{scheme}://127.0.0.1:{server.sockets[0].getsockname()[1]}") as scanner:
+        async with redialling(f"{scheme}://{own_host()}:{server.sockets[0].getsockname()[1]}") as scanner:
             await wait_for_event_async(lambda: opened or None, what="the dial")
             scanner.clock.advance(DEADLINE - SHORT)
             assert "handshake_timeout" not in said(capsys, err) and scanner.clock.slept == []
@@ -627,8 +627,8 @@ async def test_one_timeout_covers_the_upgrade_the_hello_and_the_welcome(capsys) 
             await connection.wait_closed()
 
     err: list[str] = []
-    async with transport.listen(mute, "127.0.0.1", 0) as server:
-        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    async with transport.listen(mute, own_host(), 0) as server:
+        url = f"ws://{own_host()}:{server.sockets[0].getsockname()[1]}"
         scanner = Dialling()
         release = asyncio.Event()
         sent = scanner.hello
@@ -680,9 +680,9 @@ async def test_a_slow_handler_is_no_silence_and_a_silent_peer_cuts_a_stuck_one()
         handled.append(message)
         await stuck.wait()
 
-    async with transport.listen(peer, "127.0.0.1", 0) as server:
+    async with transport.listen(peer, own_host(), 0) as server:
         link = worker_link.SocketLink(clock=clock, deadline=DEADLINE, attempt=1)
-        await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        await link.open(f"ws://{own_host()}:{server.sockets[0].getsockname()[1]}")
         serving = asyncio.ensure_future(link.serve(handle))
         try:
             await wait_for_event_async(lambda: peers or None, what="the peer")
@@ -727,9 +727,9 @@ async def test_a_backlog_keeps_every_frame_in_order_but_no_repeat_of_one_that_wa
         handled.append(message)
         await stuck.wait()
 
-    async with transport.listen(peer, "127.0.0.1", 0) as server:
+    async with transport.listen(peer, own_host(), 0) as server:
         link = worker_link.SocketLink(clock=clock, deadline=DEADLINE, attempt=1)
-        await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        await link.open(f"ws://{own_host()}:{server.sockets[0].getsockname()[1]}")
         serving = asyncio.ensure_future(link.serve(handle))
         try:
             await wait_for_event_async(lambda: peers or None, what="the peer")
@@ -786,7 +786,7 @@ def test_a_deadline_no_longer_than_the_interval_is_a_bad_config(tmp_path, node, 
         config = node.config("ws://127.0.0.1:1")
     else:
         config = {
-            "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(tmp_path / "c.db"),
+            "listen_host": own_host(), "listen_port": 0, "catalogue": str(tmp_path / "c.db"),
             "admin_socket": str(tmp_path / "a.sock"), "heartbeat_interval": 2, "heartbeat_deadline": 6,
         }
     path = tmp_path / "config.json"

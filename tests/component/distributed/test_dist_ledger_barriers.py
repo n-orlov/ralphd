@@ -51,7 +51,7 @@ from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake.proxy import Data
-from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.component.distributed import test_dist_redelivery_processes as processes
 from tests.component.distributed.test_dist_redelivery_processes import (
     ARMED,
@@ -169,7 +169,7 @@ class Node(Cluster):
     def configure(self, port: int) -> Path:
         config = self.directory / "controller.json"
         config.write_bytes(codec.canonical_dumps({
-            "listen_host": "127.0.0.1",
+            "listen_host": own_host(),
             "listen_port": port,
             "catalogue": self.catalogue,
             "admin_socket": str(self.directory / "admin.sock"),
@@ -277,7 +277,7 @@ async def node(point: str, *, kind: type[Node] = Node, engine: list[str] = proce
         try:
             port = await one.start_controller(point)
             await one.admin("register", node="node-a", identity=identity)
-            async with FrameRelay(one.proxy, f"ws://127.0.0.1:{port}", name="node-a") as relay:
+            async with FrameRelay(one.proxy, f"ws://{own_host()}:{port}", name="node-a") as relay:
                 (directory / "worker.json").write_bytes(codec.canonical_dumps({
                     "node": "node-a",
                     "controller_url": relay.url,

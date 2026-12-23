@@ -4,6 +4,7 @@ a stand-in controller, and the proxy's modes act on those sockets."""
 from __future__ import annotations
 
 import asyncio
+import os
 
 import pytest
 
@@ -15,7 +16,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ralphd.dist.protocol import frames, transport
 from ralphd.testing.distfake.proxy import FrameProxy
-from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -154,3 +155,20 @@ async def test_a_cut_ends_both_sockets_and_refuses_new_ones(rig):
     assert controller.links.empty() and len(proxy.links) == 1
     proxy.set_mode("pass")
     await connect()
+
+
+async def test_a_late_dial_to_a_closed_relay_reaches_no_other_process(rig, monkeypatch):
+    """The port of a closed relay is soon another server's; its address is no other process's."""
+    *_, relay = rig
+    assert relay.url.startswith(f"ws://{own_host()}:")
+    elsewhere = Controller()
+    async with transport.listen(elsewhere.handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(OSError):
+            await _wait(transport.dial(f"ws://{own_host()}:{port}"))
+    assert elsewhere.links.empty()
+    hosts = set()
+    for pid in (1, 255, 256, 65535, 65536, 4194303):  # up to the highest id Linux gives
+        monkeypatch.setattr(os, "getpid", lambda pid=pid: pid)
+        hosts.add(own_host())
+    assert len(hosts) == 6 and "127.0.0.1" not in hosts

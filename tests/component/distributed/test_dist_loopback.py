@@ -41,7 +41,7 @@ from ralphd.dist.lock import LockState, process_holds_lock, read_lock
 from ralphd.dist.protocol import codec, engine_records
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy
-from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.event_wait import scaled, wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -77,7 +77,7 @@ class Loopback:
         self.started: list[subprocess.Popen] = []
         self.configure(
             "controller",
-            listen_host="127.0.0.1",
+            listen_host=own_host(),
             listen_port=0,
             catalogue=str(directory / "catalogue.db"),
             admin_socket=self.admin,
