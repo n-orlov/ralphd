@@ -91,6 +91,8 @@ async def test_guard_held_evidence_still_judged(wire, launching, locks, variant:
         "events": [{"seq": 1, "content": {"assignment": first, "epoch": 1, "n": 1}}],
     }).decode())
 
-    assert sorted(wire.rows(HOLDS)) == [("run-1", "history_conflict"), ("run-1", "stale_epoch_live")]
+    assert sorted(wire.rows(HOLDS)) == [("run-1", "history_conflict"), ("run-1", "stale_epoch_live")], (
+        "J5: an event past a settled history of a held run was delivered and its cause not recorded"
+    )
     assert wire.committed() == [] and wire.rows(STOP) == []
     assert seam.hits()["held_evidence_still_judged"] > 0

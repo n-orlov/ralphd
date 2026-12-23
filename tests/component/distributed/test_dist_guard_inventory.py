@@ -155,15 +155,22 @@ worker_locked worker_locked test_dist_worker_records.py::test_a_second_worker_on
 TABLE_WITNESSES = 77  # 76 rows, row 72 with a command variant beside its event one
 
 
-def expected_map() -> dict[str, list[tuple]]:
-    """Guard id -> what the registry must say of each of its witnesses: (node, category, codes)."""
-    found: dict[str, list[tuple]] = {}
+def table_rows() -> list[tuple[list[str], str, str]]:
+    """F.2's table in its own order: each row's guards, its category and its witness's node."""
+    found = []
     for line in ROWS.strip().splitlines():
         guards, variant, category, module, *other = line.split()
         ids = guards.split("+")
         function = other[0] if other else f"test_guard_{ids[0]}"
+        found.append((ids, category, f"test_dist_guards_{module}.py::{function}[{variant}]"))
+    return found
+
+
+def expected_map() -> dict[str, list[tuple]]:
+    """Guard id -> what the registry must say of each of its witnesses: (node, category, codes)."""
+    found: dict[str, list[tuple]] = {}
+    for ids, category, node in table_rows():
         for guard in ids:
-            node = f"test_dist_guards_{module}.py::{function}[{variant}]"
             found.setdefault(guard, []).append((node, category, ()))
     outside = [line.split() for line in OUTSIDE.strip().splitlines()]
     assert found.keys().isdisjoint(guard for guard, _, _ in outside), "a guard of the table is listed again"
@@ -380,8 +387,13 @@ def parameters_of(function, variant: str | None) -> dict:
     raise AssertionError(f"{function.__name__} has no case {variant}")
 
 
-def run_witness(node: str, request: pytest.FixtureRequest) -> None:
-    """Call a witness with the fixtures of its own module, and pytest's for the rest."""
+def run_witness(node: str, request: pytest.FixtureRequest, failed: list[AssertionError] | None = None) -> None:
+    """Call a witness with the fixtures of its own module, and pytest's for the rest.
+
+    With `failed`, an assertion the witness itself fails is put there instead of propagating, and what
+    a teardown raises after it is dropped. Nothing else is caught: a crash, a failed setup or a
+    `pytest.fail` propagates either way.
+    """
     module_name, function_name, variant = split_node(node)
     module = MODULES[module_name]
     function = getattr(module, function_name)
@@ -416,12 +428,23 @@ def run_witness(node: str, request: pytest.FixtureRequest) -> None:
             for name, (_, autouse) in fixtures.items():
                 if autouse:
                     value_of(name)
-            made = call(function)
-            if inspect.iscoroutine(made):
-                runner.run(made)
+            # made outside the `try`: an assertion a fixture fails as it is set up is not the witness's
+            arguments = {name: value_of(name) for name in inspect.signature(function).parameters}
+            try:
+                made = function(**arguments)
+                if inspect.iscoroutine(made):
+                    runner.run(made)
+            except AssertionError as error:
+                if failed is None:
+                    raise
+                failed.append(error)
         finally:
             for end in reversed(endings):
-                end()
+                try:
+                    end()
+                except Exception:
+                    if not failed:
+                        raise
 
 
 def cases() -> list:

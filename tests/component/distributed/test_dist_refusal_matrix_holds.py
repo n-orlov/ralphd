@@ -1577,7 +1577,9 @@ async def refuses_the_resume(
     await wire.pump()
 
     assert_delivered(reported_by)
-    assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == []
+    assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")] and wire.rows(STOP) == [], (
+        "J5: a resumed grant was accepted or renewed while another process held the run's lock"
+    )
     [report] = [one for one in sent if "number" in one]  # no `accepted`
     assert (report["type"], report["kind"]) == ("evidence", "stale_epoch_live")
     assert report["body"] == {"run": "run-1", "epoch": 2, "assignment": assignment, "case": case}
