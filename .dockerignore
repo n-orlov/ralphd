@@ -23,3 +23,6 @@ docs
 .docker-e2e-tmp-*
 .docker-e2e-stage-*
 .docker-e2e-uidcfg-*
+# the isolated docker daemon of the e2e tests (tests/e2e/isolated_docker.py): a socket and
+# root-owned run records that no image build may walk
+.idd-*

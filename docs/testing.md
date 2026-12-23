@@ -1128,6 +1128,31 @@ an unusable ambient store is never consulted. Forcing an override there would
 instead *create* a store where a developer host has none, changing the
 memory-only-key degrade under test.
 
+## The isolated docker daemon
+
+An e2e test that starts, stops or reaps job containers runs on a docker daemon of its own, never on
+the host's. `tests/e2e/isolated_docker.py` starts `dockerd` in one privileged container, from
+docker's daemon image pinned by digest, and offers three fixtures:
+
+| fixture | scope | what it gives |
+|---|---|---|
+| `isolated_daemon` | module | the daemon: `inner` (its docker client), `address` (the container's), `tmp`, `new_dir(prefix)` |
+| `isolated_env` | test | points `RALPHD_DOCKER_SOCK`, `DOCKER_HOST` and `RALPHD_REGISTRY` at it, for `ralphctl` and the test |
+| `isolated_job_image` | module | the job image built from the checkout inside it (on `RALPHD_TEST_JOB_BASE` when set), with the stub `pi` |
+
+On the host's daemon it only reads the daemon's id, pulls or exports the images it needs, creates
+that one container, reads its address, and removes it and its anonymous volume by exact name. One
+client records those calls, and `tests/component/engine/test_isolated_docker_fixture.py` holds the
+list. It compares the two daemons' ids and fails before anything uses the new one if one is empty or
+they are equal. So a test never shows isolation by listing or inspecting the host's containers.
+
+One temporary directory inside the checkout (`.idd-*`, short because a socket's path is limited)
+holds the inner socket, the registries and the workspaces. It is mounted into the daemon's container
+at the path the test sees, so every path handed to the inner daemon must be under it (`new_dir`).
+Publish a run's API on the daemon container's address (`--api-bind`). Inside a ralphd job the fixture
+needs `RALPHD_HOST_WORKSPACE`, as the other docker-sibling modules do. It needs a host daemon that
+allows a privileged container; `tests/e2e/test_isolated_docker.py` is the module that shows it works.
+
 ## Waiting for an event in a test
 
 A test that waits for something its subject produces (a marker file, a status

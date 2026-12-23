@@ -509,6 +509,7 @@
     "tests/component/engine/test_input_timeout_notifications.py": 2.44,
     "tests/component/engine/test_instant_infra_retry.py": 9.83,
     "tests/component/engine/test_interrupt_wake_task028b.py": 4.95,
+    "tests/component/engine/test_isolated_docker_fixture.py": 1.5,
     "tests/component/engine/test_iteration_cancellation_contained.py": 1.44,
     "tests/component/engine/test_iteration_env_strip.py": 2.81,
     "tests/component/engine/test_iteration_timeout_contained.py": 28.86,
@@ -2589,13 +2590,14 @@
     {
      "id": "component-19",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.6,
      "modules": [
       "tests/component/docs/test_py_image_index.py",
       "tests/component/docs/test_stub_pi_harness.py",
       "tests/component/engine/test_commit_hooks.py",
       "tests/component/engine/test_deferred_tasks_time_bound.py",
       "tests/component/engine/test_infra_retry_schedule.py",
+      "tests/component/engine/test_isolated_docker_fixture.py",
       "tests/component/judges/test_pause_ruling_release_sequence.py",
       "tests/component/judges/test_petition_lifecycle_machine.py",
       "tests/component/spend/test_refunds_survive_resume.py",

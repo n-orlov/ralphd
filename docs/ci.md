@@ -63,6 +63,12 @@ safe to share:
 
 ## The agent contract
 
+The agents that run the extended docker shards must also let the daemon start a privileged
+container: the e2e tests' isolated docker daemon is one (docs/testing.md "The isolated docker
+daemon"). It runs beside the lane's container, outside the lane's memory limit, and keeps its images
+in an anonymous volume. The test removes both; `ci/jenkins-reap.sh` removes the container an aborted
+build left (it carries the stage's `RALPHD_RUN_ID`) but not that volume, which stays on the agent.
+
 A CI agent is assumed to provide a docker daemon, a docker CLI (the statically linked one the repository
 ships is enough), git and a POSIX sh, and nothing else: no python3, pip, uv, java, node, curl, jq or
 bash on the agent, and no host library a tool would link against. Which agent a stage lands on is
