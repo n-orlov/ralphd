@@ -1623,6 +1623,13 @@ categories stands in both.
 | [`welcome_catalogue_check`] | `catalogue_mismatch` |
 | [`worker_locked`] | `worker_locked` |
 
+A structural test reads the package's source and holds two things of it: each required entry point
+(a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
+guards along calls the test names, with every place a guard is asked about among them; and whatever
+writes a catalogue table is called only from a ledger transition. It plants the removal of each named
+call in a copy and requires the check to report it. The fake engine holds `source_before_identity`,
+so no line of the package asks about that one.
+
 A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] off.
 `test_dist_guard_inventory.py` holds a map written apart from the registry. It fails when the two
 differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
