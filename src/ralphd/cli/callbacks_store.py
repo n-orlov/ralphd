@@ -235,12 +235,16 @@ class Store:
     def registrations(self, run: Run | None = None,
                       unread: list[OSError] | None = None) -> list[dict[str, Any]]:
         """The readable registrations, of one run or of all, ordered by id.
-        `unread` gets the error of each file that is there and cannot be read,
-        whose run is so not known."""
+        One that does not name its own file cannot be called up by its id, so it
+        is skipped. `unread` gets the error of each file that is there and
+        cannot be read, whose run is so not known."""
         records = []
         for path in self._registration_files():
             record = self._read_json(path, unread)
             if record is None:
+                continue
+            if record.get("id") != path.stem:
+                self._name(path, "does not hold its own id, skipped")
                 continue
             if run is None or (record.get("stateDir"), record.get("run")) == (
                     run.state_dir, run.run_id):
@@ -578,14 +582,38 @@ def _parse(data: bytes) -> Any:
 
 def _is_of_another(path: Path, record: Any, run: Run) -> bool:
     """Whether a registration file that is not a readable one of `run` is
-    another run's: it names another run id, or it is readable, and so tells runs
+    another run's: it names another run id, or it is usable, and so tells runs
     with one id apart by their state directory."""
     run_id = record.get("run") if isinstance(record, dict) else None
     if not isinstance(run_id, str) or not run_id:
         return False
-    return run_id != run.run_id or (
-        _schema(record) == SCHEMA and isinstance(record.get("stateDir"), str)
-        and _REGISTRATION_ID.fullmatch(path.stem) is not None)
+    return run_id != run.run_id or _is_usable(path, record)
+
+
+def _is_usable(path: Path, record: dict[str, Any]) -> bool:
+    """Whether a registration file holds all that listing and delivery read of
+    one. What lacks some of it is passed over there, and its state directory
+    says nothing."""
+    start, park = record.get("start"), record.get("park")
+    return (
+        _schema(record) == SCHEMA
+        and _REGISTRATION_ID.fullmatch(path.stem) is not None
+        and record.get("id") == path.stem
+        and _has_text(record, "command", "stateDir", "run")
+        and isinstance(start, dict)
+        and all(type(start.get(key)) is int and start[key] >= 0
+                for key in ("offset", "endings"))
+        and _has_text_or_null(start, "line", "first")
+        and (not park or isinstance(park, dict) and _has_text(park, "id", "time")
+             and _has_text_or_null(park, "reason")))
+
+
+def _has_text(record: dict[str, Any], *keys: str) -> bool:
+    return all(isinstance(record.get(key), str) for key in keys)
+
+
+def _has_text_or_null(record: dict[str, Any], *keys: str) -> bool:
+    return all(key in record and isinstance(record[key], str | None) for key in keys)
 
 
 def _schema(record: Any) -> int | None:

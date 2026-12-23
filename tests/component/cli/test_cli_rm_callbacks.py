@@ -85,7 +85,8 @@ def test_rm_removes_the_runs_registrations_and_run_file(desk, tmp_path):
     with desk.store.registry() as reg:
         reg.write_run(elsewhere, {"launches": []})
         reg.write_registration({"id": "cb-00000001", "command": "true",
-                                "stateDir": elsewhere.state_dir, "run": "my-run"})
+                                "stateDir": elsewhere.state_dir, "run": "my-run",
+                                "start": Position().to_json()})
     assert kept(desk) == (2, True)
 
     result = desk.cli("--json", "rm", "my-run", "--yes")
@@ -1574,6 +1575,87 @@ def test_a_skipped_registration_of_another_run_keeps_no_run_file(desk, change):
     assert result.stderr == ""
     assert not desk.store.run_file_path(desk.run()).exists()
     assert desk.store.run_file_path(desk.run("other-run")).is_file()
+    assert path.read_bytes() == content
+
+
+def without(key: str):
+    return lambda record: {name: value for name, value in record.items() if name != key}
+
+
+# of this schema and naming the run, but passed over by listing or by delivery
+DAMAGED = {
+    "command is no text": lambda record: {**record, "command": 42},
+    "without an id": without("id"),
+    "id of another file": lambda record: {**record, "id": "cb-00000000"},
+    "without a start": without("start"),
+    "start offset is no number": lambda record: {
+        **record, "start": {**record["start"], "offset": "0"}},
+    "start without endings": lambda record: {
+        **record, "start": {"offset": 0, "line": None, "first": None}},
+    "park is no object": lambda record: {**record, "park": "open"},
+    "park without a time": lambda record: {
+        **record, "park": {"id": "ev-1", "reason": None}},
+    "state directory is no text": lambda record: {**record, "stateDir": None},
+}
+
+
+def clean_up(desk: Desk, cleanup: str) -> None:
+    """One of the three removals of the callbacks of `my-run`."""
+    if cleanup == "the process":
+        shutil.rmtree(desk.rdir())
+        Scheduler(desk.store).look()
+        return
+    argv = ("rm", "my-run", "--yes") if cleanup == "rm" else (
+        "on-event", "my-run", "--remove")
+    result = desk.cli(*argv)
+    assert result.returncode == 0, result.stderr
+
+
+def in_another_state_directory(desk: Desk, tmp_path: Path, change=dict) -> Path:
+    """Move one of the run's two registrations to a run of the same id there."""
+    (tmp_path / "elsewhere" / "runs" / "my-run").mkdir(parents=True)
+    seed(desk)
+    register(desk)
+    register(desk, command="false")
+    return rewrite(desk, lambda record: json.dumps(
+        change({**record, "stateDir": str(tmp_path / "elsewhere")})))
+
+
+@pytest.mark.parametrize("cleanup", ["rm", "--remove", "the process"])
+@pytest.mark.parametrize("damage", DAMAGED.values(), ids=DAMAGED.keys())
+def test_a_damaged_registration_of_the_id_elsewhere_keeps_the_run_file(
+        desk, tmp_path, damage, cleanup):
+    path = in_another_state_directory(desk, tmp_path, damage)
+    content = path.read_bytes()
+    marker = desk.store.run_file_path(desk.run())
+
+    clean_up(desk, cleanup)
+
+    assert desk.store.registrations(desk.run()) == []
+    assert marker.is_file()
+    assert path.read_bytes() == content
+
+    path.unlink()
+    Scheduler(desk.store).look()
+    if cleanup == "--remove":  # the run is there: its next removal takes it
+        register(desk)
+        clean_up(desk, cleanup)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("cleanup", ["rm", "--remove", "the process"])
+@pytest.mark.parametrize("park", [
+    None, {"id": "ev-1", "time": "2026-01-01T00:00:00Z", "reason": None},
+], ids=["no park", "with a park"])
+def test_a_usable_registration_of_the_id_elsewhere_keeps_no_run_file(
+        desk, tmp_path, park, cleanup):
+    path = in_another_state_directory(
+        desk, tmp_path, lambda record: {**record, "park": park})
+    content = path.read_bytes()
+
+    clean_up(desk, cleanup)
+
+    assert not desk.store.run_file_path(desk.run()).exists()
     assert path.read_bytes() == content
 
 

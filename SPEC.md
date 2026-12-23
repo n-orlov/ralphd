@@ -685,11 +685,13 @@ then starts, for each inbox, the call that is due.
 - A run with a registration has a run file. The run file is written before the first
   registration, and every removal takes the registrations first: the run file goes only once
   none of the run is left, one of a higher schema included. A registration file that cannot
-  be read or is skipped (a higher schema, damaged, or another name than an id's) is another
-  run's only if its `run` can be read, is not empty and differs from the run's id; else it
-  counts as the run's and keeps the run file. Its `stateDir` is not looked at. Stated limit:
-  such a file that names the same run id under another state directory, or no run id, keeps
-  the run file too, so a later `start` with that id can be refused until it is removed.
+  be read or is skipped (a higher schema, damaged, or another name than an id's; damaged
+  also means that it does not hold its own id, or lacks something listing or delivery reads)
+  is another run's only if its `run` can be read, is not empty and differs from the run's
+  id; else it counts as the run's and keeps the run file. Its `stateDir` is not looked at.
+  Stated limit: such a file that names the same run id under another state directory, or no
+  run id, keeps the run file too, so a later `start` with that id can be refused until it is
+  removed.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.
