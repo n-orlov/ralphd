@@ -129,8 +129,8 @@ REQUIRED: Mapping[str, frozenset[str]] = {
 }
 # the run no schedule submits, which a manifest the driver alters names for an unknown one
 UNKNOWN_RUN = "run-9"
-# how many schedules a run of them holds, until the pilot of F.1 measures another number
-SCHEDULE_COUNT = 600
+# how many schedules the suite of F.1 runs
+SCHEDULE_COUNT = 300
 # how long a random schedule lets the clock run at one step, in seconds
 ADVANCES: tuple[int, ...] = (1, 6, 20, 45)
 

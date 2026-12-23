@@ -594,7 +594,8 @@ nothing.
 
 **The mix is stratified.** A fixed table from the index gives max(⌈N/4⌉, 100) of N schedules as
 contradiction schedules, spread evenly over the indexes, the kinds going round-robin, so that each comes
-at least five times from N = 300 on. Two in every twenty of them plant a second kind in one manifest. The
+at least five times from N = 300 on. N is 300 (`schedule.SCHEDULE_COUNT`), so 100 of them are contradiction
+schedules, every third index. Two in every twenty of them plant a second kind in one manifest. The
 pair is of kinds whose evidence is a manifest entry (`schedule.ENTRY_KINDS`), stops beside holds among
 them, and is taken in one order and then in the other: the entries the controller receives carry the
 evidence of the first kind before that of the second. A contradiction schedule
