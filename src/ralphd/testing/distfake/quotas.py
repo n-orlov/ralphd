@@ -2,17 +2,17 @@
 
 The quotas count per window of `WINDOW` consecutive indexes of the `schedule.SCHEDULE_COUNT`
 schedules, whatever the batch size is. A window meets quota `name` when at least ``QUOTAS[name]`` of its
-schedules showed it (`short`). `replayed` runs one schedule for its window. What a schedule shows is read from what happened as it ran, not from the steps it
-drew: the tap's records, the frames the proxy lost and the catalogue, after every transition
-(`Observed`). A window is replayed without drains, so a drain shows nothing.
+schedules showed it (`short`). `replayed` runs one schedule for its window. What a schedule shows is read
+from what happened as it ran, not from the steps it drew: the tap's records, the frames the proxy lost and
+the catalogue, after every transition (`Observed`). A window is replayed without drains, so a drain shows
+nothing.
 
-`Observed` also holds each piece of evidence that was planted against what its kind requires
-(`unraised`).
+`Observed` also holds each piece of evidence that was planted against the cause its kind requires
+(`injections.unraised`), when the step that planted it has settled.
 """
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ralphd.dist.protocol import codec
+from ralphd.testing.distfake import injections
 from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake.batches import STEPS
 from ralphd.testing.distfake.driver import CONTROLLER, DATA, DEADLINE, Driver, ProcessDied
@@ -131,11 +132,13 @@ class Observed:
         driver = self.driver
         if one.name == "cut" and driver.wire(one.args[0]) is not None:
             self._cut[one.args[0]] = driver.now
-        stopped = bool(driver.observer.catalogue().stop)
-        at, put, retried = len(driver.tap.records), len(driver.planted), len(driver.retried)
+        put, retried = len(driver.planted), len(driver.retried)
         acted = await apply(one)
         if plants := driver.planted[put:]:
-            self._judge(plants, at, stopped)
+            self.unraised += [
+                f"{lost.kind} of {lost.run}, injected by {one!r}, raised no cause it requires"
+                for lost in injections.unraised(driver.observer.catalogue(), plants)
+            ]
         for ids in driver.retried[retried:]:
             bound = driver.observer.catalogue().bindings
             if not all(command in bound for command in ids):
@@ -146,31 +149,6 @@ class Observed:
                 if len(set(ids)) >= BOUNDS["two_ids_retried_at_once"]:
                     self.shown.add("two_ids_retried_at_once")
         return acted
-
-    def _judge(self, plants: list[tuple[str, str]], at: int, stopped: bool) -> None:
-        """Hold what a step planted to the causes its kinds require, after precedence: a stop outranks
-        every hold, and nothing is judged of what is told under a standing one. Nor of a step in which the
-        controller died inside a delivery: what it was handed may be lost before any commit, which J5
-        judges by the delivery."""
-        records = self.driver.tap.records[at:]
-        if stopped or any(
-            (first["event"], first["actor"], then["event"], then["actor"])
-            == ("delivery", CONTROLLER, "process_death", CONTROLLER)
-            for first, then in itertools.pairwise(records)
-        ):
-            return
-        catalogue = self.driver.observer.catalogue()
-        for kind, run in plants:
-            if kind in scheduling.STOP_KINDS:
-                raised = kind in catalogue.stop
-            else:
-                # beside a second kind, the unknown run is one no schedule submits
-                held = {run, scheduling.UNKNOWN_RUN} if kind == "unknown_run" else {run}
-                raised = bool(catalogue.stop) or any(
-                    scheduling.REQUIRED[kind] & set(catalogue.holds.get(one, ())) for one in held
-                )
-            if not raised:
-                self.unraised.append(f"{kind} of {run}, injected at record {at}, raised no cause it requires")
 
     # ---- a transition ------------------------------------------------------------------------------
 
@@ -347,12 +325,13 @@ async def replayed(
     return observed.shown
 
 
-def _not_planted(schedule: scheduling.Schedule, planted: Sequence[tuple[str, str]]) -> list[str]:
+def _not_planted(schedule: scheduling.Schedule, planted: Sequence[injections.Planted]) -> list[str]:
     ordinal = scheduling.ordinal_of(schedule.index)
     if ordinal is None:
         return []
     plan = scheduling.planting(ordinal)
+    put = {(one.kind, one.run) for one in planted}
     return [
         f"the planting of {kind} in {run} did not take place"
-        for kind, run in zip(plan.kinds, plan.runs) if (kind, run) not in planted
+        for kind, run in zip(plan.kinds, plan.runs) if (kind, run) not in put
     ]

@@ -591,8 +591,10 @@ detached, a source truncated, or a worker's record removed or its command log da
 starts again; a refused position, an unavailable history and a refused resume are logged in the worker's
 evidence log when planted beside another kind). Otherwise it is forged, as one frame on the node's current
 link or as a change to the manifest of its next `hello` (`ralphd.testing.distfake.injections`). A second
-kind goes into the same manifest, two that are both told by an entry in the order named. A kind the state does not allow injects
-nothing.
+kind goes into the same manifest, two that are both told by an entry in the order named. A kind the state
+does not allow injects nothing. When the controller dies before it commits the cause of what it was handed,
+the driver has the evidence told to the next controller in the same step: the node dials again, and what
+was forged is forged anew.
 
 **The mix is stratified.** A fixed table from the index gives max(⌈N/4⌉, 100) of N schedules as
 contradiction schedules, spread evenly over the indexes, the kinds going round-robin, so that each comes
@@ -692,10 +694,12 @@ the steps it drew. In each window:
 | 1 | beyond the control-plane spikes' bounds: three runs with no verdict at once, two deaths of one process, five links to one node, three events in an epoch, two command ids retried at once |
 
 A window also fails when a planting of the fixed table does not take place in it, and when evidence a
-schedule planted raised no cause its kind requires. A stop outranks every hold, and nothing is asked of
-evidence told under a standing stop, or of a step in which the controller died inside a delivery: what it
-was handed then, J5 judges by the delivery. A replay makes the window that holds the index run that
-schedule alone and skips only its quota check.
+schedule planted has not raised a cause its kind requires by the end of its step
+(`injections.unraised`), a controller's death in the delivery included. Precedence is all that excuses one:
+a hold told in a manifest that proves a stop, of which the stop alone commits, and a `hello` sent under a
+stop that already stood, which the controller refuses unread. Evidence in a frame is judged under the stop
+too and owes its cause there. A replay makes the window that holds the index run that schedule alone and
+skips only its quota check.
 
 ### Installations and provisioning
 

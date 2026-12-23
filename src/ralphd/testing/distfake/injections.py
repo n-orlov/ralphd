@@ -8,6 +8,10 @@ are both planted in that one manifest, those a worker logs as evidence in its ow
 evidence of both is an entry (`schedule.ENTRY_KINDS`), the first kind's comes before the second's.
 
 A kind that the state does not allow injects nothing.
+
+What was injected is a `Planted`, and `unraised` names those that did not raise the cause their kind
+requires. A controller that dies before it commits what it was handed has lost it; the evidence itself still
+stands, so `driver.Driver.apply` has it told once more (`tell_again`).
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import copy
 import hashlib
 import os
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, frames, manifest
 from ralphd.testing.distfake import schedule as scheduling
@@ -29,6 +33,46 @@ LOGGED = {
     "history_unavailable": manifest.HISTORY_KIND,
     "stale_epoch_live": manifest.PREDECESSOR_KIND,
 }
+
+# how evidence reaches the controller: in the manifest of a `hello` that was changed, as a frame on a link, or
+# by what the worker of the node finds or has logged, which each manifest of its own reports
+HELLO, FRAME, FOUND = "hello", "frame", "found"
+
+
+class Planted(NamedTuple):
+    """One piece of evidence that was put there: its kind and run, the node that tells it and how, and
+    whether the stop stood before."""
+
+    kind: str
+    run: str
+    node: str
+    told: str
+    stopped: bool
+
+
+def unraised(catalogue: Any, plants: Sequence[Planted]) -> list[Planted]:
+    """Those of `plants`, told in one step, whose required cause `catalogue` lacks after precedence.
+
+    Precedence is P.7's and P.13's alone. The controller refuses a `hello` under a stop that already stands and
+    reads nothing of it; a frame is judged then too, so one told by a frame owes its cause all the same. Of
+    a manifest that proves a stop the stop alone commits, with every stop cause: a hold told in it is
+    not raised."""
+    owing = [one for one in plants if one.told == FRAME or not one.stopped]
+    in_stop = {
+        one.node for one in owing
+        if one.told == HELLO and one.kind in scheduling.STOP_KINDS and one.kind in catalogue.stop
+    }
+
+    def raised(one: Planted) -> bool:
+        if one.kind in scheduling.STOP_KINDS:
+            return one.kind in catalogue.stop
+        # a forged manifest names a run that no schedule submits for the unknown one
+        run = scheduling.UNKNOWN_RUN if one.kind == "unknown_run" and one.told == HELLO else one.run
+        if scheduling.REQUIRED[one.kind] & set(catalogue.holds.get(run, ())):
+            return True
+        return one.told != FRAME and one.node in in_stop
+
+    return [one for one in owing if not raised(one)]
 
 
 def _current(catalogue: Any, run: str) -> tuple[str, Any] | None:
@@ -261,50 +305,52 @@ async def _start_again(driver: Any, node: str) -> None:
     await relink(driver, node)
 
 
-async def _really(driver: Any, kind: str, run: str, node: str | None) -> bool:
-    """Bring `kind` about, so that the real parts report it."""
+async def _really(driver: Any, kind: str, run: str, node: str | None) -> str | None:
+    """Bring `kind` about, so that the real parts report it: the node that does, or ``None``."""
     catalogue = driver.observer.catalogue()
     current = _current(catalogue, run)
     if kind == "unknown_run":
         node = node or scheduling.NODES[0]
         if current is not None or not await driver._step_take_lock(run, node):
-            return False
+            return None
         await relink(driver, node)
-        return True
+        return node
     if current is None:
-        return False
+        return None
     name, row = current
     home, verdict = row["node"], _verdict(catalogue, run)
 
     if kind == "foreign_lock":
         node = node or home
         if not await driver._step_take_lock(run, node):
-            return False
+            return None
         await relink(driver, node)
+        return node
     elif kind == "stale_epoch_live":
         if verdict is None or verdict["outcome"] not in ("failed", "aborted") or run in catalogue.holds:
-            return False
+            return None
         if not await driver._step_take_lock(run, home):
-            return False
+            return None
         if not await driver._step_resume(run):
             await driver._step_release_lock(run, home)
-            return False
+            return None
         await relink(driver, home)
     elif kind == "launch_ambiguous":
         engine = driver.engine_of(run)
         if engine is None or not await driver._step_detach_engine(run):
-            return False
+            return None
         await driver._step_advance(6)  # the launcher finds its child gone and the lock held
         await relink(driver, engine.node)
+        return engine.node
     elif kind == "history_unavailable":
         if verdict is not None or not await driver._step_truncate_source(run):
-            return False
+            return None
         await driver._step_advance(6)  # the worker's next look finds the source short
         await relink(driver, home)
     elif kind == "holder_record_missing":
         path = _file(driver, home, "assignments", name)
         if verdict is not None or catalogue.delivery.get(name) != "accepted" or _read(path) is None:
-            return False
+            return None
         os.remove(path)
         await _start_again(driver, home)
     elif kind in ("command_unproven", "command_conflict"):
@@ -323,11 +369,11 @@ async def _really(driver: Any, kind: str, run: str, node: str | None) -> bool:
                 with open(path, "wb") as target:
                     target.write(codec.canonical_dumps(record))
             await _start_again(driver, home)
-            return True
-        return False
+            return home
+        return None
     else:
         raise ValueError(f"not a kind the parts bring about: {kind!r}")
-    return True
+    return home
 
 
 REAL: frozenset[str] = frozenset({
@@ -338,17 +384,18 @@ REAL: frozenset[str] = frozenset({
 FRAMES: frozenset[str] = frozenset({"history_conflict", "unknown_binding"})
 
 
-def _frame(driver: Any, kind: str, run: str) -> bool:
-    """A frame no honest worker sends, on the current link of the node the run is assigned to."""
+def _frame(driver: Any, kind: str, run: str) -> str | None:
+    """A frame no honest worker sends, on the current link of the node the run is assigned to: that node,
+    or ``None`` when it has no such link."""
     found = driver.observer.catalogue()
     current = _current(found, run)
     if current is None or driver.control is None:
-        return False
+        return None
     assignment, row = current
     wire = driver.wire(row["node"])
     link = driver.control.controller.links.get(row["node"])
     if wire is None or link is None or not link.eligible or wire.attempt != link.attempt:
-        return False  # the last: the node's new link has not got its hello through
+        return None  # the last: the node's new link has not got its hello through
     epoch = row["epoch"]
     fields: dict[str, Any] = {"run": run, "epoch": epoch, "assignment": assignment}
     if kind == "history_conflict":
@@ -361,27 +408,29 @@ def _frame(driver: Any, kind: str, run: str) -> bool:
     ).decode("utf-8")
     wire.forged.add(message)
     wire.queued["controller"].append(message)
-    return True
+    return row["node"]
 
 
 async def inject(driver: Any, node: str | None, plants: Sequence[tuple[str, str]]) -> bool:
     """Inject the evidence of each (kind, run); whether any was. `node` reports it: the run's own node
     when ``None``, the other one for a `conflicting_copy`. Two go in one manifest of `node`.
 
-    Each (kind, run) put there is added to `driver.planted`; one a forged `hello` carries, as that is
-    sent."""
+    Each piece put there is added to `driver.planted`; one a forged `hello` carries, as that is sent."""
     for kind, _ in plants:
         if kind not in scheduling.INJECTIONS:
             raise ValueError(f"not an injectable kind: {kind!r}")
+    catalogue = driver.observer.catalogue()
+    stopped = bool(catalogue.stop)
     if len(plants) == 1:
         kind, run = plants[0]
         if kind in FRAMES or kind in REAL:
-            put = _frame(driver, kind, run) if kind in FRAMES else await _really(driver, kind, run, node)
-            if put:
-                driver.planted.append((kind, run))
-            return put
+            told = FRAME if kind in FRAMES else FOUND
+            teller = _frame(driver, kind, run) if told == FRAME else await _really(driver, kind, run, node)
+            if teller is None:
+                return False
+            driver.planted.append(Planted(kind, run, teller, told, stopped))
+            return True
 
-    catalogue = driver.observer.catalogue()
     if node is None:
         current = _current(catalogue, plants[0][1])
         node = scheduling.NODES[0] if current is None else current[1]["node"]
@@ -393,9 +442,23 @@ async def inject(driver: Any, node: str | None, plants: Sequence[tuple[str, str]
     for kind, run in plants:
         if kind in LOGGED:
             await driver.nodes[node].store.log_evidence(LOGGED[kind], _body(catalogue, kind, run, node))
-            driver.planted.append((kind, run))
+            driver.planted.append(Planted(kind, run, node, FOUND, stopped))
     forged = [(kind, run) for kind, run in plants if kind not in LOGGED]
     if forged:
         driver.plants[node] = forged
     await relink(driver, node)
     return True
+
+
+async def tell_again(driver: Any, plants: Sequence[Planted]) -> None:
+    """Have the controller told once more of `plants`, which it lost with the delivery it died in: the
+    worker of their node dials again, and what is forged is forged anew."""
+    for node in dict.fromkeys(one.node for one in plants):
+        mine = [one for one in plants if one.node == node]
+        if forged := [(one.kind, one.run) for one in mine if one.told == HELLO]:
+            driver.plants[node] = forged
+        await relink(driver, node)
+        for one in mine:
+            if one.told == FRAME and (teller := _frame(driver, one.kind, one.run)) is not None:
+                stopped = bool(driver.observer.catalogue().stop)
+                driver.planted.append(Planted(one.kind, one.run, teller, FRAME, stopped))

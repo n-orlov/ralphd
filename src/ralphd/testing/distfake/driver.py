@@ -157,7 +157,7 @@ class Driver:
         self.rules: list[Any] = []  # the frame faults set, each with how often it was `applied`
         # node -> the (kind, run) evidence the manifest of its next `hello` is to carry
         self.plants: dict[str, list[tuple[str, str]]] = {}
-        self.planted: list[tuple[str, str]] = []  # the (kind, run) evidence that was in fact put there
+        self.planted: list[injections.Planted] = []  # the evidence that was in fact put there
         self.late = 0  # the delayed frames that arrived over a later link than they were sent on
         self._commands = 0
         self._armed: str | None = None  # the controller's barrier
@@ -278,12 +278,21 @@ class Driver:
 
     async def apply(self, one: scheduling.Step) -> bool:
         """Execute one step and settle. Whether it did anything: one that finds nothing to act on
-        does nothing."""
+        does nothing.
+
+        Injected evidence that was lost with the controller, dead at its armed barrier before it committed
+        a cause, is told to the next one: the evidence stands, whoever died."""
+        armed, put = self._armed, len(self.planted)
         acted = await getattr(self, f"_step_{one.name}")(*one.args)
         if acted:
             self.done[one.name] += 1
         await self._moved()
         await self.settle()
+        if armed is not None and self._armed is None and len(self.planted) > put:
+            if lost := injections.unraised(self.observer.catalogue(), self.planted[put:]):
+                await injections.tell_again(self, lost)
+                await self._moved()
+                await self.settle()
         return bool(acted)
 
     async def settle(self, *, horizon: float | None = None) -> None:
@@ -1494,8 +1503,11 @@ class _End:
                 self.wire.attempt = codec.decode(data)["attempt"]
                 self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
                 if plants := self.driver.plants.pop(self.wire.node, None):
-                    data, put = injections.altered(data, self.driver.observer.catalogue(), self.wire.node, plants)
-                    self.driver.planted += put
+                    catalogue = self.driver.observer.catalogue()
+                    data, put = injections.altered(data, catalogue, self.wire.node, plants)
+                    self.driver.planted += [
+                        injections.Planted(*one, self.wire.node, injections.HELLO, bool(catalogue.stop)) for one in put
+                    ]
                     self.wire.forged.add(data)
         self.wire.link.send(self.side, data)
 

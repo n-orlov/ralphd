@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -176,7 +177,7 @@ def contradiction() -> int:
 async def test_a_planting_that_fails_fails_the_schedule(tmp_path, monkeypatch, planted, why) -> None:
     async def nothing(driver, node, plants) -> bool:
         if planted:
-            driver.planted += plants
+            driver.planted += [injections.Planted(*one, node, injections.FOUND, False) for one in plants]
         return planted
 
     monkeypatch.setattr(injections, "inject", nothing)
@@ -186,6 +187,74 @@ async def test_a_planting_that_fails_fails_the_schedule(tmp_path, monkeypatch, p
     report = str(failed.value)
     assert why in report and report.startswith(f"schedule failed: base seed 1, index {index}\n")
     assert f"replay: RALPHD_DIST_SCHEDULE=1:{index} .venv/bin/python -m pytest -q '{node_of(0)}'" in report
+
+
+# the worker tells it twice within the injection, in a frame as it finds it and in its next manifest
+TOLD_TWICE = "history_unavailable"
+
+
+@pytest.mark.parametrize("kind", scheduling.INJECTIONS)
+async def test_evidence_lost_with_the_controller_is_told_to_the_next(tmp_path, monkeypatch, kind) -> None:
+    """The controller dies in the delivery of the evidence, before the commit of its cause."""
+    ordinal = next(
+        at for at in range(20, scheduling.contradictions(scheduling.SCHEDULE_COUNT))
+        if scheduling.planting(at).kinds == (kind,)
+    )
+    *before, inject = scheduling.prefix(scheduling.planting(ordinal))
+    barrier = "before_stop" if kind in scheduling.STOP_KINDS else "before_hold"
+    again = injections.tell_again
+    told = []
+
+    async def counted(driver, plants) -> None:
+        # nothing is raised yet, and the judge excuses none of it for the death
+        assert injections.unraised(driver.observer.catalogue(), driver.planted) == list(plants)
+        told.append([one.kind for one in plants])
+        await again(driver, plants)
+
+    async def silent(driver, plants) -> None:
+        told.append([one.kind for one in plants])
+
+    for name, tell in (("told", counted), ("lost", silent)):
+        told.clear()
+        (tmp_path / name).mkdir()
+        with monkeypatch.context() as patch:
+            patch.setattr(injections, "tell_again", tell)
+            one = composed(tmp_path / name, patch.setattr, Schedule(1, 0))
+            one.synced = False
+            observed = quotas.Observed(one)
+            try:
+                await one.start()
+                await one.run([*before, scheduling.step("kill_controller_at", barrier), inject])
+                assert one.reached[barrier] == 1 and told == ([] if kind == TOLD_TWICE else [[kind]])
+                catalogue = one.observer.catalogue()
+            finally:
+                await one.close()
+        raised = catalogue.stop if kind in scheduling.STOP_KINDS else catalogue.holds.get(one.planted[0].run, ())
+        if tell is counted or kind == TOLD_TWICE:
+            assert scheduling.REQUIRED[kind] & set(raised) and observed.unraised == []
+        else:
+            assert not raised and len(observed.unraised) == 1 and "raised no cause it requires" in observed.unraised[0]
+
+
+def test_only_a_stop_takes_precedence_over_a_required_cause() -> None:
+    def left(stop, holds, *plants) -> list[str]:
+        catalogue = SimpleNamespace(stop=stop, holds=holds)
+        return [one.kind for one in injections.unraised(catalogue, [injections.Planted(*one) for one in plants])]
+
+    hello, frame, found = injections.HELLO, injections.FRAME, injections.FOUND
+    held = ("launch_ambiguous", "run-1", "node-a", hello, False)
+    assert left((), {}, held) == ["launch_ambiguous"]
+    assert left((), {"run-2": ("launch_ambiguous",)}, held) == ["launch_ambiguous"]
+    assert left((), {"run-1": ("foreign_lock", "launch_ambiguous")}, held) == []
+    # a stop that the manifest does not prove excuses nothing; the stop kind beside it in the manifest does
+    assert left(("gen_ahead",), {}, held) == ["launch_ambiguous"]
+    stop = ("unknown_assignment", "run-2", "node-a", hello, False)
+    assert left(("unknown_assignment",), {}, stop, held) == []
+    assert left(("gen_ahead",), {}, stop, held) == ["unknown_assignment", "launch_ambiguous"]
+    # a hello is refused unread under a stop that stands, and a frame is judged
+    for told, owed in ((hello, []), (found, []), (frame, ["history_conflict"])):
+        assert left(("gen_ahead",), {}, ("history_conflict", "run-1", "node-a", told, True)) == owed
+    assert left(("gen_ahead",), {}, ("unknown_binding", "run-1", "node-a", frame, True)) == ["unknown_binding"]
 
 
 async def test_a_replay_skips_only_the_quota_check(tmp_path, monkeypatch, judging) -> None:
