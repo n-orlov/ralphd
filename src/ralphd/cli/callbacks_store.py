@@ -54,6 +54,8 @@ ENV_DIR = "RALPHD_CALLBACKS_DIR"
 LOG_MAX_BYTES = 1024 * 1024
 _LOG_LINE_MAX_CHARS = 4096
 _REGISTRATION_ID = re.compile(r"cb-[0-9a-f]{8}")
+# what docker takes in the name of a run's container
+_RUN_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class StoreError(Exception):
@@ -249,17 +251,18 @@ class Store:
 
     def skipped_registration(self, run: Run) -> OSError | None:
         """For `run` with no registration that `registrations` gives: the error
-        of a file it passes over, for a higher schema or for what is in it, that
-        names `run` or no run, so it is not known to be another run's."""
-        for path in self._registration_files():
+        of a file it passes over, for a higher schema, its name or what is in it,
+        that is not known to be another run's."""
+        for path in self._registration_files(any_name=True):
             try:
                 record = _parse(path.read_bytes())
             except FileNotFoundError:
                 continue
-            named = ((record.get("stateDir"), record.get("run"))
-                     if isinstance(record, dict) else (None, None))
-            if (named == (run.state_dir, run.run_id)
-                    or not all(isinstance(part, str) for part in named)):
+            except OSError as exc:
+                self._read_json(path)  # which logs it
+                return exc
+            if _may_be_of(record, run):
+                self._read_json(path)  # logs what is wrong with it
                 return OSError(errno.EPERM, "a registration of a newer ralphctl, "
                                "or a damaged one, is left alone", str(path))
         return None
@@ -408,14 +411,16 @@ class Store:
             return None
         return self.root / "registrations" / f"{registration_id}.json"
 
-    def _registration_files(self) -> list[Path]:
+    def _registration_files(self, any_name: bool = False) -> list[Path]:
+        """The files named as registrations are, or with `any_name` also those
+        that only a newer ralphctl may have named."""
         try:
             names = sorted(os.listdir(self.root / "registrations"))
         except FileNotFoundError:
             return []
-        paths = (self._registration_path(name[:-len(".json")])
-                 for name in names if name.endswith(".json"))
-        return [path for path in paths if path is not None]
+        return [self.root / "registrations" / name for name in names
+                if name.endswith(".json") and not name.startswith(".")
+                and (any_name or _REGISTRATION_ID.fullmatch(name[:-len(".json")]))]
 
     def _run_path(self, run: Run, suffix: str) -> Path:
         return self.root / "runs" / f"{run.key}.{suffix}"
@@ -570,6 +575,31 @@ def _parse(data: bytes) -> Any:
         return json.loads(data)
     except (ValueError, RecursionError):
         return None
+
+
+def _may_be_of(record: Any, run: Run) -> bool:
+    """Whether what a registration file holds can be a registration of `run`.
+    It is another run's only when it names one: an absolute state directory and
+    a possible run id, of which one is not `run`'s."""
+    if not isinstance(record, dict):
+        return True
+    state_dir, run_id = record.get("stateDir"), record.get("run")
+    if (not isinstance(state_dir, str) or not os.path.isabs(state_dir) or "\0" in state_dir
+            or not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
+            or run_id in (".", "..")):
+        return True
+    if run_id != run.run_id:
+        return False
+    if state_dir == run.state_dir:
+        return True
+    try:  # another spelling of the same directory
+        try:
+            resolved = os.path.realpath(state_dir, strict=True)
+        except FileNotFoundError:
+            resolved = os.path.realpath(state_dir)
+    except (OSError, ValueError):  # where it leads cannot be told
+        return True
+    return resolved == run.state_dir
 
 
 def _schema(record: Any) -> int | None:

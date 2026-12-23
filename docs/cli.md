@@ -2946,9 +2946,9 @@ one has no callbacks. Without a run file, or when it cannot be looked at, `start
 without any callback, whatever else in the callbacks directory cannot be read or listed, up to
 a directory without any access. While the id has a run file, a registration file that may be one
 of the leftovers stops the `start` in the same way: one that cannot be read, one of this run that
-a newer `ralphctl` wrote, or a damaged or newer one that names no run. Such a file is left as it
-is and named in the callbacks log, and the run file stays as long as it does, also after `rm` or
-`on-event --remove`.
+a newer `ralphctl` wrote, or a damaged or newer one that names no run. An empty or impossible run
+id or state directory names no run. Such a file is left as it is and named in the callbacks log,
+and the run file stays as long as it does, also after `rm` or `on-event --remove`.
 
 One limit: a callback of a deleted run can be called for a new run with the same id only if the
 delete could not remove it, the background process has not removed it since, the callbacks

@@ -686,7 +686,9 @@ then starts, for each inbox, the call that is due.
   registration, and every removal takes the registrations first: the run file goes only once
   none of the run is left, one of a higher schema included, and none may be the run's: a
   registration file that cannot be read, and a damaged one or one of a higher schema that
-  names no run, keeps it.
+  names no run, keeps it. A file names a run only with an absolute state directory and a
+  possible run id (letters, digits, `_`, `.` and `-`), and the directory is compared by where
+  it leads. A file in `registrations/` with another name than an id's counts here too.
 
 **The background process** (`cli/callbacks_process.py`). One process serves every
 registration of the user, in all state directories.
