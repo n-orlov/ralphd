@@ -261,6 +261,17 @@ def test_what_arrives_while_failing_goes_out_with_the_next_try(desk):
     assert desk.calls()[1]["id"] != desk.calls()[0]["id"]
 
 
+def test_a_restart_does_not_put_a_new_burst_before_the_next_try(desk):
+    desk.register()
+    desk.command_ends("exit 1")
+    desk.append("task", taskId="001", newStatus="failed", ts="soon")
+    desk.look(at=0)
+    desk.look(at=45)
+    desk.restart()  # the event's time is read anew
+    desk.look(at=75)
+    assert len(desk.calls()) == 2
+
+
 def test_a_run_ended_during_a_pause_does_not_shorten_it(desk):
     desk.register()
     desk.command_ends("kill -9 $$")

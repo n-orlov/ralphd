@@ -181,9 +181,9 @@ class Scheduler:
             return None
         waiting = [wakeup for events in runs.values() for wakeup in events]
         earliest = datetime.fromisoformat(min(wakeup.time for wakeup in waiting))
-        # what a failed call covered still waits and is past its burst, so once
-        # the pause is over the next try goes out with everything
-        if not (now - earliest >= self.burst
+        # After a failure the pause alone says when. The age of what waits does
+        # not: a new process gives an event with no usable time a new one.
+        if not (inbox.failure or now - earliest >= self.burst
                 or any(wakeup.type == "run_ended" for wakeup in waiting)):
             return None
         if self.store.inbox_newer(inbox.command):
