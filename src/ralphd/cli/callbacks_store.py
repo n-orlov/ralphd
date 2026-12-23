@@ -235,16 +235,19 @@ class Store:
     def registrations(self, run: Run | None = None,
                       unread: list[OSError] | None = None) -> list[dict[str, Any]]:
         """The readable registrations, of one run or of all, ordered by id.
-        One that does not name its own file cannot be called up by its id, so it
-        is skipped. `unread` gets the error of each file that is there and
+        One that does not name its own file cannot be called up by its id, and
+        one with text that is no path or argument cannot be acted on: both are
+        skipped. `unread` gets the error of each file that is there and
         cannot be read, whose run is so not known."""
         records = []
         for path in self._registration_files():
             record = self._read_json(path, unread)
             if record is None:
                 continue
-            if record.get("id") != path.stem:
-                self._name(path, "does not hold its own id, skipped")
+            if record.get("id") != path.stem or any(
+                    isinstance(value := record.get(key), str) and not _is_text(value)
+                    for key in ("command", "stateDir", "run")):
+                self._name(path, "does not hold its own id or usable text, skipped")
                 continue
             if run is None or (record.get("stateDir"), record.get("run")) == (
                     run.state_dir, run.run_id):
@@ -599,21 +602,40 @@ def _is_usable(path: Path, record: dict[str, Any]) -> bool:
         _schema(record) == SCHEMA
         and _REGISTRATION_ID.fullmatch(path.stem) is not None
         and record.get("id") == path.stem
-        and _has_text(record, "command", "stateDir", "run")
+        and all(_is_text(record.get(key)) for key in ("command", "stateDir", "run"))
         and isinstance(start, dict)
-        and all(type(start.get(key)) is int and start[key] >= 0
+        # no file is longer than a signed 64-bit offset can say
+        and all(type(start.get(key)) is int and 0 <= start[key] < 2**63
                 for key in ("offset", "endings"))
-        and _has_text_or_null(start, "line", "first")
-        and (not park or isinstance(park, dict) and _has_text(park, "id", "time")
-             and _has_text_or_null(park, "reason")))
+        and all(key in start and isinstance(start[key], str | None)
+                for key in ("line", "first"))
+        and (not park or is_park(park)))
 
 
-def _has_text(record: dict[str, Any], *keys: str) -> bool:
-    return all(isinstance(record.get(key), str) for key in keys)
+def _is_text(value: Any) -> bool:
+    """Whether `value` is text that can be a path or a process argument."""
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    try:
+        os.fsencode(value)
+    except UnicodeError:
+        return False
+    return True
 
 
-def _has_text_or_null(record: dict[str, Any], *keys: str) -> bool:
-    return all(key in record and isinstance(record[key], str | None) for key in keys)
+def is_park(park: Any) -> bool:
+    """Whether `park` is an open park as a registration notes one, with a time
+    that a call can be made up from."""
+    if not isinstance(park, dict) or "reason" not in park:
+        return False
+    reason = "" if park["reason"] is None else park["reason"]
+    if not all(isinstance(value, str) and value.isascii()
+               for value in (park.get("id"), park.get("time"), reason)):
+        return False
+    try:
+        return datetime.fromisoformat(park["time"]).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def _schema(record: Any) -> int | None:

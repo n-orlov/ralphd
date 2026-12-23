@@ -1596,7 +1596,32 @@ DAMAGED = {
     "park without a time": lambda record: {
         **record, "park": {"id": "ev-1", "reason": None}},
     "state directory is no text": lambda record: {**record, "stateDir": None},
+    "state directory is no path": lambda record: {
+        **record, "stateDir": record["stateDir"] + "\0"},
+    "state directory cannot be encoded": lambda record: {
+        **record, "stateDir": "\ud800"},
+    "command cannot be encoded": lambda record: {**record, "command": "\ud800"},
+    "start offset is past any file": lambda record: {
+        **record, "start": {**record["start"], "offset": 10**30}},
+    "park time is no time": lambda record: {
+        **record, "park": {"id": "ev-1", "time": "yesterday", "reason": None}},
+    "park time has no zone": lambda record: {
+        **record, "park": {"id": "ev-1", "time": "2026-01-01T00:00:00", "reason": None}},
 }
+
+
+@pytest.mark.parametrize("damage", ["park time is no time", "park time has no zone"])
+def test_a_park_with_no_usable_time_does_not_stop_a_look(desk, damage):
+    """Of a run that goes on, so that the park would be all that waits."""
+    seed(desk, state="running")
+    register(desk)
+    rewrite(desk, lambda record: json.dumps(DAMAGED[damage](record)))
+    started = []
+
+    look = Scheduler(desk.store, start=started.append).look()
+
+    assert (started, look.live) == ([], True)
+    assert "cannot be read: ValueError" in (desk.store.root / "log").read_text()
 
 
 def clean_up(desk: Desk, cleanup: str) -> None:

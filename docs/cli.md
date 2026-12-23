@@ -2946,7 +2946,7 @@ one has no callbacks. Without a run file, or when it cannot be looked at, `start
 without any callback, whatever else in the callbacks directory cannot be read or listed, up to
 a directory without any access. While the id has a run file, a registration file that may be one
 of the leftovers stops the `start` in the same way: one that cannot be read, or a damaged one
-(one that lacks part of what `ralphctl` writes into a registration) or one of a newer `ralphctl`
+(one that lacks or garbles what `ralphctl` writes into a registration) or one of a newer `ralphctl`
 that does not name another run id. Such a file is left as it is
 and named in the callbacks log, and the run file stays as long as it does, also after `rm` or
 `on-event --remove`. Stated limit: a skipped or damaged registration that names the same run id

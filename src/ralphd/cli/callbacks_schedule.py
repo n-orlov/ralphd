@@ -49,7 +49,7 @@ from .callbacks_caller import (
 )
 from .callbacks_payload import CALL_BYTES, build_call
 from .callbacks_reader import Position, Reading, Wakeup, read_run, run_gone
-from .callbacks_store import FileLock, Registry, Run, Store, StoreError
+from .callbacks_store import FileLock, Registry, Run, Store, StoreError, is_park
 
 BURST_S = 45.0
 
@@ -92,6 +92,8 @@ def _waiting(run: Run, registration: dict[str, Any], saved: dict | None,
     events = reading.events
     park = registration.get("park")
     if saved is None and park and not (reading.deleted or reading.untold):
+        if not is_park(park):  # a call could not be made up from it
+            raise ValueError("not a park")
         # its line lies before the start position, so it is the run's first
         events = [Wakeup(park["id"], park["time"], "input_needed",
                          park["reason"]), *events]
