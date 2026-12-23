@@ -604,6 +604,14 @@ evidence of the first kind before that of the second. A contradiction schedule
 begins with a reachable prefix for its kinds, which leaves no launch authority for their runs
 outstanding, and the injection; its remaining steps are drawn as any schedule's.
 
+The quotas below are not met in every window by drawn steps alone, so a second part of the table
+(`schedule.coverage`) begins seven of the other schedules of each 20 consecutive indexes, every second one
+from the first, with a scenario, the four in turn: a long cut with two deaths of a worker and one of its
+launcher, and an engine that ends while its node is cut off; a controller's death, a duplicated command, two
+commands retried at once and reordered frames; a long cut, a lost last frame, an abort and a resume; and
+three runs at once with a worker's death between a command's `begin` and its engine, then the
+controller's. The rest of their steps are drawn too.
+
 After each step the driver delivers, steps engines and polls launchers one transition at a time until
 nothing is left to do, going on by itself to a timer due within a second, and asks J1 to J8 after every
 transition. It asks J7 after each of the controller's commits too: one delivery can release several
@@ -667,6 +675,27 @@ A failure prints the base seed, the index, the state it was drained from, the st
 and the command that replays it. `RALPHD_DIST_SEED=<base>` runs the suite from another base seed, and
 `RALPHD_DIST_SCHEDULE=<base>:<index>`, naming the batch that holds the index, runs that schedule alone,
 drained from the same states.
+
+### The coverage quotas
+
+`tests/component/distributed/test_dist_schedules_windows_0.py` and `_1.py` replay the same 300 schedules
+without drains, in 15 windows of 20 consecutive indexes whatever the batch size is, one test each, named
+`test_schedule_quotas[windowNN]` (`ralphd.testing.distfake.quotas`). What a schedule shows is read from
+what happened after each of its transitions (the tap, the frames the proxy lost, the catalogue), never from
+the steps it drew. In each window:
+
+| Schedules | each of which shows |
+|---|---|
+| 4 | a cut that stands past a heartbeat deadline; a controller's death with an assignment that has no verdict; a worker's death while an engine of its node lives; a bound command asked again |
+| 2 | a launcher's death; a data frame delivered more often than sent; a numbered frame delivered after a later one of its link; a last frame lost on a link and recovered by the sender's timer; two commands asked again at once; a verdict committed over a link accepted after its engine ended; a resume; an abort |
+| 1 | a controller's death with a command unanswered whose worker logs it `unfinished`; a controller's death under a hold or the stop |
+| 1 | beyond the control-plane spikes' bounds: three runs with no verdict at once, two deaths of one process, five links to one node, three events in an epoch, two command ids retried at once |
+
+A window also fails when a planting of the fixed table does not take place in it, and when evidence a
+schedule planted raised no cause its kind requires. A stop outranks every hold, and nothing is asked of
+evidence told under a standing stop, or of a step in which the controller died inside a delivery: what it
+was handed then, J5 judges by the delivery. A replay makes the window that holds the index run that
+schedule alone and skips only its quota check.
 
 ### Installations and provisioning
 

@@ -152,10 +152,12 @@ class Driver:
         self.wires: list[_Wire] = []
         self.foreign: dict[tuple[str, str], RunLock] = {}  # (run, node) -> an unrelated holder's lock
         self.requests: list[dict[str, Any]] = []  # the commands and aborts asked
+        self.retried: list[tuple[str, ...]] = []  # the ids of each retry, two of a concurrent one
         self.asked: list[asyncio.Task[dict[str, Any]]] = []
         self.rules: list[Any] = []  # the frame faults set, each with how often it was `applied`
         # node -> the (kind, run) evidence the manifest of its next `hello` is to carry
         self.plants: dict[str, list[tuple[str, str]]] = {}
+        self.planted: list[tuple[str, str]] = []  # the (kind, run) evidence that was in fact put there
         self.late = 0  # the delayed frames that arrived over a later link than they were sent on
         self._commands = 0
         self._armed: str | None = None  # the controller's barrier
@@ -695,6 +697,7 @@ class Driver:
         actor, start = f"worker:{node.name}", self.parts.worker_start
         records = self.tap.store(actor, self.parts.records(node.state, fs=self.tap.filesystem(actor)))
         node.store = records
+        records.begin_command = self._beginning(node, records.begin_command)
         node.clock = self._clock()
         node.lock = start.sole_worker(str(node.state))
         node.lock.__enter__()
@@ -716,6 +719,19 @@ class Driver:
         node.gate = asyncio.Event()
         self.tap.started(actor)
         node.task = asyncio.ensure_future(start.serve_forever(worker, config, installation))
+
+    def _beginning(self, node: _Node, begin: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        """A worker armed with `AFTER_BEGIN` dies with its ``begin`` of a command durable and nothing
+        of the command done."""
+
+        async def begun(*arguments: Any) -> Any:
+            logged = await begin(*arguments)
+            if node.armed["worker"] == scheduling.AFTER_BEGIN:
+                self._reach_worker(node, scheduling.AFTER_BEGIN)
+                raise ProcessDied(f"the worker of {node.name} after its begin")
+            return logged
+
+        return begun
 
     async def _stop_worker(self, node: _Node) -> None:
         task, node.task = node.task, None
@@ -1108,13 +1124,18 @@ class Driver:
         return True
 
     async def _step_retry(self) -> bool:
-        return bool(self.requests) and await self._again([self.chance.choice(self.requests)])
+        if not self.requests:
+            return False
+        chosen = self.chance.choice(self.requests)
+        self.retried.append((chosen["id"],))
+        return await self._again([chosen])
 
     async def _step_retry_concurrent(self) -> bool:
         """Two retries at once: of two ids when two were asked, else twice the one."""
         if not self.requests:
             return False
         chosen = self.chance.sample(self.requests, 2) if len(self.requests) > 1 else self.requests * 2
+        self.retried.append(tuple(one["id"] for one in chosen))
         lines = [codec.canonical_dumps(one) for one in chosen]
         self.asked += [asyncio.ensure_future(self.control.admin.handle(line)) for line in lines]
         return True
@@ -1473,7 +1494,8 @@ class _End:
                 self.wire.attempt = codec.decode(data)["attempt"]
                 self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
                 if plants := self.driver.plants.pop(self.wire.node, None):
-                    data = injections.altered(data, self.driver.observer.catalogue(), self.wire.node, plants)
+                    data, put = injections.altered(data, self.driver.observer.catalogue(), self.wire.node, plants)
+                    self.driver.planted += put
                     self.wire.forged.add(data)
         self.wire.link.send(self.side, data)
 

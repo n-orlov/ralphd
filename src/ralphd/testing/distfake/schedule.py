@@ -19,6 +19,11 @@ neighbour in `ENTRY_KINDS`: one the first kind then the second, the next the oth
 manifest's entries carry the evidence in that order. A contradiction schedule begins with the
 reachable `prefix` of its planting, which leaves no launch authority for its runs outstanding, and the
 `inject` that delivers the evidence; the rest of its steps are drawn as any schedule's.
+
+**The coverage table** serves F.1's quotas (`ralphd.testing.distfake.quotas`), which steps drawn alone
+do not meet in every window of `WINDOW` consecutive indexes. Seven of the other schedules of each window,
+every second one from the first, begin with a scenario of `SCENARIOS`, the four in turn; the rest of
+their steps are drawn too. `coverage` is the table.
 """
 
 from __future__ import annotations
@@ -85,6 +90,8 @@ LAUNCHER_BARRIERS: tuple[str, ...] = (
     "starting", "spawn", "spawned", "live", "exit_record", "exited", "unconfirmed", "decided",
 )
 WORKER_BARRIERS: tuple[str, ...] = ("before_start", "before_source", "before_mark", "in_decision")
+# one more for the coverage table, never drawn: a command's ``begin`` is durable and nothing of it is done
+AFTER_BEGIN = "after_begin"
 
 DIRECTIONS: tuple[str, ...] = ("worker", "controller")
 # the injectable kinds whose evidence is one entry of a manifest, so that the evidence of two of them comes
@@ -131,6 +138,8 @@ REQUIRED: Mapping[str, frozenset[str]] = {
 UNKNOWN_RUN = "run-9"
 # how many schedules the suite of F.1 runs
 SCHEDULE_COUNT = 300
+# how many consecutive indexes F.1's coverage quotas count over
+WINDOW = 20
 # how long a random schedule lets the clock run at one step, in seconds
 ADVANCES: tuple[int, ...] = (1, 6, 20, 45)
 
@@ -269,6 +278,85 @@ def prefix(plan: Planting) -> list[Step]:
     return [*steps, step("inject", *arguments)]
 
 
+# ---- the coverage table ------------------------------------------------------------------------------
+
+_BOTH = step("reconnect", NODES)
+_RESTORE = step("restore", None)
+# a cut that stands while the clock passes a heartbeat deadline, and the link back
+_LONG_CUT = (step("cut", "node-a"), step("advance", 20), _RESTORE, _BOTH)
+_WORKER_AGAIN = (step("kill_worker", "node-a", None), _BOTH)
+_SCENARIOS: Mapping[str, tuple[Step, ...]] = {
+    # a long cut, two deaths of a worker whose engine lives, five links of its node, a launcher's death,
+    # and an engine that ends while its node is cut off
+    "severed": (
+        step("submit", "run-1", "node-a", False),
+        *_LONG_CUT,
+        *_WORKER_AGAIN,
+        *_WORKER_AGAIN,
+        step("kill_launcher", "node-a", None),
+        step("cut", "node-a"),
+        step("finish", "run-1"),
+        *_LONG_CUT[1:],
+    ),
+    # a controller's death, a command delivered twice, two commands retried at once, and an engine's last
+    # frames reordered
+    "retried": (
+        step("submit", "run-2", "node-b", False),
+        step("kill_controller"),
+        _BOTH,
+        step("duplicate_frame", "node-b"),
+        step("note", "run-2"),
+        step("note", "run-2"),
+        step("retry"),
+        step("retry_concurrent"),
+        step("reorder_frame", "node-b"),
+        step("finish", "run-2"),
+        step("advance", 6),
+    ),
+    # a long cut and a worker's death, a command lost as the last frame of its link, an abort and a resume
+    "resumed": (
+        step("submit", "run-3", "node-a", False),
+        *_LONG_CUT,
+        *_WORKER_AGAIN,
+        step("drop_frame", "node-a"),
+        step("note", "run-3"),
+        step("advance", 6),
+        step("retry"),
+        step("abort", "run-3"),
+        step("advance", 6),
+        step("resume", "run-3"),
+    ),
+    # three runs at once, and a worker's death between a command's `begin` and the engine, with the
+    # controller's death before the answer
+    "unfinished": (
+        step("submit", "run-1", "node-a", False),
+        step("submit", "run-2", "node-b", False),
+        step("submit", "run-3", "node-a", False),
+        step("kill_worker", "node-a", AFTER_BEGIN),
+        step("note", "run-1"),
+        step("kill_controller"),
+        _BOTH,
+    ),
+}
+SCENARIOS: tuple[str, ...] = tuple(_SCENARIOS)
+# a schedule's place among those of its window that are no contradiction schedules -> its scenario
+_TABLE: Mapping[int, str] = {place: SCENARIOS[at % len(SCENARIOS)] for at, place in enumerate(range(0, 14, 2))}
+
+
+def scenario_steps(scenario: str) -> list[Step]:
+    """The steps a schedule of `scenario` begins with."""
+    return list(_SCENARIOS[scenario])
+
+
+def coverage(index: int, count: int = SCHEDULE_COUNT) -> str | None:
+    """The scenario schedule `index` of `count` begins with, or ``None``."""
+    index %= count
+    if ordinal_of(index, count) is not None:
+        return None
+    start = index - index % WINDOW
+    return _TABLE.get(sum(ordinal_of(one, count) is None for one in range(start, index)))
+
+
 # how often a random schedule takes each step, where that is not once
 _WEIGHTS: Mapping[str, int] = {
     "reconnect": 8, "restore": 4, "submit": 6, "dispatch": 2, "finish": 5, "advance": 5, "note": 3, "retry": 2,
@@ -313,8 +401,12 @@ def draw_step(chance: random.Random) -> Step:
 
 def draw(schedule: Schedule, length: int, count: int = SCHEDULE_COUNT) -> list[Step]:
     """The `length` steps of a schedule, one of `count`; a contradiction schedule begins with the
-    `prefix` of its planting."""
+    `prefix` of its planting, one of the coverage table with its scenario."""
     chance = random.Random(seed_of(*schedule))
     ordinal = ordinal_of(schedule.index, count)
-    begun = [] if ordinal is None else prefix(planting(ordinal))
+    if ordinal is not None:
+        begun = prefix(planting(ordinal))
+    else:
+        scenario = coverage(schedule.index, count)
+        begun = [] if scenario is None else scenario_steps(scenario)
     return begun + [draw_step(chance) for _ in range(length - len(begun))]

@@ -63,7 +63,7 @@ def test_the_batches_hold_every_index_once_and_each_has_its_module() -> None:
     run = [batch for module in range(batches.MODULES) for batch in batches.module_batches(module)]
     assert run == list(range(batches.batch_count()))
     here = Path(__file__).parent
-    assert sorted(one.name for one in here.glob("test_dist_schedules_*.py")) == [
+    assert sorted(one.name for one in here.glob("test_dist_schedules_[0-9]*.py")) == [
         f"test_dist_schedules_{module:02d}.py" for module in range(batches.MODULES)
     ]
     for module in range(batches.MODULES):

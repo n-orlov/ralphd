@@ -162,7 +162,10 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
             launcher=_launcher("exited", "succeeded", "child"), lock=dict(FREE),
         )
     elif kind == "holder_record_missing":
-        if verdict is not None or catalogue.delivery.get(name) != "accepted":
+        # only the assignment's own installation can be missing its record
+        if row["installation"] != catalogue.nodes.get(node) or verdict is not None:
+            return False
+        if catalogue.delivery.get(name) != "accepted":
             return False
         hello["entries"] = [
             one for one in entries
@@ -208,13 +211,15 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
     return True
 
 
-def altered(message: str, catalogue: Any, node: str, plants: Sequence[tuple[str, str]]) -> str:
-    """A worker's `hello` with each planted kind of a run in its manifest, its digest made anew."""
+def altered(
+    message: str, catalogue: Any, node: str, plants: Sequence[tuple[str, str]]
+) -> tuple[str, list[tuple[str, str]]]:
+    """A worker's `hello` with each planted kind of a run in its manifest, its digest made anew; and
+    those of `plants` that the catalogue allowed then."""
     hello = codec.decode(message)
-    for kind, run in plants:
-        forge(hello, catalogue, kind, run, node)
+    put = [(kind, run) for kind, run in plants if forge(hello, catalogue, kind, run, node)]
     hello["digest"] = manifest.manifest_digest(hello)
-    return codec.canonical_dumps(hello).decode("utf-8")
+    return codec.canonical_dumps(hello).decode("utf-8"), put
 
 
 def _allowed(catalogue: Any, kind: str, run: str, node: str) -> bool:
@@ -361,16 +366,20 @@ def _frame(driver: Any, kind: str, run: str) -> bool:
 
 async def inject(driver: Any, node: str | None, plants: Sequence[tuple[str, str]]) -> bool:
     """Inject the evidence of each (kind, run); whether any was. `node` reports it: the run's own node
-    when ``None``, the other one for a `conflicting_copy`. Two go in one manifest of `node`."""
+    when ``None``, the other one for a `conflicting_copy`. Two go in one manifest of `node`.
+
+    Each (kind, run) put there is added to `driver.planted`; one a forged `hello` carries, as that is
+    sent."""
     for kind, _ in plants:
         if kind not in scheduling.INJECTIONS:
             raise ValueError(f"not an injectable kind: {kind!r}")
     if len(plants) == 1:
         kind, run = plants[0]
-        if kind in FRAMES:
-            return _frame(driver, kind, run)
-        if kind in REAL:
-            return await _really(driver, kind, run, node)
+        if kind in FRAMES or kind in REAL:
+            put = _frame(driver, kind, run) if kind in FRAMES else await _really(driver, kind, run, node)
+            if put:
+                driver.planted.append((kind, run))
+            return put
 
     catalogue = driver.observer.catalogue()
     if node is None:
@@ -384,6 +393,7 @@ async def inject(driver: Any, node: str | None, plants: Sequence[tuple[str, str]
     for kind, run in plants:
         if kind in LOGGED:
             await driver.nodes[node].store.log_evidence(LOGGED[kind], _body(catalogue, kind, run, node))
+            driver.planted.append((kind, run))
     forged = [(kind, run) for kind, run in plants if kind not in LOGGED]
     if forged:
         driver.plants[node] = forged
