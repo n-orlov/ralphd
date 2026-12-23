@@ -678,6 +678,20 @@ and the command that replays it. `RALPHD_DIST_SEED=<base>` runs the suite from a
 `RALPHD_DIST_SCHEDULE=<base>:<index>`, naming the batch that holds the index, runs that schedule alone,
 drained from the same states.
 
+### The exhaustive drain set
+
+`tests/e2e/test_dist_drain_states_*.py`, which only the full matrix's extended shards run, drain 20 of the 300
+schedules from every state each visits: schedule 0 and the contradiction schedules of ordinals 0 to 18,
+which plant every one of the 19 injected kinds. A state is every transition from the initial one to the
+last. No drain stands for another: each is the drain contract above, made by the run that reached the state
+(the last one) or by a replay of its own.
+
+A schedule's states are shared among its items (`batches.EXHAUSTIVE`), two items to a module. An item runs
+its schedule, which counts the states, and takes every `K`-th one from its own place among the `K` items,
+so the items cover each state once whatever the count is. Each item carries a timeout of 600 s. A failure is
+reported as a batch's is, with the item's test id in the replay command; `RALPHD_DIST_SEED=<base>` runs the
+items at another base seed.
+
 ### The coverage quotas
 
 `tests/component/distributed/test_dist_schedules_windows_0.py` and `_1.py` replay the same 300 schedules

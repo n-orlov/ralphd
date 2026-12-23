@@ -897,7 +897,9 @@ read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as 
 a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
 exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only
 this package's own child processes (no docker, no CLI), so they stay in the component layer, as `tests/component/cli/`
-does (Decision 4).
+does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
+it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
+can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
 
 The per-task recipe:
 
