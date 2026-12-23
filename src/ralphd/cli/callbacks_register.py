@@ -174,8 +174,9 @@ class Launches:
 
     def lock_if_registered(self) -> None:
         """`resume`: wait for the launch lock if the run has a registration.
-        A run file that cannot be looked up says nothing either way, so only
-        the registrations that can be read tell then."""
+        A run file that cannot be looked up says nothing either way, so only a
+        registration of the run that can be read tells then, and registrations
+        that cannot be listed tell nothing either."""
         try:
             try:
                 # without a run file the run has no registration: nothing is listed
@@ -185,7 +186,13 @@ class Launches:
             except OSError:
                 marked = False
             unread: list[OSError] = []
-            if self.store.registrations(self.run, unread) or (marked and unread):
+            try:
+                found = self.store.registrations(self.run, unread)
+            except OSError:
+                if not marked:
+                    return
+                raise
+            if found or (marked and unread):
                 self._lock = self.store.launch_lock(self.run)
         except (OSError, StoreError) as exc:
             self._cannot("updated", exc)

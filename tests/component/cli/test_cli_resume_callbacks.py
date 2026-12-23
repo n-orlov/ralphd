@@ -262,6 +262,78 @@ def test_a_run_without_a_registration_needs_no_run_file_lookup(desk, registered,
     assert host["recordOffset"] == (desk.rdir() / "events.jsonl").stat().st_size
 
 
+@contextlib.contextmanager
+def unsearchable_root(desk: Desk):
+    locked = desk.dir / "locked"
+    locked.mkdir()
+    desk.store.root.symlink_to(locked / "callbacks")
+    locked.chmod(0)
+    try:
+        yield
+    finally:
+        locked.chmod(0o700)
+
+
+@contextlib.contextmanager
+def root_is_a_file(desk: Desk):
+    desk.store.root.write_text("in the way")
+    yield
+
+
+@contextlib.contextmanager
+def root_is_a_loop(desk: Desk):
+    desk.store.root.symlink_to(desk.store.root)
+    yield
+
+
+@contextlib.contextmanager
+def nothing_can_be_listed(desk: Desk):
+    """Neither the run file can be looked up nor the registrations listed."""
+    desk.store.root.mkdir()
+    (desk.store.root / "registrations").write_text("in the way")
+    with unsearchable_runs(desk):
+        yield
+
+
+@pytest.mark.parametrize("broken", [
+    root_is_a_file, unsearchable_root, root_is_a_loop, nothing_can_be_listed])
+def test_a_run_without_a_registration_needs_no_callbacks_directory(desk, broken):
+    assert desk.start().returncode == 0
+    desk.append("state", state="running")
+    desk.mark("exited")
+    before = resume(desk)  # with no callbacks directory at all
+    assert before.returncode == 0 and not desk.store.root.exists(), before.stderr
+    desk.append("state", state="running")
+    desk.mark("exited")
+
+    with broken(desk):
+        result = resume(desk)
+
+    assert result.returncode == 0, result.stderr
+    assert said(result) == said(before)
+    assert len(desk.calls("run")) == 3, "the start's and two resumes'"
+    host = json.loads((desk.rdir() / "host.json").read_text())
+    assert host["recordOffset"] == (desk.rdir() / "events.jsonl").stat().st_size
+
+
+def test_a_run_with_a_run_file_says_that_its_registrations_cannot_be_listed(desk):
+    begun(desk)
+    registrations = desk.store.root / "registrations"
+    registrations.rename(desk.store.root / "set-aside")
+    locked = desk.dir / "locked"
+    locked.mkdir()
+    registrations.symlink_to(locked / "registrations")
+    locked.chmod(0)
+    try:
+        result = resume(desk)
+    finally:
+        locked.chmod(0o700)
+
+    assert result.returncode == 0, result.stderr
+    assert "the callbacks of this run cannot be updated" in result.stderr
+    assert len(desk.calls("run")) == 2
+
+
 @pytest.mark.parametrize("broken", [unsearchable_runs, runs_is_a_file])
 def test_a_run_with_a_registration_says_that_it_cannot_be_updated(desk, broken):
     begun(desk)

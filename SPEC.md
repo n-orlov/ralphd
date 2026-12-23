@@ -7850,14 +7850,17 @@ through the same code. For a run without a registration, `resume` writes
 
 `resume` tells a run with a registration by its run file and the registrations that can
 be read. A run file that cannot be looked up says nothing either way: without a readable
-registration of the run, `resume` then goes on as for a run without one and names
-nothing. A registration file that cannot be read can be this run's, so beside a run file
-it counts as one: the launch lock is taken and the launch added.
+registration of the run, also because the registrations cannot be listed, `resume` then
+goes on as for a run without one and names nothing. Beside a run file, a registration
+file that cannot be read can be this run's, so it counts as one: the launch lock is taken
+and the launch added. Registrations that cannot be listed are named on stderr there.
 
 - **Stated limits:** register after `resume` has returned, since a first
   registration that races one can take the previous launch's ending for the current
   one. A resume by an older `ralphctl`, or from another user's account, adds no
-  launch: its wake-ups and its ending may not be delivered.
+  launch: its wake-ups and its ending may not be delivered. The same holds,
+  with nothing said, for a resume that can neither look up the run file nor read a
+  registration of the run: nothing tells the run from one without callbacks.
 
 **A resumed run always appends an explicit `running` state event.** The engine
 emits it unconditionally at startup (`src/ralphd/engine/loop.py`, carrying
