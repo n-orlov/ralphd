@@ -316,6 +316,12 @@ def test_a_usage_error_exits_2_and_registers_nothing(desk, argv):
     ("--exec", SECRET, "on-event", "my-run"),
     (f"--={SECRET}", "on-event", "my-run"),
     (f"--json={SECRET}", "on-event", "my-run"),
+    # the value of an option put before the verb is read as the command
+    ("--token", SECRET, "on-event", "my-run"),
+    ("--exec", "stop", "on-event", "my-run", f"--token={SECRET}"),
+    ("--remove", "stop", "on-event", f"--token={SECRET}"),
+    # a command line put before the verb
+    (f"notify --token={SECRET}", "on-event", "my-run"),
 ])
 def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
     """ralphctl's own parser refuses it, not that of `on-event`."""
@@ -323,6 +329,32 @@ def test_an_option_before_the_command_is_refused_without_its_value(desk, argv):
 
     assert result.returncode == 2 and "not shown" in result.stderr
     assert not desk.store.root.exists()
+
+
+@pytest.mark.parametrize("argv, message", [
+    (("status", "on-event", "--unrecognized-option"),
+     "unrecognized arguments: --unrecognized-option"),
+    (("--bogus", "status", "on-event"), "unrecognized arguments: --bogus"),
+    (("--json=many", "status", "on-event"),
+     "argument --json: ignored explicit argument 'many'"),
+    (("status", "my-run", "--on-event", "data"),
+     "unrecognized arguments: --on-event data"),
+    (("status", "my-run", "on-event"), "unrecognized arguments: on-event"),
+    (("abort", "my-run", "--exec", "on-event"),
+     "unrecognized arguments: --exec on-event"),
+])
+def test_another_commands_usage_error_says_what_it_refuses(desk, argv, message):
+    """The verb or the option as the data of another command."""
+    result = desk.cli(*argv)
+
+    assert result.returncode == 2 and result.stdout == ""
+    assert result.stderr.endswith(f"error: {message}\n")
+
+
+def test_a_misspelled_command_is_named_although_on_event_follows_it(desk):
+    result = desk.cli("stautus", "on-event")
+
+    assert result.returncode == 2 and "'stautus'" in result.stderr
 
 
 @pytest.mark.parametrize("argv", [

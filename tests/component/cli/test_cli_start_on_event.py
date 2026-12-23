@@ -324,7 +324,11 @@ def test_a_refused_command_creates_nothing(desk, command):
     ("--on-event", "true", "--port", SECRET),
     ("--on-e=true", f"--token={SECRET}"),
     ("--on-event", "true", f"--={SECRET}"),
-], ids=["unquoted", "bad-value", "unknown-option", "ambiguous-option"])
+    (f"--on-event echo {SECRET}",),
+    (f"--on-event=echo {SECRET}", "--iterations", SECRET),
+    ("--", "--on-event", SECRET),
+], ids=["unquoted", "bad-value", "unknown-option", "ambiguous-option",
+        "quoted-with-the-option", "quoted-after-an-equals", "after-dashes"])
 def test_no_refusal_quotes_a_part_of_a_command(desk, argv):
     result = desk.cli("start", "--prd", str(desk.prd), *argv)
 
@@ -332,15 +336,25 @@ def test_no_refusal_quotes_a_part_of_a_command(desk, argv):
     assert not desk.calls("run")
 
 
-def test_the_option_before_start_is_refused_without_its_command(desk):
-    result = desk.cli("--on-event", SECRET, "start", "--prd", str(desk.prd))
+@pytest.mark.parametrize("before", [
+    ("--on-event", SECRET),
+    (f"--on-event echo {SECRET}",),
+    ("--token", SECRET),
+], ids=["option", "quoted-with-the-option", "other-option"])
+def test_the_option_before_start_is_refused_without_its_command(desk, before):
+    result = desk.cli(*before, "start", "--prd", str(desk.prd),
+                      "--on-event", "true")
 
     assert result.returncode == 2 and "not shown" in result.stderr
     assert not desk.calls("run")
 
 
 @pytest.mark.parametrize("argv, refused", [
-    (("start", "--port", "many"), "'many'"), (("strat",), "'strat'")])
+    (("start", "--port", "many"), "'many'"), (("strat",), "'strat'"),
+    (("start", "--run-id", "on-event", "--bogus"), "arguments: --bogus"),
+    (("start", "--run-id", "--on-event is data", "--port", "many"), "'many'"),
+    (("start", "--run-id=--on-event", "--port", "many"), "'many'"),
+    (("--bogus", "stop", "on-event"), "arguments: --bogus")])
 def test_start_without_the_option_still_says_what_it_refuses(desk, argv, refused):
     result = desk.cli(*argv)
 

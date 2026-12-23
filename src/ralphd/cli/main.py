@@ -10548,15 +10548,62 @@ _UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
                       "part of a command (quote the whole command as one argument)")
 
 
-def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser) -> None:
+def _spells(arg: str, option: str) -> bool:
+    """Whether argparse would read `arg` as `option`, possibly abbreviated."""
+    name = arg.split("=", 1)[0]
+    return len(name) >= 4 and option.startswith(name)
+
+
+def _passes_on_event(arg: str, message: str) -> bool:
+    if _spells(arg, "--on-event"):
+        return True
+    # `--on-event` and its command quoted as one argument is data to argparse,
+    # so it matters only to a refusal that quotes it
+    words = arg.split(maxsplit=1)
+    return (len(words) == 2 and _spells(words[0], "--on-event")
+            and (arg in message or repr(arg)[1:-1] in message))
+
+
+def _concerns_a_callback(argv: list[str], commands, message: str) -> bool:
+    """Whether the refused `argv` addresses `on-event` or tries to give `start`
+    its `--on-event`. The same words as the data of another command do not."""
+    words = [i for i, arg in enumerate(argv) if not arg.startswith("-")]
+    first = words[0] if words else len(argv)
+    before = argv[:first]
+    if any(_passes_on_event(arg, message) for arg in before):
+        return True
+    if "on-event" in argv[first:] and any(
+            _spells(arg, "--exec") or _spells(arg, "--remove") for arg in before):
+        return True
+    verb = next((i for i in words if argv[i] in commands), None)
+    if verb is None:
+        return False
+    if verb != first:
+        # argparse refuses argv[first] as the command. It is a misspelled one,
+        # unless it can be the value of an option put before the verb, or a
+        # command line that was put there itself.
+        stray = any(
+            arg != "-h" and not any(
+                flag.startswith(arg.split("=", 1)[0])
+                for flag in ("--json", "--help", "--version"))
+            for arg in before)
+        if not stray and re.fullmatch(r"[a-z][a-z-]*", argv[first]):
+            return False
+    if argv[verb] == "on-event":
+        return True
+    return argv[verb] == "start" and any(
+        _passes_on_event(arg, message) for arg in argv[verb + 1:])
+
+
+def _hide_arguments_beside_on_event(parser: argparse.ArgumentParser,
+                                    commands) -> None:
     """Some of argparse's messages quote the argument they refuse, which for
-    `on-event` and beside `--on-event` can be part of an unquoted command."""
+    `on-event` and beside `--on-event` can be part of an unquoted command.
+    `commands` are the names ralphctl's own parser knows."""
     refuse = parser.error
 
     def error(message):
-        given = (a.split("=", 1)[0] for a in sys.argv[1:])
-        hide = "on-event" in sys.argv[1:] or any(
-            len(a) >= 4 and "--on-event".startswith(a) for a in given)
+        hide = _concerns_a_callback(sys.argv[1:], commands, message)
         refuse(_UNSHOWN_ARGUMENTS if hide else message)
 
     parser.error = error
@@ -10683,10 +10730,10 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="Operate ralphd autonomous coding jobs")
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    sub = p.add_subparsers(dest="command", required=True)
     # this parser refuses what stands before the command, and in some versions
     # of Python (3.11, 3.12.3) also an ambiguous option after it
-    _hide_arguments_beside_on_event(p)
-    sub = p.add_subparsers(dest="command", required=True)
+    _hide_arguments_beside_on_event(p, sub.choices)
 
     s = sub.add_parser("start", help="launch a job container")
     s.add_argument("--prd", default=None,
@@ -11007,7 +11054,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "so keep a secret in a file that CMD reads")
     s.add_argument("--no-detach", dest="detach", action="store_false")
     s.set_defaults(func=cmd_start, detach=True)
-    _hide_arguments_beside_on_event(s)
+    _hide_arguments_beside_on_event(s, sub.choices)
 
     s = sub.add_parser("runs", help="list runs (newest first)")
     s.add_argument("--state")
