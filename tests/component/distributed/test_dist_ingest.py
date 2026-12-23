@@ -27,6 +27,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import assignments, links
 from ralphd.dist.controller.admin_server import Admin
+from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import codec, engine_records, frames, seam
@@ -145,6 +146,16 @@ class Rig:
     async def receive(self, message: str) -> None:
         judged = assignments.receive_frame(self.controller, self.ledger, "node-a", "inst-a", message)
         self.sent.append((judged.frame, judged.kind))
+
+    def reported_by_node_b(self, **report) -> Classified:
+        """A report on node-b's own link: its installation holds none of the seeded assignments."""
+        hello = manifests.hello(name="node-b", identity=manifests.NODES["node-b"])
+        admission, link = links.accept_hello(self.controller, self.ledger, hello, None)
+        assert admission.outcome == "admitted"
+        message = frames.encode_frame("evidence", link=link, attempt=1, number=1, id=1, **report).decode()
+        return assignments.receive_frame(
+            self.controller, self.ledger, "node-b", manifests.NODES["node-b"], message
+        )
 
     async def report(self, entry) -> None:
         if self.session is not None:
@@ -451,13 +462,7 @@ async def test_a_report_that_does_not_fit_its_assignment(rig, delivery, change, 
 async def test_a_report_of_another_installations_assignment_is_a_conflicting_copy(rig) -> None:
     await rig.link()
 
-    judged = assignments.receive_frame(
-        rig.controller, rig.ledger, "node-a", "inst-b",
-        frames.encode_frame(
-            "evidence", link=rig.controller.links["node-a"].link, attempt=1, number=1, id=1,
-            kind=HISTORY_KIND, body=BODY,
-        ).decode(),
-    )
+    judged = rig.reported_by_node_b(kind=HISTORY_KIND, body=BODY)
 
     assert judged.kind == "contradiction" and rig.holds() == [("run-1", "conflicting_copy")]
 
@@ -507,13 +512,7 @@ async def test_a_refused_position_holds_its_run(rig, delivery, change, held, sto
 async def test_a_position_refused_for_another_installations_assignment_is_a_conflicting_copy(rig) -> None:
     await rig.link()
 
-    judged = assignments.receive_frame(
-        rig.controller, rig.ledger, "node-a", "inst-b",
-        frames.encode_frame(
-            "evidence", link=rig.controller.links["node-a"].link, attempt=1, number=1, id=1,
-            kind=ACK_REFUSAL_KIND, body=REFUSED,
-        ).decode(),
-    )
+    judged = rig.reported_by_node_b(kind=ACK_REFUSAL_KIND, body=REFUSED)
 
     assert judged.kind == "contradiction" and rig.holds() == [("run-1", "conflicting_copy")]
 

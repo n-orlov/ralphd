@@ -543,8 +543,9 @@ alone, never a worker's buffer or memory:
   now, a repeated number, a `hello` refused or dropped at admission. `launch_ambiguous` and
   `execution_mismatch` of a run an admitted manifest lists are permitted once its node's launcher or the
   listed engine has died, and the missing record of a running assignment and the hold of a position
-  given above the engine's events are owed by the drain's end. The refusal matrix's tests have J5 judge
-  every delivery they make to the controller. No `cancelled` or `refused` is written while the run lock
+  given above the engine's events are owed by the drain's end. A delivery the controller dies in has each
+  of its commits whole or not at all. J5 judges every delivery the distributed component tests make to a
+  controller in their own process. No `cancelled` or `refused` is written while the run lock
   has another holder, no resumed grant is given while another than its own engine holds it, and no
   accepted link's attempt is at or below an earlier accepted or failed one.
 - **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its

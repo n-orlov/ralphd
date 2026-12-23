@@ -12,6 +12,10 @@ codec or its schema refuses (whatever stop or hold its fields would prove), a fr
 not its node's now, a number its link has applied, and a `hello` P.7 step 1 refuses or drops. The
 schemas are the protocol's own (`frames.decode_frame`, `manifest.decode_manifest`).
 
+A delivery the controller died in, its death noted before any other look, may have committed nothing: it
+is written as it is handed over. What was committed as the death was written says how far it came, commit
+by commit, each whole or not at all.
+
 Permitted and not required: `launch_ambiguous` and `execution_mismatch` of a run an admitted manifest
 lists, its node's launcher or the listed engine having died (P.15; no other frame carries a reading
 that could show either), and `holder_record_missing` of a running assignment a manifest lacks, which is
@@ -30,7 +34,7 @@ import hashlib
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, frames, manifest
 from ralphd.testing.distfake.observer import Catalogue, Durable
@@ -682,6 +686,24 @@ def _causes(catalogue: Catalogue) -> set[Cause]:
     }
 
 
+class _Step(NamedTuple):
+    """Where a look's prediction stands before a delivery, or after one commit of it."""
+
+    state: Catalogue
+    must: frozenset[Cause]
+    also: frozenset[Cause]
+    owed: set[Cause]
+    beaten: dict[str, int]
+
+
+def _reached(steps: Sequence[_Step], admission: Mapping[str, Any]) -> _Step:
+    """The last step whose causes had all been committed as the controller died."""
+    committed = {(None, cause) for cause in admission["stop"]} | {
+        (run, cause) for run, causes in admission["holds"].items() for cause in causes
+    }
+    return next((one for one in reversed(steps) if one.must <= committed), steps[0])
+
+
 def _named(cause: Cause) -> str:
     return f"the stop's {cause[1]}" if cause[0] is None else f"{cause[1]} of run {cause[0]}"
 
@@ -811,14 +833,26 @@ class Causes:
         state = self.before
         must: set[Cause] = set()
         also: set[Cause] = set()
+        steps: list[_Step] = []  # of the last delivery to the controller: before it, then after each commit
         for record in tap[self.read:]:
             self._note(record, found, durable)
+            if record["event"] == "process_death" and record["actor"] == CONTROLLER and steps:
+                reached = _reached(steps, record["admission"])
+                state, must, also = reached.state, set(reached.must), set(reached.also)
+                self.owed, self.beaten = reached.owed, reached.beaten
+                steps = []
             if record["event"] != "delivery" or record["actor"] != CONTROLLER:
                 continue
+            steps = [_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten)]
             frame = record["frame"]
             if frame.get("type") == "hello":
                 if not _reads(frame) or not hello_passes(state, frame):
                     continue  # refused or dropped: nothing changes, the live link kept
+                if durable.catalogue.attempts.get(frame["identity"], 0) < frame["attempt"]:
+                    # its one commit records the attempt, and is not there
+                    self.owed, self.beaten = set(self.owed), dict(self.beaten)
+                else:
+                    steps = []
                 prediction = predict_hello(state, frame, self.died)
                 node = frame["name"]
                 self.links.pop(node, None)  # superseded, whether or not a link follows
@@ -838,6 +872,7 @@ class Causes:
                 prediction = predict_frame(state, installation, one)
                 must |= prediction.must
                 state = _applied(state, one, prediction.must)
+                steps.append(_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten))
 
         after = durable.catalogue
         was, now = _causes(self.before), _causes(after)

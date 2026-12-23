@@ -61,14 +61,14 @@ class Judged:
             self.write("link_acceptance", node=admission.manifest["name"], link=1, attempt=admission.manifest["attempt"])
         return self.look()
 
-    def link(self) -> None:
-        self.controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1)
-        self.write("link_acceptance", node="node-a", link=1, attempt=1)
+    def link(self, attempt: int = 1) -> None:
+        self.controller.links["node-a"] = NodeLink(attempt, eligible=True, attempt=attempt)
+        self.write("link_acceptance", node="node-a", link=attempt, attempt=attempt)
 
-    def frame(self, frame_type: str, number: int | None = None, *, link: int = 1, **fields: Any) -> list[str]:
+    def frame(self, frame_type: str, number: int | None = None, *, link: int = 1, attempt: int = 1, **fields: Any) -> list[str]:
         if number is not None:
             fields["number"] = number
-        message = frames.encode_frame(frame_type, link=link, attempt=1, **fields).decode()
+        message = frames.encode_frame(frame_type, link=link, attempt=attempt, **fields).decode()
         self.delivered(message)
         links.receive(self.controller, self.world.ledger, "node-a", "inst-a", message)
         return self.look()
@@ -272,6 +272,42 @@ def test_j5_permits_no_crash_ambiguity_on_a_dropped_hello(judged, cause) -> None
     judged.world.write(f"INSERT INTO holds VALUES ('run-1', '{cause}', NULL, '{{}}', 9)")
     assert judged.look() == [f"J5: {cause} of run run-1 was committed and no delivery permits it"]
     judged.world.write("DELETE FROM holds")
+
+
+class Killed(Exception):
+    """The controller's process ends here."""
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before_the_commit", "after_the_commit"])
+@pytest.mark.parametrize("sent", ["events", "hello"])
+def test_j5_follows_a_controller_killed_in_a_delivery(judged, monkeypatch, sent, committed) -> None:
+    """A gap in history, or a `hello` with an unknown run's lock: a hold each, in one commit."""
+    transition = judged.world.ledger.transition
+
+    def killed(decide):
+        if committed:
+            transition(decide)
+        raise Killed
+
+    held = [("run-1", "history_conflict") if sent == "events" else ("run-9", "unknown_run")]
+    lock = {"entry": "lock", "run": "run-9", "lock": {"reading": "unidentified", "holder": None}}
+    listed = [assignment_entry(n) for n in (1, 2, 3)]
+
+    def deliver(attempt: int) -> list[str]:
+        if sent == "hello":
+            return judged.hello(hello([*listed, lock], attempt=attempt))
+        judged.link(attempt)
+        return judged.frame("events", 1, link=attempt, attempt=attempt, **events((2, 2)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judged.world.ledger, "transition", killed)
+        with pytest.raises(Killed):
+            deliver(1)
+    judged.write("process_death", admission=judged.observer.admission())
+    assert judged.look() == [] and judged.committed() == ([], held if committed else [])
+
+    judged.controller = Controller(clock=FakeClock())  # the next process is sent it again
+    assert deliver(2) == [] and judged.committed() == ([], held)
 
 
 def test_j5_requires_nothing_of_a_superseded_links_frame(judged) -> None:

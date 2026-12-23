@@ -1,9 +1,9 @@
 """The delivery milestone the refusal matrix rests on (PRD D.3 rows 11 to 38).
 
-`deliveries` records what reaches the controller and the worker, and a matrix module imports it. It also
-has the oracle J5 judge each delivery to the controller (`Judging`): what the matrix delivers commits
-the causes `ralphd.testing.distfake.causes` requires of it and no other. The tests here hold each row's test to naming its evidence (`ralphd.testing.distfake.arrivals`) before it
-asserts the refusal, by reading the matrix modules' source.
+`deliveries` records what reaches the controller and the worker, and a matrix module imports it. The
+tests here hold each row's test to naming its evidence (`ralphd.testing.distfake.arrivals`) before it
+asserts the refusal, by reading the matrix modules' source. That each delivery to the controller
+commits exactly the causes it calls for is judged for every module here (``conftest.py``).
 
 That reading follows every path through a test, its helpers and dispatched cases included, from one
 delivery to the next. Each path calls `assert_delivered` and asserts after it, and what was delivered
@@ -46,8 +46,6 @@ from ralphd.dist.controller import (
 from ralphd.dist.protocol import causes, codec, frames, seam
 from ralphd.dist.worker import session
 from ralphd.testing.distfake import arrivals
-from ralphd.testing.distfake.causes import Causes
-from ralphd.testing.distfake.observer import Catalogue, Durable, Observer
 from tests.component.distributed.test_dist_links import Wire, assigned, changed, decoded
 
 pytestmark = pytest.mark.component
@@ -64,92 +62,10 @@ RECEIVERS = (
 )
 
 
-class Judging:
-    """J5 over every delivery one test makes to its controller, whichever of its receivers it is handed to.
-
-    The catalogue is read before and after each, so what the test commits by itself in between is
-    nobody's delivery. `found` keeps what J5 names, but for a delivery made with a guard disabled, which
-    is followed and not judged.
-    """
-
-    def __init__(self, catalogue: Path) -> None:
-        self.catalogue = catalogue
-        self.found: list[str] = []
-        self.judged = 0
-        self.causes = Causes(Catalogue())
-        self.tap: list[dict[str, object]] = []
-        self.controller: object = None
-        self.links: dict[str, tuple[int, int]] = {}  # node -> the link and attempt J5 was told of
-        self._inside = False
-
-    def watch(self, patch: pytest.MonkeyPatch) -> None:
-        for owner, name, position in RECEIVERS[:4]:
-            patch.setattr(owner, name, self._watched(name, getattr(owner, name), position))
-
-    def _watched(self, name, real, position):
-        def receive(*args):
-            if self._inside:
-                return real(*args)  # passed on by the receiver that is being judged
-            self._inside = True
-            try:
-                return self._judge(name, args, args[position], lambda: real(*args))
-            finally:
-                self._inside = False
-
-        return receive
-
-    def _write(self, event: str, **fields: object) -> None:
-        self.tap.append({"event": event, "actor": "controller", **fields})
-
-    def _follow(self, controller) -> None:
-        """Tell J5 of the links as they stand: a test installs and drops some by itself."""
-        if controller is not self.controller:
-            self._write("process_death")
-            self.controller, self.links = controller, {}
-        standing = {node: (one.link, one.attempt) for node, one in controller.links.items()}
-        for node, (link, attempt) in self.links.items():
-            if standing.get(node) != (link, attempt):
-                self._write("link_end", node=node, link=link, attempt=attempt)
-        for node, (link, attempt) in standing.items():
-            if self.links.get(node) != (link, attempt):
-                self._write("link_acceptance", node=node, link=link, attempt=attempt)
-        self.links = standing
-
-    def _judge(self, name: str, args: tuple, message: str | bytes, call):
-        fields = arrivals.fields_of(message) if isinstance(message, str) else {}
-        observer = Observer(self.catalogue)
-        try:
-            alone = name in ("apply_hello", "receive_frame")  # of no link, or outside its link's order
-            causes, tap = (Causes(Catalogue()), []) if alone else (self.causes, self.tap)
-            if name == "receive_frame":
-                tap += [
-                    {"event": "link_acceptance", "actor": "controller", "node": node, "link": one.link,
-                     "attempt": one.attempt}
-                    for node, one in args[0].links.items()
-                ]
-                if type(fields.get("number")) is int:
-                    fields = {**fields, "number": 1}
-            elif not alone:
-                self._follow(args[0])
-            causes.before = observer.catalogue()
-            answer = call()
-            tap.append({"event": "delivery", "actor": "controller", "frame": fields})
-            problems = causes.observe(Durable(observer.catalogue()), tap)
-        finally:
-            observer.close()
-        if not seam.disabled_ids():
-            self.judged += 1
-            self.found += [f"{problem}: {message!r}" for problem in problems]
-        return answer
-
-
 @pytest.fixture(autouse=True)
-def deliveries(monkeypatch, tmp_path):
-    judging = Judging(tmp_path / "catalogue.db")
+def deliveries(monkeypatch):
     with arrivals.recording(monkeypatch, RECEIVERS):
-        judging.watch(monkeypatch)
-        yield judging
-    assert judging.found == []
+        yield
 
 
 # D.3's table, rows 11 to 38: the test each row names
@@ -918,7 +834,7 @@ async def test_one_frame_given_to_the_controller_arrives_once(tmp_path) -> None:
         wire.close()
 
 
-async def test_j5_judges_each_delivery_to_the_controller(monkeypatch, tmp_path, deliveries) -> None:
+async def test_j5_judges_each_delivery_to_the_controller(monkeypatch, tmp_path, judging) -> None:
     """One that commits another cause than it calls for is found, but with a guard disabled."""
     wire = Wire(tmp_path)
     try:
@@ -926,20 +842,20 @@ async def test_j5_judges_each_delivery_to_the_controller(monkeypatch, tmp_path, 
         wire.engine("run-1", 1)
         await wire.ingest()
         [sent] = wire.take_up()
-        before = deliveries.judged
-        assert before > 0 and deliveries.found == []
+        before = judging.judged
+        assert before > 0 and judging.found == []
 
         # an epoch never issued, read by a controller that no longer sees that
         monkeypatch.setattr(assignments, "_never_issued", lambda view, frame: None)
         assert wire.give_up(changed(sent, epoch=2))
 
-        assert deliveries.judged == before + 1
-        [missing, extra] = deliveries.found
+        assert judging.judged == before + 1
+        [missing, extra] = judging.found
         assert "the stop's unknown_assignment was required" in missing
         assert "execution_mismatch of run run-1 was committed and no delivery permits it" in extra
         with seam.disabled("hold_admission"):
-            deliveries.found.clear()
+            judging.found.clear()
             wire.give_up(changed(sent, epoch=2))
-        assert deliveries.judged == before + 1 and deliveries.found == []
+        assert judging.judged == before + 1 and judging.found == []
     finally:
         wire.close()
