@@ -145,6 +145,8 @@ class Driver:
         # False, set before `start`: nothing is synced to disk, neither by `os.fsync` nor by the
         # catalogue. A process death here discards objects and loses nothing that was written.
         self.synced = True
+        # False, set before `start`: a replay that only observes. No oracle is asked after a transition
+        self.judging = True
         self.control: _Control | None = None
         self.nodes: dict[str, _Node] = {name: _Node(name, self.directory / name) for name in scheduling.NODES}
         self.retired: list[Path] = []  # the run roots of installations replaced
@@ -343,6 +345,8 @@ class Driver:
 
     def _check_locks(self) -> None:
         """Fail where the tap, all that J5 knows a lock by, tells another holder than the kernel does."""
+        if not self.judging:
+            return  # no oracle reads the tap's locks
         told = {where for where, _ in self.causes.held}
         for run_root in self.run_roots():
             for run in _names(run_root):
@@ -356,7 +360,9 @@ class Driver:
                     )
 
     def look(self) -> list[str]:
-        """What the oracles find in what is durable now."""
+        """What the oracles find in what is durable now; nothing where the driver is not `judging`."""
+        if not self.judging:
+            return []
         durable = observed.read_durable(self.observer, self.run_roots())
         records = self.tap.records
         fresh, self._looked = records[self._looked:], len(records)

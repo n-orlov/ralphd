@@ -663,8 +663,8 @@ holds due by the drain's end must be committed.
 ### The schedule suite
 
 `tests/component/distributed/test_dist_schedules*.py` run 300 schedules of 30 steps over the two nodes and
-three runs, in batches of four: batch *b* holds the indexes `[4b, 4b + 4)`, one test each, named
-`test_batch[batchNN]` (`ralphd.testing.distfake.batches`). Each schedule asks J1 and J3 to J8 after every
+three runs, in batches of one: batch *b* holds the index *b*, one test each, named `test_batch[batchNN]`
+(`ralphd.testing.distfake.batches`), 20 batches to a module. Each schedule asks J1 and J3 to J8 after every
 transition, and J2 of the history as far as it goes after every transition and in full at each verdict.
 
 It meets the drain contract three times: from its last state, and from two different earlier ones, drawn
@@ -698,7 +698,8 @@ items at another base seed.
 without drains, in 15 windows of 20 consecutive indexes whatever the batch size is, one test each, named
 `test_schedule_quotas[windowNN]` (`ralphd.testing.distfake.quotas`). What a schedule shows is read from
 what happened after each of its transitions (the tap, the frames the proxy lost, the catalogue), never from
-the steps it drew. In each window:
+the steps it drew. A replay asks no oracle: the batches ask them of every one of these schedules. In each
+window:
 
 | Schedules | each of which shows |
 |---|---|

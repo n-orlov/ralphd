@@ -25,8 +25,8 @@ from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake.drain import drain, reach
 from ralphd.testing.distfake.driver import Driver, ProcessDied
 
-BATCH_SIZE = 4
-MODULES = 10
+BATCH_SIZE = 1  # on a busy CI agent a batch of one stays near the 60 s a batch may take
+MODULES = 15  # each well under half its lane's limit on a busy CI agent
 STEPS = 30  # of one schedule
 # a schedule of the exhaustive set -> the items that share its states, about 30 states to an item at most
 EXHAUSTIVE: dict[int, int] = {

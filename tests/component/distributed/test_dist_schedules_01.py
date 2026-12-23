@@ -1,4 +1,4 @@
-"""F.1's fault schedules, batches 7 to 14: indexes 28 to 59 (`test_dist_schedules.py`)."""
+"""F.1's fault schedules, batches 20 to 39: indexes 20 to 39 (`test_dist_schedules.py`)."""
 
 from __future__ import annotations
 

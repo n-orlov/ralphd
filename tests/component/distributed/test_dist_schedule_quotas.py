@@ -21,6 +21,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.testing.distfake import batches, injections, quotas
+from ralphd.testing.distfake import driver as driving
 from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake.schedule import SETTINGS, Schedule, ScheduleFailed
 from tests.component.distributed.test_dist_schedule_driver import composed
@@ -164,6 +165,27 @@ async def test_the_driver_executes_what_a_scenario_is_for(tmp_path, monkeypatch,
     finally:
         await one.close()
     assert SHOWN[scenario] <= observed.shown, SHOWN[scenario] - observed.shown
+
+
+async def test_a_replay_asks_no_oracle_and_shows_what_a_judged_run_shows(tmp_path, monkeypatch) -> None:
+    schedule = Schedule(SETTINGS.base, contradiction())
+    with monkeypatch.context() as patch:  # an oracle that fails every transition it is asked of
+        patch.setattr(driving, "j1_one_launch", lambda durable, records: ["J1: planted"])
+        shown = await quotas.replayed(
+            composed, monkeypatch.context, tmp_path / "replayed", schedule, node_of(0)
+        )
+
+    (tmp_path / "judged").mkdir()
+    with monkeypatch.context() as patch:
+        driver = composed(tmp_path / "judged", patch.setattr, schedule)
+        driver.synced = False
+        observed = quotas.Observed(driver)
+        try:
+            await driver.start()
+            await driver.run(scheduling.draw(schedule, batches.STEPS))
+        finally:
+            await driver.close()
+    assert shown == observed.shown and shown
 
 
 # ---- a failure and a replay ----------------------------------------------------------------------------

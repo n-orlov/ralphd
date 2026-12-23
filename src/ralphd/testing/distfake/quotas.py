@@ -295,9 +295,10 @@ async def replayed(
 ) -> set[str]:
     """Run schedule `schedule` without a drain; what it showed.
 
-    It fails, as a `ScheduleFailed` that replays by the pytest id `node`, on what the oracles find, on a
-    planting of the fixed table that did not take place and on planted evidence that raised no cause its
-    kind requires. `compose`, `context` and `judged` are as for `batches.check_schedule`.
+    It asks no oracle after a transition: the batches ask them of every schedule (`batches.check_schedule`).
+    It fails, as a `ScheduleFailed` that replays by the pytest id `node`, on a planting of the fixed table
+    that did not take place and on planted evidence that raised no cause its kind requires. `compose`,
+    `context` and `judged` are as for `batches.check_schedule`.
     """
     steps = scheduling.draw(schedule, STEPS)
     ran: list[scheduling.Step] = []
@@ -307,6 +308,7 @@ async def replayed(
         with context() as patch:
             driver = compose(directory, patch.setattr, schedule)
             driver.synced = False  # no copy is read after a power loss
+            driver.judging = False  # a window takes under half the time of the batches that judge it
             observed = Observed(driver)
             try:
                 await driver.start()

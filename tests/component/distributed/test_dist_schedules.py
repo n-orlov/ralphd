@@ -2,7 +2,7 @@
 
 Each schedule checks J1 to J8 at every transition and is drained free of faults from its last state and
 from two earlier states drawn from it (`ralphd.testing.distfake.batches`). The batches run in the
-modules `test_dist_schedules_00.py` to `test_dist_schedules_09.py`, by `run_batch` here;
+modules `test_dist_schedules_00.py` to `test_dist_schedules_14.py`, by `run_batch` here;
 ``RALPHD_DIST_SCHEDULE=<base>:<index>`` makes the batch that holds `index` run that schedule alone.
 This module tests what the suite is made of.
 """
@@ -73,8 +73,8 @@ def test_the_batches_hold_every_index_once_and_each_has_its_module() -> None:
 def test_a_replay_runs_its_schedule_alone_in_the_batch_that_holds_it() -> None:
     held = batches.indexes(7)
     assert list(batches.chosen(7, None)) == list(held)
-    assert batches.chosen(7, Schedule(5, held[2])) == [held[2]]
-    assert list(batches.chosen(8, Schedule(5, held[2]))) == list(batches.indexes(8))
+    assert batches.chosen(7, Schedule(5, held[-1])) == [held[-1]]
+    assert list(batches.chosen(8, Schedule(5, held[-1]))) == list(batches.indexes(8))
 
 
 # ---- the drawn states --------------------------------------------------------------------------------
