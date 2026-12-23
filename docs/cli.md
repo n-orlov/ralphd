@@ -5511,6 +5511,11 @@ nothing.
 - A **launch** is one job container of a run: `start` makes the first, each `resume`
   another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
   resumable with a top-up; it is an ending because the container ends.
+- **A container that is gone without an ending in the record** is `stopped` when an operator
+  stopped or aborted the run after that launch began, else `container_died`. A `resume`
+  notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
+  exited or absent, at least 60 seconds apart, with nothing added to the record in between.
+  A docker that does not answer decides nothing.
 - One situation can give two wake-ups, for example a rejection and the park that follows.
 
 A callback reads one line of UTF-8 JSON on stdin, then end of file:

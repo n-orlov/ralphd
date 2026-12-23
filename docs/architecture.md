@@ -1829,7 +1829,8 @@ container and lets the CLI read state even when the container is dead.
 ~/.ralphd/runs/<run-id>/          # mounted at /run/ralphd in the container
 ├── status.json         # engine-maintained: phase, iteration, approach, verdict
 ├── host.json           # host-side facts ralphctl recorded: apiUrl, container,
-│                       #   workspace path(s), network, resolved image
+│                       #   workspace path(s), network, resolved image,
+│                       #   the record's size at the launch (recordOffset)
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
 ├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)

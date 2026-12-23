@@ -176,7 +176,7 @@ from ..engine.state import (
 from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
-from . import image, llm_profiles, patch, ui_server
+from . import callbacks_reader, image, llm_profiles, patch, ui_server
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -3055,6 +3055,7 @@ def cmd_start(args):
     cmd = [DOCKER, "run", "-d", "--name", job_container_name(run_id),
            "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    record_offset = callbacks_reader.record_size(rdir)
     res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
                                       args.api_bind, bool(args.port))
     if res.returncode != 0:
@@ -3076,7 +3077,9 @@ def cmd_start(args):
         meta["workspace"] = str(ws)
     elif ws_named:
         meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
-    (rdir / "host.json").write_text(json.dumps(meta, indent=2))
+    # not part of what the command prints
+    (rdir / "host.json").write_text(
+        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
     out(args, {**meta, "authenticated": bool(token)},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
@@ -3544,7 +3547,9 @@ def _is_missing_container_answer(stderr: str, name: str) -> bool:
                         re.IGNORECASE) is not None
 
 
-def _container_liveness(name: str, *, strict: bool = False) -> str:
+def _container_liveness(name: str, *, strict: bool = False,
+                        docker: str | None = None, env: dict | None = None,
+                        timeout: float | None = None) -> str:
     """THE liveness question, in its three-valued form (task 021, #31): one
     of `CONTAINER_ABSENT` / `CONTAINER_RUNNING` / `CONTAINER_EXITED`.
 
@@ -3586,10 +3591,18 @@ def _container_liveness(name: str, *, strict: bool = False) -> str:
     whole of stderr (`_is_missing_container_answer`), and any other failed
     or malformed inspect is UNKNOWN. `_dangling_run_entry` takes it too, so
     `status`, `repair` and `doctor` never call a container gone on a refusal.
-    The default keeps the older readings above for the other viewers."""
-    res = sh([DOCKER, "inspect", "--format", "{{.State.Running}}", name])
+    The default keeps the older readings above for the other viewers.
+
+    `docker` and `env` are the client and the environment to ask with in place
+    of this process's own, and `timeout` a limit in seconds; past it
+    `subprocess.TimeoutExpired` is the caller's to read."""
+    docker = DOCKER if docker is None else docker
+    res = sh([docker, "inspect", "--format", "{{.State.Running}}", name],
+             env=env, timeout=timeout)
     if res.returncode != 0:
-        if not shutil.which(DOCKER):
+        client = (shutil.which(docker) if env is None
+                  else shutil.which(docker, path=env.get("PATH", os.defpath)))
+        if not client:
             return CONTAINER_LIVENESS_UNKNOWN
         if not strict:
             return CONTAINER_ABSENT
@@ -4173,6 +4186,9 @@ def cmd_resume(args):
 
     cmd = [DOCKER, "run", "-d", "--name", name, "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    # read before the engine starts and writes: where this launch's part of
+    # the record begins, kept for a callback registered later
+    record_offset = callbacks_reader.record_size(rdir)
     res, port = docker_run_publishing(cmd, name, port, args.api_bind,
                                       bool(args.port))
     if res.returncode != 0:
@@ -4194,7 +4210,9 @@ def cmd_resume(args):
         meta["workspace"] = ws
     elif ws_named:
         meta["workspaces"] = ws_named
-    (rdir / "host.json").write_text(json.dumps(meta, indent=2))
+    # not part of what the command prints
+    (rdir / "host.json").write_text(
+        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:

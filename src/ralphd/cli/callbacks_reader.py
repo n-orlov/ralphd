@@ -1,5 +1,7 @@
 """Reading a run's record for its callbacks: the wake-ups after a position,
-and whether the latest launch has ended. `read_run` is the whole interface.
+and whether the latest launch has ended (`read_run`). What the launches need of
+the record is here too (`record_size`, `record_ending`, `last_line_start`), so
+that no other module opens it.
 
 **The wake-ups.** Each is one line of `events.jsonl` that the table below
 names, or the ending of a launch. The record is written inside the job, so
@@ -276,6 +278,57 @@ def _event(content: bytes | None) -> dict | None:
     return event
 
 
+# -- what the launches need of the record --------------------------------------
+
+def run_directory(run: Run) -> Path:
+    return Path(run.state_dir) / "runs" / run.run_id
+
+
+def record_size(directory: Path) -> int:
+    """The size of the run directory's `events.jsonl` in bytes, 0 for one that
+    counts as missing."""
+    with _open_regular(directory / "events.jsonl") as handle:
+        return 0 if handle is None else os.fstat(handle.fileno()).st_size
+
+
+def _events_from(run: Run, offset: int) -> Iterator[tuple[int, dict]]:
+    """`(start, event)` of each complete line from `offset` that is one."""
+    with _open_regular(run_directory(run) / "events.jsonl") as handle:
+        if handle is None:
+            return
+        for begin, _end, _digest, content in _lines(handle, offset):
+            event = _event(content)
+            if event is not None:
+                yield begin, event
+
+
+def _ending_of(event: dict) -> str | None:
+    """The ending a `state` event with an ending's value says, or None."""
+    state = event.get("state")
+    return state if event["type"] == "state" and state in _RECORD_ENDINGS else None
+
+
+def record_ending(run: Run, offset: int, end: int | None = None) -> str | None:
+    """The first ending a line that starts in `[offset, end)` holds, or None:
+    with `end` None, up to the end of the record."""
+    for begin, event in _events_from(run, offset):
+        if end is not None and begin >= end:
+            break
+        ending = _ending_of(event)
+        if ending is not None:
+            return ending
+    return None
+
+
+def last_line_start(run: Run, type_: str) -> int | None:
+    """The offset of the last line whose event is of `type_`, or None."""
+    found = None
+    for begin, event in _events_from(run, 0):
+        if event["type"] == type_:
+            found = begin
+    return found
+
+
 # -- reading ------------------------------------------------------------------
 
 def _event_id(run: Run, source: bytes, data: bytes) -> str:
@@ -359,10 +412,10 @@ class _Endings:
         return latest >= 0 and (latest < self.covered or latest in self.seen)
 
 
-def _gone(directory: Path) -> bool:
+def run_gone(run: Run) -> bool:
     """Whether the run directory is certainly not there any more."""
     try:
-        return not stat.S_ISDIR(os.stat(directory).st_mode)
+        return not stat.S_ISDIR(os.stat(run_directory(run)).st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return True
     except OSError:
@@ -381,8 +434,8 @@ def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
     pass the same mapping at every look."""
     now = datetime.now(UTC) if now is None else now
     first_seen = {} if first_seen is None else first_seen
-    directory = Path(run.state_dir) / "runs" / run.run_id
-    if _gone(directory):
+    directory = run_directory(run)
+    if run_gone(run):
         return Reading([], position, False, deleted=True)
     with _open_regular(directory / "events.jsonl") as handle:
         size = 0 if handle is None else os.fstat(handle.fileno()).st_size
@@ -440,8 +493,8 @@ def _read(run: Run, handle: BinaryIO | None, size: int, first: str | None,
             skipped += new
             continue
         if event["type"] == "state":
-            state = event.get("state")
-            if state in _RECORD_ENDINGS:
+            state = _ending_of(event)
+            if state is not None:
                 index = endings.of_line(begin)
                 if index is not None:
                     add_ending(index, state, event.get("ts"))

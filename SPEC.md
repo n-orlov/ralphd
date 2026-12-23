@@ -446,7 +446,7 @@ callbacks keep their own per-user directory outside it (below).
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace
+│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset
 │   └── .lock
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
 │   ├── .control-token (0600)  # unconditional; the mutating-only gate's secret
@@ -532,6 +532,52 @@ launch.
   that was empty, or holds no complete line for the moment, is neither.
 - **Stated limit:** a change further up that leaves both remembered lines in place is not
   noticed, and after a cut before the latest launch's offset an ending can be missed.
+
+**Launches and endings** (`cli/callbacks_launches.py`). A launch is one job container of a
+run: `start` makes the first, each `resume` another. Every `start` and `resume`, with or
+without a callback, writes the size of `events.jsonl` just before its `docker run` to
+`host.json` as `recordOffset` (0 for a new run); the two commands do not print it.
+
+- **The run file** lists the launches in order, each with a random `id`, its `offset`, its
+  `container` id once known and `startedAt`. A container id is used only if it is 12 to 64
+  hexadecimal characters. A new launch is added in one write, which also ends the one
+  before it, and is taken back after a failed `docker run`: the launch and the ending that
+  write added go, an ending that was there before stays.
+- **An existing run** with no run file gets one with a single launch from `host.json`: the
+  container id, `startedAt` and `recordOffset`. Where `recordOffset` is missing, or is not
+  an integer between 0 and the record's size, the offset is the start of the record's last
+  `budget_seeded` line, or 0 if there is none.
+- **A launch has one ending, the first of these to be seen;** later ones are ignored, and
+  its event id is made from the launch's id. `status.json` is not consulted.
+  1. The first `state` event with an ending's value in what the launch covers.
+  2. A resume: when the launch is followed by another and the record holds no ending for
+     it, adding that launch writes `stopped` or `container_died` into the run file.
+  3. Docker, for the latest launch only, while the record holds no ending for it (table
+     below). The death is written into the run file, with its reason and the time, before
+     it is offered, so a restart, an unanswering docker or a later `stop` leaves it as it
+     is.
+- The reason is `stopped` when the run directory holds an `operator-termination.json` of an
+  operator (not one the job caused itself) that is newer than the launch's `startedAt`, else
+  `container_died`. An ending's time is its line's, or the time it was written into the run
+  file.
+
+| docker says about the container | result |
+|---|---|
+| nothing is asked, because `start` or `resume` holds the run's launch lock | nothing |
+| running | nothing |
+| unknown: no docker client, no answer within 10 s, daemon unreachable, query refused or malformed | nothing is decided, and it is asked again |
+| exited or absent, for the first time | noted; asked again after 60 s |
+| exited or absent again, at least 60 s later, and no byte was added to the record in between | the launch ended: `stopped` or `container_died` |
+| exited or absent, and the record grew or an answer in between was another one | it counts as the first time again |
+
+The question is the strict liveness reading of §10.4 (four states, unknown among them),
+asked with the docker settings and environment of a registration, about the container id,
+or about `ralphd-<run>` when the id is not known. The death is written only if the launch is
+still the latest, has no ending and no `start` or `resume` holds the launch lock.
+
+- **Stated limit:** a first registration that races a `resume`, or comes before the first
+  `budget_seeded` line of a container launched without `recordOffset`, can take the previous
+  launch's ending for the current one. Register after `resume` has returned.
 
 **Event ids** are `ev-` plus the first 24 hexadecimal characters of a SHA-256: for a line,
 over the run (state directory and id) and the line's bytes; for an ending, over the run and
@@ -707,6 +753,7 @@ out of scope (#319 item 2).
 | `src/ralphd/cli/patch.py` | Reading a reflect phase's `suggestions.diff` (§16): parse a unified diff, select a subset of its files up front (`select_patches`, §17 entry 2), plan it against a target tree (which paths it would touch, the new content, one structured rejection per hunk that does not fit — naming the file and the `@@` header), and write only under a separate `apply_plan()` call, all-or-nothing. No `git`/`patch` subprocess, no fuzzy matching, no renames: a diff this cannot apply is refused, never guessed at. Prints nothing and reads no run directory — `cli/main.py` owns the verb. |
 | `src/ralphd/cli/versions.py` | The one dotted-version helper (`parse_version`, `compare_versions`; a malformed version parses to `None` and compares as unknown). Pure and stdlib-only; `cli/ui_server.py` uses it for the run payload's `undeferAvailable` and the missing-undefer-route message (§11.3), and the `claude-code` and `codex` wrappers' version gates compare the CLI version to their minimum with `compare_versions` (each only extracts the dotted version from its CLI's output). |
 | `src/ralphd/cli/callbacks_reader.py` | Reading a run's record for callbacks (§3.3): the table of wake-ups, positions and launch endings, event ids and the checks on what is handed out. |
+| `src/ralphd/cli/callbacks_launches.py` | A run's launches and the one ending of each (§3.3): the launch list of a run file, adding a launch and taking it back, and the two looks at docker that find a dead container. |
 | `src/ralphd/cli/ui_server.py` | The hub server: `/api/runs` and `/api/runs/<id>[/logs,/prd,/steering,/documents,/artifacts,/fault,/cost,/iterations/<n>,/steer,/retry,/unpause,/tasks/<task>/undefer]` over the registry (`DELETE /api/runs/<id>` for a terminal run), proxying a run's live API with a short timeout and falling back to the run dir (`"live": false`) rather than 500-ing on the four views that have a live answer at all; renders log tails, cost breakdowns, fault explanations and iteration detail through the same modules `ralphctl` prints, server-side, so the browser only displays strings; serves the static bundle with `index.html` fallback. Task 013: `rendered_log_lines`'s tail request tries `render_index.bounded_tail` first, on both its live and dead-run surfaces alike (reading the run directory directly serves either identically) — `bounded_tail` walks backward across however many earlier iterations still carry a usable render index when the requested line count exceeds the latest iteration's own rendered output, so only when no usable index covers the request (no iteration yet, or an iteration the walk still needs has no usable index) does the older, growth-based outer fetch (`_fetch_live_tail`/`_fetch_dead_tail`) run at all. Task 014: when that render index is unusable (genuinely absent, truncated, or version/size-mismatched) so this outer fetch is the one answering, it no longer accepts a fetch merely because it already rendered enough lines — if the raw text's own `collapseSeed` still discloses an `unresolved` flag (`log_merge`'s own guess, never a measurement), the loop keeps doubling its bound and re-fetching, paying whatever scan the transcript demands, until either the flag resolves or there is provably no more of this iteration left to read (`content_lines < bound`). A guessed flag is never rendered as if it were certain, and an already-streamed suffix is never replayed in its place. The byte bound is a property of the indexed read only: a cold read with no usable index is a correctness scan with no byte bound, and can read the whole latest-iteration transcript. Task 015 (v0.26 requirement C.4, #271/#272): the absent-index cost above is paid at most once per iteration -- originally scoped to the LATEST iteration alone. `_ABSENT_INDEX_CACHE` (module-level, `{run_id: {iteration number: ((inode, size, mtime_ns, ctime_ns), index)}}`, the same per-run-id shape/LRU discipline `_bound_run_cache` already applies to `_LOG_TAIL_CACHE`/`_ITERATION_ROW_CACHE`/etc., capped and dropped by `_drop_run_detail_caches` on `delete_run`) is a HUB-owned cache, never written into any run dir the hub only reads: it holds, per run id, one entry PER ITERATION NUMBER, so a tail spanning several unindexed/unusably-indexed cold iterations caches each of their scans independently rather than sharing one slot the newest iteration's own scan would otherwise evict. Task cure-01-02-2 (v0.26 requirement C.4, D.1; DoD 3) re-keys each entry's own identity witness from a size-only pair to the full `(inode, size, mtime_ns)` triple `render_index` itself already uses -- a size-only key let two DIFFERENT runs' same-numbered iterations collide whenever their transcripts happened to share a byte count, a correctness gap size alone could not close; the finer witness also means a live iteration's in-place, same-size rewrite (whose mtime moves even though neither its inode nor its size do) is caught exactly as `render_index`'s own witness already catches it. Task cure-01-03-2 (v0.26 requirement C.1/C.3, D.1; DoD 3) extends that triple to a quadruple by adding `ctime_ns`: an ordinary, timestamp-preserving rewrite that restores the transcript's original mtime via `os.utime` afterwards leaves the triple unchanged, but always moves ctime (a normal write cannot restore it the way it can mtime), so both the cache's own lookup and `render_index.bounded_tail(..., index=)`'s witness check on an already-cached index now catch it too. `_absent_index_cache_get`/`_absent_index_cache_put` are the read/write sides (`compute_render_index`, never `write_index`, so the run dir is never touched); `_absent_index_cache_lookup_or_rebuild_refused(run_root, run_id)` builds `bounded_tail`'s new `on_missing=` callback (`render_index.py`, above) for `rendered_log_lines`'s FIRST, always-attempted pass: a hit in the per-iteration cache is reused outright, an iteration with an on-disk `render_index.json` that exists but was refused is rebuilt from the transcript's current bytes right here and cached (folding in task cure-01-01-4's own single-iteration `_refused_index_rebuild`, now retired), and an iteration with neither -- but this SAME run already has at least one OTHER iteration number cached and still valid for its current on-disk identity -- is rebuilt eagerly too (task cure-01-02-3, v0.26 requirement C.4, D.1; DoD 3, review-135): declining here would make `bounded_tail` abandon the WHOLE walk and fall through to the growth-based fetch below, which reads every iteration the tail needs straight off disk with no cache of its own, rescanning that OTHER, genuinely unchanged iteration's full bytes purely because THIS one changed -- exactly the falsifying case a review caught (a two-cold-iteration tail, only the newer one appended to or rewritten, still re-read the older, unchanged one's ~11.8M bytes). An iteration with neither an on-disk index nor ANY other iteration of this run cached and valid declines (`None`) exactly as an absent index always has, falling through to the growth-based fetch below -- so a lone or still-growing absent-index iteration with nothing else of its run cached yet never pays a from-scratch rebuild on every single poll merely because its own size changed again; only a run that already has another settled iteration's cache worth protecting pays the eager rebuild instead. Deliberately never keyed off the mere PRESENCE of a same-numbered cache entry regardless of whether it still matches, since this cache is shared, by run id and iteration number alone, across every run this hub process ever serves, and a bare stale entry left behind by an unrelated earlier run reusing the same id and number would otherwise force a needless eager rebuild -- the OTHER-iteration check above always re-validates through `_absent_index_cache_get`'s own identity check against THIS run's iterations, never a bare presence test. Once that first attempt fails and the older growth-based fetch (`_fetch_live_tail`/`_fetch_dead_tail`) has resolved the tail some other way, `_absent_index_cache_fill(run_root, run_id, n, force=grew)` walks `bounded_tail`'s backward walk a second time with an `on_missing` that builds and caches (`_absent_index_cache_put`) every iteration still found missing or unusable -- not merely the latest one (task 015's own original scope) -- so a LATER repeated tail spanning the SAME cold iterations is served entirely by the first, lookup-only pass, never rescanning any of them again. `force` (task cure-01-04, v0.26 requirement C.4, DoD 3; unchanged by this task) is the caller's own report of whether ITS scan actually needed the growth-based fetch's own FULL-ask bound to resolve (both fetch functions' own third return value); an iteration is skipped (a silent no-op, no cache write) only when `force` is false AND that iteration's own legacy `collapse_index.json` is present and valid -- PRD P's own cheap, collapse-index-bounded fixtures resolve within a couple of growth rounds without ever reading their iteration's own transcript in full, so building a whole extra render index for one here would be a NEW cost this task must not add. Any transcript growth, in-place rewrite or replacement at all changes an iteration's own identity and the next request against it scans (and recaches) again, so staleness only ever costs a repeat of that ONE iteration's own scan, never a wrong render and never every other iteration's own already-cached coverage. |
 | `src/ralphd/cli/llm_profiles.py` | Named-profile loading and host-side resolution: `${env:}`/`${file:}`/`${cmd:}` references evaluated exactly once, before the container starts, into `env`/`mounts`/`pi`. The `host` and `none` built-ins never reach this module. `MASK` is what `llm show` prints instead of a value. |
 | `src/ralphd/cli/web/index.html` | The hub shell — one page, no framework, no build step. |
@@ -3739,7 +3786,7 @@ strictly append-only.
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-├── host.json                # host-side container/registry metadata
+├── host.json                # host-side container/registry metadata; `recordOffset` is the size of `events.jsonl` just before the latest `docker run`
 ├── .tasks-last-good.json    # last `tasks.json` that parsed; written only on a failed read (§5.3)
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
 │                           #   task 004 moved it to <config>/<run-id>/record/tasks.json,
@@ -7310,7 +7357,8 @@ containers, follows them, steers them, and reads their run dirs. It lives in
 `image.py` for the job-image hash, `patch.py` for reading a reflect phase's
 proposed diff, `versions.py` for the one dotted-version comparison,
 `callbacks_store.py` for the callbacks directory (§3.3),
-`callbacks_reader.py` for what of a run's record wakes a callback, and
+`callbacks_reader.py` for what of a run's record wakes a callback,
+`callbacks_launches.py` for a run's launches and their endings, and
 `llm_profiles.py` for the profiles — on
 the standard library alone
 (`argparse`, `urllib.request`, `json`, `subprocess`, plus `yaml` for the
