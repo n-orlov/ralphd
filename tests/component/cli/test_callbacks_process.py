@@ -257,6 +257,18 @@ def test_a_killed_process_is_replaced_by_the_next_command(desk):
     assert len(desk.started) == 2
 
 
+def open_descriptors(proc: Path) -> dict[int, str]:
+    """What the running process has open. One that it closes while they are read
+    is not open: what it was given at its start stays."""
+    found = {}
+    for path in (proc / "fd").iterdir():
+        try:
+            found[int(path.name)] = os.readlink(path)
+        except FileNotFoundError:
+            continue
+    return found
+
+
 def test_the_process_is_detached_with_only_the_variables_of_a_call(
         desk, tmp_path, monkeypatch):
     desk.register(desk.command())
@@ -278,7 +290,7 @@ def test_the_process_is_detached_with_only_the_variables_of_a_call(
         variables = dict(
             entry.split("=", 1) for entry in
             (proc / "environ").read_bytes().decode().split("\0") if entry)
-        descriptors = {int(d.name): os.readlink(d) for d in (proc / "fd").iterdir()}
+        descriptors = open_descriptors(proc)
         inherited = os.readlink(f"/proc/self/fd/{writing}")
 
         assert os.getsid(desk.started[0].pid) == desk.started[0].pid
