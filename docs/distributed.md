@@ -507,7 +507,7 @@ event per epoch, each command it applied with its id, and its start, lock, exit 
 
 The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:
 each start request, grant, command admission, spawn, send, retransmission, delivery, disposition, link
-acceptance, evidence-log write, launcher state write, run-lock take and release, and each process start
+acceptance and end, evidence-log write, launcher state write, run-lock take and release, and each process start
 and death, every one with the stop, the holds and the abort bindings committed as it was written. The
 package never imports it and never reads it.
 `ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
@@ -537,10 +537,14 @@ alone, never a worker's buffer or memory:
   no issued assignment or command binding changes.
 - **J5, exact causes.** Each delivery to the controller commits every cause it requires and no cause it
   does not permit, and none committed is lost. The prediction repeats the protocol's rules apart from the
-  controller's code; a numbered frame is judged when its link reaches its number. `launch_ambiguous` and
-  `execution_mismatch` are permitted after a launcher or engine death, and the missing record of a
-  running assignment and the hold of a position given above the engine's events are owed by the drain's
-  end. No `cancelled` or `refused` is written while the run lock
+  controller's code, but for the frame and manifest schemas, which are the protocol's own; a numbered
+  frame is judged when its link reaches its number. What the controller reads nothing of requires and
+  permits nothing: a message the codec or its schema refuses, a frame of a link that is not its node's
+  now, a repeated number, a `hello` refused or dropped at admission. `launch_ambiguous` and
+  `execution_mismatch` of a run an admitted manifest lists are permitted once its node's launcher or the
+  listed engine has died, and the missing record of a running assignment and the hold of a position
+  given above the engine's events are owed by the drain's end. The refusal matrix's tests have J5 judge
+  every delivery they make to the controller. No `cancelled` or `refused` is written while the run lock
   has another holder, no resumed grant is given while another than its own engine holds it, and no
   accepted link's attempt is at or below an earlier accepted or failed one.
 - **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its

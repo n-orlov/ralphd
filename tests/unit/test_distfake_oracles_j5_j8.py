@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from ralphd.dist.protocol import codec
+from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.causes import Causes
 from ralphd.testing.distfake.manifests import hello
 from ralphd.testing.distfake.observer import Catalogue, Durable
@@ -92,10 +93,109 @@ def test_oracle_refuses_extra_cause(extra: str) -> None:
     one_violation(judge(held(*BOTH_CAUSES, extra)), f"{extra} of run run-1", "no delivery permits it")
 
 
-def test_j5_permits_crash_ambiguity_only_after_a_launcher_or_engine_died() -> None:
-    died = record("process_death", LAUNCHER)
-    assert judge(held(*BOTH_CAUSES, "launch_ambiguous"), tap=(died, DELIVERED)) == []
-    one_violation(judge(held(*BOTH_CAUSES, "history_conflict"), tap=(died, DELIVERED)), "history_conflict")
+def a_hello(entries: list[dict[str, Any]], **header: Any) -> dict[str, Any]:
+    """node-a's delivered hello, with no evidence but what `header` gives."""
+    frame = codec.decode(hello(entries, **{"catalogue": "cat-1", "generation": 5, "attempt": 2, **header}))
+    return record("delivery", CONTROLLER, type="hello", frame=frame)
+
+
+HEALTHY = manifests.assignment_entry(
+    1, installation="inst-a", catalogue="cat-1", generation=2, sha256="digest", job="job-1"
+)
+AMBIGUOUS = {**HEALTHY, "launcher": manifests.launcher("ambiguous")}
+
+
+@pytest.mark.parametrize("dead", [LAUNCHER, "engine:a-1"])
+@pytest.mark.parametrize("cause", ["launch_ambiguous", "execution_mismatch"])
+def test_j5_permits_crash_ambiguity_only_of_a_manifest_after_a_launcher_or_engine_died(dead: str, cause: str) -> None:
+    died = record("process_death", dead)
+
+    def judged(*tap: dict[str, Any], also: str = cause) -> list[str]:
+        return Causes(CATALOGUE).observe(held(also, catalogue=CATALOGUE), tap)
+
+    assert judged(died, a_hello([HEALTHY])) == []
+    one_violation(judged(a_hello([HEALTHY])), cause, "no delivery permits it")
+    one_violation(judged(record("process_death", "launcher:node-b"), a_hello([HEALTHY])), cause)
+    one_violation(judged(died, a_hello([HEALTHY]), also="history_conflict"), "history_conflict")
+    # a frame carries no launcher or lock reading that could show it
+    one_violation(judge(held(*BOTH_CAUSES, cause), tap=(died, DELIVERED)), cause, "no delivery permits it")
+
+
+# deliveries D.3 lets nothing be read of, each after the launcher's death: what they would prove, read
+UNREAD = {
+    "a_hello_of_an_old_attempt": (a_hello([AMBIGUOUS]), {"attempts": {"inst-a": 2}}),
+    "a_hello_with_an_unknown_field": (a_hello([AMBIGUOUS], unknown=1), {}),
+    "a_hello_whose_entry_the_schema_refuses": (a_hello([{**AMBIGUOUS, "unknown": 1}]), {}),
+    "a_hello_with_a_bad_digest": (a_hello([AMBIGUOUS], digest="0"), {}),
+    "a_hello_of_a_failed_scan": (a_hello([AMBIGUOUS], scan="failed"), {}),
+    "another_identitys_hello": (a_hello([AMBIGUOUS], identity="inst-z"), {}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNREAD))
+def test_j5_neither_requires_nor_permits_a_cause_of_a_hello_that_is_not_admitted(case: str) -> None:
+    delivery, catalogue = UNREAD[case]
+    before = replace(CATALOGUE, **catalogue)
+    tap = (record("process_death", LAUNCHER), delivery)
+    assert Causes(before).observe(Durable(before), tap) == []
+    for cause in ("launch_ambiguous", "execution_mismatch"):
+        one_violation(Causes(before).observe(held(cause, catalogue=before), tap), cause, "no delivery permits it")
+
+
+def events_frame(**changes: Any) -> dict[str, Any]:
+    """An `events` frame that proves a stop cause (an epoch never issued) when it is read at all."""
+    return {
+        "type": "events", "link": 1, "attempt": 1, "number": 1, "run": "run-1", "epoch": 2, "assignment": "a-1",
+        "events": [{"seq": 1, "content": 1}], **changes,
+    }
+
+
+# P.3's classes before `stop_evidence`, and the numbered repeat P.11 takes no second time
+UNREAD_FRAMES = {
+    "no_frame_at_all": {},
+    "an_unknown_field": events_frame(unknown=1),
+    "a_missing_field": {name: value for name, value in events_frame().items() if name != "events"},
+    "a_number_of_another_type": events_frame(epoch=True),
+    "no_link_id": events_frame(link="1"),
+    "a_link_id_that_only_compares_equal": events_frame(link=True),
+    "a_superseded_link": events_frame(link=7),
+    "a_superseded_attempt": events_frame(attempt=9),
+    "a_type_a_worker_does_not_send": {"type": "event_ack", "link": 1, "attempt": 1, "run": "run-1", "epoch": 2,
+                                      "position": 1, "generation": 1},
+    "a_report_of_no_known_kind": {"type": "evidence", "link": 1, "attempt": 1, "number": 1, "id": 1, "kind": "other",
+                                  "body": {"run": "run-1", "epoch": 2, "assignment": "a-1", "case": "x"}},
+    "a_report_whose_body_the_schema_refuses": {
+        "type": "evidence", "link": 1, "attempt": 1, "number": 1, "id": 1, "kind": "history_unavailable",
+        "body": {"run": "run-1", "epoch": 2, "assignment": "a-1", "case": "x", "unknown": 1},
+    },
+}
+
+
+@pytest.mark.parametrize("stopped", [(), ("gen_ahead",)], ids=["running", "stopped"])
+@pytest.mark.parametrize("case", sorted(UNREAD_FRAMES))
+def test_j5_reads_no_evidence_in_a_frame_of_an_earlier_class(case: str, stopped: tuple[str, ...]) -> None:
+    before = replace(CATALOGUE, stop=stopped)
+    delivered = record("delivery", CONTROLLER, frame=UNREAD_FRAMES[case])
+    assert Causes(before, (LINK,)).observe(Durable(before), (LINK, delivered)) == []
+    wrongly = replace(before, stop=(*stopped, "unknown_assignment"))
+    one_violation(Causes(before, (LINK,)).observe(Durable(wrongly), (LINK, delivered)), "unknown_assignment")
+    # the frame alone made the difference
+    read = record("delivery", CONTROLLER, frame=events_frame())
+    one_violation(Causes(before, (LINK,)).observe(Durable(before), (LINK, read)), "unknown_assignment", "required")
+    # under the stop its contradiction of the known assignment is recorded beside the stop cause
+    both = replace(wrongly, holds={"run-1": ("execution_mismatch",)} if stopped else {})
+    assert Causes(before, (LINK,)).observe(Durable(both), (LINK, read)) == []
+
+
+def test_j5_reads_nothing_of_a_repeat_or_of_a_link_that_ended() -> None:
+    clean = record("delivery", CONTROLLER, frame=events_frame(epoch=1))
+    after = replace(CATALOGUE, events={("run-1", 1): ((1, "1"),)}, cursors={("run-1", 1): 1})
+    ended = record("link_end", CONTROLLER, node="node-a", link=1, attempt=1)
+    unequal = record("delivery", CONTROLLER, frame=events_frame())
+    for tap in ((LINK, clean, unequal), (LINK, ended, unequal)):
+        assert Causes(CATALOGUE, (LINK,)).observe(Durable(after), tap) == []
+    second = record("delivery", CONTROLLER, frame=events_frame(number=2))
+    one_violation(Causes(CATALOGUE, (LINK,)).observe(Durable(after), (LINK, clean, second)), "unknown_assignment")
 
 
 def test_j5_refuses_a_lost_cause() -> None:
@@ -105,8 +205,7 @@ def test_j5_refuses_a_lost_cause() -> None:
 
 def hello_of_an_empty_scan(*, generation: int) -> dict[str, Any]:
     """node-a's delivered hello that lists nothing."""
-    frame = codec.decode(hello([], attempt=2, generation=generation, catalogue="cat-1"))
-    return record("delivery", CONTROLLER, type="hello", frame=frame)
+    return a_hello([], generation=generation)
 
 
 def test_j5_refuses_a_hold_beside_the_stop_a_hello_commits() -> None:
@@ -168,10 +267,20 @@ def test_j5_owes_the_hold_of_a_position_above_the_engines_events(sent_as: str) -
     """Due at the drain's end, reported or not; a worker that died before logging it lost it."""
     event = {"record": "event", "assignment": "a-1", "epoch": 1, "at": 0.0, "seq": 1, "content": 1}
 
-    def given(position: int) -> dict[str, Any]:
+    WELCOME = {
+        "type": "welcome", "link": 1, "attempt": 1, "version": 1, "catalogue": "cat-1", "generation": 5,
+        "positions": [],
+    }
+
+    def handed(frame: dict[str, Any]) -> dict[str, Any]:
+        return record("delivery", WORKER, type=frame["type"], frame=frame)
+
+    def given(position: int, **changes: Any) -> tuple[dict[str, Any], ...]:
         one = {"run": "run-1", "epoch": 1, "position": position}
-        frame = {"type": sent_as, **one} if sent_as == "event_ack" else {"type": sent_as, "positions": [one]}
-        return record("delivery", WORKER, type=sent_as, frame=frame)
+        if sent_as == "welcome":
+            return (handed({**WELCOME, "positions": [one], **changes}),)
+        ack = {"type": "event_ack", "link": 1, "attempt": 1, **one, "generation": 5, **changes}
+        return (handed(WELCOME), handed(ack))
 
     def owed(*tap: dict[str, Any]) -> list[str]:
         ran = Durable(CATALOGUE, engines={("/root-a", "run-1"): (event,)}, installations={"/root-a": "inst-a"})
@@ -179,11 +288,16 @@ def test_j5_owes_the_hold_of_a_position_above_the_engines_events(sent_as: str) -
         assert causes.observe(ran, tap) == []
         return causes.drain_end(ran)
 
-    assert owed(given(1)) == []
-    one_violation(owed(given(2)), "history_conflict", "drain's end")
-    assert owed(given(2), record("process_death", WORKER)) == []
+    assert owed(*given(1)) == []
+    one_violation(owed(*given(2)), "history_conflict", "drain's end")
+    assert owed(*given(2), record("process_death", WORKER)) == []
     logged = record("evidence_write", WORKER, kind="ack_refusal")
-    one_violation(owed(given(2), logged, record("process_death", WORKER)), "history_conflict")
+    one_violation(owed(*given(2), logged, record("process_death", WORKER)), "history_conflict")
+    # nothing is read of another link's frame, nor of one the codec refuses
+    dialled = record("send", WORKER, type="hello", frame={"type": "hello", "attempt": 1})
+    one_violation(owed(dialled, *given(2)), "history_conflict")
+    assert owed(dialled, *given(2, attempt=2)) == [] and owed(*given(2, unknown=1)) == []
+    assert owed(*given(1), *given(2, link=7)[-1:]) == []
 
 
 # ---- J6 ------------------------------------------------------------------------------------------------

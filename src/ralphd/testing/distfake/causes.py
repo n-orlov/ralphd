@@ -7,9 +7,15 @@ committed set, what was committed before must be kept, and nothing else may be a
 frame is judged when its link reaches its number. What a stop delivers with holds is the stop alone
 (a manifest), and a frame under a standing stop records both.
 
-Permitted and not required: `launch_ambiguous` and `execution_mismatch` of a run whose launcher or
-engine died (P.15), and `holder_record_missing` of a running assignment a manifest lacks, which is due
-at the drain's end (`Causes.drain_end`). So is the hold of a position a worker was given above what
+A delivery nothing is read of requires and permits nothing: a message that is not text or that the
+codec or its schema refuses (whatever stop or hold its fields would prove), a frame of a link that is
+not its node's now, a number its link has applied, and a `hello` P.7 step 1 refuses or drops. The
+schemas are the protocol's own (`frames.decode_frame`, `manifest.decode_manifest`).
+
+Permitted and not required: `launch_ambiguous` and `execution_mismatch` of a run an admitted manifest
+lists, its node's launcher or the listed engine having died (P.15; no other frame carries a reading
+that could show either), and `holder_record_missing` of a running assignment a manifest lacks, which is
+due at the drain's end (`Causes.drain_end`). So is the hold of a position a worker was given above what
 its engine produced, whether or not the worker ever reports its refusal; a worker that died before
 logging the refusal lost it, and owes nothing.
 
@@ -22,11 +28,11 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, frames, manifest
 from ralphd.testing.distfake.observer import Catalogue, Durable
 
 Records = Sequence[Mapping[str, Any]]
@@ -39,7 +45,11 @@ STOP_KINDS = ("gen_ahead", "unknown_assignment", "watermark_ahead", "unknown_bin
 NEVER_STARTED = {"cancelled": "aborted", "refused": "failed"}  # launcher state -> the outcome it gives
 EXITED = ("child", "record")
 OUTCOMES = ("succeeded", "failed", "aborted")
-NUMBERED = ("accepted", "live", "events", "finished", "result", "evidence")
+REPORTS: Mapping[str, Callable[[Any], Any]] = {  # what an `evidence` frame can report -> its body's schema
+    "history_unavailable": manifest.decode_history,
+    "stale_epoch_live": manifest.decode_predecessor,
+    "ack_refusal": manifest.decode_ack_refusal,
+}
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,26 @@ def _canonical(value: Any) -> bytes:
 
 def _same(one: Any, other: Any) -> bool:
     return _canonical(one) == _canonical(other)
+
+
+def _reads(frame: Mapping[str, Any], sender: str = frames.WORKER) -> bool:
+    """Whether the codec and the schema take a frame of `sender`, a `hello` with its manifest."""
+    try:
+        read = frames.decode_frame(_canonical(frame), sender=sender)
+        if read.type == "hello":
+            manifest.decode_manifest(read.fields)
+    except (codec.CodecError, frames.FrameRefusal):
+        return False
+    return True
+
+
+def _reports(frame: Mapping[str, Any]) -> bool:
+    """Whether an `evidence` frame carries a report that reads: any other ends its link, unjudged."""
+    try:
+        REPORTS[frame["kind"]](frame["body"])
+    except (KeyError, codec.CodecError):
+        return False
+    return True
 
 
 # ---- what the catalogue says ------------------------------------------------------------------------
@@ -244,20 +274,21 @@ def _header_stops(catalogue: Catalogue, hello: Mapping[str, Any]) -> set[Cause]:
     return found
 
 
+def _issued_as(catalogue: Catalogue, entry: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether an entry names its assignment as the catalogue issued it."""
+    mine = {**row, "assignment": entry["assignment"], "generation": catalogue.issued[entry["assignment"]]}
+    names = ("assignment", "run", "job", "epoch", "node", "installation", "catalogue", "generation", "sha256")
+    return all(_same(entry[name], mine[name]) for name in names)
+
+
 def _entry_stops(catalogue: Catalogue, hello: Mapping[str, Any]) -> set[Cause]:
     found: set[Cause] = set()
     ours = hello["catalogue"] == catalogue.catalogue_id
     for entry in hello["entries"]:
         if entry["entry"] == "assignment" and entry["catalogue"] == catalogue.catalogue_id:
             row = catalogue.assignments.get(entry["assignment"])
-            if row is None:
-                found.add((None, "unknown_assignment"))
-                continue
-            mine = {**row, "assignment": entry["assignment"], "generation": catalogue.issued[entry["assignment"]]}
-            names = ("assignment", "run", "job", "epoch", "node", "installation", "catalogue", "generation", "sha256")
-            completion = entry["completion"]
-            if not all(_same(entry[name], mine[name]) for name in names) or (
-                completion is not None and completion["epoch"] > _highest(catalogue, entry["run"])
+            if row is None or not _issued_as(catalogue, entry, row) or (
+                entry["completion"] is not None and entry["completion"]["epoch"] > _highest(catalogue, entry["run"])
             ):
                 found.add((None, "unknown_assignment"))
         elif entry["entry"] == "orphan_command" and ours and entry["assignment"] not in catalogue.assignments:
@@ -474,9 +505,21 @@ def _manifest_holds(catalogue: Catalogue, hello: Mapping[str, Any]) -> tuple[set
     return found, due
 
 
-def predict_hello(catalogue: Catalogue, hello: Mapping[str, Any]) -> Prediction:
-    """What a delivered `hello`, decoded, requires and permits of the committed set."""
-    if not hello_passes(catalogue, hello) or not hello_verified(hello):
+def _crash_ambiguity(hello: Mapping[str, Any], died: Collection[str]) -> set[Cause]:
+    """What a crash alone may have made an admitted manifest's entries show (P.15)."""
+    launcher = f"launcher:{hello['name']}" in died
+    return {
+        (entry["run"], cause)
+        for entry in hello["entries"]
+        if launcher or f"engine:{entry.get('assignment')}" in died
+        for cause in AMBIGUITY
+    }
+
+
+def predict_hello(catalogue: Catalogue, hello: Mapping[str, Any], died: Collection[str] = ()) -> Prediction:
+    """What a delivered `hello`, decoded, requires and permits of the committed set. One the schema
+    refuses is no hello at all. `died` is every launcher and engine actor that ever died."""
+    if not _reads(hello) or not hello_passes(catalogue, hello) or not hello_verified(hello):
         return Prediction()
     stops = _header_stops(catalogue, hello)
     failed = hello["scan"] != "ok"
@@ -488,7 +531,8 @@ def predict_hello(catalogue: Catalogue, hello: Mapping[str, Any]) -> Prediction:
         return Prediction()
     holds, due = _manifest_holds(catalogue, hello)
     due -= holds
-    return Prediction(must=frozenset(holds), also=frozenset(due), due=frozenset(due))
+    also = (due | _crash_ambiguity(hello, died)) - holds
+    return Prediction(must=frozenset(holds), also=frozenset(also), due=frozenset(due))
 
 
 # ---- a frame (P.3 to P.12) ----------------------------------------------------------------------------
@@ -498,8 +542,7 @@ def _frame_stops(catalogue: Catalogue, frame: Mapping[str, Any]) -> set[Cause]:
     found: set[Cause] = set()
     kind = frame["type"]
     body = frame["body"] if kind == "evidence" else None
-    reported = isinstance(body, Mapping) and frame["kind"] in ("history_unavailable", "stale_epoch_live", "ack_refusal")
-    named = body if reported else frame.get("tuple", frame)
+    named = frame.get("tuple", frame) if body is None else body
     if "epoch" in named:
         run = named["run"] if "run" in named else frame["run"]
         epoch, assignment = named["epoch"], named.get("assignment")
@@ -569,7 +612,10 @@ def _frame_holds(catalogue: Catalogue, installation: str, frame: Mapping[str, An
 
 
 def predict_frame(catalogue: Catalogue, installation: str, frame: Mapping[str, Any]) -> Prediction:
-    """What a delivered worker frame other than a `hello`, of a current link, requires."""
+    """What a delivered worker frame other than a `hello`, of a current link, requires. One the codec or
+    the schema refuses proves nothing, whatever its fields say (P.3)."""
+    if not _reads(frame) or (frame["type"] == "evidence" and not _reports(frame)):
+        return Prediction()
     stops = _frame_stops(catalogue, frame)
     if catalogue.stop:  # judged for evidence only: both are recorded
         return Prediction(must=frozenset(stops | _frame_holds(catalogue, installation, frame)))
@@ -652,6 +698,8 @@ class Causes:
         self.beaten: dict[str, int] = {}  # node -> the highest attempt accepted or failed
         self.died: set[str] = set()  # every launcher and engine actor that ever died
         self.owed: set[Cause] = set()  # due at the drain's end
+        # worker -> the attempt of its last hello and the link its welcome gave it, each once known
+        self.dialled: dict[str, tuple[int | None, int | None]] = {}
         self.unlogged: dict[str, set[Cause]] = {}  # worker -> owed by refusals it has not logged
         for record in tap:
             self._note(record, [])
@@ -669,6 +717,7 @@ class Causes:
             if actor == CONTROLLER:
                 self.links.clear()
             self.died.add(actor)
+            self.dialled.pop(actor, None)
             self.owed -= self.unlogged.pop(actor, set())
         elif event == "evidence_write" and record.get("kind") == "ack_refusal":
             self.unlogged.pop(actor, None)
@@ -678,6 +727,10 @@ class Causes:
                 found.append(f"J5: a hello of {node} was accepted at attempt {attempt}, not above {self.beaten[node]}")
             self.beaten[node] = max(attempt, self.beaten.get(node, 0))
             self.links[node] = _Link(record["link"], attempt)
+        elif event == "link_end":
+            link = self.links.get(record["node"])
+            if link is not None and link.link == record["link"]:
+                del self.links[record["node"]]
         elif event == "launcher_disposition" and record.get("verb") == "write" and record["state"] in NEVER_STARTED:
             run_dir = os.path.normpath(record["run_dir"])
             others = sorted(who for where, who in self.held if where == run_dir and who != actor)
@@ -688,14 +741,32 @@ class Causes:
                 )
         elif event == "grant" and durable is not None:
             self._grant(record, durable, found)
-        elif event == "delivery" and actor != CONTROLLER and durable is not None:
-            self._position(record, durable)
+        elif event == "send" and record.get("type") == "hello":
+            self.dialled[actor] = (record["frame"]["attempt"], None)
+        elif event == "delivery" and actor != CONTROLLER:
+            given = self._given(actor, record["frame"])
+            if durable is not None:
+                self._positions(actor, given, durable)
 
-    def _position(self, record: Mapping[str, Any], durable: Durable) -> None:
-        """A position handed to a worker, by an `event_ack` or a `welcome`, above what the engine of
-        that epoch produced: its refusal holds the run (P.10)."""
-        frame, actor = record["frame"], record["actor"]
-        given = [frame] if frame.get("type") == "event_ack" else frame.get("positions", [])
+    def _given(self, actor: str, frame: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
+        """The positions a worker reads in a frame handed to it: those of the one `welcome` of its last
+        dial and of that link's `event_ack` frames. It drops another link's, and ends its link on one the
+        codec refuses, on a second welcome and on an ack before the first."""
+        if frame.get("type") not in ("welcome", "event_ack") or not _reads(frame, frames.CONTROLLER):
+            return []
+        attempt, link = self.dialled.get(actor, (None, None))
+        if attempt not in (None, frame["attempt"]):
+            return []
+        if frame["type"] == "event_ack":
+            return [frame] if link == frame["link"] else []
+        if link is not None:
+            return []
+        self.dialled[actor] = (frame["attempt"], frame["link"])
+        return frame["positions"]
+
+    def _positions(self, actor: str, given: Sequence[Mapping[str, Any]], durable: Durable) -> None:
+        """Positions given to a worker, each above what the engine of its epoch produced a refusal that
+        holds the run (P.10)."""
         installation = durable.catalogue.nodes.get(actor.partition(":")[2])
         for one in given:
             row = next((
@@ -740,22 +811,21 @@ class Causes:
         state = self.before
         must: set[Cause] = set()
         also: set[Cause] = set()
-        concerned: set[str] = set()
         for record in tap[self.read:]:
             self._note(record, found, durable)
             if record["event"] != "delivery" or record["actor"] != CONTROLLER:
                 continue
             frame = record["frame"]
             if frame.get("type") == "hello":
-                prediction = predict_hello(state, frame)
-                concerned |= {e["run"] for e in frame["entries"]}
-                if hello_passes(state, frame):
-                    node = frame["name"]
-                    self.links.pop(node, None)  # superseded, whether or not a link follows
-                    self.beaten.setdefault(node, 0)
-                    if frame["scan"] != "ok" or not hello_verified(frame):
-                        self.beaten[node] = max(self.beaten[node], frame["attempt"])
-                    state = replace(state, attempts={**state.attempts, frame["identity"]: frame["attempt"]})
+                if not _reads(frame) or not hello_passes(state, frame):
+                    continue  # refused or dropped: nothing changes, the live link kept
+                prediction = predict_hello(state, frame, self.died)
+                node = frame["name"]
+                self.links.pop(node, None)  # superseded, whether or not a link follows
+                self.beaten.setdefault(node, 0)
+                if frame["scan"] != "ok" or not hello_verified(frame):
+                    self.beaten[node] = max(self.beaten[node], frame["attempt"])
+                state = replace(state, attempts={**state.attempts, frame["identity"]: frame["attempt"]})
                 must |= prediction.must
                 also |= prediction.also
                 self.owed |= prediction.due
@@ -767,34 +837,28 @@ class Causes:
                 installation = state.nodes[node]
                 prediction = predict_frame(state, installation, one)
                 must |= prediction.must
-                runs = {run for run, _ in prediction.must if run is not None}
-                concerned |= runs | ({one["run"]} if "run" in one else set())
                 state = _applied(state, one, prediction.must)
 
         after = durable.catalogue
         was, now = _causes(self.before), _causes(after)
         found += [f"J5: {_named(one)} is gone" for one in sorted(was - now, key=str)]
         found += [f"J5: {_named(one)} was required and is not committed" for one in sorted(must - now, key=str)]
-        permitted = {
-            (row["run"], cause)
-            for assignment, row in after.assignments.items()
-            if f"engine:{assignment}" in self.died or f"launcher:{row['node']}" in self.died
-            for cause in AMBIGUITY
-            if row["run"] in concerned
-        }
         found += [
             f"J5: {_named(one)} was committed and no delivery permits it"
-            for one in sorted(now - was - must - also - permitted, key=str)
+            for one in sorted(now - was - must - also, key=str)
         ]
         self.owed -= now
         self.before, self.read = after, len(tap)
         return found
 
     def _applied_now(self, frame: Mapping[str, Any]) -> Iterable[tuple[str, Mapping[str, Any]]]:
-        """The frames the controller judges on this delivery, in order, each with its node: none of a
-        superseded link, and of a numbered one all its link has now reached."""
+        """The frames the controller judges on this delivery, in order, each with its node. None of a
+        link that is not its node's now, and none of what the codec refuses, which takes no place in its
+        link's order. Of a numbered one, all its link has now reached: a repeat brings nothing."""
+        if not _reads(frame):
+            return
         for node, link in self.links.items():
-            if (link.link, link.attempt) != (frame.get("link"), frame.get("attempt")):
+            if (link.link, link.attempt) != (frame["link"], frame["attempt"]):
                 continue
             number = frame.get("number")
             if number is None:
@@ -802,9 +866,12 @@ class Causes:
                 return
             if number > link.applied:
                 link.kept.setdefault(number, frame)
-            while link.applied + 1 in link.kept:
+            while (ready := link.kept.get(link.applied + 1)) is not None:
+                if ready["type"] == "evidence" and not _reports(ready):
+                    return  # it ends the link: nothing behind it is reached
+                del link.kept[link.applied + 1]
                 link.applied += 1
-                yield node, link.kept.pop(link.applied)
+                yield node, ready
             return
 
     def drain_end(self, durable: Durable) -> list[str]:

@@ -233,6 +233,47 @@ def test_j5_judges_a_held_back_frame_when_its_link_reaches_it(judged) -> None:
     assert judged.committed() == ([], [("run-1", "history_conflict")])
 
 
+def test_j5_predicts_every_stop_cause_of_one_entry(judged) -> None:
+    """An assignment never issued, and in its record a command never bound."""
+    binding = {"run": "run-1", "epoch": 1, "assignment": "a-9", "kind": "note", "arguments": "{}"}
+    unbound = manifests.command_entry("c-9", binding=binding)
+    assert judged.hello(hello([assignment_entry(1, assignment="a-9", commands=[unbound])])) == []
+    assert judged.committed() == (["unknown_assignment", "unknown_binding"], [])
+
+
+def test_j5_puts_the_codecs_refusal_before_the_stop_evidence_of_a_frame(judged) -> None:
+    """D.3 row 36: a frame of an epoch never issued, with a field its type does not have."""
+    judged.link()
+    fields = {**events((1, 1)), "epoch": 2}
+    named = frames.encode_frame("events", link=1, attempt=1, number=1, **fields).decode()
+    refused = codec.canonical_dumps({**codec.decode(named), "unknown": 1}).decode()
+    judged.delivered(refused)
+    assert not links.receive(judged.controller, judged.world.ledger, "node-a", "inst-a", refused)
+    assert judged.look() == [] and judged.committed() == ([], [])
+    judged.world.write("INSERT INTO stop VALUES (1, 'unknown_assignment', '{}', 9)")
+    assert judged.look() == ["J5: the stop's unknown_assignment was committed and no delivery permits it"]
+    judged.world.write("DELETE FROM stop")
+    judged.look()
+    judged.delivered(named)
+    links.receive(judged.controller, judged.world.ledger, "node-a", "inst-a", named)
+    assert judged.look() == [] and judged.committed() == (["unknown_assignment"], [])
+
+
+@pytest.mark.parametrize("cause", ["launch_ambiguous", "execution_mismatch"])
+def test_j5_permits_no_crash_ambiguity_on_a_dropped_hello(judged, cause) -> None:
+    """D.3 row 32: the same `hello` again, after its launcher died, drops and changes nothing."""
+    first = hello([assignment_entry(1), assignment_entry(2), assignment_entry(3)])
+    assert judged.hello(first) == []
+    judged.tap.append({"event": "process_death", "actor": "launcher:node-a"})
+    judged.delivered(first)
+    assert manifest_transition.apply_hello(judged.world.ledger, first).outcome == "dropped"
+    assert judged.look() == [] and judged.committed() == ([], [])
+    judged.delivered(first)
+    judged.world.write(f"INSERT INTO holds VALUES ('run-1', '{cause}', NULL, '{{}}', 9)")
+    assert judged.look() == [f"J5: {cause} of run run-1 was committed and no delivery permits it"]
+    judged.world.write("DELETE FROM holds")
+
+
 def test_j5_requires_nothing_of_a_superseded_links_frame(judged) -> None:
     judged.link()
     assert judged.frame("events", 1, link=7, **events((2, 2))) == []

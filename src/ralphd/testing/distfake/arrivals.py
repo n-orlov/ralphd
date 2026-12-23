@@ -63,7 +63,8 @@ def hello_id(node: str, attempt: int) -> tuple:
     return ("hello", node, attempt)
 
 
-def _decoded(message: str | bytes) -> dict[str, Any]:
+def fields_of(message: str | bytes) -> dict[str, Any]:
+    """What a message says, empty when the codec cannot read it."""
     try:
         fields = codec.decode(message)
     except codec.CodecError:
@@ -92,7 +93,7 @@ def note(message: str | bytes) -> None:
     """`message` reached its receiver: for a receiver a test writes itself."""
     if _arrived is None:
         raise AssertionError("no delivery is being recorded")
-    _arrived.append(Arrival(message, _decoded(message)))
+    _arrived.append(Arrival(message, fields_of(message)))
 
 
 @contextlib.contextmanager
@@ -169,7 +170,7 @@ def assert_delivered(
     if _arrived is None:
         raise AssertionError("no delivery is being recorded")
     if message is not None:
-        name = (type(message).__name__, *identity(_decoded(message)))
+        name = (type(message).__name__, *identity(fields_of(message)))
         found = [one for one in _arrived if _is(one, message)]
     else:
         name = ("link", link, number) if by_frame else correlation

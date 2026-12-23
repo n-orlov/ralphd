@@ -23,7 +23,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links
+from ralphd.dist.controller import delivery, links
 from ralphd.dist.launcher.launcher import EFFECTS_DIR, STATE_DIR, Launcher
 from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.durable import read_record, write_record
@@ -258,6 +258,7 @@ async def run_to_its_verdict(cluster: Cluster) -> str:
 async def test_every_seam_writes_and_the_oracles_pass_the_real_run(cluster) -> None:
     assignment = await run_to_its_verdict(cluster)
     await cluster.records.log_evidence("history_unavailable", {"run": "run-1"})
+    delivery.end_link(cluster.controller, cluster.ledger, "node-a", 1, "closed")
     cluster.tap.died(tapped.CONTROLLER)
 
     records = cluster.tap.records
@@ -272,6 +273,7 @@ async def test_every_seam_writes_and_the_oracles_pass_the_real_run(cluster) -> N
     assert [(one["command"], one["admitted"], one["state"]) for one in of["admission"]] == [("c-1", True, "live")]
     assert ("start", "starting") in [(one["verb"], one["state"]) for one in of["launcher_disposition"]]
     assert [(one["node"], one["link"]) for one in of["link_acceptance"]] == [("node-a", 1)]
+    assert [(one["node"], one["link"], one["attempt"]) for one in of["link_end"]] == [("node-a", 1, 1)]
     assert {"assignment"} <= {one["type"] for one in of["retransmission"]}
     assert {"hello", "welcome", "assignment", "command", "events", "finished", "result", "link_ack"} <= {
         one["type"] for one in of["send"]

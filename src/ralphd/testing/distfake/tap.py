@@ -6,7 +6,7 @@ launcher or an engine, and passes each call on unchanged.
 
 | Seam | Wraps | Writes |
 |---|---|---|
-| `Tap.links` | the controller's links, and each link's queue | `link_acceptance`, `send`, `retransmission`, `disposition` |
+| `Tap.links` | the controller's links, and each link's queue | `link_acceptance`, `link_end`, `send`, `retransmission`, `disposition` |
 | `Tap.connection` | the connection the controller is given | `send` of the `welcome`, the one frame not queued |
 | `Tap.sender` | a worker session's `send` | `send`, `retransmission`, `disposition` |
 | `Tap.receiver`, `Tap.delivered` | what an end is handed | `delivery` |
@@ -52,6 +52,7 @@ EVENTS: tuple[str, ...] = (
     "disposition",
     "launcher_disposition",
     "link_acceptance",
+    "link_end",
     "evidence_write",
     "lock_acquire",
     "lock_release",
@@ -144,9 +145,10 @@ class Tap:
                     attempt=attempt, injected=injected,
                 )
 
-    def delivered(self, actor: str, message: str, *, injected: bool = False) -> None:
-        """A frame `actor` is about to handle."""
-        frame = _decoded(message) or {}
+    def delivered(self, actor: str, message: str | bytes, *, injected: bool = False) -> None:
+        """A message `actor` is about to handle. One that is no frame, a binary one included, is written
+        with an empty `frame`: nothing in it is ever read."""
+        frame = (_decoded(message) if isinstance(message, str) else None) or {}
         self.write("delivery", actor, type=frame.get("type"), frame=frame, injected=injected)
 
     def sender(self, actor: str, send: Callable[[str], Awaitable[None]]) -> Callable[[str], Awaitable[None]]:
@@ -168,8 +170,8 @@ class Tap:
         return _Connection(self, connection)
 
     def links(self, controller: Any) -> None:
-        """Watch the links of a composed controller: each one installed is an accepted link, and each
-        frame queued on it is sent."""
+        """Watch the links of a composed controller: each one installed is an accepted link, each one
+        taken out, its transport over or superseded, has ended, and each frame queued on one is sent."""
         links = _Links(self)
         controller.links, standing = links, controller.links
         for node, link in standing.items():
@@ -290,6 +292,17 @@ class _Links(dict):
             queue.put_nowait(link.outbox.get_nowait())
         link.outbox = queue
         super().__setitem__(node, link)
+
+    def __delitem__(self, node: str) -> None:
+        link = self[node]
+        super().__delitem__(node)
+        self.tap.write("link_end", CONTROLLER, node=node, link=link.link, attempt=link.attempt)
+
+    def pop(self, node: str, default: Any = None) -> Any:
+        link = self.get(node, default)
+        if node in self:
+            del self[node]
+        return link
 
 
 class _Queue(asyncio.Queue):
