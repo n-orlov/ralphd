@@ -42,8 +42,12 @@ def _resume(ctl, env: dict | None = None):
 
 
 def _launched(ctl) -> list[str]:
-    """The argv of the one `docker run` since the last `forget`, its random token masked."""
+    """The argv of the one `docker run` since the last `forget`, its random token masked and
+    the `--cidfile` of a job's, a fresh path each time, taken out."""
     [argv] = ctl.of("run")
+    if "--cidfile" in argv:
+        at = argv.index("--cidfile")
+        argv = argv[:at] + argv[at + 2:]
     return ["RALPHD_CONTROL_TOKEN=*" if a.startswith("RALPHD_CONTROL_TOKEN=") else a for a in argv]
 
 

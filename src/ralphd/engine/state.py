@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
+from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
     ITERATION_ATTEMPTS_DIR,
     OUTPUT_FILENAME,
@@ -2121,6 +2122,89 @@ def docker_access_unreadable(cdir: Path) -> bool:
     would be the silent drop #297 exists to stop."""
     path = Path(cdir) / DOCKER_ACCESS_FILE
     return (path.exists() or path.is_symlink()) and read_docker_access(cdir) is None
+
+
+# A run's config dir also records its label prefix with the id of its newest job
+# container (`namespace.json`) and its `docker_reap` setting, for every run.
+NAMESPACE_FILE = "namespace.json"
+DOCKER_REAP_FILE = "docker-reap.json"
+DOCKER_REAP_VALUES = ("caller", "all", "all-but-kept")
+DEFAULT_DOCKER_REAP = "caller"
+
+
+def _record_there(path: Path) -> bool:
+    """True when something is at `path`, or when that cannot be told."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@dataclass(frozen=True)
+class RunNamespace:
+    """What a run's config dir says about its containers' names.
+
+    `status` is "recorded", "older" (a run from a version that recorded
+    neither file), "lost" (`docker_reap` is recorded and `namespace.json` is
+    not there) or "invalid" (`namespace.json` cannot be used, `problem` says
+    why). `prefix` is None when the run's prefix is not known."""
+
+    status: str
+    prefix: str | None = None
+    container_id: str | None = None
+    problem: str | None = None
+
+
+def read_run_namespace(cdir: Path, installation_prefix: str) -> RunNamespace:
+    """The label prefix of the run whose config dir is `cdir`. A recorded one
+    holds whatever the setting is by now; a run from an older version has the
+    default prefix, and only while the installation's prefix is the default."""
+    path = Path(cdir) / NAMESPACE_FILE
+    if not _record_there(path):
+        if _record_there(Path(cdir) / DOCKER_REAP_FILE):
+            return RunNamespace("lost")
+        older = installation_prefix == DEFAULT_LABEL_PREFIX
+        return RunNamespace("older", DEFAULT_LABEL_PREFIX if older else None)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        return RunNamespace("invalid", problem=f"cannot be read: {exc}")
+    if not isinstance(doc, dict) or not valid_label_prefix(doc.get("labelPrefix")):
+        return RunNamespace("invalid", problem="holds no valid labelPrefix")
+    cid = doc.get("containerId")
+    if cid is not None and not (isinstance(cid, str) and cid):
+        return RunNamespace("invalid", problem="holds an invalid containerId")
+    return RunNamespace("recorded", doc["labelPrefix"], cid)
+
+
+def write_run_namespace(cdir: Path, prefix: str, container_id: str | None) -> None:
+    atomic_write_json(Path(cdir) / NAMESPACE_FILE,
+                      {"labelPrefix": prefix, "containerId": container_id})
+
+
+def read_docker_reap(cdir: Path) -> str | None:
+    """The recorded `docker_reap` of a run; None when absent or unusable."""
+    try:
+        doc = json.loads((Path(cdir) / DOCKER_REAP_FILE).read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = doc.get("docker_reap") if isinstance(doc, dict) else None
+    return value if value in DOCKER_REAP_VALUES else None
+
+
+def docker_reap_unreadable(cdir: Path) -> bool:
+    """True when a `docker_reap` record is there but cannot be used."""
+    return (_record_there(Path(cdir) / DOCKER_REAP_FILE)
+            and read_docker_reap(cdir) is None)
+
+
+def write_docker_reap(cdir: Path, value: str, set_by: str) -> None:
+    atomic_write_json(Path(cdir) / DOCKER_REAP_FILE,
+                      {"docker_reap": value, "setBy": set_by,
+                       "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
 def docker_access_view(record, *, unreadable: bool = False) -> dict:

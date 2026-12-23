@@ -153,6 +153,15 @@ from ..engine.state import (
     read_docker_access,
     docker_access_unreadable,
     DOCKER_ACCESS_FILE,
+    DEFAULT_DOCKER_REAP,
+    DOCKER_REAP_FILE,
+    DOCKER_REAP_VALUES,
+    RunNamespace,
+    docker_reap_unreadable,
+    read_docker_reap,
+    read_run_namespace,
+    write_docker_reap,
+    write_run_namespace,
     atomic_write_json,
     iteration_detail,
     iteration_detail_text,
@@ -484,6 +493,8 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
            and published in cmd
            and any(m in (res.stderr or "").lower() for m in PORT_TAKEN_MARKERS)):
         sh([DOCKER, "rm", "-f", name])
+        if "--cidfile" in cmd:  # docker refuses one that is there
+            Path(cmd[cmd.index("--cidfile") + 1]).unlink(missing_ok=True)
         port = free_port()
         cmd = [f"{api_bind}:{port}:7777" if a == published else a for a in cmd]
         published = f"{api_bind}:{port}:7777"
@@ -492,13 +503,31 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
     return res, port
 
 
-def _job_identity_args(run_id: str, docker_args: list[str],
+def _run_job_container(cmd: list[str], name: str, port: int, api_bind: str,
+                       explicit_port: bool
+                       ) -> tuple[subprocess.CompletedProcess, int, str | None]:
+    """`docker_run_publishing` of a job container, with the container id the
+    docker client wrote to `--cidfile` (None when it wrote none). The file is
+    outside the run directory, which the job can write."""
+    with tempfile.TemporaryDirectory(prefix="ralphd-cid-") as tmp:
+        cidfile = Path(tmp) / "cid"
+        res, port = docker_run_publishing(
+            [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
+            name, port, api_bind, explicit_port)
+        try:
+            cid = cidfile.read_text().strip() or None
+        except (OSError, UnicodeDecodeError):
+            cid = None
+    return res, port, cid
+
+
+def _job_identity_args(run_id: str, prefix: str, docker_args: list[str],
                        env_args: list[str]) -> None:
     """The job container's labels, and the variables that tell it its own name
     and, when it is not the default, its run's label prefix."""
-    prefix = label_prefix()
     docker_args += siblings_mod.job_label_args(run_id, prefix)
-    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={job_container_name(run_id)}"]
+    env_args += ["-e", "RALPHD_SELF_CONTAINER_ID="
+                       f"{siblings_mod.container_name(run_id, prefix)}"]
     if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
         env_args += ["-e", f"RALPHD_RUN_LABEL_PREFIX={prefix}"]
 
@@ -992,6 +1021,41 @@ def _write_docker_access_setting(cdir: Path, enabled: bool, set_by: str) -> None
     atomic_write_json(cdir / DOCKER_ACCESS_FILE,
                       {"allow_docker": bool(enabled), "setBy": set_by,
                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def _start_docker_reap(flag: str | None) -> str:
+    """A new run's `docker_reap`: `--docker-reap`, else `docker_reap` in
+    `<registry>/config.yaml`, else `caller`."""
+    if flag is not None:
+        return flag
+    path = registry() / "config.yaml"
+    try:
+        cfg = _registry_config(registry())
+    except (OSError, UnicodeDecodeError) as exc:
+        die(2, f"cannot read docker_reap in {path}: {exc}")
+    value = cfg.get("docker_reap") if isinstance(cfg, dict) else None
+    if value is None:
+        return DEFAULT_DOCKER_REAP
+    if value not in DOCKER_REAP_VALUES:
+        die(2, f"invalid docker_reap in {path}: {value!r} (one of "
+               f"{', '.join(DOCKER_REAP_VALUES)})")
+    return value
+
+
+def _resume_docker_reap(flag: str | None, cdir: Path) -> str:
+    """`--docker-reap`, else what the run recorded, else (a run from before the
+    record) `caller`. The registry's config is not read: the run keeps its own."""
+    if flag is not None:
+        return flag
+    if docker_reap_unreadable(cdir):
+        die(2, f"ralphctl resume: this run's docker_reap record "
+               f"{cdir / DOCKER_REAP_FILE} exists but cannot be used -- pass "
+               f"--docker-reap to decide (recorded, so later resumes follow it)")
+    return read_docker_reap(cdir) or DEFAULT_DOCKER_REAP
+
+
+def _run_namespace(run_id: str) -> RunNamespace:
+    return read_run_namespace(config_root(run_id), label_prefix())
 
 
 def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, int]:
@@ -2690,6 +2754,8 @@ def cmd_start(args):
                 "-- an unnamed hat falls back to `model`.")
     if args.prd is None:
         die(2, "--prd is required (or use --template with a prd.md skeleton)")
+    # refused here, before anything is created
+    docker_reap = _start_docker_reap(getattr(args, "docker_reap", None))
     # Run callbacks (PRD C.1): refused here, before anything is created.
     on_event = getattr(args, "on_event", None) or []
     for command in on_event:
@@ -3041,7 +3107,8 @@ def cmd_start(args):
     # container from siblings the job starts, so cleanup guidance handed to
     # the agent can exclude it (task 034, #7).
     docker_args: list[str] = []
-    _job_identity_args(run_id, docker_args, env_args)
+    prefix = label_prefix()
+    _job_identity_args(run_id, prefix, docker_args, env_args)
     port_args = _network_args(args.network, args.api_bind, port,
                               docker_args, env_args)
     if args.allow_docker:
@@ -3135,6 +3202,11 @@ def cmd_start(args):
     # Issue #297: docker access is a property of the run, recorded on/off so
     # every later container (bare resume, auto-resume) re-applies it.
     _write_docker_access_setting(cdir, bool(args.allow_docker), "start")
+    # Before the callbacks and `docker run`, and both replace what a deleted run
+    # of this id left. The prefix first: a `docker_reap` record without it
+    # reads as a lost prefix.
+    write_run_namespace(cdir, prefix, None)
+    write_docker_reap(cdir, docker_reap, "start")
     if token:
         env_args += ["-e", f"RALPHD_API_TOKEN={token}"]
     env_args += ["-e", f"RALPHD_CONTROL_TOKEN={control_token}"]
@@ -3157,8 +3229,8 @@ def cmd_start(args):
             die(1, "the callback cannot be stored: "
                    f"{getattr(exc, 'strerror', None) or exc}")
     with launches:
-        res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
-                                          args.api_bind, bool(args.port))
+        res, port, cid = _run_job_container(cmd, job_container_name(run_id), port,
+                                            args.api_bind, bool(args.port))
         if res.returncode != 0:
             shutil.rmtree(rdir, ignore_errors=True)
             shutil.rmtree(cdir, ignore_errors=True)
@@ -3168,6 +3240,7 @@ def cmd_start(args):
                 _forget_callbacks(run_id)  # again, if that failed
             die(1, f"docker run failed: {res.stderr.strip()}")
         container = res.stdout.strip()
+        write_run_namespace(cdir, prefix, cid)
         launches.container(container)
     meta = {"runId": run_id, "container": container, "port": port,
             "apiUrl": f"http://{args.api_bind}:{port}",
@@ -4141,7 +4214,11 @@ def _resume_container(args, launches) -> str:
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
-    name = job_container_name(run_id)
+    # The run keeps the prefix it was started with. Where it is not known, the
+    # installation's names the containers and nothing is recorded as the run's.
+    namespace = _run_namespace(run_id)
+    prefix = namespace.prefix or label_prefix()
+    name = siblings_mod.container_name(run_id, prefix)
 
     running = _container_running(name)
     if running:
@@ -4153,6 +4230,7 @@ def _resume_container(args, launches) -> str:
     allow_docker, docker_src = _resolve_resume_docker_access(args, cdir)
     if allow_docker:
         _validated_docker_sock(docker_src, cdir)
+    docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
 
     job_path = cdir / "job.yaml"
     job = _read_job_yaml(job_path)
@@ -4287,7 +4365,7 @@ def _resume_container(args, launches) -> str:
         env_args += ["-e", entry]
 
     docker_args: list[str] = []
-    _job_identity_args(run_id, docker_args, env_args)
+    _job_identity_args(run_id, prefix, docker_args, env_args)
     # --network on resume overrides; otherwise reuse what start recorded so a
     # resumed job keeps the same connectivity its PRD was written against.
     network = args.network or prev_meta.get("network")
@@ -4314,11 +4392,16 @@ def _resume_container(args, launches) -> str:
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
     launches.add(record_offset)
-    res, port = docker_run_publishing(cmd, name, port, args.api_bind,
-                                      bool(args.port))
+    res, port, cid = _run_job_container(cmd, name, port, args.api_bind,
+                                        bool(args.port))
     if res.returncode != 0:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    # the prefix before `docker_reap`, as at `start`
+    if namespace.prefix is not None:
+        write_run_namespace(cdir, namespace.prefix, cid)
+    if namespace.status != "older" or namespace.prefix is not None:
+        write_docker_reap(cdir, docker_reap, "resume")
     launches.container(res.stdout.strip())
     launches.release()
     # Only an explicit flag re-records (and only once the container is up,
@@ -11078,6 +11161,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-docker", action="store_true",
                    help="mount the host docker socket into the job container "
                         "(ROOT-EQUIVALENT host access — trusted PRDs only)")
+    s.add_argument("--docker-reap", default=None, choices=DOCKER_REAP_VALUES,
+                   help="which of the containers this run's job creates the "
+                        "reaps are to take; recorded with the run (default: "
+                        "docker_reap in the registry's config.yaml, else caller)")
     s.add_argument("--image", default=None)
     s.add_argument("--base-image", default=None, metavar="REF",
                    help="build the job image ON TOP of this image (#20 H2): it "
@@ -11252,6 +11339,10 @@ def build_parser() -> argparse.ArgumentParser:
                      const=False,
                      help="drop recorded docker access for this and every later "
                           "resume (recorded)")
+    s.add_argument("--docker-reap", default=None, choices=DOCKER_REAP_VALUES,
+                   help="change the run's docker_reap setting (recorded); "
+                        "without it the recorded one is kept, and a run without "
+                        "one resumes as caller")
     s.add_argument("--no-detach", dest="detach", action="store_false")
     s.set_defaults(func=cmd_resume, detach=True, allow_docker=None)
 

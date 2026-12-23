@@ -346,6 +346,23 @@ docker run -d --name ralphd-<run-id> --init \
   `RALPHD_RUN_LABEL_PREFIX`, which the engine's reap reads and which is not the
   setting of a `ralphctl` inside the job, and empty `ralphd.run` and
   `ralphd.role` labels over any its image carries.
+- **What a run records.** `<config-dir>/namespace.json`
+  (`{labelPrefix, containerId}`) holds the run's prefix and the id of its newest
+  job container. `start` writes it, with `containerId: null`, before it registers
+  callbacks or runs `docker run`, then the id from `docker run --cidfile`;
+  `resume` launches under the recorded prefix and records the new id. The run
+  dir would not do: the job can write it. `<config-dir>/docker-reap.json`
+  (`{docker_reap, setBy, at}`) holds the run's `docker_reap`, `caller`
+  (default), `all` or `all-but-kept`, for every run: `--docker-reap`, else
+  `docker_reap` in `<registry>/config.yaml`, else `caller` at `start`; the flag,
+  else the record, else `caller` at `resume`. Another value, or a record that
+  cannot be used and no flag, exits `2` before anything changes. The value does
+  not yet change which containers are removed. `read_run_namespace`
+  (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
+  (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
+  (a `docker_reap` record and no `namespace.json`) and `invalid`. Where the
+  prefix is not known, `resume` uses the installation's and records none.
+  A `start` that reuses an id replaces both files.
 - **Environment wiring** injected by the CLI: `RALPHD_RUN_DIR`, `RALPHD_CONFIG_DIR`,
   `RALPHD_WORKSPACE_DIR` (baked into the image), `RALPHD_WORKSPACES`,
   `RALPHD_SELF_CONTAINER_ID`, `RALPHD_API_TOKEN`, `RALPHD_PORT`/`RALPHD_BIND` for
@@ -7696,6 +7713,7 @@ returns immediately.
 | `--skills DIR` | none | skill dir (or a dir of them); repeatable |
 | `--creds DIR` | none | copy `*.env`, `*.vars` and recognized extras into the job's creds |
 | `--allow-docker` | off | mount the host docker socket — root-equivalent host access; recorded on/off in `<config-dir>/docker-access.json` so every resume and auto-resume re-applies it (#297, §13.2) |
+| `--docker-reap caller\|all\|all-but-kept` | registry's `docker_reap`, else `caller` | the run's `docker_reap`, recorded in `<config-dir>/docker-reap.json`; `resume` takes the flag too and otherwise keeps the record (§3.2) |
 | `--image REF` | built `ralphd:<hash>`, or `$RALPHD_IMAGE` | pin a finished job image and run it as-is, hashing and building nothing (§3.2) |
 | `--base-image REF` | none | build the job image *on top of* this image: it only has to carry your toolchain, ralphd layers the engine and `pi` onto it and runs the derived `ralphd-derived:<hash>`. Mutually exclusive with `--image` |
 | `--dockerfile PATH` | none | build this Dockerfile (its own directory is the build context) into that base image instead of naming one that already exists; recorded in `job.yaml` and replayed by `resume` |

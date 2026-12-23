@@ -267,6 +267,7 @@
     "tests/component/cli/test_cli_logs_tail_syntax.py": 46.29,
     "tests/component/cli/test_cli_model_per_hat.py": 4.06,
     "tests/component/cli/test_cli_model_per_tier.py": 7.04,
+    "tests/component/cli/test_cli_namespace_record.py": 3.5,
     "tests/component/cli/test_cli_network.py": 5.83,
     "tests/component/cli/test_cli_on_event.py": 14.22,
     "tests/component/cli/test_cli_on_event_install.py": 12.49,
@@ -2527,8 +2528,9 @@
     {
      "id": "component-16",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.6,
      "modules": [
+      "tests/component/cli/test_cli_namespace_record.py",
       "tests/component/cli/test_cli_on_event_position.py",
       "tests/component/engine/test_contract_reask_grounding.py",
       "tests/component/engine/test_deferred_pin_task024.py",

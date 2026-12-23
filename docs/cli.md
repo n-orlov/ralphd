@@ -78,6 +78,31 @@ carry do not make it the default installation's. That variable is not the
 setting: a `ralphctl` running inside a job uses the default unless it is given
 its own.
 
+**A run keeps its prefix.** `start` records it for every run in the run's config
+directory, `<registry>/configs/<run>/namespace.json`, as
+`{"labelPrefix": …, "containerId": …}`. The job can read that directory and not
+write it. The record is written before the callbacks are registered and before
+`docker run`, with `containerId: null`, and then holds the id that
+`docker run --cidfile` wrote; `resume` records the new container's id and
+launches under the recorded prefix, whatever the setting is by then. Beside it,
+`docker-reap.json` holds the run's [`docker_reap`](#docker-reap) setting. A run
+started by an older version has neither file and is read as `ralphd` while the
+installation's prefix is `ralphd`; its `resume` then writes both. A run with a
+`docker-reap.json` and no `namespace.json` has lost its prefix, and one whose
+`namespace.json` cannot be read or holds an invalid prefix does not say it:
+`resume` of such a run, or of an older run under another prefix, uses the
+installation's prefix and records none.
+
+<a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
+`all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in
+`<registry>/config.yaml` (edited by hand, like `label_prefix`), else `caller`,
+and records it for every run, with docker access or without. `resume` keeps the
+recorded value unless it is given `--docker-reap`, never reads the registry's
+file for it, and resumes a run from before the record as `caller`. Another value
+exits `2` before anything is created. A `docker-reap.json` that cannot be used
+refuses a bare `resume` with exit `2`; `--docker-reap` settles it. The recorded
+value does not yet change which containers are removed.
+
 **One state directory is one installation.** Two installations on one host need
 different state directories **and** different prefixes, for example a
 standalone ralphd with nothing set and a second one for a worker:
@@ -153,6 +178,7 @@ ralphctl start --prd <file|-> [options]
 | `--skills <dir>` | — | mount a skills directory (repeatable) |
 | `--creds <dir>` | — | mount a credentials directory (see below) |
 | `--allow-docker` | off | mount the host docker socket into the job container — **root-equivalent host access**, see below. Recorded (on or off) for the run, so every later resume and auto-resume re-applies it (#297) |
+| `--docker-reap caller\|all\|all-but-kept` | registry's `docker_reap`, else `caller` | the run's [`docker_reap`](#docker-reap) setting, recorded with the run and kept by later resumes |
 | `--image <ref>` | built from source (`ralphd:<hash>`) | pin an exact engine image instead of building one — see "The job image" below; falls back to the registry's `image` (`ralphctl config`) if set |
 | `--base-image <ref>` | — | build the job image **on top of** this one — see "Bring your own base image" below. Mutually exclusive with `--image` |
 | `--dockerfile <path>` | — | build **this** Dockerfile (with its own directory as the build context) into that base image instead of naming one that already exists — see "Bring your own base image" below. Mutually exclusive with `--image` and `--base-image` |
@@ -3941,6 +3967,10 @@ and reports such a refusal's reason in `autoResume.failed[].error`. The record
 lives in the config dir, never in the run dir's `host.json`: the run dir is
 writable from inside the container, so the agent cannot grant itself the
 socket for its next resume.
+
+**`docker_reap`.** `resume --docker-reap caller|all|all-but-kept` changes the
+run's [recorded setting](#docker-reap); without the flag the recorded one is
+kept.
 
 `--image`, `--port`, `--api-bind`, `--network` (defaults
 to the network recorded at start time), `--no-detach` mirror
