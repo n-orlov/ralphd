@@ -2021,7 +2021,9 @@ run is its resolved state directory plus its run id; an inbox is the command, co
 byte for byte. Every file is replaced atomically and carries `"schema": 1`, and one with a
 higher number is left alone and named in the log. All locks are `flock`s, so a killed
 holder frees them, and their files stay. Nothing about a callback reaches a run directory,
-a config directory or a container. The layout is in SPEC.md 3.3.
+a config directory or a container. A deleted run takes its registrations and run file
+with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
+removes them once the run directory is gone. The layout is in SPEC.md 3.3.
 
 **The callback process** (`cli/callbacks_process.py`) is the one long-lived process
 `ralphctl` starts on the host. There is one per user, held to that by the lock

@@ -131,7 +131,7 @@ class Launches:
         try:
             with self.store.registry() as reg:
                 # left from a deleted run of the same id
-                self._forget(reg)
+                _forget(self.store, reg, self.run)
                 self._added = add_launch(self.store, reg, self.run, offset)
                 return [_write(self.store, reg, self.run, command, environ,
                                now=datetime.now(UTC), start=Position(), park=None)
@@ -144,15 +144,10 @@ class Launches:
         """`start`: the run goes, so its registrations and run file do."""
         try:
             with self.store.registry() as reg:
-                self._forget(reg)
+                _forget(self.store, reg, self.run)
         except (OSError, StoreError) as exc:
             self._cannot("removed", exc)
         self.release()
-
-    def _forget(self, reg: Registry) -> None:
-        reg.remove_run(self.run)  # first: listing can fail where this does not
-        for registration in self.store.registrations(self.run):
-            reg.remove_registration(registration["id"])
 
     def lock_if_registered(self) -> None:
         """`resume`: wait for the launch lock if the run has a registration."""
@@ -266,6 +261,23 @@ def remove(store: Store, run: Run, registration_id: str | None = None) -> list[s
         if removed and not store.registrations(run):
             reg.remove_run(run)
     return removed
+
+
+def forget_deleted(store: Store, run: Run) -> None:
+    """For `rm` and the hub's delete, after they removed the run: its
+    registrations and run file go too. A run whose directory is still there
+    keeps them."""
+    if not store.registrations(run) and store.run_file(run) is None:
+        return  # nothing is created for a user with no callback
+    with store.registry() as reg:
+        if run_gone(run):  # under the lock: not started again meanwhile
+            _forget(store, reg, run)
+
+
+def _forget(store: Store, reg: Registry, run: Run) -> None:
+    reg.remove_run(run)  # first: listing can fail where this does not
+    for registration in store.registrations(run):
+        reg.remove_registration(registration["id"])
 
 
 def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:

@@ -7562,6 +7562,16 @@ written by the engine atomically, so the run dir is authoritative for a live job
 and a long-dead one alike. There is therefore no live/snapshot distinction to
 report and no notice to print.
 
+**Callbacks in `status` and on removal.** For a run with a callback registration, and only
+then, `status` adds a `callbacks` line and a `--json` object `{"registered", "process",
+"failing"}`, with `error` beside a `process` of `down`: the number of the run's
+registrations; `running`, `restarted`, `down` or `not needed` (all of them idle, §3.3); and
+the failure record of each of their inboxes that is failing. It shows no command and changes
+no exit code. `rm` and the hub's delete share one removal sequence (`remove_run_state`),
+which, once the run directory is gone, removes the run's registrations and run file. A run
+directory that is still there keeps them, `stop`, `abort`, `pause` and `repair` touch
+neither, and a callbacks directory that cannot be used is told on stderr.
+
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare
 `-100` token, so `_preprocess_logs_argv` rewrites all four forms into

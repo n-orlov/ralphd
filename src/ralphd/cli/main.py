@@ -5088,6 +5088,11 @@ def _process_line(state) -> str:
     return f"process: {state.state}" + (f" ({state.error})" if state.error else "")
 
 
+def _failing_text(failing: dict) -> str:
+    return (f"failing: {failing.get('last')}, {failing.get('tries')} tries "
+            f"since {failing.get('since')}, next {failing.get('nextTryAt')}")
+
+
 def _say_down(state) -> None:
     if state.state == "down":
         print(f"ralphctl: {state.error}", file=sys.stderr)
@@ -5146,10 +5151,8 @@ def _on_event_list(args, store: callbacks_store.Store) -> None:
     for row in rows:
         line = (f"{row['id']}  {row['run']}  {row['state']}  waiting {row['waiting']}  "
                 f"created {row['createdAt']}  in {row['stateDir']}")
-        failing = row["failing"]
-        if failing:
-            line += (f"  failing: {failing.get('last')}, {failing.get('tries')} tries "
-                     f"since {failing.get('since')}, next {failing.get('nextTryAt')}")
+        if row["failing"]:
+            line += "  " + _failing_text(row["failing"])
         lines.append(line)
     if not rows:
         lines.append("no callbacks registered")
@@ -5187,6 +5190,39 @@ def cmd_on_event(args):
         _on_event_remove(args, store)
     else:
         _on_event_list(args, store)
+
+
+def _status_callbacks(args) -> dict | None:
+    """PRD E.3: what `status` says of the run's callbacks, None for a run
+    without a registration, whose output so stays as it is."""
+    store = callbacks_store.Store()
+    if not store.any_registrations():
+        return None
+    from . import callbacks_process, callbacks_register
+
+    try:
+        rows = callbacks_register.listing(
+            store, callbacks_store.Run.at(registry(), args.run_id))
+    except OSError as exc:
+        print(f"ralphctl: the callbacks cannot be read: {exc.strerror}", file=sys.stderr)
+        return None
+    if not rows:
+        return None
+    state = callbacks_process.process_state(
+        store, live=any(row["state"] == "live" for row in rows),
+        found=getattr(args, "callbacks_process", None))
+    said = {"registered": len(rows), "process": state.state,
+            "failing": [row["failing"] for row in rows if row["failing"]]}
+    if state.error:
+        said["error"] = state.error
+    return said
+
+
+def _status_callbacks_line(said: dict) -> str:
+    line = f"callbacks: {said['registered']} registered, process {said['process']}"
+    if "error" in said:
+        line += f" ({said['error']})"
+    return "; ".join([line, *map(_failing_text, said["failing"])])
 
 
 def cmd_status(args):
@@ -5688,6 +5724,10 @@ def cmd_status(args):
     # Task 028 (#8): ... and a run automatic recovery has given up on says so,
     # naming the crash loop, instead of looking merely forgotten.
     lines.extend(_format_auto_resume_lines(status.get("autoResume")))
+    callbacks = _status_callbacks(args)
+    if callbacks is not None:
+        status["callbacks"] = callbacks
+        lines.append(_status_callbacks_line(callbacks))
     # Task 006: a terminal run (failed/aborted/succeeded) that still has
     # unconsumed steering files is a silent-drop hazard -- a terminal run
     # never reads pending steering again, so this is the operator's only
@@ -8401,6 +8441,22 @@ def remove_run_state(run_id: str, *, container_exists: bool,
         _reap_siblings(run_id)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+    _forget_callbacks(run_id)
+
+
+def _forget_callbacks(run_id: str) -> None:
+    """PRD C.2: a deleted run takes its registrations and run file with it
+    (`stop`, `abort`, `pause` and `repair` delete no run and leave both). The
+    run is already gone, so a callbacks directory that cannot be used changes
+    no outcome and is only told."""
+    from . import callbacks_register
+
+    try:
+        callbacks_register.forget_deleted(
+            callbacks_store.Store(), callbacks_store.Run.at(registry(), run_id))
+    except (OSError, callbacks_store.StoreError) as exc:
+        print(f"ralphctl: the callbacks of {run_id} cannot be removed: "
+              f"{getattr(exc, 'strerror', None) or exc}", file=sys.stderr)
 
 
 def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:

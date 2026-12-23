@@ -568,6 +568,20 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
 
+For a run with [registered callbacks](#ralphctl-on-event-run-id---exec-cmd----remove-id), and
+only then, `status` adds a `callbacks` line and, with `--json`, a `callbacks` object:
+
+```
+callbacks: 2 registered, process running; failing: exit 3, 4 tries since <time>, next <time>
+```
+
+`{"registered", "process", "failing"}`: `registered` counts the run's registrations; `process`
+is what [the callback process](#the-callback-process) is for them, `running`, `restarted` (this
+command found it down and started it), `down` (with the reason in an `error` field beside it,
+and in brackets on the line) or `not needed` (every registration of the run is idle); `failing`
+lists `{"since", "tries", "last", "nextTryAt"}` for each of its commands that is failing, and is
+empty otherwise. No command text is shown, and the exit code is the same as without callbacks.
+
 A run dir whose engine never wrote a `status.json` is a run that died at
 startup, and `status` says so instead of "not found" (v0.43 E.2). It asks docker
 about the job container through the strict reading `rm` uses (**absent** only on
@@ -2908,6 +2922,13 @@ Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
 persisted config dir, and reap any containers still labeled `ralphd.run=<run-id>`.
 Asks confirmation unless `--yes`.
 
+Once the run directory is gone, `rm` also removes the run's
+[callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
+what they had not delivered is lost. The hub's delete does the same. A refused `rm`, or a run
+directory that could not be removed, keeps them, and `stop`, `abort`, `pause` and `repair`
+touch neither. A callbacks directory that cannot be used is told on stderr and changes no
+exit code.
+
 Plain `rm` requires the container to be gone: while a container record exists it
 exits `5` with "container still exists — `stop` first (or `rm --force`)".
 
@@ -3030,6 +3051,7 @@ A run directory that cannot be read refuses all three forms for that run, so not
 registered or removed. The listing of all runs is still printed in full before it exits `3`,
 and stderr names each run that cannot be read: its waiting events are not counted.
 
+`ralphctl rm` and the hub's delete remove a run's registrations with the run.
 Removing a registration does not stop a call under way. A run whose directory is gone but
 that still has registrations can be listed and cleared.
 
