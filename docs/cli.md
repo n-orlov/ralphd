@@ -1172,6 +1172,13 @@ real terminus — the same liveness contract `ralphctl watch` follows. Unlike
 was never subject to the stale-terminal early close (#13); the behaviour is
 pinned by `tests/component/cli/test_cli_logs_resumed_run.py`.
 
+A follow also exits `0` when the engine ends the stream itself for another
+reason: an iteration's stream (`--iteration n`) ends with its iteration, and a
+held run that can be resumed (`exhausted`) ends the whole log. When the stream
+is cut instead, while the run's `status.json` has no terminal state, the
+command exits `4` with one line on stderr, `ralphctl: output is incomplete: the
+connection to the run's API ended`. It does not reconnect; run it again.
+
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
   extra output, exit code `0`. This never touches stdin on a non-TTY
@@ -1332,12 +1339,17 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
   byte-for-byte the merge, tailed with the engine's own raw `tail=N`
   semantics), so piping into `jq`/`tee` works exactly as for a live run.
 - `-f`/`--follow` (and `logsf`) print that snapshot and return cleanly with
-  `… (nothing to follow)` appended to the notice, instead of hanging on a
-  container that will never answer or dying on connection-refused.
+  `… (nothing to follow)` appended to the notice, instead of dying on
+  connection-refused. They do so only when nothing listens at the run's API
+  (connection refused, or no API address recorded) or the run is over (its
+  `status.json` has a terminal state). An API that is only slow to answer
+  `GET /status`, or that fails it in another way, while the run is not over is
+  followed, so a follow never exits `0` with a snapshot of a run that goes on
+  behind it.
 - `--iteration n` reads that iteration's transcript from disk the same way.
 - A run id with no run dir is still an error: exit `3` ("run not found").
-- A reachable run's behaviour and output are unchanged, and nothing is ever
-  written to stderr for it. Pinned by `tests/component/cli/test_cli_logs_dead_run.py`.
+- A reachable run's output is unchanged, and nothing is written to stderr for
+  it unless its followed stream is cut (above). Pinned by `tests/component/cli/test_cli_logs_dead_run.py`.
 
 **Empty transcript (task 041).** A run whose `iterations/` dir is empty (it
 just started, or it died before its first iteration was recorded) prints the

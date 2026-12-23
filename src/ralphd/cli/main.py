@@ -6130,16 +6130,29 @@ def _logs_text(args, path: str, tail: int) -> tuple[bool, str]:
         return False, _snapshot_raw_text(args.run_id, args.iteration, tail)
 
 
+def _run_is_over(run_id: str) -> bool:
+    """Whether the run's `status.json` has a terminal state."""
+    try:
+        status = _read_json(run_root(run_id) / "status.json", {})
+    except (OSError, ValueError):
+        return False
+    return isinstance(status, dict) and status.get("state") in TERMINAL_STATES
+
+
 def _api_reachable(run_id: str, timeout: int = 5) -> bool:
-    """Cheap liveness probe for a run's container API (task 040, #6).
+    """Whether `logs --follow` follows the run's API or prints the on-disk
+    snapshot (task 040, #6).
 
     Needed by the *follow* paths only: a follow cannot discover
     unreachability the way a snapshot fetch does (`_logs_text`), because
     `_stream_logs` would have to fail mid-stream. `GET /status` is the
     smallest reply the engine serves, so a live run pays one tiny extra
-    request and keeps its behaviour byte-identical. An HTTP *error* still
-    counts as reachable -- something answered, so the container is alive and
-    the real follow should run and report that error itself.
+    request. An HTTP *error* still counts as reachable -- something answered,
+    so the real follow should run and report that error itself.
+
+    The snapshot ends the command with exit 0, so it is chosen only when
+    nothing listens (no address recorded, connection refused) or the run is
+    over: the slow engine of a run that goes on is followed.
     """
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
@@ -6153,8 +6166,11 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
             return True
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
+    except (OSError, http.client.HTTPException) as e:
+        # `URLError` and `TimeoutError` are both `OSError`s
+        if isinstance(getattr(e, "reason", e), ConnectionRefusedError):
+            return False
+        return not _run_is_over(run_id)
 
 
 def _print_log_snapshot(args, tail: int, tty: bool, following: bool) -> None:
@@ -6530,17 +6546,48 @@ class _QuitWatcher:
             return
 
 
+class _StreamCut(Exception):
+    """A followed stream broke off before the engine ended it."""
+
+
+def _follow_lines(resp):
+    """The lines of a followed response, each as soon as it has arrived.
+
+    Not `for line in resp`: that ends silently on a chunked stream cut between
+    two chunks, as if the engine had ended it. `read1` raises for every
+    chunked stream that stops before its last chunk.
+    """
+    pending = bytearray()
+    while True:
+        try:
+            data = resp.read1(65536)
+        except (OSError, ValueError, AttributeError,
+                http.client.HTTPException) as e:
+            raise _StreamCut from e
+        if not data:
+            break
+        pending += data
+        if b"\n" in data:
+            *lines, pending = pending.split(b"\n")
+            yield from lines
+    if pending:
+        yield pending
+
+
 def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                   skip_lines: int = 0) -> None:
     """Open `path` (a `/logs...follow=true...` or
     `/iterations/N/output...follow=true...` URL) and render/print each
     NDJSON line as it arrives off the open connection, instead of waiting
     for the response body to finish (which -- for follow=true -- only
-    happens once the job itself terminates). Iterating the urllib response
-    object line-by-line (rather than calling `.read()`) is what makes this
+    happens once the job itself terminates). Reading what has arrived
+    (`_follow_lines`, rather than calling `.read()`) is what makes this
     genuinely live: each `yield` on the engine's StreamingResponse side is
-    delivered as its own HTTP chunk, and `http.client`'s line iteration
-    returns a line as soon as it has one, not only at EOF.
+    delivered as its own HTTP chunk, and a line is returned as soon as it is
+    complete, not only at EOF.
+
+    A stream the engine ends returns. One that is cut while the run is not
+    over exits 4 with one line on stderr; nothing is reconnected.
 
     `skip_lines`, if given, discards that many raw lines off the front of
     the stream before rendering/printing anything -- used by
@@ -6573,7 +6620,7 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                 watcher = _QuitWatcher(resp)
                 watcher.start()
             try:
-                for raw_bytes in resp:
+                for raw_bytes in _follow_lines(resp):
                     if skipped < skip_lines:
                         skipped += 1
                         continue
@@ -6588,8 +6635,13 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
             finally:
                 if watcher is not None:
                     watcher.stop()
-    except (urllib.error.URLError, TimeoutError, ConnectionError,
-            OSError, ValueError, AttributeError) as e:
+    except _StreamCut:
+        if watcher is not None and watcher.quit:
+            return  # our own close, see below
+        if not _run_is_over(args.run_id):
+            die(4, "output is incomplete: the connection to the run's API ended")
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
+            ValueError, AttributeError, http.client.HTTPException) as e:
         if watcher is not None and watcher.quit:
             return  # 'q' pressed -- closing resp to unblock the loop
                     # above is expected to surface as exactly this kind
@@ -6597,8 +6649,8 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
                     # per Python's chunked-transfer decoder, a bare
                     # AttributeError (`self.fp` -- the underlying socket
                     # file object -- can already be None by the time the
-                    # main thread's blocking `for raw_bytes in resp:`
-                    # loop notices the close, if the watcher thread's
+                    # main thread's blocking `read1` notices the
+                    # close, if the watcher thread's
                     # `resp.close()` lands mid-chunk-read) -- not an
                     # error. AttributeError is only ever swallowed here
                     # when `watcher.quit` is set, i.e. genuinely caused by

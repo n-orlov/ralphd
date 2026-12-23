@@ -7959,9 +7959,14 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 
 stderr, not stdout, so `--raw` keeps its byte-for-byte wire contract and a pipe
 into `jq` or `tee` behaves identically for a live and a dead run. A `--follow`
-against an unreachable run prints that snapshot and returns cleanly with
-`… (nothing to follow)` appended, instead of hanging on a container that will
-never answer. `--iteration n` reads from disk the same way. A run id with no
+is narrower: it prints that snapshot and returns cleanly with `… (nothing to follow)` appended
+only when nothing listens at the run's API (connection refused, or no API
+address recorded) or the run is over (its `status.json` has a terminal state):
+a `GET /status` that times out while the run is not over does not end the
+follow, which goes on to follow the run. A followed stream that the engine ends
+exits `0`. One that is cut while the run is not over exits `4` with one line on
+stderr that the output is incomplete because the connection ended; `ralphctl`
+does not reconnect. `--iteration n` reads from disk the same way. A run id with no
 run dir at all is still exit `3`.
 
 A run whose `iterations/` dir is empty — it just started, or died before its
@@ -8526,7 +8531,7 @@ validation-failed / in-progress flags) beside the rendered cells.
 | `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing with neither the API nor a readable `status.json` in the run dir reporting a verdict; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
-| `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream` |
+| `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream`; a followed log stream cut while the run is not over |
 | `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container; `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
 | `130` | a follow was interrupted with Ctrl+C | `logs -f`, `logsf` |
 
