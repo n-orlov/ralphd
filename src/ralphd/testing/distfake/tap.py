@@ -389,8 +389,10 @@ class _Filesystem(Filesystem):
             )
         if os.path.basename(directory) == EVIDENCE_DIR and name.endswith(".json"):
             record = _decoded(self.inner.read(target)) or {}
+            body = _decoded(str(record.get("body"))) or {}
             self.tap.write(
-                "evidence_write", self.actor, id=record.get("id"), kind=record.get("kind"), acked=record.get("acked")
+                "evidence_write", self.actor, id=record.get("id"), kind=record.get("kind"), acked=record.get("acked"),
+                run=body.get("run"),
             )
 
     def make_dir(self, path: str) -> None:

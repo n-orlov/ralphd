@@ -1,0 +1,327 @@
+"""The drain contract (PRD F) on the real parts.
+
+From every state a seeded schedule reaches, a copy made by replaying up to it
+(`ralphd.testing.distfake.drain.reach`) is drained free of faults: it must quiesce within 400
+transitions, settled, with every invariant holding at every transition. The fixed scenarios cover
+each way of settling and each way of failing to.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.protocol import seam
+from ralphd.dist.protocol.durable import read_record, write_record
+from ralphd.dist.worker import records as worker_records
+from ralphd.dist.worker import start as worker_start
+from ralphd.testing.distfake.drain import DRAIN_BOUND, DrainFailed, drain, reach, refused_nodes, settled
+from ralphd.testing.distfake.driver import Driver
+from ralphd.testing.distfake.schedule import SETTINGS, Schedule, Step, draw, step
+from tests.component.distributed.test_dist_schedule_driver import (
+    BOTH,
+    FINISH,
+    STEPS_PER_SCHEDULE,
+    SUBMIT,
+    composed,
+    holds,
+    outcomes,
+    records,
+)
+
+pytestmark = pytest.mark.component
+
+# at the default base seed: an abort, a resume, commands, a foreign lock and a killed controller,
+# launcher and engine. The stop, holds and a detached engine have their scenarios below.
+DRAINED = SETTINGS.replay or Schedule(SETTINGS.base, 37)
+PREFIXES = range(STEPS_PER_SCHEDULE + 1)  # the initial state and the state after each step
+
+
+class Copies:
+    """Drivers of one schedule, each new, each closed."""
+
+    def __init__(self, path, patch: pytest.MonkeyPatch, schedule: Schedule) -> None:
+        self.path, self.patch, self.schedule = path, patch, schedule
+        self.made = 0
+
+    async def of(self, use):
+        """`use(driver)` of a new driver, started."""
+        self.made += 1
+        directory = self.path / f"copy-{self.made}"
+        directory.mkdir()
+        with self.patch.context() as patch:
+            one = composed(directory, patch.setattr, self.schedule)
+            one.synced = False  # hundreds of copies: none is read after a power loss
+            try:
+                await one.start()
+                return await use(one)
+            finally:
+                await one.close()
+
+
+@pytest.fixture
+async def driver(tmp_path, monkeypatch):
+    one = composed(tmp_path, monkeypatch.setattr, Schedule(0, 0))
+    try:
+        await one.start()
+        yield one
+    finally:
+        await one.close()
+
+
+@pytest.mark.parametrize("prefix", PREFIXES)
+async def test_the_drain_from_every_state_of_a_prefix(tmp_path, monkeypatch, prefix) -> None:
+    """The states of step `prefix`: the one it leaves, and each it passes through on the way."""
+    steps = draw(DRAINED, STEPS_PER_SCHEDULE)
+    copies = Copies(tmp_path, monkeypatch, DRAINED)
+
+    async def bounds(one: Driver) -> list[int]:
+        await one.run(steps[: max(prefix - 1, 0)])
+        before = one.transitions
+        if prefix == 0:
+            return [before - 1, before]
+        await one.apply(steps[prefix - 1])
+        return [before, one.transitions]
+
+    before, after = await copies.of(bounds)
+    states = range(before + 1, after + 1)
+    assert states, "a step makes at least one transition"
+    for state in states:
+
+        async def drained(one: Driver, state: int = state) -> None:
+            begun = await reach(one, steps, state)
+            assert one.transitions == state
+            await drain(one, prefix=begun)
+
+        await copies.of(drained)
+
+
+# ---- what settles -------------------------------------------------------------------------------------
+
+
+def held_back(run: str, events: int, *, hold: bool = True, releases: bool = True) -> Step:
+    """A submission to node-a left queued, its engine to `hold` after its first event, and to release
+    itself unless told not to."""
+    script: dict[str, Any] = {"events": events}
+    if hold:
+        script["hold_at"] = 1
+        if releases:
+            script["hold_timeout"] = 600
+    return step("submit", run, "node-a", True, script)
+
+
+def answer_of(one: Driver, command: str) -> str | None:
+    return one.observer.catalogue().bindings[command]["answer"]
+
+
+STALLED_NOTE = [SUBMIT, step("stall", "node-a", "worker"), step("note", "run-1")]
+
+
+async def test_a_settled_state_has_no_work_left(driver) -> None:
+    """Heartbeats go on and timers run out, and none of that is a transition of the drain."""
+    await driver.run([SUBMIT, FINISH])
+    assert await drain(driver) == []
+
+
+async def test_a_stop_with_an_outstanding_command_settles_with_it_unanswered(driver) -> None:
+    await driver.run([*STALLED_NOTE, step("inject", "unknown_binding", "run-1")])
+    assert driver.observer.catalogue().stop == ("unknown_binding",) and answer_of(driver, "c-1") is None
+    moves = await drain(driver)
+    assert answer_of(driver, "c-1") is None and holds(driver) == {}
+    # the engine ran out what was authorized before the stop, and no refused reconnect was work
+    assert not any(engine.alive for engine in driver.engines) and "the engine of run run-1 releases itself" in moves
+    assert not any("hello" in move for move in moves)
+
+
+async def test_a_prefix_parking_a_run_on_a_hold_with_a_pending_command_settles(driver) -> None:
+    await driver.run([*STALLED_NOTE, step("inject", "conflicting_event", "run-1")])
+    assert holds(driver) == {"run-1": ("history_conflict",)} and answer_of(driver, "c-1") is None
+    await drain(driver)
+    assert holds(driver)["run-1"] and answer_of(driver, "c-1") is None and outcomes(driver) == {}
+
+
+async def test_a_drain_of_exactly_400_transitions_passes(driver) -> None:
+    await driver.run([held_back("run-1", 97)])
+    assert len(await drain(driver)) == DRAIN_BOUND == 400
+    assert outcomes(driver) == {("run-1", 1): "succeeded"}
+
+
+async def test_a_401st_transition_fails_the_drain(driver) -> None:
+    await driver.run([held_back("run-1", 10), held_back("run-2", 85, hold=False)])
+    with pytest.raises(DrainFailed, match="no quiescence within 400 transitions") as failed:
+        await drain(driver)
+    assert len(failed.value.moves) == 401
+
+
+@pytest.mark.parametrize(
+    "first",
+    [step("take_lock", "run-1", "node-a"), step("detach_engine", "run-1")],
+    ids=["a_lock_another_holds", "a_detached_engine"],
+)
+async def test_a_launchers_ambiguity_reaches_the_controller_over_a_link_that_stands(driver, first) -> None:
+    """No frame says `ambiguous`: the worker drops its link, and the next `hello` carries it."""
+    steps = [first, SUBMIT] if first.name == "take_lock" else [SUBMIT, first]
+    # the dropped link is dialled again at the reconnect
+    await driver.run([*steps, step("advance", 6), BOTH])
+    assert "launch_ambiguous" in holds(driver)["run-1"], holds(driver)
+    assert len(records(driver, "link_acceptance", node="node-a")) == 2
+    await drain(driver)
+
+
+async def test_one_manifest_with_a_stop_cause_and_a_hold_cause_commits_the_stop_alone(driver) -> None:
+    await driver.run([SUBMIT, FINISH, step("take_lock", "run-9", "node-a")])  # alone: a hold, unknown_run
+    node = driver.nodes["node-a"]
+    mark = worker_records.WorkerRecords(node.state)._watermark_path("run-1", 1)
+    write_record(mark, {"run": "run-1", "epoch": 1, "position": 99})
+    binding = os.path.join(node.state, worker_start.BINDING_FILE)
+    write_record(binding, {**read_record(binding, worker_start.BINDING_FIELDS), "generation": 10**6})
+    await driver.run([step("kill_worker", "node-a", None)])
+    await drain(driver)
+    assert sorted(driver.observer.catalogue().stop) == ["gen_ahead", "watermark_ahead"] and holds(driver) == {}
+    (hello,) = [
+        record["frame"] for record in records(driver, "delivery", type="hello", actor="controller")
+        if record["frame"]["watermarks"] and record["frame"]["watermarks"][0]["position"] == 99
+    ]
+    assert [entry["run"] for entry in hello["entries"] if entry["entry"] == "lock"] == ["run-9"]
+
+
+# ---- what does not ------------------------------------------------------------------------------------
+
+
+async def _queued(one: Driver) -> None:
+    await one.run([held_back("run-1", 3)])
+
+
+async def _running(one: Driver) -> None:
+    await one.run([SUBMIT])
+
+
+async def _unlinked(one: Driver) -> None:
+    await one.run([step("cut", "node-a")])
+
+
+async def _unanswered(one: Driver) -> None:
+    await one.run(STALLED_NOTE)
+
+
+async def _unheard(one: Driver) -> None:
+    # the report of the lost history is logged and does not arrive
+    await one.run([SUBMIT, step("stall", "node-a", "worker"), step("truncate_source", "run-1"), step("advance", 6)])
+
+
+async def _undelivered_stop(one: Driver) -> None:
+    one.causes.stopping.add("gen_ahead")  # as a delivery the controller let pass would leave it
+
+
+async def _stopped_with_an_engine(one: Driver) -> None:
+    await one.run([SUBMIT, step("inject", "unknown_binding", "run-1")])
+
+
+async def _stopped_without_a_process(one: Driver) -> None:
+    await one.run([SUBMIT, FINISH, step("inject", "unknown_binding", "run-1")])
+    await one._stop_worker(one.nodes["node-a"])
+    one._stop_launcher(one.nodes["node-b"])
+
+
+UNSETTLED = {
+    "queued": (_queued, "run run-1 was never assigned"),
+    "running": (_running, "run run-1 has neither a verdict of epoch 1 nor a hold"),
+    "unlinked": (_unlinked, "node-a has no welcomed link"),
+    "unanswered": (_unanswered, "command c-1 of run run-1 was never answered"),
+    "unheard": (_unheard, "worker:node-a observed history_unavailable of run run-1, which is not held"),
+    "undelivered_stop": (_undelivered_stop, "evidence of the stop (gen_ahead) was delivered: no stop"),
+    "stopped_with_an_engine": (_stopped_with_an_engine, "stopped with an engine of run run-1 alive"),
+    "stopped_without_a_worker": (_stopped_without_a_process, "stopped with the worker of node-a down"),
+    "stopped_without_a_launcher": (_stopped_without_a_process, "stopped with the launcher of node-b down"),
+}
+
+
+@pytest.mark.parametrize("name", UNSETTLED)
+async def test_what_keeps_a_state_from_being_settled(driver, name) -> None:
+    reaching, found = UNSETTLED[name]
+    await reaching(driver)
+    assert found in settled(driver), settled(driver)
+
+
+async def test_an_invariant_broken_on_the_way_fails_the_drain_with_its_prefix_and_moves(driver) -> None:
+    await driver.run([SUBMIT])
+    look, seen = driver.look, []
+
+    def planted() -> list[str]:
+        seen.append(driver.transitions)
+        return [*look(), *(["J1: planted"] if len(seen) == 3 else [])]
+
+    driver.look = planted
+    state = driver.transitions
+    with pytest.raises(DrainFailed) as failed:
+        await drain(driver, prefix=[SUBMIT])
+    report = str(failed.value)
+    assert f"the drain from transition {state} failed: after transition {state + 3}: J1: planted" in report
+    assert "0. submit('run-1', 'node-a', False)\ndrain moves:\n  1. " in report
+    # asked at each transition of the drain
+    assert seen == [state + 1, state + 2, state + 3] and len(failed.value.moves) == 3
+
+
+async def test_a_drain_that_quiesces_unsettled_fails(driver) -> None:
+    await driver.run([held_back("run-1", 3, releases=False)])
+    with pytest.raises(DrainFailed, match="not settled: run run-1 has neither a verdict of epoch 1 nor a hold"):
+        await drain(driver)
+
+
+# ---- a refused installation ---------------------------------------------------------------------------
+
+
+async def mixed_with_a_second_installation(one: Driver, script: dict[str, Any]) -> None:
+    """node-b has a verdicted run, a held one whose engine still runs and a queued job when it is
+    replaced; node-a has a run whose engine `script` drives."""
+    await one.run([
+        step("submit", "run-2", "node-b", False),
+        step("finish", "run-2"),
+        step("submit", "run-3", "node-b", False),
+        step("inject", "conflicting_event", "run-3"),
+        step("submit", "run-1", "node-a", False, script),
+        step("note", "run-1"),
+    ])
+    await one.replace_installation("node-b")
+    # its second dial: the first one's attempt was no higher than the registered installation's last
+    await one.run([step("reconnect", ("node-b",)), step("submit", "run-4", "node-b", False)])
+
+
+RELEASES = {"events": 3, "hold_at": 1, "hold_timeout": 600}
+
+
+async def test_drain_with_refused_installation(driver) -> None:
+    await mixed_with_a_second_installation(driver, RELEASES)
+    assert refused_nodes(driver) == {"node-b"} and seam.disabled_ids() == frozenset()
+    moves = await drain(driver)
+    assert "the engine of run run-1 releases itself" in moves and "the engine of run run-3 releases itself" in moves
+    assert outcomes(driver) == {("run-1", 1): "succeeded", ("run-2", 1): "succeeded"}
+    assert list(holds(driver)) == ["run-3"]
+    catalogue = driver.observer.catalogue()
+    assert [row["run"] for row in catalogue.assignments.values()].count("run-4") == 0  # owes nothing
+    assert "run-4" in [job["run"] for job in catalogue.jobs.values()]
+    # refused once: the installation that says the same again is not asked to
+    assert sum("hello" in move for move in moves) <= 1
+
+
+async def test_the_drain_with_the_refusal_disabled_fails(driver) -> None:
+    """Admitted, the fresh installation is handed the queued job as the registered one's, and nothing
+    of it ever comes back."""
+    with seam.disabled("impostor_refused"):
+        await mixed_with_a_second_installation(driver, RELEASES)
+        assert seam.bypassed()["impostor_refused"]
+        assert [row["run"] for row in driver.observer.catalogue().assignments.values()].count("run-4") == 1
+        with pytest.raises(DrainFailed, match="not settled: run run-4 has neither a verdict of epoch 1 nor a hold"):
+            await drain(driver)
+
+
+async def test_the_drain_fails_an_engine_that_never_exits_by_itself(driver) -> None:
+    await mixed_with_a_second_installation(driver, {"events": 3, "hold_at": 1})
+    with pytest.raises(DrainFailed, match="not settled: run run-1 has neither a verdict of epoch 1 nor a hold"):
+        await drain(driver)

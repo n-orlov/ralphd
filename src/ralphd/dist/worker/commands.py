@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -156,6 +157,8 @@ class Commands:
         self.fs = fs
         self._locks: dict[str, asyncio.Lock] = {}  # by command id
         self._running: dict[str, asyncio.Task[None] | None] = {}  # the executions in flight
+        self._of: dict[str, str] = {}  # command id -> assignment, of those executions
+        self._receiving: Counter[str] = Counter()  # assignment -> the frames being answered
         self._reissued: set[asyncio.Task[None]] = set()  # the aborts being sent again
         self._lost: set[str] = set()  # the ids whose latest abort request was lost
 
@@ -164,6 +167,11 @@ class Commands:
         for task in (*self._running.values(), *self._reissued):
             if task is not None:
                 task.cancel()
+
+    def answering(self, assignment: str) -> bool:
+        """Whether an answer of a command of `assignment` is still being made: its execution runs or a
+        frame of it is being received."""
+        return bool(self._receiving[assignment]) or any(self._of[command] == assignment for command in self._running)
 
     async def reissue(self, marked: Collection[str]) -> None:
         """At a process's start, before its first hello: send the launcher again the request of each
@@ -205,6 +213,16 @@ class Commands:
     ) -> dict[str, Any] | None:
         """What a `command` or `lookup` frame of `command` is answered with now, ``None`` when it is
         answered later or not at all. `binding` is the frame's, `generation` its binding's commit."""
+        assignment = binding["assignment"]
+        self._receiving[assignment] += 1
+        try:
+            return await self._received(frame_type, command, binding, generation)
+        finally:
+            self._receiving[assignment] -= 1
+
+    async def _received(
+        self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
+    ) -> dict[str, Any] | None:
         async with self._locks.setdefault(command, asyncio.Lock()):
             held = self.store.command(command)
             if held is None:
@@ -268,7 +286,7 @@ class Commands:
 
     async def _start(self, command: str, binding: Mapping[str, Any], generation: int) -> None:
         """Register the execution, write ``begin`` and only then run it."""
-        self._running[command] = None
+        self._running[command], self._of[command] = None, binding["assignment"]
         try:
             await self.store.begin_command(command, binding, generation)
         except BaseException:

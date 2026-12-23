@@ -591,6 +591,32 @@ transition the run locks the tap has held must be those the kernel has held. The
 the same seed gives the same ids, transitions and catalogue. A failed schedule prints its base seed, its
 index, the steps run and the command that replays it.
 
+### The drain
+
+`ralphd.testing.distfake.drain` runs a reachable state of a schedule to quiescence. A state is what the
+driver stands at after one of its transitions; a copy of it is made by replaying the schedule up to that
+transition (`reach`). The drain lifts every fault (what a fault kept is delivered) and takes no operator
+command and no injection. It moves in this order: the frames that wait at the controller, each `hello`,
+the frames that wait at a worker, each link in send order, with what a process then sends and does done
+at once; a launcher's look; an engine's step; the controller's dispatch; and last the clocks, on to the
+next deadline that does anything. It lets every node the controller does not refuse dial. Each move is a
+transition, and J1 to J8 are asked after it.
+
+A heartbeat is no transition, nor is a timer that changes nothing, a reconnect under the stop, or a
+reconnect of a refused installation whose run root holds what it did at the refusal. A retry the protocol
+has enabled counts. When nothing else moves, an engine holding with a timeout in its script releases
+itself. A state quiet for a minute of the clocks is quiescent. Quiescence at transition 400 passes, and a
+401st transition fails the drain.
+
+A quiescent state must be settled. Without a stop: every submitted run has a verdict of its latest epoch
+or a hold, every bound command of an unheld run has its answer, every history, predecessor, position or
+lock report a worker logged has its run held, no stop evidence was delivered and every node the
+controller does not refuse has a welcomed link. A refused installation is owed no link and no first
+assignment, and its worker's logged reports are not asked for; each assignment it has must have its
+verdict or its run a hold. Under the stop: every worker and launcher is up and no engine its launcher
+controls is alive; a detached one is not waited for, and commands may stay unanswered. Every cause J5
+holds due by the drain's end must be committed.
+
 ### Installations and provisioning
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
@@ -917,6 +943,15 @@ written after a link's `hello` was sent has its frame sent after that link's `we
 next `hello` carries the state `live`, and no later link sends the frame again. A `live` record is not
 redelivered: a resend is for a `pending` record, or for one still `sent` that the manifest lacks. An
 engine first seen `exited` leaves its record `pending`.
+
+**A state only a manifest tells.** No frame says that a launcher reads an assignment `ambiguous` or
+`unreadable`, or reads `none`, `cancelled` or `refused` beside a `live` record. A worker that reads one
+drops its link, once an assignment in the life of its process, and the `hello` of the next link carries
+the state, which holds the run ("The compatibility table"). The hold does not wait for a link to fail by
+itself. An answer of a held run is not applied, so the worker first lets the assignment's commands be
+answered and every answer sent have its link ack, looking again each second. A command whose frame is
+still on its way then stays unanswered, as under any hold. A link still being dialled is left to stand:
+its `hello` is not read yet.
 
 A write of `live` that failed is made again at the next look, even where the record already reads `live`
 and only its directory's sync failed. Until it succeeds no `live` frame is sent and nothing of that

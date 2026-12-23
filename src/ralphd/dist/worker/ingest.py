@@ -15,6 +15,11 @@ before its events. A write that failed, even one that left the record reading ``
 first, and nothing of that engine is buffered until it succeeds. An engine first seen ``exited`` leaves
 its record ``pending``.
 
+A launcher state that only a manifest can tell the controller of has no frame of its own:
+``ambiguous`` or ``unreadable``, or, beside a ``live`` record, one that says the engine never started.
+`Ingestor` then asks for a new `hello` (`unproven`), which carries it, at each look until one is due,
+and never again for that assignment.
+
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
 or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
 start, or by a frame of a link. An exited engine's source is read once.
@@ -69,6 +74,8 @@ CASES: tuple[str, ...] = (
 Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
 # `report(entry)`: send one logged evidence entry on the live link, if there is one
 Report = Callable[[Mapping[str, Any]], Awaitable[None]]
+# the launcher states that prove nothing of an assignment (P.8 row 1)
+UNPROVEN: tuple[str, ...] = ("ambiguous", "unreadable")
 
 
 class HistoryUnavailable(Exception):
@@ -218,15 +225,20 @@ class Ingestor:
         clock: Clock,
         buffered: Callable[[], Awaitable[None]] | None = None,
         live: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        unproven: Callable[[str], bool] | None = None,
         fs: Filesystem = REAL,
     ) -> None:
         """`fs` reads the engines' files. `buffered` is told after each look, for the link to send
-        what there now is. `live` is told of each record once it is written ``live``."""
+        what there now is. `live` is told of each record once it is written ``live``. `unproven` is
+        asked for a new `hello` on behalf of an assignment, and is false while it cannot give one."""
         self.store = store
         self.query = query
         self.report = report
         self.buffered = buffered
         self.live = live
+        self.unproven = unproven
+        self._told: set[str] = set()  # assignments a new `hello` was given for
+        self._due: set[str] = set()  # and those it is still to be given for
         self.run_root = os.fspath(run_root)
         self.clock = clock
         self.fs = fs
@@ -282,7 +294,11 @@ class Ingestor:
             await self.report(entry)
         if self.buffered is not None:
             await self.buffered()
-        return again
+        for assignment in sorted(self._due):
+            if self.unproven(assignment):
+                self._due.remove(assignment)
+                self._told.add(assignment)
+        return again or bool(self._due)
 
     def _reports(self) -> list[dict[str, Any]]:
         return [entry for entry in self.store.evidence() if entry["kind"] == HISTORY_KIND]
@@ -295,6 +311,7 @@ class Ingestor:
         except (EOFError, codec.CodecError, LauncherMismatch) as exc:
             print(f"worker: the launcher's state of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
             return True
+        self._tell(record, reply["state"])
         if reply["state"] in frames.NEVER_STARTED_OUTCOME:
             await self._complete(record, reply)
             return False
@@ -331,6 +348,16 @@ class Ingestor:
             return True
         self._done.add(assignment)
         return False
+
+    def _tell(self, record: Mapping[str, Any], state: str) -> None:
+        """Note that a new `hello` is due when the controller can learn of `state` from a manifest
+        alone."""
+        assignment = record["assignment"]
+        lost = record["state"] == "live" and (state == "none" or state in frames.NEVER_STARTED_OUTCOME)
+        if self.unproven is None or assignment in self._told | self._due or not (state in UNPROVEN or lost):
+            return
+        self._due.add(assignment)
+        print(f"worker: a new hello is due: the launcher reads {assignment} {state}", file=sys.stderr, flush=True)
 
     async def _complete(self, record: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
         """Write the completion tuple of `record` into it, when `reply` and what was ingested give

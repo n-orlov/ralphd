@@ -35,6 +35,7 @@ from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.launcher_client import LauncherClient, LauncherMismatch
+from ralphd.dist.worker.link import Renewal
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import manifests
@@ -46,6 +47,11 @@ pytestmark = pytest.mark.component
 
 BOUND = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
 ANSWER = {"answer": "ok", "result": None, "source": "engine"}
+
+
+class KeptLink(Renewal):
+    def __call__(self) -> None:
+        return None
 
 
 class Node:
@@ -131,16 +137,21 @@ class Node:
 
     @contextlib.asynccontextmanager
     async def running(self, url: str):
-        """The start sequence of the checked installation, until the block ends."""
+        """The start sequence of the checked installation, until the block ends.
+
+        The worker keeps its link whatever its launcher reads: an engine of ``/bin/true`` is
+        ``ambiguous`` as soon as it has exited, at a moment no test chooses."""
         installation = worker_start.check_installation(str(self.state), str(self.run_root))
         worker = Worker(clock=self.clock, store=self.records, jitter=self.jitter)
-        task = asyncio.ensure_future(worker_start.serve_forever(worker, self.config(url), installation))
-        try:
-            yield task
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(worker_start, "Renewal", KeptLink)
+            task = asyncio.ensure_future(worker_start.serve_forever(worker, self.config(url), installation))
+            try:
+                yield task
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     def jitter(self) -> float:
         """No part off a backoff. The link draws it as it goes to sleep, with nothing awaited between,

@@ -53,7 +53,7 @@ from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherClient
-from ralphd.dist.worker.link import backoff, stay_linked
+from ralphd.dist.worker.link import Renewal, backoff, stay_linked
 from ralphd.dist.worker.records import (  # noqa: F401  (the directory names are this layout's too)
     ASSIGNMENTS_DIR,
     BINDING_FIELDS,
@@ -328,6 +328,16 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         answered=answered,
         acted=lambda: ingestor.wake(),
     )
+    renewal = Renewal()
+
+    def unproven(assignment):
+        # the `hello` to come holds the run, and an answer of a held run is not applied: the link
+        # stands until the assignment's commands are answered on it
+        if commands.answering(assignment) or (newest is not None and newest.owes_answer()):
+            return False
+        renewal()
+        return True
+
     ingestor = Ingestor(
         store=worker.store,
         query=launcher.query,
@@ -336,6 +346,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         clock=worker.clock,
         buffered=publish,
         live=running_engine,
+        unproven=unproven,
     )
     launches = Launches(
         store=worker.store,
@@ -373,7 +384,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             running.create_task(launches.run())
             running.create_task(ingestor.run())
             running.create_task(
-                stay_linked(scanner, config, session, jitter=worker.jitter, context=context)
+                stay_linked(scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal)
             )
     finally:
         commands.close()

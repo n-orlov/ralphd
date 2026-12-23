@@ -61,6 +61,7 @@ class Catalogue:
     advertised: Mapping[tuple[str, int], int] = field(default_factory=dict)  # (run, epoch) -> buffered seq
     held_since: Mapping[str, int] = field(default_factory=dict)  # run -> its first hold's generation
     stopped_since: int | None = None  # the stop's generation
+    jobs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # job id -> run, node asked for
 
 
 @dataclass(frozen=True)
@@ -214,6 +215,10 @@ class Observer:
                 )},
                 held_since=dict(self._rows("SELECT run_id, MIN(generation) FROM holds GROUP BY run_id")),
                 stopped_since=stopped[0][0] if stopped else None,
+                jobs={
+                    job: {"run": run, "node": node}
+                    for job, run, node in self._rows("SELECT job_id, run_id, node FROM jobs")
+                },
             )
 
 

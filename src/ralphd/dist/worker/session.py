@@ -184,6 +184,10 @@ class Session:
             raise Unacceptable(str(exc)) from None
         self.handled()
 
+    def owes_answer(self) -> bool:
+        """Whether a command's answer sent on this link, still up, awaits its link ack."""
+        return not self._closed and any(one.command is not None for one in self._unacked.values())
+
     def close(self) -> None:
         """The link is over: nothing more is sent on it."""
         self._closed = True

@@ -193,6 +193,18 @@ class SocketLink:
             pass
 
 
+class Renewal:
+    """Ends the link the worker has, for a new `hello` to carry what no frame tells. A link still being
+    dialled stands: its `hello` is not read yet."""
+
+    def __init__(self) -> None:
+        self.link: SocketLink | None = None
+
+    def __call__(self) -> None:
+        if self.link is not None and self.link.connection is not None:
+            self.link.abort()
+
+
 async def stay_linked(
     scanner: Scanner,
     config: dict[str, Any],
@@ -200,9 +212,11 @@ async def stay_linked(
     *,
     jitter: Callable[[], float],
     context: ssl.SSLContext | None = None,
+    renewal: Renewal | None = None,
 ) -> None:
     """Dial the configured controller, say hello and serve the link until cancelled. `jitter` draws
-    from [0, 1) for each backoff, and `context` is what a `wss://` controller is verified with."""
+    from [0, 1) for each backoff, `context` is what a `wss://` controller is verified with and
+    `renewal` is told of each link."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
@@ -212,6 +226,8 @@ async def stay_linked(
     async def dial(attempt: int) -> SocketLink:
         nonlocal current
         current = SocketLink(clock=clock, deadline=deadline, attempt=attempt, context=context)
+        if renewal is not None:
+            renewal.link = current
         await current.open(config["controller_url"])
         return current
 

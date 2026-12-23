@@ -732,6 +732,7 @@ class Causes:
         self.beaten: dict[str, int] = {}  # node -> the highest attempt accepted or failed
         self.died: set[str] = set()  # every launcher and engine actor that ever died
         self.owed: set[Cause] = set()  # due at the drain's end
+        self.stopping: set[str] = set()  # the stop causes of the evidence delivered
         # worker -> the attempt of its last hello and the link its welcome gave it, each once known
         self.dialled: dict[str, tuple[int | None, int | None]] = {}
         self.unlogged: dict[str, set[Cause]] = {}  # worker -> owed by refusals it has not logged
@@ -885,6 +886,7 @@ class Causes:
                 steps.append(_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten))
 
         after = durable.catalogue
+        self.stopping |= {cause for run, cause in must if run is None}
         was, now = _causes(self.before), _causes(after)
         found += [f"J5: {_named(one)} is gone" for one in sorted(was - now, key=str)]
         found += [f"J5: {_named(one)} was required and is not committed" for one in sorted(must - now, key=str)]

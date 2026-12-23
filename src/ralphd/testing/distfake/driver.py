@@ -105,6 +105,11 @@ class OracleFailed(AssertionError):
     pass
 
 
+class Halted(BaseException):
+    """The driver stands at the transition it was told to halt at (`Driver.halt_at`). No handler of
+    the code under test takes it for an error."""
+
+
 def default_script() -> dict[str, Any]:
     return {"events": 3, "hold_at": 1, "hold_timeout": HOLD_TIMEOUT}
 
@@ -130,8 +135,13 @@ class Driver:
         self.done: Counter[str] = Counter()  # the steps that did something
         self.reached: Counter[str] = Counter()  # the barriers a process died at
         self.transitions = 0
+        self.halt_at: int | None = None  # raise `Halted` after this transition, its checks made
+        # False, set before `start`: nothing is synced to disk, neither by `os.fsync` nor by the
+        # catalogue. A process death here discards objects and loses nothing that was written.
+        self.synced = True
         self.control: _Control | None = None
         self.nodes: dict[str, _Node] = {name: _Node(name, self.directory / name) for name in scheduling.NODES}
+        self.retired: list[Path] = []  # the run roots of installations replaced
         self.engines: list[_Engine] = []
         self.wires: list[_Wire] = []
         self.foreign: dict[tuple[str, str], RunLock] = {}  # (run, node) -> an unrelated holder's lock
@@ -153,6 +163,8 @@ class Driver:
         """A new catalogue with both nodes registered, every process running and every node linked."""
         ids = random.Random(self.chance.random())
         self.patch(uuid, "uuid4", lambda: uuid.UUID(int=ids.getrandbits(128), version=4))
+        if not self.synced:
+            self.patch(os, "fsync", lambda fd: None)
         self.patch(transport, "dial", self._dial)
         self.patch(signal, "pidfd_send_signal", self._signalling(signal.pidfd_send_signal))
         self.patch(self.parts.worker_start, "LauncherClient", self._client)
@@ -181,6 +193,29 @@ class Driver:
         self.causes = Causes(self.observer.catalogue())
         self.verdicts, self.standing = Verdicts(), Standing()
         self._looked = 0  # the tap's records the epochs oracle has read
+
+    async def replace_installation(self, name: str) -> None:
+        """A fresh installation takes the node's name, and dials. The registered one is gone, its
+        engines left to run in its run root, which the oracles go on reading."""
+        node = self.nodes[name]
+        await self._stop_worker(node)
+        self._stop_launcher(node)
+        self.tap.died(f"worker:{name}")
+        self.tap.died(f"launcher:{name}")
+        self.retired.append(node.run_root)
+        fresh = self.directory / name / f"installation-{len(self.retired)}"
+        node.state, node.run_root = fresh / "state", fresh / "runs"
+        node.identity = self.parts.worker_start.init_installation(str(node.state), str(node.run_root))
+        self._start_launcher(node)
+        self._start_worker(node)
+        await self._moved()
+        await self.settle()
+        await self._step_reconnect((name,))
+        await self.settle()
+
+    def run_roots(self) -> list[Path]:
+        """Every run root there has been."""
+        return [*(node.run_root for node in self.nodes.values()), *self.retired]
 
     async def close(self) -> None:
         for task in self.asked:
@@ -270,15 +305,18 @@ class Driver:
         if problems:
             raise OracleFailed(f"after transition {self.transitions}: " + "; ".join(problems))
         self._check_locks()
+        if self.transitions == self.halt_at:
+            self.halt_at = None
+            raise Halted
 
     def _check_locks(self) -> None:
         """Fail where the tap, all that J5 knows a lock by, tells another holder than the kernel does."""
         told = {where for where, _ in self.causes.held}
-        for node in self.nodes.values():
-            for run in _names(node.run_root):
+        for run_root in self.run_roots():
+            for run in _names(run_root):
                 if run.startswith("."):
                     continue  # the launcher's own, and the marker
-                run_dir = os.path.normpath(node.run_root / run)
+                run_dir = os.path.normpath(run_root / run)
                 if (read_lock(run_dir) is LockState.HELD) != (run_dir in told):
                     raise AssertionError(
                         f"after transition {self.transitions}: the tap has the lock of {run_dir}"
@@ -287,7 +325,7 @@ class Driver:
 
     def look(self) -> list[str]:
         """What the oracles find in what is durable now."""
-        durable = observed.read_durable(self.observer, [node.run_root for node in self.nodes.values()])
+        durable = observed.read_durable(self.observer, self.run_roots())
         records = self.tap.records
         fresh, self._looked = records[self._looked:], len(records)
         return [
@@ -343,17 +381,21 @@ class Driver:
                 queue, end = wire.queued[side], wire.ends[side]
                 if end.dead:
                     queue.clear()
-                if not queue:
-                    continue
-                message = queue.popleft()
-                if message is _CLOSED:
-                    end.lost()
-                else:
-                    actor = CONTROLLER if side == "controller" else f"worker:{wire.node}"
-                    self.tap.delivered(actor, message, injected=message in wire.forged)
-                    end.inbox.put_nowait(message)
-                return True
+                if queue:
+                    self._hand(wire, side)
+                    return True
         return False
+
+    def _hand(self, wire: _Wire, side: str) -> None:
+        """Hand the oldest frame queued to the `side` end of a link to that end."""
+        message = wire.queued[side].popleft()
+        end = wire.ends[side]
+        if message is _CLOSED:
+            end.lost()
+        else:
+            actor = CONTROLLER if side == "controller" else f"worker:{wire.node}"
+            self.tap.delivered(actor, message, injected=message in wire.forged)
+            end.inbox.put_nowait(message)
 
     def _step_an_engine(self) -> bool:
         for engine in self.engines:
@@ -441,6 +483,8 @@ class Driver:
 
         lock = parts.controller_start.take_lock(self.catalogue)
         conn = parts.controller_start.open_catalogue(self.catalogue, connect=connect)
+        if not self.synced:
+            conn.execute("PRAGMA synchronous=OFF")
         clock = self._clock()
         controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT)
         self.tap.links(controller)

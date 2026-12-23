@@ -517,6 +517,51 @@ async def test_a_position_refused_for_another_installations_assignment_is_a_conf
     assert judged.kind == "contradiction" and rig.holds() == [("run-1", "conflicting_copy")]
 
 
+@pytest.mark.parametrize(
+    ("state", "while_live", "asked"),
+    [
+        ("ambiguous", False, 1),
+        ("unreadable", False, 1),
+        ("ambiguous", True, 1),
+        ("unreadable", True, 1),
+        ("none", True, 1),
+        ("cancelled", True, 1),
+        ("refused", True, 1),
+        ("none", False, 0),
+        ("starting", False, 0),
+        ("cancelled", False, 0),
+        ("refused", False, 0),
+        ("live", True, 0),
+    ],
+)
+async def test_a_state_only_a_manifest_can_tell_asks_for_a_new_hello_once(rig, state, while_live, asked) -> None:
+    """`while_live` is the record's state as the launcher reads `state`."""
+    due: list[str] = []
+    ready = False  # whether a new hello can be given yet
+
+    def give(assignment: str) -> bool:
+        if ready:
+            due.append(assignment)
+        return ready
+
+    rig.ingestor.unproven = give
+    await rig.prepare()
+    engine = rig.engine(hold_at=1)
+    assert engine.start() and engine.step()
+    if while_live:
+        await rig.ingestor.ingest()
+    assert rig.records.assignment("a-1")["state"] == ("live" if while_live else "pending") and due == []
+    rig.state_override = state
+    # while none can be given it is asked for again, and the looks go on
+    assert await rig.ingestor.ingest() or not asked
+    assert await rig.ingestor.ingest() or not asked
+    assert due == []
+    ready = True
+    for _ in range(3):
+        await rig.ingestor.ingest()
+    assert due == ["a-1"] * asked
+
+
 async def test_the_loop_looks_at_once_and_after_each_pause(rig) -> None:
     await rig.prepare()
     engine = rig.engine()
