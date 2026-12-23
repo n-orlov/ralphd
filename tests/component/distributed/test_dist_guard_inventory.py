@@ -1,7 +1,9 @@
 """F.2's guard inventory: `ralphd.dist.controller.guards.GUARDS` against a map written apart from it,
 against every id the page and the code name, and against each witness's own run.
 
-The expected map below is copied from F.2, never derived from the registry. `test_guard_inventory`
+The expected map below is written from F.2 and the witness modules, never derived from the registry,
+and names each witness in full: two scenarios of one guard may share a variant and a category (row 72's
+event and command frames), so nothing less tells one from the other. `test_guard_inventory`
 calls each witness as pytest would, with its module's fixtures, and asks the seam whether the guard's
 decision was reached.
 """
@@ -33,127 +35,141 @@ SOURCE = REPO / "src" / "ralphd"
 
 # ---- the expected map -------------------------------------------------------------------------------
 
-# F.2's table without its two oracle controls: guard (two where the row names two), variant, category
+# F.2's table without its two oracle controls: guard (two where the row names two), variant, category,
+# the test_dist_guards_* module its scenario is in, and the test when it is not test_guard_<first guard>
 ROWS = """
-final_mark_equals_source death_before_mark J5
-mark_required empty_source_no_mark drain
-ingest_within_mark ingest_before_mark_fsync J2
-source_before_identity live_before_source J5
-seq_gap_is_contradiction gap_beyond_settled_final J5
-seq_gap_is_contradiction gap J5
-nothing_above_final event_after_settlement J2
-worker_refuses_live_predecessor first_grant J5
-worker_refuses_live_predecessor resend_after_cut J5
-worker_refuses_live_predecessor resend_to_restarted_worker J5
-answer_from_evidence premature_ok_at_forward J3
-command_admission never_spawned J3
-command_admission matched_still_pending J3
-durable_negative_answer lost_superseded J3
-command_state_at_send authority_ends_before_send drain
-id_bound_once second_binding J3
-finished_record_answer abort_after_finish J3
-signal_proves_abort signalled_without_exit_record J3
-retry_keeps_command_id retry_drops_id J3
-entry_agrees_with_launcher wrong_outcome J5
-entry_agrees_with_launcher never_started_flipped J5
-frame_agrees_with_launcher finished_frame J5
-tuple_validated final_below_committed_valid_evidence J5
-first_tuple_final second_tuple J5
-tuple_validated+entry_agrees_with_launcher null_evidence_wrong_outcome J5
-every_entry_cause wrong_outcome_and_intruder J5
-unlisted_pair_holds own_engine_lock J5
-never_started_tuple invalid_payload_refusal drain
-hold_admission abort_result_under_hold J7
-causes_before_apply+entry_agrees_with_launcher lost_acceptance_then_null_evidence J7
-causes_before_apply result_conflict J7
-stop_records_every_cause two_stop_causes J5
-held_evidence_still_judged history_conflict_under_hold J5
-no_start_without_frame pending_under_hold J7
-no_start_without_frame restart_starts_pending J1
-log_every_foreign_lock pending_lock_lost_hello drain
-observation_beside_any_record intruder_after_finished J5
-evidence_logged_before_send worker_death_before_hello_holder_releases drain
-missing_record_holds running drain
-missing_record_after_tuple completion_pending J5
-settled_orphan_record_missing identical_orphan J5
-orphan_command_entries orphan_entry J5
-manifest_self_consistent pending_beside_finished_tuple J5
-manifest_self_consistent two_final_tuples J7
-manifest_self_consistent two_results J7
-drop_superseded_hello older_link J5
-payload_digest_check changed_payload J5
-impostor_refused impostor_hello J5
-withdraw_on_failed_scan empty_manifest_misread J5
-failed_scan_counts_attempt watermark J5
-header_before_withdrawal header_precedes J5
-first_binding_needs_empty_manifest unbound_with_entries J5
-welcome_names_own_only own_runs_only J5
-ack_range_check ack_above J5
-ack_refusal_reported ack_above_holds J5
-ack_refusal_reported welcome_position_above J5
-abort_request_retried abort_lost drain
-abort_reissued_at_start parked_abort drain
-reissue_every_start lost_across_second_crash drain
-reissue_every_start launcher_then_crash drain
-probe_before_never_started holder_before_cancel_probe J5
-abort_bars_launch controller_restart J8
-unmatched_exit_ambiguous exit_before_identity J5
-starting_before_spawn no_wal_double_spawn J1
-live_vs_completion_pending live_record J5
-lock_read_by_holder later_epoch_holder J5
-scan_until_stable launcher_lock_race J5
-live_vs_never_started live_then_cancelled J6
-readopt_pending_live pending_with_live_engine J5
-ledger_atomic dispatch_race J4
-dispose_refused_frames held_frame drain
-end_link_on_dead_frame invalid_frame drain
-end_link_on_dead_frame invalid_frame drain
-owned_by_reporter crossed_result J5
-owned_by_reporter foreign_assignment_entry J5
-owned_by_reporter foreign_completion J5
-missing_check_own_only cross_counted J5
+final_mark_equals_source death_before_mark J5 completion
+mark_required empty_source_no_mark drain completion
+ingest_within_mark ingest_before_mark_fsync J2 events
+source_before_identity live_before_source J5 events
+seq_gap_is_contradiction gap_beyond_settled_final J5 completion
+seq_gap_is_contradiction gap J5 events
+nothing_above_final event_after_settlement J2 completion
+worker_refuses_live_predecessor first_grant J5 resume
+worker_refuses_live_predecessor resend_after_cut J5 resume
+worker_refuses_live_predecessor resend_to_restarted_worker J5 resume
+answer_from_evidence premature_ok_at_forward J3 commands
+command_admission never_spawned J3 commands
+command_admission matched_still_pending J3 commands
+durable_negative_answer lost_superseded J3 commands
+command_state_at_send authority_ends_before_send drain commands
+id_bound_once second_binding J3 commands
+finished_record_answer abort_after_finish J3 abort
+signal_proves_abort signalled_without_exit_record J3 abort
+retry_keeps_command_id retry_drops_id J3 abort
+entry_agrees_with_launcher wrong_outcome J5 completion
+entry_agrees_with_launcher never_started_flipped J5 completion
+frame_agrees_with_launcher finished_frame J5 completion
+tuple_validated final_below_committed_valid_evidence J5 completion
+first_tuple_final second_tuple J5 completion
+tuple_validated+entry_agrees_with_launcher null_evidence_wrong_outcome J5 completion
+every_entry_cause wrong_outcome_and_intruder J5 evidence
+unlisted_pair_holds own_engine_lock J5 evidence
+never_started_tuple invalid_payload_refusal drain completion
+hold_admission abort_result_under_hold J7 abort
+causes_before_apply+entry_agrees_with_launcher lost_acceptance_then_null_evidence J7 completion
+causes_before_apply result_conflict J7 commands
+stop_records_every_cause two_stop_causes J5 manifest
+held_evidence_still_judged history_conflict_under_hold J5 resume
+no_start_without_frame pending_under_hold J7 assignment
+no_start_without_frame restart_starts_pending J1 assignment test_guard_no_start_without_frame_restart
+log_every_foreign_lock pending_lock_lost_hello drain worker
+observation_beside_any_record intruder_after_finished J5 evidence
+evidence_logged_before_send worker_death_before_hello_holder_releases drain worker
+missing_record_holds running drain evidence
+missing_record_after_tuple completion_pending J5 evidence
+settled_orphan_record_missing identical_orphan J5 evidence
+orphan_command_entries orphan_entry J5 evidence
+manifest_self_consistent pending_beside_finished_tuple J5 manifest
+manifest_self_consistent two_final_tuples J7 manifest
+manifest_self_consistent two_results J7 manifest
+drop_superseded_hello older_link J5 events
+payload_digest_check changed_payload J5 manifest
+impostor_refused impostor_hello J5 assignment
+withdraw_on_failed_scan empty_manifest_misread J5 worker
+failed_scan_counts_attempt watermark J5 manifest
+header_before_withdrawal header_precedes J5 manifest
+first_binding_needs_empty_manifest unbound_with_entries J5 manifest
+welcome_names_own_only own_runs_only J5 evidence
+ack_range_check ack_above J5 events
+ack_refusal_reported ack_above_holds J5 events
+ack_refusal_reported welcome_position_above J5 events
+abort_request_retried abort_lost drain abort
+abort_reissued_at_start parked_abort drain abort
+reissue_every_start lost_across_second_crash drain abort
+reissue_every_start launcher_then_crash drain abort test_guard_reissue_every_start_after_a_launcher_restart
+probe_before_never_started holder_before_cancel_probe J5 abort
+abort_bars_launch controller_restart J8 abort
+unmatched_exit_ambiguous exit_before_identity J5 launcher
+starting_before_spawn no_wal_double_spawn J1 launcher
+live_vs_completion_pending live_record J5 evidence
+lock_read_by_holder later_epoch_holder J5 resume
+scan_until_stable launcher_lock_race J5 worker
+live_vs_never_started live_then_cancelled J6 evidence
+readopt_pending_live pending_with_live_engine J5 worker
+ledger_atomic dispatch_race J4 assignment
+dispose_refused_frames held_frame drain commands
+end_link_on_dead_frame invalid_frame drain events
+end_link_on_dead_frame invalid_frame drain commands
+owned_by_reporter crossed_result J5 evidence
+owned_by_reporter foreign_assignment_entry J5 evidence
+owned_by_reporter foreign_completion J5 evidence
+missing_check_own_only cross_counted J5 evidence
 """
 
-# F.2's text on the guards outside the table
-OUTSIDE = {
-    "drain": "event_ack_recovery",
-    "J1": "resend_only_if_assignable send_revalidates",
-    "J2": "link_order prefix_verified_before_send",
-    "J3": "unfinished_is_final abort_effect_per_id epoch_check welcome_binding",
-    "J4": "resume_needs_verdict",
-    "J5": "lock_held_across_decision record_equality manifest_digest_check other_root_is_copy "
-    "final_not_below_buffered launcher_scoped launcher_probe_serialized failed_scan_header_only",
-    "J6": "launcher_start_reconcile pidfd_signal completion_built_from_evidence",
-    "J7": "holds_never_lift stop_admission stop_terminal",
-}
-# the refusals each of the refusal guards gives, as the page's refusal matrix names them
-REFUSALS = {
-    "abort_needs_live_link": "abort_unavailable_offline abort_not_accepted already_finished",
-    "codec_before_compare": "codec",
-    "command_refused_offline": "node_unreachable",
-    "owner_check": "run_owned",
-    "run_root_binding": "launcher_mismatch",
-    "welcome_catalogue_check": "catalogue_mismatch",
-    "worker_locked": "worker_locked",
-}
+# F.2's text on the guards outside the table: guard, category (or the refusal codes the page's refusal
+# matrix names, for a guard whose kill shows as a refusal), and the test that reaches it
+OUTSIDE = """
+event_ack_recovery drain test_dist_links.py::test_a_lost_event_ack_is_recovered_by_a_position_query
+resend_only_if_assignable J1 test_dist_dispatch.py::test_authority_is_reissued_only_for_an_assignable_assignment[held-resend_only_if_assignable]
+send_revalidates J1 test_dist_dispatch.py::test_a_send_is_checked_again_as_it_is_queued[assignment]
+link_order J2 test_dist_events_faults.py::test_duplicated_reordered_and_delayed_frames_commit_each_event_once_in_order
+prefix_verified_before_send J2 test_distfake_tap.py::test_an_event_committed_under_a_mark_that_does_not_verify_it_violates_j2_alone[chain-first_event-disabled]
+unfinished_is_final J3 test_dist_commands_worker.py::test_a_begin_without_done_is_unfinished_for_good_after_a_restart[command]
+abort_effect_per_id J3 test_dist_commands_worker.py::test_two_aborts_one_disposition_two_answers[with_a_retry]
+epoch_check J3 test_dist_assignment.py::test_the_engine_applies_a_command_of_its_own_epoch_alone
+welcome_binding J3 test_dist_binding.py::test_without_the_binding_work_is_applied_unbound
+resume_needs_verdict J4 test_dist_resume_rules.py::test_resume_not_settled
+lock_held_across_decision J5 test_dist_launcher.py::test_a_never_started_decision_holds_the_run_lock_until_it_is_durable[invalid]
+record_equality J5 test_dist_manifest_admission.py::test_the_scenario_fails_without_the_guard[record_equality]
+manifest_digest_check J5 test_dist_manifest_admission.py::test_the_scenario_fails_without_the_guard[manifest_digest_check]
+other_root_is_copy J5 test_dist_refusal_matrix_holds.py::test_second_root_engine_is_conflicting_copy
+final_not_below_buffered J5 test_dist_completion.py::test_a_final_below_the_buffered_events_conflicts_at_a_finished_frame
+launcher_scoped J5 test_dist_launcher.py::test_a_second_launcher_of_the_run_root_is_refused
+launcher_probe_serialized J5 test_dist_launcher.py::test_without_a_marker_nothing_starts[None]
+failed_scan_header_only J5 test_dist_worker_scan.py::test_a_failed_scan_is_retried_after_the_backoff
+launcher_start_reconcile J6 test_dist_launcher_reconcile.py::test_a_free_lock_with_no_exit_record_is_ambiguous[live]
+pidfd_signal J6 test_dist_launcher_effects.py::test_begin_is_durable_before_the_signal_and_signalled_before_the_reply[cancel]
+completion_built_from_evidence J6 test_dist_ingest.py::test_ingestion_buffers_each_verified_line_and_resumes_after_a_restart
+holds_never_lift J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[holds_never_lift]
+stop_admission J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[stop_admission]
+stop_terminal J7 test_dist_classification.py::test_the_scenario_fails_without_the_guard[stop_terminal]
+abort_needs_live_link abort_unavailable_offline,abort_not_accepted,already_finished test_dist_abort.py::test_the_abort_refusals_are_the_live_link_decision[finished]
+codec_before_compare codec test_dist_classification.py::test_what_the_codec_refuses_waits_for_the_codec_class
+command_refused_offline node_unreachable test_dist_commands_controller.py::test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding[no-link]
+owner_check run_owned test_dist_admin.py::test_a_second_job_for_a_run_is_refused
+run_root_binding launcher_mismatch test_dist_worker_start.py::test_the_worker_checks_the_launchers_answer_and_sends_nothing_more[marker]
+welcome_catalogue_check catalogue_mismatch test_dist_binding.py::test_without_the_catalogue_check_another_catalogues_work_is_taken
+worker_locked worker_locked test_dist_worker_records.py::test_a_second_worker_on_a_state_directory_is_refused
+"""
 TABLE_WITNESSES = 77  # 76 rows, row 72 with a command variant beside its event one
 
 
 def expected_map() -> dict[str, list[tuple]]:
-    """Guard id -> what each of its witnesses must show: (variant, category) for a table guard,
-    (category, codes) for any other."""
+    """Guard id -> what the registry must say of each of its witnesses: (node, category, codes)."""
     found: dict[str, list[tuple]] = {}
     for line in ROWS.strip().splitlines():
-        guards, variant, category = line.split()
-        for guard in guards.split("+"):
-            found.setdefault(guard, []).append((variant, category))
-    for category, ids in OUTSIDE.items():
-        for guard in ids.split():
-            assert guard not in found
-            found[guard] = [(category, ())]
-    for guard, codes in REFUSALS.items():
-        assert guard not in found
-        found[guard] = [(REFUSAL, tuple(codes.split()))]
+        guards, variant, category, module, *other = line.split()
+        ids = guards.split("+")
+        function = other[0] if other else f"test_guard_{ids[0]}"
+        for guard in ids:
+            node = f"test_dist_guards_{module}.py::{function}[{variant}]"
+            found.setdefault(guard, []).append((node, category, ()))
+    outside = [line.split() for line in OUTSIDE.strip().splitlines()]
+    assert found.keys().isdisjoint(guard for guard, _, _ in outside), "a guard of the table is listed again"
+    for guard, shown, node in outside:
+        category, codes = (shown, ()) if shown in CATEGORIES else (REFUSAL, tuple(shown.split(",")))
+        found.setdefault(guard, []).append((node, category, codes))
     return found
 
 
@@ -165,20 +181,8 @@ def split_node(node: str) -> tuple[str, str, str | None]:
 
 
 def declared_map(registry: dict[str, tuple[Witness, ...]]) -> dict[str, list[tuple]]:
-    """The registry in the expected map's terms."""
-    outside = {guard for ids in OUTSIDE.values() for guard in ids.split()} | set(REFUSALS)
-    found = {}
-    for guard, witnesses in registry.items():
-        if guard in outside:
-            found[guard] = [(one.category, one.codes) for one in witnesses]
-            continue
-        shown = []
-        for one in witnesses:
-            _, function, variant = split_node(one.node)
-            assert function.startswith("test_guard_") and not one.codes, one
-            shown.append((variant, one.category))
-        found[guard] = shown
-    return found
+    """The registry in the expected map's terms: every field of every witness, the node included."""
+    return {guard: [(one.node, one.category, one.codes) for one in shown] for guard, shown in registry.items()}
 
 
 def differences(declared: dict[str, list[tuple]], expected: dict[str, list[tuple]]) -> list[str]:
@@ -192,28 +196,71 @@ def differences(declared: dict[str, list[tuple]], expected: dict[str, list[tuple
 def test_the_registry_and_the_expected_map_agree() -> None:
     expected = expected_map()
     assert len(ROWS.strip().splitlines()) == TABLE_WITNESSES
-    assert {category for shown in expected.values() for pair in shown for category in pair} >= set(CATEGORIES)
+    assert {category for shown in expected.values() for _, category, _ in shown} == set(CATEGORIES)
+    assert [guard for guard, shown in expected.items() if len(set(shown)) != len(shown)] == []
     assert differences(declared_map(GUARDS), expected) == []
 
 
-@pytest.mark.parametrize("change", ["category", "variant", "witness", "guard", "extra", "codes"])
-def test_a_planted_difference_is_reported(change: str) -> None:
-    registry = dict(GUARDS)
-    first = registry["tuple_validated"][0]
+def altered(guard: str, index: int, **fields) -> tuple[Witness, ...]:
+    shown = list(GUARDS[guard])
+    shown[index] = shown[index]._replace(**fields)
+    return tuple(shown)
+
+
+def planted(change: str) -> tuple[str, tuple[Witness, ...] | None]:
+    """The guard a change is planted at, and what the registry then says of it (None: nothing)."""
     if change == "category":
-        registry["tuple_validated"] = (first._replace(category="J6"), *registry["tuple_validated"][1:])
-    elif change == "variant":
-        node = first.node.replace("final_below", "final_above")
-        registry["tuple_validated"] = (first._replace(node=node), *registry["tuple_validated"][1:])
-    elif change == "witness":
-        registry["tuple_validated"] = registry["tuple_validated"][1:]
-    elif change == "guard":
-        del registry["stop_terminal"]
-    elif change == "extra":
-        registry["no_such_guard"] = registry["first_tuple_final"]
-    else:
-        registry["owner_check"] = (registry["owner_check"][0]._replace(codes=("stopped",)),)
-    assert len(differences(declared_map(registry), expected_map())) == 1
+        return "tuple_validated", altered("tuple_validated", 0, category="J6")
+    if change == "codes":
+        return "owner_check", altered("owner_check", 0, codes=("stopped",))
+    if change == "witness_missing":
+        return "tuple_validated", GUARDS["tuple_validated"][1:]
+    if change == "guard_missing":
+        return "stop_terminal", None
+    if change == "guard_added":
+        return "no_such_guard", GUARDS["first_tuple_final"]
+    # one scenario of row 72 given twice: the same variant and category, but not the other's stimulus
+    module = {"row_72_events_twice": "events", "row_72_commands_twice": "commands"}[change]
+    (one,) = [one for one in GUARDS["end_link_on_dead_frame"] if one.node.startswith(f"test_dist_guards_{module}.")]
+    return "end_link_on_dead_frame", (one, one)
+
+
+def changed_node(node: str, part: str) -> str:
+    module, function, variant = split_node(node)
+    named = {"module": module, "function": function, "variant": variant or ""}
+    named[part] += "_other"
+    return f"{named['module']}.py::{named['function']}" + (f"[{named['variant']}]" if named["variant"] else "")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "category",
+        "codes",
+        "witness_missing",
+        "guard_missing",
+        "guard_added",
+        "row_72_events_twice",
+        "row_72_commands_twice",
+    ],
+)
+def test_a_planted_difference_is_reported(change: str) -> None:
+    guard, shown = planted(change)
+    registry = {one: witnesses for one, witnesses in {**GUARDS, guard: shown}.items() if witnesses is not None}
+    (reported,) = differences(declared_map(registry), expected_map())
+    assert reported.startswith(f"{guard}: ")
+
+
+@pytest.mark.parametrize("part", ["module", "function", "variant"])
+def test_a_witness_exchanged_for_another_is_reported_for_every_guard(part: str) -> None:
+    expected = expected_map()
+    missed = []
+    for guard, shown in GUARDS.items():
+        for index, one in enumerate(shown):
+            registry = {**GUARDS, guard: altered(guard, index, node=changed_node(one.node, part))}
+            if len(differences(declared_map(registry), expected)) != 1:
+                missed.append((guard, one.node))
+    assert missed == []
 
 
 # ---- every id the page and the code name -------------------------------------------------------------

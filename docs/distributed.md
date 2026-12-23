@@ -1624,9 +1624,10 @@ categories stands in both.
 | [`worker_locked`] | `worker_locked` |
 
 A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] off.
-`test_dist_guard_inventory.py` holds a map written apart from the registry, fails when the two differ
-or when this page or the code names a guard one of them lacks, and runs each listed scenario to see
-that it reaches its guard. The start refusals are not switchable.
+`test_dist_guard_inventory.py` holds a map written apart from the registry. It fails when the two
+differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
+the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
+guard. The start refusals are not switchable.
 
 ## The refusal and hold matrix (D.3)
 
