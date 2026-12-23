@@ -3917,7 +3917,11 @@ says nothing, also when the callbacks directory cannot be used: if the run file
 cannot be looked up, only a registration of the run that can be read tells it that
 the run has callbacks. If there is none to be read, a run that has callbacks is
 resumed like one without, and its wake-ups and ending may not be delivered. Beside
-a run file, a registration that cannot be read counts as the run's.
+a run file, a registration that cannot be read counts as the run's. Stated limit:
+`resume` relies on the callbacks directory being laid out as `ralphctl` made it, so
+when a part of it was replaced or removed by hand, for example `runs` by a link that
+leads nowhere, `resume` may leave out the warning or print one that is not needed,
+while the run itself resumes as usual.
 
 Exit codes: `3` unknown run, `5` the run's container is still alive (a live
 engine already holds the run dir's flock; `abort`/`stop` it first), `2` a

@@ -25,6 +25,7 @@ from ralphd.cli.callbacks_caller import caller_environment, start_caller
 from ralphd.cli.callbacks_launches import DockerWatch
 from ralphd.cli.callbacks_reader import Position, read_run
 from ralphd.cli.callbacks_schedule import Scheduler, standing
+from ralphd.cli.callbacks_store import Store
 from tests.component.cli.test_cli_start_on_event import Desk, desk  # noqa: F401
 from tests.event_wait import wait_bound, wait_for_event
 
@@ -346,6 +347,43 @@ def test_a_run_with_a_registration_says_that_it_cannot_be_updated(desk, broken):
     assert result.returncode == 0, result.stderr
     assert "the callbacks of this run cannot be updated" in result.stderr
     assert len(desk.calls("run")) == 2
+
+
+@pytest.mark.parametrize("lost", ["before", "at-the-lookup"])
+def test_a_registered_run_gets_the_launch_although_runs_cannot_be_searched(
+        desk, lost, monkeypatch):
+    """`ralphctl` gives its own directory the permission back when it opens a
+    lock there: in the check of the callback process, or after the lookup of
+    the run file has failed and a registration that can be read has told."""
+    begun(desk)
+    runs = desk.store.root / "runs"
+    lookup, failed = Store.has_run_file, []
+
+    def denied(store, run):
+        runs.chmod(0)
+        try:
+            return lookup(store, run)
+        except PermissionError as exc:
+            failed.append(exc)
+            raise
+
+    with monkeypatch.context() as patched:
+        if lost == "before":
+            runs.chmod(0)
+        else:
+            patched.setattr(Store, "has_run_file", denied)
+        try:
+            result = resume(desk)
+        finally:
+            runs.chmod(0o700)
+
+    assert len(failed) == (lost == "at-the-lookup")
+    assert result.returncode == 0, result.stderr
+    assert "callbacks" not in result.stderr
+    before, after = desk.launches()
+    assert before["ending"]["reason"] == "container_died"
+    assert after["take"] and after["container"] == "f" * 64
+    assert desk.deliver() == [("run_ended", "container_died")]
 
 
 def test_a_registration_that_cannot_be_read_still_gets_the_launch(desk):
