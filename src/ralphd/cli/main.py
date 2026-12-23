@@ -4993,21 +4993,24 @@ def _format_startup_failure_lines(status: dict) -> list[str]:
 
 def _on_event_run(args, *, registered: callbacks_store.Store | None = None
                   ) -> callbacks_store.Run:
-    """The run `on-event` names, exit 3 when there is none. With `registered`, a
-    run whose directory is gone is still known by its registrations there. No
-    message here names an argument: one can be part of a command that was not
-    quoted."""
+    """The run `on-event` names, exit 3 when there is none or its directory
+    cannot be read. With `registered`, a run whose directory is gone is still
+    known by its registrations there. No message here names an argument: one can
+    be part of a command that was not quoted."""
     run_id = args.run_id
     if run_id in ("", ".", "..") or "/" in run_id:
         die(3, "no such run")
-    try:
-        run = callbacks_store.Run.at(registry(), run_id)
-        if not run_root(run_id).is_dir() and not (
-                registered is not None and registered.registrations(run)):
+    run = callbacks_store.Run.at(registry(), run_id)
+    if callbacks_reader.run_gone(run):
+        with _callbacks_stored("the callbacks cannot be read"):
+            known = registered is not None and registered.registrations(run)
+        if not known:
             die(3, "no such run")
-    except (OSError, ValueError) as exc:
-        die(3, "the run directory cannot be read: "
-               f"{getattr(exc, 'strerror', None) or type(exc).__name__}")
+        return run
+    try:
+        callbacks_reader.check_readable(run)
+    except OSError as exc:
+        die(3, f"the run directory cannot be read: {exc.strerror}")
     return run
 
 
@@ -5036,10 +5039,6 @@ def _on_event_register(args, store: callbacks_store.Store) -> None:
     if problem:
         die(2, problem)
     run = _on_event_run(args)
-    try:
-        callbacks_reader.check_readable(run)
-    except OSError as exc:
-        die(3, f"the run directory cannot be read: {exc.strerror}")
     with _callbacks_stored("the callback cannot be stored"):
         registration_id, created = callbacks_register.register(
             store, run, args.exec_command, os.environ)
@@ -5095,6 +5094,25 @@ def _on_event_list(args, store: callbacks_store.Store) -> None:
         lines.append("no callbacks registered")
     out(args, obj, "\n".join(lines))
     _say_down(state)
+    if run is None:
+        _refuse_unreadable_runs(store)
+
+
+def _refuse_unreadable_runs(store: callbacks_store.Store) -> None:
+    """After the listing of all runs: exit 3 when the directory of one cannot
+    be read, since how many of its events wait is then not known."""
+    from . import callbacks_register
+
+    unreadable = callbacks_register.unreadable_runs(store)
+    for run, reason in unreadable[:-1]:
+        print(f"ralphctl: {_unreadable_run(run, reason)}", file=sys.stderr)
+    if unreadable:
+        die(3, _unreadable_run(*unreadable[-1]))
+
+
+def _unreadable_run(run: callbacks_store.Run, reason: str | None) -> str:
+    return (f"the directory of run {run.run_id} cannot be read: {reason}; "
+            "its waiting events are not counted")
 
 
 def cmd_on_event(args):
@@ -10289,6 +10307,8 @@ _LEFTOVER_POSITIONAL_FIELDS: dict[str, tuple[tuple[str, object, tuple[str, ...] 
 }
 # leftover tokens of these are never printed: they can be part of a command
 _UNSHOWN_LEFTOVERS = ("on-event",)
+_UNSHOWN_ARGUMENTS = ("arguments that do not fit, not shown since they can be "
+                      "part of a command (quote the whole command as one argument)")
 
 
 def _place_leftover_positional(command: str, leftovers: list[str],
@@ -10328,9 +10348,10 @@ def _place_leftover_positional(command: str, leftovers: list[str],
         return
     unfilled = [(field, choices) for field, default, choices in positional_fields
                 if getattr(namespace, field, None) == default]
-    if command in _UNSHOWN_LEFTOVERS and (len(leftovers), len(unfilled)) != (1, 1):
-        die(2, f"{command}: unexpected arguments, not shown since they can be "
-               "part of a command (quote the whole command as one argument)")
+    if command in _UNSHOWN_LEFTOVERS and (
+            (len(leftovers), len(unfilled)) != (1, 1)
+            or leftovers[0].startswith("-")):  # an unknown option is no run
+        die(2, f"{command}: {_UNSHOWN_ARGUMENTS}")
     if len(leftovers) > 1 and len(leftovers) == len(unfilled):
         # #182 item 3 (task 074): argparse can drop MORE than one
         # `nargs="?"` positional at once (`amend s1 --wave 007 text` on
@@ -11180,6 +11201,9 @@ def build_parser() -> argparse.ArgumentParser:
                           "secret in a file that CMD reads")
     how.add_argument("--remove", nargs="?", const=True, metavar="ID",
                      help="remove one registration of the run, or all of them")
+    # some of argparse's own messages quote the argument they refuse
+    refuse = s.error
+    s.error = lambda _message: refuse(_UNSHOWN_ARGUMENTS)
     s.set_defaults(func=cmd_on_event)
 
     s = sub.add_parser("rm", help="delete a run's state")

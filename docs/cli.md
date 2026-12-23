@@ -3021,8 +3021,12 @@ When `process` is `down`, an `error` field stands beside it.
 |---|---|
 | `0` | success, also when the process cannot be started: the registration stands and stderr says why |
 | `1` | the registration cannot be stored or removed, or the callbacks directory cannot be read |
-| `2` | a usage error, an empty command or one longer than 8 KiB |
+| `2` | a usage error, an unknown option included, an empty command or one longer than 8 KiB |
 | `3` | an unknown run or registration id, or a run directory that cannot be read |
+
+A run directory that cannot be read refuses all three forms for that run, so nothing is
+registered or removed. The listing of all runs is still printed in full before it exits `3`,
+and stderr names each run that cannot be read: its waiting events are not counted.
 
 Removing a registration does not stop a call under way. A run whose directory is gone but
 that still has registrations can be listed and cleared.

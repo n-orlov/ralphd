@@ -20,7 +20,7 @@ from typing import Any
 
 from .callbacks_caller import call_environment
 from .callbacks_launches import ensure_run_file
-from .callbacks_reader import Position, open_park, read_run
+from .callbacks_reader import Position, check_readable, open_park, read_run, run_gone
 from .callbacks_schedule import read_registration, standing
 from .callbacks_store import Registry, Run, Store, StoreError
 
@@ -128,6 +128,22 @@ def listing(store: Store, run: Run | None = None) -> list[dict[str, Any]]:
             "failing": (store.inbox(command) or {}).get("failure"),
         })
     return rows
+
+
+def unreadable_runs(store: Store) -> list[tuple[Run, str | None]]:
+    """The registered runs whose directory is there and cannot be read, with
+    the reason."""
+    found = []
+    runs = {Run(r["stateDir"], r["run"]) for r in store.registrations()
+            if isinstance(r.get("stateDir"), str) and isinstance(r.get("run"), str)}
+    for run in sorted(runs, key=lambda run: (run.state_dir, run.run_id)):
+        if run_gone(run):
+            continue
+        try:
+            check_readable(run)
+        except OSError as exc:
+            found.append((run, exc.strerror))
+    return found
 
 
 def _text(state_dir: Any) -> Any:

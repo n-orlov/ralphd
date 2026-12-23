@@ -295,6 +295,14 @@ def test_a_run_whose_directory_is_gone_can_still_be_listed_and_removed(desk):
     ("my-run", "--exec", "true", SECRET),
     ("my-run", "--exec", "true", f"--token={SECRET}"),
     ("my-run", "--exce", COMMAND),
+    # an unknown option where a run could stand
+    ("--not-a-real-option",),
+    (f"--exce={SECRET}",),
+    ("--exec", "true", f"--token={SECRET}"),
+    ("--remove", f"-x{SECRET}"),
+    # argparse quotes these two in its own messages
+    ("my-run", f"--={SECRET}"),
+    ("my-run", f"--help={SECRET}"),
 ])
 def test_a_usage_error_exits_2_and_registers_nothing(desk, argv):
     result = desk.cli("on-event", *argv)
@@ -311,7 +319,6 @@ def test_a_usage_error_exits_2_and_registers_nothing(desk, argv):
     ("../runs/my-run", "--exec", COMMAND),
     # a command that was not quoted, whose tail reads as the run
     ("--exec", "true", SECRET),
-    (f"--exce={SECRET}",),
     ("my-run", "--remove", "cb-00000000"),
     ("my-run", "--remove", COMMAND),
     ("my-run", "--remove", ""),
@@ -332,22 +339,58 @@ def test_another_runs_registration_id_is_unknown(desk):
     assert len(desk.store.registrations()) == 2
 
 
-def test_a_run_directory_that_cannot_be_read_exits_3(desk, monkeypatch):
-    directory = str(desk.record().parent)
+def forbid(monkeypatch, directory: Path) -> None:
+    """Make `directory` one that this user may not read, for root too."""
     listdir = os.listdir
 
-    def refuse(path):
+    def refuse(path="."):
         if str(path) == os.path.realpath(directory):
             raise PermissionError(13, "Permission denied")
         return listdir(path)
 
     monkeypatch.setattr(callbacks_reader.os, "listdir", refuse)
 
-    result = desk.cli("on-event", "my-run", "--exec", COMMAND)
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("form", [
+    ("--exec", COMMAND), ("--exec", f"{COMMAND} again"), (), ("--remove",)])
+def test_a_run_directory_that_cannot_be_read_exits_3(
+        desk, monkeypatch, form, registered):
+    if registered:
+        desk.register()
+    before = desk.store.registrations()
+    forbid(monkeypatch, desk.record().parent)
+
+    result = desk.cli("on-event", "my-run", *form)
+
+    assert result.returncode == 3 and result.stdout == ""
+    assert "the run directory cannot be read: Permission denied" in result.stderr
+    assert desk.store.registrations() == before
+    assert desk.store.root.exists() == registered
+
+
+def test_an_unreadable_run_is_still_in_the_listing_of_all_which_exits_3(
+        desk, monkeypatch):
+    desk.append("state", "other-run", state="running")
+    keys = {desk.register(), desk.register(run_id="other-run")}
+    forbid(monkeypatch, desk.record().parent)
+
+    result = desk.cli("--json", "on-event")
 
     assert result.returncode == 3
-    assert "cannot be read: Permission denied" in result.stderr
-    assert not desk.store.root.exists()
+    assert {row["id"] for row in json.loads(result.stdout)["callbacks"]} == keys
+    assert "the directory of run my-run cannot be read: Permission denied" in result.stderr
+    assert "other-run" not in result.stderr
+
+
+def test_a_callbacks_directory_that_cannot_be_read_exits_1(desk, tmp_path):
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (blocked / "registrations").write_text("")
+
+    for argv in ((), ("my-run",), ("a-gone-run",), ("a-gone-run", "--remove")):
+        result = desk.cli("on-event", *argv, root=blocked)
+        assert result.returncode == 1 and result.stdout == "", argv
 
 
 def test_a_callbacks_directory_that_cannot_be_written_exits_1(desk, tmp_path):

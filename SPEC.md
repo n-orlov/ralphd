@@ -8119,9 +8119,11 @@ directory (§3.3) alone, calls no API, and writes nothing into the run or config
 - The same command for the same run keeps its id and changes nothing. It returns without
   waiting for the callback process or a call.
 - Exit codes: `0`, also when the process cannot be started (the registration stands and
-  stderr says why); `1` when the callbacks directory cannot be used; `2` for a usage error,
-  an empty command or one over 8 KiB; `3` for an unknown run or registration id, or a run
-  directory that cannot be read.
+  stderr says why); `1` when the callbacks directory cannot be used; `2` for a usage error
+  (an unknown option is one, never a run id), an empty command or one over 8 KiB; `3` for an
+  unknown run or registration id, or a run directory that cannot be read. The last refuses
+  registering, listing and removing for that run; the listing of all runs is printed first,
+  and stderr names each such run.
 - No output or error holds a registered command, not even part of it, and an argument
   error of `on-event` repeats no argument. The command is visible in the argument list of
   the registering `ralphctl` and in the shell's history, so a secret belongs in a file that

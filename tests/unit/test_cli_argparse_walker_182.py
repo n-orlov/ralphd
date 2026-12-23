@@ -251,6 +251,7 @@ def test_on_event_flag_before_trailing_run_is_folded_in():
 @pytest.mark.parametrize("run_id, leftovers", [
     ("s1", ["--token=planted-secret"]),
     (None, ["planted-secret", "more"]),
+    (None, ["--token=planted-secret"]),
 ])
 def test_on_event_never_prints_a_leftover_argument(run_id, leftovers, capsys):
     """A leftover can be part of a command that was not quoted."""
