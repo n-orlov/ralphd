@@ -21,11 +21,15 @@ that has ended. Either carries the generation of the binding's own commit, howev
 
 A request waits for its binding's answer for the controller's request timeout (`answered`), and
 `wake` releases those whose answer a transition has committed.
+
+The log (stderr) says which way an answer came: one line for each frame queued for a binding, with its
+type and link, and one for each request that found the answer already recorded.
 """
 
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Mapping
 from functools import partial
 from typing import Any
@@ -182,6 +186,8 @@ def hand_out(controller: Controller, ledger: Ledger, command: str) -> None:
             partial(_still, node=node, command=command, frame_type=frame_type),
             {"command": command, **fields, "generation": bound["generation"]},
         )
+        print(f"controller: command {command!r} is sent as {frame_type} on link {link.link} of {node}",
+              file=sys.stderr, flush=True)
 
     ledger.read(queue)
 
@@ -214,6 +220,7 @@ async def answered(controller: Controller, ledger: Ledger, command: str) -> str 
     has come."""
     found = ledger.read(partial(_answer, command=command))
     if found is not None:
+        print(f"controller: command {command!r} is answered from the catalogue", file=sys.stderr, flush=True)
         return found
     waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     waiters = controller.awaited.setdefault(command, [])

@@ -1319,6 +1319,11 @@ The first `result` naming a binding's id, run, epoch and assignment, or the repl
 becomes its answer, for good, and releases the requests waiting for it. A request that no answer reaches
 within the request timeout is told `pending`; the binding stands, and a later request with the id reads it.
 
+The controller logs to stderr how a command's answer travels. Each `command` or `lookup` queued on a link
+is `controller: command '<id>' is sent as <type> on link <n> of <node>`, a retransmission logging nothing,
+and each request that finds the answer already committed is
+`controller: command '<id>' is answered from the catalogue`.
+
 ### Commands at the worker
 
 `ralphd.dist.worker.commands` handles a `command` or `lookup` frame. It takes one lock per command id
@@ -1350,6 +1355,11 @@ A `command` for a `finished` record is not answered `superseded`, since its engi
 (`finished_record_answer`). An abort's answer says what its own id did, not how the assignment ended: one
 that is first met at the `finished` record of an engine another abort stopped is `already_exited`, and
 only the abort whose signal ended the engine is `stopped`.
+
+The worker logs each `result` frame as it hands it to the link,
+`worker: result of command '<id>' sent on link <n> as frame <number>`, and its link ack,
+`worker: result of command '<id>' acknowledged on link <n>: <disposition>`. A `result` with no second line
+was never acknowledged.
 
 An execution writes `begin`, durably, before the engine is given anything or the launcher is sent an
 abort. For a command that is no abort it then asks the launcher: a

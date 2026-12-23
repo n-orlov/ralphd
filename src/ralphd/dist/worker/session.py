@@ -24,7 +24,8 @@ granted nothing. A launcher that cannot be read ends the link.
 
 A `command` or `lookup` goes to the process's
 ``ralphd.dist.worker.commands``: what it can answer at once is sent as a `result` before the frame's
-link ack, and an execution's answer is sent by `Session.result` when it comes. An `evidence_ack`
+link ack, and an execution's answer is sent by `Session.result` when it comes. Each `result` frame is
+logged (stderr) as it is sent and again at its link ack. An `evidence_ack`
 marks the logged entry it names acknowledged, durably, before its link ack: no later `hello` or frame
 carries that entry, and a refusal it recorded is not logged again.
 
@@ -96,6 +97,7 @@ class Unacceptable(Exception):
 class _Unacked:
     text: str
     event: tuple[str, int, int] | None  # run, epoch and seq of an `events` frame
+    command: str | None = None  # the command id of a `result` frame
 
 
 class Session:
@@ -215,6 +217,7 @@ class Session:
             return
         await self._send_numbered(
             "result",
+            answers=command,
             command=command,
             **{name: binding[name] for name in ("run", "epoch", "assignment")},
             **reply,
@@ -287,7 +290,8 @@ class Session:
             )
 
     async def _send_numbered(
-        self, frame_type: str, *, carries: tuple[str, int, int] | None = None, **fields: Any
+        self, frame_type: str, *, carries: tuple[str, int, int] | None = None, answers: str | None = None,
+        **fields: Any,
     ) -> None:
         """The next numbered frame of this welcomed link; its number is taken as it is handed over,
         and the frame is kept until its link ack."""
@@ -296,9 +300,13 @@ class Session:
         self._number += 1
         message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
         text = message.decode("utf-8")
-        self._unacked[self._number] = _Unacked(text, carries)
+        number = self._number
+        self._unacked[number] = _Unacked(text, carries, answers)
         self._arm()
         await self.send(text)
+        if answers is not None:
+            print(f"worker: result of command {answers!r} sent on link {link} as frame {number}",
+                  file=sys.stderr, flush=True)
 
     async def _send(self, frame_type: str, **fields: Any) -> None:
         """One unnumbered frame."""
@@ -419,6 +427,9 @@ class Session:
     async def _link_acked(self, frame: frames.Frame) -> None:
         for one in frame["dispositions"]:
             sent = self._unacked.pop(one["number"], None)
+            if sent is not None and sent.command is not None:
+                print(f"worker: result of command {sent.command!r} acknowledged on link {self._link[0]}: "
+                      f"{one['disposition']}", file=sys.stderr, flush=True)
             if sent is None or sent.event is None or one["disposition"] != "applied":
                 continue  # a refused event leaves the window and is not asked after
             run, epoch, seq = sent.event

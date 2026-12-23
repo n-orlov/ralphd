@@ -10,6 +10,11 @@ engine is released to emit the rest of its events into the fault, both ends give
 route passes again. Every time compared is read on the docker endpoint: the cli container's clock
 around the control call, the daemon's stamp on the worker's log line and the controller's time in the
 node's disconnect history.
+
+Each cycle also loses a command's reply. A ``note`` is sent while the route passes, and the engine stops
+at its response barrier with the note applied. The route is faulted, then the barrier released, so the
+reply goes into the fault. The admin client gives up by its own timeout, and after the reconnect the same
+id is asked again.
 """
 
 from __future__ import annotations
@@ -53,6 +58,10 @@ HEARTBEAT = 2
 DEADLINE = 6  # the heartbeat deadline and the handshake timeout, seconds
 DETECTION = DEADLINE + HEARTBEAT  # a fault is found within this of its activation
 EVENTS = 40  # more than the worker's window of unacknowledged frames
+NOTE = "lost-reply"  # the command whose reply each fault swallows
+# seconds the first request's client waits: long enough to apply the note and fault the route, and
+# shorter than the controller's request timeout, so that the client is what ends the request
+CLIENT_TIMEOUT = 15
 
 ROLES = {CONTROLLER: "dist-controller", WORKER: "dist-worker", CLI: "cli", TLSPROXY: "tlsproxy"}
 CONTROLLER_CONFIG = {
@@ -68,6 +77,13 @@ WORKER_CONFIG = {
 TRUSTING_NODE_LOOP = f"until [ -s {CA_FILE} ]; do sleep 0.1; done\n{NODE_LOOP}"
 # the cli container's clock, the control call, its clock again
 TIMED_MODE = 'date +%s.%N; python /app/faultproxy.py ctl "$1" mode "$2" "$3"; date +%s.%N'
+# one `command` request by a client that gives up: its reply, its complaint and then its exit status
+FIRST_ASK = ('timeout "$1" python -m ralphd.dist.admin "$2" command "$3" >/state/first.out 2>/state/first.err; '
+             'echo $? >/state/first.part; mv /state/first.part /state/first.code')
+NOTE_REACHED = ("import json, sys; from ralphd.testing.distfake import engine; "
+                "print(json.dumps(engine.barrier_reached(sys.argv[1], 1, sys.argv[2])))")
+NOTE_RELEASE = ("import sys; from ralphd.testing.distfake import engine; "
+                "engine.release_barrier(sys.argv[1], 1, sys.argv[2])")
 
 
 @pytest.fixture(scope="module")
@@ -119,6 +135,39 @@ class Proxied(Dist):
         self.stack.exec(name, "sh", "-c", 'cat > "$1.part" && mv "$1.part" "$1"', "sh", CA_FILE,
                         input=certificate)
         self.linked(name)
+
+    # ---- the command whose reply is lost ----------------------------------------------------------
+
+    def first_ask(self, run: str) -> None:
+        """Send the note by a client of its own, left running in the controller's container."""
+        request = json.dumps({"id": NOTE, "run": run, "kind": "note", "arguments": {}})
+        self.stack.d(self.stack.endpoint).run("exec", "-d", self.stack.ids[CONTROLLER], "sh", "-c", FIRST_ASK,
+                                              "sh", str(CLIENT_TIMEOUT), ADMIN, request)
+
+    def first_answer(self) -> tuple[int, str, str] | None:
+        """The first client's exit status, reply and complaint, once it ended."""
+        code = self.stack.exec(CONTROLLER, "cat", "/state/first.code", check=False)
+        if code.returncode:
+            return None
+        return int(code.stdout), self.read(CONTROLLER, "/state/first.out"), self.read(CONTROLLER, "/state/first.err")
+
+    def applied_at_barrier(self, run: str) -> int:
+        """Wait until the engine applied the note and holds its reply; the count it replies with."""
+        def reached():
+            marker = json.loads(self.sh(WORKER, "python", "-c", NOTE_REACHED, f"{RUNS}/{run}", NOTE))
+            return marker and (marker, self.notes(WORKER, run))
+
+        marker, counted = self.wait(reached, "the engine to reach the response barrier")
+        assert (marker["command"], marker["count"], counted) == (NOTE, 1, 1)
+        return counted
+
+    def release_note(self, run: str) -> None:
+        self.sh(WORKER, "python", "-c", NOTE_RELEASE, f"{RUNS}/{run}", NOTE)
+
+    def said_of_note(self, name: str, prefix: str) -> list[str]:
+        """The log lines of `name` that `prefix` starts and the note's id follows."""
+        start = f"{prefix} {NOTE!r} "
+        return [line[len(start):] for line in self.logs(name).splitlines() if line.startswith(start)]
 
     # ---- the fault and what each end says of it ---------------------------------------------------
 
@@ -191,19 +240,26 @@ def proxied(built: tuple[l2.Placement, ImageSet]) -> Iterator[Proxied]:
 def fault_cycle(one: Proxied, mode: str) -> None:
     """A run streams, the route goes to `mode` and back, and the run completes on a new link."""
     link = one.linked(WORKER)
-    one.look("submit", run="run-1", payload={**HELD, "events": EVENTS}, node=NODES[WORKER])
+    one.look("submit", run="run-1", payload={**HELD, "events": EVENTS, "note_barrier": True},
+             node=NODES[WORKER])
     engine = one.held(WORKER, "run-1")  # events committed over this link: it streams
     assert (one.node(WORKER)["link"], one.node(WORKER)["disconnects"]) == (link, [])
     before = one.view("run-1")
     assert (before["stop"], before["holds"], before["completion_pending"]) == (None, [], [])
     assert [(a["run"], a["epoch"]) for a in before["assignments"]] == [("run-1", 1)]
 
+    one.first_ask("run-1")
+    count = one.applied_at_barrier("run-1")
     activated, set_by = one.set_route(mode)
-    one.release_offline(WORKER, "run-1", engine)  # the rest is emitted into the fault
+    assert one.first_answer() is None  # still waiting: nothing has answered it yet
+    one.release_note("run-1")  # the reply goes into the fault
+    one.release_offline(WORKER, "run-1", engine)  # and the rest of the events after it
     assert one.exited(WORKER, "run-1")["outcome"] == "succeeded"
     source = one.read(WORKER, engine_records.source_path(f"{RUNS}/run-1", 1))
     assert source.count("\n") == EVENTS
     one.assert_detected(link, activated)
+    status, reply, complaint = one.wait(one.first_answer, "the first client to give up")
+    assert (status, reply, complaint) == (124, "", "")  # its own timeout, with no reply of any kind
     one.lasted(set_by)
 
     if mode == "blackhole":
@@ -218,15 +274,30 @@ def fault_cycle(one: Proxied, mode: str) -> None:
     assert one.view("run-1") == before  # no event, verdict, epoch or hold change
     node = one.node(WORKER)
     assert (node["eligible"], node["link"]) == (False, None)
+    # sent once, on the link the fault is on, and never acknowledged
+    [sent] = one.said_of_note(WORKER, "worker: result of command")
+    assert sent.startswith(f"sent on link {link} as frame "), sent
 
     ended, _ = one.set_route("pass")
     assert ended - set_by > DETECTION
     again = one.linked(WORKER, other_than=link)
     assert again > link
+    retried = one.look("command", id=NOTE, run="run-1", kind="note", arguments={})
+    assert retried == {"id": NOTE, "state": "answered", "answer": "ok", "result": count}
+    said = one.said_of_note(CONTROLLER, "controller: command")
+    assert f"is sent as command on link {link} of {NODES[WORKER]}" in said, said
+    from_catalogue = "is answered from the catalogue" in said
+    forwarded = [line for line in said if f" on link {again} of " in line]
+    assert from_catalogue or forwarded, f"neither way shows: {said}"
+    print(f"retry answered {'from the catalogue' if from_catalogue else 'by a forward'}: {said}")
     one.completed(WORKER, "run-1", final=EVENTS)  # every position once, in order, and one verdict
     assert one.view("run-1")["assignments"] == before["assignments"]
     assert [given_up["cause"] for given_up in one.disconnects(link)] == ["heartbeat_timeout"]
     assert one.starts(WORKER, "run-1") == [("start", 1), ("lock", 1)]
+    assert one.notes(WORKER, "run-1") == count  # applied once, over the whole run
+    on_first = (f"sent on link {link} ", f"acknowledged on link {link}:")
+    said = one.said_of_note(WORKER, "worker: result of command")
+    assert [line for line in said if line.startswith(on_first)] == [sent]  # never acknowledged there
     assert json.loads(one.read(WORKER, "/state/worker.json"))["controller_url"] == URL
     print(*(f"{at - activated:8.3f}s {text}" for at, text in one.link_lines()), sep="\n")
 
