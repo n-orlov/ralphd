@@ -577,8 +577,11 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
         die(5 if e.code == 409 else 1, f"API {e.code}: {detail}")
-    except (urllib.error.URLError, TimeoutError) as e:
-        die(4, f"API unreachable: {e}")
+    except (urllib.error.URLError, TimeoutError, ConnectionError,
+            http.client.HTTPException) as e:
+        # the last two: something accepted the connection and then broke it off
+        # or answered with no HTTP, as another program on a dead run's port does
+        die(4, f"API unreachable: {e or type(e).__name__}")
 
 
 def _require_run(run_id: str) -> None:
