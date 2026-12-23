@@ -9,7 +9,7 @@ subprocess spawn throughout -- only the `ralphctl` process boundary is
 removed.
 
 The module creates and reaps job containers, so it never uses the host's daemon:
-it waits for the isolated one (PRD A.7) and skips until that fixture exists.
+it runs on the isolated one (PRD A.7, `tests/e2e/isolated_docker.py`).
 
 testcontainers-python was considered and deliberately not used: the subject
 under test IS a container launcher (ralphctl runs `docker run` itself), so a
@@ -29,19 +29,24 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import call_ralphctl_in_process
+from tests.e2e.isolated_docker import (  # noqa: F401
+    assert_isolated,
+    isolated_daemon,
+    isolated_env,
+)
 from tests.event_wait import scaled
 
-DOCKER_SOCK = "/var/run/docker.sock"
+DOCKER_SOCK = "/var/run/docker.sock"  # `ctl` makes it the socket ralphctl is pointed at
 IMAGE = "alpine:3"  # tiny stand-in for the job image; entrypoint exits at once
 
 
 pytestmark = pytest.mark.docker
 
 
-@pytest.fixture(autouse=True)
-def isolated_daemon():
-    pytest.skip("needs the isolated docker daemon (PRD A.7, tests/e2e/isolated_docker.py, "
-                "not there yet); these tests never use the host's daemon")
+@pytest.fixture(scope="module")
+def images(isolated_daemon):
+    for ref in (IMAGE, "busybox:stable"):
+        isolated_daemon.load(ref)
 
 
 def docker(*argv: str) -> subprocess.CompletedProcess:
@@ -56,9 +61,11 @@ def inspect(name: str) -> dict:
 
 
 class Ctl:
-    """ralphctl runner bound to a tmp registry, using the real docker."""
+    """ralphctl runner bound to a tmp registry, using the isolated daemon."""
 
-    def __init__(self, tmp: Path, capsys):
+    def __init__(self, daemon, capsys):
+        self.daemon = daemon
+        tmp = daemon.new_dir("c")
         self.capsys = capsys
         self.registry = tmp / "registry"
         self.registry.mkdir()
@@ -74,16 +81,31 @@ class Ctl:
 
     def start(self, run_id: str, *extra: str) -> subprocess.CompletedProcess:
         self.cleanup.append(f"ralphd-{run_id}")
-        return self.run("start", "--prd", str(self.prd), "--llm", "none",
-                        "--run-id", run_id, "--image", IMAGE, *extra)
+        res = self.run("start", "--prd", str(self.prd), "--llm", "none",
+                       "--run-id", run_id, "--image", IMAGE,
+                       "--api-bind", self.daemon.address, *extra)
+        if res.returncode == 0:
+            assert_isolated(self.daemon, self.container_id(run_id))
+        return res
+
+    def container_id(self, run_id: str) -> str:
+        """The id `ralphctl` recorded for the container it created."""
+        return json.loads((self.registry / "runs" / run_id / "host.json").read_text())["container"]
 
 
 @pytest.fixture
-def ctl(isolated_daemon, tmp_path, capsys):
-    c = Ctl(tmp_path, capsys)
+def ctl(isolated_env, images, capsys, monkeypatch):
+    monkeypatch.setitem(globals(), "DOCKER_SOCK", str(isolated_env.socket))
+    c = Ctl(isolated_env, capsys)
     yield c
     for name in c.cleanup:
         docker("rm", "-f", name)
+
+
+@pytest.fixture
+def work(isolated_env) -> Path:
+    """A directory of the test's own that the isolated daemon sees at the same path."""
+    return isolated_env.new_dir("w")
 
 
 def rid(prefix: str) -> str:
@@ -100,13 +122,14 @@ def test_start_always_labels_job_container(ctl):
     assert info["Config"]["Labels"]["ralphd.run"] == run_id
     # no docker socket, no extra groups, no host-path env without --allow-docker
     assert not any(DOCKER_SOCK in b for b in info["HostConfig"]["Binds"])
+    assert not any(":/var/run/docker.sock" in b for b in info["HostConfig"]["Binds"])
     assert not info["HostConfig"]["GroupAdd"]
     assert not any(e.startswith(("RALPHD_HOST_", "RALPHD_RUN_ID="))
                    for e in info["Config"]["Env"])
 
 
-def test_start_allow_docker_real_injection(ctl, tmp_path):
-    ws = tmp_path / "ws"
+def test_start_allow_docker_real_injection(ctl, work):
+    ws = work / "ws"
     ws.mkdir()
     run_id = rid("itg-dock")
     res = ctl.start(run_id, "--workspace", str(ws), "--allow-docker")
@@ -123,19 +146,20 @@ def test_start_allow_docker_real_injection(ctl, tmp_path):
     assert f"RALPHD_RUN_ID={run_id}" in env
 
 
-def test_resume_replays_allow_docker_real(ctl, tmp_path):
+def test_resume_replays_allow_docker_real(ctl, work):
     """Issue #297: a BARE resume of a run started with --allow-docker gets
     the socket bind, group and RALPHD_HOST_* env back on the real container."""
-    ws = tmp_path / "ws"
+    ws = work / "ws"
     ws.mkdir()
     run_id = rid("itg-redock")
     res = ctl.start(run_id, "--workspace", str(ws), "--allow-docker")
     assert res.returncode == 0, res.stderr
     res = ctl.run("stop", run_id, "--force")
     assert res.returncode == 0, res.stderr
-    res = ctl.run("resume", run_id, "--image", IMAGE)
+    res = ctl.run("resume", run_id, "--image", IMAGE, "--api-bind", ctl.daemon.address)
     assert res.returncode == 0, res.stderr
     assert "ROOT-EQUIVALENT" in res.stderr
+    assert_isolated(ctl.daemon, ctl.container_id(run_id))
 
     info = inspect(f"ralphd-{run_id}")
     assert f"{DOCKER_SOCK}:/var/run/docker.sock" in info["HostConfig"]["Binds"]
@@ -157,6 +181,7 @@ def test_stop_reaps_real_labeled_sibling(ctl):
     res = docker("run", "-d", "--name", sib, "--label", f"ralphd.run={run_id}",
                  "busybox:stable", "sleep", "300")
     assert res.returncode == 0, res.stderr
+    assert_isolated(ctl.daemon, res.stdout.strip())
 
     res = ctl.run("stop", run_id, "--force")
     assert res.returncode == 0, res.stderr
@@ -176,6 +201,7 @@ def test_doctor_lists_real_stray_container(ctl):
                  f"ralphd.run={ghost_id}", "busybox:stable", "sleep", "60")
     assert res.returncode == 0, res.stderr
     stray_cid = res.stdout.strip()
+    assert_isolated(ctl.daemon, stray_cid)
 
     res = ctl.run("--json", "doctor", env={"RALPHD_IMAGE": IMAGE})
     doc = json.loads(res.stdout)

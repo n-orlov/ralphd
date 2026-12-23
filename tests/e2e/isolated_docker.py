@@ -17,7 +17,8 @@ container's address (`--api-bind`).
 
 Use: `isolated_daemon` (one daemon per module), `isolated_env` (per test: points the environment at
 it, with a registry inside the temporary directory) and `isolated_job_image` (the job image built
-from the checkout inside it, with the stub `pi` baked in).
+from the checkout inside it, with the stub `pi` baked in). `assert_isolated` shows, for a container
+a test created, that it lives in the inner daemon.
 """
 
 from __future__ import annotations
@@ -284,14 +285,50 @@ def running(**kwargs) -> Iterator[IsolatedDaemon]:
         daemon.close()
 
 
+def unlisted_host_calls(daemon: IsolatedDaemon) -> list[tuple[str, ...]]:
+    """The recorded calls to the host's daemon that A.7 does not allow. It may read the daemon's id,
+    pull or export an image, create the one container, read its address, and remove it and its
+    anonymous volume by exact name."""
+    name = daemon.name
+    exact = {("info", "--format", "{{.ID}}"),
+             ("inspect", "--type", "container", "--format", "{{json .}}", name),
+             ("rm", "-f", name), ("rm", "-f", "-v", name),
+             *(("volume", "rm", v) for v in daemon.volumes)}
+    unlisted, created = [], False
+    for argv in (call.argv for call in daemon.host.calls):
+        if argv in exact or (argv[:2] == ("pull", "-q") and len(argv) == 3):
+            continue
+        if argv[:2] == ("save", "-o") and len(argv) == 4 and Path(argv[2]).parent == daemon.tmp:
+            continue
+        if argv[:4] == ("run", "-d", "--name", name) and not created:
+            created = True
+            continue
+        unlisted.append(argv)
+    return unlisted
+
+
+def assert_isolated(daemon: IsolatedDaemon, container_id: str) -> None:
+    """Show, without listing or inspecting the host's containers, that the container a test created
+    is in another daemon than the host's: the two ids differ, the inner daemon finds it by its id,
+    and the host's daemon was asked nothing but what A.7 allows."""
+    assert daemon.host_id and daemon.inner_id and daemon.host_id != daemon.inner_id
+    res = daemon.inner("inspect", "--type", "container", "--format", "{{.Id}}", container_id,
+                       check=False)
+    assert len(container_id) == 64 and res.stdout.strip() == container_id, (
+        f"the inner daemon does not have container {container_id!r}: {res.stderr}")
+    assert unlisted_host_calls(daemon) == []
+
+
 @pytest.fixture(scope="module")
 def isolated_daemon() -> Iterator[IsolatedDaemon]:
-    """The module's own docker daemon."""
+    """The module's own docker daemon. Its whole life, the removal included, asks the host's daemon
+    only what A.7 allows."""
     try:
         with running() as daemon:
             yield daemon
     except NoDaemon as exc:
         pytest.skip(str(exc))
+    assert unlisted_host_calls(daemon) == []
 
 
 @pytest.fixture(scope="module")

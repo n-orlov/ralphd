@@ -17,9 +17,9 @@ The counterpart is asserted too: host-side `ralphctl stop`/`rm` still reap
 everything with the run label alone (job container included) -- that asymmetry
 is deliberate (issue #7) and must not be "fixed" by narrowing the reap query.
 
-Marked ``@pytest.mark.docker``; the whole module skips cleanly when the docker
-socket is unreachable (or no small local image is available to run, so the
-tier never depends on a registry pull).
+The module creates and reaps job containers, so it never uses the host's daemon:
+it runs on the isolated one (PRD A.7, `tests/e2e/isolated_docker.py`), and skips
+only where no daemon can be started.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -36,45 +35,24 @@ import pytest
 
 from ralphd.engine.loop import LoopSupervisor
 from tests.conftest import RALPHCTL
+from tests.e2e.isolated_docker import (  # noqa: F401
+    assert_isolated,
+    isolated_daemon,
+    isolated_env,
+)
 from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
 SKILL_MD = REPO / "examples" / "skills" / "toolchain-sibling" / "SKILL.md"
-DOCKER_SOCK = "/var/run/docker.sock"
-REAL_DOCKER = shutil.which("docker")
-
-# Only images already present locally are used: this tier must not need a pull.
-CANDIDATE_IMAGES = ["busybox:stable", "busybox:latest", "busybox:1.36",
-                    "alpine:latest", "alpine:3", "python:3.12-slim-bookworm"]
-
-
-def _docker_available() -> bool:
-    if not REAL_DOCKER or not Path(DOCKER_SOCK).is_socket():
-        return False
-    return subprocess.run([REAL_DOCKER, "version"],
-                          capture_output=True, timeout=scaled(10)).returncode == 0
-
-
-@pytest.fixture(scope="module", autouse=True)
-def docker_daemon():
-    """Asked when the first test runs, never at import: collection asks no daemon."""
-    if not _docker_available():
-        pytest.skip("docker socket not available")
-
-
-def _local_image() -> str | None:
-    for image in CANDIDATE_IMAGES:
-        if subprocess.run([REAL_DOCKER, "image", "inspect", image],
-                          capture_output=True, timeout=scaled(30)).returncode == 0:
-            return image
-    return None
+IMAGE = "busybox:stable"  # stands in for the job image and for a sibling's
 
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
 
 def d(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run([REAL_DOCKER, *argv], capture_output=True,
+    # `isolated_env` points this process's `docker` at the isolated daemon
+    return subprocess.run(["docker", *argv], capture_output=True,
                           text=True, timeout=scaled(120))
 
 
@@ -88,11 +66,9 @@ def _running(name: str) -> bool:
 
 
 @pytest.fixture(scope="module")
-def image(docker_daemon):
-    img = _local_image()
-    if not img:
-        pytest.skip("no small image available locally (refusing to pull)")
-    return img
+def image(isolated_daemon):
+    isolated_daemon.load(IMAGE)
+    return IMAGE
 
 
 class Fleet:
@@ -102,9 +78,14 @@ class Fleet:
     job's own `ralphd.run=$RALPHD_RUN_ID` label, and teardown removes only
     the exact names created here -- never a label query (which, run from
     inside a job container, is the whole hazard under test).
+
+    The job's stand-in has the run directory bound at `/run/ralphd`, as a real
+    job container does: `ralphctl` recognises its own job container by it.
     """
 
-    def __init__(self, image: str):
+    def __init__(self, image: str, daemon):
+        self.daemon = daemon
+        self.registry = Path(os.environ["RALPHD_REGISTRY"])  # `isolated_env`'s
         self.run_id = f"t037-{uuid.uuid4().hex[:8]}"
         assert self.run_id != os.environ.get("RALPHD_RUN_ID")
         self.other_run_id = f"t037-other-{uuid.uuid4().hex[:8]}"
@@ -113,19 +94,22 @@ class Fleet:
         self.siblings = [f"{self.run_id}-sib1", f"{self.run_id}-sib2"]
         self.bystander = f"{self.other_run_id}-sib"
         self.names = [self.job, *self.siblings, self.bystander]
+        self.run_dir = self.registry / "runs" / self.run_id
 
     def start(self) -> None:
-        self._up(self.job, self.run_id, "job")
+        self.run_dir.mkdir(parents=True)
+        self._up(self.job, self.run_id, "job", "-v", f"{self.run_dir}:/run/ralphd")
         for name in self.siblings:
             self._up(name, self.run_id, "sibling")
         self._up(self.bystander, self.other_run_id, "sibling")
 
-    def _up(self, name: str, run_id: str, role: str) -> None:
+    def _up(self, name: str, run_id: str, role: str, *args: str) -> None:
         res = d("run", "-d", "--name", name,
                 "--label", f"ralphd.run={run_id}",
                 "--label", f"ralphd.role={role}",
-                self.image, "sleep", "600")
+                *args, self.image, "sleep", "600")
         assert res.returncode == 0, res.stderr
+        assert_isolated(self.daemon, res.stdout.strip())
         assert _running(name), f"{name} did not start"
 
     def add_sibling(self, suffix: str) -> str:
@@ -140,8 +124,8 @@ class Fleet:
 
 
 @pytest.fixture
-def fleet(image):
-    f = Fleet(image)
+def fleet(isolated_env, image):
+    f = Fleet(image, isolated_env)
     try:
         f.start()
         yield f
@@ -242,12 +226,11 @@ def test_the_forbidden_form_really_does_delete_the_job_container(fleet):
     assert _running(fleet.bystander), "cleanup reached another run's sibling"
 
 
-def test_ralphctl_stop_and_rm_still_reap_everything(fleet, tmp_path):
+def test_ralphctl_stop_and_rm_still_reap_everything(fleet):
     """Host-side reaping is deliberately run-label-only: `stop`/`rm` take the
     job container down with the siblings. Unchanged behaviour (task 034)."""
-    registry = tmp_path / "registry"
-    run_dir = registry / "runs" / fleet.run_id
-    run_dir.mkdir(parents=True)
+    registry = fleet.registry
+    run_dir = fleet.run_dir
     (run_dir / "status.json").write_text(json.dumps({"state": "succeeded"}))
     env = {k: v for k, v in os.environ.items() if k != "RALPHD_DOCKER"}
     env["RALPHD_REGISTRY"] = str(registry)

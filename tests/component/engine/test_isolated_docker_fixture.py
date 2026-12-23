@@ -121,11 +121,27 @@ def test_a_whole_set_up_and_tear_down_makes_only_the_listed_host_calls(checkout,
         ("rm", "-f", name),                                                 # by exact name
         ("volume", "rm", VOLUME),
     ]
+    assert isolated_docker.unlisted_host_calls(daemon) == []
     assert daemon.address == "192.0.2.7"
     assert ("load", "-q", "-i", archive) in fake.inner
     assert daemon.inner.env["DOCKER_HOST"] == f"unix://{daemon.socket}"
     assert "DOCKER_HOST" not in daemon.host.env
     assert not daemon.tmp.exists()
+
+
+def test_a_host_call_outside_the_list_and_a_container_the_inner_daemon_lacks_are_caught(checkout):
+    fake = FakeDaemons()
+    with _running(checkout, fake) as daemon:
+        second = ("run", "-d", "--name", daemon.name, "--privileged", "another-image")
+        foreign = [("ps", "-aq"), ("rm", "-f", "another"), ("volume", "rm", "another"),
+                   ("save", "-o", str(checkout / "image.tar"), JOB_FROM), second]
+        for argv in foreign:
+            daemon.host(*argv)
+        assert isolated_docker.unlisted_host_calls(daemon) == foreign
+        # the fake inner daemon knows no container: a clean record is not enough
+        daemon.host.calls = [c for c in daemon.host.calls if c.argv not in foreign]
+        with pytest.raises(AssertionError, match="does not have container"):
+            isolated_docker.assert_isolated(daemon, "a" * 64)
 
 
 @pytest.mark.parametrize("refused", ["run", "inspect"])

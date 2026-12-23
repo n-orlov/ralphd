@@ -4,7 +4,7 @@ them is touched when the run's recorded state says the job is still working. The
 argv and exit-code contracts are in `tests/component/cli/test_cli_rm_force.py`.
 
 The module creates and reaps job containers, so it never uses the host's daemon:
-it waits for the isolated one (PRD A.7) and skips until that fixture exists.
+it runs on the isolated one (PRD A.7, `tests/e2e/isolated_docker.py`).
 """
 
 from __future__ import annotations
@@ -19,6 +19,11 @@ import pytest
 
 from tests.component.cli.test_cli_rm_force import Ctl
 from tests.conftest import call_ralphctl_in_process
+from tests.e2e.isolated_docker import (  # noqa: F401
+    assert_isolated,
+    isolated_daemon,
+    isolated_env,
+)
 from tests.event_wait import scaled
 
 IMAGE = "alpine:3"  # tiny stand-in for the job image
@@ -26,10 +31,10 @@ IMAGE = "alpine:3"  # tiny stand-in for the job image
 pytestmark = pytest.mark.docker
 
 
-@pytest.fixture(autouse=True)
-def isolated_daemon():
-    pytest.skip("needs the isolated docker daemon (PRD A.7, tests/e2e/isolated_docker.py, "
-                "not there yet); these tests never use the host's daemon")
+@pytest.fixture(scope="module")
+def images(isolated_daemon):
+    for ref in (IMAGE, "busybox:stable"):
+        isolated_daemon.load(ref)
 
 
 def docker(*argv: str) -> subprocess.CompletedProcess:
@@ -38,10 +43,12 @@ def docker(*argv: str) -> subprocess.CompletedProcess:
 
 
 class RealCtl(Ctl):
-    """Same runner, real docker daemon (RALPHD_DOCKER unset)."""
+    """Same runner, the isolated docker daemon (RALPHD_DOCKER unset)."""
 
-    def __init__(self, tmp: Path, capsys):
+    def __init__(self, daemon, capsys):
+        tmp = daemon.new_dir("c")
         super().__init__(tmp, capsys)
+        self.daemon = daemon
         self.prd = tmp / "prd.md"
         self.prd.write_text("# rm --force PRD\n\nDo the thing.\n")
         self.cleanup: list[str] = []
@@ -54,8 +61,13 @@ class RealCtl(Ctl):
 
     def start(self, run_id: str, *extra: str) -> subprocess.CompletedProcess:
         self.cleanup.append(f"ralphd-{run_id}")
-        return self.run("start", "--prd", str(self.prd), "--llm", "none",
-                        "--run-id", run_id, "--image", IMAGE, *extra)
+        res = self.run("start", "--prd", str(self.prd), "--llm", "none",
+                       "--run-id", run_id, "--image", IMAGE,
+                       "--api-bind", self.daemon.address, *extra)
+        if res.returncode == 0:
+            host = json.loads((self.run_dir(run_id) / "host.json").read_text())
+            assert_isolated(self.daemon, host["container"])
+        return res
 
     def record_state(self, run_id: str, state: str) -> None:
         (self.run_dir(run_id) / "status.json").write_text(
@@ -63,8 +75,8 @@ class RealCtl(Ctl):
 
 
 @pytest.fixture
-def real_ctl(isolated_daemon, tmp_path, capsys):
-    c = RealCtl(tmp_path, capsys)
+def real_ctl(isolated_env, images, capsys):
+    c = RealCtl(isolated_env, capsys)
     yield c
     for name in c.cleanup:
         docker("rm", "-f", name)
@@ -82,6 +94,7 @@ def test_real_rm_force_leaves_no_container_run_dir_or_config_dir(real_ctl):
     res = docker("run", "-d", "--name", sib, "--label", f"ralphd.run={run_id}",
                  "busybox:stable", "sleep", "300")
     assert res.returncode == 0, res.stderr
+    assert_isolated(real_ctl.daemon, res.stdout.strip())
     real_ctl.record_state(run_id, "succeeded")
 
     # plain rm refuses while the container record is there

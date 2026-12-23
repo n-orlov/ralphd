@@ -1144,7 +1144,10 @@ On the host's daemon it only reads the daemon's id, pulls or exports the images 
 that one container, reads its address, and removes it and its anonymous volume by exact name. One
 client records those calls, and `tests/component/engine/test_isolated_docker_fixture.py` holds the
 list. It compares the two daemons' ids and fails before anything uses the new one if one is empty or
-they are equal. So a test never shows isolation by listing or inspecting the host's containers.
+they are equal. So a test never shows isolation by listing or inspecting the host's containers:
+`assert_isolated(daemon, container_id)` checks that the two ids differ, that the inner daemon finds
+the container by its id and that the record holds no other call (`unlisted_host_calls`, which the
+`isolated_daemon` fixture checks again once the daemon is removed).
 
 One temporary directory inside the checkout (`.idd-*`, short because a socket's path is limited)
 holds the inner socket, the registries and the workspaces. It is mounted into the daemon's container
