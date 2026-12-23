@@ -138,9 +138,10 @@ def test_guard_payload_digest_check(catalogue, variant: str) -> None:
     """J5: a record's payload changed under a known id while its stored digest was kept."""
     changed = assignment_entry(1, payload=b'{"events":1}')
 
-    assert catalogue.send(hello([changed])).outcome == "stopped"
+    outcome = catalogue.send(hello([changed])).outcome
 
-    assert catalogue.stop == {"unknown_assignment"}, "J5: the changed payload passed for the assigned one"
+    assert outcome == "stopped", "J5: the changed payload passed for the assigned one"
+    assert catalogue.stop == {"unknown_assignment"}
     assert seam.hits()["payload_digest_check"] > 0
 
 
@@ -160,9 +161,10 @@ def test_guard_failed_scan_counts_attempt(catalogue, variant: str) -> None:
 @pytest.mark.parametrize("variant", ["header_precedes"])
 def test_guard_header_before_withdrawal(catalogue, variant: str) -> None:
     """J5: a failed scan whose header names another catalogue."""
-    assert catalogue.send(hello(scan="failed", catalogue="cat-other")).outcome == "stopped"
+    outcome = catalogue.send(hello(scan="failed", catalogue="cat-other")).outcome
 
-    assert catalogue.stop == {"catalogue_mismatch"}, "J5: the header's cause was withdrawn with the scan"
+    assert outcome == "stopped", "J5: the header's cause was withdrawn with the scan"
+    assert catalogue.stop == {"catalogue_mismatch"}
     assert seam.hits()["header_before_withdrawal"] > 0
 
 
@@ -173,7 +175,8 @@ def test_guard_first_binding_needs_empty_manifest(catalogue, variant: str) -> No
 
     refused = catalogue.send(hello([record], catalogue=None, generation=None))
 
-    assert (refused.outcome, refused.reason) == ("refused", "unbound_manifest")
+    said = (refused.outcome, refused.reason)
+    assert said == ("refused", "unbound_manifest"), "J5: an unbound worker's records were judged"
     assert catalogue.stop == set(), "J5: a refused hello raised a cause"
     assert catalogue.holds == []
     assert catalogue.rows("SELECT * FROM connection_attempts") == []

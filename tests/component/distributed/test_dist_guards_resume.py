@@ -69,7 +69,7 @@ async def test_guard_lock_read_by_holder(wire, launching, variant: str) -> None:
     await wire.connect()
     await wire.pump()
 
-    assert wire.rows(HOLDS) == [] and wire.rows(STOP) == []
+    assert wire.rows(HOLDS) == [] and wire.rows(STOP) == [], "J5: a later epoch's holder is read for the ended record"
     assert seam.hits()["lock_read_by_holder"] > 0
 
 

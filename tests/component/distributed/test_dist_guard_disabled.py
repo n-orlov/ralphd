@@ -1,4 +1,4 @@
-"""F.2's disabled runs, rows 1 to 39: each row's witness run again, under the same stimulus, with only
+"""F.2's disabled runs, rows 1 to 76: each row's witness run again, under the same stimulus, with only
 the row's guard (two where the row names two) switched off through the seam.
 
 A run is a kill of the row only if the witness fails the one assertion nominated here for it, whose
@@ -6,6 +6,8 @@ message starts with the row's category, and every disabled decision was reached.
 its milestones as assertions before the nominated one, so they held. Anything else is no kill: a
 witness that passes, another assertion, and whatever is not an assertion of the witness's own (a crash,
 a timeout, a failed setup, `pytest.fail`), which propagates and fails the run.
+
+Rows 77 and 78 are the oracle controls: they disable nothing and are not run here.
 """
 
 from __future__ import annotations
@@ -30,6 +32,10 @@ CONTRADICTED_ENTRY = "J5: an entry the launcher's read contradicts was delivered
 UNPROVEN_TUPLE = "J5: a tuple that proves nothing was delivered and its run is not held"
 HELD_ANSWERED = "J7: a held run's command was answered"
 HOLDER_UNJUDGED = "drain: the holder seen is never judged"
+CONTRADICTION_HOLDS = "J7: the contradiction holds the run"
+NOT_REISSUED = "drain: the abort an earlier start marked was never sent"
+UNHELD_REFUSAL = "J5: the worker refused a position and its run was never held"
+CROSSED_REPORT = "J5: what another installation says of a run is taken as its own"
 
 # F.2's row -> the assertion of its witness that the disabled guard fails
 NOMINATED: dict[int, str] = {
@@ -72,7 +78,46 @@ NOMINATED: dict[int, str] = {
     37: "J5: the holder seen beside a completed record is never judged",
     38: HOLDER_UNJUDGED,
     39: "drain: a running run with no record is never settled or held",
+    40: "J5: a pending completion's lost record is never judged",
+    41: "J5: a settled assignment's orphan is never judged",
+    42: "J5: a binding without its record is never reported",
+    43: "J5: the contradiction holds the run",
+    44: CONTRADICTION_HOLDS,
+    45: CONTRADICTION_HOLDS,
+    46: "J5: an older connection's manifest raised a hold",
+    47: "J5: the changed payload passed for the assigned one",
+    48: "J5: an impostor's manifest raised holds its delivery permits no cause for",
+    49: "J5: a failed scan was read as a manifest with nothing in it",
+    50: "J5: a hello older than a failed one was accepted",
+    51: "J5: the header's cause was withdrawn with the scan",
+    52: "J5: an unbound worker's records were judged",
+    53: "J5: a welcome names another installation's run",
+    54: "J5: a position the worker never produced trimmed",
+    55: UNHELD_REFUSAL,
+    56: UNHELD_REFUSAL,
+    57: "drain: the lost abort never reached a launcher again",
+    58: "drain: the parked abort never reached the launcher",
+    59: NOT_REISSUED,
+    60: NOT_REISSUED,
+    61: "J5: cancelled while a process held the run",
+    62: "J8: launch authority was sent after the abort was bound",
+    63: "J5: an unmatched exit was taken for an end",
+    64: "J1: the assignment was spawned twice",
+    65: "J5: a record running again after its completion is never judged",
+    66: "J5: a later epoch's holder is read for the ended record",
+    67: "J5: a read taken in passing holds the run",
+    68: "J6: an engine that ran has the verdict of one that never started",
+    69: "J5: the worker's own running engine holds its run",
+    70: "J4: a later epoch was issued with no verdict of its predecessor",
+    71: "drain: run-2's answer never applied",
+    72: "drain: run-2's assignment never reached its worker",
+    73: CROSSED_REPORT,
+    74: CROSSED_REPORT,
+    75: CROSSED_REPORT,
+    76: "J5: another installation's assignment is counted as missing",
 }
+# row 72 has a second witness, its command frame: the assertion that one fails
+NOMINATED_COMMAND_FRAME = "drain: run-2's command never reached its worker"
 
 
 def kill_problems(
@@ -99,27 +144,53 @@ def disabled_run(guards: list[str], node: str, request: pytest.FixtureRequest) -
     return failed
 
 
+def f2_rows() -> list[tuple[int, list[str], str, str]]:
+    """The inventory's table witnesses, each under its F.2 row number: row 72 has two, its event one
+    and then its command one."""
+    numbers = [*range(1, 73), *range(72, 77)]
+    return [(row, *witness) for row, witness in zip(numbers, table_rows(), strict=True)]
+
+
 def rows() -> list:
-    return [
-        pytest.param(row, id=f"row{row:02d}-{table_rows()[row - 1][2].rpartition('[')[2].rstrip(']')}")
-        for row in range(1, 40)
-    ]
+    found, seen = [], set()
+    for row, guards, category, node in f2_rows():
+        variant = node.rpartition("[")[2].rstrip("]")
+        if row in seen:
+            nominated, variant = NOMINATED_COMMAND_FRAME, f"{variant}-command"
+        else:
+            nominated = NOMINATED[row]
+        seen.add(row)
+        found.append(pytest.param(guards, category, node, nominated, id=f"row{row:02d}-{variant}"))
+    return found
 
 
-@pytest.mark.parametrize("row", rows())
-def test_disabled_guard_is_killed(row: int, request: pytest.FixtureRequest) -> None:
-    guards, category, node = table_rows()[row - 1]
-
+@pytest.mark.parametrize("guards, category, node, nominated", rows())
+def test_disabled_guard_is_killed(
+    guards: list[str], category: str, node: str, nominated: str, request: pytest.FixtureRequest
+) -> None:
     failed = disabled_run(guards, node, request)
 
-    assert kill_problems(category, guards, NOMINATED[row], failed, seam.bypassed()) == []
+    assert kill_problems(category, guards, nominated, failed, seam.bypassed()) == []
 
 
-def test_every_row_from_1_to_39_has_its_nomination_in_its_category() -> None:
-    assert sorted(NOMINATED) == list(range(1, 40))
-    wrong = [row for row, said in NOMINATED.items() if not said.startswith(f"{table_rows()[row - 1][1]}: ")]
-    assert wrong == []
-    assert [row for row in NOMINATED if len(table_rows()[row - 1][0]) == 2] == [25, 30]
+def test_every_row_from_1_to_76_has_its_nomination_in_its_category() -> None:
+    assert sorted(NOMINATED) == list(range(1, 77))
+    said = [(row.values[1], row.values[3], row.id) for row in rows()]
+    assert [name for category, nominated, name in said if not nominated.startswith(f"{category}: ")] == []
+    assert sorted({row for row, guards, _, _ in f2_rows() if len(guards) == 2}) == [25, 30]
+
+
+def test_the_rows_are_numbered_as_f2_numbers_them() -> None:
+    variants: dict[int, list[str]] = {}
+    for row, _, _, node in f2_rows():
+        variants.setdefault(row, []).append(node.partition("::")[0] + " " + node.rpartition("[")[2].rstrip("]"))
+    assert variants[40] == ["test_dist_guards_evidence.py completion_pending"]
+    assert variants[72] == [
+        "test_dist_guards_events.py invalid_frame",
+        "test_dist_guards_commands.py invalid_frame",
+    ]
+    assert variants[73] == ["test_dist_guards_evidence.py crossed_result"]
+    assert variants[76] == ["test_dist_guards_evidence.py cross_counted"]
 
 
 @pytest.mark.parametrize(

@@ -1629,10 +1629,10 @@ differ in a guard, a category, a refusal or the exact test named as a witness, a
 the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
 guard. The start refusals are not switchable.
 
-`test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 39 again with only the
-row's guard, or its two guards, switched off. A row is killed only when the scenario fails the one
-assertion nominated for it, which names the row's category, and every disabled decision was reached.
-A scenario that passes, another assertion, a crash, a timeout or a failed setup is no kill.
+`test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 76 again, both of row 72's,
+with only the row's guard, or its two guards, switched off. A row is killed only when the scenario
+fails the one assertion nominated for it, which names the row's category, and every disabled decision
+was reached. A scenario that passes, another assertion, a crash, a timeout or a failed setup is no kill.
 
 ## The refusal and hold matrix (D.3)
 
