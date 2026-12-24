@@ -849,7 +849,8 @@
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
     "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/engine/test_docker_proxy_engine.py": 4.0
+    "tests/component/engine/test_docker_proxy_engine.py": 4.0,
+    "tests/component/engine/test_docker_proxy_supervision.py": 4.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2696,7 +2697,7 @@
     {
      "id": "component-22",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.1,
      "modules": [
       "tests/component/cli/test_cli_prompts_crud.py",
       "tests/component/cli/test_cli_start_nodetach.py",
@@ -2704,6 +2705,7 @@
       "tests/component/cli/test_cost_render_surfaces.py",
       "tests/component/docs/test_below_e2e_ratchets.py",
       "tests/component/engine/test_cure_pass.py",
+      "tests/component/engine/test_docker_proxy_supervision.py",
       "tests/component/engine/test_engine_exit_wait_wiring.py",
       "tests/component/engine/test_engine_finishing_state.py",
       "tests/component/engine/test_form_reverify.py",

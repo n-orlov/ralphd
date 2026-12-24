@@ -16,13 +16,15 @@ its own, as another user than the agent's where it can (PRD A.1, A.3).
   labels, and under a strict ``docker_reap`` its mounts of the docker socket are led to this proxy's
   own socket. The creates that cannot be labelled are reported, or refused under a strict value.
 
-Each request gets a connection of its own to the daemon, closed after its answer.
+Each request gets a connection of its own to the daemon, closed after its answer. The proxy writes
+no file: what it has to report goes down a pipe to the engine, one JSON object per line.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
 import re
 import select
@@ -790,10 +792,27 @@ class Proxy:
 
 # -- the process -------------------------------------------------------------------------------
 
+def _pipe_reporter(fd: int) -> Callable[[str, dict], None]:
+    """A ``report`` that writes each event on ``fd`` as one line."""
+    lock = threading.Lock()
+
+    def report(event: str, data: dict) -> None:
+        line = json.dumps({"event": event, "data": data}).encode() + b"\n"
+        with lock:
+            try:
+                while line:
+                    line = line[os.write(fd, line):]
+            except OSError:
+                pass  # the engine is gone
+
+    return report
+
+
 def main(argv: list[str] | None = None) -> None:
     """Serve, as a process of its own, a listening socket inherited from the engine."""
     parser = argparse.ArgumentParser(prog="ralphd.docker_proxy")
     parser.add_argument("--listen-fd", type=int, required=True)
+    parser.add_argument("--report-fd", type=int, required=True)
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--proxy-socket", required=True)
@@ -803,7 +822,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     rules = Rules(run_id=args.run_id, proxy_socket=args.proxy_socket,
                   host_socket=args.host_socket, prefix=args.prefix, reap=args.reap)
-    Proxy(socket.socket(fileno=args.listen_fd), args.upstream, rules).serve_forever()
+    Proxy(socket.socket(fileno=args.listen_fd), args.upstream, rules,
+          _pipe_reporter(args.report_fd)).serve_forever()
 
 
 if __name__ == "__main__":

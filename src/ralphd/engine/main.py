@@ -255,7 +255,8 @@ async def amain() -> int:
         return await _amain(started)
     finally:
         # The proxy serves through the reap, the completion command and
-        # idling, and stops with the engine.
+        # idling, and stops with the engine, also on a way out that never
+        # reached the shutdown funnel.
         for proxy in started:
             proxy.stop()
 
@@ -393,6 +394,7 @@ async def _amain(started: list) -> int:
         except docker_access.ProxyStartError as fault:
             return _end_startup_without_docker_proxy(run, lock_fh, fault)
         run.emit("docker_access.labels", **started[0].labels)
+        started[0].supervise(run.emit)
 
     # Task 017 (requirement... reconstruct FSM position from disk on
     # resume): every process start used to write `state="starting"`
@@ -522,6 +524,10 @@ async def _amain(started: list) -> int:
     await api_task
     for _sock in sockets or ():
         _sock.close()
+    # PRD A.3: the job is over, so is its proxy -- here, while this engine
+    # still holds the run directory, so its last reports are written under it.
+    for proxy in started:
+        proxy.stop()
     # Task 004 (requirement B, #202): the single shutdown funnel, whether
     # this run finished outright or idled until a signal/`/shutdown` woke
     # `stop` above -- release the protected task-record directory back to

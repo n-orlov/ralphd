@@ -912,6 +912,8 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `signal` | COMPLETE / VERIFIED / task-verified detected |
 | `log` | engine-level notices (timeouts, retries, failures) |
 | `docker_access.labels` | written once at startup by an engine that runs the docker labelling proxy (SPEC.md §13.2): `mode` (`enforced` \| `unprotected`), `labelPrefix`, `reap` (`docker_reap`). A run with docker access and no such event has no proxy: its labels are only what the prompt asked for |
+| `docker_proxy.unlabelled` | the docker labelling proxy passed on a create it did not label, or a mount of the docker socket that it left as sent (`docker_reap` `caller`): `route` (without version, query or a service's id), and `reason: "socket_mount"` for the mount. Never a request's body or a label's value |
+| `docker_proxy.restarted` | the docker labelling proxy died and the engine started another on the same listening socket: `exitStatus` (negative: the signal). A running container's mount of the socket survives this. It does not survive a new engine (a `resume`): recreate such a container (SPEC.md §13.2) |
 | `infra_retry` | an infra-classified attempt is being retried: phase, attempt, error, `backoffS` (`null` when giving up), `waitedS`, `budgetS` |
 | `infra_wait` | a backoff wait started: the full `infraWait` payload (`since`, `attempt`, `error`, `phase`, `nextAttemptAt`, `waitedS`, `budgetS`, `remainingS`) plus `backoffS`; the run is now `health: "degraded"` |
 | `infra_recovered` | an iteration reached the model again: `health: "ok"`, `infraWaitTotalS` — the outage episode is over and `infraWait` is back to `null` |
