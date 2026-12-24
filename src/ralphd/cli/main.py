@@ -3544,6 +3544,8 @@ def _start(args, held: contextlib.ExitStack):
     cmd = [DOCKER, "run", "-d", "--name", job_container_name(run_id),
            "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    _warn_of_reachable_records(run_id, [str(path) for _, path in ws_specs],
+                               _read_llm_wiring(cdir)["mounts"])
     record_offset = callbacks_reader.record_size(rdir)
     launches = _launches(run_id)
     callbacks: list[str] = []
@@ -3629,6 +3631,53 @@ def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
     sources = filter(None, map(mount_host_source, mounts))
     return {source: os.path.realpath(source) if mount_source_is_path(source)
             else source for source in sources}
+
+
+def _path_problem(run_id: str, sources: list[tuple[str, str]]) -> str | None:
+    """H.4: why a host path that a relaunch mounts may not be mounted: a symlink
+    below the state directory (which may be one itself) on the way to the run
+    directory, the config directory or its mounted subdirectories, or a source
+    of `sources`, (path, recorded resolved path) pairs, that is missing or
+    resolves elsewhere. A missing directory is none: `resume` creates it."""
+    state = registry()
+    for mounted in (run_root(run_id), run_secrets_dir(run_id),
+                    task_record_dir(run_id)):
+        for path in (mounted, *mounted.parents):
+            if path == state:
+                break
+            if path.is_symlink():
+                return (f"{path} is a symlink; below the state directory {state} "
+                        "there may be none on the way to what is mounted")
+    for source, recorded in sources:
+        if not os.path.exists(source):
+            return f"the mount source {source} does not exist"
+        if os.path.realpath(source) != recorded:
+            return (f"the mount source {source} resolves to "
+                    f"{os.path.realpath(source)}, not to the recorded {recorded}")
+    return None
+
+
+def _warn_of_reachable_records(run_id: str, workspaces: list[str],
+                               wiring_mounts: list[str]) -> None:
+    """H.4: a writable mount that reaches ralphd's records is told, in one line,
+    not refused."""
+    state = Path(os.path.realpath(registry()))
+    config = Path(os.path.realpath(config_root(run_id)))
+    writable = [*workspaces]
+    for spec in wiring_mounts:
+        source = mount_host_source(spec)
+        options = spec.split(":")[2:3]
+        if (source and mount_source_is_path(source)
+                and not (options and "ro" in options[0].split(","))):
+            writable.append(source)
+    for source in writable:
+        path = Path(os.path.realpath(source))
+        if (state.is_relative_to(path) or config.is_relative_to(path)
+                or path.is_relative_to(config)):
+            print(f"ralphctl: warning: the job can change ralphd's own records: "
+                  f"its writable mount {source} reaches the state directory {state}",
+                  file=sys.stderr)
+            return
 
 
 def _removed_failed_container(run_id: str, created: list[str]) -> bool:
@@ -4840,6 +4889,19 @@ def _resume_container(args, launches, locked: bool) -> str:
             ws_named = {name: str(path) for name, path in chosen}
             if len(ws_named) != len(chosen):
                 die(2, "every --workspace needs a name of its own")
+    # H.4: every host path to be mounted is what was recorded, or, for a launch
+    # choice, what it resolves to now; checked here and again before the launch.
+    workspaces = [ws] if ws else list(ws_named.values())
+    wiring = _read_llm_wiring(cdir)
+    mount_sources = (record["mountSources"] if record
+                     else _resolved_mount_sources(wiring["mounts"]))
+    checked = [(path, path) for path in workspaces]
+    checked += [(source, mount_sources[source])
+                for source in map(mount_host_source, wiring["mounts"])
+                if source and mount_source_is_path(source)]
+    problem = _path_problem(run_id, checked)
+    if problem:
+        die(2, f"ralphctl resume: {problem} -- nothing was changed")
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.
@@ -4934,7 +4996,6 @@ def _resume_container(args, launches, locked: bool) -> str:
     # Reproduce the exact `--llm` wiring (env vars + extra mounts) resolved
     # at `start` time (task 058, operator steering 018) -- never re-derived
     # from the resuming shell's own (possibly absent/different) environment.
-    wiring = _read_llm_wiring(cdir)
     for k, v in wiring["env"].items():
         env_args += ["-e", f"{k}={v}"]
     for m in wiring["mounts"]:
@@ -5010,16 +5071,22 @@ def _resume_container(args, launches, locked: bool) -> str:
            *docker_args, *mounts, *env_args, args.image]
     # H.2: what this resume runs, written once the container is up. A record
     # that could not be read back is refused before `docker run`. Without one
-    # before (H.4), the wiring's sources are resolved and recorded anew.
+    # before (H.4), the wiring's sources are recorded anew, as step 1 resolved
+    # them.
     launch = _launch_record(
         run_id, workspace=ws, workspaces=ws_named,
         image={**resolved_image, "imageId": None}, network=network,
-        mount_sources=(record["mountSources"] if record
-                       else _resolved_mount_sources(wiring["mounts"])))
+        mount_sources=mount_sources)
     try:
         check_launch_record(cdir, run_id, launch)
     except LaunchRecordError as exc:
         die(2, f"the launch record cannot be written: {exc}")
+    # H.2 step 3: the paths once more. What step 2 did stays.
+    problem = _path_problem(run_id, checked)
+    if problem:
+        die(2, f"ralphctl resume: {problem} -- no container was started and the "
+               "launch record was not written")
+    _warn_of_reachable_records(run_id, workspaces, wiring["mounts"])
     # read before the engine starts and writes: where this launch's part of
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)

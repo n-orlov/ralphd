@@ -454,6 +454,22 @@ docker run -d --name ralphd-<run-id> --init \
   running.
   A `start` that finds, once it has the lock, that another launch of the id
   came first exits `2` and removes nothing.
+- **The mounted paths.** `resume` checks every host path it mounts twice: in its
+  first step, before anything is changed, and again after the old container is
+  removed and the image is built, before the launch. A workspace or a source of
+  an LLM wiring mount must exist and resolve to its recorded path (a launch
+  choice records what the options and the sources resolve to in the first
+  step; a volume is not a path). The run directory, the config directory and its
+  mounted `run-secrets` and `record` directories must have no symlink on the way
+  to them below the state directory, which may be a symlink itself; a missing one
+  of the two mounted directories is created as before. A refusal exits `2`. The
+  first changes nothing. The second leaves what was done by then, as a failed
+  `docker run` does: it starts no container, writes no record and adds no
+  callbacks' launch. `start` records each path resolved, so a workspace or source
+  given as a symlink works; repointing that link later changes nothing for a
+  workspace and refuses the resume for a wiring source, whose mount names the
+  link. The check assumes that no writable mount of the run reaches ralphd's
+  records (§3.3, with the same limit of the callbacks' files).
 - **Host writes into the run directory** (`write_in_run_dir`,
   `engine/state.py`). The job can write the run directory, so these writes
   follow no symlink in it: `host.json` from `start` and from `resume`,
@@ -764,6 +780,21 @@ by one byte; the callback process takes it shared. No command and no trace of a 
 is written into a run directory, a config directory, `job.yaml` or a container. A
 workspace that contains the user's home shows these files to the job, as it does every
 other file there.
+
+ralphd's own records have the same limit, and what `resume` mounts (§3.2) is safe only
+on one assumption: **no writable mount source of a run** (a workspace, or an LLM wiring
+mount without `:ro`) **contains the state directory, or contains, is or lies inside the
+run's config directory**. A mount that breaks it lets the job write the config
+directory's records, the launch record and the docker access record included. It is not
+refused: whoever mounts such a directory has already given the job those records, or the
+shell start files of a home directory. `start` and `resume` print one warning line on
+stderr instead, saying that the job can change ralphd's own records, with the exit code
+unchanged; resolved paths are compared, so a state directory behind a symlink counts.
+Such a run is outside the promise that a relaunch takes nothing from a file the job can
+write. Outside it too are a job with docker access, which is root on the host, a person
+who edits the config directory, and another process that can write the same folders
+(a second live run on the same workspace, a container left by a job with docker access)
+and swaps a path between the check and the mount.
 
 **Reading a run's record for callbacks** (`cli/callbacks_reader.py`) is behind one call:
 the wake-ups after a position, and whether the latest launch has ended. The wake-ups and

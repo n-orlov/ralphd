@@ -261,6 +261,7 @@
     "tests/component/cli/test_cli_features.py": 34.55,
     "tests/component/cli/test_cli_host_writes.py": 2.0,
     "tests/component/cli/test_cli_label_prefix.py": 3.7,
+    "tests/component/cli/test_cli_launch_lock.py": 4.8,
     "tests/component/cli/test_cli_launch_record.py": 2.6,
     "tests/component/cli/test_cli_llm_profiles.py": 8.08,
     "tests/component/cli/test_cli_llm_test_pi_staging.py": 2.26,
@@ -287,7 +288,9 @@
     "tests/component/cli/test_cli_resume_callbacks.py": 41.64,
     "tests/component/cli/test_cli_resume_choice.py": 1.9,
     "tests/component/cli/test_cli_resume_env_wiring.py": 21.3,
+    "tests/component/cli/test_cli_resume_launch_record.py": 1.0,
     "tests/component/cli/test_cli_resume_llm_wiring.py": 50.63,
+    "tests/component/cli/test_cli_resume_paths.py": 3.0,
     "tests/component/cli/test_cli_retry.py": 2.75,
     "tests/component/cli/test_cli_rm_callbacks.py": 81.99,
     "tests/component/cli/test_cli_rm_force.py": 11.83,
@@ -318,6 +321,7 @@
     "tests/component/cli/test_doctor_codex_runtime.py": 32.35,
     "tests/component/cli/test_durations.py": 19.39,
     "tests/component/cli/test_fake_docker_containers.py": 0.5,
+    "tests/component/cli/test_launch_record_seed.py": 0.2,
     "tests/component/cli/test_log_render_bounded_tail.py": 84.36,
     "tests/component/cli/test_no_transcript_message.py": 6.2,
     "tests/component/cli/test_status_docker_absent_task080.py": 0.53,
@@ -575,6 +579,7 @@
     "tests/component/engine/test_planning_reflection_additions.py": 0.14,
     "tests/component/engine/test_prd_brief_prompts.py": 3.85,
     "tests/component/engine/test_pre_review_gate.py": 71.12,
+    "tests/component/engine/test_principal_answer.py": 3.0,
     "tests/component/engine/test_principal_ruling.py": 2.0,
     "tests/component/engine/test_principal_steer.py": 3.0,
     "tests/component/engine/test_progress_budget_estimate_surface_task028.py": 0.23,
@@ -863,11 +868,7 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/engine/test_principal_answer.py": 3.0,
-    "tests/component/cli/test_launch_record_seed.py": 0.2,
-    "tests/component/cli/test_cli_resume_launch_record.py": 1.0,
-    "tests/component/cli/test_cli_launch_lock.py": 4.8
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
    },
    "module_peaks": {},
    "node_seconds": {
@@ -3646,9 +3647,10 @@
     {
      "id": "component-40",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.1,
      "modules": [
       "tests/component/cli/test_cli_logs_rendered_tail.py",
+      "tests/component/cli/test_cli_resume_paths.py",
       "tests/component/docs/test_coverage_floor.py",
       "tests/component/docs/test_jenkinsfile_cps_safe.py",
       "tests/component/docs/test_mutation_setup_estimate.py",

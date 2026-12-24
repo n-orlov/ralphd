@@ -114,10 +114,12 @@ def test_resume_reproduces_named_profile_env_and_mounts(ctl, tmp_path):
     (d / "acme.yaml").write_text(
         "env:\n  ACME_KEY: \"${env:PROBE_ACME_VAR}\"\n"
         "mounts:\n  - \"~/.acmecreds:/home/agent/.acmecreds:ro\"\n")
+    home = tmp_path / "home"
+    (home / ".acmecreds").mkdir(parents=True)  # `resume` requires the source
 
     res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "acme",
                   "--run-id", "tst-acmeresume",
-                  env={"PROBE_ACME_VAR": "acme-secret-at-start"})
+                  env={"PROBE_ACME_VAR": "acme-secret-at-start", "HOME": str(home)})
     assert res.returncode == 0, res.stderr
     assert "ACME_KEY=acme-secret-at-start" in env_vars(docker_run_argv(ctl))
 

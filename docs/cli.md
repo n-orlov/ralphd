@@ -4122,6 +4122,26 @@ token file. Once the new container is up it writes what it ran there; a failed
 `docker run` leaves the record as it was, and a record it could not read back
 (larger than 64 KiB) exits `2` before `docker run`.
 
+<a id="mounted-paths"></a>**The mounted paths.** Before it changes anything,
+and again just before `docker run`, `resume` checks what it is about to mount:
+each workspace and each LLM wiring source that is a path must exist and resolve
+to the path recorded for it, and the run directory, the config directory and its
+`run-secrets` and `record` directories must have no symlink below the state
+directory (the state directory itself may be one). Otherwise `resume` exits `2`
+and names the path; put it back as it was and resume again. A refusal at the
+second check comes after the old container was removed, starts none and leaves
+the launch record as it was. A missing `run-secrets` or `record` directory is
+created again.
+
+This protects the records only while **no writable mount of the run** (a
+workspace, or an LLM profile mount without `:ro`) **contains the state directory,
+or contains, is or lies inside the run's config directory**. Such a mount is not
+refused: `start` and `resume` print one warning line on stderr that the job can
+change ralphd's own records, and exit as they would otherwise. The run is then
+outside that protection, as is a job with docker access, a config directory that
+someone edits by hand, and another process that writes the same folders and swaps
+a path between the check and the mount.
+
 <a id="resume-without-a-record"></a>**A run without an intact record** (one
 from before 0.44.0, or a record that is missing, damaged, cut short, a symlink,
 another run's or incomplete) is not resumed from `host.json`. `resume` exits
@@ -6166,7 +6186,8 @@ or does not answer. A definition that `uninstall` could not disable then stays, 
 - A stop by the service manager may kill a call under way, which is then made again.
 - A workspace that contains your home shows the callbacks directory, the registered commands
   included, to the job, as it does every other file there. Which directories a run mounts is
-  not checked for this.
+  not checked for this. ralphd's own records have the same limit; there, `start` and
+  `resume` [warn of such a mount](#mounted-paths).
 
 ## Notes for AI agents driving ralphctl
 
