@@ -2407,15 +2407,16 @@ class LaunchLock:
         self.release()
 
 
-def take_launch_lock(cdir: Path) -> LaunchLock:
+def take_launch_lock(cdir: Path, *, wait: bool = True) -> LaunchLock:
     """Take the launch lock in config dir `cdir`, waiting at most
-    `LAUNCH_LOCK_LIMIT_S` for another holder (`LaunchLockHeld`). Without a
+    `LAUNCH_LOCK_LIMIT_S` for another holder, or not at all with `wait=False`
+    (`LaunchLockHeld`). Without a
     config dir there is nothing to lock. A lock file that was removed while
     this waited, by its holder's release or with its config dir, is not the
     run's lock any more: the path is asked again.
     Call it from the main thread: the limit is a `SIGALRM`."""
     path = Path(cdir) / LAUNCH_LOCK_FILE
-    deadline = time.monotonic() + LAUNCH_LOCK_LIMIT_S
+    deadline = time.monotonic() + (LAUNCH_LOCK_LIMIT_S if wait else 0)
     while True:
         try:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)

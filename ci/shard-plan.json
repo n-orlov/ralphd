@@ -240,6 +240,7 @@
     "tests/component/cli/test_cli_artifacts.py": 8.28,
     "tests/component/cli/test_cli_auto_resume.py": 19.75,
     "tests/component/cli/test_cli_auto_resume_guard.py": 60.92,
+    "tests/component/cli/test_cli_auto_resume_launch_record.py": 2.8,
     "tests/component/cli/test_cli_auto_resume_operator_terminated.py": 34.98,
     "tests/component/cli/test_cli_budget.py": 9.97,
     "tests/component/cli/test_cli_config.py": 16.18,
@@ -3319,10 +3320,11 @@
     {
      "id": "component-36",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 237.9,
      "modules": [
       "tests/component/cli/test_callbacks_caller.py",
       "tests/component/cli/test_callbacks_payload.py",
+      "tests/component/cli/test_cli_auto_resume_launch_record.py",
       "tests/component/cli/test_status_docker_removed_from_path_task026.py",
       "tests/component/docs/test_report_step_containers.py",
       "tests/component/docs/test_shard_plan.py",

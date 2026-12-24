@@ -415,7 +415,7 @@ docker run -d --name ralphd-<run-id> --init \
   one message names both and the exit code is `5`. A run from before 0.44.0 has
   no record, so its first resume needs the choice; `status`, `logs`, `runs`,
   the hub and `doctor`'s reports read it as before. Automatic resume makes no
-  choice, so it cannot resume such a run.
+  choice, so it cannot resume such a run: it reports it as refused (§8.8).
 - **One launch at a time.** `start` and `resume` hold an exclusive `flock` on
   `<config-dir>/launch.lock` (`take_launch_lock`, `engine/state.py`).
   `resume` takes it before its first check, `start` as soon as it has created
@@ -7566,9 +7566,24 @@ no new daemon.** A sweep that runs on a schedule the operator already
 understands, using the same detection logic as the report-only sweep, is
 easier to reason about and to switch off than a resident process with its own
 lifecycle. Each pass buckets what it did — `resumed`, `skipped`, `failed`,
-`waiting`, `gaveUp`, `operatorTerminated`, `recovered` — and re-checks the
+`waiting`, `gaveUp`, `operatorTerminated`, `recovered`, and `busy` when there
+is such a run — and re-checks the
 dangling condition immediately before each individual resume, because the
 sweep is not atomic and a run may have come back on its own since detection.
+
+**The sweep launches through `resume`'s own order.** For each opted-in run it
+takes the run's launch lock without waiting (`take_launch_lock(wait=False)`);
+a run whose lock is held is `busy`, nothing of it is checked, and the sweep goes
+on. A run that reached a terminal state since the scan is `recovered`. Then,
+before the crash-loop guard reads or writes anything, it runs `resume`'s step 1
+(`_check_resume`, the one function both use): every check that comes before the
+first write. A run refused there, a container that came back included, is a
+`failed` entry `{runId, error, exitCode, command}` with the command an operator
+runs; it is no attempt and no giving up, and `auto-resume.json`, `job.yaml` and
+the containers are untouched. Only a run that passes is asked of the guard and
+then launched, under the same lock, by the rest of `resume`
+(`_resume_container`); a refusal or failure from there on counts as a failed
+attempt. `doctor`'s exit code does not depend on any of this.
 
 A crash loop is guarded rather than retried forever.
 `AUTO_RESUME_MAX_ATTEMPTS` is `5` and `AUTO_RESUME_BACKOFF_S` is

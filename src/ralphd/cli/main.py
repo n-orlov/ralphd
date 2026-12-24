@@ -20,6 +20,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -4728,11 +4729,8 @@ def cmd_resume(args):
     # lock (PRD C.2), for a run that has registrations, is taken after this one.
     had_config = cdir.is_dir()
     with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
-        if had_config and not cdir.is_dir():
-            _die_not_launched(args, run_id, _CONFIG_DIR_GONE)
-        _require_run(run_id)
-        launches.lock_if_registered()
-        container = _resume_container(args, launches, launch_lock.held)
+        plan = _check_resume(args, launches, launch_lock.held, had_config)
+        container = _resume_container(args, launches, plan)
     if not args.detach:
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
@@ -4805,6 +4803,7 @@ def _launch_refusal(args, run_id: str, record: dict | None,
     said = f"ralphctl resume: there is no intact launch record at {path} ({why})"
     if missing:
         what, options = zip(*missing)
+        args.resume_options = " ".join(options)
         said += f", and the launch choice lacks {' and '.join(what)}"
         then = f"Add the options: ralphctl resume {run_id} {' '.join(options)}"
     else:
@@ -4817,11 +4816,35 @@ def _launch_refusal(args, run_id: str, record: dict | None,
             f"host.json. {then}")
 
 
-def _resume_container(args, launches, locked: bool) -> str:
-    """`cmd_resume` from the running check to its output: the new container's id."""
+@dataclasses.dataclass(frozen=True)
+class ResumePlan:
+    """What H.2's step 1 found for a resume that may go ahead."""
+    job_container: JobContainer
+    record: dict | None            # the intact launch record, else the options choose
+    job: dict                      # job.yaml as it is, before any top-up
+    image: dict | None             # None: gone or unnamed, rebuilt in step 2
+    ws: str | None
+    ws_named: dict[str, str]
+    wiring: dict
+    mount_sources: dict[str, str]
+    checked: list[tuple[str, str]]  # what `_path_problem` checks again in step 3
+    allow_docker: bool
+    docker_src: str
+    docker_reap: str
+
+
+def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
+    """H.2's step 1, run by `resume` and by automatic resume under the launch
+    lock (`locked`; `had_config`: there was a config directory to take it in).
+    It changes nothing of the run. A refusal dies with its message and exit
+    code, and leaves in `args.resume_options` what the command needs to have
+    added."""
     run_id = args.run_id
-    rdir = run_root(run_id)
     cdir = config_root(run_id)
+    if had_config and not cdir.is_dir():
+        _die_not_launched(args, run_id, _CONFIG_DIR_GONE)
+    _require_run(run_id)
+    launches.lock_if_registered()
     # One inspection, under the prefix the run keeps: the running container,
     # then F.2's record and F.3's check, before the launch record is read and
     # before anything is changed.
@@ -4874,6 +4897,7 @@ def _resume_container(args, launches, locked: bool) -> str:
     if found_image is None:
         refusal = _image_refusal(run_id, record, job)
         if refusal:
+            args.resume_options = "--image REF"
             die(2, refusal)
     # H.3: the chosen workspaces are checked as `start` checks its own, here,
     # before anything is changed.
@@ -4909,6 +4933,27 @@ def _resume_container(args, launches, locked: bool) -> str:
     if allow_docker:
         _validated_docker_sock(docker_src, cdir)
     docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
+    return ResumePlan(
+        job_container=job_container, record=record, job=job,
+        image=found_image, ws=ws, ws_named=ws_named, wiring=wiring,
+        mount_sources=mount_sources, checked=checked,
+        allow_docker=allow_docker, docker_src=docker_src,
+        docker_reap=docker_reap)
+
+
+def _resume_container(args, launches, plan: ResumePlan) -> str:
+    """H.2's steps 2 to 4 of a resume that step 1 let through, to its output:
+    the new container's id."""
+    run_id = args.run_id
+    rdir = run_root(run_id)
+    cdir = config_root(run_id)
+    job_container, record, wiring = plan.job_container, plan.record, plan.wiring
+    ws, ws_named, mount_sources = plan.ws, plan.ws_named, plan.mount_sources
+    allow_docker, docker_src = plan.allow_docker, plan.docker_src
+    prefix, name = job_container.prefix, job_container.name
+    workspaces = [ws] if ws else list(ws_named.values())
+    job_path, job = cdir / "job.yaml", dict(plan.job)
+    docker_reap = plan.docker_reap
 
     if args.iterations:
         _apply_iterations_topup(job, args.iterations,
@@ -4945,7 +4990,7 @@ def _resume_container(args, launches, locked: bool) -> str:
     # run started on (task 036, H4). Only when that image is gone, or, without
     # an intact record, when the choice is `--default-image`, is the
     # `base_image` recipe it started with (task 035) rebuilt (H.3).
-    resolved_image = found_image
+    resolved_image = plan.image
     if resolved_image is None:
         if record is not None:
             print("ralphctl: warning: " + IMAGE_RECORDED_GONE_NOTICE.format(
@@ -5082,7 +5127,7 @@ def _resume_container(args, launches, locked: bool) -> str:
     except LaunchRecordError as exc:
         die(2, f"the launch record cannot be written: {exc}")
     # H.2 step 3: the paths once more. What step 2 did stays.
-    problem = _path_problem(run_id, checked)
+    problem = _path_problem(run_id, plan.checked)
     if problem:
         die(2, f"ralphctl resume: {problem} -- no container was started and the "
                "launch record was not written")
@@ -10667,6 +10712,22 @@ def cmd_config(args):
         f"{args.key}: {value}")
 
 
+def _refused_entry(args, code: int, said: str) -> dict:
+    """The per-run result of a run that step 1 refused: the exit code, `die`'s
+    message (from the last line that `die` started) and the command to run."""
+    lines = said.strip().splitlines()
+    first = next((i for i in reversed(range(len(lines)))
+                  if lines[i].startswith("ralphctl: ")
+                  and not lines[i].startswith("ralphctl: warning:")), 0)
+    message = "\n".join(lines[first:]).removeprefix("ralphctl: ")
+    command = " ".join(filter(None, [
+        "ralphctl resume", args.run_id,
+        args.image and f"--image {shlex.quote(args.image)}",
+        args.resume_options]))
+    return {"runId": args.run_id, "exitCode": code, "command": command,
+            "error": f"resume exited {code}: {message}"}
+
+
 def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     """`doctor --fix`'s self-recovery sweep (task 027, issue #8, PRD req F):
     resume every dangling run (recorded non-terminal, container gone) that
@@ -10678,7 +10739,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     idempotent, so running it every minute costs one registry scan plus one
     `docker inspect` per run.
 
-    The actual restart goes through `cmd_resume` -- the very code path an
+    The actual restart goes through `cmd_resume`'s own two halves,
+    `_check_resume` and `_resume_container` -- the very code path an
     operator-typed `ralphctl resume` takes -- so an auto-resumed container
     reproduces the run's original wiring (run-dir/config-dir/workspace
     mounts, recorded --llm + --env wiring, `ralphd.run` label) by
@@ -10686,6 +10748,11 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     contained here: stdout is swallowed (doctor prints its own report) and
     SystemExit from a failed `docker run` is turned into a per-run failure
     entry, so one broken run can't abort the sweep.
+
+    PRD v0.44 H.3: step 1 of `resume` (`_check_resume`) runs for each opted-in
+    run under its launch lock, before the guard is asked: a run it refuses is
+    in `failed` with `exitCode` and `command`, and counts as no attempt. A run
+    whose launch lock is held is `busy`, and is not waited for.
 
     Task 028 (#8) adds the crash-loop guard: every attempt is recorded in the
     run dir's `autoResume` record *before* the resume is issued (so a sweep
@@ -10722,8 +10789,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     waiting: [{runId, attempts, nextAttemptAt}],
     gaveUp: [{runId, attempts, reason}],
     operatorTerminated: [{runId, action, at, reason}],
-    recovered: [...]}` -- `skipped` means "not eligible to auto-resume right
-    now": opted out of `auto_resume` (task 026), same as always, or (task 018,
+    recovered: [...], busy: [...]}` (`busy` only when a run was) --
+    `skipped` means "not eligible to auto-resume right now": opted out of `auto_resume` (task 026), same as always, or (task 018,
     v0.24 requirement F.2) currently held `timed_out` -- both read the same
     single `_read_auto_resume_setting` bool, so both land here rather than
     forcing a bucket per reason; the guard's two refusals and task 029's two
@@ -10737,6 +10804,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     gave_up: list[dict] = []
     operator_terminated: list[dict] = []
     recovered: list[str] = []
+    busy: list[str] = []
     for entry in dangling:
         run_id = entry["runId"]
         term = read_operator_termination(run_root(run_id))
@@ -10748,70 +10816,103 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
         if not _read_auto_resume_setting(run_id):
             skipped.append(run_id)
             continue
-        verdict, state = _auto_resume_decision(run_id)
-        if verdict == "gave-up":
-            if not state["gaveUp"] or not state["reason"]:
-                state = {**state, "gaveUp": True,
-                         "reason": _auto_resume_give_up_reason(state)}
-                _write_auto_resume_state(run_id, state)
-            gave_up.append({"runId": run_id, "attempts": state["attempts"],
-                            "reason": state["reason"]})
-            continue
-        if verdict == "waiting":
-            waiting.append({"runId": run_id, "attempts": state["attempts"],
-                            "nextAttemptAt": _auto_resume_next_attempt_at(state)})
-            continue
-        if _dangling_run_entry(run_id, adopt=True) is None:
-            # no longer a zombie: it finished on its own, or a container is
-            # running for it again (a slow `resume`, an operator who got there
-            # first). THE condition, re-asked -- never a second
-            # implementation of it.
-            recovered.append(run_id)
-            continue
-        status = _read_json(run_root(run_id) / "status.json", {}) or {}
-        used = status.get("iterationsUsed")
-        state = {**state, "attempts": state["attempts"] + 1,
-                 "lastAt": utcnow(),
-                 "iterationsUsed": used if isinstance(used, int) else None,
-                 "gaveUp": False, "reason": None}
-        _write_auto_resume_state(run_id, state)
-        rargs = argparse.Namespace(
-            run_id=run_id, iterations=None, approaches=None, timeout=None,
-            iteration_timeout=None, image=args.image, port=None,
-            api_bind="127.0.0.1", network=None,
-            # H.3: no launch choice is ever made for the operator
-            workspace=None, no_workspace=False, default_image=False,
-            # Issue #297: None = replay the docker access the run recorded
-            # (never grant one it did not have, never silently drop one).
-            allow_docker=None,
-            llm_header=None, detach=True, json=False)
-        buf = io.StringIO()
-        errbuf = io.StringIO()
+        cdir = config_root(run_id)
+        had_config = cdir.is_dir()
         try:
-            try:
-                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
-                    cmd_resume(rargs)
-            finally:
-                # Still show the operator what resume said (the
-                # ROOT-EQUIVALENT warning above all), just captured first so
-                # a refusal's reason can be reported below.
-                sys.stderr.write(errbuf.getvalue())
-        except SystemExit as e:
-            if e.code:
-                _err_lines = [ln.strip() for ln in errbuf.getvalue().splitlines()
-                              if ln.strip()]
-                failed.append({"runId": run_id,
-                               "error": f"resume exited {e.code}"
-                                        + (f": {_err_lines[-1]}" if _err_lines else "")})
-                continue
-        except (OSError, ValueError) as e:
+            lock = take_launch_lock(cdir, wait=False)
+        except LaunchLockHeld:
+            busy.append(run_id)
+            continue
+        except OSError as e:
             failed.append({"runId": run_id, "error": str(e)})
             continue
-        resumed.append(run_id)
+        with lock as launch_lock, _launches(run_id) as launches:
+            # finished since the scan: nothing to check, and nothing to ask docker
+            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            if status.get("state") not in _NONTERMINAL_STATUS_STATES:
+                recovered.append(run_id)
+                continue
+            rargs = argparse.Namespace(
+                run_id=run_id, iterations=None, approaches=None, timeout=None,
+                iteration_timeout=None, image=args.image, port=None,
+                api_bind="127.0.0.1", network=None,
+                # H.3: no launch choice is ever made for the operator
+                workspace=None, no_workspace=False, default_image=False,
+                resume_options="",
+                # Issue #297: None = replay the docker access the run recorded
+                # (never grant one it did not have, never silently drop one).
+                allow_docker=None,
+                llm_header=None, detach=True, json=False)
+            # what resume says is captured, so that a refusal's reason can be
+            # reported, and then shown to the operator (the ROOT-EQUIVALENT
+            # warning above all)
+            errbuf = io.StringIO()
+            # H.3: step 1 comes before the crash-loop guard. What it refuses is
+            # no attempt, and the guard's bookkeeping is left as it is.
+            try:
+                with contextlib.redirect_stderr(errbuf):
+                    plan = _check_resume(rargs, launches, launch_lock.held,
+                                         had_config)
+            except SystemExit as e:
+                sys.stderr.write(errbuf.getvalue())
+                failed.append(_refused_entry(rargs, e.code, errbuf.getvalue()))
+                continue
+            except (OSError, ValueError) as e:
+                failed.append({"runId": run_id, "error": str(e)})
+                continue
+
+            verdict, state = _auto_resume_decision(run_id)
+            if verdict == "gave-up":
+                if not state["gaveUp"] or not state["reason"]:
+                    state = {**state, "gaveUp": True,
+                             "reason": _auto_resume_give_up_reason(state)}
+                    _write_auto_resume_state(run_id, state)
+                gave_up.append({"runId": run_id, "attempts": state["attempts"],
+                                "reason": state["reason"]})
+                continue
+            if verdict == "waiting":
+                waiting.append({
+                    "runId": run_id, "attempts": state["attempts"],
+                    "nextAttemptAt": _auto_resume_next_attempt_at(state)})
+                continue
+            if _dangling_run_entry(run_id, adopt=True) is None:
+                # no longer a zombie: it finished on its own, or a container is
+                # running for it again. THE condition, re-asked -- never a
+                # second implementation of it.
+                recovered.append(run_id)
+                continue
+            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            used = status.get("iterationsUsed")
+            state = {**state, "attempts": state["attempts"] + 1,
+                     "lastAt": utcnow(),
+                     "iterationsUsed": used if isinstance(used, int) else None,
+                     "gaveUp": False, "reason": None}
+            _write_auto_resume_state(run_id, state)
+            try:
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(errbuf):
+                        _resume_container(rargs, launches, plan)
+                finally:
+                    sys.stderr.write(errbuf.getvalue())
+            except SystemExit as e:
+                if e.code:
+                    lines = [ln.strip() for ln in errbuf.getvalue().splitlines()
+                             if ln.strip()]
+                    failed.append({
+                        "runId": run_id,
+                        "error": f"resume exited {e.code}"
+                                 + (f": {lines[-1]}" if lines else "")})
+                    continue
+            except (OSError, ValueError) as e:
+                failed.append({"runId": run_id, "error": str(e)})
+                continue
+            resumed.append(run_id)
     return {"resumed": resumed, "skipped": skipped, "failed": failed,
             "waiting": waiting, "gaveUp": gave_up,
             "operatorTerminated": operator_terminated,
-            "recovered": recovered}
+            "recovered": recovered,
+            **({"busy": busy} if busy else {})}
 
 
 # Where the reference `doctor` reports on came from -- the same ranking `start`
@@ -11359,10 +11460,17 @@ def cmd_doctor(args):
                                  if g["runId"] == d["runId"]), None)
                     if gave:
                         report += f"\n      {gave['reason']}"
-                    err = next((f["error"] for f in auto_resume["failed"]
+                    bad = next((f for f in auto_resume["failed"]
                                 if f["runId"] == d["runId"]), None)
-                    if err:
-                        report += f"\n      auto-resume FAILED: {err}"
+                    if bad and "command" in bad:
+                        report += (f"\n      not auto-resumed, no attempt "
+                                   f"counted: {bad['error']}\n      run: "
+                                   f"{bad['command']}")
+                    elif bad:
+                        report += f"\n      auto-resume FAILED: {bad['error']}"
+                    if d["runId"] in auto_resume.get("busy", ()):
+                        report += ("\n      not auto-resumed: busy, another "
+                                   "launch of the run holds its launch lock")
                 # same remedy text `repair` prints for this run (task 025):
                 # one story, never two commands pointing different ways.
                 # #31: and the same per-liveness explanation of what happened
@@ -11371,13 +11479,18 @@ def cmd_doctor(args):
                 report += (f"\n      {_dangling_phrase(d, 'why')}; "
                            f"{_dangling_remedy(d['runId'])}")
     if auto_resume is not None:
+        refused = [f for f in auto_resume["failed"] if "command" in f]
         report += (f"\n! --fix: auto-resumed {len(auto_resume['resumed'])}, "
                    f"left {len(auto_resume['skipped'])} opted out, "
                    f"{len(auto_resume['operatorTerminated'])} operator-"
                    f"terminated, "
                    f"{len(auto_resume['waiting'])} in crash-loop backoff, "
                    f"{len(auto_resume['gaveUp'])} given up on, "
-                   f"{len(auto_resume['failed'])} failed")
+                   f"{len(auto_resume['failed']) - len(refused)} failed")
+        if refused:
+            report += f", {len(refused)} refused"
+        if auto_resume.get("busy"):
+            report += f", {len(auto_resume['busy'])} busy"
     # Task 020 (E.4): named unconditionally (registry-wide, not tied to any
     # one run) so an operator reading `doctor` alone still learns the
     # mount and its fallback -- `status` (per run) is where whether a

@@ -639,3 +639,72 @@ def test_the_lock_is_held_until_host_json_is_written(desk, monkeypatch, holder):
     assert result.returncode == 0, result.stderr
     assert held == [True]
     assert not lock_is_held(lock_file(desk))
+
+
+# -- automatic resume (`doctor --fix`) ----------------------------------------
+
+def dangling(desk: Desk, run_id: str = "my-run") -> None:
+    """The run is recorded running; the docker script's container has exited."""
+    desk.mark("exited")
+    (desk.rdir(run_id) / "status.json").write_text(json.dumps({"state": "running"}))
+
+
+def swept(child) -> tuple[dict, str]:
+    """What a `doctor --fix --json` child says of its sweep."""
+    out, err = child.communicate(timeout=wait_bound())
+    assert out, err
+    return json.loads(out)["autoResume"], err
+
+
+@pytest.mark.parametrize("mark", ["running", "exited"], ids=["up", "exits-at-once"])
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+def test_a_resume_waits_for_automatic_resume_and_checks_afresh(desk, registered, mark):
+    assert desk.cli(*start_argv(desk, registered)).returncode == 0
+    dangling(desk)
+    with desk.store.try_lock_process():  # the children start no process
+        held = desk.hold("on-run")
+        # the job container's `run -d` only: `doctor`'s own probes are `run --rm`
+        desk.hook("on-run", f'if [ "$2" = -d ]; then {(desk.dir / "on-run").read_text().strip()}; '
+                            f"touch '{desk.dir / mark}'; fi")
+        first = desk.spawn("--json", "doctor", "--fix")
+        desk.marked(held)
+        second = desk.spawn("resume", "my-run")
+        wait_until_blocked(second, lock_file(desk))
+        desk.release()
+        sweep, first_err = swept(first)
+        code, err = output_of(second)
+
+    assert sweep["resumed"] == ["my-run"], first_err
+    if mark == "running":
+        assert code == 5 and "still running" in err, err
+        assert len(desk.calls("run -d")) == 2, "the start's and the sweep's"
+    else:  # nothing runs: only the lock kept it out, and it then resumes
+        assert code == 0, err
+        assert len(desk.calls("run -d")) == 3
+
+
+def test_automatic_resume_does_not_wait_for_a_held_lock_and_goes_on(desk):
+    for run_id in ("my-run", "other-run"):
+        argv = ["start", "--prd", str(desk.prd), "--llm", "none", "--run-id", run_id]
+        assert desk.cli(*argv).returncode == 0
+        dangling(desk, run_id)
+
+    with held_by_another(lock_file(desk)):  # my-run's, which the sweep comes to first
+        # a sweep that waited would not end within the bound: the lock is not given up
+        sweep, err = swept(desk.spawn("--json", "doctor", "--fix"))
+
+    assert sweep["busy"] == ["my-run"], err
+    assert sweep["resumed"] == ["other-run"] and sweep["failed"] == [], err
+    assert not (desk.rdir() / "auto-resume.json").exists()
+    assert len(desk.calls("run -d")) == 3, "the two starts and other-run's resume"
+
+
+def test_the_report_names_a_busy_run(desk):
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    dangling(desk)
+
+    with held_by_another(lock_file(desk)):
+        result = desk.cli("doctor", "--fix")
+
+    assert "not auto-resumed: busy" in result.stdout, result.stdout
+    assert "0 failed, 1 busy" in result.stdout

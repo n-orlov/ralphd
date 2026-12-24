@@ -4104,7 +4104,7 @@ drops the socket. A record that exists but cannot be read (truncated, not
 JSON) is refused the same way, naming the file: it may have been a grant, so
 it is never read as off — pass `--allow-docker` or `--no-allow-docker` to
 decide, and that flag rewrites the record. A `doctor --fix` auto-resume replays the record the same way
-and reports such a refusal's reason in `autoResume.failed[].error`. The record
+and reports such a refusal as a [refused run](#refused-and-busy), with its reason in `autoResume.failed[].error`. The record
 lives in the config dir, never in the run dir's `host.json`: the run dir is
 writable from inside the container, so the agent cannot grant itself the
 socket for its next resume.
@@ -4166,9 +4166,11 @@ it ran, so the next one needs no options; with an intact record `--workspace`,
 its run directory, names the workspaces, image and network it used; check them
 before you copy them into the options, since the job could write that file.
 When the run's label prefix is not known either, one message names both and the exit code is `5`.
-`doctor --fix` chooses nothing, so it cannot resume such a run.
+`doctor --fix` chooses nothing, so it cannot resume such a run: it reports it as
+[refused](#refused-and-busy).
 
-**One launch at a time.** `start` and `resume` hold the run's `launch.lock`, in
+**One launch at a time.** `start` and `resume` (`doctor --fix`'s automatic
+resume too, which [does not wait](#refused-and-busy)) hold the run's `launch.lock`, in
 the same directory, until `launch.json` and `host.json` are written; the file
 goes when they release it. A second
 `resume` waits for it and then makes its checks again: it exits `5` when it
@@ -4907,23 +4909,47 @@ workspace mounts, the `--llm`/`--env` wiring recorded at start time, the
 `--json` adds `autoResume: {resumed: [...], skipped: [...], failed:
 [{runId, error}], waiting: [{runId, attempts, nextAttemptAt}], gaveUp:
 [{runId, attempts, reason}], operatorTerminated: [{runId, action, at,
-reason}], recovered: [...]}` (`null` without `--fix`); the human report
+reason}], recovered: [...]}` (`null` without `--fix`), plus `busy: [...]` when a
+run was [busy](#refused-and-busy); the human report
 annotates each dangling entry with `auto-resumed (auto_resume enabled)`, a
 `not auto-resumed: auto_resume is off for this run` note above the usual
 manual remedy line, the crash-loop guard's `not auto-resumed yet: crash-loop
-backoff …` / give-up reason (below), or `auto-resume FAILED: <error>`.
+backoff …` / give-up reason (below), `auto-resume FAILED: <error>`, or the
+refused and busy notes below.
 A run whose container is still alive is not dangling and is never touched.
 One broken run cannot abort the sweep. `--fix` never changes the exit code:
 it stays the AND of the preflight `checks` above.
+
+<a id="refused-and-busy"></a>**A run that `resume` would refuse.** Right after a
+run's opt-in, and before the crash-loop guard is asked, the sweep takes the
+run's `launch.lock` and makes every check that `resume` makes before it changes
+anything: the running container, the label prefix and the container's owner, the
+[launch record](#the-launch-record), the image, the [mounted
+paths](#mounted-paths) and docker access. A run that is refused there is not an
+attempt: its `auto-resume.json`, `job.yaml` and containers stay as they were, and
+it is never given up on for it. Its `failed` entry is `{runId, error, exitCode,
+command}`: `error` is `resume exited <code>: ` and `resume`'s whole message,
+`exitCode` is `2` or `5`, and `command` is the `ralphctl resume` to run once
+the message's cause is cured, with the options to add when the launch record or
+the image needs them. The human report says `not auto-resumed, no attempt
+counted:` with both, and its summary counts these runs as `refused`, not as
+`failed`. A failure after those checks, such as a failed `docker run`, is a
+failed attempt and has `{runId, error}` only.
+
+**A busy run.** A run whose `launch.lock` is held, by a `start` or a `resume`
+that is under way, is not waited for: it is listed in `autoResume.busy`, the
+report says `not auto-resumed: busy`, nothing of it is checked or changed, and
+the sweep goes on to the next run. The next sweep looks at it again.
 
 **Never resurrects a run you killed.** Self-recovery only ever restarts a run
 whose container *vanished on its own*. Two carve-outs make that true:
 
 * runs in a terminal state (`succeeded`/`failed`/`aborted`) are not dangling
   by definition and never enter the sweep — and the dangling condition is
-  re-checked immediately before each resume, so a run that finished (or whose
-  container came back) between the registry scan and the restart is reported
-  as `recovered` and left alone;
+  re-checked immediately before each resume, so a run that finished between the
+  registry scan and the restart is reported as `recovered` and left alone, and
+  one whose container came back is left alone as a refused run (exit `5`, it is
+  still running);
 * `ralphctl abort` and `ralphctl stop` record the operator's intent in the run
   dir as `operator-termination.json` (`{action, at, reason, source, class}`; the
   engine writes the same file the moment `POST /abort` arrives, so an abort
