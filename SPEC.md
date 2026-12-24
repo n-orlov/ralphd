@@ -389,7 +389,7 @@ docker run -d --name ralphd-<run-id> --init \
   of the id left, and one that fails leaves none: whatever fails up to the
   write of `host.json` (a refused `docker run`, a docker client that cannot be
   executed, an interrupt), it removes the record, then the container docker
-  made for this launch, by its id, then the run, config and control-token
+  made for this launch, by its id, then the run, control-token and config
   directories. If that container cannot be removed, the directories stay
   without the record, and stderr gives the commands that remove both. `rm` and
   the hub's delete remove the record with the config directory. `resume` takes
@@ -403,8 +403,11 @@ docker run -d --name ralphd-<run-id> --init \
   it until `launch.json` and `host.json` are written, or until they exit, and
   never while they follow the run; a release removes the file. Another launch waits, then makes every
   check afresh; a lock still held after ten minutes (`LAUNCH_LOCK_LIMIT_S`)
-  exits `5`. A `resume` that waited for a `start` that failed finds the config
-  directory gone and exits `2`.
+  exits `5`. Whether the run exists is one of these checks. A `resume` that waited for a `start` that failed finds the config
+  directory gone and exits `2`; that `start` renames the directory before it
+  empties it and gives the lock up at once, so no `resume` puts a lock file into
+  a directory that is being removed. A `resume` that comes later finds no run and
+  exits `3`.
 - **Host writes into the run directory** (`write_in_run_dir`,
   `engine/state.py`). The job can write the run directory, so these writes
   follow no symlink in it: `host.json` from `start` and from `resume`,

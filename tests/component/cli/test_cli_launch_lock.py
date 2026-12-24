@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,69 @@ def test_a_resume_that_waited_for_a_start_that_failed_exits_2(desk):
     assert code == 2 and "no intact launch record" in err, err
     assert len(desk.calls("run")) == 1
     assert not desk.rdir().exists() and not desk.cdir().exists()
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+def test_a_resume_waits_for_a_failed_start_that_already_removed_the_run_directory(
+        desk, monkeypatch, registered):
+    """"Run not found" is a check too: it is made under the lock, not before it."""
+    desk.hook("on-run", "echo no-room >&2; exit 125")
+    rmtree = shutil.rmtree
+    second = []
+
+    def remove(path, *args, **kwargs):
+        rmtree(path, *args, **kwargs)
+        if Path(path) == desk.rdir():
+            assert not desk.rdir().exists() and lock_is_held(lock_file(desk))
+            second.append(desk.spawn("resume", "my-run"))
+            wait_until_blocked(second[0], lock_file(desk))
+
+    monkeypatch.setattr(cli_main.shutil, "rmtree", remove)
+    with desk.store.try_lock_process():
+        first = desk.cli(*start_argv(desk, registered))
+        [child] = second
+        code, err = output_of(child)
+
+    assert first.returncode == 1 and "no-room" in first.stderr, first.stderr
+    assert code == 2 and "no intact launch record" in err, err
+    assert len(desk.calls("run")) == 1
+    assert not desk.rdir().exists()
+    assert list(desk.cdir().parent.iterdir()) == []
+
+
+def test_a_failed_start_gives_the_lock_up_with_the_config_directory(desk, monkeypatch):
+    """The directory goes in one step: a `resume` that comes while it is emptied waits for
+    nothing, and puts no lock file into it."""
+    desk.hook("on-run", "echo no-room >&2; exit 125")
+    rmtree = shutil.rmtree
+    seen = []
+
+    def remove(path, *args, **kwargs):
+        if Path(path).parent == desk.cdir().parent:
+            assert (Path(path) / "job.yaml").exists(), "nothing of it is removed yet"
+            seen.append(output_of(desk.spawn("resume", "my-run")))
+            assert not desk.cdir().exists()
+        rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli_main.shutil, "rmtree", remove)
+    first = desk.cli(*start_argv(desk, False))
+
+    assert first.returncode == 1 and "no-room" in first.stderr, first.stderr
+    [(code, err)] = seen
+    assert code == 3 and "run my-run not found" in err, err
+    assert list(desk.cdir().parent.iterdir()) == []
+
+
+def test_a_resume_of_a_run_whose_directory_was_deleted_finds_no_run(desk):
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    shutil.rmtree(desk.rdir())
+    before = desk.calls()
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 3 and "run my-run not found" in result.stderr, result.stderr
+    assert desk.calls() == before
+    assert desk.cdir().exists() and not lock_file(desk).exists()
 
 
 @pytest.mark.parametrize("holder", ["start", "resume"])

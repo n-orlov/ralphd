@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import Self
+from typing import NoReturn, Self
 
 import yaml
 
@@ -3583,8 +3583,9 @@ def _start(args, held: contextlib.ExitStack):
             # record. First, so that nothing below can keep it.
             _drop_launch_record(cdir)
             if _removed_failed_container(run_id, created):
-                for made in (rdir, cdir, ccdir):
+                for made in (rdir, ccdir):
                     shutil.rmtree(made, ignore_errors=True)
+                _remove_locked_config_dir(cdir, launch_lock)
                 if callbacks:
                     launches.remove()
                 launches.release()
@@ -3635,6 +3636,21 @@ def _removed_failed_container(run_id: str, created: list[str]) -> bool:
               file=sys.stderr)
         return False
     return True
+
+
+def _remove_locked_config_dir(cdir: Path, launch_lock: LaunchLock) -> None:
+    """Remove the config directory of a `start` that failed, and give up the
+    launch lock in it. The directory leaves its name in one step: a `resume`
+    then either waits for the lock or finds no directory, and never puts a lock
+    file of its own into one that is being emptied."""
+    going = cdir.with_name(f".{cdir.name}.{secrets.token_hex(8)}")
+    try:
+        cdir.rename(going)
+    except OSError:
+        shutil.rmtree(cdir, ignore_errors=True)
+        return
+    launch_lock.release()
+    shutil.rmtree(going, ignore_errors=True)
 
 
 def _write_observed_launch_record(cdir: Path, run_id: str, launch: dict,
@@ -4586,18 +4602,31 @@ def cmd_resume(args):
     never silently dropped. The record lives in the config dir, not host.json,
     because the run dir is agent-writable."""
     run_id = args.run_id
-    _require_run(run_id)
     rdir = run_root(run_id)
+    cdir = config_root(run_id)
     # H.2: one launch of a run at a time. A second `resume` waits here and
-    # makes every check after it has the lock; neither lock is held while the
-    # run is followed. The callbacks' launch lock (PRD C.2), for a run that has
-    # registrations, is taken after this one.
+    # makes every check after it has the lock, "run not found" included: a
+    # `start` that fails removes the run directory while it still holds it.
+    # Neither lock is held while the run is followed. The callbacks' launch
+    # lock (PRD C.2), for a run that has registrations, is taken after this one.
+    had_config = cdir.is_dir()
     with _take_launch_lock(run_id), _launches(run_id) as launches:
+        if had_config and not cdir.is_dir():
+            _die_config_dir_gone(run_id)
+        _require_run(run_id)
         launches.lock_if_registered()
         container = _resume_container(args, launches)
     if not args.detach:
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _die_config_dir_gone(run_id: str) -> NoReturn:
+    cdir = config_root(run_id)
+    _record, not_intact = read_launch_record(cdir, run_id)
+    die(2, f"ralphctl resume: there is no intact launch record at "
+           f"{cdir / LAUNCH_FILE} ({not_intact}) -- the run's config "
+           "directory is gone")
 
 
 def _resume_container(args, launches) -> str:
@@ -4616,11 +4645,9 @@ def _resume_container(args, launches) -> str:
         die(5, job_container.refusal)
     # H.1/H.2: with an intact launch record, what this resume puts on the host
     # comes from it, never from `host.json`, which the job can write.
-    record, not_intact = read_launch_record(cdir, run_id)
+    record, _not_intact = read_launch_record(cdir, run_id)
     if record is None and not cdir.is_dir():
-        die(2, f"ralphctl resume: there is no intact launch record at "
-               f"{cdir / LAUNCH_FILE} ({not_intact}) -- the run's config "
-               "directory is gone")
+        _die_config_dir_gone(run_id)
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.
