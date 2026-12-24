@@ -382,9 +382,14 @@ docker run -d --name ralphd-<run-id> --init \
   `docker run`, with workspaces and wiring sources resolved, and again with the
   image id docker observed once the container is up (if that write fails, it
   warns and the first record stands). A record the writer refuses ends `start`
-  with exit `2` before `docker run`. A `start` drops the record an earlier run
-  of the id left, a failed `start` leaves none, and `rm` and the hub's delete
-  remove it with the config directory. `resume` neither reads nor writes it.
+  with exit `2` before `docker run`. A `start` drops the record a deleted run
+  of the id left, and one that fails leaves none: whatever fails between the
+  first write and the end of `docker run` (a refused `docker run`, a docker
+  client that cannot be executed, an interrupt) removes the run, config and
+  control-token directories. Only an interrupt after docker gave the container
+  an id leaves them, since that container may run. `rm` and the hub's delete
+  remove the record with the config directory. `resume` neither reads nor
+  writes it.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

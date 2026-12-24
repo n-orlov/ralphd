@@ -527,18 +527,33 @@ def docker_run_publishing(cmd: list[str], port: int,
 
 
 def _run_job_container(cmd: list[str], port: int, api_bind: str,
-                       explicit_port: bool
+                       explicit_port: bool,
+                       interrupted: Callable[[str], None] = lambda cid: None
                        ) -> tuple[subprocess.CompletedProcess, int, str | None]:
     """`docker_run_publishing` of a job container, with the container id the
     docker client wrote to `--cidfile` (None when it wrote none). The file is
-    outside the run directory, which the job can write."""
-    with tempfile.TemporaryDirectory(prefix="ralphd-cid-") as tmp:
-        cidfile = Path(tmp) / "cid"
-        res, port = docker_run_publishing(
-            [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
-            port, api_bind, explicit_port)
-        cid = _cidfile_id(cidfile)
-    return res, port, cid
+    outside the run directory, which the job can write.
+
+    A client that cannot be executed at all (no permission, an argument list
+    too long, a NUL in an argument) is a failed `docker run` like any other.
+    `interrupted` gets the id when an interrupt came after the client wrote it:
+    that container exists."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="ralphd-cid-",
+                                         ignore_cleanup_errors=True) as tmp:
+            cidfile = Path(tmp) / "cid"
+            try:
+                res, port = docker_run_publishing(
+                    [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
+                    port, api_bind, explicit_port)
+            except KeyboardInterrupt:
+                if created := _cidfile_id(cidfile):
+                    interrupted(created)
+                raise
+            return res, port, _cidfile_id(cidfile)
+    except (OSError, ValueError) as exc:
+        return subprocess.CompletedProcess(cmd, 126, stdout="",
+                                           stderr=str(exc)), port, None
 
 
 def _job_identity_args(run_id: str, prefix: str, docker_args: list[str],
@@ -3004,11 +3019,16 @@ def cmd_start(args):
     rdir = run_root(run_id)
     if rdir.exists() and any(rdir.iterdir()):
         die(2, f"run {run_id} already exists")
-    # First the leftovers of a deleted run of this id: a start they refuse
+    cdir = config_root(run_id)
+    # H.2: a deleted run of this id may have left its launch record; a start
+    # that fails from here on must not leave it as this run's. With a run
+    # directory it can be the record of a start under way.
+    if not rdir.exists():
+        _drop_launch_record(cdir)
+    # Then the callbacks a deleted run of this id left: a start they refuse
     # builds no image. While the id has no directory, nothing can be registered
     # for the new run.
     _forget_previous_callbacks(run_id)
-    cdir = config_root(run_id)
     # Requirement H1/H4 (#20): resolve -- and, on a cache miss, BUILD -- the
     # job image *before* any run state exists, so a failed build aborts here
     # instead of leaving a half-registered run dir behind. An explicit
@@ -3036,10 +3056,7 @@ def cmd_start(args):
     # reach a file to fail ON), which is exactly the empty-stdout/stderr,
     # exit-1 shape `test_control_plane_auth_docker.py`'s script_c hit.
     _ensure_run_dir_agent_owned(cdir)
-    # H.2: a deleted run of this id may have left its launch record; a start
-    # that fails below must not leave it as this run's.
-    with contextlib.suppress(OSError):
-        (cdir / LAUNCH_FILE).unlink()
+    _drop_launch_record(cdir)
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
     (cdir / "prd.md").write_text(prd)
@@ -3430,12 +3447,6 @@ def cmd_start(args):
         run_id, workspace=ws, workspaces=ws_named,
         image={**resolved_image, "imageId": None}, network=args.network,
         mount_sources=_resolved_mount_sources(_read_llm_wiring(cdir)["mounts"]))
-    try:
-        write_launch_record(cdir, run_id, launch)
-    except (LaunchRecordError, OSError) as exc:
-        for created in (rdir, cdir, ccdir):
-            shutil.rmtree(created, ignore_errors=True)
-        die(2, f"the launch record cannot be written: {exc}")
     if token:
         env_args += ["-e", f"RALPHD_API_TOKEN={token}"]
     env_args += ["-e", f"RALPHD_CONTROL_TOKEN={control_token}"]
@@ -3446,28 +3457,38 @@ def cmd_start(args):
     record_offset = callbacks_reader.record_size(rdir)
     launches = _launches(run_id)
     callbacks: list[str] = []
-    if on_event:
-        # On disk before the container exists (PRD C.2), so that no event of
-        # a run that ends at once is missed.
-        try:
-            callbacks = launches.register(on_event, os.environ, record_offset)
-        except (OSError, callbacks_store.StoreError) as exc:
-            for created in (rdir, cdir, ccdir):
-                shutil.rmtree(created, ignore_errors=True)
-            _forget_callbacks(run_id)
-            die(1, "the callback cannot be stored: "
-                   f"{getattr(exc, 'strerror', None) or exc}")
+    interrupted: list[str] = []  # the id of a container an interrupt left
     with launches:
-        res, port, cid = _run_job_container(cmd, port, args.api_bind,
-                                            bool(args.port))
-        if res.returncode != 0:
-            shutil.rmtree(rdir, ignore_errors=True)
-            shutil.rmtree(cdir, ignore_errors=True)
-            if callbacks:
-                shutil.rmtree(ccdir, ignore_errors=True)
-                launches.remove()
-                _forget_callbacks(run_id)  # again, if that failed
-            die(1, f"docker run failed: {res.stderr.strip()}")
+        try:
+            try:
+                write_launch_record(cdir, run_id, launch)
+            except (LaunchRecordError, OSError) as exc:
+                die(2, f"the launch record cannot be written: {exc}")
+            if on_event:
+                # On disk before the container exists (PRD C.2), so that no
+                # event of a run that ends at once is missed.
+                try:
+                    callbacks = launches.register(on_event, os.environ,
+                                                  record_offset)
+                except (OSError, callbacks_store.StoreError) as exc:
+                    die(1, "the callback cannot be stored: "
+                           f"{getattr(exc, 'strerror', None) or exc}")
+            res, port, cid = _run_job_container(
+                cmd, port, args.api_bind, bool(args.port), interrupted.append)
+            if res.returncode != 0:
+                die(1, f"docker run failed: {res.stderr.strip()}")
+        except BaseException:
+            # However it failed, nothing of the run stays (H.2: no launch
+            # record), unless its container may be there.
+            if not interrupted:
+                for created in (rdir, cdir, ccdir):
+                    shutil.rmtree(created, ignore_errors=True)
+                if callbacks:
+                    launches.remove()
+                launches.release()
+                if on_event:
+                    _forget_callbacks(run_id)  # again, if that failed
+            raise
         container = res.stdout.strip()
         write_run_namespace(cdir, prefix, cid)
         launches.container(container)
@@ -3516,6 +3537,11 @@ def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
     sources = filter(None, map(mount_host_source, mounts))
     return {source: os.path.realpath(source) if mount_source_is_path(source)
             else source for source in sources}
+
+
+def _drop_launch_record(cdir: Path) -> None:
+    with contextlib.suppress(OSError):
+        (cdir / LAUNCH_FILE).unlink()
 
 
 def _launch_record(run_id: str, *, workspace, workspaces: dict, image: dict,

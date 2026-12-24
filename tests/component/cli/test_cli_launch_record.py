@@ -4,9 +4,11 @@ read and on write, and the two writes of `ralphctl start`."""
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -309,12 +311,82 @@ def test_a_failed_second_write_keeps_the_record_written_before_docker_run(ctl, m
     assert _record(ctl)["image"]["imageId"] is None
 
 
+def _nothing_left(ctl) -> bool:
+    return not any((ctl.registry / kind / RUN).exists()
+                   for kind in ("runs", "configs", "control"))
+
+
+def _raising(ctl, monkeypatch, error: BaseException, *, cid: str | None = None) -> list[bool]:
+    """`docker run` raises `error` in the CLI, after its client wrote `cid`. Gives whether the
+    launch record was there at each `docker run`."""
+    at_run: list[bool] = []
+
+    def run(args):
+        at_run.append((ctl.config_dir(RUN) / LAUNCH_FILE).exists())
+        if cid:
+            Path(args[args.index("--cidfile") + 1]).write_text(cid)
+        raise error
+
+    monkeypatch.setattr(ctl.fake, "_run", run)
+    return at_run
+
+
 def test_a_failed_docker_run_leaves_no_record(ctl, monkeypatch):
     monkeypatch.setattr(ctl.fake, "_run", lambda args: ("", 125, "docker: refused"))
 
-    _start(ctl, returncode=1)
+    res = _start(ctl, returncode=1)
 
-    assert not (ctl.config_dir(RUN) / LAUNCH_FILE).exists()
+    assert "docker run failed: docker: refused" in res.stderr
+    assert _nothing_left(ctl)
+
+
+@pytest.mark.parametrize("on_event", [(), ("--on-event", "true")], ids=["plain", "on-event"])
+@pytest.mark.parametrize("error, reason", [
+    (PermissionError(errno.EACCES, "Permission denied", "docker"), "Permission denied"),
+    (OSError(errno.E2BIG, "Argument list too long", "docker"), "Argument list too long"),
+    (ValueError("embedded null byte"), "embedded null byte"),
+], ids=["not executable", "arguments too long", "a NUL in an argument"])
+def test_a_docker_client_that_cannot_be_executed_leaves_no_record(ctl, monkeypatch, error, reason,
+                                                                  on_event):
+    at_run = _raising(ctl, monkeypatch, error)
+
+    res = _start(ctl, *on_event, returncode=1)
+
+    assert at_run == [True]
+    assert "docker run failed: " in res.stderr and reason in res.stderr
+    assert _nothing_left(ctl)
+
+
+def test_an_interrupted_docker_run_leaves_no_record(ctl, monkeypatch):
+    at_run = _raising(ctl, monkeypatch, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        ctl.start(RUN, "--port", "45000", "--image", IMAGE)
+
+    assert at_run == [True]
+    assert _nothing_left(ctl)
+
+
+def test_an_interrupt_after_the_container_was_created_keeps_its_record(ctl, monkeypatch):
+    _raising(ctl, monkeypatch, KeyboardInterrupt(), cid="c" * 64)
+
+    with pytest.raises(KeyboardInterrupt):
+        ctl.start(RUN, "--port", "45000", "--image", IMAGE)
+
+    assert _record(ctl)["image"]["image"] == IMAGE
+    assert (ctl.registry / "runs" / RUN).is_dir()
+
+
+def test_a_resume_whose_docker_client_cannot_be_executed_says_so(ctl, monkeypatch):
+    _start(ctl)
+    _finish(ctl)
+    _raising(ctl, monkeypatch, PermissionError(errno.EACCES, "Permission denied", "docker"))
+
+    res = ctl.run("resume", RUN, "--port", "45000")
+
+    assert res.returncode == 1
+    assert "docker run failed: " in res.stderr and "Permission denied" in res.stderr
+    assert ctl.config_dir(RUN).is_dir()
 
 
 def _leftover(ctl) -> None:
@@ -330,6 +402,23 @@ def test_a_start_that_fails_early_leaves_no_record_of_an_earlier_run(ctl):
     _start(ctl, "--workspace", "/nonexistent/ws", returncode=2)
 
     assert not (ctl.config_dir(RUN) / LAUNCH_FILE).exists()
+
+
+def test_a_start_whose_image_cannot_be_built_leaves_no_record_of_an_earlier_run(ctl, monkeypatch):
+    _leftover(ctl)
+    monkeypatch.setattr(cli, "resolve_job_image", lambda *a, **kw: cli.die(1, "no image"))
+
+    _start(ctl, returncode=1)
+
+    assert not (ctl.config_dir(RUN) / LAUNCH_FILE).exists()
+
+
+def test_a_start_of_an_id_in_use_leaves_that_runs_record(ctl):
+    _start(ctl, "--network", "old")
+
+    _start(ctl, returncode=2)
+
+    assert _record(ctl)["network"] == "old"
 
 
 def test_a_reused_id_gets_a_fresh_record(ctl):
