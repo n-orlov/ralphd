@@ -40,6 +40,7 @@ from ralphd.engine.state import RunDir, atomic_write_json, read_events
 
 from tests.conftest import scripted_supervisor, wait_hold_entered
 
+from tests.e2e.nested_prefix import nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     Ctl,
@@ -140,7 +141,7 @@ def spool_run(work_root, gateway_ip, test_image):
     hold_file_host.touch()  # release: let the held worker iteration proceed
     status = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                           ("succeeded", "failed", "aborted"), timeout=180)
-    yield SimpleNamespace(ctl=ctl, run_id=run_id, container=f"ralphd-{run_id}",
+    yield SimpleNamespace(ctl=ctl, run_id=run_id, container=nested_name(run_id),
                           rdir=ctl.registry / "runs" / run_id, status=status,
                           api=meta["apiUrl"])
     ctl.force_cleanup()

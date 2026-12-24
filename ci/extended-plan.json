@@ -54,7 +54,8 @@
   "tests/e2e/test_sibling_cleanup_job_safe.py": 30.0,
   "tests/e2e/test_steer_docker.py": 300.0,
   "tests/e2e/test_task_failure_kind_surfaces_browser.py": 13.0,
-  "tests/e2e/test_tasks_record_docker.py": 300.0
+  "tests/e2e/test_tasks_record_docker.py": 300.0,
+  "tests/e2e/test_two_installations_docker.py": 950.0
  },
  "placement": {
   "tests/e2e/test_cli_dead_container_report_docker.py": "gate",
@@ -201,6 +202,15 @@
      "recorded_seconds": 950.0,
      "modules": [
       "tests/e2e/test_docker_proxy_labels_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-12",
+     "class": "docker",
+     "l2": false,
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_two_installations_docker.py"
      ]
     }
    ]

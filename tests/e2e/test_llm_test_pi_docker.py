@@ -33,6 +33,7 @@ import yaml
 
 from tests import docker_image_share
 from tests.conftest import call_ralphctl_in_process
+from tests.e2e.nested_prefix import NESTED_PREFIX
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures are used by name)
     REAL_DOCKER,
     REPO,
@@ -57,8 +58,8 @@ argv = sys.argv[1:]
 if argv[:1] == ["run"] and "--rm" in argv:
     i = argv.index("--rm")
     argv[i:i + 1] = ["--name", os.environ["KEEP_NAME"],
-                     "--label", "ralphd.run=" + os.environ["KEEP_RUN_LABEL"],
-                     "--label", "ralphd.role=sibling"]
+                     "--label", os.environ["KEEP_PREFIX"] + ".run=" + os.environ["KEEP_RUN_LABEL"],
+                     "--label", os.environ["KEEP_PREFIX"] + ".role=sibling"]
 os.execv(real, [real, *argv])
 '''
 
@@ -189,6 +190,7 @@ def test_a_pi_profile_pings_in_the_real_image_with_a_writable_auth_json(
         env = {
             **os.environ,
             "RALPHD_REGISTRY": str(registry),
+            "RALPHD_LABEL_PREFIX": NESTED_PREFIX,
             "RALPHD_DOCKER": str(WRAPPER),
             "RALPHD_REAL_DOCKER": str(shim),
             "RALPHD_HOSTPATH_MAP": json.dumps(
@@ -196,6 +198,7 @@ def test_a_pi_profile_pings_in_the_real_image_with_a_writable_auth_json(
             "KEEP_REAL_DOCKER": REAL_DOCKER,
             "KEEP_NAME": keep_name,
             "KEEP_RUN_LABEL": RALPHD_RUN_ID,
+            "KEEP_PREFIX": NESTED_PREFIX,
         }
         # the CLI's staging directory goes under the repo, where the path translator maps it
         monkeypatch.setattr(tempfile, "tempdir", str(tmp))
@@ -259,6 +262,7 @@ def _ping_reasoning_model(work_root, gateway_ip, image, monkeypatch, capsys, *, 
         env = {
             **os.environ,
             "RALPHD_REGISTRY": str(registry),
+            "RALPHD_LABEL_PREFIX": NESTED_PREFIX,
             "RALPHD_DOCKER": str(WRAPPER),
             "RALPHD_REAL_DOCKER": str(shim),
             "RALPHD_HOSTPATH_MAP": json.dumps(
@@ -266,6 +270,7 @@ def _ping_reasoning_model(work_root, gateway_ip, image, monkeypatch, capsys, *, 
             "KEEP_REAL_DOCKER": REAL_DOCKER,
             "KEEP_NAME": keep_name,
             "KEEP_RUN_LABEL": RALPHD_RUN_ID,
+            "KEEP_PREFIX": NESTED_PREFIX,
         }
         monkeypatch.setattr(tempfile, "tempdir", str(tmp))
         try:

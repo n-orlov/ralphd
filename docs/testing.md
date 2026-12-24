@@ -1162,6 +1162,12 @@ Publish a run's API on the daemon container's address (`--api-bind`). Inside a r
 needs `RALPHD_HOST_WORKSPACE`, as the other docker-sibling modules do. It needs a host daemon that
 allows a privileged container; `tests/e2e/test_isolated_docker.py` is the module that shows it works.
 
+An older docker-sibling e2e module that runs `ralphctl` on the host's daemon does it under the label
+prefix of `tests/e2e/nested_prefix.py`, which is neither `ralphd` nor that of a job around the test:
+its job containers are `<prefix>-<run-id>`, and a container it labels by hand for that `ralphctl`
+carries `<prefix>.run` and `<prefix>.role`. `tests/component/docs/test_e2e_label_prefix.py` lists
+those modules and reads each one for it; a new module of that kind joins the list.
+
 ## Waiting for an event in a test
 
 A test that waits for something its subject produces (a marker file, a status
