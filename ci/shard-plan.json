@@ -469,6 +469,7 @@
     "tests/component/engine/test_dependency_edge_validation_task001.py": 0.15,
     "tests/component/engine/test_dispatch_meta_no_verdict_task028.py": 0.15,
     "tests/component/engine/test_docker_image_share.py": 2.04,
+    "tests/component/engine/test_docker_proxy.py": 2.0,
     "tests/component/engine/test_docker_run_report.py": 0.12,
     "tests/component/engine/test_e2e.py": 206.03,
     "tests/component/engine/test_effort_map.py": 2.9,
@@ -2182,7 +2183,7 @@
     {
      "id": "component-02",
      "class": "light",
-     "recorded_seconds": 237.0,
+     "recorded_seconds": 239.0,
      "modules": [
       "tests/component/cli/test_cli_artifacts.py",
       "tests/component/cli/test_cli_defaults.py",
@@ -2199,7 +2200,8 @@
       "tests/component/judges/test_petition_deadlock_adjudication.py",
       "tests/component/judges/test_review_interrupted_not_rejection.py",
       "tests/component/spend/test_price_strategy_derive.py",
-      "tests/component/cli/test_cli_status_other_run.py"
+      "tests/component/cli/test_cli_status_other_run.py",
+      "tests/component/engine/test_docker_proxy.py"
      ]
     },
     {

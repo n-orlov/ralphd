@@ -49,10 +49,10 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # may be lowered to the measured count freely; raising one needs the tests that earned the room named
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
-    "unit": {"tests": 1797, "modules": 87},
-    "component": {"tests": 14067, "modules": 620},
+    "unit": {"tests": 1798, "modules": 87},
+    "component": {"tests": 14130, "modules": 621},
     "e2e": {"tests": 382, "modules": 88},
-    "engine": {"tests": 5002, "modules": 269},
+    "engine": {"tests": 5065, "modules": 270},
     "judges": {"tests": 1468, "modules": 87},
     "spend": {"tests": 839, "modules": 38},
     "cli": {"tests": 2548, "modules": 94},
