@@ -56,16 +56,52 @@ def add_job_container(fake: "FakeDocker", registry: Path, run_id: str, *, state:
 
 def reap_listing(run_id: str, prefix: str = "ralphd") -> list[str]:
     """The listing of a host-side reap by label: it filters on the run label alone and prints each
-    container's id and its role and reap labels."""
+    container's id, its role and reap labels and its name."""
     return ["ps", "-a", "--no-trunc", "--filter", f"label={prefix}.run={run_id}", "--format",
-            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.role"}}}}\t{{{{.Label "{prefix}.reap"}}}}']
+            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.role"}}}}\t{{{{.Label "{prefix}.reap"}}}}\t{{{{.Names}}}}']
 
 
 def stray_listing(prefix: str = "ralphd") -> list[str]:
     """The listing of `doctor`'s stray search: every container with the installation's run label,
-    its id and the run id it carries."""
+    its id, the run id it carries and its reap label."""
     return ["ps", "-a", "--filter", f"label={prefix}.run", "--format",
-            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.run"}}}}']
+            f'{{{{.ID}}}}\t{{{{.Label "{prefix}.run"}}}}\t{{{{.Label "{prefix}.reap"}}}}']
+
+
+# The three ways a job's caller labels a sibling of its own (PRD A.5): in full, not at all, and with
+# the role only. Each sibling is named after its way, and its name is its id.
+_SIBLINGS = ("full", "bare", "role")
+
+# (the docker_reap whose proxy handed the creates on, None for no proxy; labels the caller put on all
+# three; the siblings a reap of the run then removes)
+REAP_CASES = {
+    "all": ("all", {}, set(_SIBLINGS)),
+    "all, keep=1": ("all", {"ralphd.keep": "1"}, set(_SIBLINGS)),
+    "all-but-kept": ("all-but-kept", {}, set(_SIBLINGS)),
+    "all-but-kept, keep=1": ("all-but-kept", {"ralphd.keep": "1"}, set()),
+    "caller, its own reap=no": ("caller", {"ralphd.reap": "no"}, {"full"}),
+    "all, its own reap=no": ("all", {"ralphd.reap": "no"}, set(_SIBLINGS)),
+    "no proxy, its own reap=no": (None, {"ralphd.reap": "no"}, set()),
+}
+
+
+def add_siblings(fake: "FakeDocker", run_id: str, reap: str | None = None, *,
+                 extra: dict[str, str] | None = None) -> set[str]:
+    """Running siblings `full`, `bare` and `role` of the run's job, labelled as the proxy under
+    `docker_reap` `reap` hands their creates on (`docker_proxy`'s own rewrite, from an image without
+    labels). `reap` None: as their caller gave them -- an older image, or a container from before the
+    proxy. `extra` labels are the caller's, on all three. Returns their ids."""
+    from ralphd import docker_proxy
+
+    given = {"full": {"ralphd.run": run_id, "ralphd.role": "sibling"}, "bare": {},
+             "role": {"ralphd.role": "sibling"}}
+    for name in _SIBLINGS:
+        body = {"Image": "toolchain", "Labels": {**given[name], **(extra or {})}}
+        if reap is not None:
+            rules = docker_proxy.Rules(run_id, "/run/proxy.sock", reap=reap)
+            docker_proxy._set_labels(body, rules, lambda image: {})
+        fake.add_container(name, cid=name, labels=body["Labels"])
+    return set(_SIBLINGS)
 
 
 class DockerLaunched(AssertionError):

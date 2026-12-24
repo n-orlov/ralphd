@@ -850,7 +850,8 @@
     "tests/component/spend/test_usage_accounting.py": 0.11,
     "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
     "tests/component/engine/test_docker_proxy_engine.py": 4.0,
-    "tests/component/engine/test_docker_proxy_supervision.py": 4.0
+    "tests/component/engine/test_docker_proxy_supervision.py": 4.0,
+    "tests/component/cli/test_cli_reap_labels.py": 4.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2356,9 +2357,10 @@
     {
      "id": "component-09",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 239.2,
      "modules": [
       "tests/component/cli/test_cli_budget.py",
+      "tests/component/cli/test_cli_reap_labels.py",
       "tests/component/docs/test_verify_task.py",
       "tests/component/engine/test_dead_dependency_blocking.py",
       "tests/component/engine/test_deferred_verdict.py",

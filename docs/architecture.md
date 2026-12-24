@@ -4187,12 +4187,16 @@ image builds):
   job container *should* go too. They leave containers labelled `ralphd.reap=no`,
   and refuse before doing anything when one with the role `job` is not this run's
   ([the reap by label](cli.md#reap-check)). `stop` goes on when a removal fails;
-  `rm` and the delete keep the run then. `ralphctl doctor`
-  reports stray labeled containers whose run id no longer has a registry dir
-  (report-only). Anything unlabeled and detached outlives the job — the daemon
-  has no parentage notion between a job and its siblings. Reaping is
-  container-only: labeled *images* and *volumes* survive `stop`/`rm` and are
-  the operator's (or the job's own) cleanup.
+  `rm` and the delete keep the run then. The engine's own reap at the end of a
+  run leaves `reap=no` too: every reap reads the label in the one listing that
+  finds its candidates, so a failed listing removes nothing. `rm` names the
+  containers it leaves and `status` counts them apart (`liveKept`). `ralphctl
+  doctor` reports stray labeled containers whose run id no longer has a registry
+  dir (report-only), and lists the kept ones of such runs as information.
+  Anything unlabeled and detached outlives the job — the daemon has no parentage
+  notion between a job and its siblings. Reaping is container-only: labeled
+  *images* and *volumes* survive `stop`/`rm` and are the operator's (or the
+  job's own) cleanup.
 
 ### Toolchain in a sibling
 

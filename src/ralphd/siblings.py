@@ -15,6 +15,8 @@ reap them, with two different label filters on purpose:
   container: the same query would remove the container it is running in. It
   filters on BOTH labels (`sibling_only=True`).
 
+Both leave a container labelled `ralphd.reap=no`.
+
 Every function takes a `runner`: a callable `(docker_argv) -> result` where the
 result has `returncode`, `stdout` and `stderr` (a `subprocess.CompletedProcess`
 fits). The CLI passes its recording-friendly `sh([DOCKER, ...])`, the engine
@@ -180,43 +182,31 @@ def run_filter_args(run_id: str, *, sibling_only: bool,
     return args if sibling_only else args[:2]
 
 
-def list_containers(run_id: str, runner: Runner, *, sibling_only: bool,
-                    all_states: bool = True,
-                    prefix: str = DEFAULT_LABEL_PREFIX) -> list[str] | None:
-    """Container ids labelled for this run; None when the listing failed.
-
-    `all_states` includes stopped containers (`ps -a`); the live-sibling
-    warning asks for running ones only.
-    """
-    res = runner(["ps", "-aq" if all_states else "-q",
-                  *run_filter_args(run_id, sibling_only=sibling_only,
-                                   prefix=prefix)])
-    if res.returncode != 0:
-        return None
-    return str(res.stdout).split()
-
-
 @dataclass(frozen=True)
 class Candidate:
-    """A container a reap by label found: its role label, and whether
-    `<prefix>.reap=no` keeps it."""
+    """A container a listing by label found: its role label, its name, and
+    whether `<prefix>.reap=no` keeps it from every reap."""
     id: str
     role: str = ""
     kept: bool = False
+    name: str = ""
 
 
 def list_candidates(run_id: str, runner: Runner,
-                    prefix: str = DEFAULT_LABEL_PREFIX
+                    prefix: str = DEFAULT_LABEL_PREFIX, *,
+                    sibling_only: bool = False, running_only: bool = False
                     ) -> tuple[list[Candidate], str | None]:
-    """Every container with the run's label, and why docker could not list
-    them (then the list is empty). The one listing reads the role and
-    `<prefix>.reap` too, so there is no second answer that could be missing."""
+    """The containers with the run's label (with `sibling_only`, and the role
+    `sibling`), and why docker could not list them (then the list is empty).
+    Stopped ones are included unless `running_only`. The one listing reads the
+    role and `<prefix>.reap` too, so there is no second answer that could be
+    missing."""
     template = "\t".join(["{{.ID}}", *(
         f'{{{{.Label "{label_key(name, prefix)}"}}}}'
-        for name in ("role", "reap"))])
+        for name in ("role", "reap")), "{{.Names}}"])
     try:
-        res = runner(["ps", "-a", "--no-trunc",
-                      *run_filter_args(run_id, sibling_only=False,
+        res = runner(["ps", *([] if running_only else ["-a"]), "--no-trunc",
+                      *run_filter_args(run_id, sibling_only=sibling_only,
                                        prefix=prefix),
                       "--format", template])
     except Exception as exc:  # a fake or odd runner: still best effort
@@ -226,9 +216,10 @@ def list_candidates(run_id: str, runner: Runner,
                     or f"docker ps exited {res.returncode}")
     found = []
     for line in str(res.stdout).splitlines():
-        cid, role, reap = [*line.split("\t"), "", ""][:3]
+        cid, role, reap, name = [*line.split("\t"), "", "", ""][:4]
         if cid.strip():
-            found.append(Candidate(cid.strip(), role, reap == "no"))
+            found.append(Candidate(cid.strip(), role, reap == "no",
+                                   name.strip()))
     return found, None
 
 
@@ -236,11 +227,13 @@ def list_candidates(run_id: str, runner: Runner,
 class ReapResult:
     """Outcome of one reap: how many containers were removed, and a
     `{container id: message}` entry for every one that was not. `refused` says
-    why a `job`-role container it found kept it from removing anything."""
+    why a `job`-role container it found kept it from removing anything.
+    `kept` are those `<prefix>.reap=no` left in place."""
     count: int = 0
     errors: dict = field(default_factory=dict)
     listing_error: str | None = None
     refused: str | None = None
+    kept: list[Candidate] = field(default_factory=list)
 
     def event_fields(self) -> dict:
         """The payload of the engine's `siblings.reaped` event."""
@@ -257,29 +250,18 @@ def reap_siblings(run_id: str, runner: Runner, *,
                   ) -> ReapResult:
     """Best-effort removal of a run's containers; never raises.
 
-    `sibling_only=False` (the host's `stop`/`rm`) filters on the run label
-    alone and leaves containers labelled `<prefix>.reap=no`. Every other one
-    with the role `job` is put to `job_problem(id)` before the first removal:
-    if that names a problem for any of them, nothing is removed and it is the
-    result's `refused`. `sibling_only=True` (the engine) also requires
+    Containers labelled `<prefix>.reap=no` are left, and a listing that fails
+    removes nothing. `sibling_only=False` (the host's `stop`/`rm`) filters on
+    the run label alone. Every container it would remove with the role `job`
+    is put to `job_problem(id)` before the first removal: if that names a
+    problem for any of them, nothing is removed and it is the result's
+    `refused`. `sibling_only=True` (the engine) also requires
     `ralphd.role=sibling`, so the job container survives.
     """
     result = ReapResult()
-    if sibling_only:
-        try:
-            res = runner(["ps", "-aq",
-                          *run_filter_args(run_id, sibling_only=True,
-                                           prefix=prefix)])
-        except Exception as exc:  # a fake or odd runner: still best effort
-            result.listing_error = f"{type(exc).__name__}: {exc}"
-            return result
-        if res.returncode != 0:
-            result.listing_error = (str(res.stderr).strip()
-                                    or f"docker ps exited {res.returncode}")
-            return result
-        found = [Candidate(cid, SIBLING_ROLE) for cid in str(res.stdout).split()]
-    else:
-        found, result.listing_error = list_candidates(run_id, runner, prefix)
+    found, result.listing_error = list_candidates(run_id, runner, prefix,
+                                                  sibling_only=sibling_only)
+    result.kept = [candidate for candidate in found if candidate.kept]
     found = [candidate for candidate in found if not candidate.kept]
     if job_problem is not None:
         for candidate in found:
@@ -306,16 +288,17 @@ def reap_siblings(run_id: str, runner: Runner, *,
     return result
 
 
-def live_container_count(run_id: str, runner: Runner,
-                         prefix: str = DEFAULT_LABEL_PREFIX) -> int | None:
-    """How many RUNNING containers carry `ralphd.run=<run_id>` (any role);
-    None when docker could not answer."""
-    try:
-        ids = list_containers(run_id, runner, sibling_only=False,
-                              all_states=False, prefix=prefix)
-    except Exception:
+def live_containers(run_id: str, runner: Runner,
+                    prefix: str = DEFAULT_LABEL_PREFIX
+                    ) -> tuple[int, int] | None:
+    """Of the RUNNING containers with `ralphd.run=<run_id>` (any role): how
+    many a reap would take, and how many `<prefix>.reap=no` keeps. None when
+    docker could not answer."""
+    found, error = list_candidates(run_id, runner, prefix, running_only=True)
+    if error:
         return None
-    return None if ids is None else len(ids)
+    kept = sum(candidate.kept for candidate in found)
+    return len(found) - kept, kept
 
 
 def engine_has_docker_access(environ=None) -> bool:

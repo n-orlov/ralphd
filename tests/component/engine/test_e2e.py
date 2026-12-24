@@ -1007,8 +1007,9 @@ def test_docker_siblings_guidance_in_prompt(engine_factory, tmp_path):
                                  "RALPHD_RUN_ID": "e2e"})
     assert wait_engine_exit(e, timeout=60) == 0
     # the terminal reap asked the stub client, never the host's
-    assert ("ps -aq --filter label=ralphd.run=e2e "
-            "--filter label=ralphd.role=sibling") in stub_client_calls(tmp_path)
+    assert ("ps -a --no-trunc --filter label=ralphd.run=e2e "
+            "--filter label=ralphd.role=sibling --format "
+            '{{.ID}}\t{{.Label "ralphd.role"}}\t{{.Label "ralphd.reap"}}\t{{.Names}}') in stub_client_calls(tmp_path)
     prompt = (e.run_dir / "iterations" / "0001" / "prompt.md").read_text()
     assert "## Docker siblings" in prompt
     assert "/host/path/ws" in prompt

@@ -30,7 +30,13 @@ import pytest
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
 from ralphd.engine.state import NONTERMINAL_STATES, TERMINAL_STATES, write_docker_reap, write_run_namespace
-from tests.docker_boundary import add_job_container, job_container_id, reap_listing
+from tests.docker_boundary import (
+    REAP_CASES,
+    add_job_container,
+    add_siblings,
+    job_container_id,
+    reap_listing,
+)
 from tests.hub_inprocess import seed_run as _seed
 
 
@@ -480,6 +486,59 @@ def test_delete_leaves_a_kept_job_role_container_out(make_hub):
 
     assert code == 200, body
     assert [c.id for c in hub.fake.containers] == ["nested"]
+
+
+def _delete_siblings(make_hub, reap, extra=None) -> tuple[set[str], set[str], set[str], dict]:
+    """Delete a finished run with the three siblings of PRD A.5: the ids removed (the job container's
+    as "job"), the ids that remain, the siblings' ids and the answer."""
+    hub = make_hub(container=True)
+    hub.seed("hub-reap", state="succeeded")
+    siblings = add_siblings(hub.fake, "hub-reap", reap, extra=extra)
+    job = job_container_id("ralphd-hub-reap")
+    before = {c.id for c in hub.fake.containers}
+
+    code, body = hub.delete("hub-reap")
+
+    assert code == 200, body
+    left = {c.id for c in hub.fake.containers}
+    return {"job" if cid == job else cid for cid in before - left}, left, siblings, body
+
+
+@pytest.mark.parametrize("reap", [None, "caller"], ids=["no proxy", "caller"])
+def test_delete_removes_the_sibling_labelled_in_full_only(make_hub, reap):
+    """`full`, `bare` and `role`: labelled by their caller in full, not at all, with the role only."""
+    removed, remaining, _, body = _delete_siblings(make_hub, reap)
+
+    assert removed == {"full", "job"}
+    assert remaining == {"bare", "role"}
+    kept = body.get("keptContainers", [])
+    # only a container that carries the run's label is found, and so named
+    assert sorted(c["id"] for c in kept) == (["bare", "role"] if reap else [])
+
+
+@pytest.mark.parametrize("case", REAP_CASES)
+def test_delete_takes_what_the_labels_of_each_docker_reap_leave_it(make_hub, case):
+    reap, extra, taken = REAP_CASES[case]
+
+    removed, remaining, siblings, _ = _delete_siblings(make_hub, reap, extra)
+
+    assert removed == taken | {"job"}
+    assert remaining == siblings - taken
+
+
+def test_delete_with_a_listing_that_fails_removes_nothing(make_hub):
+    hub = make_hub(container=True)
+    hub.seed("hub-blind", state="succeeded")
+    add_siblings(hub.fake, "hub-blind", "all")
+    before = [c.id for c in hub.fake.containers]
+    hub.fake.ps_error = "Cannot connect to the Docker daemon. Is the docker daemon running?"
+
+    code, body = hub.delete("hub-blind")
+
+    assert code == 409, body
+    assert "cannot list the containers" in body["error"]
+    assert [c.id for c in hub.fake.containers] == before
+    assert hub.run_dir("hub-blind").exists() and hub.config_dir("hub-blind").exists()
 
 
 def test_delete_of_an_unknown_run_is_404(make_hub):

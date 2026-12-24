@@ -874,7 +874,8 @@ class ReapRefused(RuntimeError):
     `job` that does not pass F.3's check."""
 
 
-def _reap_siblings(run_id: str, prefix: str) -> str | None:
+def _reap_siblings(run_id: str, prefix: str
+                   ) -> tuple[str | None, list[siblings_mod.Candidate]]:
     """Best-effort removal of containers labeled <prefix>.run=<run_id>, the
     run's own prefix.
 
@@ -892,7 +893,7 @@ def _reap_siblings(run_id: str, prefix: str) -> str | None:
 
     The logic lives in `ralphd.siblings`, which the engine imports too (it
     reaps with `sibling_only=True` when its run ends). Returns what it could
-    not do, or None.
+    not do (or None), and the containers it left because of their label.
     """
     result = siblings_mod.reap_siblings(
         run_id, lambda argv: sh([DOCKER, *argv]), sibling_only=False,
@@ -903,11 +904,11 @@ def _reap_siblings(run_id: str, prefix: str) -> str | None:
     if result.refused:
         raise ReapRefused(result.refused)
     if result.listing_error:
-        return f"cannot list the run's containers: {result.listing_error}"
+        return f"cannot list the run's containers: {result.listing_error}", []
     left = [f"could not remove container {cid[:12]}: {message}"
             for cid, message in result.errors.items()
             if not _is_missing_container_answer(message, cid)]
-    return "; ".join(left) or None
+    return "; ".join(left) or None, result.kept
 
 
 def _job_role_problem(run_id: str, prefix: str, cid: str, *,
@@ -5961,14 +5962,19 @@ def cmd_status(args):
 
     # v0.38 E.2 (#319 item 3): a run that is not running should have no
     # containers left. Ask docker only then (a running run's own siblings are
-    # expected), and say so on the status itself: the count of RUNNING
-    # `<prefix>.run=<run>` containers under the run's prefix, `null` while the
-    # run is still going, docker could not answer or the prefix is not known.
+    # expected), and say so on the status itself: of the RUNNING
+    # `<prefix>.run=<run>` containers under the run's prefix, `liveSiblings`
+    # counts those a reap would take (`null` while the run is still going,
+    # docker could not answer or the prefix is not known) and `liveKept`, there
+    # only when not zero, those `<prefix>.reap=no` keeps.
     prefix = _run_namespace(args.run_id).prefix
-    status["liveSiblings"] = (
-        siblings_mod.live_container_count(
+    live_counts = (
+        siblings_mod.live_containers(
             args.run_id, lambda argv: sh([DOCKER, *argv]), prefix)
         if prefix and status.get("state") in _SIBLING_WARNING_STATES else None)
+    status["liveSiblings"] = live_counts[0] if live_counts else None
+    if live_counts and live_counts[1]:
+        status["liveKept"] = live_counts[1]
 
     # Duration fields (PRD steering 051): a single `durationSeconds` covers
     # both "elapsed so far" (state still running, no endedAt yet) and "total
@@ -6134,6 +6140,11 @@ def cmd_status(args):
             f"{siblings_mod.label_key('run', prefix)}={args.run_id} "
             "still running although the run is "
             f"{state_display}; `ralphctl stop {args.run_id}` removes them")
+    if status.get("liveKept"):
+        lines.append(
+            f"kept:      {status['liveKept']} running container(s) labelled "
+            f"{siblings_mod.label_key('run', prefix)}={args.run_id} and "
+            f"{siblings_mod.label_key('reap', prefix)}=no; no reap removes them")
     # Task 010 (#79, PRD requirement O): the resolved hat -> model mapping
     # (`provisioningLines`, computed above from job.yaml through the ONE
     # shared `state.format_provisioning_lines` formatter) -- printed
@@ -8961,7 +8972,8 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
 
 
 def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
-                        stop_on_failed_removal: bool = False) -> str | None:
+                        stop_on_failed_removal: bool = False
+                        ) -> tuple[str | None, list[siblings_mod.Candidate]]:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
 
@@ -8974,8 +8986,9 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     `running`, which is exactly the shape of a crashed run, and without the
     marker `doctor --fix` would restart it.
 
-    Returns what could not be removed, or None. `stop` ignores it, as it
-    always did; the removal sequence keeps the run's state then, and passes
+    Returns what could not be removed (or None), and the containers the reap
+    left because of their label. `stop` ignores both, as it
+    always ignored the first; the removal sequence keeps the run's state then, and passes
     `stop_on_failed_removal` so that a job container docker would not remove
     ends the sequence before the reap (E.2, F.3). A `ReapRefused` goes to the
     caller, after the marker: the job container is gone by then.
@@ -8994,12 +9007,12 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     if problem and stop_on_failed_removal:
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
-        return problem
+        return problem, []
     try:
-        left = _reap_siblings(run_id, job.prefix)
+        left, kept = _reap_siblings(run_id, job.prefix)
     finally:
         _record_operator_termination(run_id, "stop", reason)
-    return problem or left
+    return problem or left, kept
 
 
 def cmd_stop(args):
@@ -9081,7 +9094,8 @@ class RunRemovalRefused(RunRemovalError):
     `job` that is not this run's."""
 
 
-def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
+def remove_run_state(run_id: str, *, job: JobContainer, reason: str
+                     ) -> list[dict]:
     """Take a run's containers and both of its directories away.
 
     The ONE removal sequence (task 030, #19), shared by `ralphctl rm` and the
@@ -9108,6 +9122,9 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     PRD C.2: the run's callback registrations and run file go once the run dir
     is gone. Deletion is one-way: callbacks that cannot be removed then are
     told on stderr and left to the callback process.
+
+    Returns `{id, name}` of each container the reap left because of its
+    `<prefix>.reap=no`, for the caller to name.
     """
     record_adopted_container(run_id, job)
     try:
@@ -9115,11 +9132,11 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
             # Exactly `stop`'s path (shutdown, job container, siblings,
             # marker), so a forced removal cannot drift from `stop` -- see
             # _teardown_container.
-            problem = _teardown_container(run_id, reason, job,
-                                          stop_on_failed_removal=True)
+            problem, kept = _teardown_container(run_id, reason, job,
+                                                stop_on_failed_removal=True)
         else:
             # No container record: nothing to stop, but siblings can outlive it.
-            problem = _reap_siblings(run_id, job.prefix)
+            problem, kept = _reap_siblings(run_id, job.prefix)
     except ReapRefused as exc:
         raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
@@ -9127,6 +9144,7 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str) -> None:
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
+    return [{"id": c.id, "name": c.name} for c in kept]
 
 
 def _forget_callbacks(run_id: str) -> None:
@@ -9278,13 +9296,18 @@ def cmd_rm(args):
     if refusal:
         die(5, refusal)
     try:
-        remove_run_state(run_id, job=job,
-                         reason="stopped by operator (`ralphctl rm --force`)")
+        kept = remove_run_state(
+            run_id, job=job,
+            reason="stopped by operator (`ralphctl rm --force`)")
     except RunRemovalError as exc:
         die(5, str(exc))
-    out(args, {"removed": run_id, "stoppedContainer": container_exists},
-        f"stopped and removed {run_id}" if container_exists
-        else f"removed {run_id}")
+    text = (f"stopped and removed {run_id}" if container_exists
+            else f"removed {run_id}")
+    for left in kept:
+        text += (f"\nleft container {left['id'][:12]} ({left['name']}): "
+                 f"labelled {siblings_mod.label_key('reap', job.prefix)}=no")
+    out(args, {"removed": run_id, "stoppedContainer": container_exists,
+               **({"keptContainers": kept} if kept else {})}, text)
 
 
 def _append_run_event(rdir: Path, type_: str, **data) -> dict:
@@ -10845,7 +10868,7 @@ def cmd_doctor(args):
     # news, not a broken install.
     creds_skipped = _doctor_creds_skipped(reg)
 
-    strays = _stray_sibling_containers()
+    strays, kept_strays = _stray_sibling_containers()
     # --fix replaces containers, so it may look for a run without a record (F.2)
     dangling = _dangling_registry_entries(adopt=getattr(args, "fix", False))
     unknown_prefixes = _unknown_prefix_runs(reg)
@@ -10927,6 +10950,13 @@ def cmd_doctor(args):
         report += "\n  clean up with: docker rm -f <id>"
         if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
             report += f"\n  list them with: docker ps -a --filter label={key}"
+    if kept_strays:  # information: no problem, and nothing to remove
+        prefix = label_prefix()
+        key = siblings_mod.label_key("run", prefix)
+        report += (f"\n  {key} containers of removed runs that no reap removes "
+                   f"(labelled {siblings_mod.label_key('reap', prefix)}=no):")
+        for s in kept_strays:
+            report += f"\n    {s['id'][:12]}  {key}={s['runId']}"
     if unknown_prefixes:
         report += "\n! runs whose label prefix is not known:"
         for u in unknown_prefixes:
@@ -11003,6 +11033,7 @@ def cmd_doctor(args):
         f"`events.jsonl` `petition_adjudications_recorded` MAC witness is "
         f"the documented fallback authentication check.")
     out(args, {"ok": ok, "checks": checks, "strayContainers": strays,
+               **({"keptContainers": kept_strays} if kept_strays else {}),
                "imageStaleness": image_verdict, "runImageStaleness": run_images,
                "danglingRegistryEntries": dangling, "registryIssues": registry_issues,
                "credsSkipped": creds_skipped,
@@ -11062,22 +11093,28 @@ def _registry_schema_issues(reg: Path) -> list[str]:
     return issues
 
 
-def _stray_sibling_containers() -> list[dict]:
+def _stray_sibling_containers() -> tuple[list[dict], list[dict]]:
     """Containers labeled <prefix>.run=<id>, this installation's prefix, whose
-    run id has no registry dir. The one listing carries the run ids, so no
-    container is asked about by itself: it may be one of a run whose label
-    prefix is not known (F.2)."""
-    key = siblings_mod.label_key("run", label_prefix())
-    res = sh([DOCKER, "ps", "-a", "--filter", f"label={key}",
-              "--format", f'{{{{.ID}}}}\t{{{{.Label "{key}"}}}}'])
+    run id has no registry dir: those a reap would take, and those labelled
+    <prefix>.reap=no. The one listing carries both labels, so no container is
+    asked about by itself: it may be one of a run whose label prefix is not
+    known (F.2)."""
+    prefix = label_prefix()
+    key = siblings_mod.label_key("run", prefix)
+    reap = siblings_mod.label_key("reap", prefix)
+    res = sh([DOCKER, "ps", "-a", "--filter", f"label={key}", "--format",
+              f'{{{{.ID}}}}\t{{{{.Label "{key}"}}}}\t{{{{.Label "{reap}"}}}}'])
+    strays: list[dict] = []
+    kept: list[dict] = []
     if res.returncode != 0:
-        return []
-    strays = []
+        return strays, kept
     for line in res.stdout.splitlines():
-        cid, _, rid = (part.strip() for part in line.partition("\t"))
+        cid, rid, value = [*line.split("\t"), "", ""][:3]
+        cid, rid = cid.strip(), rid.strip()
         if rid and not run_root(rid).exists():
-            strays.append({"id": cid, "runId": rid})
-    return strays
+            (kept if value == "no" else strays).append(
+                {"id": cid, "runId": rid})
+    return strays, kept
 
 
 def _unknown_prefix_runs(reg: Path) -> list[dict]:

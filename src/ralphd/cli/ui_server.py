@@ -2803,7 +2803,8 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     (http status, payload) -- never raises for an ordinary refusal.
 
     Success payload is `ralphctl rm --json`'s own shape
-    (`{"removed": <run id>, "stoppedContainer": <bool>}`) because it is the
+    (`{"removed": <run id>, "stoppedContainer": <bool>}`, with
+    `keptContainers` when the reap left any) because it is the
     same act: the container teardown, the sibling reaping and both
     directories come from `main.remove_run_state`, the ONE removal sequence.
     A refusal answers 409 with the reason `deletion_refusal` worded and the
@@ -2845,8 +2846,8 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
         return 409, {"error": refusal, "runId": run_id,
                      "state": status.get("state")}
     try:
-        cli.remove_run_state(run_id, job=job,
-                             reason=DELETE_TERMINATION_REASON)
+        kept = cli.remove_run_state(run_id, job=job,
+                                    reason=DELETE_TERMINATION_REASON)
     except cli.RunRemovalError as exc:
         code = 409 if isinstance(exc, cli.RunRemovalRefused) else 500
         return code, {"error": str(exc), "runId": run_id,
@@ -2855,7 +2856,8 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.
     _drop_run_detail_caches(run_id)
-    return 200, {"removed": run_id, "stoppedContainer": job.exists}
+    return 200, {"removed": run_id, "stoppedContainer": job.exists,
+                 **({"keptContainers": kept} if kept else {})}
 
 
 class Handler(BaseHTTPRequestHandler):

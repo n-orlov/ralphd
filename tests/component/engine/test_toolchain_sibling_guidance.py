@@ -76,8 +76,9 @@ def test_every_prompt_carries_the_sibling_toolchain_recipe(engine, tmp_path):
     e = engine(stub_env=HOST_ENV)
     wait_engine_exit(e, timeout=60)
     # the terminal reap asked the stub client, never the host's
-    assert ("ps -aq --filter label=ralphd.run=tc-sib "
-            "--filter label=ralphd.role=sibling") in stub_client_calls(tmp_path)
+    assert ("ps -a --no-trunc --filter label=ralphd.run=tc-sib "
+            "--filter label=ralphd.role=sibling --format "
+            '{{.ID}}\t{{.Label "ralphd.role"}}\t{{.Label "ralphd.reap"}}\t{{.Names}}') in stub_client_calls(tmp_path)
     prompts = _prompts(e)
     assert prompts
     for p in prompts:

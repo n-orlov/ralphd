@@ -160,7 +160,9 @@ without an id it removes nothing.
 
 <a id="reap-check"></a>**The reap by label.** `stop`, `rm` and the hub's delete
 also remove every container that carries `<prefix>.run=<run-id>`. Those labelled
-`<prefix>.reap=no` are left out. Each remaining one with the role `job` must pass
+`<prefix>.reap=no` are left out, as the engine's reap at the end of a run leaves
+them; `rm` names each one it leaves (`left container <id> (<name>)`, and
+`keptContainers` in `--json`). Each remaining one with the role `job` must pass
 the owner check too, or the whole command refuses (exit `5`, `409` from the hub)
 before it calls the engine, writes or removes anything. It refuses in the same
 way when docker cannot list the run's containers. The reap itself lists the
@@ -190,7 +192,9 @@ What this changes for a user who sets nothing:
 - `rm` and the hub's delete keep the run when a container of it cannot be
   removed, a sibling included.
 - A container that already carried a label named `<prefix>.reap` with the value
-  `no` is no longer reaped by `stop`, `rm` or the hub's delete.
+  `no` is no longer reaped by `stop`, `rm`, the hub's delete or the engine at the
+  end of a run.
+- `rm` and `doctor` name the containers that are kept for that label.
 - A run of this version whose `namespace.json` was lost is refused as above
   unless its own container `ralphd-<run-id>` still exists.
 
@@ -555,8 +559,10 @@ you should know):
   both `ralphd.run=<run>` and `ralphd.role=sibling` once the run reaches a
   terminal state (`succeeded`, `failed`, `aborted`, `exhausted`),
   when the job has docker access, emitting `siblings.reaped` with the count and
-  any per-container error. `ralphctl doctor` lists stray labeled containers, under the
-  installation's own prefix, whose run no longer exists.
+  any per-container error. Every one of these reaps leaves a container labelled
+  `ralphd.reap=no`, and a listing that fails removes nothing. `ralphctl doctor`
+  lists stray labeled containers, under the installation's own prefix, whose run
+  no longer exists.
 - **Never clean up by the run label alone** — and the agent is told so in
   every prompt. From inside
   the job, `docker rm -f $(docker ps -aq --filter
@@ -895,9 +901,11 @@ line as its `docker` row.
 
 A `warning:` line (v0.38 E.2, #319) appears when the run is not running
 (terminal, or `exhausted`) but docker still lists running containers labelled
-`ralphd.run=<run>`: it names the count, and `ralphctl stop <run>` removes them.
-`--json` carries the count as `liveSiblings` (`0` when none remain, `null` while
-the run is running or docker could not answer).
+`ralphd.run=<run>` that a reap would take: it names their count, and `ralphctl
+stop <run>` removes them. `--json` carries that count as `liveSiblings` (`0` when
+none remain, `null` while the run is running or docker could not answer). Running
+containers labelled `ralphd.reap=no`, which no reap removes, are counted on a
+`kept:` line instead, and as `liveKept` in `--json`, present only when not zero.
 
 Task 032 (F.6): the running engine's own version (task 030's `status.json`
 `engineVersion`) rides beside the content-hash tag on this same line, tag
@@ -3205,7 +3213,9 @@ what `--force` already costs for a terminal run (the container is stopped via
 A run with no container record is unaffected by `--force`: it takes the plain
 path (siblings reaped, both directories deleted), so a zombie run dir still
 recording `running` remains deletable as before. `--json` prints
-`{"removed": "<run-id>", "stoppedContainer": true|false}`.
+`{"removed": "<run-id>", "stoppedContainer": true|false}`, with
+`keptContainers` (`[{id, name}]`) when the [reap](#reap-check) left any for its
+`<prefix>.reap=no`.
 
 ### `ralphctl on-event [<run-id>] [--exec CMD | --remove [ID]]`
 
@@ -4633,6 +4643,10 @@ Two dangling-container checks, in both directions — always **non-fatal**
   installation's own [label prefix](#installations-and-the-label-prefix), with no matching
   run dir at all (leftovers from `--allow-docker` jobs that were never
   reaped, or a manually deleted run dir).
+- `keptContainers` — those of them labelled `<prefix>.reap=no`, as
+  `{id, runId}`, only when there is one. They are listed as information: they
+  are no stray, count as no problem, and no removal is suggested. A container
+  is never listed for lacking a label.
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`
   records a non-terminal state (`starting`/`running`) while no container is
   running for it — either none exists at all (killed or `docker rm`'d outside

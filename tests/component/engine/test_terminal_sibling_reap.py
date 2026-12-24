@@ -40,6 +40,8 @@ from ralphd import siblings
 from ralphd.engine import findings
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
+from tests.docker_boundary import REAP_CASES, add_siblings
+from tests.docker_boundary import FakeDocker as LabelledDocker
 from tests.event_wait import scaled
 from tests.covers import covers
 
@@ -222,6 +224,64 @@ def test_engine_reap_filters_on_both_labels(tmp_path, docker_access):
                       and "label=ralphd.role=sibling" in c for c in ps)
 
 
+# -- A.5: what the engine's reap takes among labelled siblings -------------
+
+def _reap_labelled(tmp_path, reap, extra=None) -> tuple[set, set, set, dict]:
+    """End a run with the three siblings `full`, `bare` and `role` beside its job container: the ids
+    removed, the siblings that remain, the siblings and the `siblings.reaped` event."""
+    fake = LabelledDocker()
+    job = fake.add_container("ralphd-job", cid="job",
+                             labels={"ralphd.run": RUN, "ralphd.role": "job"})
+    siblings_ = add_siblings(fake, RUN, reap, extra=extra)
+    before = {c.id for c in fake.containers}
+    sup, final = _failed_run(tmp_path, fake)
+    assert final == "failed"
+    left = {c.id for c in fake.containers}
+    assert job.id in left
+    (event,) = _events(sup.run.root, "siblings.reaped")
+    return before - left, left - {job.id}, siblings_, event
+
+
+@pytest.mark.parametrize("reap", [None, "caller"], ids=["no proxy", "caller"])
+def test_the_engines_reap_removes_the_sibling_labelled_in_full_only(
+        tmp_path, docker_access, reap):
+    """`full`, `bare` and `role`: labelled by their caller in full, not at all,
+    with the role only. Under the proxy `role` matches both filters, and its
+    `reap=no` alone keeps it."""
+    removed, remaining, _, event = _reap_labelled(tmp_path, reap)
+
+    assert removed == {"full"}
+    assert remaining == {"bare", "role"}
+    assert event["count"] == 1 and event["errors"] == {}
+
+
+@pytest.mark.parametrize("case", REAP_CASES)
+def test_the_engines_reap_takes_what_the_labels_of_each_docker_reap_leave_it(
+        tmp_path, docker_access, case):
+    reap, extra, taken = REAP_CASES[case]
+
+    removed, remaining, siblings_, event = _reap_labelled(tmp_path, reap, extra)
+
+    assert removed == taken
+    assert remaining == siblings_ - taken
+    assert event["count"] == len(taken)
+
+
+def test_the_engines_reap_removes_nothing_when_the_listing_fails(
+        tmp_path, docker_access):
+    fake = LabelledDocker()
+    add_siblings(fake, RUN, "all")
+    fake.ps_error = "cannot connect to the daemon"
+
+    sup, final = _failed_run(tmp_path, fake)
+
+    assert final == "failed"
+    assert {c.id for c in fake.containers} == {"full", "bare", "role"}
+    assert not [c for c in fake.calls if c[0] == "rm"]
+    (event,) = _events(sup.run.root, "siblings.reaped")
+    assert event["count"] == 0 and "cannot connect" in event["error"]
+
+
 # controls: pass before and after this change ------------------------------
 
 def test_control_unlabelled_other_run_and_job_containers_are_left_alone(
@@ -274,7 +334,8 @@ def test_status_of_a_finished_run_warns_with_the_live_container_count(ctl):
     assert len(warn) == 1
     assert "2 container(s)" in warn[0]
     assert "ralphd.run=tst-warn" in warn[0]
-    assert ["ps", "-q", "--filter", "label=ralphd.run=tst-warn"] in ctl.recorded()
+    assert ["ps", "--no-trunc", "--filter", "label=ralphd.run=tst-warn", "--format",
+            '{{.ID}}\t{{.Label "ralphd.role"}}\t{{.Label "ralphd.reap"}}\t{{.Names}}'] in ctl.recorded()
 
 
 def test_status_json_carries_live_siblings(ctl):
@@ -333,5 +394,5 @@ def test_a_listing_docker_refuses_is_unknown_and_not_zero_containers():
     def refused(argv):
         return subprocess.CompletedProcess(argv, 1, "", "cannot connect to the daemon")
 
-    assert siblings.list_containers(RUN, refused, sibling_only=True) is None
-    assert siblings.live_container_count(RUN, refused) is None
+    assert siblings.list_candidates(RUN, refused, sibling_only=True) == ([], "cannot connect to the daemon")
+    assert siblings.live_containers(RUN, refused) is None
