@@ -407,7 +407,12 @@ docker run -d --name ralphd-<run-id> --init \
   directory gone and exits `2`; that `start` renames the directory before it
   empties it and gives the lock up at once, so no `resume` puts a lock file into
   a directory that is being removed. A `resume` that comes later finds no run and
-  exits `3`.
+  exits `3`. A `resume` between the moment `start` makes its directories and the
+  moment it has the lock finds no intact record and exits `2`: an empty run
+  directory, or a config directory without a `job.yaml`, is not a run from before
+  the record, whatever a deleted run of the id left there. So does one that had
+  no config directory to take the lock in. A `start` that finds, once it has the
+  lock, that another launch of the id came first exits `2` and removes nothing.
 - **Host writes into the run directory** (`write_in_run_dir`,
   `engine/state.py`). The job can write the run directory, so these writes
   follow no symlink in it: `host.json` from `start` and from `resume`,

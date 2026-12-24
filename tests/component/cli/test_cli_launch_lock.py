@@ -179,6 +179,93 @@ def test_a_failed_start_gives_the_lock_up_with_the_config_directory(desk, monkey
     assert list(desk.cdir().parent.iterdir()) == []
 
 
+def around_the_first_lock(monkeypatch, *, before=None, after=None) -> None:
+    """Act at the moment this process first asks for a launch lock, or has asked for it."""
+    take = cli_main._take_launch_lock
+    acts = [(before, after)]
+
+    def taking(run_id):
+        first, then = acts.pop() if acts else (None, None)
+        if first:
+            first()
+        lock = take(run_id)
+        if then:
+            then()
+        return lock
+
+    monkeypatch.setattr(cli_main, "_take_launch_lock", taking)
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+@pytest.mark.parametrize("left", [False, True], ids=["new-id", "deleted-runs-config"])
+def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, left, registered):
+    """`start` has made its directories and holds no lock yet. What a deleted run of the id left
+    in the config directory, its job.yaml included, makes no run to resume."""
+    if left:
+        assert desk.cli(*start_argv(desk, False)).returncode == 0
+        shutil.rmtree(desk.rdir())
+    before = len(desk.calls("run"))
+    seen = []
+
+    def resume():
+        assert desk.cdir().is_dir() and not lock_file(desk).exists()
+        assert not (desk.cdir() / "launch.json").exists()
+        assert (desk.cdir() / "job.yaml").exists() == left
+        there = sorted(desk.cdir().iterdir())
+        seen.append(output_of(desk.spawn("resume", "my-run", "--iterations", "+3")))
+        assert sorted(desk.cdir().iterdir()) == there and not list(desk.rdir().iterdir())
+        assert len(desk.calls("run")) == before
+
+    around_the_first_lock(monkeypatch, before=resume)
+    with desk.store.try_lock_process():
+        started = desk.cli(*start_argv(desk, registered))
+
+    [(code, err)] = seen
+    assert code == 2 and "no intact launch record" in err, err
+    assert "is not complete" in err and "Traceback" not in err, err
+    assert started.returncode == 0, started.stderr
+    assert len(desk.calls("run")) == before + 1, "the start's only"
+    assert (desk.cdir() / "launch.json").exists()
+
+
+def test_a_resume_that_found_no_config_directory_to_lock_exits_2(desk, monkeypatch):
+    """`start` had made the run directory only. By the time the resume checks, that `start` has
+    written its records, but the resume holds no lock."""
+    desk.rdir().mkdir(parents=True)
+    desk.mark("exited")
+    started = []
+    around_the_first_lock(monkeypatch, after=lambda: started.append(
+        output_of(desk.spawn(*start_argv(desk, False)))))
+
+    result = desk.cli("resume", "my-run")
+
+    [(code, err)] = started
+    assert code == 0, err
+    assert result.returncode == 2, result.stderr
+    assert "no intact launch record" in result.stderr and "is under way" in result.stderr
+    assert len(desk.calls("run")) == 1, "the start's only"
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["up", "failed"])
+def test_a_start_that_waited_for_another_start_of_the_id_is_refused(desk, monkeypatch, fails):
+    """Both found the id free. The second one leaves alone what the first one made."""
+    if fails:
+        desk.hook("on-run", "echo no-room >&2; exit 125")
+    others = []
+    around_the_first_lock(monkeypatch, before=lambda: others.append(
+        output_of(desk.spawn(*start_argv(desk, False)))))
+
+    result = desk.cli(*start_argv(desk, False))
+
+    [(code, err)] = others
+    assert code == (1 if fails else 0), err
+    assert result.returncode == 2, result.stderr
+    assert "run my-run already exists" in result.stderr
+    assert len(desk.calls("run")) == 1
+    for left in (desk.rdir() / "host.json", desk.cdir() / "launch.json"):
+        assert left.exists() == (not fails)
+
+
 def test_a_resume_of_a_run_whose_directory_was_deleted_finds_no_run(desk):
     assert desk.cli(*start_argv(desk, False)).returncode == 0
     shutil.rmtree(desk.rdir())

@@ -3131,6 +3131,10 @@ def _start(args, held: contextlib.ExitStack):
     # exit-1 shape `test_control_plane_auth_docker.py`'s script_c hit.
     _ensure_run_dir_agent_owned(cdir)
     launch_lock = held.enter_context(_take_launch_lock(run_id))
+    # Another launch of the id may have held the lock until now: what it left,
+    # or a removal it is in the middle of, is not this start's.
+    if not launch_lock.held or not rdir.is_dir() or any(rdir.iterdir()):
+        die(2, f"run {run_id} already exists: another launch of it came first")
     _drop_launch_record(cdir)
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
@@ -4610,26 +4614,42 @@ def cmd_resume(args):
     # Neither lock is held while the run is followed. The callbacks' launch
     # lock (PRD C.2), for a run that has registrations, is taken after this one.
     had_config = cdir.is_dir()
-    with _take_launch_lock(run_id), _launches(run_id) as launches:
+    with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
         if had_config and not cdir.is_dir():
-            _die_config_dir_gone(run_id)
+            _die_not_launched(run_id, _CONFIG_DIR_GONE)
         _require_run(run_id)
         launches.lock_if_registered()
-        container = _resume_container(args, launches)
+        container = _resume_container(args, launches, launch_lock.held)
     if not args.detach:
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 
-def _die_config_dir_gone(run_id: str) -> NoReturn:
+_CONFIG_DIR_GONE = "the run's config directory is gone"
+
+
+def _die_not_launched(run_id: str, why: str) -> NoReturn:
     cdir = config_root(run_id)
     _record, not_intact = read_launch_record(cdir, run_id)
     die(2, f"ralphctl resume: there is no intact launch record at "
-           f"{cdir / LAUNCH_FILE} ({not_intact}) -- the run's config "
-           "directory is gone")
+           f"{cdir / LAUNCH_FILE} ({not_intact or 'it was only just written'}) "
+           f"-- {why}")
 
 
-def _resume_container(args, launches) -> str:
+def _never_launched(run_id: str) -> str | None:
+    """Why a run without an intact launch record cannot be one from before
+    0.44.0: a `start` has made its directories and written nothing yet, or was
+    killed there. Every launch leaves files in the run directory, and `start`
+    itself counts an empty one as no run."""
+    if not config_root(run_id).is_dir():
+        return _CONFIG_DIR_GONE
+    if (any(run_root(run_id).iterdir())
+            and (config_root(run_id) / "job.yaml").exists()):
+        return None
+    return "a `ralphctl start` of the run is not complete, or never was"
+
+
+def _resume_container(args, launches, locked: bool) -> str:
     """`cmd_resume` from the running check to its output: the new container's id."""
     run_id = args.run_id
     rdir = run_root(run_id)
@@ -4646,8 +4666,12 @@ def _resume_container(args, launches) -> str:
     # H.1/H.2: with an intact launch record, what this resume puts on the host
     # comes from it, never from `host.json`, which the job can write.
     record, _not_intact = read_launch_record(cdir, run_id)
-    if record is None and not cdir.is_dir():
-        _die_config_dir_gone(run_id)
+    # Without the lock there was no config directory to take it in: one that is
+    # there by now is a `start`'s that is under way.
+    never_launched = _never_launched(run_id) if record is None else None
+    if never_launched or not locked:
+        _die_not_launched(run_id, never_launched or
+                          "a `ralphctl start` of the run is under way")
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.

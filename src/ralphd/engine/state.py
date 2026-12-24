@@ -2382,6 +2382,11 @@ class LaunchLock:
         self._fd = fd
         self._path = path
 
+    @property
+    def held(self) -> bool:
+        """False once released, and when there was no config dir to lock."""
+        return self._fd is not None
+
     def release(self) -> None:
         fd, self._fd = self._fd, None
         if fd is None:
