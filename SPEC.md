@@ -411,10 +411,12 @@ docker run -d --name ralphd-<run-id> --init \
   the moment it has the lock finds no intact record and exits `2`: an empty run
   directory, or a config directory without a `job.yaml`, is not a run from
   before the record, whatever a deleted run of the id left there. An empty run
-  directory is refused this way right after the locks, under any label prefix,
-  before the prefix record and the owner check and without asking docker
-  anything: a `start` that has not run its container yet is no run to check. A
-  `resume` that had no config directory to take the lock in exits `2` as well.
+  directory without an intact record is refused this way under any label prefix,
+  also where the prefix record or the owner check would refuse an established
+  run with exit `5`: a `start` that has not run its container yet has no such
+  record to miss. Only the run's own container, found running, comes before it
+  (exit `5`). A `resume` that had no config directory to take the lock in exits
+  `2` as well.
   A `start` that finds, once it has the lock, that another launch of the id
   came first exits `2` and removes nothing.
 - **Host writes into the run directory** (`write_in_run_dir`,
@@ -8148,11 +8150,11 @@ container that merely *exited* is `docker rm -f`'d first to free the
 directory, so with an intact record `resume` takes the workspaces, the image
 and the network from `launch.json`, or `--image` and `--network`, and nothing
 of them from `host.json`; it reads and moves no legacy token file out of the
-run directory either. Its order is: the launch lock and the callbacks' lock
-(after which an empty run directory without an intact record exits `2`, §3.2),
-the running container, the run's prefix record and the owner check (§3.2), then
-the read of the launch record, all before its first write. A record it could
-not read back exits `2` before `docker run`. `launch.json` changes only once
+run directory either. Its order is: the launch lock and the callbacks' lock,
+the running container, the run's prefix record and the owner check (§3.2; their
+refusal does not apply to an empty run directory without an intact launch
+record, which exits `2`), then the read of the launch record, all before its
+first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
 the container is up, so a failed `docker run` leaves it as it was. A run without
 an intact record is resumed from `host.json`, its legacy token files moved.
 

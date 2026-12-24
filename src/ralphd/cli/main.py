@@ -4654,22 +4654,26 @@ def _resume_container(args, launches, locked: bool) -> str:
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
-    # H.1/H.2: with an intact launch record, what this resume puts on the host
-    # comes from it, never from `host.json`, which the job can write.
-    record, _not_intact = read_launch_record(cdir, run_id)
-    # Every launch leaves files in the run directory, and `start` itself counts
-    # an empty one as no run: a `start` has only made it, or was killed there.
-    # Nothing is asked about it -- under another prefix than `ralphd` it has no
-    # prefix record yet, and F.2 would refuse it as an established run.
-    if record is None and not any(rdir.iterdir()):
-        _die_not_launched(run_id, _NOT_COMPLETE)
     # One inspection, under the prefix the run keeps: the running container,
-    # then F.2's record and F.3's check, before anything is changed.
+    # then F.2's record and F.3's check, before the launch record is read and
+    # before anything is changed.
     job_container = inspect_job_container(run_id)
     prefix, name = job_container.prefix, job_container.name
     if job_container.running and job_container.refusal is None:
         die(5, f"container {name} is still running -- a live engine already "
                f"holds this run dir's lock; `abort` or `stop` it first")
+    # Every launch leaves files in the run directory, and `start` itself counts
+    # an empty one as no run: a `start` has only made it, or was killed there.
+    # F.2 and F.3 refuse an established run, not that one, which has no prefix
+    # record yet and so looks like a run whose record is lost.
+    only_made = not any(rdir.iterdir())
+    if job_container.refusal and not only_made:
+        die(5, job_container.refusal)
+    # H.1/H.2: with an intact launch record, what this resume puts on the host
+    # comes from it, never from `host.json`, which the job can write.
+    record, _not_intact = read_launch_record(cdir, run_id)
+    if record is None and only_made:
+        _die_not_launched(run_id, _NOT_COMPLETE)
     if job_container.refusal:
         die(5, job_container.refusal)
     # Without the lock there was no config directory to take it in: one that is

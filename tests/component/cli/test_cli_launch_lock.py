@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 
@@ -204,6 +206,11 @@ def files(desk: Desk) -> dict[Path, bytes]:
             if path.is_file() and not path.name.endswith("lock")}
 
 
+def only_inspected(calls: list[str]) -> None:
+    """Docker may be asked about the run's container, and is told to do nothing."""
+    assert all(call.startswith("inspect ") for call in calls), calls
+
+
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
 @pytest.mark.parametrize("left", [False, True], ids=["new-id", "deleted-runs-config"])
 @pytest.mark.parametrize("prefix", ["ralphd", "acme"])
@@ -232,7 +239,7 @@ def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, prefix,
         seen.append(output_of(desk.spawn("resume", "my-run", "--iterations", "+3")))
         assert sorted(desk.cdir().iterdir()) == there and not list(desk.rdir().iterdir())
         assert files(desk) == held
-        assert desk.calls() == asked, "docker is asked nothing"
+        only_inspected(desk.calls()[len(asked):])
 
     around_the_first_lock(monkeypatch, before=resume)
     with desk.store.try_lock_process():
@@ -262,7 +269,8 @@ def test_a_start_killed_with_only_its_directories_made_leaves_no_run(desk, monke
 
     assert result.returncode == 2, result.stderr
     assert "is not complete" in result.stderr, result.stderr
-    assert files(desk) == {} and desk.calls() == []
+    assert files(desk) == {}
+    only_inspected(desk.calls())
 
 
 @pytest.mark.parametrize("record", ["lost", "damaged"])
@@ -282,7 +290,91 @@ def test_a_deleted_runs_unusable_prefix_record_does_not_make_a_run(desk, monkeyp
 
     assert result.returncode == 2, result.stderr
     assert "is not complete" in result.stderr, result.stderr
-    assert files(desk) == held and desk.calls() == before
+    assert files(desk) == held
+    only_inspected(desk.calls()[len(before):])
+
+
+def docker_answers(desk: Desk, prefix: str, answer: str) -> None:
+    """From now on docker finds a running container of another installation under every name, or
+    fails without saying whether there is one."""
+    reply = (json.dumps([{"Id": "f" * 64, "State": {"Running": True},
+                          "Config": {"Labels": {f"{prefix}.run": "my-run"}},
+                          "HostConfig": {"Binds": ["/elsewhere/runs/my-run:/run/ralphd"]}}])
+             if answer == "another-installations" else "")
+    (desk.dir / "docker").write_text(
+        f"#!/bin/sh\necho \"$*\" >> {shlex.quote(str(desk.dir / 'calls'))}\n"
+        f"echo {shlex.quote(reply)}\nexit {0 if reply else 1}\n")
+
+
+@pytest.mark.parametrize("answer", ["another-installations", "none"])
+@pytest.mark.parametrize("prefix", ["ralphd", "acme"])
+def test_what_docker_says_about_the_name_makes_no_run_of_a_half_made_start(desk, monkeypatch,
+                                                                           prefix, answer):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", prefix)
+    desk.rdir().mkdir(parents=True)
+    desk.cdir().mkdir(parents=True)
+    docker_answers(desk, prefix, answer)
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 2, result.stderr
+    assert "is not complete" in result.stderr, result.stderr
+    assert files(desk) == {} and desk.calls("inspect")
+    only_inspected(desk.calls())
+
+
+def record_reads_and_docker_calls(monkeypatch, desk) -> list[str]:
+    """What `resume` does about its launch record and docker, in order."""
+    seen = []
+    read, sh = cli_main.read_launch_record, cli_main.sh
+
+    def reading(*args, **kwargs):
+        seen.append("record")
+        return read(*args, **kwargs)
+
+    def running(argv, *args, **kwargs):
+        seen.append(argv[1])
+        return sh(argv, *args, **kwargs)
+
+    monkeypatch.setattr(cli_main, "read_launch_record", reading)
+    monkeypatch.setattr(cli_main, "sh", running)
+    return seen
+
+
+@pytest.mark.parametrize("emptied", [False, True], ids=["files", "emptied-by-the-job"])
+@pytest.mark.parametrize("found", ["running", "exited", "prefix-lost", "prefix-damaged",
+                                   "another-installations", "none"])
+def test_an_established_run_is_inspected_before_its_launch_record_is_read(
+        desk, monkeypatch, found, emptied):
+    """H.2's order: the running container, F.2 and F.3, and only then the launch record."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    assert desk.cli(*start_argv(desk, True)).returncode == 0
+    if emptied:
+        shutil.rmtree(desk.rdir())
+        desk.rdir().mkdir()
+    namespace = desk.cdir() / "namespace.json"
+    if found == "prefix-lost":
+        namespace.unlink()
+    elif found == "prefix-damaged":
+        namespace.write_text("{")
+    elif found in ("running", "exited"):
+        desk.mark(found)
+    else:
+        docker_answers(desk, "acme", found)
+    held = files(desk)
+    seen = record_reads_and_docker_calls(monkeypatch, desk)
+
+    result = desk.cli("resume", "my-run")
+
+    if found == "exited":
+        assert result.returncode == 0, result.stderr
+        assert seen[:2] == ["inspect", "record"], seen
+        return
+    assert result.returncode == 5, result.stderr
+    assert files(desk) == held
+    # an emptied directory is told from a half-made start by the record, after docker
+    asked = [] if found == "prefix-damaged" else ["inspect"]
+    assert seen == asked + (["record"] if emptied and found != "running" else []), seen
 
 
 @pytest.mark.parametrize("intact", [True, False], ids=["record", "no-record"])
@@ -303,6 +395,21 @@ def test_an_established_run_under_another_prefix_is_still_refused_with_5(desk, m
     result = desk.cli("resume", "my-run")
 
     assert result.returncode == 5 and refusal in result.stderr, result.stderr
+    assert files(desk) == held and desk.calls("run") == runs and not desk.calls("rm ")
+
+
+def test_a_running_container_is_refused_with_5_although_the_job_emptied_its_run_directory(desk):
+    """The run's own container shows that it was launched, whatever records are left."""
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    shutil.rmtree(desk.rdir())
+    desk.rdir().mkdir()
+    (desk.cdir() / "launch.json").unlink()
+    desk.mark("running")
+    held, runs = files(desk), desk.calls("run")
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 5 and "still running" in result.stderr, result.stderr
     assert files(desk) == held and desk.calls("run") == runs and not desk.calls("rm ")
 
 
