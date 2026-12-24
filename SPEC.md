@@ -5845,7 +5845,7 @@ pricing table — and deliberately excludes `api_token` and `extra`.
 
 `--workspace` decides what code the agent sees, and there are three shapes.
 
-| form | mount | recorded in `host.json` | container env |
+| form | mount | recorded in `launch.json` (§3.2), shown in `host.json` | container env |
 |---|---|---|---|
 | none | `/workspace` is the image's own directory: container-local, gone with the container | — | — |
 | `--workspace DIR` (one, unnamed) | `DIR` → `/workspace` | `workspace: <host path>` | — |
