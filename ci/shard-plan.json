@@ -244,6 +244,7 @@
     "tests/component/cli/test_cli_budget.py": 9.97,
     "tests/component/cli/test_cli_config.py": 16.18,
     "tests/component/cli/test_cli_container_owner.py": 3.4,
+    "tests/component/cli/test_cli_correlation_id.py": 0.8,
     "tests/component/cli/test_cli_creds.py": 1.39,
     "tests/component/cli/test_cli_creds_crud.py": 17.17,
     "tests/component/cli/test_cli_dead_end.py": 14.77,
@@ -597,6 +598,7 @@
     "tests/component/engine/test_refused_fault.py": 59.21,
     "tests/component/engine/test_remedy_chain.py": 0.86,
     "tests/component/engine/test_repoll_backoff.py": 3.97,
+    "tests/component/engine/test_request_headers.py": 4.0,
     "tests/component/engine/test_resolver_actions.py": 7.73,
     "tests/component/engine/test_resolver_hat.py": 4.27,
     "tests/component/engine/test_resolver_replacement_repoint.py": 8.47,
@@ -678,6 +680,7 @@
     "tests/component/hub/test_hub_approaches.py": 7.12,
     "tests/component/hub/test_hub_artifacts.py": 8.46,
     "tests/component/hub/test_hub_client_backoff.py": 1.67,
+    "tests/component/hub/test_hub_correlation_id.py": 0.8,
     "tests/component/hub/test_hub_cost_dialog.py": 14.77,
     "tests/component/hub/test_hub_csp.py": 7.34,
     "tests/component/hub/test_hub_current_iteration.py": 0.12,
@@ -856,8 +859,7 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/engine/test_request_headers.py": 4.0
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2635,7 +2637,7 @@
     {
      "id": "component-19",
      "class": "light",
-     "recorded_seconds": 236.6,
+     "recorded_seconds": 238.2,
      "modules": [
       "tests/component/docs/test_py_image_index.py",
       "tests/component/docs/test_stub_pi_harness.py",
@@ -2647,7 +2649,9 @@
       "tests/component/judges/test_petition_lifecycle_machine.py",
       "tests/component/spend/test_refunds_survive_resume.py",
       "tests/component/spend/test_spend_every_dispatch.py",
-      "tests/component/spend/test_spend_provider_counters.py"
+      "tests/component/spend/test_spend_provider_counters.py",
+      "tests/component/cli/test_cli_correlation_id.py",
+      "tests/component/hub/test_hub_correlation_id.py"
      ],
      "nodes": [
       "tests/component/hub/test_log_merge_bounded_reads.py::test_a_recognized_nonrendering_gap_preserves_collapse_state_through_every_surface",

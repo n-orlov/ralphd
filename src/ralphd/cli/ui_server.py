@@ -54,10 +54,12 @@ See docs/cli.md's "ralphctl ui" section for the exact endpoint shapes.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import http.client
 import json
 import mimetypes
+import os
 import socket
 import time
 import urllib.error
@@ -71,6 +73,8 @@ from .. import __version__, collapse_index, render_index
 from ..engine.config import MUTATING_METHODS, JobConfig
 from ..engine import spend_caps as spend_caps_mod
 from ..engine.state import (
+    CORRELATION_HEADER,
+    valid_correlation_id,
     names_another_run,
     unpause_refusal,
     docker_access_view,
@@ -500,6 +504,26 @@ def undefer_route_missing_message(engine_version: object) -> str:
             "resume it on a newer image to use it")
 
 
+CORRELATION_ENV = "RALPHD_CORRELATION_ID"
+# (the caller's header or None,) in a thread answering a hub request, set as
+# the request is read; None anywhere else, which is `ralphctl` itself.
+_CALLER_CORRELATION: contextvars.ContextVar[tuple[str | None] | None] = contextvars.ContextVar(
+    "ralphd_hub_caller_correlation", default=None)
+
+
+def _correlation_to_send() -> str | None:
+    """The correlation id (PRD v0.44 E) of a request to an engine: what the
+    hub's own caller sent, or for `ralphctl` the environment's value."""
+    held = _CALLER_CORRELATION.get()
+    return os.environ.get(CORRELATION_ENV) if held is None else held[0]
+
+
+def add_correlation_header(req: urllib.request.Request) -> None:
+    value = _correlation_to_send()
+    if value is not None:
+        req.add_header(CORRELATION_HEADER, value)
+
+
 def _proxy_json(reg: Path, run_id: str, method: str, path: str,
                  body: bytes | None = None, timeout: float = 5.0):
     """Forward a request to the run's live container API, expecting a JSON
@@ -511,6 +535,7 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
     if not api_url:
         return False, 0, None
     req = urllib.request.Request(api_url + path, method=method, data=body)
+    add_correlation_header(req)
     token_file = _control_creds_dir(reg, run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -563,6 +588,7 @@ def _get_request(reg: Path, run_id: str, path: str) -> urllib.request.Request | 
     if not api_url:
         return None
     req = urllib.request.Request(api_url + path, method="GET")
+    add_correlation_header(req)
     token_file = _control_creds_dir(reg, run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -2809,7 +2835,12 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     directories come from `main.remove_run_state`, the ONE removal sequence.
     A refusal answers 409 with the reason `deletion_refusal` worded and the
     recorded state, and touches NOTHING -- not even a `docker inspect`.
+    A caller's bad correlation id is refused the same way, with 400; a good
+    one goes on the teardown's requests to the engine.
     """
+    correlation = _correlation_to_send()
+    if correlation is not None and not valid_correlation_id(correlation):
+        return 400, {"error": f"invalid {CORRELATION_HEADER} header"}
     runs_dir = reg / "runs"
     run_dir = runs_dir / run_id
     # A run id arrives as one URL segment and is about to be handed to
@@ -2868,6 +2899,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # quiet by default -- no per-request spam
         pass
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        values = self.headers.get_all(CORRELATION_HEADER) if parsed else None
+        # repeats joined as the engine reads them
+        _CALLER_CORRELATION.set((", ".join(values) if values else None,))
+        return parsed
 
     # -- response helpers -------------------------------------------------
 

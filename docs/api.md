@@ -105,6 +105,11 @@ answers `400` (`{"title": "bad request", "status": 400, "detail": "invalid
   handler included. A read writes nothing: log correlated reads where you send
   them. Without the header, events are unchanged and there is no
   `api.request`.
+  [`ralphctl`](cli.md#correlation-id) sends it when `RALPHD_CORRELATION_ID`
+  is set. The hub's proxy passes on the header its own caller sent, and its
+  `DELETE /api/runs/<id>` does the same for the requests of its teardown;
+  neither adds one when the caller sent none. That delete answers a bad value
+  `400` before any teardown.
 - **`X-Ralphd-Principal`** — mutating routes (ignored on reads). 1 to 128
   characters of printable ASCII, no leading or trailing space. It names who
   sent the request and is recorded as `principal` on the request's

@@ -82,6 +82,7 @@ from ..engine.transitions import (
     reopen_refusal,
 )
 from ..engine.state import (
+    valid_correlation_id,
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
     status_spend as state_status_spend,
@@ -652,6 +653,21 @@ def _read_json(path: Path, default=None):
         return default
 
 
+def _engine_request(url: str, method: str | None = None) -> urllib.request.Request:
+    """A request to a run's engine, with the correlation id (PRD v0.44 E)
+    when there is one. Every request this module sends an engine starts here."""
+    req = urllib.request.Request(url, method=method)
+    ui_server.add_correlation_header(req)
+    return req
+
+
+def _check_correlation_env() -> None:
+    value = os.environ.get(ui_server.CORRELATION_ENV)
+    if value is not None and not valid_correlation_id(value):
+        die(2, f"invalid {ui_server.CORRELATION_ENV}: {value!r} (1 to 128 characters "
+               "from A-Z a-z 0-9 . _ : -)")
+
+
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
@@ -659,7 +675,7 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {run_id}")
-    req = urllib.request.Request(meta["apiUrl"] + path, method=method)
+    req = _engine_request(meta["apiUrl"] + path, method=method)
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -3727,7 +3743,7 @@ def _engine_is_live(run_id: str) -> bool:
     url = host_meta(run_id).get("apiUrl")
     if not url:
         return False
-    req = urllib.request.Request(url + "/status")
+    req = _engine_request(url + "/status")
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -3770,7 +3786,7 @@ def _terminal_event_ends_stream(run_id: str, ev: dict) -> bool:
 def _follow_events(args, run_id: str, fatal: bool = True):
     meta = host_meta(run_id)
     url = meta["apiUrl"] + "/events?since=0"
-    req = urllib.request.Request(url)
+    req = _engine_request(url)
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -6634,7 +6650,7 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         return False
-    req = urllib.request.Request(meta["apiUrl"] + "/status")
+    req = _engine_request(meta["apiUrl"] + "/status")
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -7121,7 +7137,7 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     meta = host_meta(args.run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {args.run_id}")
-    req = urllib.request.Request(meta["apiUrl"] + path)
+    req = _engine_request(meta["apiUrl"] + path)
     token_file = control_creds_dir(args.run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -12319,6 +12335,7 @@ def main() -> None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
     label_prefix()  # an invalid setting ends every command, before it does anything
+    _check_correlation_env()  # so does an invalid correlation id
     _start_callbacks_process(args)
     args.func(args)
 

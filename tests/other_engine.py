@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ralphd.engine.state import CORRELATION_HEADER
+
 ASKED = "r-asked"
 OTHER = "r-other"
 
@@ -46,15 +48,18 @@ def _answers(status_run_id: str | None) -> dict[str, tuple[str, str]]:
             {"tasks": [{"id": "900", "title": "ENGINE task", "status": "pending"}]})),
         "/logs": ("application/x-ndjson", _line("ENGINE line")),
         "/prd": ("text/plain", "# ENGINE prd\n"),
+        "/events": ("text/event-stream", ""),
         "/steering": ("application/json", json.dumps(
             [{"file": "002-engine.md", "consumed": False, "body": "ENGINE steering"}])),
     }
 
 
 @contextmanager
-def engine_on_recorded_port(rdir: Path, status_run_id: str | None = OTHER, *, status_fails: bool = False):
+def engine_on_recorded_port(rdir: Path, status_run_id: str | None = OTHER, *, status_fails: bool = False,
+                            heard: list | None = None):
     """Serve the stand-in and record its port in the run's `host.json`. `status_run_id` is the `runId` of its
-    `/status` (None: the answer has none); `status_fails` makes `/status` answer 500 while the reads are answered."""
+    `/status` (None: the answer has none); `status_fails` makes `/status` answer 500 while the reads are answered.
+    `heard` collects `(method, path, correlation id or None)` of each request; every POST is answered `{}`."""
     answers = _answers(status_run_id)
     asked: list[str] = []
 
@@ -62,6 +67,7 @@ def engine_on_recorded_port(rdir: Path, status_run_id: str | None = OTHER, *, st
         def do_GET(self):
             path = self.path.split("?")[0]
             asked.append(path)
+            self._hear(path)
             code = 500 if path == "/status" and status_fails else 200 if path in answers else 404
             kind, body = answers.get(path, ("text/plain", ""))
             data = body.encode() if code == 200 else b"{}"
@@ -70,6 +76,18 @@ def engine_on_recorded_port(rdir: Path, status_run_id: str | None = OTHER, *, st
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self._hear(self.path.split("?")[0])
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def _hear(self, path):
+            if heard is not None:
+                heard.append((self.command, path, self.headers.get(CORRELATION_HEADER)))
 
         def log_message(self, *_args):
             pass

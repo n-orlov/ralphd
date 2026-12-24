@@ -7572,6 +7572,13 @@ log, so whoever sends a correlated read logs it. Without the header no event
 gets a new key and no `api.request` is written; a reader takes an event
 without `correlationId` as uncorrelated.
 
+`ralphctl` sends the correlation id with every request to an engine, streams
+and probes included, when `RALPHD_CORRELATION_ID` is set; an invalid value,
+the empty one included, ends every command with exit `2` before it does
+anything. The hub sends only what its own caller sent: its proxy and the
+requests of its delete's teardown carry that header, and none when the caller
+had none. Its delete refuses a bad id with `400` before any teardown.
+
 ### 9.2 Endpoints
 
 | method | path | purpose |

@@ -52,6 +52,20 @@ Global exit codes: `0` success · `1` generic error · `2` usage error ·
 `3` run not found · `4` container/API unreachable · `5` operation invalid in
 current job state · `130` follow interrupted by Ctrl+C (see `logs -f` below).
 
+## Correlation id
+
+Set `RALPHD_CORRELATION_ID` to trace what a command does in a run's events.
+`ralphctl` then sends it as
+[`X-Ralphd-Correlation-Id`](api.md#request-headers) with every request to a
+run's engine, event and log streams and liveness probes included. The value is
+1 to 128 characters from `A-Z a-z 0-9 . _ : -`; any other value, the empty one
+included, ends every command with exit `2` before it does anything. It is not
+passed into the job.
+
+The hub ([`ralphctl ui`](#ralphctl-ui---port-n---bind-addr)) does not send its own environment's
+value. Its requests to an engine carry the header its own caller sent, and
+none when the caller sent none.
+
 ## Installations and the label prefix
 
 Two settings make an installation:
@@ -4910,6 +4924,14 @@ Before the hub uses a live answer to a read (`/status`, `/tasks`, `/logs`, `/prd
 run's engine) it serves the run directory, as when the API does not answer. An answer without a `runId`, a
 `/status` that fails while the read is answered, and an equal run id are used; so an engine of another installation
 that runs the **same run id** cannot be told apart. The run list only tests whether the port accepts a connection.
+
+**Correlation id.** Every request the hub makes to a run's engine for one of
+its callers, the `runId` comparison above and the teardown of a delete
+included, carries that caller's `X-Ralphd-Correlation-Id` header, and none
+when the caller sent none. The engine judges the value: a proxied request with
+a bad one is refused there as any request is
+([request headers](api.md#request-headers)). `DELETE /api/runs/<id>` refuses a
+bad one itself, with `400`, before any teardown.
 
 **The hub has no authentication of its own** (PRD requirement H, operator
 ruling 4 -- no hub-level auth token, no new secret) and it publishes seven
