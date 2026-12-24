@@ -391,6 +391,17 @@ docker run -d --name ralphd-<run-id> --init \
   without the record, and stderr gives the commands that remove both. `rm` and
   the hub's delete remove the record with the config directory. `resume`
   neither reads nor writes it.
+- **Host writes into the run directory** (`write_in_run_dir`,
+  `engine/state.py`). The job can write the run directory, so these writes
+  follow no symlink in it: `host.json` from `start` and from `resume`,
+  `auto-resume.json`, `startup-failure.json` and the `status.json` of `repair
+  --set-state`. The helper opens the run directory and no link below it, writes
+  an exclusively created file of an unpredictable name and renames it over the
+  target, so a planted link is replaced and the file it names is unchanged.
+  Reads of these files, and other host writes into the run directory, are not
+  covered. The move of legacy `.api-token`/`.control-token` files out of the
+  run directory reads only a regular file of at most 4 KiB of UTF-8 text,
+  never through a symlink; anything else under those names is deleted unread.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -11,6 +12,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import stat
 import threading
@@ -712,6 +714,47 @@ def atomic_write(path: Path, data: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(data)
     os.replace(tmp, path)
+
+
+def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = None) -> None:
+    """Replace `run_dir/name` with `data`, following no symlink below `run_dir` (H.4).
+
+    For a host write into a directory the job can write. `run_dir` itself is
+    ralphd's own and is opened as given. Every directory of `name` below it is
+    opened without following a link, `data` goes to a new file of an
+    unpredictable name created exclusively there, and that file is renamed over
+    the target: a link planted as the target is replaced, never followed. `mode`
+    sets the file's permissions exactly; without it the umask decides, as for
+    any new file."""
+    *parents, leaf = str(name).split("/")
+    if any(part in ("", ".", "..") for part in (*parents, leaf)):
+        raise ValueError(f"not a path below the run directory: {name!r}")
+    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parents:
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+            os.close(at)
+            at = below
+        tmp = f".{leaf}.{secrets.token_hex(16)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=at)
+        try:
+            with os.fdopen(fd, "w") as out:
+                if os.geteuid() == 0:
+                    # the engine's uid owns the run directory: a root launcher
+                    # must not leave it a file only root can read
+                    owner = os.fstat(at)
+                    with contextlib.suppress(OSError):
+                        os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
+                if mode is not None:
+                    os.fchmod(out.fileno(), mode)
+                out.write(data)
+            os.rename(tmp, leaf, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=at)
+            raise
+    finally:
+        os.close(at)
 
 
 def atomic_write_json(path: Path, obj: Any, *, any_depth: bool = False) -> None:

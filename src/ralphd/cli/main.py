@@ -172,6 +172,7 @@ from ..engine.state import (
     write_docker_reap,
     write_run_namespace,
     atomic_write_json,
+    write_in_run_dir,
     iteration_detail,
     iteration_detail_text,
     parse_utc,
@@ -408,19 +409,55 @@ def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
     already on the new layout (no legacy file present) is untouched; a run
     dir with neither file (no `--api-token`, or -- impossible after task
     004 -- no control token at all) is also untouched.
+
+    The job can write these names, so only a regular file of at most
+    `LEGACY_TOKEN_LIMIT` bytes is read, never through a symlink (H.1);
+    anything else is deleted unread.
     """
     dest = control_creds_dir(run_id)
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o700)
     for name in (".api-token", ".control-token"):
         legacy = rdir / name
-        if not legacy.exists():
+        if not os.path.lexists(legacy):
             continue
         new = dest / name
         if not new.exists():
-            new.write_text(legacy.read_text())
-            os.chmod(new, 0o600)
-        legacy.unlink()
+            token = _read_legacy_token(legacy)
+            if token is not None:
+                new.write_bytes(token)
+                os.chmod(new, 0o600)
+        if stat_mod.S_ISDIR(os.lstat(legacy).st_mode):
+            shutil.rmtree(legacy)
+        else:
+            legacy.unlink()
+
+
+LEGACY_TOKEN_LIMIT = 4096
+
+
+def _read_legacy_token(path: Path) -> bytes | None:
+    """The bytes of a regular file of at most `LEGACY_TOKEN_LIMIT` bytes of
+    text, opened without following a symlink or waiting on a pipe; None for
+    anything else, of which nothing is read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        found = os.fstat(fd)
+        if not stat_mod.S_ISREG(found.st_mode) or found.st_size > LEGACY_TOKEN_LIMIT:
+            return None
+        data = os.read(fd, LEGACY_TOKEN_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(data) > LEGACY_TOKEN_LIMIT:
+        return None
+    try:
+        data.decode()
+    except UnicodeDecodeError:
+        return None
+    return data
 
 
 # The container path every `docker run` in this module binds the run dir at
@@ -1444,7 +1481,8 @@ def _write_auto_resume_state(run_id: str, state: dict) -> None:
     path = _auto_resume_state_path(run_id)
     if not path.parent.is_dir():
         return
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    write_in_run_dir(path.parent, path.name,
+                     json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def _auto_resume_backoff_s(attempts: int) -> int:
@@ -3503,8 +3541,8 @@ def cmd_start(args):
                 print("ralphctl: warning: the image id was not added to the "
                       f"launch record: {exc}", file=sys.stderr)
             # not part of what the command prints
-            (rdir / "host.json").write_text(
-                json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+            write_in_run_dir(rdir, "host.json",
+                             json.dumps({**meta, "recordOffset": record_offset}, indent=2))
         except BaseException:
             # H.2: a start that fails, however it does, leaves no launch
             # record. First, so that nothing below can keep it.
@@ -4726,8 +4764,8 @@ def _resume_container(args, launches) -> str:
     elif ws_named:
         meta["workspaces"] = ws_named
     # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    write_in_run_dir(rdir, "host.json",
+                     json.dumps({**meta, "recordOffset": record_offset}, indent=2))
     _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
@@ -5483,9 +5521,7 @@ def _startup_status(run_id: str) -> dict:
                 "logTail": tail,
                 "recordedAt": utcnow(),
             }
-            tmp = rdir / (STARTUP_FAILURE_FILE + ".tmp")
-            tmp.write_text(json.dumps(recorded, indent=2))
-            tmp.replace(rdir / STARTUP_FAILURE_FILE)
+            write_in_run_dir(rdir, STARTUP_FAILURE_FILE, json.dumps(recorded, indent=2))
         status["startupFailure"] = recorded or {"exitCode": None,
                                                 "logTail": []}
     return status
@@ -9521,11 +9557,7 @@ def cmd_repair(args):
                       f"{old_state!r} -> {set_state!r} by `ralphctl repair "
                       f"--set-state`")
             doc["reason"] = reason
-        status_path.write_text(json.dumps(doc, indent=2))
-        try:
-            status_path.chmod(0o600)
-        except OSError:
-            pass
+        write_in_run_dir(rdir, status_path.name, json.dumps(doc, indent=2), mode=0o600)
         _append_run_event(rdir, "repair", action="set-state",
                           old=old_state, new=set_state, reason=reason)
         result = {"runId": run_id, "action": "set-state", "old": old_state,

@@ -258,7 +258,9 @@
     "tests/component/cli/test_cli_effort_map.py": 1.9,
     "tests/component/cli/test_cli_exited_container_dangling.py": 25.91,
     "tests/component/cli/test_cli_features.py": 34.55,
+    "tests/component/cli/test_cli_host_writes.py": 2.0,
     "tests/component/cli/test_cli_label_prefix.py": 3.7,
+    "tests/component/cli/test_cli_launch_record.py": 2.6,
     "tests/component/cli/test_cli_llm_profiles.py": 8.08,
     "tests/component/cli/test_cli_llm_test_pi_staging.py": 2.26,
     "tests/component/cli/test_cli_logs.py": 28.69,
@@ -299,6 +301,7 @@
     "tests/component/cli/test_cli_status_degraded.py": 2.26,
     "tests/component/cli/test_cli_status_finishing.py": 5.02,
     "tests/component/cli/test_cli_status_gate_rejection_ending.py": 5.42,
+    "tests/component/cli/test_cli_status_other_run.py": 0.6,
     "tests/component/cli/test_cli_status_rate_limit.py": 0.25,
     "tests/component/cli/test_cli_status_reflect.py": 2.98,
     "tests/component/cli/test_cli_steer_list.py": 9.03,
@@ -678,6 +681,7 @@
     "tests/component/hub/test_hub_iteration_dialog.py": 11.48,
     "tests/component/hub/test_hub_iteration_row_cache.py": 2.86,
     "tests/component/hub/test_hub_log_tail_cache.py": 2.39,
+    "tests/component/hub/test_hub_other_run.py": 1.2,
     "tests/component/hub/test_hub_parked_actions.py": 0.11,
     "tests/component/hub/test_hub_parked_panel.py": 0.07,
     "tests/component/hub/test_hub_path_prefix.py": 6.59,
@@ -842,10 +846,7 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/cli/test_cli_status_other_run.py": 0.6,
-    "tests/component/hub/test_hub_other_run.py": 1.2,
-    "tests/component/cli/test_cli_launch_record.py": 2.6
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2587,8 +2588,9 @@
     {
      "id": "component-18",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 237.1,
      "modules": [
+      "tests/component/cli/test_cli_host_writes.py",
       "tests/component/container/test_dockerfile_arch_guard.py",
       "tests/component/container/test_engine_uid_boundary.py",
       "tests/component/docs/test_host_like_dev_layout_supplemental_run.py",

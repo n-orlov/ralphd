@@ -3919,7 +3919,10 @@ continues the job instead of re-planning; `resume` just has to reproduce
   same client-side token keeps working against the new container. Read from
   `<control-creds-dir>` (task 003, requirement A, #201 -- host-only, never
   bind-mounted into any container; self-healed off `<run-dir>/.api-token`
-  on the first resume of a run a pre-task-003 build started).
+  on the first resume of a run a pre-task-003 build started). The job can
+  write that directory, so only a regular file of at most 4 KiB of text is
+  moved, never through a symlink; anything else under either token name is
+  deleted without being read.
 - **The recorded `.control-token` (task 004, #62 candidate 1, requirement
   A), unconditionally** -- unlike `.api-token`, this one exists on every
   run `start` created after task 004 landed, whether or not `--api-token`
