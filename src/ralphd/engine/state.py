@@ -2279,12 +2279,43 @@ def _launch_problem(cdir: Path, run_id: str, doc: Any) -> str | None:
     return None
 
 
-def _launch_size_problem(json_bytes: int, image_id: str | None) -> str | None:
-    """The one size rule, for a record of `json_bytes` bytes of JSON."""
-    # the shortest JSON the id can be stored as, so it never counts for less
-    shortest = json.dumps(image_id, ensure_ascii=False).encode("utf-8", "surrogatepass")
-    reserve = max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - len(shortest))
-    return _LAUNCH_TOO_LARGE if json_bytes + reserve > LAUNCH_MAX_BYTES else None
+def _json_member(text: str, start: int, key: str) -> tuple[int, int]:
+    """Where the value of member `key` stands in the JSON object that opens
+    at `text[start]`: the last one, which is the one `json.loads` keeps. The
+    text has been parsed, and the object has the key."""
+    skip, decode = json.decoder.WHITESPACE.match, json.JSONDecoder().raw_decode
+    span = (start, start)
+    while text[start] != "}":  # at the "{", then at each ","
+        name, colon = decode(text, skip(text, start + 1).end())
+        value = skip(text, skip(text, colon).end() + 1).end()
+        _, end = decode(text, value)
+        if name == key:
+            span = (value, end)
+        start = skip(text, end).end()
+    return span
+
+
+def _parse_launch_record(cdir: Path, run_id: str,
+                         data: bytes) -> tuple[dict | None, str | None]:
+    """The one check of a record, on the bytes a file holds or is about to
+    hold: `(record, None)`, or `(None, why it is not intact)`."""
+    if len(data) > LAUNCH_MAX_BYTES:  # a read stops there: do not parse it
+        return None, _LAUNCH_TOO_LARGE
+    try:
+        text = data.decode("utf-8")
+        doc = json.loads(text)
+        problem = _launch_problem(cdir, run_id, doc)
+        if problem:
+            return None, problem
+        # the id counts as it is stored: JSON has several spellings of a string
+        image, _ = _json_member(text, json.decoder.WHITESPACE.match(text).end(), "image")
+        start, end = _json_member(text, image, "imageId")
+    except (ValueError, RecursionError) as exc:
+        return None, f"it is not JSON: {exc}"
+    stored = len(text[start:end].encode("utf-8"))
+    if len(data) + max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - stored) > LAUNCH_MAX_BYTES:
+        return None, _LAUNCH_TOO_LARGE
+    return doc, None
 
 
 def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None]:
@@ -2310,28 +2341,18 @@ def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None
         return None, f"it cannot be read: {exc.strerror}"
     finally:
         os.close(fd)
-    if len(data) > LAUNCH_MAX_BYTES:  # cut off by the read: do not parse it
-        return None, _LAUNCH_TOO_LARGE
-    try:
-        doc = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        return None, f"it is not JSON: {exc}"
-    problem = (_launch_problem(cdir, run_id, doc)
-               or _launch_size_problem(len(data), doc["image"]["imageId"]))
-    return (None, problem) if problem else (doc, None)
+    return _parse_launch_record(cdir, run_id, data)
 
 
 def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
     """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
     that `read_launch_record` would not accept raises `LaunchRecordError` and
     leaves what is there."""
-    problem = (_launch_problem(cdir, run_id, record)
-               # ASCII: `atomic_write_json` escapes everything else
-               or _launch_size_problem(len(json.dumps(record, indent=2) + "\n"),
-                                       record["image"]["imageId"]))
+    text = json.dumps(record, indent=2) + "\n"
+    _, problem = _parse_launch_record(cdir, run_id, text.encode("utf-8"))
     if problem:
         raise LaunchRecordError(problem)
-    atomic_write_json(Path(cdir) / LAUNCH_FILE, record)
+    atomic_write(Path(cdir) / LAUNCH_FILE, text)
 
 
 # A run's config dir also records its label prefix with the id of its newest job

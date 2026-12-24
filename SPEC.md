@@ -374,14 +374,15 @@ docker run -d --name ralphd-<run-id> --init \
   volume's name to itself. One validator, `read_launch_record` and
   `write_launch_record` (`engine/state.py`), serves both directions. A record
   is **intact** when it is a regular file, opened without following a symlink,
-  of JSON at most 64 KiB (counted, on read and on write, with `imageId` at no
-  less than the length of `"sha256:<64 hex>"`, so a record with a `null` or a
-  short id has room for the full one), with `schema` 1, this run's `runId`,
+  of JSON at most 64 KiB (counted with `imageId`, as the file spells it, at
+  no less than the length of `"sha256:<64 hex>"`, so a record with a `null` or
+  a short id has room for the full one), with `schema` 1, this run's `runId`,
   every field above of its type, and a `mountSources` entry for every mount in
   `llm-wiring.json`. Anything else (missing, damaged, cut short, a symlink,
   another run's, incomplete) is not intact, and the reader says why. An unknown
-  field is ignored. The writer refuses a record that would not read back,
-  under the same size rule. `start` writes the record before `docker run`, with workspaces and wiring sources resolved, and again with the
+  field is ignored. The writer puts the bytes it is about to write
+  through the reader's check, and refuses a record that would not read back.
+  `start` writes the record before `docker run`, with workspaces and wiring sources resolved, and again with the
   image id docker observed once the container is up (if that write fails, it
   warns and the first record stands). A record the writer refuses ends `start`
   with exit `2` before `docker run`. A `start` drops the record a deleted run

@@ -265,6 +265,63 @@ def test_an_image_id_longer_than_a_full_one_counts_at_its_own_length(cdir, over)
     assert _read_direction(cdir, record) == reason
 
 
+def _escaped(text: str) -> str:
+    return '"' + "".join(f"\\u{ord(c):04x}" for c in text) + '"'
+
+
+# An image id as Python holds it, and as JSON may spell it: one string has several spellings.
+SPELLINGS = {
+    "explicit surrogate pair": ("\ud83d\ude00", '"\\ud83d\\ude00"'),
+    "one character, escaped as a pair": ("\U0001f600", '"\\ud83d\\ude00"'),
+    "lone surrogate": ("\ud83d", '"\\ud83d"'),
+    "escaped non-ASCII": ("\u00e9" * 5, '"' + "\\u00e9" * 5 + '"'),
+    "escaped to the full length and more": ("\u00e9" * 12, '"' + "\\u00e9" * 12 + '"'),
+    "quotes and control characters": ('"\n\x00', '"\\"\\n\\u0000"'),
+    "empty": ("", '""'),
+}
+
+
+@pytest.mark.parametrize("over", [0, 1])
+@pytest.mark.parametrize("image_id, spelling", SPELLINGS.values(), ids=SPELLINGS.keys())
+def test_both_directions_count_an_image_id_as_it_is_stored(cdir, image_id, spelling, over):
+    """The writer and the reader agree on the same bytes, whatever the id's spelling."""
+    counted = 65536 + over - max(0, len(spelling) - len(json.dumps(FULL_ID)))
+    record = _image_id_record(image_id, counted)
+    text = json.dumps(record, indent=2) + "\n"
+    assert spelling in text
+    reason = "it is larger than 64 KiB" if over else None
+
+    if over:
+        with pytest.raises(LaunchRecordError, match=reason):
+            write_launch_record(cdir, RUN, record)
+        assert not (cdir / LAUNCH_FILE).exists()
+        (cdir / LAUNCH_FILE).write_text(text)
+    else:
+        write_launch_record(cdir, RUN, record)
+        assert (cdir / LAUNCH_FILE).read_text() == text
+
+    assert read_launch_record(cdir, RUN) == (None if over else json.loads(text), reason)
+
+
+@pytest.mark.parametrize("over", [0, 1])
+@pytest.mark.parametrize("stored_id", [_escaped("sha256:abc"), _escaped("ab"), _escaped(FULL_ID)],
+                         ids=["short", "shorter than a full id", "full"])
+def test_an_escaped_image_id_among_other_members_is_counted_as_it_is_stored(cdir, stored_id, over):
+    """Another writer's file: `imageId` also a key elsewhere, a repeated member (the last one
+    counts), whitespace anywhere."""
+    image = json.dumps({k: v for k, v in RECORD["image"].items() if k != "imageId"})
+    rest = json.dumps({k: v for k, v in RECORD.items() if k != "image"})
+    text = (' {"imageId": "x", "image" : {"imageId": null}, "later": "PAD",\n "image" :\t'
+            '{ "imageId": null, "imag\\u0065Id" : ' + stored_id + " , "
+            + image[1:] + " , " + rest[1:] + "\n")
+    counted = len(text) - len("PAD") + max(0, len(json.dumps(FULL_ID)) - len(stored_id))
+    text = text.replace("PAD", "x" * (65536 + over - counted))
+    (cdir / LAUNCH_FILE).write_text(text)
+
+    assert read_launch_record(cdir, RUN) == (
+        (None, "it is larger than 64 KiB") if over else (json.loads(text), None))
+
+
 # ------------------------------------------------------------------ `ralphctl start`
 
 def _start(ctl, *argv: str, returncode: int = 0):
