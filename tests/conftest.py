@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from tests import docker_default as _docker_default
+from tests import held_port as _held_port
 from tests import event_wait as _event_wait  # (reads RALPHD_TEST_WAIT_SCALE at import, before the hermetic fixture drops it)
 from tests import mockmodel_clients as _mockmodel_clients  # noqa: F401  (reads RALPHD_REQUIRE_CODEX at import, before the hermetic fixture drops it)
 from tests import tier_layers as _tier_layers
@@ -303,6 +304,7 @@ def call_ralphctl_in_process(argv: list[str], *, env: dict | None,
     old_environ = dict(os.environ)
     old_docker = cli_main.DOCKER
     old_image_env = cli_main.IMAGE_ENV
+    old_free_port = cli_main.free_port
     old_cwd = Path.cwd() if cwd is not None else None
     try:
         if env is not None:
@@ -310,6 +312,9 @@ def call_ralphctl_in_process(argv: list[str], *, env: dict | None,
             os.environ.update(env)
         cli_main.DOCKER = os.environ.get("RALPHD_DOCKER", "docker")
         cli_main.IMAGE_ENV = os.environ.get("RALPHD_IMAGE") or None
+        if os.environ.get("STUB_DOCKER_LIVE_ENGINE"):
+            # A real engine binds the port that this call picks, and only later.
+            cli_main.free_port = _held_port.held_port
         sys.argv = ["ralphctl", *argv]
         if cwd is not None:
             os.chdir(cwd)
@@ -331,6 +336,7 @@ def call_ralphctl_in_process(argv: list[str], *, env: dict | None,
         os.environ.update(old_environ)
         cli_main.DOCKER = old_docker
         cli_main.IMAGE_ENV = old_image_env
+        cli_main.free_port = old_free_port
         if old_cwd is not None:
             os.chdir(old_cwd)
 

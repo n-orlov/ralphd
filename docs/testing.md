@@ -1182,6 +1182,12 @@ fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
 
+A `ralphctl` call that starts a real engine through the stub docker
+(`STUB_DOCKER_LIVE_ENGINE`) gets its API port from `held_port` in
+`tests/held_port.py`: one outside the range the kernel picks ports from, held by
+a file lock against the other test processes. No parallel test can take it
+between the call that picks it and the engine that binds it.
+
 ## mockagent: a scripted agent for tests
 
 `python -m ralphd.testing.mockagent` (package `src/ralphd/testing/mockagent/`) is an agent
