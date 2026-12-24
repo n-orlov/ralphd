@@ -195,6 +195,81 @@ def _petition_hold(tmp_path, **cfg):
                            expires=False))
 
 
+def _dead_end_park(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup._park_for_dead_end("unreachable", ["001", "002"])
+
+    return sup, drive, dict(
+        reason="dead_end", taskIds=["001", "002"],
+        question=_question(sup, "dead_end", "dead_end", expires=False))
+
+
+def _dead_end_escalation(reason: str):
+    def row(tmp_path, **cfg):
+        sup = _supervisor(tmp_path, **cfg)
+
+        def drive():
+            asyncio.run(sup._escalate_dead_end(
+                "stagnation", ["001"], reason))
+
+        return sup, drive, dict(
+            reason=f"dead_end_{reason}", taskIds=["001"], question=None)
+
+    return row
+
+
+def _park_on_findings(sup, plan_phase: str | None = None) -> dict:
+    """A real findings park with the default input timeout, and nothing sent
+    for it: the message under test is a later one."""
+    sup._park_for_input(
+        reason=(sup.PHASE_GATE_PARK_REASON if plan_phase
+                else "operator_input_needed"),
+        judge="review", trigger="cure_rounds_spent",
+        blocking=[dict(FINDING)], approach=1, plan_phase=plan_phase)
+    return sup.run.read_status()["inputQuestion"]
+
+
+def _reminder(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+    parked = _park_on_findings(sup)
+
+    def drive():
+        sup._send_input_reminder(parked)
+
+    return sup, drive, dict(
+        stage="reminder", reason="cure_rounds_spent",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _input_timeout(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+    _park_on_findings(sup)
+
+    def drive():
+        sup._carry_out_input_timeout()
+
+    return sup, drive, dict(
+        stage="timed_out", reason="cure_rounds_spent",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _phase_input_timeout(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+    _park_on_findings(sup, plan_phase="build")
+
+    def drive():
+        asyncio.run(sup._carry_out_phase_input_timeout())
+
+    return sup, drive, dict(
+        stage="timed_out", reason="cure_rounds_spent", planPhase="build",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
 ROWS = {
     "_park_for_commit_secret": _commit_secret,
     "_pause_and_escalate_operator_input_needed": _operator_input_needed,
@@ -206,15 +281,31 @@ ROWS = {
     "_park_for_verified_unchanged": _verified_unchanged,
     "_step_worker-petition_held": _petition_held,
     "_park_for_petition_hold": _petition_hold,
+    "_park_for_dead_end": _dead_end_park,
+    "_escalate_dead_end-budget": _dead_end_escalation("budget"),
+    "_escalate_dead_end-contract": _dead_end_escalation("contract"),
+    "_send_input_reminder": _reminder,
+    "_take_input_timeout_outcome": _input_timeout,
+    "_carry_out_phase_input_timeout": _phase_input_timeout,
 }
 
 
-def _assert_follows_what_it_reports(sup) -> None:
-    """The event comes after the park or `operator_escalation` it reports."""
+# what a row's message reports, where that is not a park
+REPORTS = {
+    "_escalate_dead_end-budget": ("dead_end.escalated",),
+    "_escalate_dead_end-contract": ("dead_end.escalated",),
+    "_take_input_timeout_outcome": ("input.timed_out",),
+    "_carry_out_phase_input_timeout": ("input.timed_out",),
+}
+
+
+def _assert_follows_what_it_reports(sup, row) -> None:
+    """The event comes after the park or `operator_escalation` it reports, or
+    after the escalated dead end or the timeout."""
     types = [e["type"] for e in _events(sup)]
     at = types.index(ESCALATION)
-    reports = [i for i, t in enumerate(types)
-               if t in ("input.parked", "operator_escalation")]
+    wanted = REPORTS.get(row, ("input.parked", "operator_escalation"))
+    reports = [i for i, t in enumerate(types) if t in wanted]
     assert reports and max(reports) < at, types
 
 
@@ -233,8 +324,81 @@ def test_each_message_writes_one_event_without_a_notifier(tmp_path, row):
         "taskIds": [], "hubPath": f"/#/run/{RUN_ID}", **expected}
     assert text and len(text) <= MAX_NOTIFY_CHARS
     assert "hub:" not in text
-    _assert_follows_what_it_reports(sup)
+    _assert_follows_what_it_reports(sup, row)
     assert _events(sup, "notification.failed") == []
+
+
+def test_a_resolver_escalation_gives_only_the_parks_event(tmp_path):
+    sup = _supervisor(tmp_path)
+
+    asyncio.run(sup._escalate_dead_end(
+        "stagnation", ["001"], "resolver", question="which way?"))
+
+    [event] = _events(sup, ESCALATION)
+    assert (event["reason"], event["stage"]) == ("dead_end", "raised")
+    assert "which way?" in event["text"]
+    _assert_follows_what_it_reports(sup, "_park_for_dead_end")
+
+
+@pytest.mark.parametrize("row", ["_take_input_timeout_outcome",
+                                 "_carry_out_phase_input_timeout"])
+def test_a_timeouts_event_holds_the_question_the_engine_has_cleared(
+        tmp_path, row):
+    sup, drive, _ = ROWS[row](tmp_path)
+    parked = sup.run.read_status()["inputQuestion"]
+
+    drive()
+
+    assert not sup.run.read_status().get("inputQuestion")
+    [event] = _events(sup, ESCALATION)
+    assert event["question"] == {
+        key: parked[key] for key in ("kind", "trigger", "expiresAt")}
+
+
+def _timeout_at_park(sup):
+    sup._input_timeout_at_park(
+        "review", 1, "cure_rounds_spent", blocking=[dict(FINDING)],
+        signature=None)
+
+
+def _phase_timeout_at_park(sup):
+    asyncio.run(sup._park_phase_gate(
+        "build", "review", 1, ladder.Decision("park", "cure_rounds_spent"),
+        [dict(FINDING)]))
+
+
+@pytest.mark.parametrize("drive", [_timeout_at_park, _phase_timeout_at_park])
+def test_without_the_operator_pause_a_timeout_writes_no_event(
+        tmp_path, monkeypatch, drive):
+    posted: list[str] = []
+    monkeypatch.setattr(hat_tools, "_http_post_text",
+                        lambda url, text, timeout_s: (
+                            posted.append(text) or (200, None)))
+    sup = _supervisor(tmp_path, operator_input_needed_pause=False,
+                      notifier_url=NOTIFIER_URL)
+
+    drive(sup)
+
+    assert len(_events(sup, "input.timed_out")) == 1
+    assert _events(sup, ESCALATION) == []
+    assert posted == []
+
+
+def test_a_version_drift_message_writes_no_event(tmp_path, monkeypatch):
+    posted: list[str] = []
+    monkeypatch.setattr(hat_tools, "_http_post_text",
+                        lambda url, text, timeout_s: (
+                            posted.append(text) or (200, None)))
+    package = tmp_path / "ws" / "src" / "ralphd"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text('__version__ = "0.0.1-drifted"\n')
+
+    sup = _supervisor(tmp_path, workspace=tmp_path / "ws",
+                      notifier_url=NOTIFIER_URL)
+
+    assert len(_events(sup, "workspace_version_mismatch")) == 1
+    assert len(posted) == 1 and "0.0.1-drifted" in posted[0]
+    assert _events(sup, ESCALATION) == []
 
 
 # -- the two fake notifiers ---------------------------------------------------
@@ -261,6 +425,7 @@ def _with_notifier(tmp_path, monkeypatch, row, status, **cfg):
 @pytest.mark.parametrize("row, failures, undelivered", [
     ("_pause_and_escalate_operator_input_needed", 3, 1),
     ("_park_phase_gate", 1, 0),
+    ("_send_input_reminder", 1, 0),
 ])
 def test_a_refusing_notifier_leaves_one_event_and_todays_failures(
         tmp_path, monkeypatch, row, failures, undelivered):
@@ -308,6 +473,26 @@ def test_a_working_notifier_is_sent_todays_phase_gate_text(
     [event] = _events(sup, ESCALATION)
     [escalation] = _events(sup, "operator_escalation")
     assert posted == [escalation["escalation"]]
+    assert event["text"] == posted[0]
+    assert len(_events(sup, "notification.sent")) == 1
+
+
+def test_a_working_notifier_is_sent_todays_reminder(tmp_path, monkeypatch):
+    sup, posted = _with_notifier(
+        tmp_path, monkeypatch, "_send_input_reminder", 200)
+
+    [event] = _events(sup, ESCALATION)
+    question = event["question"]
+    outcome = sup._timeout_outcome_sentence(
+        sup.run.read_status()["inputQuestion"])
+    assert posted == ["\n".join([
+        f"run {RUN_ID} is still parked in awaiting_input and the input "
+        f"timeout fires at {question['expiresAt']}",
+        "judge: review",
+        "trigger: cure_rounds_spent",
+        f"if unanswered: {outcome}",
+        f"answer: ralphctl answer {RUN_ID}",
+    ])]
     assert event["text"] == posted[0]
     assert len(_events(sup, "notification.sent")) == 1
 

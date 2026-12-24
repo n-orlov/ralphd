@@ -20088,14 +20088,19 @@ class LoopSupervisor:
             # Only a run that really parked (and so announced the park)
             # announces the timeout: `operator_input_needed_pause: false`
             # never leaves `running` and sends nothing.
-            self._notify_input_event("\n".join([
-                f"run {self.cfg.run_id}: the input timeout fired on an "
-                "unanswered park",
-                f"judge: {judge}",
-                f"trigger: {question.get('trigger')}",
-                f"expiresAt: {question.get('expiresAt')}",
-                f"outcome taken: {self._timeout_outcome_sentence(question)}",
-            ]))
+            self._escalation_message(
+                "\n".join([
+                    f"run {self.cfg.run_id}: the input timeout fired on an "
+                    "unanswered park",
+                    f"judge: {judge}",
+                    f"trigger: {question.get('trigger')}",
+                    f"expiresAt: {question.get('expiresAt')}",
+                    "outcome taken: "
+                    f"{self._timeout_outcome_sentence(question)}",
+                ]),
+                stage="timed_out", reason=question.get("trigger"),
+                question=question, plan_phase=question.get("planPhase"),
+                send=self._notify_input_event)
         if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
             return self._rejection_cure_outcome(
                 judge, approach, last_round=(
@@ -20423,14 +20428,18 @@ class LoopSupervisor:
                       expiresAt=question.get("expiresAt"),
                       timeoutMin=self.cfg.input_timeout_min,
                       planPhase=question.get("planPhase"))
-        self._notify_input_event("\n".join([
-            f"run {self.cfg.run_id}: the input timeout fired on an "
-            "unanswered park",
-            f"plan phase: {question.get('planPhase')}",
-            f"judge: {judge}",
-            f"trigger: {question.get('trigger')}",
-            f"outcome taken: {outcome}",
-        ]))
+        self._escalation_message(
+            "\n".join([
+                f"run {self.cfg.run_id}: the input timeout fired on an "
+                "unanswered park",
+                f"plan phase: {question.get('planPhase')}",
+                f"judge: {judge}",
+                f"trigger: {question.get('trigger')}",
+                f"outcome taken: {outcome}",
+            ]),
+            stage="timed_out", reason=question.get("trigger"),
+            question=question, plan_phase=question.get("planPhase"),
+            send=self._notify_input_event)
         taken = await self._take_phase_input_outcome(
             str(question.get("planPhase")), judge, outcome)
         if taken[:2] == ("advance", "paused"):
@@ -21351,7 +21360,11 @@ class LoopSupervisor:
             f"if unanswered: {self._timeout_outcome_sentence(question)}",
             f"answer: ralphctl answer {self.cfg.run_id}",
         ]
-        self._notify_input_event("\n".join(lines))
+        self._escalation_message(
+            "\n".join(lines), stage="reminder",
+            reason=question.get("trigger"), question=question,
+            plan_phase=question.get("planPhase"),
+            send=self._notify_input_event)
 
     def _operator_escalation_digest_text(
         self, reason: str, approach: int, findings_list: list[dict] | None,
@@ -23094,10 +23107,15 @@ class LoopSupervisor:
         if reason == "resolver":
             self._park_for_dead_end(kind, task_ids, asked=question)
             return
-        self._notify_input_event(
+        self._escalation_message(
             f"run {self.cfg.run_id}: dead end ({kind}) escalated to the "
             f"operator, reason: {reason}. Tasks involved: "
-            f"{', '.join(task_ids) or 'none'}")
+            f"{', '.join(task_ids) or 'none'}",
+            stage="raised",
+            reason=("dead_end_budget" if reason == "budget"
+                    else "dead_end_contract"),
+            task_ids=task_ids,
+            send=self._notify_input_event)
 
     async def _dispatch_dead_end_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
@@ -23471,9 +23489,10 @@ class LoopSupervisor:
             f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
             f"`ralphctl answer {self.cfg.run_id}` releases it after the "
             "plan is repaired"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason="dead_end", question=question,
+            task_ids=task_ids, send=self._notify_input_event)
 
     def _graph_fault_resolved(self) -> bool:
         """True when the plan as it stands holds a selectable task: what a

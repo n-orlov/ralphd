@@ -466,7 +466,8 @@ def test_contrast_park_reminder_is_also_single_best_effort(
     sup._send_input_reminder({"expiresAt": "2027-01-15T08:00:00Z",
                               "judge": "review", "trigger": "incurable"})
     assert len(posts) == 1
-    assert _notification_events(sup) == ["notification.failed"]
+    assert _notification_events(sup) == ["notification.escalation",
+                                         "notification.failed"]
 
 
 RETIRED_OVERCLAIMS = {

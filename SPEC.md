@@ -3827,7 +3827,7 @@ fields, beside `id` (which identifies the escalation), `ts` and `type`:
 | Field | Value |
 |---|---|
 | `runId` | the run |
-| `stage` | `raised` |
+| `stage` | `raised`, `reminder` or `timed_out` |
 | `reason` | by the table below |
 | `approach` | the current approach |
 | `planPhase` | the plan phase the message is about, or null |
@@ -3847,6 +3847,18 @@ fields, beside `id` (which identifies the escalation), `ts` and `type`:
 | `_park_for_verified_unchanged` | `verified_unchanged` | none |
 | `_step_worker`, the petition hold's notice | `petition_held` | the held tasks |
 | `_park_for_petition_hold` | `petition_hold` | the held tasks |
+| `_park_for_dead_end` | `dead_end` | the tasks involved |
+| `_escalate_dead_end`, reasons `budget` and `contract` | `dead_end_budget`, `dead_end_contract` | the tasks involved |
+| `_send_input_reminder` | the question's trigger | none |
+| `_take_input_timeout_outcome`, when it notifies | the question's trigger | none |
+| `_carry_out_phase_input_timeout` | the question's trigger | none |
+
+`stage` is `reminder` for `_send_input_reminder`, `timed_out` for the two
+timeout rows and `raised` for every other one. An escalated dead end with the
+reason `resolver` parks, and the park's event is the only one. A timeout's event
+holds the question that timed out, which the engine has cleared by then; with
+`operator_input_needed_pause: false` the timeout sends nothing and writes no
+event.
 
 The persisted line is scrubbed like every event line, and the event never
 carries the notifier's address or a hub origin. It is not a send: the run
