@@ -400,8 +400,9 @@ docker run -d --name ralphd-<run-id> --init \
   target, so a planted link is replaced and the file it names is unchanged.
   Reads of these files, and other host writes into the run directory, are not
   covered. The move of legacy `.api-token`/`.control-token` files out of the
-  run directory reads only a regular file of at most 4 KiB of UTF-8 text,
-  never through a symlink; anything else under those names is deleted unread.
+  run directory reads only a regular file of at most 4 KiB, never through a
+  symlink; anything else under those names is deleted unread. A file that was
+  read and is not UTF-8 text is deleted and not moved.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

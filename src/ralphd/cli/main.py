@@ -412,7 +412,8 @@ def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
 
     The job can write these names, so only a regular file of at most
     `LEGACY_TOKEN_LIMIT` bytes is read, never through a symlink (H.1);
-    anything else is deleted unread.
+    anything else is deleted unread. A file that is read and is not UTF-8
+    text is deleted too, and not moved.
     """
     dest = control_creds_dir(run_id)
     dest.mkdir(parents=True, exist_ok=True)
@@ -437,9 +438,11 @@ LEGACY_TOKEN_LIMIT = 4096
 
 
 def _read_legacy_token(path: Path) -> bytes | None:
-    """The bytes of a regular file of at most `LEGACY_TOKEN_LIMIT` bytes of
-    text, opened without following a symlink or waiting on a pipe; None for
-    anything else, of which nothing is read."""
+    """The bytes of a regular file of at most `LEGACY_TOKEN_LIMIT` bytes,
+    opened without following a symlink or waiting on a pipe. None for
+    anything else, of which nothing is read, and for a file that was read
+    and is not UTF-8 text. No more is read than the size that was checked,
+    so a file that grows meanwhile stays within the limit."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -448,11 +451,9 @@ def _read_legacy_token(path: Path) -> bytes | None:
         found = os.fstat(fd)
         if not stat_mod.S_ISREG(found.st_mode) or found.st_size > LEGACY_TOKEN_LIMIT:
             return None
-        data = os.read(fd, LEGACY_TOKEN_LIMIT + 1)
+        data = os.read(fd, found.st_size)
     finally:
         os.close(fd)
-    if len(data) > LEGACY_TOKEN_LIMIT:
-        return None
     try:
         data.decode()
     except UnicodeDecodeError:

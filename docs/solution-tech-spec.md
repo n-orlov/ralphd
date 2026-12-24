@@ -2020,8 +2020,9 @@ acknowledgment, not proof that the operator read the notification.
 recorded image, network, workspace mounts, LLM wiring and extra environment. It
 re-binds the protected task-record and run-secrets mounts, moves any legacy
 in-run-dir `.api-token`/`.control-token` into the host-only control directory
-(only a regular file of at most 4 KiB, never through a symlink; anything else is
-deleted unread),
+(it reads only a regular file of at most 4 KiB, never through a symlink, and
+deletes anything else unread; a file that was read and is not UTF-8 text is
+deleted and not moved),
 and accepts `+N|N` top-ups for iterations, approaches, job timeout and iteration
 timeout ([`cmd_resume`](../src/ralphd/cli/main.py)). Docker access is replayed
 too (#297, 0.32.2): `start` records it on or off in the config dir's

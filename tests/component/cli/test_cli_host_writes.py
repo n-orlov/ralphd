@@ -219,6 +219,19 @@ def _move_tokens(tmp_path: Path, monkeypatch, rdir: Path) -> Path:
     return tmp_path / "registry" / "control" / RUN
 
 
+def _record_reads(monkeypatch) -> list[int]:
+    """The inode of every file `os.read` is called on from here on."""
+    inodes = []
+    real_read = os.read
+
+    def recording_read(fd, count):
+        inodes.append(os.fstat(fd).st_ino)
+        return real_read(fd, count)
+
+    monkeypatch.setattr(os, "read", recording_read)
+    return inodes
+
+
 @pytest.mark.parametrize("target_exists", [True, False])
 def test_a_symlinked_control_token_is_deleted_and_not_read(
         rdir, tmp_path, monkeypatch, target_exists):
@@ -226,6 +239,7 @@ def test_a_symlinked_control_token_is_deleted_and_not_read(
     if target_exists:
         outside.write_text("not-the-jobs-to-copy")
     (rdir / ".control-token").symlink_to(outside)
+    reads = _record_reads(monkeypatch)
 
     ccdir = _move_tokens(tmp_path, monkeypatch, rdir)
 
@@ -233,6 +247,7 @@ def test_a_symlinked_control_token_is_deleted_and_not_read(
     assert os.listdir(ccdir) == []
     assert outside.exists() == target_exists
     if target_exists:
+        assert outside.stat().st_ino not in reads
         assert outside.read_text() == "not-the-jobs-to-copy"
 
 
@@ -245,22 +260,54 @@ def _directory(path: Path) -> None:
     (path / "inside").write_text("x")
 
 
-def _binary(path: Path) -> None:
-    path.write_bytes(b"\xff\xfe")
-
-
-@pytest.mark.parametrize("plant", [_oversized, _directory, os.mkfifo, _binary],
-                         ids=["over 4 KiB", "a directory", "a pipe", "not text"])
-def test_anything_but_a_small_regular_file_of_text_is_deleted_and_not_moved(
+@pytest.mark.parametrize("plant", [_oversized, _directory, os.mkfifo],
+                         ids=["over 4 KiB", "a directory", "a pipe"])
+def test_anything_but_a_small_regular_file_is_deleted_unread(
         rdir, tmp_path, monkeypatch, plant):
     plant(rdir / ".control-token")
     (rdir / ".api-token").write_text("api-tok")
+    planted, token = ((rdir / name).stat().st_ino for name in (".control-token", ".api-token"))
+    reads = _record_reads(monkeypatch)
+
+    ccdir = _move_tokens(tmp_path, monkeypatch, rdir)
+
+    assert token in reads
+    assert planted not in reads
+    assert os.listdir(rdir) == []
+    assert os.listdir(ccdir) == [".api-token"]
+    assert (ccdir / ".api-token").read_text() == "api-tok"
+
+
+def test_a_small_regular_file_that_is_not_text_is_deleted_and_not_moved(
+        rdir, tmp_path, monkeypatch):
+    (rdir / ".control-token").write_bytes(b"\xff\xfe")
 
     ccdir = _move_tokens(tmp_path, monkeypatch, rdir)
 
     assert os.listdir(rdir) == []
-    assert os.listdir(ccdir) == [".api-token"]
-    assert (ccdir / ".api-token").read_text() == "api-tok"
+    assert os.listdir(ccdir) == []
+
+
+def test_a_token_that_grows_after_its_size_was_checked_is_read_no_further(
+        rdir, tmp_path, monkeypatch):
+    token = rdir / ".control-token"
+    token.write_text("tok")
+    inode = token.stat().st_ino
+    real_fstat = os.fstat
+
+    def fstat_then_grow(fd):
+        found = real_fstat(fd)
+        if found.st_ino == inode:
+            with token.open("a") as out:
+                out.write("x" * cli.LEGACY_TOKEN_LIMIT)
+        return found
+
+    monkeypatch.setattr(os, "fstat", fstat_then_grow)
+
+    ccdir = _move_tokens(tmp_path, monkeypatch, rdir)
+
+    assert (ccdir / ".control-token").read_text() == "tok"
+    assert os.listdir(rdir) == []
 
 
 def test_a_token_of_exactly_4_kib_is_moved(rdir, tmp_path, monkeypatch):
