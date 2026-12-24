@@ -844,7 +844,8 @@
     "tests/component/spend/test_usage_accounting.py": 0.11,
     "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
     "tests/component/cli/test_cli_status_other_run.py": 0.6,
-    "tests/component/hub/test_hub_other_run.py": 1.2
+    "tests/component/hub/test_hub_other_run.py": 1.2,
+    "tests/component/cli/test_cli_launch_record.py": 2.6
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2231,9 +2232,10 @@
     {
      "id": "component-04",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 237.8,
      "modules": [
       "tests/component/cli/test_cli_dead_end.py",
+      "tests/component/cli/test_cli_launch_record.py",
       "tests/component/cli/test_cli_logs_dead_run.py",
       "tests/component/cli/test_cli_status_degraded.py",
       "tests/component/cli/test_no_transcript_message.py",

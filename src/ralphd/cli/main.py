@@ -158,6 +158,13 @@ from ..engine.state import (
     DOCKER_REAP_FILE,
     DOCKER_REAP_VALUES,
     NAMESPACE_FILE,
+    LAUNCH_FILE,
+    LaunchRecordError,
+    LAUNCH_SCHEMA,
+    WORKSPACE_NAME_RE,
+    mount_host_source,
+    mount_source_is_path,
+    write_launch_record,
     RunNamespace,
     docker_reap_unreadable,
     read_docker_reap,
@@ -1631,9 +1638,6 @@ def _copy_skills(sdir: str, cdir: Path) -> None:
            f"of skills (not every immediate child has a SKILL.md)")
 
 
-_WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-
-
 def _parse_workspace_specs(specs: list[str]) -> list[tuple[str | None, Path]]:
     """Parse repeatable `--workspace DIR[:NAME]` values into (name-or-None,
     resolved host path) pairs, validating each dir exists. A bare `DIR` (no
@@ -1646,7 +1650,7 @@ def _parse_workspace_specs(specs: list[str]) -> list[tuple[str | None, Path]]:
         raw, name = spec, None
         if ":" in spec:
             head, _, tail = spec.rpartition(":")
-            if head and _WORKSPACE_NAME_RE.match(tail):
+            if head and WORKSPACE_NAME_RE.match(tail):
                 raw, name = head, tail
         ws = Path(raw).expanduser().resolve()
         if not ws.is_dir():
@@ -3032,6 +3036,10 @@ def cmd_start(args):
     # reach a file to fail ON), which is exactly the empty-stdout/stderr,
     # exit-1 shape `test_control_plane_auth_docker.py`'s script_c hit.
     _ensure_run_dir_agent_owned(cdir)
+    # H.2: a deleted run of this id may have left its launch record; a start
+    # that fails below must not leave it as this run's.
+    with contextlib.suppress(OSError):
+        (cdir / LAUNCH_FILE).unlink()
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
     (cdir / "prd.md").write_text(prd)
@@ -3416,6 +3424,18 @@ def cmd_start(args):
     # reads as a lost prefix.
     write_run_namespace(cdir, prefix, None)
     write_docker_reap(cdir, docker_reap, "start")
+    # H.2: what this launch puts on the host, resolved now, before the job can
+    # run: a resume takes it from here.
+    launch = _launch_record(
+        run_id, workspace=ws, workspaces=ws_named,
+        image={**resolved_image, "imageId": None}, network=args.network,
+        mount_sources=_resolved_mount_sources(_read_llm_wiring(cdir)["mounts"]))
+    try:
+        write_launch_record(cdir, run_id, launch)
+    except (LaunchRecordError, OSError) as exc:
+        for created in (rdir, cdir, ccdir):
+            shutil.rmtree(created, ignore_errors=True)
+        die(2, f"the launch record cannot be written: {exc}")
     if token:
         env_args += ["-e", f"RALPHD_API_TOKEN={token}"]
     env_args += ["-e", f"RALPHD_CONTROL_TOKEN={control_token}"]
@@ -3465,6 +3485,13 @@ def cmd_start(args):
         meta["workspace"] = str(ws)
     elif ws_named:
         meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
+    launch["image"]["imageId"] = meta.get("imageId")
+    try:
+        write_launch_record(cdir, run_id, launch)
+    except (LaunchRecordError, OSError) as exc:
+        # the container is up: the record written before it stands
+        print(f"ralphctl: warning: the image id was not added to the launch "
+              f"record: {exc}", file=sys.stderr)
     # not part of what the command prints
     (rdir / "host.json").write_text(
         json.dumps({**meta, "recordOffset": record_offset}, indent=2))
@@ -3481,6 +3508,26 @@ def cmd_start(args):
         # fallback below instead of a hard failure.
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
+    """Each LLM wiring mount's host source to the path it resolves to now; a
+    volume's name stays as it is."""
+    sources = filter(None, map(mount_host_source, mounts))
+    return {source: os.path.realpath(source) if mount_source_is_path(source)
+            else source for source in sources}
+
+
+def _launch_record(run_id: str, *, workspace, workspaces: dict, image: dict,
+                   network: str | None, mount_sources: dict[str, str]) -> dict:
+    """The document `write_launch_record` takes (H.2): paths already resolved,
+    `image` a `resolve_job_image`-shaped record with the observed `imageId`."""
+    return {"schema": LAUNCH_SCHEMA, "runId": run_id,
+            "workspace": str(workspace) if workspace else None,
+            "workspaces": {name: str(path) for name, path in workspaces.items()},
+            "image": {key: image.get(key) for key in IMAGE_RECORD_KEYS},
+            "network": network or None,
+            "mountSources": mount_sources}
 
 
 def _final_verdict(status) -> str | None:

@@ -362,6 +362,29 @@ docker run -d --name ralphd-<run-id> --init \
   (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
   (a `docker_reap` record and no `namespace.json`) and `invalid`. A `start`
   that reuses an id replaces both files.
+- **The launch record.** `<config-dir>/launch.json` holds what a launch put on
+  the host: `{schema: 1, runId, workspace, workspaces, image, network,
+  mountSources}`. `workspace` is an absolute path or `null`, `workspaces` an
+  object of names (`--workspace`'s rule) to absolute paths, and at most one of
+  the two is set. `image` holds `image` (never `null`), `imageId`,
+  `imageSource`, `imageHash`, `imageBase` and `imageDockerfile` (string or
+  `null`). `network` is a name, or `null` for the default. `mountSources` maps
+  the host source of each mount of the LLM wiring to its resolved path, and a
+  volume's name to itself. One validator, `read_launch_record` and
+  `write_launch_record` (`engine/state.py`), serves both directions. A record
+  is **intact** when it is a regular file, opened without following a symlink,
+  of JSON at most 64 KiB, with `schema` 1, this run's `runId`, every field
+  above of its type, and a `mountSources` entry for every mount in
+  `llm-wiring.json`. Anything else (missing, damaged, cut short, a symlink,
+  another run's, incomplete) is not intact, and the reader says why. An unknown
+  field is ignored. The writer refuses a record that would not read back,
+  counting the image id at its full length. `start` writes the record before
+  `docker run`, with workspaces and wiring sources resolved, and again with the
+  image id docker observed once the container is up (if that write fails, it
+  warns and the first record stands). A record the writer refuses ends `start`
+  with exit `2` before `docker run`. A `start` drops the record an earlier run
+  of the id left, a failed `start` leaves none, and `rm` and the hub's delete
+  remove it with the config directory. `resume` neither reads nor writes it.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

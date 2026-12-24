@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import errno
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -2122,6 +2124,163 @@ def docker_access_unreadable(cdir: Path) -> bool:
     would be the silent drop #297 exists to stop."""
     path = Path(cdir) / DOCKER_ACCESS_FILE
     return (path.exists() or path.is_symlink()) and read_docker_access(cdir) is None
+
+
+# The launch record (PRD v0.44 H.2): what `ralphctl start` put on the host for a
+# run, so that a relaunch takes it from the config dir and never from a file the
+# job can write. One validator, used on read and on write.
+LAUNCH_FILE = "launch.json"
+LAUNCH_SCHEMA = 1
+LAUNCH_MAX_BYTES = 64 * 1024
+# `--workspace DIR[:NAME]`'s rule for NAME, shared with the CLI's parser.
+WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# The image id is null until the container is up: the size limit counts it at its
+# full length (`"sha256:<64 hex>"` as JSON) from the first write on.
+_LAUNCH_IMAGE_ID_JSON_BYTES = len('"sha256:' + "0" * 64 + '"')
+
+
+class LaunchRecordError(ValueError):
+    """`write_launch_record` refused a record it could not read back."""
+
+
+def mount_host_source(spec: str) -> str | None:
+    """The host source of a `source:target[:options]` mount spec: a path or a
+    volume's name. None for a spec that names no source."""
+    source, colon, _ = spec.partition(":")
+    return source if colon and source else None
+
+
+def mount_source_is_path(source: str) -> bool:
+    """Whether a mount's host source is a path, relative ones included, and
+    not a volume's name."""
+    return "/" in source or source.startswith(".")
+
+
+def _wiring_mount_sources(cdir: Path) -> list[str]:
+    """The host source of every mount the run's LLM wiring holds, read from
+    `llm-wiring.json` as `resume` reads it (absent or not JSON: no mounts)."""
+    try:
+        doc = json.loads((Path(cdir) / "llm-wiring.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LaunchRecordError(f"the LLM wiring cannot be read: {exc}") from exc
+    mounts = (doc.get("mounts") or []) if isinstance(doc, dict) else None
+    if not isinstance(mounts, list) or not all(isinstance(m, str) for m in mounts):
+        raise LaunchRecordError("the LLM wiring's mounts cannot be read")
+    return [source for m in mounts if (source := mount_host_source(m)) is not None]
+
+
+def _is_absolute(value: Any) -> bool:
+    return isinstance(value, str) and os.path.isabs(value)
+
+
+def _launch_field_problem(doc: Any, run_id: str) -> str | None:
+    if not isinstance(doc, dict):
+        return "it is not a JSON object"
+    if type(doc.get("schema")) is not int or doc["schema"] != LAUNCH_SCHEMA:
+        return f"its schema is not {LAUNCH_SCHEMA}"
+    if doc.get("runId") != run_id:
+        other = doc.get("runId")
+        return (f"it is the record of another run ({other!r})"
+                if isinstance(other, str) else "its runId is missing or not a string")
+    for key in ("workspace", "workspaces", "image", "network", "mountSources"):
+        if key not in doc:
+            return f"it has no {key}"
+    workspace, workspaces = doc["workspace"], doc["workspaces"]
+    if workspace is not None and not _is_absolute(workspace):
+        return "its workspace is neither null nor an absolute path"
+    if not isinstance(workspaces, dict) or not all(
+            isinstance(name, str) and WORKSPACE_NAME_RE.fullmatch(name)
+            and _is_absolute(path) for name, path in workspaces.items()):
+        return "its workspaces is not an object of names to absolute paths"
+    if workspace is not None and workspaces:
+        return "it sets both workspace and workspaces"
+    image = doc["image"]
+    if not isinstance(image, dict):
+        return "its image is not an object"
+    for key in IMAGE_RECORD_KEYS:
+        if key not in image:
+            return f"its image has no {key}"
+        if image[key] is not None and not isinstance(image[key], str):
+            return f"its image's {key} is neither null nor a string"
+    if not image["image"]:
+        return "its image has no reference"
+    network = doc["network"]
+    if network is not None and not (isinstance(network, str) and network):
+        return "its network is neither null nor a name"
+    sources = doc["mountSources"]
+    if not isinstance(sources, dict) or not all(
+            isinstance(source, str)
+            and (_is_absolute(resolved) if mount_source_is_path(source)
+                 else resolved == source)
+            for source, resolved in sources.items()):
+        return "its mountSources is not an object of mount sources to resolved paths"
+    return None
+
+
+def _launch_problem(cdir: Path, run_id: str, doc: Any) -> str | None:
+    """Why the parsed `doc` is not this run's intact record, or None."""
+    problem = _launch_field_problem(doc, run_id)
+    if problem:
+        return problem
+    try:
+        wired = _wiring_mount_sources(cdir)
+    except LaunchRecordError as exc:
+        return str(exc)
+    for source in wired:
+        if source not in doc["mountSources"]:
+            return f"it has no mountSources entry for the LLM wiring's mount of {source}"
+    return None
+
+
+def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None]:
+    """`(record, None)` for the intact launch record of run `run_id` in its
+    config dir `cdir`, else `(None, why it is not intact)`. A field this
+    version does not know is ignored."""
+    try:
+        # O_NONBLOCK: a FIFO in the file's place must not hang the caller
+        fd = os.open(Path(cdir) / LAUNCH_FILE,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "there is no record"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "it is a symbolic link"
+        return None, f"it cannot be read: {exc.strerror}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "it is not a regular file"
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(LAUNCH_MAX_BYTES + 1)
+    except OSError as exc:
+        return None, f"it cannot be read: {exc.strerror}"
+    finally:
+        os.close(fd)
+    if len(data) > LAUNCH_MAX_BYTES:
+        return None, "it is larger than 64 KiB"
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        return None, f"it is not JSON: {exc}"
+    problem = _launch_problem(cdir, run_id, doc)
+    return (None, problem) if problem else (doc, None)
+
+
+def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
+    """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
+    that `read_launch_record` would not accept raises `LaunchRecordError` and
+    leaves what is there."""
+    problem = _launch_problem(cdir, run_id, record)
+    if not problem:
+        image_id = json.dumps(record["image"]["imageId"])
+        size = len(json.dumps(record, indent=2) + "\n")
+        size += max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - len(image_id))
+        if size > LAUNCH_MAX_BYTES:
+            problem = "it is larger than 64 KiB"
+    if problem:
+        raise LaunchRecordError(problem)
+    atomic_write_json(Path(cdir) / LAUNCH_FILE, record)
 
 
 # A run's config dir also records its label prefix with the id of its newest job
