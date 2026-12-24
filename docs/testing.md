@@ -893,8 +893,9 @@ Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that dri
 launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`.
 The e2e dist modules, which run in the full matrix, are `tests/e2e/test_dist_l2_docker.py` (the L2 stack),
 `tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy) and `tests/e2e/test_dist_drain_states_*.py`
-(the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy and the
-schedule driver) lives only in `src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
+(the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy, the
+schedule driver and what only the distributed stack asks of the fake docker daemon) lives only in
+`src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
 read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
 a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
 exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only

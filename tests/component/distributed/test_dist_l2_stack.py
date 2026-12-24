@@ -16,6 +16,7 @@ import threading
 import pytest
 
 from ralphd.testing import l2
+from ralphd.testing.distfake.l2daemon import DistStackDaemon
 from ralphd.testing.l2.docker import Docker, DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
@@ -27,6 +28,10 @@ REGISTRY = "registry.example:5000"
 OWNERSHIP = ("ralphd.ci", "ralphd.ci.owner", "ralphd.ci.created")
 NET = "l2-att-1-local"
 NO_SUCH_PID = 2**31 - 1
+
+
+class DistFakeDaemon(DistStackDaemon, FakeDaemon):
+    """The shared fake daemon with what only the distributed stack asks of a daemon."""
 
 
 class Clock:
@@ -42,7 +47,7 @@ class Clock:
 
 class Rig:
     def __init__(self, tmp_path, registry: str | None = None):
-        self.daemon = FakeDaemon()
+        self.daemon = DistFakeDaemon()
         self.clock = Clock()
         self.placement = Placement.local()
         self.placement.registry = registry
@@ -449,7 +454,7 @@ def test_the_scenario_deadline_starts_once_the_images_are_there(tmp_path, monkey
 
 def _make_container(rig, host, args) -> None:
     """The daemon carries out a warm-up's ``create``, whatever becomes of the reply."""
-    rig.daemon._run(rig.daemon.state[host], [a for a in args if a != "--rm"], state="created")
+    rig.daemon.create(rig.daemon.state[host], args)
 
 
 def _reply_lost(rig, nth: int, error: BaseException):
@@ -828,6 +833,49 @@ def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
                                                                        ["disconnect"])]
         assert [a[-1] for a in acted] == [cid] * 5
     assert rig.daemon.objects() == []
+
+
+def test_the_shared_fake_alone_restarts_stops_starts_and_cuts_a_container_it_ran():
+    """The shared fake's lifecycle and network verbs need nothing the distributed support records."""
+    daemon = FakeDaemon()
+    d = daemon.factory("local", "key")
+    net = d.out("network", "create", "net").strip()
+    cid = d.out("run", "-d", "--name", "box", "--network", "net", "--network-alias", "a", "image").strip()
+    box = daemon.state[""]["containers"][cid]
+    d.run("stop", cid)
+    assert box["state"] == "exited"
+    d.run("start", cid)
+    d.run("restart", cid)
+    assert (box["state"], box["starts"]) == ("running", 3)
+    assert d.run("network", "connect", net, cid, check=False).returncode == 1, "it is on it already"
+    d.run("network", "disconnect", net, cid)
+    assert box["networks"] == {}
+    assert d.run("network", "disconnect", net, cid, check=False).returncode == 1
+    d.run("network", "connect", "--alias", "b", net, cid)
+    assert box["networks"] == {"net": {"b"}}
+
+
+def test_only_the_distributed_support_answers_what_the_distributed_stack_alone_asks():
+    """``create``, the start of what it made and an image's declared volumes are no part of the
+    shared fake."""
+    create = ["create", "--name", "box", "--entrypoint", "sh", "ralphd-l2-dist-worker:t", "-c", "x"]
+    inspect = ["image", "inspect", "--format", "{{json .Config.Volumes}}", "ralphd-l2-dist-worker:t"]
+    shared, dist = FakeDaemon(), DistFakeDaemon()
+    for daemon in (shared, dist):
+        d = daemon.factory("local", "key")
+        d.run("pull", inspect[-1])
+    d = shared.factory("local", "key")
+    assert "unsupported" in d.run(*create, check=False).stderr and shared.objects() == []
+    assert d.run(*inspect, check=False).stdout != "null\n"
+    dist.image_volumes["dist-worker"] = ["/data"]
+    d = dist.factory("local", "key")
+    assert d.out(*inspect).strip() == '{"/data": {}}'
+    cid = d.out(*create).strip()
+    box = dist.state[""]["containers"][cid]
+    assert (box["ref"], box["args"], box["flags"]["--entrypoint"]) == (inspect[-1], ["-c", "x"], ["sh"])
+    assert (box["state"], box["starts"]) == ("created", 0)
+    d.run("start", "-a", cid)
+    assert (box["state"], box["starts"]) == ("exited", 1)
 
 
 def test_the_next_session_reaps_the_stack_a_killed_one_left(rig):
