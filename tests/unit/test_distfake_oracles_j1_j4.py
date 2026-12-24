@@ -469,6 +469,113 @@ def test_j3_names_a_command_answered_or_applied_wrongly(case: str) -> None:
     one_violation(j3_commands_once(records, numbered(tap)), words)
 
 
+def applied_at(
+    run: str = "run-1", epoch: int = 1, assignment: str = "a-1", installation: str = "inst-a"
+) -> Durable:
+    """The clean set with c-1's one application at these coordinates, in the record its engine keeps
+    there. The binding stays (run-1, epoch 1, a-1), issued to inst-a."""
+    moved = engine("command", assignment, epoch, command="c-1", kind="note", count=1)
+    if (run, installation) == ("run-1", "inst-a"):
+        return durable(records=(*ENGINE[:3], moved, *ENGINE[4:]))
+    return durable(
+        records=WITHOUT, engines={("/root-a", "run-1"): WITHOUT, ("/root-x", run): (moved,)},
+        installations={"/root-a": "inst-a", "/root-x": installation},
+    )
+
+
+NEVER_OURS = "J3: c-1 is answered ok and was never applied by its assignment's engine"
+BY_ANOTHER_INSTALLATION = (
+    "J3: c-1 was applied in run run-1 by installation inst-b, not the one its assignment was issued to"
+)
+OTHER_RUN = "J3: c-1 was applied in run run-2, not run run-1 of its binding"
+OTHER_EPOCH = "J3: c-1 was applied in run run-1 at epoch 2, not epoch 1 of its binding"
+OTHER_ASSIGNMENT = "J3: c-1 was applied by another assignment's engine, a-2's and not a-1's"
+
+# case -> the one application's coordinates, and each diagnosis of them
+OFF_BINDING = {
+    "run": ({"run": "run-2"}, [OTHER_RUN]),
+    "epoch": ({"epoch": 2}, [OTHER_EPOCH]),
+    "assignment": ({"assignment": "a-2"}, [OTHER_ASSIGNMENT]),
+    "installation": ({"installation": "inst-b"}, [BY_ANOTHER_INSTALLATION]),
+    "run_and_epoch": (
+        {"run": "run-2", "epoch": 2},
+        [OTHER_RUN, "J3: c-1 was applied in run run-2 at epoch 2, not epoch 1 of its binding"],
+    ),
+}
+
+
+def test_j3_credits_an_application_at_its_binding() -> None:
+    assert j3_commands_once(applied_at(), numbered(TAP)) == []
+
+
+@pytest.mark.parametrize("case", list(OFF_BINDING))
+def test_j3_never_credits_an_application_outside_its_binding(case: str) -> None:
+    coordinates, diagnoses = OFF_BINDING[case]
+    found = j3_commands_once(applied_at(**coordinates), numbered(TAP))
+    assert [one for one in found if "settled with" not in one] == [*diagnoses, NEVER_OURS]
+
+
+@pytest.mark.parametrize("case", list(OFF_BINDING))
+def test_j3_names_an_application_outside_its_binding_beside_one_at_it(case: str) -> None:
+    coordinates, diagnoses = OFF_BINDING[case]
+    elsewhere = applied_at(**coordinates).engines
+    key = ("/root-x", coordinates.get("run", "run-1"))
+    moved = elsewhere.get(key) or (elsewhere["/root-a", "run-1"][3],)
+    engines = {("/root-a", "run-1"): ENGINE, ("/root-x", key[1]): moved}
+    installations = {"/root-a": "inst-a", "/root-x": coordinates.get("installation", "inst-a")}
+    found = j3_commands_once(durable(engines=engines, installations=installations), numbered(TAP))
+    assert [one for one in found if "settled with" not in one] == [*diagnoses, "J3: c-1 was applied 2 times"]
+
+
+@pytest.mark.parametrize("case", list(OFF_BINDING))
+def test_j3_holds_an_application_outside_its_binding_against_a_negative_answer(case: str) -> None:
+    records = applied_at(**OFF_BINDING[case][0])
+    bindings = commanded("superseded").bindings
+    records = replace(records, catalogue=replace(records.catalogue, bindings=bindings))
+    one_violation(j3_commands_once(records, numbered(PLAIN)), "answered superseded and was applied")
+
+
+def test_j3_takes_no_application_of_a_binding_whose_assignment_the_catalogue_does_not_hold() -> None:
+    records = durable(replace(CATALOGUE, assignments={}, verdicts={}))
+    found = j3_commands_once(records, numbered(TAP))
+    assert "J3: c-1 was applied in run run-1 by installation inst-a, not the one its assignment was issued to" in found
+    assert NEVER_OURS in found
+
+
+# an engine of a-1 that is not the one issued: in another run's dir, or at another epoch
+NOT_ITS_ENGINE = {"run": ("run-2", 1), "epoch": ("run-1", 2)}
+
+
+def not_its_engine(catalogue: Catalogue, case: str, *kinds: str, **changes: Any) -> Durable:
+    run, epoch = NOT_ITS_ENGINE[case]
+    records = tuple(engine(kind, epoch=epoch, outcome="succeeded") for kind in kinds)
+    return durable(catalogue, engines={("/root-a", run): records}, **changes)
+
+
+@pytest.mark.parametrize("case", list(NOT_ITS_ENGINE))
+def test_j3_takes_no_start_of_an_engine_outside_the_assignments_binding(case: str) -> None:
+    records = not_its_engine(commanded("engine_gone"), case, "start", "exit")
+    run, epoch = NOT_ITS_ENGINE[case]
+    spawned = event("spawn", LAUNCHER, assignment="a-1", run=run, epoch=epoch, pid=7)
+    one_violation(j3_commands_once(records, numbered((spawned,))), "engine_gone and no engine of a-1 was spawned")
+
+
+@pytest.mark.parametrize("case", list(NOT_ITS_ENGINE))
+def test_j3_takes_no_end_of_an_engine_outside_the_assignments_binding(case: str) -> None:
+    records = not_its_engine(commanded("indeterminate"), case, "exit")
+    one_violation(j3_commands_once(records, numbered(PLAIN)), "indeterminate with nothing that leaves it uncertain")
+    ends = not_its_engine(commanded("stopped", "abort"), case, "exit", launched=BY_SIGNAL,
+                          effects={("a-1", "c-1"): acted("signalled")})
+    assert j3_commands_once(ends, numbered(ABORTED)) == []  # its `succeeded` says nothing against the stop
+
+
+def test_j3_counts_no_exit_at_another_epoch_as_the_applying_engines_end() -> None:
+    records = (*ENGINE[:4], engine("exit", epoch=2, outcome="succeeded"))
+    one_violation(j3_commands_once(durable(records=records), numbered(TAP)), "settled with its engine not ended")
+    records = (*ENGINE[:3], engine("exit", epoch=2, outcome="succeeded"), *ENGINE[3:])
+    assert j3_commands_once(durable(records=records), numbered(TAP)) == []
+
+
 def test_j3_counts_one_effect_over_every_abort_of_an_assignment() -> None:
     records = abort("cancelled", "cancelled", launched=launched("cancelled"))
     bindings = {**records.catalogue.bindings, "c-2": records.catalogue.bindings["c-1"]}
