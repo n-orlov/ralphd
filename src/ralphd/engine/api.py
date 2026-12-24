@@ -587,7 +587,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
 
     # -- iteration budget top-up (PRD req 3 / issue #3) ---------------------
     @app.patch("/config/budget")
-    async def patch_budget(body: dict | None = None):
+    async def patch_budget(request: Request, body: dict | None = None):
         """Raise (or lower), in flight, any of five budgets of a running job
         without restarting the container: `iterations` (PRD req 3 / issue
         #3), and -- task 003, #94 (a), operator-added scope -- `maxApproaches`,
@@ -724,6 +724,9 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         if has_spend_caps and spend_caps_mod.names_provider_cap(body["spendCaps"]):
             new_caps = decide_spend_caps()
 
+        # Who sent the request (PRD v0.44 D), on every `budget_changed` of it.
+        attributed = ({} if request.state.principal is None
+                      else {"principal": request.state.principal})
         result: dict = {}
 
         if has_iterations:
@@ -741,7 +744,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             loop.set_iteration_budget(value)
             run.emit("budget_changed", field="iterations", previous=previous,
                      iterations=value, delta=value - previous,
-                     iterationsUsed=used, source="api")
+                     iterationsUsed=used, source="api", **attributed)
             result.update(iterations=value, previous=previous, iterationsUsed=used)
 
         if has_max_approaches:
@@ -760,7 +763,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.max_approaches
             loop.set_max_approaches(value)
             run.emit("budget_changed", field="maxApproaches", previous=previous,
-                     maxApproaches=value, delta=value - previous, source="api")
+                     maxApproaches=value, delta=value - previous, source="api", **attributed)
             result.update(maxApproaches=value, previousMaxApproaches=previous)
 
         if has_iteration_timeout:
@@ -773,7 +776,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.iteration_timeout_s
             loop.set_iteration_timeout(value)
             run.emit("budget_changed", field="iterationTimeoutS", previous=previous,
-                     iterationTimeoutS=value, delta=value - previous, source="api")
+                     iterationTimeoutS=value, delta=value - previous, source="api", **attributed)
             result.update(iterationTimeoutS=value,
                           previousIterationTimeoutS=previous)
 
@@ -792,7 +795,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = loop.deadline_epoch
             loop.set_job_deadline(value)
             run.emit("budget_changed", field="jobDeadlineEpochS", previous=previous,
-                     jobDeadlineEpochS=value, delta=value - previous, source="api")
+                     jobDeadlineEpochS=value, delta=value - previous, source="api", **attributed)
             result.update(jobDeadlineEpochS=value,
                           previousJobDeadlineEpochS=previous,
                           deadlineAt=utc_from_epoch(value))
@@ -813,7 +816,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = loop.cure_pass_allowance
             loop.set_cure_pass_ceiling(value)
             run.emit("budget_changed", field="curePassCeiling", previous=previous,
-                     curePassCeiling=value, delta=value - previous, source="api")
+                     curePassCeiling=value, delta=value - previous, source="api", **attributed)
             result.update(curePassCeiling=value, previousCurePassCeiling=previous)
 
         if has_rate_limit_max_wait:
@@ -826,7 +829,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.rate_limit_max_wait_s
             loop.set_rate_limit_max_wait(value)
             run.emit("budget_changed", field="rateLimitMaxWaitS", previous=previous,
-                     rateLimitMaxWaitS=value, delta=value - previous, source="api")
+                     rateLimitMaxWaitS=value, delta=value - previous, source="api", **attributed)
             result.update(rateLimitMaxWaitS=value,
                           previousRateLimitMaxWaitS=previous)
 
@@ -841,7 +844,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.input_timeout_min
             loop.set_input_timeout_min(value)
             run.emit("budget_changed", field="inputTimeoutMin", previous=previous,
-                     inputTimeoutMin=value, delta=value - previous, source="api")
+                     inputTimeoutMin=value, delta=value - previous, source="api", **attributed)
             result.update(inputTimeoutMin=value, previousInputTimeoutMin=previous)
 
         if has_spend_caps:
@@ -850,7 +853,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.spend_caps
             loop.set_spend_caps(new_caps)
             run.emit("budget_changed", field="spendCaps", previous=previous,
-                     spendCaps=new_caps, source="api")
+                     spendCaps=new_caps, source="api", **attributed)
             result.update(spendCaps=new_caps, previousSpendCaps=previous)
 
         return result

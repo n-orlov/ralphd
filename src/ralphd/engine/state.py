@@ -4041,12 +4041,15 @@ def waivers_dir(run_root: Path) -> Path:
 
 
 def write_waiver(run_root: Path, *, clause: str, finding: str, judge: str,
-                 note: str = "", ts: str | None = None) -> str:
+                 note: str = "", ts: str | None = None,
+                 principal: str | None = None) -> str:
     """Record one operator waiver as the next numbered file under
     `<run_root>/waivers/` and return the file name (`NNN.json`). `clause`
     and `finding` must be non-blank: a waiver with no clause could not be
     bound to anything, and one with no finding text would waive nothing
-    specific."""
+    specific. `principal` (who sent the answer, PRD v0.44 D) is a key of the
+    file only when given; `waiver_entries` does not read it, so no prompt is
+    built from it."""
     if not str(clause).strip():
         raise ValueError("a waiver needs the clause it is bound to")
     if not str(finding).strip():
@@ -4063,6 +4066,8 @@ def write_waiver(run_root: Path, *, clause: str, finding: str, judge: str,
     fname = f"{seq:03d}.json"
     record = {"clause": str(clause), "finding": str(finding),
               "judge": str(judge), "ts": ts or utcnow(), "note": str(note)}
+    if principal is not None:
+        record["principal"] = principal
     atomic_write(wdir / fname, json.dumps(record, indent=2) + "\n")
     return fname
 
@@ -13957,11 +13962,11 @@ class RunDir:
 
     # -- clause-bound operator waivers (v0.36, #304) ---------------------
     def add_waiver(self, *, clause: str, finding: str, judge: str,
-                   note: str = "") -> str:
+                   note: str = "", principal: str | None = None) -> str:
         """Record one operator waiver through the ONE writer
         (`write_waiver`)."""
         return write_waiver(self.root, clause=clause, finding=finding,
-                            judge=judge, note=note)
+                            judge=judge, note=note, principal=principal)
 
     def waiver_entries(self) -> list[dict]:
         """Every stored waiver, through the ONE shared reader."""

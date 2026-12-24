@@ -862,7 +862,8 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/engine/test_principal_answer.py": 3.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -3062,7 +3063,7 @@
     {
      "id": "component-32",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.1,
      "modules": [
       "tests/component/cli/test_cli_resume.py",
       "tests/component/distributed/test_l2_images.py",
@@ -3074,6 +3075,7 @@
       "tests/component/engine/test_engine_child_import_path.py",
       "tests/component/engine/test_flow_infra_ladder.py",
       "tests/component/engine/test_notifier_env_isolation.py",
+      "tests/component/engine/test_principal_answer.py",
       "tests/component/engine/test_stop_routing_faults.py",
       "tests/component/engine/test_toolchain_sibling_guidance.py",
       "tests/component/engine/test_unchanged_run_guard.py",

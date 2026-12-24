@@ -2126,6 +2126,10 @@ class LoopSupervisor:
           `write_ruling` store) that reaches both judges and planning; the
           ruling file names `principal`, who sent the answer, when given.
 
+        `principal` is also on the outcome record (so on `inputAnswer` and
+        `input.answered`) and on every waiver the answer writes; without one
+        neither has the key.
+
         Nothing is written when the answer is refused
         (`answering.AnswerRefused`, naming what does apply). On success the
         outcome is persisted as `inputAnswer`, `input.answered` is emitted
@@ -2212,7 +2216,7 @@ class LoopSupervisor:
                 or "(no clause)",
                 finding=str(finding.get("text") or "").strip()
                 or str(finding.get("clause") or "(no finding text)"),
-                judge=judge, note=note_text))
+                judge=judge, note=note_text, principal=principal))
         ruling_file = (self.run.add_ruling(note_text, note_name,
                                            principal=principal)
                        if note_text else None)
@@ -2237,6 +2241,8 @@ class LoopSupervisor:
             # v0.43 A.8: the carry-out of a cure from this park records the
             # cure edge on a peer-gate rejection (`gateRejectionEnding`).
             record["trigger"] = ladder.TRIGGER_LAST_CURE_PASS
+        if principal is not None:
+            record["principal"] = principal
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2257,12 +2263,16 @@ class LoopSupervisor:
                 "one (the park stays held)")
         return note.strip()
 
-    def _record_park_answer_note(self, record: dict, note_text: str | None,
+    def _record_park_answer(self, record: dict, note_text: str | None,
                                  note_name: str | None,
                                  principal: str | None) -> None:
-        """Record the validated note as a ruling under `rulings/` and carry
-        its file name as `rulingFile` on the answer record (only when a note
-        was sent: an answer without one keeps its exact payload)."""
+        """Put on the answer record of a special-kind park who sent the
+        answer, when the request named one, then record the validated note as
+        a ruling under `rulings/` and carry its file name as `rulingFile`
+        (only when a note was sent: an answer with neither keeps its exact
+        payload)."""
+        if principal is not None:
+            record["principal"] = principal
         if note_text is None:
             return
         record["rulingFile"] = self.run.add_ruling(note_text, note_name,
@@ -2294,7 +2304,7 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
-        self._record_park_answer_note(record, note_text, note_name, principal)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2319,7 +2329,7 @@ class LoopSupervisor:
                   "deadEndKind": question.get("deadEndKind"),
                   "approach": question.get("approach"),
                   "tasks": list(question.get("tasks") or [])}
-        self._record_park_answer_note(record, note_text, note_name, principal)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2349,7 +2359,7 @@ class LoopSupervisor:
         record = {"outcome": "verified_unchanged_released",
                   "kind": state.VERIFIED_UNCHANGED_KIND,
                   "approach": question.get("approach")}
-        self._record_park_answer_note(record, note_text, note_name, principal)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2384,7 +2394,7 @@ class LoopSupervisor:
         record = {"outcome": "secret_handled", "kind": "secret",
                   "approach": question.get("approach"),
                   "baseSha": question.get("baseSha")}
-        self._record_park_answer_note(record, note_text, note_name, principal)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()
