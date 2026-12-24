@@ -196,25 +196,43 @@ def around_the_first_lock(monkeypatch, *, before=None, after=None) -> None:
     monkeypatch.setattr(cli_main, "_take_launch_lock", taking)
 
 
+def files(desk: Desk) -> dict[Path, bytes]:
+    """Every record of the run: its directory's, its config's and the callbacks'."""
+    return {path: path.read_bytes()
+            for top in (desk.rdir(), desk.cdir(), desk.store.root)
+            for path in top.rglob("*")
+            if path.is_file() and not path.name.endswith("lock")}
+
+
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
 @pytest.mark.parametrize("left", [False, True], ids=["new-id", "deleted-runs-config"])
-def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, left, registered):
+@pytest.mark.parametrize("prefix", ["ralphd", "acme"])
+def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, prefix, left,
+                                                      registered):
     """`start` has made its directories and holds no lock yet. What a deleted run of the id left
-    in the config directory, its job.yaml included, makes no run to resume."""
+    in the config directory, its job.yaml included, makes no run to resume. Another prefix than
+    `ralphd` has no record there yet, which refuses no run that is none."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", prefix)
     if left:
         assert desk.cli(*start_argv(desk, False)).returncode == 0
         shutil.rmtree(desk.rdir())
-    before = len(desk.calls("run"))
+    before = desk.calls()
     seen = []
 
     def resume():
         assert desk.cdir().is_dir() and not lock_file(desk).exists()
         assert not (desk.cdir() / "launch.json").exists()
         assert (desk.cdir() / "job.yaml").exists() == left
-        there = sorted(desk.cdir().iterdir())
+        if registered:  # a callback someone adds once the run has its directory
+            added = desk.spawn("on-event", "my-run", "--exec", desk.noting())
+            assert output_of(added)[0] == 0
+            assert desk.registrations()
+        there, held = sorted(desk.cdir().iterdir()), files(desk)
+        asked = desk.calls()
         seen.append(output_of(desk.spawn("resume", "my-run", "--iterations", "+3")))
         assert sorted(desk.cdir().iterdir()) == there and not list(desk.rdir().iterdir())
-        assert len(desk.calls("run")) == before
+        assert files(desk) == held
+        assert desk.calls() == asked, "docker is asked nothing"
 
     around_the_first_lock(monkeypatch, before=resume)
     with desk.store.try_lock_process():
@@ -224,8 +242,68 @@ def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, left, r
     assert code == 2 and "no intact launch record" in err, err
     assert "is not complete" in err and "Traceback" not in err, err
     assert started.returncode == 0, started.stderr
-    assert len(desk.calls("run")) == before + 1, "the start's only"
+    assert len(desk.calls("run")) == len([c for c in before if c.startswith("run ")]) + 1
     assert (desk.cdir() / "launch.json").exists()
+
+
+@pytest.mark.parametrize("setting", ["environment", "config-file"])
+@pytest.mark.parametrize("made", ["run-directory", "both-directories"])
+def test_a_start_killed_with_only_its_directories_made_leaves_no_run(desk, monkeypatch, made,
+                                                                     setting):
+    if setting == "environment":
+        monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    else:
+        (desk.registry / "config.yaml").write_text("label_prefix: acme\n")
+    desk.rdir().mkdir(parents=True)
+    if made == "both-directories":
+        desk.cdir().mkdir(parents=True)
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 2, result.stderr
+    assert "is not complete" in result.stderr, result.stderr
+    assert files(desk) == {} and desk.calls() == []
+
+
+@pytest.mark.parametrize("record", ["lost", "damaged"])
+def test_a_deleted_runs_unusable_prefix_record_does_not_make_a_run(desk, monkeypatch, record):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    shutil.rmtree(desk.rdir())
+    desk.rdir().mkdir()
+    (desk.cdir() / "launch.json").unlink()
+    if record == "lost":
+        (desk.cdir() / "namespace.json").unlink()
+    else:
+        (desk.cdir() / "namespace.json").write_text("{")
+    before, held = desk.calls(), files(desk)
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 2, result.stderr
+    assert "is not complete" in result.stderr, result.stderr
+    assert files(desk) == held and desk.calls() == before
+
+
+@pytest.mark.parametrize("intact", [True, False], ids=["record", "no-record"])
+@pytest.mark.parametrize("refusal", ["still running", "label prefix of run my-run is not known"],
+                         ids=["running", "prefix-record"])
+def test_an_established_run_under_another_prefix_is_still_refused_with_5(desk, monkeypatch,
+                                                                         refusal, intact):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    if not intact:
+        (desk.cdir() / "launch.json").unlink()
+    if refusal.startswith("label"):  # lost, and no container settles it
+        (desk.cdir() / "namespace.json").unlink()
+    else:
+        desk.mark("running")
+    held, runs = files(desk), desk.calls("run")
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 5 and refusal in result.stderr, result.stderr
+    assert files(desk) == held and desk.calls("run") == runs and not desk.calls("rm ")
 
 
 def test_a_resume_that_found_no_config_directory_to_lock_exits_2(desk, monkeypatch):

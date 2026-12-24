@@ -4119,7 +4119,9 @@ goes when they release it. A second
 `resume` waits for it and then makes its checks again: it exits `5` when it
 finds the first one's container running, and `2` when the `start` it waited for
 failed (`3`, "run not found", when it comes after that `start` has cleaned up)
-or has only just made the run's directories. A lock still held after ten minutes exits `5`, with a message to try
+or has only just made the run's directories: an empty run directory without an
+intact launch record, under any label prefix, about which docker is asked
+nothing. A lock still held after ten minutes exits `5`, with a message to try
 again when that launch ends.
 
 `--image`, `--port`, `--api-bind`, `--network` (defaults

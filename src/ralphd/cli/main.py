@@ -4636,17 +4636,17 @@ def _die_not_launched(run_id: str, why: str) -> NoReturn:
            f"-- {why}")
 
 
+_NOT_COMPLETE = "a `ralphctl start` of the run is not complete, or never was"
+
+
 def _never_launched(run_id: str) -> str | None:
-    """Why a run without an intact launch record cannot be one from before
-    0.44.0: a `start` has made its directories and written nothing yet, or was
-    killed there. Every launch leaves files in the run directory, and `start`
-    itself counts an empty one as no run."""
+    """Why a run without an intact launch record, with files in its run
+    directory, cannot be one from before 0.44.0."""
     if not config_root(run_id).is_dir():
         return _CONFIG_DIR_GONE
-    if (any(run_root(run_id).iterdir())
-            and (config_root(run_id) / "job.yaml").exists()):
+    if (config_root(run_id) / "job.yaml").exists():
         return None
-    return "a `ralphctl start` of the run is not complete, or never was"
+    return _NOT_COMPLETE
 
 
 def _resume_container(args, launches, locked: bool) -> str:
@@ -4654,6 +4654,15 @@ def _resume_container(args, launches, locked: bool) -> str:
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
+    # H.1/H.2: with an intact launch record, what this resume puts on the host
+    # comes from it, never from `host.json`, which the job can write.
+    record, _not_intact = read_launch_record(cdir, run_id)
+    # Every launch leaves files in the run directory, and `start` itself counts
+    # an empty one as no run: a `start` has only made it, or was killed there.
+    # Nothing is asked about it -- under another prefix than `ralphd` it has no
+    # prefix record yet, and F.2 would refuse it as an established run.
+    if record is None and not any(rdir.iterdir()):
+        _die_not_launched(run_id, _NOT_COMPLETE)
     # One inspection, under the prefix the run keeps: the running container,
     # then F.2's record and F.3's check, before anything is changed.
     job_container = inspect_job_container(run_id)
@@ -4663,9 +4672,6 @@ def _resume_container(args, launches, locked: bool) -> str:
                f"holds this run dir's lock; `abort` or `stop` it first")
     if job_container.refusal:
         die(5, job_container.refusal)
-    # H.1/H.2: with an intact launch record, what this resume puts on the host
-    # comes from it, never from `host.json`, which the job can write.
-    record, _not_intact = read_launch_record(cdir, run_id)
     # Without the lock there was no config directory to take it in: one that is
     # there by now is a `start`'s that is under way.
     never_launched = _never_launched(run_id) if record is None else None

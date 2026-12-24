@@ -50,9 +50,9 @@ case "$1" in
     else echo "Error response from daemon: No such object: $name" >&2; exit 1
     fi
     if [ "$2" = --type ]; then  # the owner check: this registry's own job container
-      run=${{name#ralphd-}}
+      prefix=${{name%%-*}} run=${{name#*-}}
       printf '[{{"Id": "{container}", "State": {{"Running": %s}},' "$up"
-      printf ' "Config": {{"Labels": {{"ralphd.run": "%s"}}}},' "$run"
+      printf ' "Config": {{"Labels": {{"%s.run": "%s"}}}},' "$prefix" "$run"
       printf ' "HostConfig": {{"Binds": ["%s/runs/%s:/run/ralphd"]}}}}]\\n' "$RALPHD_REGISTRY" "$run"
     else echo $up
     fi ;;
