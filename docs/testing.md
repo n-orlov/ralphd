@@ -1334,7 +1334,10 @@ so a remote endpoint needs no checkout.
 Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
 (`ralphd.ci.owner`) and a creation time, and its id is recorded as it is created. Teardown runs on
 success, failure and timeout alike: it removes by the recorded ids, then lists what still carries
-the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. The harness
+the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. A distributed
+scenario's `DistStack` tries a removal or a listing that fails again while its teardown has time, until
+every kind's listing is empty; after a create that was never answered it keeps looking for a few
+seconds, because the daemon may still be making the object. The harness
 never runs a filtered `prune` or a wildcard remove; a guard over its source fails on both. A session
 that is SIGKILLed runs no teardown, so `Stack.up` starts every session with `reap_stale`, before it
 creates anything: it removes an attempt whose creating process is gone (same machine) or that is older than three hours (created

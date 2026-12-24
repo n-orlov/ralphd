@@ -1,8 +1,9 @@
 """The per-scenario L2 stack of the distributed scenarios (``DistStack``): every container, network
 and volume it makes (the one-off helper included) carries the full label set and is recorded;
 teardown by recorded id and then by label leaves nothing after success, failure and timeout, the
-images' first starts and a failure while preparing them included, and says so when it cannot; with a registry it only pulls; and the next session reaps what a killed one
-left. A fake daemon answers and a hand-set clock stands for time."""
+images' first starts and a failure while preparing them included, tries again what a daemon refused
+for a moment, and says so when it cannot; with a registry it only pulls; and the next session reaps
+what a killed one left. A fake daemon answers and a hand-set clock stands for time."""
 
 from __future__ import annotations
 
@@ -35,6 +36,9 @@ class Clock:
     def __call__(self) -> float:
         return self.now
 
+    def pause(self, seconds: float) -> None:
+        self.now += seconds
+
 
 class Rig:
     def __init__(self, tmp_path, registry: str | None = None):
@@ -50,7 +54,8 @@ class Rig:
 
     def up(self, **kw):
         kw = {"attempt": "att-1", "docker": self.daemon.docker_for(self.placement), **kw}
-        return l2.DistStack.up(self.placement, self.images, clock=self.clock, cpusets={}, **kw)
+        return l2.DistStack.up(self.placement, self.images, clock=self.clock,
+                               pause=self.clock.pause, cpusets={}, **kw)
 
     def box(self, cid: str) -> dict:
         return self.daemon.state[""]["containers"][cid]
@@ -549,6 +554,133 @@ def test_a_cleanup_that_fails_after_a_warm_up_is_reported_beside_its_failure(rig
     assert rig.daemon.objects()
 
 
+LISTINGS = {"containers": ["ps"], "networks": ["network", "ls"], "volumes": ["volume", "ls"]}
+
+
+class Refusing:
+    """A daemon that fails its next ``times`` commands with one of these prefixes, from the first
+    warm-up on; the reap's listing, which names no attempt, is spared."""
+
+    def __init__(self, rig: Rig, times: int, *prefixes: list[str], by: str = "answer"):
+        self.rig, self.times, self.prefixes, self.by = rig, times, prefixes, by
+        rig.daemon.fail.append(self)
+
+    def __call__(self, host, args):
+        if (self.times <= 0 or not self.rig.daemon.commands("create") or f"label={LABEL}" in args
+                or not any(args[:len(p)] == p for p in self.prefixes)):
+            return None
+        self.times -= 1
+        if self.by == "timeout":
+            raise DockerTimeout("took too long")
+        return Result(1, "", "daemon busy")
+
+
+ENDS = {
+    "reply-lost": (lambda rig: _reply_lost(rig, 1, DockerTimeout("no reply")), DockerTimeout),
+    "start-fails": (lambda rig: _start_fails(rig, Result(1, "", "exec format error")),
+                    l2.DockerError),
+    "success": (lambda rig: lambda host, args: None, None),
+}
+
+
+@pytest.mark.parametrize("end", ENDS)
+@pytest.mark.parametrize("times", [1, 5])
+@pytest.mark.parametrize(("refused", "by"), [
+    *[pytest.param([prefix], "answer", id=f"{kind}-listing") for kind, prefix in LISTINGS.items()],
+    pytest.param([["volume", "ls"]], "timeout", id="volumes-listing-times-out"),
+    pytest.param([["rm"]], "answer", id="removal"),
+    pytest.param([["rm"]], "timeout", id="removal-times-out"),
+    pytest.param([["ps"], ["rm"]], "answer", id="listing-and-removal"),
+    pytest.param([*LISTINGS.values(), ["rm"], ["network", "rm"], ["volume", "rm"]], "answer",
+                 id="everything"),
+])
+def test_a_daemon_that_refuses_for_a_moment_keeps_no_warm_up_container(
+        rig, end, times, refused, by):
+    """What teardown cannot list or remove at first it tries again: the scenario ends as it would
+    have, and nothing is left."""
+    planted, error = ENDS[end]
+    refusing = Refusing(rig, 0, *refused, by=by)
+    rig.daemon.fail.append(planted(rig))
+    began = []
+
+    def torn_down(host, args):
+        if not began and (args[0] == "rm" or "--filter" in args and f"label={LABEL}" not in args):
+            began.append(rig.clock.now)
+            refusing.times = times
+
+    rig.daemon.fail.insert(0, torn_down)
+    with pytest.raises(error) if error else contextlib.nullcontext(), \
+            rig.up(deadline=100, reserve=30):
+        assert end == "success", "never up"
+    assert refusing.times == 0, "the daemon never refused"
+    assert rig.daemon.objects() == []
+    assert rig.clock.now <= began[0] + 30
+
+
+@pytest.mark.parametrize("kind", ["networks", "volumes"])
+def test_a_kind_that_is_never_listed_keeps_no_container_and_is_reported(rig, kind):
+    Refusing(rig, sys.maxsize, LISTINGS[kind])
+    rig.daemon.fail.append(_reply_lost(rig, 1, DockerTimeout("no reply")))
+    began = rig.clock.now
+    with pytest.raises(l2.CleanupError, match="endpoint:local.*daemon busy") as err, \
+            rig.up(deadline=100, reserve=30):
+        pytest.fail("never up")
+    assert "no reply" in str(err.value.__cause__)
+    assert rig.daemon.objects() == []
+    assert rig.clock.now <= began + 30
+
+
+def test_a_recorded_container_is_removed_by_its_id_when_no_listing_ever_answers(rig):
+    """The first removal fails too: the recorded id is all there is to try again with."""
+    refusing = Refusing(rig, 1, ["rm"])
+    Refusing(rig, sys.maxsize, *LISTINGS.values())
+    with pytest.raises(l2.CleanupError, match="endpoint:local") as err, rig.up():
+        warmed = list(rig.daemon.state[""]["containers"])
+    assert refusing.times == 0 and len(warmed) == 2
+    assert rig.daemon.objects() == []
+    assert err.value.__cause__ is None
+
+
+@pytest.mark.parametrize("after", [1, 2, 4])
+@pytest.mark.parametrize("answer", [DockerTimeout("no reply"), KeyboardInterrupt(),
+                                    Result(1, "", "error during connect: EOF")],
+                         ids=["timeout", "interrupt", "connection-lost"])
+def test_a_container_the_daemon_makes_after_its_create_was_given_up_is_removed(rig, answer, after):
+    """No reply came and the first listings of teardown are empty: the daemon was still at it."""
+    late, listed = [], []
+
+    def busy(host, args):
+        if is_warm(args) and not late:
+            late.append(args)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        if late and args[0] == "ps":
+            listed.append(args)
+            if len(listed) == after + 1:
+                _make_container(rig, host, late[0])
+
+    rig.daemon.fail.append(busy)
+    with pytest.raises(type(answer) if isinstance(answer, BaseException) else l2.DockerError), \
+            rig.up():
+        pytest.fail("never up")
+    assert len(listed) > after, "teardown stopped looking before the container was there"
+    assert rig.daemon.commands("rm")
+    assert rig.daemon.objects() == []
+
+
+def test_a_teardown_that_meets_no_fault_lists_each_kind_once_and_never_waits(rig):
+    began = rig.clock.now
+    with rig.up() as stack:
+        run_all(stack)
+        mark = len(rig.daemon.log)
+    after = [a for _, a in rig.daemon.log[mark:]]
+    assert [a for a in after if "--filter" in a] == [
+        a for prefix in LISTINGS.values() for a in after if a[:len(prefix)] == prefix]
+    assert sum("--filter" in a for a in after) == 3
+    assert rig.clock.now == began
+
+
 def _preparing_outlasts_the_deadline(rig) -> None:
     """The first starts of the two images took longer than the whole scenario may."""
     def slow(host, args):
@@ -559,7 +691,7 @@ def _preparing_outlasts_the_deadline(rig) -> None:
 
 
 PREPARING = {f.__code__: f.__name__ for f in (
-    l2.DistStack.prepare, l2.DistStack.warm_images, l2.DistStack._record)}
+    l2.DistStack.prepare, l2.DistStack.warm_images, l2.DistStack._make, l2.DistStack._record)}
 
 
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
@@ -627,7 +759,7 @@ def test_the_images_ready_line_that_cannot_be_printed_costs_no_teardown(rig, mon
             pytest.fail("never up")
     assert len(rig.daemon.commands("start", "-a")) == 2
     removals = [t for a, t in rig.daemon.timeouts if a[0] == "rm"]
-    assert removals and set(removals) == {15}
+    assert removals[0] == 15
     assert bool(rig.daemon.objects()) is keeps
     if keeps:
         assert isinstance(err.value.__cause__, BrokenPipeError)
@@ -674,7 +806,7 @@ def test_docker_that_can_no_longer_be_run_is_reported_beside_the_failure_of_prep
     with pytest.raises(l2.CleanupError, match="endpoint:local.*No such file") as err, rig.up():
         pytest.fail("never up")
     assert isinstance(err.value.__cause__, FileNotFoundError)
-    assert rig.daemon.commands("rm") and len(rig.daemon.commands("ps")) == 2
+    assert rig.daemon.commands("rm") and len(rig.daemon.commands("ps")) > 1
 
 
 def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
