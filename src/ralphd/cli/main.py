@@ -528,7 +528,7 @@ def docker_run_publishing(cmd: list[str], port: int,
 
 def _run_job_container(cmd: list[str], port: int, api_bind: str,
                        explicit_port: bool,
-                       interrupted: Callable[[str], None] = lambda cid: None
+                       created: Callable[[str], None] = lambda cid: None
                        ) -> tuple[subprocess.CompletedProcess, int, str | None]:
     """`docker_run_publishing` of a job container, with the container id the
     docker client wrote to `--cidfile` (None when it wrote none). The file is
@@ -536,8 +536,8 @@ def _run_job_container(cmd: list[str], port: int, api_bind: str,
 
     A client that cannot be executed at all (no permission, an argument list
     too long, a NUL in an argument) is a failed `docker run` like any other.
-    `interrupted` gets the id when an interrupt came after the client wrote it:
-    that container exists."""
+    `created` gets the id the client wrote, however this ends: a failed or
+    interrupted `docker run` can leave its container behind."""
     try:
         with tempfile.TemporaryDirectory(prefix="ralphd-cid-",
                                          ignore_cleanup_errors=True) as tmp:
@@ -546,11 +546,10 @@ def _run_job_container(cmd: list[str], port: int, api_bind: str,
                 res, port = docker_run_publishing(
                     [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
                     port, api_bind, explicit_port)
-            except KeyboardInterrupt:
-                if created := _cidfile_id(cidfile):
-                    interrupted(created)
-                raise
-            return res, port, _cidfile_id(cidfile)
+            finally:
+                if cid := _cidfile_id(cidfile):
+                    created(cid)
+            return res, port, cid
     except (OSError, ValueError) as exc:
         return subprocess.CompletedProcess(cmd, 126, stdout="",
                                            stderr=str(exc)), port, None
@@ -3457,7 +3456,7 @@ def cmd_start(args):
     record_offset = callbacks_reader.record_size(rdir)
     launches = _launches(run_id)
     callbacks: list[str] = []
-    interrupted: list[str] = []  # the id of a container an interrupt left
+    created: list[str] = []  # the id of this launch's container
     with launches:
         try:
             try:
@@ -3474,48 +3473,51 @@ def cmd_start(args):
                     die(1, "the callback cannot be stored: "
                            f"{getattr(exc, 'strerror', None) or exc}")
             res, port, cid = _run_job_container(
-                cmd, port, args.api_bind, bool(args.port), interrupted.append)
+                cmd, port, args.api_bind, bool(args.port), created.append)
             if res.returncode != 0:
                 die(1, f"docker run failed: {res.stderr.strip()}")
+            container = res.stdout.strip()
+            write_run_namespace(cdir, prefix, cid)
+            launches.container(container)
+            launches.release()
+            meta = {"runId": run_id, "container": container, "port": port,
+                    "apiUrl": f"http://{args.api_bind}:{port}",
+                    "image": args.image,
+                    **_image_record_fields(resolved_image, container),
+                    "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                               time.gmtime())}
+            if args.network:
+                meta["network"] = args.network
+            if ws is not None:
+                # host path only -- never mounted into the container -- so
+                # `resume` can remount the same workspace over a fresh
+                # container later.
+                meta["workspace"] = str(ws)
+            elif ws_named:
+                meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
+            launch["image"]["imageId"] = meta.get("imageId")
+            try:
+                write_launch_record(cdir, run_id, launch)
+            except (LaunchRecordError, OSError) as exc:
+                # the container is up: the record written before it stands
+                print("ralphctl: warning: the image id was not added to the "
+                      f"launch record: {exc}", file=sys.stderr)
+            # not part of what the command prints
+            (rdir / "host.json").write_text(
+                json.dumps({**meta, "recordOffset": record_offset}, indent=2))
         except BaseException:
-            # However it failed, nothing of the run stays (H.2: no launch
-            # record), unless its container may be there.
-            if not interrupted:
-                for created in (rdir, cdir, ccdir):
-                    shutil.rmtree(created, ignore_errors=True)
+            # H.2: a start that fails, however it does, leaves no launch
+            # record. First, so that nothing below can keep it.
+            _drop_launch_record(cdir)
+            if _removed_failed_container(run_id, created):
+                for made in (rdir, cdir, ccdir):
+                    shutil.rmtree(made, ignore_errors=True)
                 if callbacks:
                     launches.remove()
                 launches.release()
                 if on_event:
                     _forget_callbacks(run_id)  # again, if that failed
             raise
-        container = res.stdout.strip()
-        write_run_namespace(cdir, prefix, cid)
-        launches.container(container)
-    meta = {"runId": run_id, "container": container, "port": port,
-            "apiUrl": f"http://{args.api_bind}:{port}",
-            "image": args.image,
-            **_image_record_fields(resolved_image, container),
-            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                       time.gmtime())}
-    if args.network:
-        meta["network"] = args.network
-    if ws is not None:
-        # host path only -- never mounted into the container -- so `resume`
-        # can remount the same workspace over a fresh container later.
-        meta["workspace"] = str(ws)
-    elif ws_named:
-        meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
-    launch["image"]["imageId"] = meta.get("imageId")
-    try:
-        write_launch_record(cdir, run_id, launch)
-    except (LaunchRecordError, OSError) as exc:
-        # the container is up: the record written before it stands
-        print(f"ralphctl: warning: the image id was not added to the launch "
-              f"record: {exc}", file=sys.stderr)
-    # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
     _say_callbacks_down(launches.ensure_process())
     out(args, {**meta, "authenticated": bool(token),
                **({"callbacks": callbacks} if callbacks else {})},
@@ -3537,6 +3539,28 @@ def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
     sources = filter(None, map(mount_host_source, mounts))
     return {source: os.path.realpath(source) if mount_source_is_path(source)
             else source for source in sources}
+
+
+def _removed_failed_container(run_id: str, created: list[str]) -> bool:
+    """Remove, by the id docker gave it, the container of a `start` that
+    failed. False, and said, when it may still be there: it holds the run's
+    directories, so they stay."""
+    for cid in created:
+        try:
+            res = sh([DOCKER, "rm", "-f", cid])
+        except OSError as exc:
+            problem = str(exc)
+        else:
+            if res.returncode == 0 or _is_missing_container_answer(res.stderr, cid):
+                continue
+            problem = res.stderr.strip()
+        print(f"ralphctl: warning: the container of the failed start, "
+              f"{cid[:12]}, could not be removed: {problem}\n"
+              f"  remove both by hand: docker rm -f {cid[:12]}; "
+              f"ralphctl rm {run_id} --force",
+              file=sys.stderr)
+        return False
+    return True
 
 
 def _drop_launch_record(cdir: Path) -> None:

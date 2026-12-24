@@ -383,13 +383,14 @@ docker run -d --name ralphd-<run-id> --init \
   image id docker observed once the container is up (if that write fails, it
   warns and the first record stands). A record the writer refuses ends `start`
   with exit `2` before `docker run`. A `start` drops the record a deleted run
-  of the id left, and one that fails leaves none: whatever fails between the
-  first write and the end of `docker run` (a refused `docker run`, a docker
-  client that cannot be executed, an interrupt) removes the run, config and
-  control-token directories. Only an interrupt after docker gave the container
-  an id leaves them, since that container may run. `rm` and the hub's delete
-  remove the record with the config directory. `resume` neither reads nor
-  writes it.
+  of the id left, and one that fails leaves none: whatever fails up to the
+  write of `host.json` (a refused `docker run`, a docker client that cannot be
+  executed, an interrupt), it removes the record, then the container docker
+  made for this launch, by its id, then the run, config and control-token
+  directories. If that container cannot be removed, the directories stay
+  without the record, and stderr gives the commands that remove both. `rm` and
+  the hub's delete remove the record with the config directory. `resume`
+  neither reads nor writes it.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -7912,8 +7913,9 @@ record, so no event is missed, even when the run ends before `start` returns. `s
 --json` then adds `"callbacks": ["cb-…"]`, and without the option its output has no
 such field. An empty command or one longer than 8 KiB exits `2` before anything is
 created. A registration that cannot be stored exits `1` before `docker run`, after
-removing what `start` had created. A failed `docker run` removes the registrations
-and the run file with the run's directories, its control directory included. A
+removing what `start` had created. A `start` that fails later, up to its write of
+`host.json`, removes the registrations and the run file with the run's directories,
+its control directory included, unless its container cannot be removed (§3.2). A
 callback process that cannot be started changes no exit code. When an argument begins
 with `--on-event` or an accepted abbreviation of it, no usage error of `start` repeats
 an argument, which can be part of an unquoted command (§10.4 has the whole rule).

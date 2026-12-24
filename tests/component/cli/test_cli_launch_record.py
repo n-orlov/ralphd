@@ -367,14 +367,92 @@ def test_an_interrupted_docker_run_leaves_no_record(ctl, monkeypatch):
     assert _nothing_left(ctl)
 
 
-def test_an_interrupt_after_the_container_was_created_keeps_its_record(ctl, monkeypatch):
+def _made_then(ctl, monkeypatch, end) -> list[str]:
+    """`docker run` makes its container, then does `end()`. Gives the containers' ids."""
+    run = ctl.fake._run
+    made: list[str] = []
+
+    def spy(args):
+        run(args)
+        made.append(ctl.fake.containers[-1].id)
+        return end()
+
+    monkeypatch.setattr(ctl.fake, "_run", spy)
+    return made
+
+
+def _interrupt(*args, **kwargs):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("on_event", [(), ("--on-event", "true")], ids=["plain", "on-event"])
+def test_an_interrupt_after_the_container_was_created_leaves_neither(ctl, monkeypatch, on_event):
+    made = _made_then(ctl, monkeypatch, _interrupt)
+    ctl.fake.add_container("bystander")
+
+    with pytest.raises(KeyboardInterrupt):
+        ctl.start(RUN, "--port", "45000", "--image", IMAGE, *on_event)
+
+    assert ctl.of("rm") == [["rm", "-f", made[0]]]
+    assert [c.name for c in ctl.fake.containers] == ["bystander"]
+    assert _nothing_left(ctl)
+
+
+def test_an_interrupt_with_an_id_but_no_container_leaves_no_record(ctl, monkeypatch):
     _raising(ctl, monkeypatch, KeyboardInterrupt(), cid="c" * 64)
 
     with pytest.raises(KeyboardInterrupt):
         ctl.start(RUN, "--port", "45000", "--image", IMAGE)
 
-    assert _record(ctl)["image"]["image"] == IMAGE
+    assert _nothing_left(ctl)
+
+
+def test_a_failed_docker_run_that_made_a_container_removes_it(ctl, monkeypatch):
+    made = _made_then(ctl, monkeypatch, lambda: ("", 127, "docker: cannot start"))
+
+    _start(ctl, returncode=1)
+
+    assert ctl.of("rm") == [["rm", "-f", made[0]]]
+    assert ctl.fake.containers == [] and _nothing_left(ctl)
+
+
+@pytest.mark.parametrize("step", ["write_run_namespace", "_image_record_fields"])
+def test_a_start_that_fails_once_its_container_is_up_leaves_neither(ctl, monkeypatch, step):
+    real = getattr(cli, step)
+
+    def fails(*args):
+        if ctl.fake.containers:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(cli, step, fails)
+
+    with pytest.raises(KeyboardInterrupt):
+        ctl.start(RUN, "--port", "45000", "--image", IMAGE)
+
+    assert len(ctl.of("run")) == 1
+    assert ctl.fake.containers == [] and _nothing_left(ctl)
+
+
+def test_a_failed_start_whose_container_stays_leaves_the_run_without_a_record(ctl, monkeypatch,
+                                                                              capsys):
+    made = _made_then(ctl, monkeypatch, _interrupt)
+    ctl.fake.rm_error = "Error response from daemon: busy"
+
+    with pytest.raises(KeyboardInterrupt):
+        ctl.start(RUN, "--port", "45000", "--image", IMAGE)
+
+    assert not (ctl.config_dir(RUN) / LAUNCH_FILE).exists()
     assert (ctl.registry / "runs" / RUN).is_dir()
+    err = capsys.readouterr().err
+    assert "busy" in err and f"docker rm -f {made[0][:12]}; ralphctl rm {RUN} --force" in err
+
+    ctl.fake.rm_error = None
+    ctl.fake(["rm", "-f", made[0][:12]])
+    res = ctl.run("rm", RUN, "--force", "--yes")
+
+    assert res.returncode == 0, res.stderr
+    assert not (ctl.registry / "runs" / RUN).exists() and not ctl.config_dir(RUN).exists()
 
 
 def test_a_resume_whose_docker_client_cannot_be_executed_says_so(ctl, monkeypatch):
