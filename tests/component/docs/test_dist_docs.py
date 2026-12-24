@@ -10,10 +10,14 @@ of them; the members of every module's constant are unioned. A module that canno
 an optional dependency is missing is skipped. A member counts as named when the page holds it in
 backticks, and it has to be named where the page owns it (:data:`OWNERS`), so that removing it from its
 table is found although prose elsewhere still mentions it.
+
+The limits of the evidence (the model's and the tests') stand in their own subsection of the known
+limits, apart from the limits of the package, and docs/testing.md names the e2e dist modules.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import pkgutil
 import re
@@ -26,6 +30,7 @@ import ralphd.dist
 
 REPO = Path(__file__).resolve().parents[3]
 DOC = REPO / "docs" / "distributed.md"
+TESTING_DOC = REPO / "docs" / "testing.md"
 
 REGISTRIES = (
     "FRAME_TYPES",
@@ -294,3 +299,76 @@ def test_a_removed_or_two_sentence_known_limit_is_reported_missing():
         assert name in missing_limits(page(kept))
         split = [f"{entry} And more." for entry in entries if entry not in kept]
         assert name in missing_limits(page(kept + split))
+
+
+EVIDENCE_HEADING = "\n### Limits of the evidence\n"
+EVIDENCE_ONLY = "limits of the evidence for the protocol only"
+# the drain sets are a limit of the tests, stated beside the model's limits and not as one of F.3's
+EVIDENCE_LIMITS: dict[str, tuple[str, ...]] = {
+    **{name: KNOWN_LIMITS[name] for name in (
+        "model bounds", "completed families", "not modelled", "tests not exhaustive")},
+    "drain sets": (
+        "gate drains each of its 300 schedules from three states only",
+        "its last one and two drawn earlier ones",
+        "full matrix drains just 20 fixed schedules from every state each visits",
+    ),
+}
+
+
+def misplaced_evidence_limits(doc_text: str) -> list[str]:
+    """The evidence limits not stated as such: absent from their subsection, or stated outside it too."""
+    before, found, rest = doc_text.partition(EVIDENCE_HEADING)
+    section = re.split(r"\n##+ ", rest, maxsplit=1)[0]
+    if not found or EVIDENCE_ONLY not in " ".join(section.split("\n- ", 1)[0].split()):
+        return sorted(EVIDENCE_LIMITS)
+    inside = known_limit_entries("\n## Known limits (F.3)\n" + section)
+    outside = known_limit_entries(before + rest[len(section):])
+
+    def stated(entries: list[str], phrases: tuple[str, ...]) -> bool:
+        return any(all(phrase in entry for phrase in phrases) for entry in entries)
+
+    return sorted(
+        name for name, phrases in EVIDENCE_LIMITS.items()
+        if not stated(inside, phrases) or stated(outside, phrases)
+    )
+
+
+def test_the_doc_states_the_evidence_limits_as_limits_of_the_evidence_only():
+    text = DOC.read_text(encoding="utf-8")
+    assert misplaced_evidence_limits(text) == []
+    # unsaid, the whole subsection is refused; an entry moved among the package's limits is named
+    assert misplaced_evidence_limits(text.replace("protocol only", "protocol")) == sorted(EVIDENCE_LIMITS)
+    head, section = text.split(EVIDENCE_HEADING)
+    entry = re.search(r"^- The gate drains .*(?:\n  .*)*\n", section, flags=re.MULTILINE)[0]
+    moved = head + entry + EVIDENCE_HEADING + section.replace(entry, "")
+    assert misplaced_evidence_limits(moved) == ["drain sets"]
+    copied = head + entry + EVIDENCE_HEADING + section
+    assert misplaced_evidence_limits(copied) == ["drain sets"]
+
+
+E2E_DIST = "tests/e2e/test_dist_"
+# the two drain sets as docs/testing.md words them, and where the exhaustive one is excepted
+DRAIN_SETS = (
+    "drains each of them from its last state and two drawn earlier ones",
+    "drains 20 fixed schedules from every state each visits",
+    "exception is the exhaustive drain set",
+)
+
+
+def e2e_dist_mismatch(text: str, modules: list[str]) -> list[str]:
+    """Modules the page does not name, and names of the page that no module answers to."""
+    named = {token for token in re.findall(r"`([^`\n]+)`", text) if token.startswith(E2E_DIST)}
+    unnamed = [m for m in modules if not any(fnmatch.fnmatch(m, token) for token in named)]
+    stale = [token for token in named if not fnmatch.filter(modules, token)]
+    return sorted(unnamed + stale)
+
+
+def test_the_testing_doc_names_both_drain_sets_and_the_e2e_dist_modules():
+    text = TESTING_DOC.read_text(encoding="utf-8")
+    modules = [path.relative_to(REPO).as_posix() for path in (REPO / "tests" / "e2e").glob("test_dist_*.py")]
+    assert e2e_dist_mismatch(text, modules) == []
+    assert [words for words in DRAIN_SETS if words not in " ".join(text.split())] == []
+    planted = [*modules, E2E_DIST + "unnamed.py"]
+    assert e2e_dist_mismatch(text, planted) == [E2E_DIST + "unnamed.py"]
+    gone = E2E_DIST + "l2_docker.py"
+    assert e2e_dist_mismatch(text, [m for m in modules if m != gone]) == [gone]

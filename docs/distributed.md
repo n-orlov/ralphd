@@ -662,8 +662,8 @@ holds due by the drain's end must be committed.
 
 ### The schedule suite
 
-`tests/component/distributed/test_dist_schedules*.py` run 300 schedules of 30 steps over the two nodes and
-three runs, in batches of one: batch *b* holds the index *b*, one test each, named `test_batch[batchNN]`
+`tests/component/distributed/test_dist_schedules_00.py` to `_14.py` run 300 schedules of 30 steps over the
+two nodes and three runs, in batches of one: batch *b* holds the index *b*, one test each, named `test_batch[batchNN]`
 (`ralphd.testing.distfake.batches`), 20 batches to a module. Each schedule asks J1 and J3 to J8 after every
 transition, and J2 of the history as far as it goes after every transition and in full at each verdict.
 
@@ -1888,9 +1888,10 @@ The protocol's model takes these as given, so only tests on real processes can c
 - The engine itself refuses a command bound to another epoch.
 - The drain bound holds against real timing.
 
-### Limits of the model's evidence
+### Limits of the evidence
 
-These are limits of the evidence for the protocol, not of the code:
+These are limits of the evidence for the protocol only, from its model and from the tests: none of them is a
+limit of the package.
 
 - An executable model checked the core of the protocol P exhaustively per family at small bounds (one
   controller, two installations, two runs, two epochs, two events, three links, and one controller, two
@@ -1902,3 +1903,6 @@ These are limits of the evidence for the protocol, not of the code:
   installations, launcher isolation, that a command refused offline binds nothing, the codec, the rules
   this package adds beyond it or the drain bound against real timing.
 - The package's tests go further than the model and are still not exhaustive.
+- The gate drains each of its 300 schedules from three states only, its last one and two drawn earlier ones,
+  and the full matrix drains just 20 fixed schedules from every state each visits, so a state of the other
+  280 from which the run would not settle can be missed.

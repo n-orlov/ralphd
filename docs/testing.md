@@ -890,8 +890,10 @@ and never sets a `STUB_*` variable ([ratchets](#the-fake-clock-and-nested-pytest
 
 The distributed package (`src/ralphd/dist/`, specified in [distributed.md](distributed.md)) follows the same order.
 Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that drive its controller, worker and
-launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`,
-and those e2e dist modules run in the full matrix. Test support (the fake engine, the frame fault proxy and the
+launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`.
+The e2e dist modules, which run in the full matrix, are `tests/e2e/test_dist_l2_docker.py` (the L2 stack),
+`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy) and `tests/e2e/test_dist_drain_states_*.py`
+(the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy and the
 schedule driver) lives only in `src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
 read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
 a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
@@ -900,6 +902,11 @@ this package's own child processes (no docker, no CLI), so they stay in the comp
 does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
 it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
 can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
+
+The 300 seeded schedules are drained in two sets. The gate, in `tests/component/distributed/test_dist_schedules_00.py` to `_14.py`,
+drains each of them from its last state and two drawn earlier ones. The full matrix, the exhaustive drain set,
+drains 20 fixed schedules from every state each visits: schedule 0 and the contradiction schedules of ordinals
+0 to 18.
 
 The per-task recipe:
 
