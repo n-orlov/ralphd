@@ -380,10 +380,11 @@ def record_reads_and_docker_calls(monkeypatch, desk) -> list[str]:
 @pytest.mark.parametrize("record", ["intact", "missing", "damaged", "missing-with-job-yaml"])
 @pytest.mark.parametrize("found", ["running", "prefix-lost", "prefix-damaged", "another-running",
                                    "another-exited", "none"])
-def test_an_established_run_is_refused_with_5_before_its_launch_record_is_read(
+def test_an_established_run_is_refused_with_5_whatever_its_launch_record(
         desk, monkeypatch, found, record, emptied):
-    """H.2's order: the running container, F.2 and F.3, and only then the launch record. An
-    empty run directory, or a lost launch record, makes no half-made start of the run."""
+    """H.2's order: the running container, F.2 and F.3, and only then the launch record, which is
+    read after a refusal of F.2's record alone, to name both (H.3). An empty run directory, or a
+    lost launch record, makes no half-made start of the run."""
     monkeypatch.setenv("RALPHD_LABEL_PREFIX", "ops.team_7")
     assert desk.cli(*start_argv(desk, True)).returncode == 0
     if emptied:
@@ -413,11 +414,14 @@ def test_an_established_run_is_refused_with_5_before_its_launch_record_is_read(
     assert said.get(found, "label prefix of run my-run is not known") in result.stderr
     assert files(desk) == held
     # a damaged prefix record leaves no name to ask docker about
-    assert seen == ([] if found == "prefix-damaged" else ["inspect"])
+    assert seen == {"prefix-lost": ["inspect", "record"],
+                    "prefix-damaged": ["record"]}.get(found, ["inspect"])
+    both = found.startswith("prefix-") and record != "intact"
+    assert ("no intact launch record" in result.stderr) == both, result.stderr
 
 
 @pytest.mark.parametrize("record", ["intact", "missing"])
-def test_an_emptied_run_directory_is_resumed_from_an_intact_launch_record_only(
+def test_an_emptied_run_directory_needs_an_intact_launch_record_or_the_choice(
         desk, monkeypatch, record):
     monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
     assert desk.cli(*start_argv(desk, True)).returncode == 0

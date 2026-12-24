@@ -447,15 +447,17 @@ separate line, and never changing the tag's own spelling.
 mid-run, so it prefers that record over re-resolving anything, ranked:
 
 1. `--image <ref>` pins, as everywhere else;
-2. **the image this run started on**, from its own run state — by reference
+2. **the image this run started on**, from its
+   [launch record](#the-launch-record) — by reference
    while the reference still names the recorded id, by the recorded **id** once
    a mutable tag (`ralphd:dev`) has moved. Nothing is hashed and nothing is
    built on this path, so a resume after you edited the sources (or the
    Dockerfile) continues on the same image it always ran;
 3. the recipe from `job.yaml` (`base_image:`/`dockerfile:`), replayed — and
    rebuilt if it now means something else — but only once the recorded image is
-   genuinely gone from the daemon;
-4. `ralphd:dev`, for a pre-v0.6 run dir that recorded neither.
+   genuinely gone from the daemon, or when a run without an intact record is
+   resumed with `--default-image`;
+4. `ralphd:dev`, for a run that has no recipe.
 
 Every step down from 2 is a warning on stderr naming what could not be
 reproduced; none of them refuses the resume.
@@ -3943,7 +3945,8 @@ continues the job instead of re-planning; `resume` just has to reproduce
   path(s) are recorded in the run's [launch record](#the-launch-record) — as
   `workspace` for a single unnamed mount, `workspaces` (name→path) for the
   multi-repo case — and reused verbatim; the positional resume command never
-  needs `--workspace` itself).
+  needs `--workspace` itself, and refuses it. A run without an intact record
+  needs [the explicit choice](#resume-without-a-record)).
 - The recorded `.api-token`, if any (`-e RALPHD_API_TOKEN=...`), so the
   same client-side token keeps working against the new container. Read from
   `<control-creds-dir>` (task 003, requirement A, #201 -- host-only, never
@@ -4110,8 +4113,31 @@ intact record `resume` takes those three from it, or `--image` and
 `--network`, never from the run directory's `host.json`, and it moves no legacy
 token file. Once the new container is up it writes what it ran there; a failed
 `docker run` leaves the record as it was, and a record it could not read back
-(larger than 64 KiB) exits `2` before `docker run`. A run without an intact
-record is resumed from `host.json`.
+(larger than 64 KiB) exits `2` before `docker run`.
+
+<a id="resume-without-a-record"></a>**A run without an intact record** (one
+from before 0.44.0, or a record that is missing, damaged, cut short, a symlink,
+another run's or incomplete) is not resumed from `host.json`. `resume` exits
+`2`, changes nothing and names the record's path, why it is not intact and the
+options to add. Give the whole launch choice:
+
+| what | options |
+|---|---|
+| the workspaces | `--workspace DIR[:NAME]` (repeatable, spelled and checked as at `start`; two or more each need a name of their own) or `--no-workspace` |
+| the image | `--image REF`, or `--default-image` (`job.yaml`'s recipe rebuilt, else `ralphd:dev`) |
+
+```bash
+ralphctl resume <run-id> --workspace ~/src/project --image ralphd:dev
+```
+
+`--network` stays optional; without it the run gets docker's default network. A
+partial choice is refused, naming what is missing. The resume then records what
+it ran, so the next one needs no options; with an intact record `--workspace`,
+`--no-workspace` and `--default-image` exit `2`. An old run's `host.json`, in
+its run directory, names the workspaces, image and network it used; check them
+before you copy them into the options, since the job could write that file.
+When the run's label prefix is not known either, one message names both and the exit code is `5`.
+`doctor --fix` chooses nothing, so it cannot resume such a run.
 
 **One launch at a time.** `start` and `resume` hold the run's `launch.lock`, in
 the same directory, until `launch.json` and `host.json` are written; the file
@@ -4134,12 +4160,12 @@ minutes exits `5`, with a message to try again when that launch ends.
 to the launch record's network), `--no-detach` mirror
 `start`'s flags of the same name. `--image` on `resume` pins as always; with no
 flag, `resume` **reproduces the image this run started on** — the reference and
-content id in the run's launch record (`imageId`; `host.json`'s for a run
-without an intact record), reused without hashing
+content id in the run's launch record (`imageId`; a run without an intact
+record takes `--image` or `--default-image`), reused without hashing
 or building anything, even after the sources or the Dockerfile changed. Only
 when that image is gone from the daemon does it fall back to replaying the
 `base_image:`/`dockerfile:` recipe recorded in `job.yaml`, and to `ralphd:dev`
-for a run that recorded neither; every step down is a warning on stderr. The
+for a run that has neither; every step down is a warning on stderr. The
 full ranking is under "Resuming on the same image" in `start` above.
 The resolved `pi` config and creds/skills
 are restored too, since the container entrypoint re-copies `/config/pi`

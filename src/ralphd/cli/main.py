@@ -1736,6 +1736,16 @@ def _parse_workspace_specs(specs: list[str]) -> list[tuple[str | None, Path]]:
     return out
 
 
+def _workspace_layout(specs: list[str]) -> list[tuple[str | None, Path]]:
+    """`_parse_workspace_specs` plus the layout rule `start` and `resume` share:
+    one directory may go without a name, two or more each need one."""
+    parsed = _parse_workspace_specs(specs)
+    if len(parsed) > 1 and any(name is None for name, _ in parsed):
+        die(2, "when more than one --workspace is given, every one "
+               "needs a name: --workspace DIR:NAME")
+    return parsed
+
+
 # ------------------------------------------------------- job image (#20 H1)
 # Producing the job image, as opposed to hashing its inputs (cli/image.py) or
 # selecting somebody else's tag. `container/Dockerfile` has existed since v0.1
@@ -3403,15 +3413,12 @@ def _start(args, held: contextlib.ExitStack):
     _bind_task_record_mount(run_id, mounts)
     ws: Path | None = None          # single-unnamed workspace (legacy path)
     ws_named: dict[str, Path] = {}  # name -> host path (multi-workspace)
-    ws_specs = _parse_workspace_specs(args.workspace or [])
+    ws_specs = _workspace_layout(args.workspace or [])
     if len(ws_specs) == 1 and ws_specs[0][0] is None:
         ws = ws_specs[0][1]
         mounts += ["-v", f"{ws}:/workspace"]
     else:
         for name, path in ws_specs:
-            if name is None:
-                die(2, "when more than one --workspace is given, every one "
-                       "needs a name: --workspace DIR:NAME")
             mounts += ["-v", f"{path}:/workspace/{name}"]
             ws_named[name] = path
         if ws_named:
@@ -4072,8 +4079,9 @@ def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
 
     1. `--image` pins, as everywhere else.
     2. **the image this run started on**, `prev_meta`: the image record of its
-       launch record, or `host.json` for a run without an intact one (the
-       reference plus the daemon-observed content id). It is
+       launch record, empty for a run without an intact one, whose choice is
+       `--image` or `--default-image` (the reference plus the daemon-observed
+       content id). It is
        reproduced exactly -- by reference while that reference still names the
        recorded image, by the recorded *id* once the reference has moved -- and
        on this path **no hash is computed and no build runs**: a resume after
@@ -4610,6 +4618,12 @@ def cmd_resume(args):
     optional `--iterations +N` budget top-up written into the existing
     job.yaml before the container starts.
 
+    PRD v0.44 H: the workspaces, the image and the network come from the run's
+    launch record in its config dir. A run without an intact one (a run from
+    before 0.44.0, say) is refused unless the options give the whole launch
+    choice: `--workspace` or `--no-workspace`, and `--image` or
+    `--default-image`. `host.json`, which the job can write, is not read.
+
     Task 004 (#94 (c)+(d)): `--approaches`/`--timeout`/`--iteration-timeout`
     take the same `+N|N` spec and land in job.yaml's `max_approaches`/
     `job_timeout_s`/`iteration_timeout_s`, right next to `--iterations`'s
@@ -4670,16 +4684,50 @@ _NOT_COMPLETE = "a `ralphctl start` of the run is not complete, or never was"
 
 
 def _never_launched(run_id: str) -> str | None:
-    """Why a run without an intact launch record cannot be one from before
-    0.44.0, which has its `job.yaml` and files in its run directory."""
+    """Why there is nothing that a launch choice could resume: a run without an
+    intact launch record still has its `job.yaml`."""
     if not config_root(run_id).is_dir():
         return _CONFIG_DIR_GONE
     if not (config_root(run_id) / "job.yaml").exists():
         return _NOT_COMPLETE
-    if not any(run_root(run_id).iterdir()):
-        return (f"the run directory {run_root(run_id)} is empty: a `ralphctl "
-                "start` of the run is not complete, or its files were removed")
     return None
+
+
+def _launch_refusal(args, run_id: str, record: dict | None,
+                    not_intact: str | None) -> str | None:
+    """H.3: why the launch record, with the options given, refuses this resume.
+    An intact one fixes the workspaces; without one the options must be the
+    whole launch choice. Nothing is taken from `host.json`."""
+    path = config_root(run_id) / LAUNCH_FILE
+    if record is not None:
+        given = [flag for flag, on in (("--workspace", args.workspace),
+                                       ("--no-workspace", args.no_workspace),
+                                       ("--default-image", args.default_image))
+                 if on]
+        if not given:
+            return None
+        return (f"ralphctl resume: {', '.join(given)} cannot be used: this run "
+                f"has a launch record at {path}, which keeps the workspaces of "
+                "`start` and names the image (--image and --network still "
+                "change theirs)")
+    missing = []
+    if not (args.workspace or args.no_workspace):
+        missing.append(("the workspaces",
+                        "(--workspace DIR[:NAME] ... | --no-workspace)"))
+    if not (args.image or args.default_image):
+        missing.append(("the image", "(--image REF | --default-image)"))
+    if not missing:
+        return None
+    why = not_intact
+    if not any(run_root(run_id).iterdir()):
+        why = (f"{why}; the run directory {run_root(run_id)} is empty: a "
+               "`ralphctl start` of the run is not complete, or its files were "
+               "removed")
+    what, options = zip(*missing)
+    return (f"ralphctl resume: there is no intact launch record at {path} "
+            f"({why}), and the launch choice lacks {' and '.join(what)} -- "
+            "nothing was changed, and nothing is taken from host.json. Add the "
+            f"options: ralphctl resume {run_id} {' '.join(options)}")
 
 
 def _resume_container(args, launches, locked: bool) -> str:
@@ -4707,16 +4755,42 @@ def _resume_container(args, launches, locked: bool) -> str:
     if half_made:
         _die_not_launched(run_id, _NOT_COMPLETE)
     if job_container.refusal:
-        die(5, job_container.refusal)
-    # H.1/H.2: with an intact launch record, what this resume puts on the host
-    # comes from it, never from `host.json`, which the job can write.
-    record, _not_intact = read_launch_record(cdir, run_id)
+        refusal = job_container.refusal
+        # H.3: when F.2's record refuses, the launch record is checked too,
+        # and one message names both.
+        if _run_namespace(run_id).prefix is None:
+            also = _launch_refusal(args, run_id,
+                                   *read_launch_record(cdir, run_id))
+            if also:
+                refusal = f"{refusal}\n{also}"
+        die(5, refusal)
+    # H.1/H.2: what this resume puts on the host comes from the intact launch
+    # record, or from the options, never from `host.json`, which the job can
+    # write.
+    record, not_intact = read_launch_record(cdir, run_id)
     # Without the lock there was no config directory to take it in: one that is
     # there by now is a `start`'s that is under way.
     never_launched = _never_launched(run_id) if record is None else None
     if never_launched or not locked:
         _die_not_launched(run_id, never_launched or
                           "a `ralphctl start` of the run is under way")
+    refusal = _launch_refusal(args, run_id, record, not_intact)
+    if refusal:
+        die(2, refusal)
+    # H.3: the chosen workspaces are checked as `start` checks its own, here,
+    # before anything is changed.
+    ws: str | None = None
+    ws_named: dict[str, str] = {}
+    if record is not None:
+        ws, ws_named = record["workspace"], record["workspaces"]
+    elif args.workspace:
+        chosen = _workspace_layout(args.workspace)
+        if len(chosen) == 1 and chosen[0][0] is None:
+            ws = str(chosen[0][1])
+        else:
+            ws_named = {name: str(path) for name, path in chosen}
+            if len(ws_named) != len(chosen):
+                die(2, "every --workspace needs a name of its own")
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.
@@ -4758,17 +4832,14 @@ def _resume_container(args, launches, locked: bool) -> str:
         # exited/stopped container occupying the name -- `docker run --name`
         # refuses to reuse a name already in use by any container.
         sh([DOCKER, "rm", "-f", job_container.id])
-    # A run without an intact record is still resumed from `host.json`.
-    prev_meta = host_meta(run_id) if record is None else record
-    prev_image = prev_meta if record is None else record["image"]
     # `--image` on resume pins as always; with no flag, reproduce the image this
     # run started on (task 036, H4), falling back to the recipe it started with
-    # (task 035) only when that image is gone.
-    resolved_image = _resume_image(args.image, job, prev_image)
+    # (task 035) only when that image is gone, or, without an intact record,
+    # when the choice is `--default-image`.
+    resolved_image = _resume_image(args.image, job,
+                                   record["image"] if record else {})
     args.image = resolved_image["image"]
 
-    ws = prev_meta.get("workspace")
-    ws_named: dict[str, str] = prev_meta.get("workspaces") or {}
     port = args.port or free_port()
     mounts = ["-v", f"{rdir}:/run/ralphd", "-v", f"{cdir}:/config:ro"]
     # Task 020 (E.4): reproduce the same bind on every `resume` -- a run dir
@@ -4866,7 +4937,7 @@ def _resume_container(args, launches, locked: bool) -> str:
     _job_identity_args(run_id, prefix, docker_args, env_args)
     # --network on resume overrides; otherwise reuse what start recorded so a
     # resumed job keeps the same connectivity its PRD was written against.
-    network = args.network or prev_meta.get("network")
+    network = args.network or (record["network"] if record else None)
     port_args = _network_args(network, args.api_bind, port,
                               docker_args, env_args)
     if allow_docker:
@@ -4886,18 +4957,18 @@ def _resume_container(args, launches, locked: bool) -> str:
 
     cmd = [DOCKER, "run", "-d", "--name", name, "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
-    launch = None
-    if record is not None:
-        # H.2: what this resume runs, written once the container is up. A
-        # record that could not be read back is refused before `docker run`.
-        launch = _launch_record(
-            run_id, workspace=ws, workspaces=ws_named,
-            image={**resolved_image, "imageId": None}, network=network,
-            mount_sources=record["mountSources"])
-        try:
-            check_launch_record(cdir, run_id, launch)
-        except LaunchRecordError as exc:
-            die(2, f"the launch record cannot be written: {exc}")
+    # H.2: what this resume runs, written once the container is up. A record
+    # that could not be read back is refused before `docker run`. Without one
+    # before (H.4), the wiring's sources are resolved and recorded anew.
+    launch = _launch_record(
+        run_id, workspace=ws, workspaces=ws_named,
+        image={**resolved_image, "imageId": None}, network=network,
+        mount_sources=(record["mountSources"] if record
+                       else _resolved_mount_sources(wiring["mounts"])))
+    try:
+        check_launch_record(cdir, run_id, launch)
+    except LaunchRecordError as exc:
+        die(2, f"the launch record cannot be written: {exc}")
     # read before the engine starts and writes: where this launch's part of
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
@@ -4929,10 +5000,9 @@ def _resume_container(args, launches, locked: bool) -> str:
         meta["workspace"] = ws
     elif ws_named:
         meta["workspaces"] = ws_named
-    if launch is not None:
-        launch["image"]["imageId"] = meta.get("imageId")
-        _write_observed_launch_record(cdir, run_id, launch,
-                                      "the launch record was not updated")
+    launch["image"]["imageId"] = meta.get("imageId")
+    _write_observed_launch_record(cdir, run_id, launch,
+                                  "the launch record was not updated")
     # not part of what the command prints
     write_in_run_dir(rdir, "host.json",
                      json.dumps({**meta, "recordOffset": record_offset}, indent=2))
@@ -10591,6 +10661,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
             run_id=run_id, iterations=None, approaches=None, timeout=None,
             iteration_timeout=None, image=args.image, port=None,
             api_bind="127.0.0.1", network=None,
+            # H.3: no launch choice is ever made for the operator
+            workspace=None, no_workspace=False, default_image=False,
             # Issue #297: None = replay the docker access the run recorded
             # (never grant one it did not have, never silently drop one).
             allow_docker=None,
@@ -11951,11 +12023,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="change what the run does at a dead end (v0.41 A); "
                         "written to job.yaml's `dead_end` with source "
                         "`resume`")
-    s.add_argument("--image", default=None,
-                   help="pin the image this resume runs; defaults to replaying "
-                        "the image recipe the run started with (its "
-                        "base_image/dockerfile), or "
-                        f"{DEFAULT_IMAGE} for a run that recorded none")
+    _ws = s.add_mutually_exclusive_group()
+    _ws.add_argument("--workspace", action="append", metavar="DIR[:NAME]",
+                     help="only for a run without an intact launch record, "
+                          "which needs it or --no-workspace: host dir to mount "
+                          "at /workspace (repeatable, spelled as at `start`)")
+    _ws.add_argument("--no-workspace", action="store_true",
+                     help="only for a run without an intact launch record: "
+                          "resume it with no workspace")
+    _img = s.add_mutually_exclusive_group()
+    _img.add_argument("--image", default=None,
+                      help="pin the image this resume runs; defaults to the "
+                           "image in the run's launch record (a run without an "
+                           "intact one needs this or --default-image)")
+    _img.add_argument("--default-image", action="store_true",
+                      help="only for a run without an intact launch record: "
+                           "rebuild the image recipe in job.yaml (its "
+                           "base_image/dockerfile), or run "
+                           f"{DEFAULT_IMAGE} for a run that has none")
     s.add_argument("--llm-header", action="append", metavar="NAME:VALUE|NAME=VALUE",
                    help="override the header(s) persisted at `start` time "
                         "(task 045, #177; repeatable, `Name=value` also "
@@ -11967,8 +12052,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int)
     s.add_argument("--api-bind", default="127.0.0.1")
     s.add_argument("--network", default=None, metavar="NET",
-                   help="docker network override; defaults to the network "
-                        "recorded at start time")
+                   help="docker network override; defaults to the network in "
+                        "the run's launch record, and to docker's default for "
+                        "a run without an intact one")
     # Issue #297: tri-state -- None (neither flag) replays the run's record.
     _dg = s.add_mutually_exclusive_group()
     _dg.add_argument("--allow-docker", dest="allow_docker", action="store_const",

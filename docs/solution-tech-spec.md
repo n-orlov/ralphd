@@ -1972,7 +1972,7 @@ adjudication/evidence records. File names below are the constants in
 | Findings, petition adjudications, cure lineage and debt | `review-findings.*`, `verdict-gate-findings.*`, `review-verdict-early.json`, `petition-adjudications.json` (root-owned and MAC-keyed, [`petitions.py`](../src/ralphd/engine/petitions.py)), `cure-lineage.json`, `debt.*`. |
 | `run-record.json`, `run-record.md` | Engine-generated accounting written on every terminal or hold write: header, usage (with the payer table when stamped), approach history, petitions, consumed steers, operator amendments (the record's `operatorRulings` section), notifications sent and debt ([`run_record.py`](../src/ralphd/engine/run_record.py)). |
 | `artifacts/`, reflection output and suggestions | Deliverables, `artifacts/router/decisions.jsonl` and optional post-run analysis. |
-| Host `host.json`, config wiring and `control/<run-id>/` | Container/API location, selected image/network/recipe and launch inputs replayed by `resume`; `.api-token`/`.control-token` live in the host-only `control/<run-id>/` directory, which is never mounted into a container ([`cmd_start`](../src/ralphd/cli/main.py)). |
+| Host `host.json`, config wiring and `control/<run-id>/` | Container/API location and the selected image/network/workspaces for display (`resume` replays the config directory's `launch.json`, not these); `.api-token`/`.control-token` live in the host-only `control/<run-id>/` directory, which is never mounted into a container ([`cmd_start`](../src/ralphd/cli/main.py)). |
 
 Task reads distinguish fresh, stale fallback, and unreadable state. A parse failure
 must not silently become an empty plan or a claim that zero tasks remain. Atomic

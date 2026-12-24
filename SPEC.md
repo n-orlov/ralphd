@@ -128,7 +128,7 @@ SonarQube — arrive as operator-prepared env files that the agent sources on de
 | **R6** | **Secrets never reach disk or a transcript.** Credentials arrive as `<name>.env` files, are placed at `~/.creds/*.env` (mode `0600`) by the engine itself, and are never auto-exported into the agent's environment; only file *names* ever reach the run dir, the persisted job config, or a log line. On top of the prompt rule, redaction is **mechanical**: known secret values are scrubbed from `output.jsonl` at write time, from `events.jsonl` at emit time, and again as `GET /logs` serves. The redaction set is memory-only and no route returns it. | Otherwise one `cat` of a cred file, or one `docker inspect` of the engine container, writes a live token into host-visible history permanently — which prompt guidance alone demonstrably does not prevent. Persisting the redaction map to enable a second pass would put every secret on disk next to the transcript it protects, so that is forbidden too. |
 | **R7** | **Unknown cost reads as unknown, never as `$0.0000`.** An iteration with tokens but no provider-quoted price is marked `costPriced: false`; a run total mixing priced and unpriced iterations reads *partial*; an optional host-side pricing map may supply a *derived* cost, which lives in its own `costDerivedUSD` field with its own marker and is never merged into provider-reported `costUSD`. | Otherwise a 102M-token run reads as free, a cheap per-hat models table optimises against zeros, and no surface can distinguish "free" from "unmeasured". |
 | **R8** | **The engine cannot be killed by the agent it supervises.** The job container carries `ralphd.role=job` alongside `ralphd.run=<run-id>`, siblings carry `ralphd.role=sibling`, and the container is told its own name via `RALPHD_SELF_CONTAINER_ID`. Every documented cleanup command — prompt, skill example, docs — is the two-filter, sibling-only form. | Otherwise the idiom ralphd itself teaches deletes the job container mid-iteration: that iteration's work and transcript are lost and the run dir is left non-terminal, which is exactly how a run becomes a zombie that `status` reports as healthy and still-running. |
-| **R9** | **A job is resumable from its own run directory.** A fresh `ralphd-engine` over an existing run dir seeds `iterations_used` from the highest *completed* iteration, resumes the recorded approach, skips planning, and treats a topped-up `iterations` as remaining budget. `resume` reproduces the original `docker run` wiring from files (`launch.json`, `llm-wiring.json`, `env-wiring.json`; `host.json` only for a run without a launch record), not from the resuming shell. Concurrency is bounded by an exclusive `flock` on `<run-dir>/.lock`; an on-disk `schemaVersion` newer than the build refuses to run. | Otherwise recovery re-plans from scratch, or — worse — resumes into a credential-less container and fails instantly on every iteration because the `-e` flags only ever existed in the shell that typed `start`. Two engines over one run dir would interleave writes into `status.json` and `events.jsonl`. |
+| **R9** | **A job is resumable from its own run directory.** A fresh `ralphd-engine` over an existing run dir seeds `iterations_used` from the highest *completed* iteration, resumes the recorded approach, skips planning, and treats a topped-up `iterations` as remaining budget. `resume` reproduces the original `docker run` wiring from files (`launch.json`, `llm-wiring.json`, `env-wiring.json`), not from the resuming shell; a run without an intact launch record is resumed only with an explicit launch choice, never from `host.json`. Concurrency is bounded by an exclusive `flock` on `<run-dir>/.lock`; an on-disk `schemaVersion` newer than the build refuses to run. | Otherwise recovery re-plans from scratch, or — worse — resumes into a credential-less container and fails instantly on every iteration because the `-e` flags only ever existed in the shell that typed `start`. Two engines over one run dir would interleave writes into `status.json` and `events.jsonl`. |
 | **R10** | **The CLI's `--json` output is a stable machine interface.** Every command supports it, the schema is stable, human text goes to stderr on that path, and exit codes are documented (`0` success · `1` error · `2` usage · `3` unknown run · `4` API unreachable · `5` invalid in current state · `130` follow interrupted). Followers reconcile against live state: a terminal-state event ends a stream only when it is the log's last event *and* the engine is not live. | Otherwise the documented agent completion-wait (`ralphctl watch <id> --json \| jq …`) returns a *historical* `aborted` from before a resume and exits `0` while the job is still running — failing silently, successfully, and precisely after a crash recovery, which is when supervision matters most. |
 | **R11** | **Steering is never silently discarded.** A steering file is only marked consumed by a phase whose prompt tells the agent to act on it (`planning`, `worker`, `steer`); a `VERIFIED` verdict is refused while anything the exit gate names is outstanding — an **unsettled** steering file (deferred once through `steering_pending_at_verified`, so the ordinary dispatch loop routes it to the `steer` hat at absolute top priority) or a **non-terminal steering-origin task** (`settled` is not `done`, task 013/requirement I, #98); and every terminal `status.json` carries `unconsumedSteering`. | Otherwise a note accepted with `202` while the worker was in flight is recorded as consumed by a review iteration that was never going to act on it, or is stranded forever by a run that went terminal — and a terminal run never reads pending steering again. Gating on the *file* alone was not enough either: a message can be `consumed` with three quarters of the work it asked for undone. |
 | **R12** | **Zero environment coupling.** A job needs a docker daemon, a reachable LLM endpoint, and a writable directory. No cloud service, no CI, no secret manager, no corporate network; the container has no docker socket and no host network unless explicitly opted in. | Otherwise the thing cannot be run on a laptop, which is the only deployment target it has. |
@@ -395,8 +395,25 @@ docker run -d --name ralphd-<run-id> --init \
   without the record, and stderr gives the commands that remove both. `rm` and
   the hub's delete remove the record with the config directory. `resume` takes
   the workspaces, the image and the network from an intact record (§13.1), and
-  writes what it ran once its container is up; for a run without one it reads
-  them from `host.json` and writes no record.
+  writes what it ran once its container is up.
+- **A resume without an intact record** takes nothing from `host.json`. It
+  exits `2`, changes nothing and names the record's path, why it is not intact,
+  what the choice lacks and the options to add, unless the options give the
+  whole launch choice: the workspaces, as `--workspace DIR[:NAME]` (repeatable,
+  with `start`'s spelling, layout rule and checks, a name used twice being
+  refused too) or `--no-workspace`; and the image, as `--image REF` or
+  `--default-image` (what `resume` runs when nothing names an image:
+  `job.yaml`'s recipe, else the default image). `--network` stays optional;
+  without it the run gets the default network. The options are the consent:
+  `ralphctl` asks nothing on a terminal. The resume then goes on as any other,
+  resolves and records the workspaces and the LLM wiring's sources anew, and
+  writes the record once its container is up. With an intact record,
+  `--workspace`, `--no-workspace` and `--default-image` exit `2`. When the
+  prefix record (§3.2) refuses the run and the launch record refuses it too,
+  one message names both and the exit code is `5`. A run from before 0.44.0 has
+  no record, so its first resume needs the choice; `status`, `logs`, `runs`,
+  the hub and `doctor`'s reports read it as before. Automatic resume makes no
+  choice, so it cannot resume such a run.
 - **One launch at a time.** `start` and `resume` hold an exclusive `flock` on
   `<config-dir>/launch.lock` (`take_launch_lock`, `engine/state.py`).
   `resume` takes it before its first check, `start` as soon as it has created
@@ -424,9 +441,11 @@ docker run -d --name ralphd-<run-id> --init \
   and the exit is `2`. With one of
   the four files the run is established, also when its run directory was emptied
   or its launch record was lost, and the prefix record and the owner check
-  refuse it with exit `5` before the launch record is read. Past them, an empty
-  run directory, or a config directory without a `job.yaml`, is not a run from
-  before the launch record: without an intact one it exits `2`. A `resume` that
+  refuse it with exit `5` before the launch record is read (the message of a
+  refusing prefix record then reads it, to name both). Past them, a config
+  directory without a `job.yaml` has nothing to resume: without an intact
+  record it exits `2`, whatever the options; an empty run directory is refused
+  like any other run without a record, and says so. A `resume` that
   had no config directory to take the lock in exits `2` as well, unless it found
   the container running.
   A `start` that finds, once it has the lock, that another launch of the id
@@ -5795,7 +5814,7 @@ Two consequences worth designing for. With `--allow-docker`, sibling containers
 run on the *host* daemon, so their `-v` sources must be host paths: `ralphctl`
 injects `RALPHD_HOST_WORKSPACE` for the single case and `RALPHD_HOST_WORKSPACES`
 (a JSON name→path object) for the multi case, and the prompt lists them per name.
-And `ralphctl resume` remounts from `host.json` verbatim, so a resumed run never
+And `ralphctl resume` remounts what the run's launch record (§3.2) holds, so a resumed run never
 needs `--workspace` repeated — nor can it be quietly pointed somewhere else.
 
 ### 6.4 Prompts
@@ -8166,14 +8185,17 @@ run directory either. Its order is: the launch lock and the callbacks' lock,
 the running container (exit `5`, before the record is read), the run's prefix
 record and the owner check (§3.2; a `start` that has only made the run's
 directories, with no container running, exits `2` instead), then the read of the
-launch record, all before its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
-the container is up, so a failed `docker run` leaves it as it was. A run without
-an intact record is resumed from `host.json`, its legacy token files moved.
+launch record and, without an intact one, the launch choice (§3.2), all before
+its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
+the container is up, so a failed `docker run` leaves it as it was. Legacy token
+files are moved only for a run without an intact record, under the explicit
+choice, once the old container is removed; a refused resume moves none.
 
 **The image is reproduced, not re-resolved.** A resume must not swap the engine
 out from under a half-finished run, so it ranks `--image <ref>` first (an
 explicit pin, as everywhere else), then **the image this run started on**, read
-from its launch record, or from `host.json` for a run without an intact one — by reference while that reference still names the
+from its launch record (a run without an intact one has `--image` or
+`--default-image` instead) — by reference while that reference still names the
 recorded image id, by the recorded id once a mutable tag has moved. Only when
 that image is genuinely gone from the daemon does it replay the run's own
 `base_image:`/`dockerfile:` recipe from `job.yaml`, rebuilding it if it now

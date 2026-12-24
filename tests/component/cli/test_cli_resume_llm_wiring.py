@@ -150,7 +150,7 @@ def test_resume_of_old_run_without_wiring_file_is_unaffected(ctl):
     (rdir / "status.json").write_text(json.dumps({"state": "failed"}))
     assert not (cdir / "llm-wiring.json").exists()
 
-    res = ctl.run("resume", "tst-prewiring")
+    res = ctl.run("resume", "tst-prewiring", "--no-workspace", "--image", "ralphd:dev")
     assert res.returncode == 0, res.stderr
     assert docker_run_argv(ctl)  # ran fine, no crash from a missing file
 

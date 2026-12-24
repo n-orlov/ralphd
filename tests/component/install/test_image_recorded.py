@@ -306,11 +306,21 @@ def test_a_pruned_recorded_image_falls_back_to_the_recipe(ctl):
     assert meta["imageBase"] == "ubuntu:24.04"
 
 
-def test_a_run_dir_with_no_record_and_no_recipe_still_resumes(ctl):
+def test_a_run_dir_with_no_launch_record_is_refused_without_a_launch_choice(ctl):
+    """PRD v0.44 H.3: nothing names an image that the job could not have written."""
+    seed(ctl, "rec-unchosen", launch_record=False,
+         host_extra={"image": "forged:1", "imageId": RECORDED_ID})
+    res = ctl.run("resume", "rec-unchosen")
+    assert res.returncode == 2, res.stderr
+    assert "no intact launch record" in res.stderr and "--default-image" in res.stderr
+    assert ctl.of("run") == [] and ctl.of("build") == []
+
+
+def test_a_run_dir_with_no_record_and_no_recipe_resumes_on_the_chosen_default_image(ctl):
     """A pre-v0.6 run dir: nothing recorded, nothing to replay. The pre-035
     default, under a word of its own so no surface reads it as a pin."""
     seed(ctl, "rec-nothing", launch_record=False)
-    res = ctl.run("resume", "rec-nothing")
+    res = ctl.run("resume", "rec-nothing", "--no-workspace", "--default-image")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == main.DEFAULT_IMAGE
     assert ctl.of("build") == []

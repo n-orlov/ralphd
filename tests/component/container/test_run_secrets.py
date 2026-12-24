@@ -77,7 +77,7 @@ def test_resume_self_heals_a_pre_task020_run_with_no_run_secrets_dir_yet(ctl):
     sdir = cdir / "run-secrets"
     assert not sdir.exists()
 
-    res = ctl.run("resume", "tst-secrets-heal")
+    res = ctl.run("resume", "tst-secrets-heal", "--no-workspace", "--default-image")
     assert res.returncode == 0, res.stderr
 
     assert sdir.is_dir()

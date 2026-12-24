@@ -285,6 +285,7 @@
     "tests/component/cli/test_cli_repair.py": 29.64,
     "tests/component/cli/test_cli_resume.py": 27.35,
     "tests/component/cli/test_cli_resume_callbacks.py": 41.64,
+    "tests/component/cli/test_cli_resume_choice.py": 1.9,
     "tests/component/cli/test_cli_resume_env_wiring.py": 21.3,
     "tests/component/cli/test_cli_resume_llm_wiring.py": 50.63,
     "tests/component/cli/test_cli_retry.py": 2.75,
@@ -3298,8 +3299,9 @@
     {
      "id": "component-35",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 237.0,
      "modules": [
+      "tests/component/cli/test_cli_resume_choice.py",
       "tests/component/docs/test_unit_boundary.py",
       "tests/component/engine/test_endpoint_billing_loop.py",
       "tests/component/engine/test_git_sink_gate_default_and_active_hook.py",

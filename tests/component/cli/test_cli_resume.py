@@ -111,7 +111,7 @@ def test_resume_removes_stopped_container_and_reuses_mounts(ctl, tmp_path):
     assert (rdir / ".api-token").exists()
     assert (rdir / ".control-token").exists()
 
-    res = ctl.run("resume", "tst-dead", env={
+    res = ctl.run("resume", "tst-dead", "--workspace", str(ws), "--image", "ralphd:dev", env={
         "STUB_DOCKER_CONTAINERS": "ralphd-tst-dead",
         "STUB_DOCKER_RUNNING": "",  # exists but stopped
     })

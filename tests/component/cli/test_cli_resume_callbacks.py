@@ -828,3 +828,22 @@ def test_a_resume_during_a_docker_look_voids_the_look(desk, monkeypatch, how):
     assert desk.deliver() == [("run_ended", "container_died")]
     [event] = called(desk)
     assert event["id"] == ending
+
+
+def test_a_run_without_a_launch_record_resumed_with_the_choice_wakes_the_callback_once(desk):
+    """A run from before 0.44.0 (PRD v0.44 H.3): the explicit choice adds one launch, and the
+    end of that one is called once."""
+    begun(desk)
+    (desk.cdir() / "launch.json").unlink()
+    [first] = desk.launches()
+
+    result = resume(desk, "--no-workspace", "--default-image")
+
+    assert result.returncode == 0, result.stderr
+    before, after = desk.launches()
+    assert before["id"] == first["id"] != after["id"]
+    assert after["container"] == "f" * 64 and "ending" not in after
+    assert desk.deliver() == [("run_ended", "container_died")], "the launch before"
+    desk.append("state", state="succeeded")
+    assert desk.deliver()[1:] == [("run_ended", "succeeded")]
+    assert desk.deliver()[1:] == [("run_ended", "succeeded")], "no second call"

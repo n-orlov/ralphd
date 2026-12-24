@@ -276,9 +276,16 @@ ralphctl resume <run> --iterations +500
   run with no recorded docker setting needs `--allow-docker` once; it is
   recorded from then on.
 - The workspaces, `--network` and the image come from the launch record
-  (`~/.ralphd/configs/<run>/launch.json`), not from `host.json`; a run from
-  before the record is resumed from `host.json`. A second `resume` waits up to
-  ten minutes for the first (`launch.lock`), then exits 5.
+  (`~/.ralphd/configs/<run>/launch.json`), never from `host.json`. A run
+  without an intact record (one from before 0.44.0) exits 2 until you give the
+  whole choice: `--workspace DIR[:NAME]` (repeatable) or `--no-workspace`, plus
+  `--image REF` or `--default-image`. Those workspace options and
+  `--default-image` are refused when the record is intact. Take the values from
+  what you know of the launch; the run directory's `host.json` names them too,
+  but the job can write it, so check them first. `doctor --fix` cannot resume
+  such a run.
+- A second `resume` waits up to ten minutes for the first (`launch.lock`), then
+  exits 5.
 - `--network` and the image default to what the run recorded. **Do not pin
   `--image` without a reason** — the default already reproduces the recorded
   image and keeps its provenance, which pinning discards.
