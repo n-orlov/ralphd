@@ -665,20 +665,26 @@ holds due by the drain's end must be committed.
 ### The schedule suite
 
 `tests/component/distributed/test_dist_schedules_00.py` to `_14.py` run 300 schedules of 30 steps over the
-two nodes and three runs, in batches of one: batch *b* holds the index *b*, one test each, named `test_batch[batchNN]`
-(`ralphd.testing.distfake.batches`), 20 batches to a module. Each schedule asks J1 and J3 to J8 after every
+two nodes and three runs, 20 schedules to a module (`ralphd.testing.distfake.batches`). Each drain of a schedule is
+its own test item, 900 in all, named `test_drain[sNNN-last]`, `test_drain[sNNN-drawn1]` and
+`test_drain[sNNN-drawn2]` for the schedule of index `NNN`. Each schedule asks J1 and J3 to J8 after every
 transition, and J2 of the history as far as it goes after every transition and in full at each verdict.
+An item records the CPU seconds of its run in the junit report (the property `cpu_seconds`), beside the
+report's wall time.
 
 It meets the drain contract three times: from its last state, and from two different earlier ones, drawn
 from its initial state on, the states inside a step included. The two are drawn by the first 8 bytes,
 big-endian, of the SHA-256 of `drains:<base>:<index>`, a stream apart from the one that draws the steps.
-The drain from the last state is made by the run that reached it; each earlier state is reached again by
-a replay of its own, and no drain stands for another.
+
+The `last` item runs the schedule, asking the oracles after every transition, and drains it where it
+stands. A `drawn` item first runs the schedule without the oracles, to count its states (the `last` item
+judges that run), then reaches its drawn state by a replay that asks them after every transition, and drains
+it there. No drain stands for another.
 
 A failure prints the base seed, the index, the state it was drained from, the states drawn, the steps run
-and the command that replays it. `RALPHD_DIST_SEED=<base>` runs the suite from another base seed, and
-`RALPHD_DIST_SCHEDULE=<base>:<index>`, naming the batch that holds the index, runs that schedule alone,
-drained from the same states.
+and the command that replays it. The test id in that command names the schedule and the drain, and runs
+that one item; `RALPHD_DIST_SCHEDULE=<base>:<index>` in front of it gives the item the base seed it failed
+at. `RALPHD_DIST_SEED=<base>` runs the whole suite from another base seed.
 
 ### The exhaustive drain set
 
@@ -691,16 +697,16 @@ last. No drain stands for another: each is the drain contract above, made by the
 A schedule's states are shared among its items (`batches.EXHAUSTIVE`), three items to a module. An item runs
 its schedule, which counts the states, and takes every `K`-th one from its own place among the `K` items,
 so the items cover each state once whatever the count is. Each item carries a timeout of 600 s. A failure is
-reported as a batch's is, with the item's test id in the replay command; `RALPHD_DIST_SEED=<base>` runs the
+reported as a gate item's is, with the item's test id in the replay command; `RALPHD_DIST_SEED=<base>` runs the
 items at another base seed.
 
 ### The coverage quotas
 
 `tests/component/distributed/test_dist_schedules_windows_0.py` and `_1.py` replay the same 300 schedules
-without drains, in 15 windows of 20 consecutive indexes whatever the batch size is, one test each, named
+without drains, in 15 windows of 20 consecutive indexes however the drains are cut into items, one test each, named
 `test_schedule_quotas[windowNN]` (`ralphd.testing.distfake.quotas`). What a schedule shows is read from
 what happened after each of its transitions (the tap, the frames the proxy lost, the catalogue), never from
-the steps it drew. A replay asks no oracle: the batches ask them of every one of these schedules. In each
+the steps it drew. A replay asks no oracle: the gate's items ask them of every one of these schedules. In each
 window:
 
 | Schedules | each of which shows |

@@ -1,7 +1,7 @@
 """The coverage quotas of PRD F.1: what a schedule is seen to do, and how many of a window must.
 
 The quotas count per window of `WINDOW` consecutive indexes of the `schedule.SCHEDULE_COUNT`
-schedules, whatever the batch size is. A window meets quota `name` when at least ``QUOTAS[name]`` of its
+schedules, however the drains are cut into test items. A window meets quota `name` when at least ``QUOTAS[name]`` of its
 schedules showed it (`short`). `replayed` runs one schedule for its window. What a schedule shows is read
 from what happened as it ran, not from the steps it drew: the tap's records, the frames the proxy lost and
 the catalogue, after every transition (`Observed`). A window is replayed without drains, so a drain shows
@@ -295,10 +295,10 @@ async def replayed(
 ) -> set[str]:
     """Run schedule `schedule` without a drain; what it showed.
 
-    It asks no oracle after a transition: the batches ask them of every schedule (`batches.check_schedule`).
+    It asks no oracle after a transition: the gate's items ask them of every schedule (`batches.check_drain`).
     It fails, as a `ScheduleFailed` that replays by the pytest id `node`, on a planting of the fixed table
     that did not take place and on planted evidence that raised no cause its kind requires. `compose`,
-    `context` and `judged` are as for `batches.check_schedule`.
+    `context` and `judged` are as for `batches.check_drain`.
     """
     steps = scheduling.draw(schedule, STEPS)
     ran: list[scheduling.Step] = []
@@ -308,7 +308,7 @@ async def replayed(
         with context() as patch:
             driver = compose(directory, patch.setattr, schedule)
             driver.synced = False  # no copy is read after a power loss
-            driver.judging = False  # a window takes under half the time of the batches that judge it
+            driver.judging = False  # a window takes under half the time of the items that judge it
             observed = Observed(driver)
             try:
                 await driver.start()

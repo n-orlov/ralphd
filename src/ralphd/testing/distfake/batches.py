@@ -1,10 +1,11 @@
-"""The schedules of PRD F.1 and the states they are drained from: which indexes a batch holds, the two
-earlier states a batched schedule is drained from, one schedule run with its three drains, and the
+"""The schedules of PRD F.1 and the states they are drained from: the items of the gate, one drain each,
+the two earlier states a schedule is drained from, one schedule run with one of its drains, and the
 exhaustive set, whose schedules are drained from every state they visit.
 
-Batch `b` holds the indexes ``[b * BATCH_SIZE, (b + 1) * BATCH_SIZE)`` of the `schedule.SCHEDULE_COUNT`
-schedules, and the batches are spread over `MODULES` test modules. The composition of the real parts is
-the caller's: it is handed over as `compose(directory, patch, schedule)`.
+The gate's items are `gate_items`: each of the `schedule.SCHEDULE_COUNT` schedules with each of its
+`DRAINS`, from its last state and from the two drawn earlier ones. The three items of one schedule are in
+one of the `MODULES` test modules. The composition of the real parts is the caller's: it is handed over as
+`compose(directory, patch, schedule)`.
 
 The exhaustive set is schedule 0 and the contradiction schedules of ordinals 0 to 18. The states of one
 of them are shared among `EXHAUSTIVE[index]` test items by `state_slice`, and the items run
@@ -25,7 +26,8 @@ from ralphd.testing.distfake import schedule as scheduling
 from ralphd.testing.distfake.drain import drain, reach
 from ralphd.testing.distfake.driver import Driver, ProcessDied
 
-BATCH_SIZE = 1  # on a busy CI agent a batch of one stays near the 60 s a batch may take
+# the three drains of a schedule: from its last state, and from the first and the second drawn state
+DRAINS: tuple[str, ...] = ("last", "drawn1", "drawn2")
 MODULES = 15  # each well under half its lane's limit on a busy CI agent
 STEPS = 30  # of one schedule
 # a schedule of the exhaustive set -> the items that share its states, about 30 states to an item at most
@@ -36,36 +38,30 @@ EXHAUSTIVE: dict[int, int] = {
 ITEMS_A_MODULE = 3
 
 
-def batch_count() -> int:
-    count, left = divmod(scheduling.SCHEDULE_COUNT, BATCH_SIZE)
-    assert not left, "the batches do not hold every schedule"
-    return count
+def gate_items() -> list[tuple[int, int]]:
+    """The items of the gate, in order, each (index, drain): a drain is a position in `DRAINS`."""
+    return [(index, drain) for index in range(scheduling.SCHEDULE_COUNT) for drain in range(len(DRAINS))]
 
 
-def indexes(batch: int) -> range:
-    return range(batch * BATCH_SIZE, (batch + 1) * BATCH_SIZE)
-
-
-def module_batches(module: int) -> range:
-    """The batches that test module `module` runs."""
+def module_indexes(module: int) -> range:
+    """The schedules whose items test module `module` of the gate runs."""
     if not 0 <= module < MODULES:
         raise ValueError(f"there is no module {module}")
-    count = batch_count()
+    count = scheduling.SCHEDULE_COUNT
     return range(module * count // MODULES, (module + 1) * count // MODULES)
 
 
-def module_of(batch: int) -> int:
-    return next(module for module in range(MODULES) if batch in module_batches(module))
+def module_of(index: int) -> int:
+    return next(module for module in range(MODULES) if index in module_indexes(module))
 
 
-def batch_id(batch: int) -> str:
-    return f"batch{batch:02d}"
+def module_gate_items(module: int) -> list[tuple[int, int]]:
+    """The items that test module `module` of the gate runs."""
+    return [(index, drain) for index in module_indexes(module) for drain in range(len(DRAINS))]
 
 
-def chosen(batch: int, replay: scheduling.Schedule | None) -> Sequence[int]:
-    """The indexes a batch runs: the replayed one alone where the batch holds it."""
-    held = indexes(batch)
-    return [replay.index] if replay is not None and replay.index in held else held
+def gate_id(index: int, drain: int) -> str:
+    return f"s{index:03d}-{DRAINS[drain]}"
 
 
 def drawn_states(base: int, index: int, first: int, last: int) -> list[int]:
@@ -130,14 +126,18 @@ class _Drivers:
         self.ran: list[scheduling.Step] = []
         self.drawn: list[int] = []
 
-    async def use(self, name: str, where: Callable[[], str], body: Callable[[Driver], Any]) -> None:
-        """Start a driver in the directory `name` and hand it to `body`."""
+    async def use(
+        self, name: str, where: Callable[[], str], body: Callable[[Driver], Any], *, judging: bool = True
+    ) -> None:
+        """Start a driver in the directory `name` and hand it to `body`; without `judging` it asks no
+        oracle."""
         (self.directory / name).mkdir(parents=True)
         at = 0  # the transition the driver stood at last
         try:
             with self.context() as patch:
                 driver = self.compose(self.directory / name, patch.setattr, self.schedule)
                 driver.synced = False  # no copy is read after a power loss
+                driver.judging = judging
                 try:
                     await driver.start()
                     await body(driver)
@@ -152,34 +152,41 @@ class _Drivers:
             raise scheduling.ScheduleFailed(self.schedule, self.ran, self.node, why) from exc
 
 
-class Checked(NamedTuple):
-    """One schedule that held: its initial and last transition, the earlier states drawn, and the
-    transitions of the three drains, the one from the last state first."""
+class Drained(NamedTuple):
+    """One item that held: its schedule's initial and last transition, the earlier states drawn, the
+    state it drained from and the transitions of that drain."""
 
     first: int
     last: int
     drawn: list[int]
-    lengths: list[int]
+    state: int
+    length: int
 
 
-async def check_schedule(
+async def check_drain(
     compose: Callable[[Path, Callable[..., None], scheduling.Schedule], Driver],
     context: Callable[[], AbstractContextManager[Any]],
     directory: Path,
     schedule: scheduling.Schedule,
+    drain_of: int,
     node: str,
     *,
     watch: Callable[[Driver], Any] = lambda driver: None,
     judged: Callable[[], Sequence[str]] = lambda: (),
-) -> Checked:
-    """Run schedule `schedule` and drain it from its last state, then from each of its two drawn states.
+) -> Drained:
+    """Run schedule `schedule` and drain it once: `drain_of` 0 from its last state, 1 and 2 from the
+    first and the second of its two drawn states (`DRAINS`).
 
-    No drain stands for another: the one from the last state is made by the driver that ran the
-    schedule, and each earlier state is reached again by a new driver. `context` gives a patcher that
-    is undone on leaving, `watch` is told of a driver as its drain is about to begin and `judged` is
-    asked after each driver what else was found against it. Any failure is a `ScheduleFailed` that
-    says which state it was at and replays by the pytest id `node`.
+    No drain stands for another. The one from the last state is made by the driver that ran the
+    schedule, which asks the oracles after every transition. A drawn state needs the schedule's count
+    of states: a driver that asks no oracle runs the schedule to count them, and a new one reaches the
+    state again, asking them after every transition. `context` gives a patcher that is undone on
+    leaving, `watch` is told of a driver as its drain is about to begin and `judged` is asked after
+    each driver what else was found against it. Any failure is a `ScheduleFailed` that says which state
+    it was at and replays by the pytest id `node`.
     """
+    if not 0 <= drain_of < len(DRAINS):
+        raise ValueError(f"there is no drain {drain_of}")
     steps = scheduling.draw(schedule, STEPS)
     drivers = _Drivers(compose, context, directory, schedule, node, judged)
     lengths: list[int] = []
@@ -189,31 +196,39 @@ async def check_schedule(
         watch(driver)
         lengths.append(len(await drain(driver, prefix=drivers.ran)))
 
-    async def whole(driver: Driver) -> None:
+    async def run(driver: Driver) -> None:
         first = driver.transitions
         for one in steps:
             drivers.ran.append(one)
             await driver.apply(one)
         states.extend((first, driver.transitions))
         drivers.drawn = drawn_states(*schedule, *states)
-        await drained(driver)
 
-    def of_the_whole() -> str:
-        return f"in the drain from the last state, {states[1]}" if states else "as the schedule ran"
+    if not drain_of:
+        async def whole(driver: Driver) -> None:
+            await run(driver)
+            await drained(driver)
 
-    await drivers.use("whole", of_the_whole, whole)
-    first, last = states
-    for state in drivers.drawn:
-        async def earlier(driver: Driver, state: int = state) -> None:
+        def of_the_whole() -> str:
+            return f"in the drain from the last state, {states[1]}" if states else "as the schedule ran"
+
+        await drivers.use("whole", of_the_whole, whole)
+        state = states[1]
+    else:
+        await drivers.use("count", lambda: "as the schedule ran to count its states", run, judging=False)
+        state = drivers.drawn[drain_of - 1]
+
+        async def earlier(driver: Driver) -> None:
             drivers.ran.clear()
             drivers.ran.extend(await reach(driver, steps, state))
             await drained(driver)
 
-        def of_it(state: int = state) -> str:
-            return f"in the drain from state {state} (the last state is {last})"
+        def of_it() -> str:
+            return f"in the drain from state {state} (the last state is {states[1]})"
 
         await drivers.use(f"state-{state}", of_it, earlier)
-    return Checked(first, last, drivers.drawn, lengths)
+    first, last = states
+    return Drained(first, last, drivers.drawn, state, lengths[0])
 
 
 class Sliced(NamedTuple):
@@ -241,7 +256,7 @@ async def check_states(
 
     No drain stands for another: the last state is drained by the driver that ran the schedule, and
     every other state is reached again by a new driver. `context`, `watch` and `node` are those of
-    `check_schedule`, and so is the report of a failure. The directory of a driver that held is removed.
+    `check_drain`, and so is the report of a failure. The directory of a driver that held is removed.
     """
     steps = scheduling.draw(schedule, STEPS)
     drivers = _Drivers(compose, context, directory, schedule, node, lambda: ())

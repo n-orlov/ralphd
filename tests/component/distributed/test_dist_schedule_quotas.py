@@ -2,7 +2,7 @@
 
 A window meets each quota of `ralphd.testing.distfake.quotas` from what its schedules were seen to do,
 every planting of the fixed table takes place in it and every piece of planted evidence raises a cause its
-kind requires. J1 to J8 are asked after every transition, as in the batches. A replay
+kind requires. J1 to J8 are asked after every transition, as in the gate's items. A replay
 (``RALPHD_DIST_SCHEDULE=<base>:<index>``) makes the window that holds `index` run that schedule alone and
 skips only its quota check. The windows run in the modules `test_dist_schedules_windows_0.py` and
 `test_dist_schedules_windows_1.py`, by `run_window` here; this module tests what the quotas are made of.
@@ -72,9 +72,10 @@ async def run_window(directory: Path, monkeypatch, judging, window: int, replay:
 # ---- what the quotas are made of -----------------------------------------------------------------------
 
 
-def test_the_batches_and_the_windows_each_hold_every_index_once() -> None:
+def test_the_gates_items_and_the_windows_each_hold_every_index_once() -> None:
     every = list(range(scheduling.SCHEDULE_COUNT))
-    assert [index for batch in range(batches.batch_count()) for index in batches.indexes(batch)] == every
+    assert [index for module in range(batches.MODULES) for index in batches.module_indexes(module)] == every
+    assert [index for index, drain in batches.gate_items() if drain == 0] == every
     assert [index for window in range(quotas.window_count()) for index in quotas.indexes(window)] == every
     assert quotas.window_count() == 15 and {len(quotas.indexes(window)) for window in range(15)} == {20}
     run = [window for module in range(MODULES) for window in module_windows(module)]

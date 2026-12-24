@@ -66,7 +66,7 @@ def test_the_table_gives_every_kind_its_quota(count, expected) -> None:
 @pytest.mark.parametrize("count", SIZES)
 def test_the_contradiction_schedules_are_spread_over_the_indexes(count) -> None:
     share = contradictions(count) / count
-    for start in range(0, count, 20):  # as any batch of the suite sees it
+    for start in range(0, count, 20):  # as any 20 schedules of the suite see it
         found = sum(ordinal_of(index, count) is not None for index in range(start, start + 20))
         assert abs(found - 20 * share) <= 1
 
