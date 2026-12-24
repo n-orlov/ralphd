@@ -35,6 +35,9 @@ LISTED = (
 )
 
 PREFIX_VAR = "RALPHD_LABEL_PREFIX"
+# the calls that may name `RALPHCTL` in their command: each is checked for its `env=`
+RUNNERS = {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
+           "subprocess.check_output"}
 OUTER_RUN_IDS = {"RALPHD_RUN_ID", "os.environ.get('RALPHD_RUN_ID', 'local-dev')"}
 
 
@@ -73,7 +76,7 @@ def _runs_ralphctl_directly(call: ast.Call) -> bool:
     name = ast.unparse(call.func)
     if name in ("call_ralphctl_in_process", "ui"):
         return True
-    if name in ("subprocess.run", "subprocess.Popen") and call.args:
+    if name in RUNNERS and call.args:
         return any(isinstance(n, ast.Name) and n.id == "RALPHCTL"
                    or isinstance(n, ast.Constant) and n.value == "ralphctl"
                    for n in ast.walk(call.args[0]))
@@ -103,6 +106,16 @@ def violations(source: str) -> list[str]:
         # derived from the shared `Ctl`'s environment, which this check reads too
         return any(isinstance(n, ast.Attribute) and n.attr == "env" for n in ast.walk(env))
 
+    # `RALPHCTL` and "ralphctl" stand only where the check sees the environment that goes with them
+    seen_where_checked: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _runs_ralphctl_directly(node) and node.args:
+            seen_where_checked.update(id(n) for n in ast.walk(node.args[0]))
+        elif isinstance(node, ast.List):
+            seen_where_checked.update(
+                id(value) for option, value in pairwise(node.elts)
+                if _text_head(option) == "--entrypoint")
+
     labelled_for_the_outer_run: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -115,7 +128,8 @@ def violations(source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Dict):
-            if _has_key(node, "RALPHD_REGISTRY") and not _names_prefix(node):
+            if (_has_key(node, "RALPHD_REGISTRY") or _has_key(node, PREFIX_VAR)) \
+                    and not _names_prefix(node):
                 report(node, "an environment for ralphctl without the nested prefix")
         elif isinstance(node, ast.List):
             heads = [_text_head(e) for e in node.elts]
@@ -125,16 +139,28 @@ def violations(source: str) -> list[str]:
                 wanted = f"f'{PREFIX_VAR}={{NESTED_PREFIX}}'"
                 if wanted not in (ast.unparse(e) for e in node.elts):
                     report(node, "a launcher of ralphctl without the nested prefix")
-        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
             if ast.unparse(node.slice) in ("'RALPHD_REGISTRY'", f"'{PREFIX_VAR}'"):
                 report(node, "set the registry and the prefix in one dict literal")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            module = getattr(node, "module", None) or ""
+            names = [f"{module}.{a.name}" if module else a.name for a in node.names]
+            if any(n == "ralphd.cli" or n.startswith("ralphd.cli.") for n in names):
+                report(node, "runs ralphctl where the check cannot see its environment")
+        elif isinstance(node, ast.Name) and node.id == "RALPHCTL" \
+                and isinstance(node.ctx, ast.Load) and id(node) not in seen_where_checked:
+            report(node, "runs ralphctl where the check cannot see its environment")
         elif isinstance(node, ast.Call):
+            if ast.unparse(node.func).endswith(".pop") and node.args \
+                    and ast.unparse(node.args[0]) == f"'{PREFIX_VAR}'":
+                report(node, "drops the nested prefix")
             env = next((k.value for k in node.keywords if k.arg == "env"), None)
             if _runs_ralphctl_directly(node):
                 if env is None or not env_is_good(env):
                     report(node, "runs ralphctl without the nested prefix")
             elif env is not None and isinstance(node.func, ast.Attribute) \
-                    and ast.unparse(node.func.value).startswith("ctl") and not env_is_good(env):
+                    and ast.unparse(node.func.value).lower().startswith("ctl") \
+                    and not env_is_good(env):
                 report(node, "runs ralphctl without the nested prefix")
             if any(k.arg == "RALPHD_REGISTRY" for k in node.keywords) \
                     or (ast.unparse(node.func).endswith("setenv") and node.args
@@ -143,6 +169,8 @@ def violations(source: str) -> list[str]:
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
                 and id(node) not in docstrings:
             text = node.value
+            if text == "ralphctl" and id(node) not in seen_where_checked:
+                report(node, "runs ralphctl where the check cannot see its environment")
             if (text in ("ralphd.run", "ralphd.role") or "ralphd.run=" in text
                     or "ralphd.role=" in text) and id(node) not in labelled_for_the_outer_run:
                 report(node, "the default run or role label, not for the outer run")
@@ -197,6 +225,14 @@ BROKEN = [
      '"ralphd.role=sibling"'),
     ("test_control_plane_auth_docker.py", '"--label", "ralphd.role=sibling", "--entrypoint"',
      '"--label", "ralphd.role=job", "--entrypoint"'),
+    ("test_hub_delete_docker.py", "res = subprocess.run(\n            [str(RALPHCTL), ",
+     "cmd = [str(RALPHCTL)]\n        res = subprocess.run(\n            cmd + ["),
+    ("test_control_plane_auth_docker.py", 'env={**ctl_obj.env, "HOME": str(home)}',
+     'env={**ctl_obj.env, "RALPHD_LABEL_PREFIX": "ralphd"}'),
+    ("test_docker_sibling_e2e.py", "        self.cleanup: list[str] = []",
+     '        self.env.pop("RALPHD_LABEL_PREFIX")\n        self.cleanup: list[str] = []'),
+    ("test_steer_docker.py", "from tests.event_wait import scaled",
+     "from ralphd.cli import main as cli_main\nfrom tests.event_wait import scaled"),
 ]
 
 
