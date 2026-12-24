@@ -873,7 +873,8 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/cli/test_cli_principal.py": 4.5
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2366,7 +2367,7 @@
     {
      "id": "component-08",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 239.7,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_guard.py",
       "tests/component/cli/test_cli_features.py",
@@ -2384,7 +2385,8 @@
       "tests/component/engine/test_tier_dispatch.py",
       "tests/component/hub/test_hub_delete_affordance.py",
       "tests/component/judges/test_mid_plan_review_episode.py",
-      "tests/component/spend/test_spend_counters.py"
+      "tests/component/spend/test_spend_counters.py",
+      "tests/component/cli/test_cli_principal.py"
      ]
     },
     {

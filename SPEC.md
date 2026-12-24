@@ -5815,7 +5815,8 @@ absent key means the engine's own `JobConfig` default applies, so every default
 lives in `engine/config.py` alone and is never duplicated host-side. Inside the
 container, `job.yaml` loses to the `RALPHD_*` overrides above and to nothing else.
 Two edits happen after the fact: `ralphctl resume --iterations +N` rewrites
-`job.yaml` on the host before the new container starts, while `ralphctl budget
+`job.yaml` on the host before the new container starts (and, with a principal, adds a
+`budget_changes` entry, §9.1), while `ralphctl budget
 <run-id> +N` changes only the **live** engine's counter and status.json —
 `/config/job.yaml` is a read-only mount, so the engine cannot rewrite it there.
 That live change still persists across a resume, because a fresh container's
@@ -6011,7 +6012,8 @@ variable is left behind gets sent to the vendor's real endpoint and rejected (th
 observed failure: `AccessDeniedException: Invalid API Key format`). A prefix glob
 (`--forward-env 'AWS_*'`) is the safe way to keep a family intact.
 
-The variables of the launch contract for docker access (§13.2) are reserved: no flag of
+`RALPHD_PRINCIPAL` (§9.1) and the variables of the launch contract for docker access
+(§13.2) are reserved: no flag of
 the three passes one on, a recorded setting with such a name is dropped on `resume`,
 `repair --env` records none, and each dropped name is told on stderr.
 
@@ -7713,6 +7715,23 @@ the empty one included, ends every command with exit `2` before it does
 anything. The hub sends only what its own caller sent: its proxy and the
 requests of its delete's teardown carry that header, and none when the caller
 had none. Its delete refuses a bad id with `400` before any teardown.
+
+With `RALPHD_PRINCIPAL` set, `ralphctl` sends it as `X-Ralphd-Principal` with
+every mutating request to an engine; an invalid value, the empty one included,
+ends every command with exit `2` before it does anything. The variable is
+reserved (§6.6), so the job does not get it, and the hub started by `ralphctl
+ui` sends no principal, its delete's teardown included. `ralphctl` stamps the
+same name on the two records it writes on the host, and without the variable
+neither gets a new key or line. `job.yaml` gets an optional `budget_changes`
+list with one `{at, principal, via, keys}` entry for each `budget` command
+(`via: budget`) that writes a budget key there, and for each `resume` with a
+budget flag (`via: resume`); `keys` are the keys that command wrote
+(`iterations`, `max_approaches`, `job_timeout_s`, `iteration_timeout_s`,
+`rate_limit_max_wait_s`, `input_timeout_min`, `spend_caps`). A live change
+with no such key is recorded by its `budget_changed` events alone. An
+amendment (§13.4: replacement, waiver, status, wave or reopen ruling) gets an
+optional `principal:` header line, which `amend --repoint` keeps and no prompt
+includes.
 
 ### 9.2 Endpoints
 

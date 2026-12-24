@@ -3300,7 +3300,8 @@ def amendments_dir(config_root: Path) -> Path:
 
 def write_amendment(config_root: Path, task_id: str, text: str, *,
                     waive: bool = False, status: str | None = None,
-                    approach: int | None = None, reopen: bool = False) -> str:
+                    approach: int | None = None, reopen: bool = False,
+                    principal: str | None = None) -> str:
     """Record one operator ruling as the next numbered file under
     `<config_root>/amendments/`. HOST-SIDE ONLY -- `config_root` here is
     `cli.main.config_root(run_id)`, the directory bind-mounted `:ro` into
@@ -3334,6 +3335,10 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     collide with a real, zero-padded task id); the special handling lives
     entirely in `amendment_entries`'s `scope` field and in the CLI's own
     argument validation.
+
+    `principal` (who recorded it, PRD v0.44 D) is a header line, absent when
+    nobody was named. `amendment_entries` does not return it, so no prompt is
+    built from it; `repoint_amendment` keeps it with the other lines.
     """
     adir = amendments_dir(config_root)
     adir.mkdir(parents=True, exist_ok=True)
@@ -3351,8 +3356,10 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
         header += f"status: {status}\n"
     if approach is not None:
         header += f"approach: {approach}\n"
-    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n\n"
-    atomic_write(adir / fname, header + text.rstrip() + "\n")
+    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n"
+    if principal is not None:
+        header += f"principal: {principal}\n"
+    atomic_write(adir / fname, header + "\n" + text.rstrip() + "\n")
     return fname
 
 

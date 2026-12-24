@@ -84,7 +84,9 @@ from ..engine.transitions import (
     reopen_refusal,
 )
 from ..engine.state import (
+    PRINCIPAL_HEADER,
     valid_correlation_id,
+    valid_principal,
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
     status_spend as state_status_spend,
@@ -710,6 +712,22 @@ def _check_correlation_env() -> None:
                "from A-Z a-z 0-9 . _ : -)")
 
 
+PRINCIPAL_ENV = "RALPHD_PRINCIPAL"
+
+
+def _principal() -> str | None:
+    """Who runs this command (PRD v0.44 D), or None: it goes on the mutating
+    requests and on the records `ralphctl` writes itself."""
+    return os.environ.get(PRINCIPAL_ENV)
+
+
+def _check_principal_env() -> None:
+    value = _principal()
+    if value is not None and not valid_principal(value):
+        die(2, f"invalid {PRINCIPAL_ENV}: {value!r} (1 to 128 characters of "
+               "printable ASCII, no leading or trailing space)")
+
+
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
@@ -734,6 +752,8 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
         if control_file.exists():
             req.add_header("X-Ralphd-Control-Token",
                           control_file.read_text().strip())
+        if (principal := _principal()) is not None:
+            req.add_header(PRINCIPAL_HEADER, principal)
     if data is not None:
         req.add_header("Content-Type", content_type or "application/octet-stream")
         req.data = data
@@ -1648,7 +1668,8 @@ def _write_extra_env_wiring(cdir: Path, pairs: list[str]) -> None:
 RESERVED_LAUNCH_ENV = frozenset({
     "RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES", "RALPHD_HOST_RUN_DIR",
     "RALPHD_RUN_ID", "RALPHD_RUN_LABEL_PREFIX", "RALPHD_DOCKER_REAP",
-    "RALPHD_HOST_DOCKER_SOCK", "RALPHD_HOST_DOCKER_PROXY_DIR"})
+    "RALPHD_HOST_DOCKER_SOCK", "RALPHD_HOST_DOCKER_PROXY_DIR",
+    "RALPHD_PRINCIPAL"})
 
 
 def _without_reserved_env(pairs: list[str]) -> list[str]:
@@ -4189,6 +4210,16 @@ def _write_job_yaml(path: Path, job: dict) -> None:
         "".join(f"{k}: {json.dumps(v)}\n" for k, v in job.items() if v is not None))
 
 
+def _record_budget_change(job: dict, via: str, keys: list[str]) -> None:
+    """PRD v0.44 D: the entry that says who wrote the budget `keys` of
+    `job.yaml`, one per command; without a principal there is none."""
+    principal = _principal()
+    if principal is not None and keys:
+        job["budget_changes"] = [
+            *(job.get("budget_changes") or []),
+            {"at": utcnow(), "principal": principal, "via": via, "keys": keys}]
+
+
 def _effective_budget_base(job: dict, rdir: Path) -> int:
     """Task 011 (#51): the base that `resume --iterations +N` tops up.
 
@@ -5173,9 +5204,14 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     if getattr(args, "dead_end", None) is not None:
         job["dead_end"] = _dead_end_value(args.dead_end, "--dead-end")
         job["dead_end_source"] = "resume"
-    if (args.iterations or args.approaches or args.timeout
-            or args.iteration_timeout or getattr(args, "rate_limit_wait", None)
-            or getattr(args, "dead_end", None) is not None):
+    budget_keys = [key for given, key in (
+        (args.iterations, "iterations"), (args.approaches, "max_approaches"),
+        (args.timeout, "job_timeout_s"),
+        (args.iteration_timeout, "iteration_timeout_s"),
+        (getattr(args, "rate_limit_wait", None), "rate_limit_max_wait_s"))
+        if given]
+    _record_budget_change(job, "resume", budget_keys)
+    if budget_keys or getattr(args, "dead_end", None) is not None:
         _write_job_yaml(job_path, job)
     # v0.36 requirement G.2: an `exhausted` run resumes only with a top-up
     # of the budget it ran out of. Checked AFTER the write above, so any
@@ -9023,7 +9059,7 @@ def _amend_reopen(args) -> None:
     cdir.mkdir(parents=True, exist_ok=True)
     approach = _amend_resolve_approach(args)
     fname = write_amendment(cdir, args.task_id, text, reopen=True,
-                            approach=approach)
+                            approach=approach, principal=_principal())
     woke = None
     try:
         woke = api(args.run_id, "POST", "/reopen", timeout=10)
@@ -9340,8 +9376,8 @@ def cmd_amend(args):
                    f"{', '.join(OPERATOR_RULEABLE_TASK_STATUSES)}{extra}")
         reason = args.text or (Path(args.file).read_text() if args.file else "")
         _amend_status_door_check(args, reason)
-        fname = write_amendment(cdir, target, reason,
-                                status=args.status, approach=approach)
+        fname = write_amendment(cdir, target, reason, status=args.status,
+                                approach=approach, principal=_principal())
         out(args, {"file": fname, "taskId": target,
                    "status": args.status},
             f"operator status ruling recorded: {fname} (task {target} "
@@ -9355,7 +9391,7 @@ def cmd_amend(args):
     if not text.strip():
         die(2, "empty ruling text")
     fname = write_amendment(cdir, target, text, waive=args.waive,
-                            approach=approach)
+                            approach=approach, principal=_principal())
     kind = "waiver" if args.waive else "replacement"
     scope_desc = "the wave" if args.wave else f"task {target}"
     out(args, {"file": fname, "taskId": target, "waive": args.waive,
@@ -9518,24 +9554,22 @@ def cmd_budget(args):
         res = {"spendCaps": caps_after, "previousSpendCaps": caps_before}
     else:
         res = api(args.run_id, "PATCH", "/config/budget", body)
+    written: dict = {}
     if "spendCaps" in res:
         # #321 D: written to the run's job.yaml (host side; the engine's
         # /config mount is read-only) with source `budget` on every entry
         # the change touched, so a resume keeps it. The engine's answer is
         # what it applied to its live caps.
-        job_path = config_root(args.run_id) / "job.yaml"
-        if job_path.is_file():
-            job = _read_job_yaml(job_path)
-            job["spend_caps"] = res["spendCaps"] or None
-            _write_job_yaml(job_path, job)
+        written["spend_caps"] = res["spendCaps"] or None
     if "inputTimeoutMin" in res:
-        # v0.36 E.1: persisted to the run's job.yaml (host side; the engine's
-        # /config mount is read-only), so a resume keeps the new timeout.
-        job_path = config_root(args.run_id) / "job.yaml"
-        if job_path.is_file():
-            job = _read_job_yaml(job_path)
-            job["input_timeout_min"] = res["inputTimeoutMin"]
-            _write_job_yaml(job_path, job)
+        # v0.36 E.1: persisted the same way, so a resume keeps the new timeout.
+        written["input_timeout_min"] = res["inputTimeoutMin"]
+    job_path = config_root(args.run_id) / "job.yaml"
+    if written and job_path.is_file():
+        job = _read_job_yaml(job_path)
+        job.update(written)
+        _record_budget_change(job, "budget", list(written))
+        _write_job_yaml(job_path, job)
     lines = []
     if "iterations" in res:
         lines.append(f"iteration budget: {res.get('previous')} -> "
@@ -10846,6 +10880,8 @@ def cmd_ui(args):
                 f"{', '.join(_HUB_MUTATING_ROUTES)} to whoever can reach "
                 f"{args.bind}. Pass {_HUB_NON_LOOPBACK_BIND_FLAG} to bind it "
                 f"anyway.")
+    # PRD v0.44 D: the hub acts for its callers, not for whoever started it
+    os.environ.pop(PRINCIPAL_ENV, None)
     reg = registry()
     port = args.port or free_port()
     server = ui_server.make_server(reg, args.bind, port)
@@ -13024,6 +13060,7 @@ def main() -> None:
         _place_leftover_positional(args.command, extras, args, fields)
     label_prefix()  # an invalid setting ends every command, before it does anything
     _check_correlation_env()  # so does an invalid correlation id
+    _check_principal_env()  # and an invalid principal
     _start_callbacks_process(args)
     args.func(args)
 

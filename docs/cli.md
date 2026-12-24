@@ -66,6 +66,33 @@ The hub ([`ralphctl ui`](#ralphctl-ui---port-n---bind-addr)) does not send its o
 value. Its requests to an engine carry the header its own caller sent, and
 none when the caller sent none.
 
+## Principal
+
+Set `RALPHD_PRINCIPAL` to name who runs a command. `ralphctl` then sends it as
+[`X-Ralphd-Principal`](api.md#request-headers) with every mutating request to a
+run's engine, and stamps the same name on the records it writes itself. It is a
+name, not a credential. The value is 1 to 128 characters of printable ASCII
+with no leading or trailing space; any other value, the empty one included,
+ends every command with exit `2` before it does anything. It is not passed into
+the job (`--env`, `--llm-env` and `--forward-env` do not pass it on either),
+and the hub started by [`ralphctl ui`](#ralphctl-ui---port-n---bind-addr)
+sends none.
+
+Two records are written on the host, and without the variable neither gets
+anything new:
+
+- **Budget.** A [`budget`](#ralphctl-budget-run-id-nn) that writes `job.yaml`
+  (spend caps, the input timeout) and a `resume` with a budget flag each add one
+  entry per command to the list `budget_changes` there:
+  `{at, principal, via, keys}`, where `via` is `budget` or `resume` and `keys`
+  are the `job.yaml` keys that command wrote (`iterations`, `max_approaches`,
+  `job_timeout_s`, `iteration_timeout_s`, `rate_limit_max_wait_s`,
+  `input_timeout_min`, `spend_caps`). A live change that writes no `job.yaml`
+  key is recorded by the engine's `budget_changed` events alone.
+- **Amendment.** Each ruling [`amend`](#ralphctl-amend-run-id-task-id-text)
+  records (a replacement, `--waive`, `--status`, `--wave`, `--reopen`) has a
+  `principal:` header line, which `--repoint` keeps.
+
 ## Installations and the label prefix
 
 Two settings make an installation:
@@ -604,8 +631,8 @@ of the same run id that is labelled `<prefix>.reap=no` exists, for example one
 that `rm` of an earlier run left. `resume` makes these checks last, after the
 socket's, and before it changes anything; a `base_image` derivative that it has
 yet to build counts as an image with the proxy and is not pulled. `SPEC.md` §13.2 lists everything that is
-passed. The variables in that list are reserved: `--env`, `--llm-env` and
-`--forward-env` do not pass them on.
+passed. The variables in that list, and [`RALPHD_PRINCIPAL`](#principal), are
+reserved: `--env`, `--llm-env` and `--forward-env` do not pass them on.
 
 Sibling rules the agent is told (and you should know):
 
@@ -2795,7 +2822,8 @@ On-disk shape: `config_root(run_id)/amendments/NNN-<task-id>.md`, `NNN`
 assigned monotonically by `ralphctl amend` itself (never supplied by the
 caller), each file a small `task:`/`mode:`/`ts:` header (since v0.42 also
 `tsEpoch:`, the same instant to the sub-second, which the dead-end resolver uses to
-order a ruling against a failure in the same second) followed by a blank
+order a ruling against a failure in the same second; a
+[`principal:`](#principal) line when `RALPHD_PRINCIPAL` named who recorded it) followed by a blank
 line and the ruling text verbatim (`engine.state.write_amendment`/
 `amendment_entries`, the ONE reader/writer pair, mirroring the `steering/`
 convention). `engine.loop`'s `_operator_amendment_review_context()` reads this
