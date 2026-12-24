@@ -842,7 +842,9 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/cli/test_cli_status_other_run.py": 0.6,
+    "tests/component/hub/test_hub_other_run.py": 1.2
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2178,7 +2180,7 @@
     {
      "id": "component-02",
      "class": "light",
-     "recorded_seconds": 236.4,
+     "recorded_seconds": 237.0,
      "modules": [
       "tests/component/cli/test_cli_artifacts.py",
       "tests/component/cli/test_cli_defaults.py",
@@ -2194,7 +2196,8 @@
       "tests/component/hub/test_llm_header_visibility.py",
       "tests/component/judges/test_petition_deadlock_adjudication.py",
       "tests/component/judges/test_review_interrupted_not_rejection.py",
-      "tests/component/spend/test_price_strategy_derive.py"
+      "tests/component/spend/test_price_strategy_derive.py",
+      "tests/component/cli/test_cli_status_other_run.py"
      ]
     },
     {
@@ -2631,7 +2634,7 @@
     {
      "id": "component-20",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.3,
      "modules": [
       "tests/component/docs/test_tier_budgets.py",
       "tests/component/engine/test_anthropic_compatible_routing.py",
@@ -2645,7 +2648,8 @@
       "tests/component/judges/test_h5_peer_gate_deadline.py",
       "tests/component/judges/test_refuted_remedy_form_vs_substance.py",
       "tests/component/spend/test_spend_provider_enforcement.py",
-      "tests/component/spend/test_tier_cost_breakdown.py"
+      "tests/component/spend/test_tier_cost_breakdown.py",
+      "tests/component/hub/test_hub_other_run.py"
      ],
      "nodes": [
       "tests/component/engine/test_contract_ladder_writer_limit.py::test_a_later_matching_reply_at_the_writer_limit_repairs_a_channel_whose_first_readback_differed[phase]",

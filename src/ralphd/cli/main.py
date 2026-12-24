@@ -103,6 +103,7 @@ from ..engine.state import (
     TASK_STATUS_LABELS,
     TERMINAL_STATES,
     TERMINATION_CLASS_SELF,
+    names_another_run,
     EXHAUSTED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
@@ -5634,6 +5635,9 @@ def cmd_status(args):
     live = True
     try:
         status = api(args.run_id, "GET", "/status")
+        if names_another_run(status, args.run_id):
+            # F.5: a dead run's port can be reused; as when nothing answers.
+            die(4, "API unreachable: the recorded port answers for another run")
     except SystemExit:
         live = False
         kind, status = _status_json_kind(run_root(args.run_id))
@@ -7816,7 +7820,8 @@ def cmd_steer_list(args) -> None:
     path, flagged on stderr.
     """
     _require_run(args.run_id)
-    live, entries = ui_server.steering_list(registry(), args.run_id)
+    # F.5 compares the run id in `status` and the hub's reads only.
+    live, entries = ui_server.steering_list(registry(), args.run_id, check_run=False)
     if not live:
         print(_STEER_SNAPSHOT_NOTICE, file=sys.stderr)
     if args.json:

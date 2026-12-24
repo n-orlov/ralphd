@@ -2463,6 +2463,17 @@ def reinject_standing_rules(notes_text: str, pinned_block: str) -> str:
     return "\n\n".join(pieces) + ("\n" if pieces else "")
 
 
+def names_another_run(status, run_id: str) -> bool:
+    """F.5: whether a live `GET /status` answer is that of another run than
+    the one asked for (a dead run's recorded port can be reused). An answer
+    without a `runId` names none. An engine that runs the same run id cannot
+    be told apart."""
+    if not isinstance(status, dict):
+        return False
+    answered = status.get("runId")
+    return answered is not None and answered != run_id
+
+
 def prd_path(run_root: Path, original: bool = False) -> Path | None:
     """Which file *is* a run's PRD (task 056, #1) -- decided in ONE place.
 

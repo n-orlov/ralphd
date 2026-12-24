@@ -719,6 +719,12 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
 
+A dead run's recorded port can be taken by another run's engine. When the `runId` of the answer on the port is not
+the run asked for, `status` discards it and goes on as when the API does not answer. An answer without a `runId` is
+used. The limit: an engine of another installation that runs the **same run id** cannot be told apart, and its
+answer is shown as this run's. The hub's live reads apply the same comparison ([`ralphctl ui`](#ralphctl-ui---port-n---bind-addr));
+other `ralphctl` reads do not compare run ids.
+
 For a run with [registered callbacks](#ralphctl-on-event-run-id---exec-cmd----remove-id), and
 only then, `status` adds a `callbacks` line and, with `--json`, a `callbacks` object:
 
@@ -4873,6 +4879,12 @@ this path, even though those are dependencies of the engine side of this
 same package) that reads `~/.ralphd/runs/*` and proxies each run's *live*
 container API when reachable. `--port` defaults to a free ephemeral port;
 `--bind` defaults to `127.0.0.1`. Ctrl-C to stop.
+
+Before the hub uses a live answer to a read (`/status`, `/tasks`, `/logs`, `/prd`, `/steering`), it compares the
+`runId` of the engine's `GET /status` with the run asked for. On a difference (a dead run's port taken by another
+run's engine) it serves the run directory, as when the API does not answer. An answer without a `runId`, a
+`/status` that fails while the read is answered, and an equal run id are used; so an engine of another installation
+that runs the **same run id** cannot be told apart. The run list only tests whether the port accepts a connection.
 
 **The hub has no authentication of its own** (PRD requirement H, operator
 ruling 4 -- no hub-level auth token, no new secret) and it publishes seven

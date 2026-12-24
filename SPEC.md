@@ -8777,6 +8777,17 @@ the iteration, document, artifact, fault and cost views are **on-disk only by
 design**, because the engine, the agent and `start` write those files into the run
 dir themselves and a live proxy would only add a way to disagree.
 
+**An answer that names another run is not this run's.** A dead run's recorded
+port can be taken by another run's engine. `ralphctl status`, and the hub before
+it uses a live answer to `/status`, `/tasks`, `/logs`, `/prd` or `/steering`,
+compare the `runId` of the engine's `GET /status` with the run asked for. On a
+difference the run's engine counts as not there: the reader goes on as when the
+API does not answer, and shows nothing of the other run. An answer without a
+`runId`, or a `/status` that fails while the read is answered, is used. An engine
+of another installation that runs the same run id cannot be told apart. The
+hub's run list only tests whether the port accepts a connection, and other
+`ralphctl` reads do not compare run ids.
+
 - **Parked-question card** (task 007, v0.26, #269; v0.36 requirement C.1) — shown
   for every run whose `status.state` is `awaiting_input` and for no other state:
   `parkedQuestion` is `null` for a running run, an operator-`paused` run, an

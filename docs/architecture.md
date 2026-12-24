@@ -4292,6 +4292,9 @@ state documents, the artifacts, the fault explanation and the cost breakdown —
 are on-disk by design (the files they read are the engine's own atomic writes,
 so there is nothing better a live container could say; the run list only ever
 *probes* liveness, with a loopback TCP connect, never an HTTP round trip).
+Before a live answer is used, the `runId` of the container's `GET /status` is
+compared with the run asked for, so that another run's engine on a dead run's
+recorded port counts as no answer (`SPEC.md`).
 The static bundle served at non-`/api` paths
 (`src/ralphd/cli/web/`: `index.html`, `app.js`, `style.css`, shipped in the
 wheel, no build step) landed in v0.3 task 034.
