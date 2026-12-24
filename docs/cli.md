@@ -4119,8 +4119,10 @@ goes when they release it. A second
 `resume` waits for it and then makes its checks again: it exits `5` when it
 finds the first one's container running, and `2` when the `start` it waited for
 failed (`3`, "run not found", when it comes after that `start` has cleaned up)
-or has only just made the run's directories: an empty run directory without an
-intact launch record, under any label prefix. A lock still held after ten
+or has only just made the run's directories, under any label prefix. An
+established run whose run directory was emptied keeps its checks: `5` when its
+label prefix is not known or the container is another installation's, and only
+then `2` when its launch record is not intact either. A lock still held after ten
 minutes exits `5`, with a message to try again when that launch ends.
 
 `--image`, `--port`, `--api-bind`, `--network` (defaults

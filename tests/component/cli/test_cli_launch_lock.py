@@ -181,13 +181,29 @@ def test_a_failed_start_gives_the_lock_up_with_the_config_directory(desk, monkey
     assert list(desk.cdir().parent.iterdir()) == []
 
 
-def around_the_first_lock(monkeypatch, *, before=None, after=None) -> None:
-    """Act at the moment this process first asks for a launch lock, or has asked for it."""
+def spoil(desk: Desk, how: str) -> None:
+    """Remove or damage records in the config directory of a run that was started."""
+    namespace = desk.cdir() / "namespace.json"
+    if how == "no-launch-record":
+        (desk.cdir() / "launch.json").unlink()
+    elif how == "prefix-lost":
+        namespace.unlink()
+    elif how == "prefix-damaged":
+        namespace.write_text("{")
+    else:
+        assert how == "whole"
+
+
+def around_the_first_lock(monkeypatch, *, before=None, after=None, made=True) -> None:
+    """Act at the moment this process first asks for a launch lock, or has asked for it. The
+    lock `start` takes to clear a deleted run's records, before it makes the run directory,
+    counts only with `made=False`."""
     take = cli_main._take_launch_lock
     acts = [(before, after)]
 
     def taking(run_id):
-        first, then = acts.pop() if acts else (None, None)
+        there = cli_main.run_root(run_id).exists() or not made
+        first, then = acts.pop() if acts and there else (None, None)
         if first:
             first()
         lock = take(run_id)
@@ -212,24 +228,26 @@ def only_inspected(calls: list[str]) -> None:
 
 
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
-@pytest.mark.parametrize("left", [False, True], ids=["new-id", "deleted-runs-config"])
+@pytest.mark.parametrize("left", [None, "whole", "no-launch-record", "prefix-lost",
+                                  "prefix-damaged"])
 @pytest.mark.parametrize("prefix", ["ralphd", "acme"])
 def test_a_resume_before_a_start_has_its_lock_exits_2(desk, monkeypatch, prefix, left,
                                                       registered):
     """`start` has made its directories and holds no lock yet. What a deleted run of the id left
-    in the config directory, its job.yaml included, makes no run to resume. Another prefix than
-    `ralphd` has no record there yet, which refuses no run that is none."""
+    in the config directory, usable or not, makes no run to resume: `start` has removed its
+    records by then. Another prefix than `ralphd` has no record there yet, which refuses no run
+    that is none."""
     monkeypatch.setenv("RALPHD_LABEL_PREFIX", prefix)
     if left:
         assert desk.cli(*start_argv(desk, False)).returncode == 0
         shutil.rmtree(desk.rdir())
+        spoil(desk, left)
     before = desk.calls()
     seen = []
 
     def resume():
         assert desk.cdir().is_dir() and not lock_file(desk).exists()
-        assert not (desk.cdir() / "launch.json").exists()
-        assert (desk.cdir() / "job.yaml").exists() == left
+        assert (desk.cdir() / "prd.md").exists() == bool(left)
         if registered:  # a callback someone adds once the run has its directory
             added = desk.spawn("on-event", "my-run", "--exec", desk.noting())
             assert output_of(added)[0] == 0
@@ -273,18 +291,13 @@ def test_a_start_killed_with_only_its_directories_made_leaves_no_run(desk, monke
     only_inspected(desk.calls())
 
 
-@pytest.mark.parametrize("record", ["lost", "damaged"])
-def test_a_deleted_runs_unusable_prefix_record_does_not_make_a_run(desk, monkeypatch, record):
+def test_a_start_that_ends_before_docker_run_leaves_no_run_to_resume(desk, monkeypatch):
+    """It has written records, the prefix first: a resume does not ask for that one."""
     monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
-    assert desk.cli(*start_argv(desk, False)).returncode == 0
-    shutil.rmtree(desk.rdir())
-    desk.rdir().mkdir()
-    (desk.cdir() / "launch.json").unlink()
-    if record == "lost":
-        (desk.cdir() / "namespace.json").unlink()
-    else:
-        (desk.cdir() / "namespace.json").write_text("{")
-    before, held = desk.calls(), files(desk)
+    unnamed = ["--workspace", str(desk.dir), "--workspace", str(desk.registry)]
+    assert desk.cli(*start_argv(desk, False), *unnamed).returncode == 2
+    assert (desk.cdir() / "job.yaml").exists() and not list(desk.rdir().iterdir())
+    held, before = files(desk), desk.calls()
 
     result = desk.cli("resume", "my-run")
 
@@ -294,19 +307,41 @@ def test_a_deleted_runs_unusable_prefix_record_does_not_make_a_run(desk, monkeyp
     only_inspected(desk.calls()[len(before):])
 
 
+def test_a_start_does_not_clear_the_records_of_one_that_came_first(desk, monkeypatch):
+    """Both found what a deleted run left; the other one has launched by the time this one
+    has the lock to clear it."""
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    shutil.rmtree(desk.rdir())
+    others, held = [], {}
+
+    def other_start():
+        others.append(output_of(desk.spawn(*start_argv(desk, False))))
+        held.update(files(desk))
+
+    around_the_first_lock(monkeypatch, before=other_start, made=False)
+
+    result = desk.cli(*start_argv(desk, False))
+
+    [(code, err)] = others
+    assert code == 0, err
+    assert result.returncode == 2 and "already exists" in result.stderr, result.stderr
+    assert held and files(desk) == held
+    assert len(desk.calls("run")) == 2
+
+
 def docker_answers(desk: Desk, prefix: str, answer: str) -> None:
-    """From now on docker finds a running container of another installation under every name, or
-    fails without saying whether there is one."""
-    reply = (json.dumps([{"Id": "f" * 64, "State": {"Running": True},
+    """From now on docker finds a container of another installation under every name, running or
+    exited, or fails without saying whether there is one."""
+    reply = (json.dumps([{"Id": "f" * 64, "State": {"Running": answer != "another-exited"},
                           "Config": {"Labels": {f"{prefix}.run": "my-run"}},
                           "HostConfig": {"Binds": ["/elsewhere/runs/my-run:/run/ralphd"]}}])
-             if answer == "another-installations" else "")
+             if answer != "none" else "")
     (desk.dir / "docker").write_text(
         f"#!/bin/sh\necho \"$*\" >> {shlex.quote(str(desk.dir / 'calls'))}\n"
         f"echo {shlex.quote(reply)}\nexit {0 if reply else 1}\n")
 
 
-@pytest.mark.parametrize("answer", ["another-installations", "none"])
+@pytest.mark.parametrize("answer", ["another-running", "another-exited", "none"])
 @pytest.mark.parametrize("prefix", ["ralphd", "acme"])
 def test_what_docker_says_about_the_name_makes_no_run_of_a_half_made_start(desk, monkeypatch,
                                                                            prefix, answer):
@@ -341,40 +376,68 @@ def record_reads_and_docker_calls(monkeypatch, desk) -> list[str]:
     return seen
 
 
-@pytest.mark.parametrize("emptied", [False, True], ids=["files", "emptied-by-the-job"])
-@pytest.mark.parametrize("found", ["running", "exited", "prefix-lost", "prefix-damaged",
-                                   "another-installations", "none"])
-def test_an_established_run_is_inspected_before_its_launch_record_is_read(
-        desk, monkeypatch, found, emptied):
-    """H.2's order: the running container, F.2 and F.3, and only then the launch record."""
-    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+@pytest.mark.parametrize("emptied", [False, True], ids=["files", "emptied"])
+@pytest.mark.parametrize("record", ["intact", "missing", "damaged", "missing-with-job-yaml"])
+@pytest.mark.parametrize("found", ["running", "prefix-lost", "prefix-damaged", "another-running",
+                                   "another-exited", "none"])
+def test_an_established_run_is_refused_with_5_before_its_launch_record_is_read(
+        desk, monkeypatch, found, record, emptied):
+    """H.2's order: the running container, F.2 and F.3, and only then the launch record. An
+    empty run directory, or a lost launch record, makes no half-made start of the run."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "ops.team_7")
     assert desk.cli(*start_argv(desk, True)).returncode == 0
     if emptied:
         shutil.rmtree(desk.rdir())
         desk.rdir().mkdir()
-    namespace = desk.cdir() / "namespace.json"
-    if found == "prefix-lost":
-        namespace.unlink()
-    elif found == "prefix-damaged":
-        namespace.write_text("{")
-    elif found in ("running", "exited"):
+    if record == "damaged":
+        (desk.cdir() / "launch.json").write_text("{")
+    elif record != "intact":
+        (desk.cdir() / "launch.json").unlink()
+    if record == "missing-with-job-yaml":
+        (desk.cdir() / "job.yaml").unlink()
+    if found.startswith("prefix-"):
+        spoil(desk, found)
+    elif found == "running":
         desk.mark(found)
     else:
-        docker_answers(desk, "acme", found)
+        docker_answers(desk, "ops.team_7", found)
+    held = files(desk)
+    seen = record_reads_and_docker_calls(monkeypatch, desk)
+
+    result = desk.cli("resume", "my-run", "--iterations", "+3")
+
+    said = {"running": "still running", "none": "cannot tell whether",
+            "another-running": "is not the container of run",
+            "another-exited": "is not the container of run"}
+    assert result.returncode == 5, result.stderr
+    assert said.get(found, "label prefix of run my-run is not known") in result.stderr
+    assert files(desk) == held
+    # a damaged prefix record leaves no name to ask docker about
+    assert seen == ([] if found == "prefix-damaged" else ["inspect"])
+
+
+@pytest.mark.parametrize("record", ["intact", "missing"])
+def test_an_emptied_run_directory_is_resumed_from_an_intact_launch_record_only(
+        desk, monkeypatch, record):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    assert desk.cli(*start_argv(desk, True)).returncode == 0
+    shutil.rmtree(desk.rdir())
+    desk.rdir().mkdir()
+    if record == "missing":
+        (desk.cdir() / "launch.json").unlink()
+    desk.mark("exited")
     held = files(desk)
     seen = record_reads_and_docker_calls(monkeypatch, desk)
 
     result = desk.cli("resume", "my-run")
 
-    if found == "exited":
+    assert seen[:2] == ["inspect", "record"], seen
+    if record == "intact":
         assert result.returncode == 0, result.stderr
-        assert seen[:2] == ["inspect", "record"], seen
         return
-    assert result.returncode == 5, result.stderr
-    assert files(desk) == held
-    # an emptied directory is told from a half-made start by the record, after docker
-    asked = [] if found == "prefix-damaged" else ["inspect"]
-    assert seen == asked + (["record"] if emptied and found != "running" else []), seen
+    assert result.returncode == 2, result.stderr
+    assert "no intact launch record" in result.stderr and "is empty" in result.stderr
+    assert files(desk) == held and set(seen) == {"inspect", "record"}
 
 
 @pytest.mark.parametrize("intact", [True, False], ids=["record", "no-record"])

@@ -3111,6 +3111,7 @@ def _start(args, held: contextlib.ExitStack):
     resolved_image = resolve_job_image(args.image, base=args.base_image,
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
+    _drop_deleted_runs_records(run_id)
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -3136,6 +3137,12 @@ def _start(args, held: contextlib.ExitStack):
     if not launch_lock.held or not rdir.is_dir() or any(rdir.iterdir()):
         die(2, f"run {run_id} already exists: another launch of it came first")
     _drop_launch_record(cdir)
+    # What names the run's containers is on disk before anything else is: a
+    # start that ends early leaves no run whose prefix is not known. The prefix
+    # first: a `docker_reap` record without it reads as a lost prefix.
+    prefix = label_prefix()
+    write_run_namespace(cdir, prefix, None)
+    write_docker_reap(cdir, docker_reap, "start")
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
     (cdir / "prd.md").write_text(prd)
@@ -3420,7 +3427,6 @@ def _start(args, held: contextlib.ExitStack):
     # container from siblings the job starts, so cleanup guidance handed to
     # the agent can exclude it (task 034, #7).
     docker_args: list[str] = []
-    prefix = label_prefix()
     _job_identity_args(run_id, prefix, docker_args, env_args)
     port_args = _network_args(args.network, args.api_bind, port,
                               docker_args, env_args)
@@ -3515,11 +3521,6 @@ def _start(args, held: contextlib.ExitStack):
     # Issue #297: docker access is a property of the run, recorded on/off so
     # every later container (bare resume, auto-resume) re-applies it.
     _write_docker_access_setting(cdir, bool(args.allow_docker), "start")
-    # Before the callbacks and `docker run`, and both replace what a deleted run
-    # of this id left. The prefix first: a `docker_reap` record without it
-    # reads as a lost prefix.
-    write_run_namespace(cdir, prefix, None)
-    write_docker_reap(cdir, docker_reap, "start")
     # H.2: what this launch puts on the host, resolved now, before the job can
     # run: a resume takes it from here.
     launch = _launch_record(
@@ -3670,6 +3671,33 @@ def _write_observed_launch_record(cdir: Path, run_id: str, launch: dict,
 def _drop_launch_record(cdir: Path) -> None:
     with contextlib.suppress(OSError):
         (cdir / LAUNCH_FILE).unlink()
+
+
+# What a launch leaves in the config directory, one of them at least, whatever
+# the job does to its run directory.
+_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE)
+
+
+def _drop_deleted_runs_records(run_id: str) -> None:
+    """Remove the records a deleted run of the id left, before `start` makes
+    the run directory: an empty one beside them is an established run's, which
+    its job emptied. Under the launch lock, so that they are not those of
+    another `start`, which has files in the run directory by then or has
+    written nothing."""
+    rdir = run_root(run_id)
+    with _take_launch_lock(run_id) as lock:
+        if not lock.held or (rdir.exists() and any(rdir.iterdir())):
+            return
+        for name in _RUN_RECORDS:
+            with contextlib.suppress(OSError):
+                (config_root(run_id) / name).unlink()
+
+
+def _only_made(run_id: str) -> bool:
+    """Whether a `start` has done no more for the run than make directories."""
+    return (not any(run_root(run_id).iterdir())
+            and not any(os.path.lexists(config_root(run_id) / name)
+                        for name in _RUN_RECORDS))
 
 
 def _launch_record(run_id: str, *, workspace, workspaces: dict, image: dict,
@@ -4640,13 +4668,16 @@ _NOT_COMPLETE = "a `ralphctl start` of the run is not complete, or never was"
 
 
 def _never_launched(run_id: str) -> str | None:
-    """Why a run without an intact launch record, with files in its run
-    directory, cannot be one from before 0.44.0."""
+    """Why a run without an intact launch record cannot be one from before
+    0.44.0, which has its `job.yaml` and files in its run directory."""
     if not config_root(run_id).is_dir():
         return _CONFIG_DIR_GONE
-    if (config_root(run_id) / "job.yaml").exists():
-        return None
-    return _NOT_COMPLETE
+    if not (config_root(run_id) / "job.yaml").exists():
+        return _NOT_COMPLETE
+    if not any(run_root(run_id).iterdir()):
+        return (f"the run directory {run_root(run_id)} is empty: a `ralphctl "
+                "start` of the run is not complete, or its files were removed")
+    return None
 
 
 def _resume_container(args, launches, locked: bool) -> str:
@@ -4662,20 +4693,16 @@ def _resume_container(args, launches, locked: bool) -> str:
     if job_container.running and job_container.refusal is None:
         die(5, f"container {name} is still running -- a live engine already "
                f"holds this run dir's lock; `abort` or `stop` it first")
-    # Every launch leaves files in the run directory, and `start` itself counts
-    # an empty one as no run: a `start` has only made it, or was killed there.
-    # F.2 and F.3 refuse an established run, not that one, which has no prefix
-    # record yet and so looks like a run whose record is lost.
-    only_made = not any(rdir.iterdir())
-    if job_container.refusal and not only_made:
+    # F.2 and F.3 refuse an established run, also one whose job emptied its run
+    # directory. A `start` that has only made its directories, or was killed
+    # there, has no prefix record to miss yet, and no container.
+    if _only_made(run_id):
+        _die_not_launched(run_id, _NOT_COMPLETE)
+    if job_container.refusal:
         die(5, job_container.refusal)
     # H.1/H.2: with an intact launch record, what this resume puts on the host
     # comes from it, never from `host.json`, which the job can write.
     record, _not_intact = read_launch_record(cdir, run_id)
-    if record is None and only_made:
-        _die_not_launched(run_id, _NOT_COMPLETE)
-    if job_container.refusal:
-        die(5, job_container.refusal)
     # Without the lock there was no config directory to take it in: one that is
     # there by now is a `start`'s that is under way.
     never_launched = _never_launched(run_id) if record is None else None
