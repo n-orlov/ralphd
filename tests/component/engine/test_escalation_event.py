@@ -1,0 +1,362 @@
+"""PRD v0.44 requirement C: an escalation is an event, with or without a
+notifier.
+
+`LoopSupervisor._escalation_message` writes one `notification.escalation` per
+escalation message and then sends it if it can. Each row of C's table drives
+its real engine site.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from ralphd.engine import hat_tools, ladder, redact, state
+from ralphd.engine.config import MAX_NOTIFY_CHARS
+from ralphd.engine.run_record import build_notifications_section
+from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+
+RUN_ID = "escalation-event"
+ESCALATION = "notification.escalation"
+NOTIFIER_URL = "http://notifier.example.invalid/notify"
+HUB = "http://hub.example.invalid"
+NOW = 1_800_000_000.0
+FIELDS = {"runId", "stage", "reason", "approach", "planPhase", "question",
+          "taskIds", "hubPath", "text"}
+FINDING = {"severity": "blocking", "curable": True, "clause": "C.1",
+           "evidence": "still not fixed", "cured_when": "C.1 is fixed"}
+HELD_PLAN = [
+    {"id": "001", "title": "held", "status": "petitioned",
+     "successCriteria": "c1"},
+    {"id": "002", "title": "waits", "status": "pending",
+     "dependsOn": ["001"], "successCriteria": "c2"},
+]
+
+
+def _supervisor(tmp_path, **cfg):
+    defaults = dict(run_id=RUN_ID, cfg_defaults=False, max_approaches=1,
+                    approach=1, prd=True, status={"state": "running"},
+                    infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+                    infra_outage_budget_s=0.0)
+    sup = make_supervisor(tmp_path / "run", **{**defaults, **cfg})
+    sup._now_epoch = lambda: NOW
+    return sup
+
+
+def _events(sup, type_: str | None = None) -> list[dict]:
+    return [e for e in state.read_events(sup.run.root)
+            if type_ is None or e["type"] == type_]
+
+
+def _question(sup, kind: str, trigger: str, *, expires: bool) -> dict:
+    minutes = state.DEFAULT_INPUT_TIMEOUT_MIN
+    return {"kind": kind, "trigger": trigger,
+            "expiresAt": (state.utc_from_epoch(NOW + minutes * 60)
+                          if expires else None)}
+
+
+class _AtThePark(Exception):
+    pass
+
+
+# -- one driver per row of C's table: (supervisor, expected fields) ----------
+
+def _commit_secret(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup.run.emit(sup.COMMIT_SECRET_SCAN_EVENT, sha="a" * 40, part="diff",
+                     variable="EXAMPLE_TOKEN")
+        sup._park_for_commit_secret("b" * 40, "a" * 40)
+
+    return sup, drive, dict(
+        reason="commit_secret",
+        question=_question(sup, "secret", "commit_secret", expires=False))
+
+
+def _operator_input_needed(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup._pause_and_escalate_operator_input_needed(
+            1, [dict(FINDING)], False, trigger="cure_rounds_spent")
+
+    return sup, drive, dict(
+        reason="operator_input_needed",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _gate_operator_input_needed(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup._pause_and_escalate_gate_operator_input_needed(
+            1, [dict(FINDING)], False, trigger="cure_rounds_spent")
+
+    return sup, drive, dict(
+        reason="verdict_gate_operator_input_needed",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _phase_gate(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, operator_input_needed_pause=True, **cfg)
+
+    def drive():
+        asyncio.run(sup._park_phase_gate(
+            "build", "review", 1,
+            ladder.Decision("park", "cure_rounds_spent"), [dict(FINDING)]))
+
+    return sup, drive, dict(
+        reason="phase_gate_operator_input_needed", planPhase="build",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _last_cure_pass(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup._pause_and_escalate_last_cure_pass("review", 1, [dict(FINDING)])
+
+    return sup, drive, dict(
+        reason="operator_input_needed",
+        question=_question(sup, "findings", ladder.TRIGGER_LAST_CURE_PASS,
+                           expires=True))
+
+
+def _replaced_last_cure_pass(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, cure_pass_ceiling=0, **cfg)
+    parked = state.build_input_question(
+        judge="review", trigger=ladder.TRIGGER_LAST_CURE_PASS,
+        blocking=[dict(FINDING)], cure_rounds_used=0, cure_rounds_allowed=1,
+        approach=1, max_approaches=1, parked_at_epoch=NOW - 60)
+    sup.run.update_status(state="awaiting_input", inputQuestion=parked,
+                          pauseReason="operator_input_needed")
+
+    def drive():
+        assert sup._replace_cut_last_cure_pass_question(parked)
+
+    return sup, drive, dict(
+        reason="operator_input_needed",
+        question=_question(sup, "findings", "cure_rounds_spent",
+                           expires=True))
+
+
+def _verified_unchanged(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, tasks=[dict(t) for t in HELD_PLAN], **cfg)
+    head = "c" * 40
+    sup._workspace_head_sha = lambda: head
+
+    def drive():
+        sup._park_for_verified_unchanged(
+            1, {"head": head, "tasks": [["001", "petitioned", False]]})
+
+    return sup, drive, dict(
+        reason="verified_unchanged",
+        question=_question(sup, "verified_unchanged", "verified_unchanged",
+                           expires=False))
+
+
+def _petition_held(tmp_path, **cfg):
+    """`_step_worker`'s own message. The park that follows it in the same
+    pass is another message (`petition_hold`, its own row): the stub ends the
+    pass there."""
+    sup = _supervisor(tmp_path, tasks=[dict(t) for t in HELD_PLAN],
+                      vigilant=False, iterations=5, **cfg)
+    attach_runner(sup, ScriptedRunner({}))
+
+    def park(*args):
+        raise _AtThePark()
+
+    sup._park_for_petition_hold = park
+
+    def drive():
+        with pytest.raises(_AtThePark):
+            asyncio.run(sup._step_worker())
+
+    return sup, drive, dict(
+        reason="petition_held", taskIds=["001"], question=None)
+
+
+def _petition_hold(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, tasks=[dict(t) for t in HELD_PLAN], **cfg)
+
+    def drive():
+        sup._park_for_petition_hold(
+            sup.run.read_tasks(), {"002": ["001"]}, ["001"])
+
+    return sup, drive, dict(
+        reason="petition_hold", taskIds=["001"],
+        question=_question(sup, "petition_hold", "petition_hold",
+                           expires=False))
+
+
+ROWS = {
+    "_park_for_commit_secret": _commit_secret,
+    "_pause_and_escalate_operator_input_needed": _operator_input_needed,
+    "_pause_and_escalate_gate_operator_input_needed":
+        _gate_operator_input_needed,
+    "_park_phase_gate": _phase_gate,
+    "_pause_and_escalate_last_cure_pass": _last_cure_pass,
+    "_replace_cut_last_cure_pass_question": _replaced_last_cure_pass,
+    "_park_for_verified_unchanged": _verified_unchanged,
+    "_step_worker-petition_held": _petition_held,
+    "_park_for_petition_hold": _petition_hold,
+}
+
+
+def _assert_follows_what_it_reports(sup) -> None:
+    """The event comes after the park or `operator_escalation` it reports."""
+    types = [e["type"] for e in _events(sup)]
+    at = types.index(ESCALATION)
+    reports = [i for i, t in enumerate(types)
+               if t in ("input.parked", "operator_escalation")]
+    assert reports and max(reports) < at, types
+
+
+@pytest.mark.parametrize("row", ROWS)
+def test_each_message_writes_one_event_without_a_notifier(tmp_path, row):
+    sup, drive, expected = ROWS[row](tmp_path)
+    assert sup.notifier is None
+
+    drive()
+
+    [event] = _events(sup, ESCALATION)
+    assert set(event) - {"id", "ts", "type"} == FIELDS
+    text = event.pop("text")
+    assert {k: event[k] for k in FIELDS - {"text"}} == {
+        "runId": RUN_ID, "stage": "raised", "approach": 1, "planPhase": None,
+        "taskIds": [], "hubPath": f"/#/run/{RUN_ID}", **expected}
+    assert text and len(text) <= MAX_NOTIFY_CHARS
+    assert "hub:" not in text
+    _assert_follows_what_it_reports(sup)
+    assert _events(sup, "notification.failed") == []
+
+
+# -- the two fake notifiers ---------------------------------------------------
+
+def _with_notifier(tmp_path, monkeypatch, row, status, **cfg):
+    """`row` under a configured notifier whose POST answers `status`; None is
+    a refused connection. Returns the supervisor and the POSTed texts."""
+    posted: list[str] = []
+
+    def poster(url, text, timeout_s):
+        # the event is on disk before the first attempt to send
+        assert len(_events(sup, ESCALATION)) == 1
+        posted.append(text)
+        return status, None if status else "connection refused"
+
+    monkeypatch.setattr(hat_tools, "_http_post_text", poster)
+    sup, drive, _ = ROWS[row](tmp_path, notifier_url=NOTIFIER_URL,
+                              hub_base_url=HUB, **cfg)
+    sup._sleep_before_escalation_retry = lambda seconds: None
+    drive()
+    return sup, posted
+
+
+@pytest.mark.parametrize("row, failures, undelivered", [
+    ("_pause_and_escalate_operator_input_needed", 3, 1),
+    ("_park_phase_gate", 1, 0),
+])
+def test_a_refusing_notifier_leaves_one_event_and_todays_failures(
+        tmp_path, monkeypatch, row, failures, undelivered):
+    sup, posted = _with_notifier(tmp_path, monkeypatch, row, None)
+
+    assert len(_events(sup, ESCALATION)) == 1
+    assert len(posted) == failures
+    assert len(_events(sup, "notification.failed")) == failures
+    assert len(_events(sup, "notification.escalation_undelivered")) == (
+        undelivered)
+    assert _events(sup, "notification.sent") == []
+
+
+def test_a_working_notifier_is_sent_todays_digest(tmp_path, monkeypatch):
+    from ralphd.engine.loop import LoopSupervisor
+
+    built: list[str] = []
+    build = LoopSupervisor._operator_escalation_digest_text
+
+    def spy(self, *args, **kwargs):
+        built.append(build(self, *args, **kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(LoopSupervisor, "_operator_escalation_digest_text",
+                        spy)
+
+    sup, posted = _with_notifier(
+        tmp_path, monkeypatch, "_pause_and_escalate_operator_input_needed",
+        200)
+
+    [event] = _events(sup, ESCALATION)
+    assert posted == built
+    hub_line = f"hub: {HUB}/#/run/{RUN_ID}\n"
+    assert hub_line in posted[0]
+    assert event["text"] == posted[0].replace(hub_line, "")
+    assert len(_events(sup, "notification.sent")) == 1
+    assert len(build_notifications_section(sup.run)) == 1
+
+
+def test_a_working_notifier_is_sent_todays_phase_gate_text(
+        tmp_path, monkeypatch):
+    sup, posted = _with_notifier(tmp_path, monkeypatch, "_park_phase_gate",
+                                 200)
+
+    [event] = _events(sup, ESCALATION)
+    [escalation] = _events(sup, "operator_escalation")
+    assert posted == [escalation["escalation"]]
+    assert event["text"] == posted[0]
+    assert len(_events(sup, "notification.sent")) == 1
+
+
+def test_the_notifications_section_does_not_count_the_event(tmp_path):
+    sup, drive, _ = _operator_input_needed(tmp_path)
+
+    drive()
+
+    assert _events(sup, ESCALATION)
+    assert build_notifications_section(sup.run) == []
+
+
+# -- no secrets ---------------------------------------------------------------
+
+SECRET = "planted-secret-value-0123456789"
+
+
+def _escalation_lines(sup) -> list[str]:
+    log = (sup.run.root / "events.jsonl").read_text().splitlines()
+    return [line for line in log if json.loads(line)["type"] == ESCALATION]
+
+
+@pytest.mark.parametrize("row", ["_park_for_commit_secret",
+                                 "_pause_and_escalate_operator_input_needed"])
+def test_the_line_carries_no_secret_notifier_address_or_hub_origin(
+        tmp_path, monkeypatch, row):
+    monkeypatch.setitem(redact._map, SECRET, "env:PLANTED")
+    monkeypatch.setitem(FINDING, "clause", f"C.1 leaks {SECRET}")
+
+    sup, posted = _with_notifier(tmp_path, monkeypatch, row, 200)
+
+    [line] = _escalation_lines(sup)
+    assert SECRET not in line
+    assert "notifier.example.invalid" not in line
+    assert "hub.example.invalid" not in line
+    assert f"hub: {HUB}" in posted[0]
+    if row == "_pause_and_escalate_operator_input_needed":
+        assert "[REDACTED:env:PLANTED]" in line
+
+
+def test_a_secret_across_the_cut_leaves_no_part_behind(tmp_path, monkeypatch):
+    monkeypatch.setitem(redact._map, SECRET, "env:PLANTED")
+    sup = _supervisor(tmp_path)
+
+    sup._escalation_message(
+        "x" * (MAX_NOTIFY_CHARS - 10) + SECRET, stage="raised",
+        reason="operator_input_needed", send=lambda text: None)
+
+    [event] = _events(sup, ESCALATION)
+    assert len(event["text"]) == MAX_NOTIFY_CHARS
+    assert SECRET[:10] not in _escalation_lines(sup)[0]

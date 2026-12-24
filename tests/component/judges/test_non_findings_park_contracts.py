@@ -420,8 +420,10 @@ def test_configured_notifier_makes_one_post_of_the_question_text(
     assert question["text"][:200] in posts[0]
     assert "pauseReason:" not in posts[0]
     assert "spent this approach:" not in posts[0]
-    # exactly one failed event, and nothing from the escalation path
-    assert _notification_events(sup) == ["notification.failed"]
+    # the message's own event (v0.44 C), then exactly one failed event, and
+    # nothing from the escalation path
+    assert _notification_events(sup) == ["notification.escalation",
+                                         "notification.failed"]
     assert "operator_escalation" not in _types(sup)
     assert sup.run.read_status()["state"] == "awaiting_input"
 
@@ -442,7 +444,8 @@ def test_contrast_escalation_park_retries_with_a_digest(tmp_path, monkeypatch):
     assert len(posts) == 2
     assert "pauseReason: commit_secret" in posts[0]
     assert posts[0] == posts[1]
-    assert _notification_events(sup) == ["notification.failed",
+    assert _notification_events(sup) == ["notification.escalation",
+                                         "notification.failed",
                                          "notification.sent"]
     assert "notification.escalation_undelivered" not in _types(sup)
 

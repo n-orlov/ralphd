@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import __version__
 from .. import collapse_index, render_index, siblings
@@ -11122,9 +11122,11 @@ class LoopSupervisor:
             "validated|skipped <reason>` or "
             f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
             f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}`"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason=state.PETITION_HOLD_INPUT_TRIGGER,
+            question=question, task_ids=held_task_ids,
+            send=self._notify_input_event)
 
     def _park_for_commit_secret(self, base_sha: str | None,
                                 head_sha: str | None) -> None:
@@ -11184,24 +11186,26 @@ class LoopSupervisor:
             f"(secret in a commit; variable {hit.get('variable') or 'unknown'}); "
             f"`ralphctl answer {self.cfg.run_id} --secret-handled` answers "
             "it once the commit scan of the range is clean"))
-        if self.notifier is not None:
-            sha = hit.get("sha")
-            fault_lines = [
-                f"sha: {sha[:12] if sha else 'unknown'}",
-                f"part: {hit.get('part') or 'unknown'}",
-                f"variable: {hit.get('variable') or 'unknown'}",
-                "kind: secret (never expires)",
-            ]
-            answer_cmd = (
-                f"ralphctl answer {self.cfg.run_id} --secret-handled "
-                f"(refused while the commit scan of "
-                f"{(base_sha or 'the start')[:12]}..{(head_sha or 'HEAD')[:12]} "
-                "still hits: remove or rewrite the offending commit first; "
-                "a ruling does not release this park)")
-            digest = self._pause_escalation_digest_text(
-                state.SECRET_INPUT_TRIGGER, approach, answer_cmd, fault_lines)
-            self._notify_escalation_delivery(
-                digest, reason=state.SECRET_INPUT_TRIGGER)
+        sha = hit.get("sha")
+        fault_lines = [
+            f"sha: {sha[:12] if sha else 'unknown'}",
+            f"part: {hit.get('part') or 'unknown'}",
+            f"variable: {hit.get('variable') or 'unknown'}",
+            "kind: secret (never expires)",
+        ]
+        answer_cmd = (
+            f"ralphctl answer {self.cfg.run_id} --secret-handled "
+            f"(refused while the commit scan of "
+            f"{(base_sha or 'the start')[:12]}..{(head_sha or 'HEAD')[:12]} "
+            "still hits: remove or rewrite the offending commit first; "
+            "a ruling does not release this park)")
+        self._escalation_message(
+            self._pause_escalation_digest_text(
+                state.SECRET_INPUT_TRIGGER, approach, answer_cmd, fault_lines),
+            stage="raised", reason=state.SECRET_INPUT_TRIGGER,
+            question=question,
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason=state.SECRET_INPUT_TRIGGER))
 
     def _commit_range_scan_hit(self, question: dict) -> dict | None:
         """The commit scan of a `secret` question's offending range, now:
@@ -13095,18 +13099,19 @@ class LoopSupervisor:
             reason="verdict_gate_operator_input_needed", judge="verdict_gate",
             trigger=trigger or self._input_trigger(blocking),
             blocking=blocking, approach=approach)
-        if self.notifier is not None:
-            # The delivered digest names the `--cure-passes` lever on
-            # exactly the condition the full escalation text does: only an
-            # all-curable rejection can take a cure pass once the ceiling
-            # is raised; a mixed/all-incurable one takes its merits tail
-            # whatever the ceiling.
-            digest = self._operator_escalation_digest_text(
+        # The delivered digest names the `--cure-passes` lever on exactly
+        # the condition the full escalation text does: only an all-curable
+        # rejection can take a cure pass once the ceiling is raised; a
+        # mixed/all-incurable one takes its merits tail whatever the ceiling.
+        self._escalation_message(
+            self._operator_escalation_digest_text(
                 "verdict_gate_operator_input_needed", approach, findings_list,
                 cure_preview={}, cure_pass_ceiling_spent=all_curable,
-                replan_available=replan_available)
-            self._notify_escalation_delivery(
-                digest, reason="verdict_gate_operator_input_needed")
+                replan_available=replan_available),
+            stage="raised", reason="verdict_gate_operator_input_needed",
+            question=self._parked_input_question(),
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason="verdict_gate_operator_input_needed"))
 
     async def _verdict_gate_verdict(
             self, result) -> tuple[bool, dict | None, str | None]:
@@ -14314,8 +14319,9 @@ class LoopSupervisor:
                             heldTaskIds=held_task_ids,
                             dependentTaskIds=dependent_ids,
                             escalation=hold_text)
-                        if self.notifier is not None:
-                            self._notify(hold_text)
+                        self._escalation_message(
+                            hold_text, stage="raised", reason="petition_held",
+                            task_ids=held_task_ids, send=self._notify)
                     # v0.38 A.4: the episode runs on the FIRST hold, before
                     # any no-task worker iteration is spent.
                     episode_ran = (
@@ -19472,7 +19478,10 @@ class LoopSupervisor:
             reason=self.PHASE_GATE_PARK_REASON, judge=judge,
             trigger=decision.trigger or "cure_rounds_spent",
             blocking=blocking, approach=approach, plan_phase=pid)
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised", reason=self.PHASE_GATE_PARK_REASON,
+            question=self._parked_input_question(), plan_phase=pid,
+            send=self._notify_input_event)
         self._advance("worker", "paused", self.PHASE_GATE_PARK_REASON)
         return ("advance", "paused", self.PHASE_GATE_PARK_REASON)
 
@@ -19796,9 +19805,10 @@ class LoopSupervisor:
                "review already returned VERIFIED")
             + " on this HEAD and these task statuses; not dispatching it "
             "again"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason=state.VERIFIED_UNCHANGED_INPUT_TRIGGER,
+            question=question, send=self._notify_input_event)
         self._advance(judge, "paused", "verified_unchanged")
         return ("advance", "paused", "verified_unchanged")
 
@@ -20696,7 +20706,10 @@ class LoopSupervisor:
             blocking=blocking, approach=approach,
             unruled_petitions=(self._review_unruled_petitions
                                if review else None))
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised", reason=reason,
+            question=self._parked_input_question(),
+            send=self._notify_input_event)
 
     def _replace_cut_last_cure_pass_question(
             self, question: object) -> dict | None:
@@ -20761,7 +20774,11 @@ class LoopSupervisor:
             **self._escalation_preview_fields(approach, {}))
         self.run.emit("input.parked", **{k: v for k, v in replacement.items()
                                          if k != "parkedAt"})
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised",
+            reason=self.run.read_status().get("pauseReason"),
+            question=replacement, plan_phase=replacement.get("planPhase"),
+            send=self._notify_input_event)
         return replacement
 
     def _review_rejection_curable_findings(self, approach: int) -> bool:
@@ -21273,6 +21290,34 @@ class LoopSupervisor:
             log.exception("input-park notification failed for run %s",
                           self.cfg.run_id)
 
+    def _escalation_message(
+        self, text: str, *, stage: str, reason: str | None,
+        send: Callable[[str], None], question: dict | None = None,
+        plan_phase: str | None = None, task_ids: Iterable[str] = (),
+    ) -> None:
+        """The ONE way an escalation message leaves the engine: write its
+        `notification.escalation` event, whether or not a notifier is
+        configured, then hand `text` to `send` when one is. Callers have
+        already put the park or `operator_escalation` it reports on disk.
+        `send` owns retries, so they write no further event."""
+        run_id = self.cfg.run_id
+        hub_line = f"hub: {self._hub_deep_link()}"
+        message = "\n".join(
+            line for line in text.split("\n") if line != hub_line)
+        self.run.emit(
+            run_record.NOTIFICATION_ESCALATION_EVENT, runId=run_id,
+            stage=stage, reason=reason, approach=self._current_approach(),
+            planPhase=plan_phase,
+            question=None if question is None else {
+                key: question.get(key)
+                for key in ("kind", "trigger", "expiresAt")},
+            taskIds=list(task_ids), hubPath=f"/#/run/{run_id}",
+            # scrubbed before the cut: a value the cut halves would get past
+            # `emit`'s own scrub
+            text=redact.scrub_text(message)[:MAX_NOTIFY_CHARS])
+        if self.notifier is not None:
+            send(text)
+
     def _input_reminder_epoch(self, question: dict | None) -> float | None:
         """When the park's one reminder is due: 10 minutes before `expiresAt`,
         at half the timeout when the timeout is under 20 minutes. None when
@@ -21725,12 +21770,15 @@ class LoopSupervisor:
                 blocking, reviewer_escalation=reviewer_escalation),
             blocking=blocking, approach=approach,
             unruled_petitions=self._review_unruled_petitions)
-        if self.notifier is not None:
-            self._notify_escalation_delivery(self._operator_escalation_digest_text(
+        self._escalation_message(
+            self._operator_escalation_digest_text(
                 "operator_input_needed", approach, findings_list,
                 effective_preview, cure_pass_ceiling_spent,
                 replan_available=replan_available),
-                reason="operator_input_needed")
+            stage="raised", reason="operator_input_needed",
+            question=self._parked_input_question(),
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason="operator_input_needed"))
 
     def _ruling_honoured_for_approach(self, approach: int) -> dict | None:
         """Task 015 (PRD requirement A.4, #224): does a recorded operator

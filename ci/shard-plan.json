@@ -494,6 +494,7 @@
     "tests/component/engine/test_escalation_cure_advice_matches_edge.py": 3.26,
     "tests/component/engine/test_escalation_delivery.py": 0.42,
     "tests/component/engine/test_escalation_digest.py": 2.33,
+    "tests/component/engine/test_escalation_event.py": 3.5,
     "tests/component/engine/test_escalation_preview_real_edge.py": 2.51,
     "tests/component/engine/test_escalation_undelivered_marker.py": 2.32,
     "tests/component/engine/test_event_wait.py": 3.97,
@@ -2325,10 +2326,11 @@
     {
      "id": "component-07",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 238.7,
      "modules": [
       "tests/component/cli/test_cli_approach_denominator.py",
       "tests/component/cli/test_cli_model_per_hat.py",
+      "tests/component/engine/test_escalation_event.py",
       "tests/component/engine/test_hat_extensibility.py",
       "tests/component/engine/test_mockagent_hats.py",
       "tests/component/engine/test_notifier_startup_warning.py",

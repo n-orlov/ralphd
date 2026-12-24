@@ -3815,6 +3815,47 @@ same way. `tests/component/engine/test_escalation_delivery.py` covers the retry,
 attempts and backoff, the undelivered event, that the hold takes effect
 regardless, and the incurable park.
 
+**An escalation message is an event, with or without a notifier (PRD v0.44
+C).** `LoopSupervisor._escalation_message` is the one method such a message
+goes through: it writes one `notification.escalation` event and then, when a
+notifier is configured, sends the text as described above. The event is written
+whether the notifier is configured, unreachable or absent, after the park or
+`operator_escalation` it reports and before the first attempt to send; retries
+write no other one, and two messages for one situation are two events. Its
+fields, beside `id` (which identifies the escalation), `ts` and `type`:
+
+| Field | Value |
+|---|---|
+| `runId` | the run |
+| `stage` | `raised` |
+| `reason` | by the table below |
+| `approach` | the current approach |
+| `planPhase` | the plan phase the message is about, or null |
+| `question` | `{kind, trigger, expiresAt}` of the question the message is about, or null; a value the question lacks is null |
+| `taskIds` | the tasks the message is about, possibly empty |
+| `hubPath` | `/#/run/<run-id>`, to be put after any hub's address |
+| `text` | the message without its `hub:` line, cut at `MAX_NOTIFY_CHARS` |
+
+| Message (site in `engine/loop.py`) | `reason` | `taskIds` |
+|---|---|---|
+| `_park_for_commit_secret` | `commit_secret` | none |
+| `_pause_and_escalate_operator_input_needed` | review's park key (§5.2's identifier table) | none |
+| `_pause_and_escalate_gate_operator_input_needed` | the gate's park key (§5.2's identifier table) | none |
+| `_park_phase_gate` | `phase_gate_operator_input_needed` | none |
+| `_pause_and_escalate_last_cure_pass` | that of its `operator_escalation` | none |
+| `_replace_cut_last_cure_pass_question` | the `pauseReason` in `status.json` | none |
+| `_park_for_verified_unchanged` | `verified_unchanged` | none |
+| `_step_worker`, the petition hold's notice | `petition_held` | the held tasks |
+| `_park_for_petition_hold` | `petition_hold` | the held tasks |
+
+The persisted line is scrubbed like every event line, and the event never
+carries the notifier's address or a hub origin. It is not a send: the run
+record's notifications section does not count it. Other notices (version drift,
+rate limits, provider trouble, spend and the like) write none. A run recorded
+by an older engine has no such event; a reader falls back to
+`operator_escalation` and the question in `status.json`.
+`tests/component/engine/test_escalation_event.py` covers each row.
+
 **An undelivered escalation is visible on three surfaces without reading
 `events.jsonl` (task 005, PRD requirement A.5, #269).**
 `engine.state.escalation_pause_markers(run_root, status)` derives, from one
