@@ -419,7 +419,9 @@ docker run -d --name ralphd-<run-id> --init \
   those four files, holding the lock for it, before it makes the run directory.
   A container that run left running does: `resume` looks for it, for such a run,
   under the installation's prefix and as `ralphd-<run-id>`, and exits `5` when
-  it passes the owner check of §3.2. With one of
+  it passes the owner check of §3.2. It searches no other prefix: a container
+  under one that the installation no longer has and no record names is not found,
+  and the exit is `2`. With one of
   the four files the run is established, also when its run directory was emptied
   or its launch record was lost, and the prefix record and the owner check
   refuse it with exit `5` before the launch record is read. Past them, an empty

@@ -166,14 +166,13 @@ def test_a_resume_with_no_options_does_what_start_did(ctl, layout):
 # -- what a refusal leaves ----------------------------------------------------
 
 def _state(ctl) -> dict:
-    """What H.6 lists as unchanged: the run's records, the callbacks' registration and launch,
-    and the containers."""
-    cdir, rdir = ctl.config_dir(RUN), ctl.registry / "runs" / RUN
-    files = [cdir / name for name in ("job.yaml", "auto-resume.json", "namespace.json",
-                                      "docker-access.json", "launch.json")]
-    files.append(rdir / "auto-resume.json")
+    """What H.6 lists as unchanged: every file of the run's two directories, the callbacks'
+    registration and launch, and the containers."""
+    tops = (ctl.config_dir(RUN), ctl.registry / "runs" / RUN)
+    files = [f for top in tops for f in top.rglob("*")
+             if f.is_file() and f.name != "launch.lock"]
     files += sorted((ctl.tmp / "callbacks").rglob("*.json"))
-    return {"files": {str(f): f.read_bytes() if f.exists() else None for f in files},
+    return {"files": {str(f): f.read_bytes() for f in files},
             "containers": [(c.id, c.name, c.state) for c in ctl.fake.containers]}
 
 
@@ -333,3 +332,67 @@ def test_a_killed_start_of_a_reused_id_leaves_the_running_container_its_5(ctl, m
     res = _resume(ctl)
 
     _exits_5_and_changes_nothing(res, before, _state(ctl), ctl.fake.calls[asked:], name)
+
+
+def _directories_only(ctl) -> None:
+    """What a `start` leaves that was killed before it had its launch lock."""
+    for top in (ctl.registry / "runs" / RUN, ctl.config_dir(RUN)):
+        shutil.rmtree(top, ignore_errors=True)
+        top.mkdir(parents=True)
+
+
+def test_another_installations_ralphd_container_does_not_hide_the_earlier_one(ctl, monkeypatch):
+    """Both names are looked at: `ralphd-<run-id>` runs too, for another installation."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    res = ctl.start(RUN)
+    assert res.returncode == 0, res.stderr
+    ctl.fake.named(f"acme-{RUN}").state = "running"
+    ctl.fake.add_container(NAME, state="running", labels={"ralphd.run": RUN},
+                           binds=[f"{ctl.tmp}/elsewhere:/run/ralphd"], cid="c" * 64)
+    _directories_only(ctl)
+    before, asked = _state(ctl), len(ctl.fake.calls)
+
+    res = _resume(ctl)
+
+    _exits_5_and_changes_nothing(res, before, _state(ctl), ctl.fake.calls[asked:], f"acme-{RUN}")
+
+
+@pytest.mark.parametrize("record", ["missing", "damaged", "another-runs"])
+@pytest.mark.parametrize("now", ["ralphd", "other"])
+def test_a_recorded_prefix_finds_the_running_container_whatever_the_launch_record(
+        ctl, monkeypatch, now, record):
+    """The run keeps its prefix when the installation gets another one."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    res = ctl.start(RUN, "--on-event", "true")
+    assert res.returncode == 0, res.stderr
+    ctl.fake.named(f"acme-{RUN}").state = "running"
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", now)
+    path = ctl.config_dir(RUN) / "launch.json"
+    if record == "missing":
+        path.unlink()
+    else:
+        path.write_text("{" if record == "damaged" else json.dumps({**_record(ctl), "runId": "r2"}))
+    before, asked = _state(ctl), len(ctl.fake.calls)
+
+    res = _resume(ctl, "--iterations", "+3")
+
+    _exits_5_and_changes_nothing(res, before, _state(ctl), ctl.fake.calls[asked:], f"acme-{RUN}")
+
+
+def test_a_container_under_a_prefix_no_record_names_is_not_searched_for(ctl, monkeypatch):
+    """The installation gave its prefix up and the run's record went with the run: exit 2, as
+    without a container, and the running one is left alone."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "dropped")
+    res = ctl.start(RUN)
+    assert res.returncode == 0, res.stderr
+    ctl.fake.named(f"dropped-{RUN}").state = "running"
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    _directories_only(ctl)
+    before, asked = _state(ctl), len(ctl.fake.calls)
+
+    res = _resume(ctl)
+
+    assert res.returncode == 2 and "is not complete" in res.stderr, res.stderr
+    assert _state(ctl) == before
+    assert [argv[-1] for argv in ctl.fake.calls[asked:]] == [NAME, f"acme-{RUN}"]
+    assert all(argv[0] == "inspect" for argv in ctl.fake.calls[asked:])
