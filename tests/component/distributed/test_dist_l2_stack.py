@@ -15,9 +15,10 @@ import threading
 import pytest
 
 from ralphd.testing import l2
-from ralphd.testing.l2.docker import DockerTimeout, Result
+from ralphd.testing.l2.docker import Docker, DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
+from ralphd.testing.l2.records import Records
 from ralphd.testing.l2.stack import LABEL, ROLE_LABEL
 from tests.l2_fakes import FakeDaemon
 
@@ -48,9 +49,8 @@ class Rig:
                                     docker=self.daemon.docker_for(self.placement))
 
     def up(self, **kw):
-        return l2.DistStack.up(self.placement, self.images, attempt=kw.pop("attempt", "att-1"),
-                               docker=self.daemon.docker_for(self.placement), clock=self.clock,
-                               cpusets={}, **kw)
+        kw = {"attempt": "att-1", "docker": self.daemon.docker_for(self.placement), **kw}
+        return l2.DistStack.up(self.placement, self.images, clock=self.clock, cpusets={}, **kw)
 
     def box(self, cid: str) -> dict:
         return self.daemon.state[""]["containers"][cid]
@@ -547,6 +547,134 @@ def test_a_cleanup_that_fails_after_a_warm_up_is_reported_beside_its_failure(rig
     assert "no reply" in str(err.value.__cause__)
     assert "endpoint:local" in str(err.value)
     assert rig.daemon.objects()
+
+
+def _preparing_outlasts_the_deadline(rig) -> None:
+    """The first starts of the two images took longer than the whole scenario may."""
+    def slow(host, args):
+        if args[:2] == ["start", "-a"]:
+            rig.clock.now += 55
+
+    rig.daemon.fail.append(slow)
+
+
+PREPARING = {f.__code__: f.__name__ for f in (
+    l2.DistStack.prepare, l2.DistStack.warm_images, l2.DistStack._record)}
+
+
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_teardown_has_its_whole_reserve_wherever_preparing_ends(tmp_path, failure):
+    """A failure planted at each call ``prepare`` makes from the first warm-up container on, before
+    the call and after it, one run each: none of them leaves the container behind."""
+    points = []
+
+    def run(nth: int) -> bool:
+        """One bring-up that fails at the nth point; False when there are fewer."""
+        (tmp_path / f"{nth}").mkdir()
+        rig = Rig(tmp_path / f"{nth}")
+        _preparing_outlasts_the_deadline(rig)
+        planted, seen = failure("planted"), []
+
+        def fail_at(frame, event, arg):
+            caller = frame.f_back if event in ("call", "return") else frame
+            if PREPARING.keys().isdisjoint((frame.f_code, caller.f_code)) or \
+                    not rig.daemon.objects():
+                return
+            called = arg.__name__ if event.startswith("c_") else frame.f_code.co_name
+            seen.append(f"{event} {called}")
+            if len(seen) == nth:
+                points.append(seen[-1])
+                raise planted
+
+        before = sys.getprofile()
+        sys.setprofile(fail_at)
+        try:
+            with rig.up(deadline=100, reserve=30):
+                sys.setprofile(before)
+        except failure as exc:
+            assert exc is planted
+        finally:
+            sys.setprofile(before)
+        assert rig.daemon.objects() == [], f"left behind by a failure at {points[-1]}"
+        if len(seen) < nth:
+            return False
+        first = next(t for a, t in rig.daemon.timeouts if a[0] == "rm" or "--filter" in a)
+        assert first >= 15, f"half of the reserve, not {first}, after {points[-1]}"
+        return True
+
+    nth = 1
+    while run(nth):
+        nth += 1
+    assert {"c_call print", "c_return print", "call _record", "return emit", "return warm_images",
+            "return prepare"} <= set(points), "a step of preparing was never failed at"
+
+
+@pytest.mark.parametrize("keeps", [False, True], ids=["removed", "kept"])
+def test_the_images_ready_line_that_cannot_be_printed_costs_no_teardown(rig, monkeypatch, keeps):
+    class Gone:
+        def write(self, text):
+            raise BrokenPipeError("the reader of the output is gone")
+
+        def flush(self):
+            pass
+
+    _preparing_outlasts_the_deadline(rig)
+    rig.daemon.refuse_rm = keeps
+    with pytest.raises(l2.CleanupError if keeps else BrokenPipeError) as err, \
+            monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", Gone())
+        with rig.up(deadline=100, reserve=30):
+            pytest.fail("never up")
+    assert len(rig.daemon.commands("start", "-a")) == 2
+    removals = [t for a, t in rig.daemon.timeouts if a[0] == "rm"]
+    assert removals and set(removals) == {15}
+    assert bool(rig.daemon.objects()) is keeps
+    if keeps:
+        assert isinstance(err.value.__cause__, BrokenPipeError)
+
+
+class Unwritable(Records):
+    """Records on a disk that is full from the event ``since`` on."""
+
+    def __init__(self, since: str):
+        super().__init__(path="")
+        self.since, self.full = since, False
+
+    def emit(self, event, **fields):
+        self.full = self.full or event == self.since
+        if self.full:
+            raise OSError(28, "No space left on device")
+        return super().emit(event, **fields)
+
+    def docker_for(self, rig: Rig):
+        """Docker commands are recorded too, as without a fake daemon."""
+        return lambda endpoint, key: Docker(endpoint, key=key, runner=rig.daemon.runner,
+                                            emit=self.emit)
+
+
+@pytest.mark.parametrize("since", ["stack.created", "stack.up", "stack.down"])
+@pytest.mark.parametrize("keeps", [False, True], ids=["removed", "kept"])
+def test_records_that_cannot_be_written_keep_no_removal_from_running(rig, since, keeps):
+    records = Unwritable(since)
+    rig.daemon.refuse_rm = keeps
+    with pytest.raises(l2.CleanupError if keeps else OSError, match="att-1" if keeps else "space") \
+            as err, rig.up(records=records, docker=records.docker_for(rig)):
+        assert since == "stack.down", "never up"
+    assert bool(rig.daemon.objects()) is keeps
+    if keeps and since != "stack.down":
+        assert isinstance(err.value.__cause__, OSError)
+
+
+def test_docker_that_can_no_longer_be_run_is_reported_beside_the_failure_of_preparing(rig):
+    def missing(host, args):
+        if rig.daemon.commands("start", "-a"):
+            raise FileNotFoundError(2, "No such file or directory", "docker")
+
+    rig.daemon.fail.append(missing)
+    with pytest.raises(l2.CleanupError, match="endpoint:local.*No such file") as err, rig.up():
+        pytest.fail("never up")
+    assert isinstance(err.value.__cause__, FileNotFoundError)
+    assert rig.daemon.commands("rm") and len(rig.daemon.commands("ps")) == 2
 
 
 def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):

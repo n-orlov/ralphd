@@ -16,6 +16,7 @@ session's objects are left alone.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import signal
@@ -615,11 +616,12 @@ fi
 
 
 class _Bounded(Docker):
-    """``inner`` with every command's timeout cut by ``cap``."""
+    """``inner`` with every command's timeout cut by ``cap``, and its record written by ``emit``."""
 
-    def __init__(self, inner: Docker, cap: Callable[[float], float]):
+    def __init__(self, inner: Docker, cap: Callable[[float], float],
+                 emit: Callable[..., None] | None):
         super().__init__(inner.endpoint, key=inner.key, runner=inner._runner,
-                         redact=inner._redact, emit=inner._emit)
+                         redact=inner._redact, emit=emit)
         self._cap = cap
 
     def run(self, *args: str, input: str | None = None, check: bool = True,
@@ -641,15 +643,18 @@ class DistStack(Stack):
 
     Every container, network and volume carries ``Stack.labels``' full set and is recorded. Every
     mount is a volume made here, the ones an image declares included. ``deadline`` bounds the whole
-    scenario, the images' pull, build and first start not included, and its last ``reserve`` seconds are kept for
-    teardown: each docker command in the body is cut to what is left before the reserve, and when the reserve begins an interval timer raises
-    ``StackTimeout`` in the body, whatever it is doing (a wait or a loop without docker included).
-    Teardown runs however far ``up`` got: when preparing the images fails or times out, it has the
-    reserve from that moment. Teardown as a whole ends by the deadline, however slow the daemon is:
-    each of its commands may use at most half of the time teardown has left, so a hung one leaves the
-    later ones theirs. Teardown removes by recorded id, then by label, and an object it cannot remove
-    (or cannot prove gone) in that time raises ``CleanupError``, chained onto the failure that was
-    already under way.
+    scenario, the images' pull, build and first start not included, and its last ``reserve`` seconds
+    are kept for teardown: each docker command in the body is cut to what is left before the
+    reserve, and when the reserve begins an interval timer raises ``StackTimeout`` in the body,
+    whatever it is doing (a wait or a loop without docker included). Teardown runs however far
+    ``up`` got: when it ends before the scenario's time has started, whatever ended it, teardown has
+    the reserve from that moment. Teardown as a whole ends by the deadline, however slow the daemon
+    is: each of its commands may use at most half of the time teardown has left, so a hung one
+    leaves the later ones theirs. Teardown removes by recorded id, then by label, and an object it
+    cannot remove (or cannot prove gone) in that time raises ``CleanupError``, chained onto the
+    failure that was already under way. A record that cannot be written keeps no removal from
+    running: teardown goes on, and the error is raised after it unless there is a failure to report
+    already.
 
     The timer is ``SIGALRM``'s, so ``up`` runs on the main thread, as a ``with`` statement of the
     test itself, and refuses when something else already uses that timer.
@@ -669,8 +674,9 @@ class DistStack(Stack):
             raise ValueError(f"the teardown reserve ({self.reserve:g}s) must be above 0 and below "
                              f"the scenario deadline ({self.deadline:g}s)")
         self.endpoint = self.placement.endpoint_name("controller")
-        self._ends = self.clock() + self.deadline
+        self._ends: float | None = None                # None until the scenario's time starts
         self._teardown_ends: float | None = None       # set once teardown begins
+        self._unwritten: list[Exception] = []          # what kept teardown's records from being made
         self._helpers = 0
         self._handler_before: object = None            # SIGALRM's, while the timer is ours
         self._armed = False
@@ -678,7 +684,16 @@ class DistStack(Stack):
     # ---- the deadline -------------------------------------------------------------------
     def remaining(self) -> float:
         """Seconds the scenario's body still has: what bounds its own waits."""
+        if self._ends is None:
+            return self.deadline - self.reserve
         return max(0.0, self._ends - self.reserve - self.clock())
+
+    def _begin_teardown(self) -> None:
+        """From here on no interrupt is raised, and teardown ends by the scenario's deadline. A
+        scenario whose time never started has none, so teardown gets the whole reserve from now."""
+        if self._teardown_ends is None:
+            self._teardown_ends = (self.clock() + self.reserve if self._ends is None
+                                   else self._ends)
 
     def _cap(self, timeout: float) -> float:
         if self._teardown_ends is not None:
@@ -722,7 +737,18 @@ class DistStack(Stack):
 
     # ---- docker -------------------------------------------------------------------------
     def d(self, endpoint: str) -> Docker:
-        return _Bounded(super().d(endpoint), self._cap)
+        inner = super().d(endpoint)
+        return _Bounded(inner, self._cap, inner._emit and functools.partial(
+            self._note, inner._emit))
+
+    def _note(self, emit: Callable, event: str, **fields) -> None:
+        """Write a record; once teardown has begun, one that cannot be written stops nothing."""
+        try:
+            emit(event, **fields)
+        except Exception as exc:
+            if self._teardown_ends is None:
+                raise
+            self._unwritten.append(exc)
 
     def dr(self, role: str) -> Docker:
         return self.d(self.endpoint)
@@ -754,15 +780,14 @@ class DistStack(Stack):
     def prepare(self) -> None:
         """The images and their first start, then the scenario's time: what an endpoint that does
         not hold them yet needs to pull or build them, and what a node needs to start one it has
-        not read for a while, is no part of the scenario. ``start`` then finds each one there."""
+        not read for a while, is no part of the scenario. ``start`` then finds each one there.
+
+        The scenario's time starts with the last statement: whatever fails before it, teardown
+        finds no deadline that preparing could have used up (``_begin_teardown``)."""
         t0 = self.clock()
         d = super().d(self.endpoint)                     # not cut to the scenario's deadline
-        try:
-            self.ensure_images(d)
-            self.warm_images(d)
-        except BaseException:
-            self._ends = self.clock() + self.reserve     # teardown has its time from here
-            raise
+        self.ensure_images(d)
+        self.warm_images(d)
         self.timings["prepare_s"] = round(self.clock() - t0, 3)
         print(f"l2 {self.attempt}: images ready after {self.timings['prepare_s']:g}s")
         self._ends = self.clock() + self.deadline
@@ -770,6 +795,8 @@ class DistStack(Stack):
     def start(self) -> dict:
         """The images, the network and the volumes. No container: ``run`` starts those."""
         t0 = self.clock()
+        if self._ends is None:                           # brought up without ``prepare``
+            self._ends = t0 + self.deadline
         d = self.d(self.endpoint)
         self.ensure_images(d)
         declared: dict[str, list[str]] = {}
@@ -873,7 +900,7 @@ class DistStack(Stack):
             failure = exc
             raise
         finally:
-            stack._teardown_ends = stack._ends      # from here on no interrupt is raised
+            stack._begin_teardown()
             stack._disarm()
             down = stack.down()
             if down["unverified"] or any(ids for kinds in down["left"].values()
@@ -881,20 +908,22 @@ class DistStack(Stack):
                 raise CleanupError(
                     f"attempt {stack.attempt} left objects behind: {down['left']}; could not "
                     f"list: {down['unverified']}; errors: {down['errors']}") from failure
+            if stack._unwritten and failure is None:
+                raise stack._unwritten[0]
 
     def down(self) -> dict:
         """Remove by recorded id, then by label, one command per kind (docker goes on past an id it
         cannot remove). A command that fails or times out does not keep the later ones from running.
         ``left`` is what still carries the label, ``unverified`` the endpoints that would not say."""
         t0 = self.clock()
-        self._teardown_ends = self._ends
+        self._begin_teardown()
         errors: list[str] = []
 
         def attempted(call: Callable, *args):
             try:
                 return call(*args)
-            except DockerError as exc:
-                errors.append(str(exc))
+            except Exception as exc:    # docker's answer, or docker could not be run at all
+                errors.append(str(exc) or repr(exc))
                 return None
 
         for kind in KINDS:              # containers first: what they use cannot go before them
@@ -917,5 +946,5 @@ class DistStack(Stack):
                                       for k in KINDS}
         rec = {"teardown_s": round(self.clock() - t0, 3), "left": left, "unverified": unverified,
                "errors": errors}
-        self.records.emit("stack.down", attempt=self.attempt, **rec)
+        self._note(self.records.emit, "stack.down", attempt=self.attempt, **rec)
         return rec
