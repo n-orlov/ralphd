@@ -702,3 +702,10 @@ def test_the_layout_guard_names_a_retired_tier_selection_and_a_lane_kept_outside
     problems = layout_problems(root)
     assert sorted(p.split(" ", 1)[0] for p in problems) == ["SPEC.md:1:", "docs/testing.md:2:"], problems
     assert "keeps the nightly lane" in problems[0] and "keeps the browser lane" in problems[1]
+    # A module of a layer is parsed once for its markers and its selections: a selection only the
+    # parser reads is still named.
+    root = _git_repo(tmp_path / "parsed", {
+        "tests/unit/test_x.py": f'ARGS = ("pytest -m "\n        "{SMOKE}")\n'})
+    problems = layout_problems(root)
+    assert len(problems) == 1 and problems[0].startswith("tests/unit/test_x.py:1:"), problems
+    assert f"selects by the retired {SMOKE}" in problems[0]

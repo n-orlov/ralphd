@@ -323,19 +323,26 @@ def _all_nodes(tree: ast.AST) -> list[ast.AST]:
     return nodes
 
 
-def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS) -> dict[str, int]:
+def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS,
+                       findings: dict | None = None) -> dict[str, int]:
     """Layer marker name -> the first line that applies it, for each of `markers` a source
     file applies anywhere (a decorator, a `pytestmark`, a parametrize `marks=`, a call,
     `add_marker`). The question is the ambient guard's (`_AmbientFlow`), asked of each layer
     marker: it follows values, not spellings, so `pytest.mark.e2e`, `from pytest import mark`
     then `mark.e2e`, `MARK_GEN.e2e`, `getattr(pytest.mark, "e2e")`, `Mark("e2e", (), {})` and
     a name bound to any of them all reach the same answer. The lint lane runs this with the
-    standard library only (ci/check_layout.py)."""
+    standard library only (ci/check_layout.py).
+
+    `findings`, when given, takes this module's `_python_findings` under its source text, read
+    from the same parse and the same walk, for `retired_tier_problems` not to repeat them."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return {}
-    found = _AmbientFlow(tree, targets=tuple(markers)).marker_lines()
+    flow = _AmbientFlow(tree, targets=tuple(markers))
+    if findings is not None:
+        findings[source] = _node_findings(flow._nodes)
+    found = flow.marker_lines()
     return {marker: lines[0] for marker, lines in found.items()}
 
 
@@ -356,6 +363,7 @@ def layout_problems(root: Path) -> list[str]:
     problem too, since its items cannot be judged (the guard fails closed)."""
     root = Path(root)
     problems: list[str] = []
+    findings: dict = {}  # source text -> its `_python_findings`, parsed and walked once
     for module in list_test_modules(root):
         layer = layer_of(module)
         if layer is None:
@@ -370,10 +378,10 @@ def layout_problems(root: Path) -> list[str]:
         if layer is None or "/." in rel or "__pycache__" in rel:
             continue
         others = [m for m in LAYER_MARKERS if m != layer]
-        uses = _layer_marker_uses(path.read_text(encoding="utf-8", errors="replace"), others)
+        uses = _layer_marker_uses(path.read_text(encoding="utf-8", errors="replace"), others, findings)
         for used, lineno in sorted(uses.items()):
             problems.append(f"{rel}:{lineno}: applies the {used} marker but lives under the {layer} layer")
-    problems.extend(retired_tier_problems(root))
+    problems.extend(retired_tier_problems(root, findings))
     return problems
 
 
@@ -522,10 +530,11 @@ def _may_name_a_retired_tier(text: str) -> bool:
     return "\\" in text or _spells_a_retired_name(text.translate(_QUOTING))
 
 
-def retired_tier_problems(root: Path) -> list[str]:
+def retired_tier_problems(root: Path, findings: Mapping | None = None) -> list[str]:
     """One line per place in a first-party text file outside docs/prds/ that selects by a retired
     tier name through `-m` (alone or inside an expression), declares either as a marker, or
-    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`)."""
+    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`).
+    `findings` holds the `_python_findings` already read, by source text."""
     root = Path(root)
     listing = _git_listing(root)
     if listing is not None:
@@ -596,7 +605,8 @@ def retired_tier_problems(root: Path) -> list[str]:
             if number not in reported:
                 problems.append(f"{rel}:{number}: declares the retired {name} marker")
                 reported.add(number)
-        problems.extend(_parsed_problems(rel, text, [p for p in problems if p.startswith(f"{rel}:")]))
+        problems.extend(_parsed_problems(rel, text, [p for p in problems if p.startswith(f"{rel}:")],
+                                         findings))
     return problems
 
 
@@ -1326,9 +1336,14 @@ def _python_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
         return [], []
+    return _node_findings(_all_nodes(tree))
+
+
+def _node_findings(nodes: list[ast.AST]) -> tuple[list[tuple[int, int, list[str]]], list[tuple[int, str]]]:
+    """`_python_findings` of a module already parsed and walked."""
     selections: list[tuple[int, int, list[str]]] = []
     declarations: list[tuple[int, str]] = []
-    for node in _all_nodes(tree):
+    for node in nodes:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for names in _shell_selections(node.value):
                 selections.append((node.lineno, node.end_lineno or node.lineno, names))
@@ -1353,7 +1368,8 @@ def _python_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[
     return selections, declarations
 
 
-def _parsed_problems(rel: str, text: str, already: list[str]) -> list[str]:
+def _parsed_problems(rel: str, text: str, already: list[str],
+                     findings: Mapping | None = None) -> list[str]:
     """The problems the parsed readings of `rel` find that the line readings did not: a selection
     is new unless a selection problem already names a line it spans, a declaration unless one
     already names the same marker."""
@@ -1363,7 +1379,8 @@ def _parsed_problems(rel: str, text: str, already: list[str]) -> list[str]:
     elif name.endswith((".ini", ".cfg")):
         selections, declarations = _ini_findings(text)
     elif name.endswith(".py"):
-        selections, declarations = _python_findings(text)
+        read = findings.get(text) if findings else None
+        selections, declarations = read if read is not None else _python_findings(text)
     else:
         return []
     selected = {int(p.split(":")[1]) for p in already if "selects by the retired" in p}
