@@ -10162,6 +10162,16 @@ is writable from inside the container, and a grant the agent could write would
 be a root escalation on the next unattended resume. `ralphctl status` and the
 hub show it as `dockerAccess` / a `docker:` line (§5.2).
 
+**The images.** In both job images (`container/Dockerfile` and the derived
+recipe of §3.2) `/var/run/docker.sock` is a symlink to
+`/run/ralphd-docker-proxy/docker.sock`, the labelling proxy's socket, and both
+carry the label `ralphd.docker-proxy=1`, which describes the image and so does
+not follow the label prefix. A launcher that mounts the daemon's socket at
+`/var/run/docker.sock` is followed through the link: the mount lands on its
+target, no proxy starts because `RALPHD_HOST_DOCKER_PROXY_DIR` is unset, and
+docker access works as it does without the link. Without docker access the link
+leads nowhere.
+
 **The labelling proxy in the job.** An engine started with
 `RALPHD_HOST_DOCKER_PROXY_DIR` (the host path of a socket directory of this run,
 mounted at `/run/ralphd-docker-proxy`, with the host daemon's socket at

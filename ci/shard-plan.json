@@ -852,7 +852,8 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/container/test_docker_proxy_image.py": 1.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2749,13 +2750,14 @@
     {
      "id": "component-24",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.1,
      "modules": [
       "tests/component/cli/test_callbacks_promise.py",
       "tests/component/cli/test_cli_config.py",
       "tests/component/cli/test_cli_logs.py",
       "tests/component/cli/test_cli_resume_env_wiring.py",
       "tests/component/cli/test_log_render_bounded_tail.py",
+      "tests/component/container/test_docker_proxy_image.py",
       "tests/component/engine/test_deferred_until_condition.py",
       "tests/component/engine/test_docker_run_report.py",
       "tests/component/engine/test_resume.py",
