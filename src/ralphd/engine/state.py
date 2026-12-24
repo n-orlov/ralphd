@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import contextvars
 import errno
 import fcntl
 import hashlib
@@ -12855,6 +12856,40 @@ def _external_edit_task_ids(previous: object, view: object) -> list[str]:
         return []
 
 
+# -- the two optional request headers (PRD v0.44 D and E) ----------------
+CORRELATION_HEADER = "X-Ralphd-Correlation-Id"
+PRINCIPAL_HEADER = "X-Ralphd-Principal"
+_CORRELATION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+# A holder, not the id: a task started while a request is handled copies the
+# context, and must not stamp once the request is over.
+_CORRELATION: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "ralphd_correlation", default=None)
+
+
+def valid_correlation_id(value: str) -> bool:
+    """1 to 128 characters from `A-Z a-z 0-9 . _ : -`."""
+    return _CORRELATION_ID_RE.fullmatch(value) is not None
+
+
+def valid_principal(value: str) -> bool:
+    """1 to 128 printable ASCII characters, no leading or trailing space."""
+    return (1 <= len(value) <= 128 and value == value.strip(" ")
+            and all(" " <= c <= "~" for c in value))
+
+
+@contextlib.contextmanager
+def correlated(correlation_id: str | None):
+    """Every event `RunDir.emit` writes from this context inside the block
+    carries `correlation_id` as `correlationId`; None adds nothing."""
+    holder = [correlation_id]
+    token = _CORRELATION.set(holder)
+    try:
+        yield
+    finally:
+        holder[0] = None
+        _CORRELATION.reset(token)
+
+
 @dataclass
 class RunDir:
     """Layout of /run and helpers over it. Engine-owned."""
@@ -13773,6 +13808,9 @@ class RunDir:
             event = {"id": self._event_id, "ts": utcnow(), "type": type_, **data}
             if type_ in PRECISE_TS_EVENT_TYPES and "tsEpoch" not in event:
                 event["tsEpoch"] = epoch_now()
+            holder = _CORRELATION.get()
+            if holder is not None and holder[0] is not None:
+                event["correlationId"] = holder[0]
             # Mechanical secret redaction (task 060): scrub the persisted
             # line -- never the in-memory dict returned to the caller, which
             # isn't written anywhere else.

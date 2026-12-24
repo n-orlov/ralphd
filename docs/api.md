@@ -87,6 +87,30 @@ is a run-dir file, not a `status.json` key.
   return `409` with an explanatory detail.
 - Timestamps are RFC 3339 UTC.
 
+## Request headers
+
+Two optional headers, both checked after the tokens (a refused token answers
+`401` whatever they hold). A bad value of either header that the route checks
+answers `400` (`{"title": "bad request", "status": 400, "detail": "invalid
+<header> header"}`); the request has no effect and writes no event.
+
+- **`X-Ralphd-Correlation-Id`** — every route. 1 to 128 characters from
+  `A-Z a-z 0-9 . _ : -`. Every response repeats a valid one, a refused token's
+  included. Each event the request's own handler writes carries it as
+  `correlationId`; events written by another request or by the loop never do,
+  so what the loop does later for this request (winding down after
+  `POST /abort`, say) is not marked. A mutating request that carries one and
+  passes the token and header checks also writes one
+  [`api.request`](#get-events) event when it is answered, errors of its
+  handler included. A read writes nothing: log correlated reads where you send
+  them. Without the header, events are unchanged and there is no
+  `api.request`.
+- **`X-Ralphd-Principal`** — mutating routes (ignored on reads). 1 to 128
+  characters of printable ASCII, no leading or trailing space. It names who
+  sent the request and is recorded as `principal` on the request's
+  `api.request` event. It is a name, not a credential: whoever holds the
+  control token can claim any name.
+
 ## Status & observation
 
 ### `GET /healthz`
@@ -913,6 +937,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `task` | task id + old/new status (+ `approach`, the approach that recorded the move; absent in older run dirs) — emitted live while a worker iteration is still running (polled every ~0.25s against `tasks.json`), not only after the iteration ends, so `pending -> in-progress` is observable in real time |
 | `steering.received` / `steering.consumed` | steering file name; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
 | `signal` | COMPLETE / VERIFIED / task-verified detected |
+| `api.request` | a mutating request with [`X-Ralphd-Correlation-Id`](#request-headers) was answered: `method`, `route` (the route's template, such as `/tasks/{task_id}/undefer`, never the path or a body), `status`, `correlationId`, and `principal` when that header was given. Any event a request's own handler writes carries the same `correlationId`; an event without one is uncorrelated |
 | `log` | engine-level notices (timeouts, retries, failures) |
 | `docker_access.labels` | written once at startup by an engine that runs the docker labelling proxy (SPEC.md §13.2): `mode` (`enforced` \| `unprotected`), `labelPrefix`, `reap` (`docker_reap`). A run with docker access and no such event has no proxy: its labels are only what the prompt asked for |
 | `docker_proxy.unlabelled` | the docker labelling proxy passed on a create it did not label, or a mount of the docker socket that it left as sent (`docker_reap` `caller`): `route` (without version, query or a service's id), and `reason: "socket_mount"` for the mount. Never a request's body or a label's value |

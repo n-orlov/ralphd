@@ -12,6 +12,8 @@ import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.routing import APIRoute
+from starlette.routing import Match
 
 from .. import API_VERSION, __version__
 from ..log_merge import (apply_tail, boundary_line, iteration_dirs, merge_entries,
@@ -48,6 +50,11 @@ from .skills import (
 )
 from .transitions import OPERATOR_RULEABLE_TASK_STATUSES
 from .state import (
+    CORRELATION_HEADER,
+    PRINCIPAL_HEADER,
+    correlated,
+    valid_correlation_id,
+    valid_principal,
     operator_status_ruling_decision,
     settled_petitioned_task_ids,
     unpause_refusal,
@@ -128,8 +135,7 @@ def resolve_iterations_spec(spec: object, current: int,
 def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
     app = FastAPI(title="ralphd", version=__version__)
 
-    @app.middleware("http")
-    async def auth(request: Request, call_next):
+    def token_refusal(request: Request) -> JSONResponse | None:
         if cfg.api_token and request.url.path != "/healthz":
             supplied = request.headers.get("authorization", "")
             if supplied != f"Bearer {cfg.api_token}":
@@ -159,7 +165,71 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     {"title": "unauthorized", "status": 401,
                      "detail": "mutating routes require the control token"},
                     status_code=401)
-        return await call_next(request)
+        return None
+
+    def header(request: Request, name: str) -> str | None:
+        """The header's value, repeats joined as HTTP reads them; None when
+        the request has none."""
+        values = request.headers.getlist(name)
+        return ", ".join(values) if values else None
+
+    def echo_correlation(request: Request, response: Response) -> Response:
+        value = header(request, CORRELATION_HEADER)
+        if value is not None and valid_correlation_id(value):
+            response.headers[CORRELATION_HEADER] = value
+        return response
+
+    def api_route(request: Request) -> APIRoute | None:
+        """The application's own route this request reaches, or None (an
+        unknown path or method, the framework's documentation pages)."""
+        return next((r for r in app.routes if isinstance(r, APIRoute)
+                     and r.matches(request.scope)[0] is Match.FULL), None)
+
+    async def handle(request: Request, call_next) -> Response:
+        """Tokens first, then the two optional headers (PRD v0.44 D, E),
+        then the handler, whose events carry the request's correlation id."""
+        refusal = token_refusal(request)
+        if refusal is not None:
+            return refusal
+        route = api_route(request)
+        if route is None:
+            return await call_next(request)
+        mutating = classify_method(request.method) == "mutating"
+        correlation_id = header(request, CORRELATION_HEADER)
+        principal = header(request, PRINCIPAL_HEADER) if mutating else None
+        for name, value, valid in (
+                (CORRELATION_HEADER, correlation_id, valid_correlation_id),
+                (PRINCIPAL_HEADER, principal, valid_principal)):
+            if value is not None and not valid(value):
+                return JSONResponse(
+                    {"title": "bad request", "status": 400,
+                     "detail": f"invalid {name} header"}, status_code=400)
+
+        def answered(status: int) -> None:
+            if correlation_id is None or not mutating:
+                return
+            run.emit("api.request", method=request.method, route=route.path,
+                     status=status,
+                     **({} if principal is None else {"principal": principal}))
+
+        with correlated(correlation_id):
+            try:
+                response = await call_next(request)
+            except Exception:
+                answered(500)
+                raise
+            answered(response.status_code)
+        return response
+
+    @app.middleware("http")
+    async def gate(request: Request, call_next):
+        return echo_correlation(request, await handle(request, call_next))
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception):
+        # Starlette's own answer to a handler that raised, with the header.
+        return echo_correlation(request, PlainTextResponse(
+            "Internal Server Error", status_code=500))
 
     def finished() -> bool:
         # Task 011 (v0.24 requirement C.1, #169): `exhausted` is deliberately
