@@ -357,9 +357,10 @@ docker run -d --name ralphd-<run-id> --init \
   (default), `all` or `all-but-kept`, for every run: `--docker-reap`, else
   `docker_reap` in `<registry>/config.yaml`, else `caller` at `start`; the flag,
   else the record, else `caller` at `resume`. Another value, or a record that
-  cannot be used and no flag, exits `2` before anything changes. The value does
-  not yet change which containers are removed. `read_run_namespace`
-  (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
+  cannot be used and no flag, exits `2` before anything changes. With docker
+  access, the value decides how the labelling proxy marks what the job creates,
+  and no reap removes a container marked `<prefix>.reap=no` (§13.2).
+  `read_run_namespace` (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
   (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
   (a `docker_reap` record and no `namespace.json`) and `invalid`. A `start`
   that reuses an id replaces both files, and writes them before any other file

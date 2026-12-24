@@ -1,6 +1,6 @@
 # ralphd solution technical specification
 
-**Implementation snapshot:** `0.43.0`.
+**Implementation snapshot:** `0.44.0`.
 
 This document explains how the implemented harness turns a product requirement
 document (PRD) into a durable, supervised coding run. It is intended for engineers
@@ -224,7 +224,7 @@ The default registry is `~/.ralphd`, overridable with `RALPHD_REGISTRY`.
 | `llm-profiles/<name>.yaml` | Never mounted: named LLM profiles, resolved on the host at `start`. |
 | `config.yaml` | Never mounted: registry-wide defaults, per-hat tables, `pricing:` and `billing:`. |
 | Supplied workspace | `/workspace`, or `/workspace/<name>` for named workspaces. |
-| Host Docker socket, when enabled | Optional sibling-container toolchain access; not needed for ordinary agent execution. |
+| Host Docker socket, when enabled | Optional sibling-container toolchain access; not needed for ordinary agent execution. An image that runs the labelling proxy ([`docker_proxy.py`](../src/ralphd/docker_proxy.py)) puts it between the job and the socket. |
 
 Engine startup order is in [`engine/main.py`](../src/ralphd/engine/main.py):
 `main()` provisions the control credential copy and drops the effective uid
@@ -2006,7 +2006,9 @@ Notifications POST a JSON text payload to the configured endpoint, capped at
 `MAX_NOTIFY_CHARS` (3,500) with oversized operator escalations digested
 ([`config.py`](../src/ralphd/engine/config.py)). `notification.sent` denotes a
 successful HTTP status; missing configuration, connection failures, and non-2xx
-statuses produce `notification.failed`. An operator escalation is attempted up to
+statuses produce `notification.failed`. Each escalation message also writes one
+`notification.escalation` event before any send, whether or not a notifier is
+configured. An operator escalation is attempted up to
 three times, and one that never succeeds emits
 `notification.escalation_undelivered`, which status, the runs list and the run
 page surface as an undelivered-escalation marker. Startup emits
@@ -2017,13 +2019,16 @@ acknowledgment, not proof that the operator read the notification.
 ## 12. Restart and resume
 
 `ralphctl resume` starts a new container over existing state and replays the
-recorded image, network, workspace mounts, LLM wiring and extra environment. It
-re-binds the protected task-record and run-secrets mounts, moves any legacy
+image, network and workspace mounts of the config directory's launch record
+(`launch.json`), and the recorded LLM wiring and extra environment. A run
+without an intact record needs the whole choice on the command line; nothing of
+it is taken from `host.json`. It re-binds the protected task-record and
+run-secrets mounts. Only for a run without an intact record, it moves any legacy
 in-run-dir `.api-token`/`.control-token` into the host-only control directory
 (it reads only a regular file of at most 4 KiB, never through a symlink, and
 deletes anything else unread; a file that was read and is not UTF-8 text is
-deleted and not moved),
-and accepts `+N|N` top-ups for iterations, approaches, job timeout and iteration
+deleted and not moved). It
+accepts `+N|N` top-ups for iterations, approaches, job timeout and iteration
 timeout ([`cmd_resume`](../src/ralphd/cli/main.py)). Docker access is replayed
 too (#297, 0.32.2): `start` records it on or off in the config dir's
 `docker-access.json` (not the agent-writable run dir), and a bare resume or a
@@ -2125,9 +2130,10 @@ After the tail, the engine emits the terminal `state` event and then publishes t
 final lifecycle state. When the run ends
 in a terminal state or the `exhausted` hold and the job has
 docker access, the engine also removes the containers labelled both
-`ralphd.run=<run>` and `ralphd.role=sibling` (best effort, never changing the
-outcome) and emits `siblings.reaped`; `ralphctl status` of a run that is not
-running warns about any labelled container still running
+`ralphd.run=<run>` and `ralphd.role=sibling` (under the run's label prefix; best
+effort, never changing the outcome) except those labelled `ralphd.reap=no`, and
+emits `siblings.reaped`; `ralphctl status` of a run that is not running warns
+about any labelled container still running that a reap would take
 ([`siblings.py`](../src/ralphd/siblings.py)). An optional `on_complete_cmd` hook runs at the agent UID
 with `RALPHD_RUN_ID`, `RALPHD_STATE` and `RALPHD_VERDICT` in its environment; hook
 failure is recorded without replacing the job outcome
