@@ -322,6 +322,7 @@
     "tests/component/cli/test_status_docker_removed_from_path_task026.py": 0.8,
     "tests/component/cli/test_suggestions_patch.py": 1.38,
     "tests/component/cli/test_tasks_stale_cli.py": 17.11,
+    "tests/component/container/test_docker_proxy_image.py": 1.0,
     "tests/component/container/test_dockerfile_arch_guard.py": 0.1,
     "tests/component/container/test_engine_uid_boundary.py": 5.08,
     "tests/component/container/test_privsep_record_write.py": 0.06,
@@ -347,6 +348,7 @@
     "tests/component/docs/test_coverage_floor.py": 6.6,
     "tests/component/docs/test_covers_guard.py": 34.82,
     "tests/component/docs/test_docs_semantics.py": 16.97,
+    "tests/component/docs/test_exit_code_table.py": 0.3,
     "tests/component/docs/test_extended_plan.py": 16.88,
     "tests/component/docs/test_failure_class.py": 1.79,
     "tests/component/docs/test_gate_concurrency.py": 1.09,
@@ -481,6 +483,7 @@
     "tests/component/engine/test_endpoint_billing_loop.py": 0.56,
     "tests/component/engine/test_endpoint_billing_through_loop.py": 1.42,
     "tests/component/engine/test_engine_child_import_path.py": 9.52,
+    "tests/component/engine/test_engine_exit_codes.py": 8.83,
     "tests/component/engine/test_engine_exit_wait_wiring.py": 0.26,
     "tests/component/engine/test_engine_finishing_state.py": 5.29,
     "tests/component/engine/test_engine_never_imports_sdk.py": 1.26,
@@ -852,8 +855,7 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/container/test_docker_proxy_image.py": 1.0
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
    },
    "module_peaks": {},
    "node_seconds": {
@@ -1897,6 +1899,15 @@
     "tests/component/engine/test_e2e.py::test_vigilant_verify_fail_then_recovery": 7.69,
     "tests/component/engine/test_e2e.py::test_vigilant_verify_transient_error_retries": 7.27,
     "tests/component/engine/test_e2e.py::test_worker_dispatch_write_records_assigned_task_and_tier": 5.41,
+    "tests/component/engine/test_engine_exit_codes.py::test_a_shutdown_of_an_idling_engine_records_a_termination_and_keeps_the_verdict": 1.03,
+    "tests/component/engine/test_engine_exit_codes.py::test_a_sigterm_after_an_operators_abort_leaves_the_class_operator": 0.73,
+    "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_an_iteration_runs_exits_1": 0.81,
+    "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_awaiting_input_exits_1": 0.78,
+    "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_paused_exits_1": 0.74,
+    "tests/component/engine/test_engine_exit_codes.py::test_an_unclaimed_sigterm_exits_1_and_is_recorded_as_operator": 0.72,
+    "tests/component/engine/test_engine_exit_codes.py::test_createdat_and_the_verdict_tell_the_episodes_of_a_run_apart": 2.27,
+    "tests/component/engine/test_engine_exit_codes.py::test_with_on_complete_idle_an_abort_by_api_idles_until_shutdown_and_exits_1": 1.03,
+    "tests/component/engine/test_engine_exit_codes.py::test_with_on_complete_idle_an_abort_by_signal_ends_without_idling_and_exits_1": 0.72,
     "tests/component/engine/test_flow_infra_ladder.py::test_five_consecutive_infra_faults_are_ridden_out_free": 35.77,
     "tests/component/engine/test_flow_infra_ladder.py::test_outage_budget_exhaustion_aborts_naming_the_duration": 26.88,
     "tests/component/engine/test_flow_infra_ladder.py::test_outage_budget_exhaustion_ends_terminal_naming_the_duration": 28.72,
@@ -2775,7 +2786,7 @@
     {
      "id": "component-25",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.95,
      "modules": [
       "tests/component/cli/test_callbacks_reader.py",
       "tests/component/container/test_privsep_record_write.py",
@@ -2798,13 +2809,17 @@
       "tests/component/engine/test_contract_ladder_run_record.py::test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list[lists-of-lists-later-matching-phase]",
       "tests/component/engine/test_contract_ladder_run_record.py::test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list[lists-of-lists-matching-phase]",
       "tests/component/engine/test_contract_ladder_run_record.py::test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list[objects-in-lists-later-matching-phase]",
-      "tests/component/engine/test_contract_ladder_run_record.py::test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list[objects-in-lists-matching-final]"
+      "tests/component/engine/test_contract_ladder_run_record.py::test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list[objects-in-lists-matching-final]",
+      "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_an_iteration_runs_exits_1",
+      "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_paused_exits_1",
+      "tests/component/engine/test_engine_exit_codes.py::test_createdat_and_the_verdict_tell_the_episodes_of_a_run_apart",
+      "tests/component/engine/test_engine_exit_codes.py::test_with_on_complete_idle_an_abort_by_api_idles_until_shutdown_and_exits_1"
      ]
     },
     {
      "id": "component-26",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.08,
      "modules": [
       "tests/component/cli/test_callbacks_schedule.py",
       "tests/component/cli/test_cli_retry.py",
@@ -2822,16 +2837,24 @@
       "tests/component/judges/test_confirmed_petition_not_resurfaced.py",
       "tests/component/judges/test_criteria_fingerprint.py",
       "tests/component/judges/test_review_verdict_findings.py"
+     ],
+     "nodes": [
+      "tests/component/engine/test_engine_exit_codes.py::test_a_shutdown_of_an_idling_engine_records_a_termination_and_keeps_the_verdict",
+      "tests/component/engine/test_engine_exit_codes.py::test_a_sigterm_after_an_operators_abort_leaves_the_class_operator",
+      "tests/component/engine/test_engine_exit_codes.py::test_an_abort_by_api_while_awaiting_input_exits_1",
+      "tests/component/engine/test_engine_exit_codes.py::test_an_unclaimed_sigterm_exits_1_and_is_recorded_as_operator",
+      "tests/component/engine/test_engine_exit_codes.py::test_with_on_complete_idle_an_abort_by_signal_ends_without_idling_and_exits_1"
      ]
     },
     {
      "id": "component-27",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 235.4,
      "modules": [
       "tests/component/cli/test_cli_auto_resume_operator_terminated.py",
       "tests/component/cli/test_cli_doctor_fix.py",
       "tests/component/cli/test_cli_doctor_operator_skill.py",
+      "tests/component/docs/test_exit_code_table.py",
       "tests/component/docs/test_llm_profile_examples.py",
       "tests/component/engine/test_commit_scan_boundary.py",
       "tests/component/engine/test_cure_freeze_dependent_reselection_task008.py",

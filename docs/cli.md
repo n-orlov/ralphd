@@ -1089,7 +1089,8 @@ Human output also renders (task 003):
   says it, and the operator is the one who asked. So every run that is not a
   self-inflicted termination keeps byte-identical human output. A self-inflicted
   termination is also *eligible for auto-resume*, unlike an operator abort --
-  see `doctor --fix` below.
+  see `doctor --fix` below. A known limit: the engine keeps this class only when
+  it was killed before it shut down in order; see `doctor --fix` below.
 - `tasks:` -- a one-line summary of the `tasks` counts dict, e.g.
   `7/7 completed` when everything is done, or `5/7 completed (1
   in-progress, 1 pending)` when it is not, instead of a raw JSON dump of
@@ -4849,8 +4850,10 @@ only ever be treated more conservatively, never less. Two consequences worth
 knowing: the crash-loop guard below is what stops a run that kills itself every
 time from looping, and **a raw `docker stop` of a job container** (bypassing
 `ralphctl stop`, which posts `/abort` first) is indistinguishable from a
-self-inflicted signal and will therefore be resumed -- use `ralphctl stop` if you
-mean it to stay stopped.
+self-inflicted signal -- use `ralphctl stop` if you mean it to stay stopped.
+A known limit: an engine that shuts down in order after such a signal receives it a
+second time from its API server and records `class: "operator"`, so that run is
+**not** resumed. Only an engine killed before the second delivery is.
 
 **Crash-loop guard.** A run whose container dies seconds after every resume
 (broken image, missing credential, corrupt run dir) must not be resurrected

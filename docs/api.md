@@ -178,7 +178,7 @@ keys with no section of their own below:
 | field | meaning |
 |-------|---------|
 | `schemaVersion` | the run-dir schema this state was written under; a run dir whose recorded version is newer than the engine build refuses to start (see `docs/architecture.md`) |
-| `createdAt` / `startedAt` | first status write (state `starting`) / when the loop entered `running` in the CURRENT episode |
+| `createdAt` / `startedAt` | the first status write of the latest engine start that passed every refusal / when the loop entered `running` in the CURRENT episode |
 | `firstStartedAt` | optional; when the run's first episode entered `running`. Written once and carried unchanged by every later episode, while `startedAt` is rewritten by each. A resume of a run lacking it writes the run's earliest recorded start (the first `events.jsonl` line or the earliest `previousEndings[].startedAt`/`startedAt`), or none when no start is on record, never its own or another later episode's start. Absent on a run recorded before the field existed and not yet resumed |
 | `updatedAt` | last write of any field — every `update_status` stamps it |
 | `endedAt` | this **episode**'s terminal write; `null` while the run is still going, and reset when a resumed episode starts (so it can never predate `startedAt`). Written the moment the outcome is settled, which with `reflect: true` is *before* `state` becomes terminal -- see `pendingTerminalState` |
@@ -637,7 +637,10 @@ scrubbing as `events.jsonl`.
 The class is load-bearing rather than cosmetic: host-side auto-resume refuses to
 resurrect an **operator**-class termination (`ralphctl doctor --fix`, see
 [cli.md](cli.md)) and resumes a self-inflicted one like any other crashed
-container. The same record, with the same fields, is written into the run dir as
+container. A known limit: after an orderly shutdown the record of a signal nobody
+claimed says `"operator"`, because the API server raises the signal a second time;
+`reason` still begins `self-inflicted termination:`, and the run is not
+auto-resumed. The same record, with the same fields, is written into the run dir as
 `operator-termination.json` before the loop unwinds, so a container that dies
 mid-abort still leaves the class on disk; a marker with no `class` field (any
 run dir written before v0.7) reads as `operator`. `ralphctl status` prints a

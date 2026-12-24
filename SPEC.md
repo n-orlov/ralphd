@@ -465,14 +465,88 @@ docker run -d --name ralphd-<run-id> --init \
   inherits the same uid. `ClaudeCodeRunner` never runs the wrapper as root: when
   the child's uid would be 0 it spawns nothing and records the in-band error
   `claude_code_runs_as_root`.
-- **Completion.** `on_complete: exit` (the default) exits the container `0` on
-  success and `1` otherwise, leaving state in the run dir either way;
+- **Completion.** `on_complete: exit` (the default) exits the container when the
+  run ends, `0` on success and `1` otherwise, leaving state in the run dir either
+  way (the [engine's exit codes](#the-engines-exit-codes));
   `on_complete: idle` keeps the engine and its API up with the agent never spawned
   again — an explicit debugging opt-in the operator ends with `ralphctl stop`.
 - **Self-protection.** The engine takes an exclusive non-blocking `flock` on
   `<run-dir>/.lock` at startup and exits `3` if another live engine holds it, without
   touching any other file. Because a `flock` is kernel-held and process-lifetime, a
   `SIGKILL`ed engine leaves no stale lock and a fresh one can start immediately.
+
+#### The engine's exit codes
+
+These are the exit codes of `ralphd-engine`, the job container's PID 1.
+`ralphctl`'s codes are different (§10.7).
+
+| code | meaning |
+|---|---|
+| `0` | the run succeeded |
+| `1` | the run ended aborted, failed or exhausted, or its record could not be written |
+| `2` | no PRD |
+| `3` | the run directory is locked by another engine |
+| `4` | the run directory's schema is newer than the engine |
+| `5` | a hat's model has no route |
+| `6` | the docker proxy could not start (§13.2) |
+
+An engine that crashes, on a `job.yaml` it cannot load for instance, also exits
+`1`, and a command line it cannot parse exits `2`. Neither leaves an ending, which
+the reading below takes as no verdict.
+
+An abort of an active run is `1`, whether it came from `POST /abort` or from a
+signal. With `on_complete: idle`, an abort by `POST /abort` idles until the engine
+is told to shut down (`POST /shutdown` or a signal), and an abort by signal ends
+without idling; both exit `1`. An exhausted run never idles.
+
+**The verdict comes from `status.json`, never from the exit code.** The engine
+writes its final state before it exits. Once the process is gone, read it so:
+
+- **aborted by request:** `state: "aborted"`, `verdict: "unverified"` and
+  `termination.class: "operator"`, for `POST /abort` and for a signal alike. A
+  signal after an operator's abort leaves the class `operator`. A signal nobody
+  claimed is recorded as `self-inflicted` first; the API server then raises the
+  same signal again once it has shut down, the engine takes an abort it has
+  already recorded as claimed, and the record it leaves says `operator`, with a
+  `reason` that still begins `self-inflicted termination:`. So the class does not
+  tell an unclaimed signal from `POST /abort`, and auto-resume (§8.8) does not
+  take such a run up. Only an engine killed between the two records leaves
+  `self-inflicted`;
+- **other aborts** may have no `termination`: an outage that outlasts its retries
+  is one. `faultClass: "record_write"` marks an abort because the record could not
+  be written;
+- `succeeded` and `failed` are what they say. `exhausted` is held for a resume, and
+  so is the `timed_out` of 0.35;
+- `finishing` means that the outcome is settled in `pendingTerminalState`, and only
+  the closing work was cut short;
+- any other state means that the engine died without a verdict, whatever the exit
+  code was, `0` included.
+
+A signal that reaches an ended engine that idles, the one `POST /shutdown` sends
+included, records a `termination` with class `operator` as well and leaves `state`
+and `verdict`: on a run that ended some other way, `termination` says nothing about
+how it ended.
+
+**Which start the file describes.** Codes `2` to `6` are refusals at startup and
+give no verdict. The `status.json` of an earlier episode may still be there, and a
+refused start may have migrated an old state or rebuilt spend counters in it. What
+tells the episodes apart is `createdAt`: the engine sets it once per start, after
+every refusal. A launcher that resumes a run keeps the old value. If it is
+unchanged or absent afterwards, this launch gave no verdict, even when the exit
+code was lost. If it changed, the file describes this launch, which may have
+finished an outcome that an earlier one had settled. The one exception is a record
+that could not be written at startup (code `1`), which leaves `createdAt` and sets
+a new `endedAt` with `faultClass: "record_write"`. Both times are whole seconds, so
+a launcher that relies on this starts a run again only in a later second than the
+recorded `createdAt` and `endedAt`.
+
+**The end of a launch is not a verdict.** A refusal with codes `2` to `6` writes no
+`state` event with an ending, so the run callbacks report that launch's end from
+docker (`container_died`, or `stopped` after an operator's stop), and the reading
+above still gives no verdict. A run that dies in `finishing` is reported the same
+way while `pendingTerminalState` holds its outcome, unless the record already holds
+its ending `state` event, which the engine writes before the status: that ending
+counts.
 
 #### The job image
 
@@ -3837,8 +3911,13 @@ before the signal, read back out of `iterations/NNNN/output.jsonl` — and a
 `reason` that says all of that instead of a bare `signal 15`, both mirrored into
 `status.json`'s `termination` field (§5.2) for every reader that is not
 auto-resume. The residual: a raw `docker stop` by an operator who bypassed
-`ralphctl` is indistinguishable from a self-inflicted signal and is therefore
-resumable.
+`ralphctl` is indistinguishable from a self-inflicted signal.
+
+**A known limit of the running engine.** The class `self-inflicted` does not
+outlast an orderly shutdown: the API server raises the signal a second time, and
+the engine records `operator` for it (§3.2, the engine's exit codes), keeping the
+`self-inflicted termination:` text in `reason`. Such a run is not auto-resumed. The
+class stays only where the engine was killed before the second delivery.
 
 ### 4.7 Tiered provisioning
 
@@ -4235,7 +4314,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start. v0.40 (#325) adds a sibling `providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`, the same spend per provider (the provider of the iteration's `model`); a 0.39 `spend` has none and gets it rebuilt from the iteration records' `model` |
 | `spendWarned` | array of strings \| absent | v0.39 (#321): the spend caps already warned about (`spend.warning`, §4.5), one string per cap and approach (`<level>[:<approach>]:<hat>:<cap>`), so a resumed run does not warn twice. Absent until a cap first reaches 80 % |
 | `budgetWarned` | array of strings \| absent | the run budgets (`iterations`, `deadline`) that were near at the last iteration boundary and have been warned about (`budget.warning`, §5.4), so each crossing warns once, also across a resume. Absent while empty |
-| `createdAt` | string | UTC ISO-8601, first status write |
+| `createdAt` | string | UTC ISO-8601, when the latest engine start that passed every refusal wrote its first status (§3.2) |
 | `startedAt` | string | when the loop entered `running` in the CURRENT episode; each episode rewrites it |
 | `firstStartedAt` | string | optional; when the run's first episode entered `running`. Written once and never rewritten by a later episode. An engine that resumes a run lacking it writes the run's earliest recorded start (the earliest of the first `events.jsonl` line as the engine found it, every `previousEndings[].startedAt` and `startedAt`, read before the history is trimmed to its cap), or no `firstStartedAt` at all when none is on record, never its own or another later episode's start; absent on a run recorded before the field existed and not yet resumed |
 | `endedAt` | string | this **episode**'s terminal write, reset when the next episode enters `running` (see "Ending fields are episode-scoped" below), so it can never predate `startedAt` and a terminal run's value is exactly what its final episode wrote |
@@ -7361,8 +7440,9 @@ sweep would helpfully restart the job the operator just killed. The marker
 makes that impossible, and such runs land in the `operatorTerminated` bucket.
 The refusal asks `is_operator_termination()`, not "does the file exist": a
 **self-inflicted** termination (§4.6) is an ordinary zombie from here on and is
-resumed like any other, which is what makes the agent accidentally killing its
-own supervisor a recoverable event rather than a permanent one.
+resumed like any other. That covers an engine killed before the signal is raised a
+second time (§4.6, the known limit); after an orderly shutdown the marker says
+`operator`.
 
 ## 9. HTTP API
 
@@ -8678,6 +8758,8 @@ reader never disagree about which run is first, and it carries the raw counts
 validation-failed / in-progress flags) beside the rendered cells.
 
 ### 10.7 Exit codes
+
+These are `ralphctl`'s; the engine's own are in §3.2, the engine's exit codes.
 
 | code | meaning | examples |
 |------|---------|----------|
