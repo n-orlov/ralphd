@@ -45,3 +45,17 @@ def test_no_worker_or_review_prompt_names_who_sent_a_steer(tmp_path):
         prompt = sup.build_prompt(phase)
         assert MESSAGE in prompt and settled in prompt, phase
         assert PRINCIPAL not in prompt, phase
+
+
+def test_no_worker_or_review_prompt_names_who_sent_a_ruling(tmp_path):
+    sup = make_supervisor(tmp_path / "run", prd=True,
+                          status={"state": "running"}, tasks=[])
+    name = _post(sup, "/rule", {"text": MESSAGE})["file"]
+    assert f"principal: {PRINCIPAL}\n" in (
+        state.rulings_dir(sup.run.root) / name).read_text()
+
+    for phase in ("worker", "review"):
+        extra = sup._review_extra_context() if phase == "review" else ""
+        prompt = sup.build_prompt(phase, extra)
+        assert PRINCIPAL not in prompt, phase
+        assert (MESSAGE in prompt) == (phase == "review"), phase

@@ -114,7 +114,7 @@ answers `400` (`{"title": "bad request", "status": 400, "detail": "invalid
   characters of printable ASCII, no leading or trailing space. It names who
   sent the request and is recorded as `principal` on the request's
   `api.request` event. A steer also keeps it on its
-  [record](#get-steering). It is a name, not a credential: whoever holds the
+  [record](#get-steering), and a ruling in its [file](#post-rule). It is a name, not a credential: whoever holds the
   control token can claim any name. Without the header no record gets the key,
   and an absent key reads as "not attributed".
 
@@ -1110,6 +1110,12 @@ directory `amend` writes to (`<config-root>/amendments/`), since `POST
 /rule` is handled in-container and needs write access there. `202
 {"file": "003-optional-slug.md"}`; `422` when `text` is missing or blank;
 `409` once the job is finished.
+
+The file starts with header lines, then a blank line and the text: `signature:`
+(when one was recorded), `ts:`, and `principal:` when the request named one in
+[`X-Ralphd-Principal`](#request-headers). The same holds for the ruling a
+`note` sent with [`POST /answer`](#post-answer) records, with that request's
+header. No prompt includes the `principal:` line.
 
 The ruling's `signature` (rendered next to it in every subsequent prompt) is
 resolved from THIS RUN'S OWN `status.json` at write time —

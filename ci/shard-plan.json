@@ -574,6 +574,7 @@
     "tests/component/engine/test_planning_reflection_additions.py": 0.14,
     "tests/component/engine/test_prd_brief_prompts.py": 3.85,
     "tests/component/engine/test_pre_review_gate.py": 71.12,
+    "tests/component/engine/test_principal_ruling.py": 2.0,
     "tests/component/engine/test_principal_steer.py": 3.0,
     "tests/component/engine/test_progress_budget_estimate_surface_task028.py": 0.23,
     "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py": 2.92,
@@ -3036,7 +3037,7 @@
     {
      "id": "component-31",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 237.1,
      "modules": [
       "tests/component/cli/test_cli_logs_tail_syntax.py",
       "tests/component/cli/test_cli_spend_caps.py",
@@ -3048,6 +3049,7 @@
       "tests/component/engine/test_codex_harness_registration.py",
       "tests/component/engine/test_flow_steer.py",
       "tests/component/engine/test_plan_phases_scheduler.py",
+      "tests/component/engine/test_principal_ruling.py",
       "tests/component/engine/test_rate_limit_preempt.py",
       "tests/component/engine/test_remedy_chain.py",
       "tests/component/engine/test_run_record_engine_version_031.py",

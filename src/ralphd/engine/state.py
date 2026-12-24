@@ -3938,7 +3938,8 @@ def rulings_dir(run_root: Path) -> Path:
 
 
 def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
-                 name: str | None = None) -> str:
+                 name: str | None = None,
+                 principal: str | None = None) -> str:
     """Record one operator ruling as the next numbered file under
     `<run_root>/rulings/`. The ONLY writer -- called from `RunDir.
     add_ruling`, itself called from `POST /rule` (the CLI goes through that
@@ -3955,8 +3956,10 @@ def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
     The fixed header is `signature:` (present only when `signature` is not
     `None` -- absent, never the literal string `"None"`, so `ruling_
     entries` can tell "unscoped" from "scoped to the empty string") then
-    `ts:`, a blank line, and the ruling text verbatim -- the same tiny,
-    YAML-free shape `write_amendment` uses.
+    `ts:`, then `principal:` (who sent it, PRD v0.44 D; absent when the
+    request named nobody), a blank line, and the ruling text verbatim -- the
+    same tiny, YAML-free shape `write_amendment` uses. `ruling_entries` does
+    not read `principal:`, so no prompt is built from it.
     """
     rdir = rulings_dir(run_root)
     rdir.mkdir(parents=True, exist_ok=True)
@@ -3970,8 +3973,10 @@ def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
     header = ""
     if signature is not None:
         header += f"signature: {signature}\n"
-    header += f"ts: {utcnow()}\n\n"
-    atomic_write(rdir / fname, header + text.rstrip() + "\n")
+    header += f"ts: {utcnow()}\n"
+    if principal is not None:
+        header += f"principal: {principal}\n"
+    atomic_write(rdir / fname, header + "\n" + text.rstrip() + "\n")
     return fname
 
 
@@ -13923,7 +13928,8 @@ class RunDir:
         return steering_ledger(self.root)
 
     # -- operator rulings (task 013, v0.23 requirement A.2, #224) --------
-    def add_ruling(self, text: str, name: str | None = None) -> str:
+    def add_ruling(self, text: str, name: str | None = None, *,
+                   principal: str | None = None) -> str:
         """Record one operator ruling, resolving its `signature` key from
         THIS run's own `status.json` -- the entry for the approach that
         just rejected (`rejectionSignatures[str(approach)]`, the exact map
@@ -13941,7 +13947,8 @@ class RunDir:
         approach = status.get("approach")
         signatures = status.get("rejectionSignatures") or {}
         signature = signatures.get(str(approach)) if approach is not None else None
-        return write_ruling(self.root, text, signature=signature, name=name)
+        return write_ruling(self.root, text, signature=signature, name=name,
+                            principal=principal)
 
     def ruling_entries(self) -> list[dict]:
         """This run's recorded rulings, through the ONE shared reader

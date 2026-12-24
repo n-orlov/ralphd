@@ -4244,7 +4244,9 @@ strictly append-only.
 │                           #   `ralphctl rule --file`/`POST /rule`/the hub textarea, keyed to
 │                           #   `_review_rejection_signature`, never a task id (§4.6 below);
 │                           #   deliberately under the run root, NOT `config_root`/`amendments/`
-│                           #   (§13.4) -- a `POST /rule` handled in-container needs write access
+│                           #   (§13.4) -- a `POST /rule` handled in-container needs write access.
+│                           #   Header lines: `signature:` (optional), `ts:`, and the sender's
+│                           #   `principal:` (optional, §9.1); then a blank line and the text
 ├── iterations/
 │   └── NNNN/                # one iteration (§5.5)
 │       ├── meta.json        # what ran, how it ended, what it cost
@@ -7564,7 +7566,9 @@ name. The engine does not put it into a hat's prompt. For a steer (`POST
 /steering`, `POST /interrupt`) it is written on the `steering.received` event
 and on the message's record in `steering/.ledger.json`, where settling and
 redelivery keep it; `GET /steering` returns it. The message file the hats read
-is unchanged.
+is unchanged. For a ruling (`POST /rule`, and the `note` sent with `POST
+/answer`) it is an optional `principal:` header line in the ruling file under
+`rulings/`; the prompts that render rulings do not include it.
 
 Every response repeats a valid correlation id, a refused token's included.
 Each event that the request's own handler writes carries it as

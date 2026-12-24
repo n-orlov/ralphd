@@ -1015,7 +1015,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         return {"file": fname}
 
     @app.post("/rule", status_code=202)
-    async def rule(body: dict):
+    async def rule(request: Request, body: dict):
         # Task 013 (v0.23 PRD requirement A.2, #224): the operator answer
         # channel's landing route. Deliberately a DISTINCT route from
         # `/steering` (`steer` is discounted by review by design) and from
@@ -1031,7 +1031,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         text = (body or {}).get("text", "").strip()
         if not text:
             raise problem(422, "text required")
-        fname = run.add_ruling(text, (body or {}).get("name"))
+        fname = run.add_ruling(text, (body or {}).get("name"),
+                               principal=request.state.principal)
         # v0.36 D.1: a ruling is recorded at any time and reaches both judges
         # and planning, but it never releases an `awaiting_input` park: only
         # `POST /answer` (or the input timeout) leaves it.
@@ -1106,7 +1107,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         return {"paused": True}
 
     @app.post("/answer")
-    async def answer(body: dict | None = None):
+    async def answer(request: Request, body: dict | None = None):
         # v0.36 C.2: the ONE route that answers an `awaiting_input` findings
         # park; `ralphctl answer` and the hub panel both post here, and all
         # three reach `LoopSupervisor.answer`. Body (all optional):
@@ -1123,7 +1124,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                 cure_rounds=body.get("cureRounds"),
                 approaches=body.get("approaches"), note=body.get("note"),
                 note_name=body.get("name"),
-                secret_handled=bool(body.get("secretHandled")))
+                secret_handled=bool(body.get("secretHandled")),
+                principal=request.state.principal)
         except AnswerRefused as exc:
             raise problem(exc.status, "answer refused", exc.message)
 

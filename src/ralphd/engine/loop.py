@@ -2108,7 +2108,7 @@ class LoopSupervisor:
         self, *, waive: object = None, accept: object = None,
         cure_rounds: object = None, approaches: object = None,
         note: str | None = None, note_name: str | None = None,
-        secret_handled: bool = False,
+        secret_handled: bool = False, principal: str | None = None,
     ) -> dict:
         """v0.36 requirement C: the ONE writer behind `ralphctl answer`,
         `POST /answer` and the hub's answer panel. Answers the findings park
@@ -2123,7 +2123,8 @@ class LoopSupervisor:
           (`approaches` N grants N approaches first when none is left); every
           blocking finding waived is a verdict `verified`;
         * `note` is recorded as a ruling (`RunDir.add_ruling`, the
-          `write_ruling` store) that reaches both judges and planning.
+          `write_ruling` store) that reaches both judges and planning; the
+          ruling file names `principal`, who sent the answer, when given.
 
         Nothing is written when the answer is refused
         (`answering.AnswerRefused`, naming what does apply). On success the
@@ -2140,25 +2141,25 @@ class LoopSupervisor:
             return self._answer_secret(question, secret_handled, waive=waive,
                                        accept=accept, cure_rounds=cure_rounds,
                                        approaches=approaches, note=note,
-                                       note_name=note_name)
+                                       note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.VERIFIED_UNCHANGED_KIND):
             return self._answer_verified_unchanged(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.PETITION_HOLD_KIND):
             return self._answer_petition_hold(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.DEAD_END_KIND):
             return self._answer_dead_end(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if secret_handled:
             raise answering.AnswerRefused(
                 "--secret-handled answers a `secret` question, and this run's "
@@ -2212,7 +2213,8 @@ class LoopSupervisor:
                 finding=str(finding.get("text") or "").strip()
                 or str(finding.get("clause") or "(no finding text)"),
                 judge=judge, note=note_text))
-        ruling_file = (self.run.add_ruling(note_text, note_name)
+        ruling_file = (self.run.add_ruling(note_text, note_name,
+                                           principal=principal)
                        if note_text else None)
         if plan.outcome == answering.OUTCOME_CURE:
             self.set_cure_pass_ceiling(
@@ -2256,17 +2258,21 @@ class LoopSupervisor:
         return note.strip()
 
     def _record_park_answer_note(self, record: dict, note_text: str | None,
-                                 note_name: str | None) -> None:
+                                 note_name: str | None,
+                                 principal: str | None) -> None:
         """Record the validated note as a ruling under `rulings/` and carry
         its file name as `rulingFile` on the answer record (only when a note
         was sent: an answer without one keeps its exact payload)."""
         if note_text is None:
             return
-        record["rulingFile"] = self.run.add_ruling(note_text, note_name)
+        record["rulingFile"] = self.run.add_ruling(note_text, note_name,
+                                                   principal=principal)
 
     def _answer_petition_hold(self, question: dict, secret_handled: bool,
                               note: str | None = None,
-                              note_name: str | None = None, **others) -> dict:
+                              note_name: str | None = None,
+                              principal: str | None = None,
+                              **others) -> dict:
         """v0.38 A.5: the park's answer is the operator's `ralphctl amend`
         ruling (waiver or status), recorded host-side and applied by the
         worker loop; `ralphctl answer <run>` with no option only releases
@@ -2288,14 +2294,15 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer_note(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
     def _answer_dead_end(self, question: dict, secret_handled: bool,
                          note: str | None = None,
-                         note_name: str | None = None, **others) -> dict:
+                         note_name: str | None = None,
+                         principal: str | None = None, **others) -> dict:
         """v0.41 A: `ralphctl answer <run>` with no option releases a
         `dead_end` park after the operator repaired the plan. The worker
         loop re-reads it from the top: a plan that is still stuck parks
@@ -2312,7 +2319,7 @@ class LoopSupervisor:
                   "deadEndKind": question.get("deadEndKind"),
                   "approach": question.get("approach"),
                   "tasks": list(question.get("tasks") or [])}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer_note(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2322,6 +2329,7 @@ class LoopSupervisor:
                                    secret_handled: bool,
                                    note: str | None = None,
                                    note_name: str | None = None,
+                                   principal: str | None = None,
                                    **others) -> dict:
         """v0.38 B.2: `ralphctl answer <run>` with no option releases the
         `verified_unchanged` park. The run re-enters `review`, which
@@ -2341,14 +2349,15 @@ class LoopSupervisor:
         record = {"outcome": "verified_unchanged_released",
                   "kind": state.VERIFIED_UNCHANGED_KIND,
                   "approach": question.get("approach")}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer_note(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
     def _answer_secret(self, question: dict, secret_handled: bool,
                        note: str | None = None,
-                       note_name: str | None = None, **others) -> dict:
+                       note_name: str | None = None,
+                       principal: str | None = None, **others) -> dict:
         """C.5: the one answer to a `secret` question is `--secret-handled`.
         Refused while the commit scan of the offending range still hits (the
         refusal names the hit's sha, part and variable, never the value);
@@ -2375,7 +2384,7 @@ class LoopSupervisor:
         record = {"outcome": "secret_handled", "kind": "secret",
                   "approach": question.get("approach"),
                   "baseSha": question.get("baseSha")}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer_note(record, note_text, note_name, principal)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()
