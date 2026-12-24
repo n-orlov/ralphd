@@ -4495,8 +4495,9 @@ most specific level that answers at all: the command line, then the
 keys, so `--dockerfile ci/Dockerfile` replaces a registry-wide `image:` pin
 instead of colliding with it; two of the three within one level is a usage error,
 since there is nothing to rank them by. The ingredients an operator supplied are
-recorded in the run's `job.yaml`, so `resume` replays the recipe the run started
-with rather than dropping back to `ralphd:dev`. `cli/image.py` owns the
+recorded in the run's `job.yaml`. When a run's image is gone, `resume` rebuilds
+a `base_image` recipe and refuses a `dockerfile` one, which may lie where a job
+can write (`SPEC.md` §10.2). `cli/image.py` owns the
 declarative half (which files are inputs, what they hash to, the text of the
 generated recipe) and is **docker-free by construction**; running builds, cache
 lookups and precedence live in `cli/main.py`.

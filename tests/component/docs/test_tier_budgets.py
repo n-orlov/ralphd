@@ -50,7 +50,7 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 1799, "modules": 87},
-    "component": {"tests": 14953, "modules": 641},
+    "component": {"tests": 14958, "modules": 641},
     "e2e": {"tests": 388, "modules": 89},
     "engine": {"tests": 5496, "modules": 279},
     "judges": {"tests": 1502, "modules": 89},
@@ -60,7 +60,7 @@ TIER_CEILINGS: dict[str, dict[str, int]] = {
     "container": {"tests": 75, "modules": 6},
     "distributed": {"tests": 106, "modules": 4},
     "docs": {"tests": 2863, "modules": 63},
-    "install": {"tests": 291, "modules": 16},
+    "install": {"tests": 296, "modules": 16},
 }
 
 # What the "Budgets" section of docs/testing.md must state about the sweep timing targets. Each clause

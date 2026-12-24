@@ -418,10 +418,11 @@ the inputs, look the tag up, build only on a miss:
   is refused up front (exit `2`) naming the file — not thirty seconds into a
   build. Commit the recipe next to your repo (`ci/Dockerfile`) and the job image
   is reproducible without you;
-- the run's `job.yaml` records `dockerfile:` (or `base_image:`), so
-  `ralphctl resume` can replay the recipe the run started with rather than
-  falling back to `ralphd:dev` — a *fallback*, used only when the image the run
-  actually ran is gone (see "Resuming on the same image" below).
+- the run's `job.yaml` records `dockerfile:` (or `base_image:`). `ralphctl
+  resume` rebuilds only a `base_image:` recipe, and only when the image the run
+  actually ran is gone; it never rebuilds a `dockerfile:` one, so then you
+  build the image yourself and give it with `--image` (see "Resuming on the
+  same image" below).
 
 **Which image ran, and how it is recorded.** `start` writes the resolution into
 the run dir's `host.json` (and `GET /status` / `ralphctl status --json` report
@@ -453,14 +454,20 @@ mid-run, so it prefers that record over re-resolving anything, ranked:
    a mutable tag (`ralphd:dev`) has moved. Nothing is hashed and nothing is
    built on this path, so a resume after you edited the sources (or the
    Dockerfile) continues on the same image it always ran;
-3. the recipe from `job.yaml` (`base_image:`/`dockerfile:`), replayed — and
-   rebuilt if it now means something else — but only once the recorded image is
+3. a `base_image:` recipe from `job.yaml`, rebuilt, once the recorded image is
    genuinely gone from the daemon, or when a run without an intact record is
    resumed with `--default-image`;
-4. `ralphd:dev`, for a run that has no recipe.
+4. `ralphd:dev`, for a run without an intact record and without a recipe,
+   resumed with `--default-image`.
 
-Every step down from 2 is a warning on stderr naming what could not be
-reproduced; none of them refuses the resume.
+**A `dockerfile:` recipe is never rebuilt by `resume`**: its Dockerfile and build
+context may lie where the job, or an earlier job, could write. When the recorded
+image is gone and the recipe is a `dockerfile:` one, or there is none, `resume`
+(and `doctor --fix`'s automatic resume) exits `2` and changes nothing. The
+message names the image; build it yourself, then run `ralphctl resume <run-id>
+--image REF`, which keeps the recorded workspaces. `--default-image` on a run
+with a `dockerfile:` recipe is refused the same way. Every other step down from
+2 is a warning on stderr naming what could not be reproduced.
 
 **Which image runs, and who gets to say.** `image`, `base_image` and
 `dockerfile` are three answers to one question, so they are settled as a unit:
@@ -4124,7 +4131,7 @@ options to add. Give the whole launch choice:
 | what | options |
 |---|---|
 | the workspaces | `--workspace DIR[:NAME]` (repeatable, spelled and checked as at `start`; two or more each need a name of their own) or `--no-workspace` |
-| the image | `--image REF`, or `--default-image` (`job.yaml`'s recipe rebuilt, else `ralphd:dev`) |
+| the image | `--image REF`, or `--default-image` (`job.yaml`'s `base_image:` recipe rebuilt, else `ralphd:dev`; refused with exit `2` for a `dockerfile:` recipe) |
 
 ```bash
 ralphctl resume <run-id> --workspace ~/src/project --image ralphd:dev
@@ -4164,11 +4171,11 @@ to the launch record's network), `--no-detach` mirror
 flag, `resume` **reproduces the image this run started on** — the reference and
 content id in the run's launch record (`imageId`; a run without an intact
 record takes `--image` or `--default-image`), reused without hashing
-or building anything, even after the sources or the Dockerfile changed. Only
-when that image is gone from the daemon does it fall back to replaying the
-`base_image:`/`dockerfile:` recipe recorded in `job.yaml`, and to `ralphd:dev`
-for a run that has neither; every step down is a warning on stderr. The
-full ranking is under "Resuming on the same image" in `start` above.
+or building anything, even after the sources or the Dockerfile changed. When
+that image is gone from the daemon, only a `base_image:` recipe recorded in
+`job.yaml` is rebuilt, with a warning; with a `dockerfile:` recipe or none,
+`resume` exits `2`, names the image and needs `--image`. The full ranking is
+under "Resuming on the same image" in `start` above.
 The resolved `pi` config and creds/skills
 are restored too, since the container entrypoint re-copies `/config/pi`
 and the engine re-places `/config/creds` + `/config/skills` on every

@@ -284,6 +284,10 @@ ralphctl resume <run> --iterations +500
   what you know of the launch; the run directory's `host.json` names them too,
   but the job can write it, so check them first. `doctor --fix` cannot resume
   such a run.
+- If the run's image is gone from the daemon, `resume` rebuilds it only from a
+  `base_image` recipe. With a `dockerfile` recipe, or none, it exits 2 naming
+  the image: build it yourself, then `resume <run> --image REF`.
+  `--default-image` is refused for a `dockerfile` recipe too.
 - A second `resume` waits up to ten minutes for the first (`launch.lock`), then
   exits 5.
 - `--network` and the image default to what the run recorded. **Do not pin

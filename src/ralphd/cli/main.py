@@ -1809,7 +1809,7 @@ IMAGE_RECORDED_ID_GONE_NOTICE = (
     "than the run started with.")
 IMAGE_RECORDED_GONE_NOTICE = (
     "the image this run started on ({ref}) is no longer on this daemon -- "
-    "resolving one again from this run's own configuration instead. This "
+    "rebuilding one from this run's own base_image recipe instead. This "
     "resume may run a different engine than the run started with.")
 
 # The three keys that decide which image `start` runs, resolved as ONE unit
@@ -3382,8 +3382,9 @@ def _start(args, held: contextlib.ExitStack):
         # protocol for every run that does not declare one.
         "review_clone_protocol": args.review_clone_protocol,
         # Task 035 (#20 H3): the *recipe* this run's image was derived from,
-        # persisted so `ralphctl resume` replays it instead of falling back to
-        # some default image (see `_resume_job_image`). Only the ingredients an
+        # persisted so `ralphctl resume` can rebuild a `base_image` one and
+        # knows of a `dockerfile` one, which it refuses to rebuild (see
+        # `_resume_job_image` and `_image_refusal`). Only the ingredients an
         # operator supplied are recorded -- the resolved tag itself is run
         # state, not job config, and lives in host.json.
         "base_image": args.base_image,
@@ -4047,33 +4048,28 @@ def _apply_iteration_timeout_topup(job: dict, spec: str) -> None:
 
 
 def _resume_job_image(job: dict) -> dict:
-    """The image recipe a `resume` replays when run state records none (task
-    035, H3) -- one `resolve_job_image` record, same shape as `start`'s.
+    """What a `resume` runs when no recorded image is on this daemon: the
+    `base_image` recipe in job.yaml rebuilt, else DEFAULT_IMAGE -- one
+    `resolve_job_image` record, same shape as `start`'s.
 
-    A run started from a `--base-image` or a `--dockerfile` recorded those
-    ingredients in its own `job.yaml` (see cmd_start), so a resume replays the
-    *recipe* the run started with rather than dropping back to `ralphd:dev` --
-    which is a different engine, and (for a job whose repo needs a JDK) an
-    image without the toolchain the PRD was written against. On unchanged
-    sources the replay is a pure tag lookup: same base, same source, same tag.
-
-    This is the *fallback*, not the first answer: task 036 records the resolved
-    image itself in run state and `_resume_image` prefers it, because replaying
-    a recipe over changed sources produces a different image, and requirement
-    H4 asks for the same one. A run with no recipe and no record keeps the
-    pre-035 behaviour exactly (DEFAULT_IMAGE).
+    A `base_image` recipe may be rebuilt: its inputs are job.yaml, which the
+    job cannot write, and ralphd's own image source. A `dockerfile` recipe is
+    never rebuilt by `resume` (PRD v0.44 H.3), since its Dockerfile and build
+    context may lie where a job could write: `_image_refusal` refused it
+    before anything was changed. On unchanged sources the rebuild is a pure
+    tag lookup: same base, same source, same tag. A run with no recipe and no
+    record keeps the pre-035 behaviour exactly (DEFAULT_IMAGE).
     """
     base = job.get("base_image") or None
-    dockerfile = job.get("dockerfile") or None
-    if not (base or dockerfile):
+    if not base:
         return {"image": DEFAULT_IMAGE, "imageSource": IMAGE_SOURCE_DEFAULT,
                 "imageHash": None, "imageBase": None, "imageDockerfile": None}
-    return resolve_job_image(job.get("image") or None, base=base,
-                            dockerfile=dockerfile)
+    return resolve_job_image(None, base=base)
 
 
-def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
-    """Which image a `resume` runs -- requirement H4's core promise (task 036).
+def _resume_image(pinned: str | None, prev_meta: dict) -> dict | None:
+    """The image a `resume` finds on this daemon -- requirement H4's core
+    promise (task 036). Asks only; nothing is built.
 
     Ranked, most-specific-first:
 
@@ -4087,9 +4083,10 @@ def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
        on this path **no hash is computed and no build runs**: a resume after
        the sources changed continues on the same engine instead of hashing the
        checkout again and swapping the engine mid-run.
-    3. the *recipe* the run started with (task 035), when the recorded image is
-       no longer on this daemon at all (pruned, or a different machine).
-    4. DEFAULT_IMAGE, for a pre-v0.6 run dir that records neither.
+
+    None when the recorded image is gone from this daemon (pruned, or a
+    different machine), or none is recorded: `_image_refusal` says whether the
+    resume then goes on, and `_resume_job_image` what it runs.
 
     Returns a `resolve_job_image`-shaped record (so `cmd_resume` writes the
     same host.json fields `cmd_start` does); provenance recorded at `start`
@@ -4123,8 +4120,31 @@ def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
         if present:
             warn(IMAGE_RECORDED_ID_GONE_NOTICE.format(ref=ref, short=short))
             return recorded(ref)
-        warn(IMAGE_RECORDED_GONE_NOTICE.format(ref=ref))
-    return _resume_job_image(job)
+    return None
+
+
+def _image_refusal(run_id: str, record: dict | None, job: dict) -> str | None:
+    """H.3: why a `resume` that found no image to run cannot rebuild one.
+    `record` is the intact launch record, whose image is gone, or None for the
+    choice `--default-image`."""
+    dockerfile = job.get("dockerfile") or None
+    never = ("resume never rebuilds a `dockerfile` recipe: its Dockerfile and "
+             "build context may lie where a job could write")
+    if record is None:
+        if not dockerfile:
+            return None
+        return (f"ralphctl resume: --default-image cannot be used: job.yaml "
+                f"holds the recipe `dockerfile: {dockerfile}`, and {never} -- "
+                "nothing was changed. Build the image yourself, then give it "
+                "with --image REF in place of --default-image")
+    if job.get("base_image") and not dockerfile:
+        return None
+    why = never if dockerfile else ("job.yaml holds no `base_image` recipe to "
+                                    "rebuild it from")
+    return (f"ralphctl resume: the image this run's launch record names, "
+            f"{record['image']['image']}, is gone from this daemon, and {why} "
+            "-- nothing was changed. Build the image yourself, then give it "
+            f"with --image: ralphctl resume {run_id} --image REF")
 
 
 # Task 021 (#31): liveness has THREE states, not two. `docker inspect` can
@@ -4795,6 +4815,17 @@ def _resume_container(args, launches, locked: bool) -> str:
     refusal = _launch_refusal(args, run_id, record, not_intact)
     if refusal:
         die(2, refusal)
+    # H.2/H.3: the image is found, and one that cannot be had is refused, here,
+    # before anything is changed. None: it is rebuilt once the old container is
+    # removed.
+    job_path = cdir / "job.yaml"
+    job = _read_job_yaml(job_path)
+    found_image = _resume_image(args.image,
+                                record["image"] if record else {})
+    if found_image is None:
+        refusal = _image_refusal(run_id, record, job)
+        if refusal:
+            die(2, refusal)
     # H.3: the chosen workspaces are checked as `start` checks its own, here,
     # before anything is changed.
     ws: str | None = None
@@ -4817,8 +4848,6 @@ def _resume_container(args, launches, locked: bool) -> str:
         _validated_docker_sock(docker_src, cdir)
     docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
 
-    job_path = cdir / "job.yaml"
-    job = _read_job_yaml(job_path)
     if args.iterations:
         _apply_iterations_topup(job, args.iterations,
                                  _effective_budget_base(job, rdir))
@@ -4851,11 +4880,15 @@ def _resume_container(args, launches, locked: bool) -> str:
         # refuses to reuse a name already in use by any container.
         sh([DOCKER, "rm", "-f", job_container.id])
     # `--image` on resume pins as always; with no flag, reproduce the image this
-    # run started on (task 036, H4), falling back to the recipe it started with
-    # (task 035) only when that image is gone, or, without an intact record,
-    # when the choice is `--default-image`.
-    resolved_image = _resume_image(args.image, job,
-                                   record["image"] if record else {})
+    # run started on (task 036, H4). Only when that image is gone, or, without
+    # an intact record, when the choice is `--default-image`, is the
+    # `base_image` recipe it started with (task 035) rebuilt (H.3).
+    resolved_image = found_image
+    if resolved_image is None:
+        if record is not None:
+            print("ralphctl: warning: " + IMAGE_RECORDED_GONE_NOTICE.format(
+                ref=record["image"]["image"]), file=sys.stderr)
+        resolved_image = _resume_job_image(job)
     args.image = resolved_image["image"]
 
     port = args.port or free_port()
@@ -12056,9 +12089,9 @@ def build_parser() -> argparse.ArgumentParser:
                            "intact one needs this or --default-image)")
     _img.add_argument("--default-image", action="store_true",
                       help="only for a run without an intact launch record: "
-                           "rebuild the image recipe in job.yaml (its "
-                           "base_image/dockerfile), or run "
-                           f"{DEFAULT_IMAGE} for a run that has none")
+                           "rebuild the base_image recipe in job.yaml, or run "
+                           f"{DEFAULT_IMAGE} for a run that has no recipe (a "
+                           "dockerfile recipe is never rebuilt: use --image)")
     s.add_argument("--llm-header", action="append", metavar="NAME:VALUE|NAME=VALUE",
                    help="override the header(s) persisted at `start` time "
                         "(task 045, #177; repeatable, `Name=value` also "

@@ -403,7 +403,9 @@ docker run -d --name ralphd-<run-id> --init \
   with `start`'s spelling, layout rule and checks, a name used twice being
   refused too) or `--no-workspace`; and the image, as `--image REF` or
   `--default-image` (what `resume` runs when nothing names an image:
-  `job.yaml`'s recipe, else the default image). `--network` stays optional;
+  `job.yaml`'s `base_image` recipe rebuilt, else the default image; for a
+  `dockerfile` recipe it is refused with exit `2`, naming `--image`).
+  `--network` stays optional;
   without it the run gets the default network. The options are the consent:
   `ralphctl` asks nothing on a terminal. The resume then goes on as any other,
   resolves and records the workspaces and the LLM wiring's sources anew, and
@@ -8198,13 +8200,20 @@ out from under a half-finished run, so it ranks `--image <ref>` first (an
 explicit pin, as everywhere else), then **the image this run started on**, read
 from its launch record (a run without an intact one has `--image` or
 `--default-image` instead) — by reference while that reference still names the
-recorded image id, by the recorded id once a mutable tag has moved. Only when
-that image is genuinely gone from the daemon does it replay the run's own
-`base_image:`/`dockerfile:` recipe from `job.yaml`, rebuilding it if it now
-means something else, and only a run dir that recorded neither falls back to the
-default reference. Every step down from the recorded image is a warning on
-stderr naming what could not be reproduced; none of them refuses the resume
-(§3.2).
+recorded image id, by the recorded id once a mutable tag has moved (and by the
+reference, with a warning, when the recorded id is gone). When neither is on the
+daemon the image is gone, and **only a `base_image:` recipe is rebuilt**, from
+`job.yaml`, which the job cannot write, and ralphd's own image source. A
+`dockerfile:` recipe is never rebuilt by `resume`, since its Dockerfile and
+build context may lie where the job, or an earlier job, could write. With a
+`dockerfile:` recipe, or none, `resume` (automatic resume too) exits `2`,
+changes nothing, names the image that is gone and says to build it and give it
+with `--image`; the run keeps its recorded workspaces. The image is looked for
+before anything is changed; the rebuild runs after the old container is
+removed. A run without an intact record resumed with `--default-image` follows
+the same rule for its recipe, and one with no recipe runs the default
+reference. Every step down from the recorded image that goes on is a warning on
+stderr naming what could not be reproduced (§3.2).
 
 **Run callbacks at launch** (`cli/callbacks_register.py`). `start --on-event CMD`
 (repeatable) puts a registration for each distinct command, and the run's first
