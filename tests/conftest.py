@@ -511,7 +511,7 @@ class InProcessHub:
 
     def get(self, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"{self.base}{path}", timeout=_event_wait.scaled(5)) as resp:
+            with urllib.request.urlopen(f"{self.base}{path}", timeout=_event_wait.wait_bound()) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -522,7 +522,7 @@ class InProcessHub:
                                      data=data)
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=_event_wait.scaled(5)) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.wait_bound()) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -530,7 +530,7 @@ class InProcessHub:
     def delete(self, path: str) -> tuple[int, dict]:
         req = urllib.request.Request(f"{self.base}{path}", method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=_event_wait.scaled(30)) as resp:
+            with urllib.request.urlopen(req, timeout=_event_wait.wait_bound()) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -558,7 +558,7 @@ def require_stub_pi():
 
 
 @pytest.fixture
-def hub_in_process():
+def hub_in_process(monkeypatch):
     """Factory fixture: `hub_in_process(registry)` -> a live `InProcessHub`,
     shut down at teardown. Drop-in for `tests/test_cli_ui.py`'s `ui` fixture
     for the hub tests whose subject is a payload, not the process boundary.
@@ -567,6 +567,9 @@ def hub_in_process():
     server's lifetime and restored at teardown (a subprocess got them in its
     child env; in-process there is only one environment).
     """
+    from tests.hub_inprocess import wait_for_the_engine
+
+    wait_for_the_engine(monkeypatch)
     servers: list[InProcessHub] = []
     saved: dict | None = None
 

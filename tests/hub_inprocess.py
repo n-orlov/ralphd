@@ -13,6 +13,7 @@ that event, not on a clock, and a request sent before the first accept waits in 
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import sys
 import threading
@@ -25,7 +26,22 @@ from pathlib import Path
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
 from tests.docker_boundary import FakeDocker, InProcessCtl, add_job_container, fake_docker_installed
-from tests.event_wait import scaled
+from tests.event_wait import wait_bound
+
+# The hub's own requests to a run's live API: each gives up on the engine after a fixed time.
+LIVE_REQUESTS = ("_proxy_json", "_proxy_text", "_other_run_on_port")
+
+
+def wait_for_the_engine(monkeypatch) -> None:
+    """Let the in-process hub wait for a run's engine as long as a test waits for any event.
+
+    The hub gives up on an engine after 5 s of real time and then serves the run as unreachable. An engine
+    served from the test's own process writes its run directory before it answers, which on a loaded agent
+    takes longer than that, so the hub's answer would depend on the host. How long the hub waits is the
+    subject of no test that uses this; a refused connection still answers at once.
+    """
+    for name in LIVE_REQUESTS:
+        monkeypatch.setattr(ui_server, name, functools.partial(getattr(ui_server, name), timeout=wait_bound()))
 
 
 def seed_run(registry: Path, run_id: str, state: str | None = "succeeded",
@@ -58,7 +74,7 @@ class _Server:
     def _call(self, method: str, path: str) -> tuple[int, dict]:
         req = urllib.request.Request(f"{self.base}{path}", method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=wait_bound()) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -114,6 +130,7 @@ def hub_factory(tmp_path, monkeypatch, capsys):
     """`hub(container=..., siblings=...)`: a hub whose docker is an in-process fake that knows a
     job container record for every seeded run (when `container`) and lists `siblings` for a reap."""
     servers = []
+    wait_for_the_engine(monkeypatch)
     with fake_docker_installed(monkeypatch, tmp_path) as fake:
         ctl = InProcessCtl(tmp_path, capsys, fake)
         monkeypatch.setenv("RALPHD_REGISTRY", str(ctl.registry))
@@ -171,23 +188,23 @@ class UiThread:
         self.httpd = httpd
         self._serving.set()
 
-    def _request(self, req: urllib.request.Request, timeout: float) -> tuple[int, dict]:
+    def _request(self, req: urllib.request.Request) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(req, timeout=scaled(timeout)) as resp:
+            with urllib.request.urlopen(req, timeout=wait_bound()) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
     def get(self, path: str) -> tuple[int, dict]:
-        return self._request(urllib.request.Request(f"{self.base}{path}"), 5)
+        return self._request(urllib.request.Request(f"{self.base}{path}"))
 
     def post(self, path: str, body: dict) -> tuple[int, dict]:
         req = urllib.request.Request(f"{self.base}{path}", method="POST", data=json.dumps(body).encode())
         req.add_header("Content-Type", "application/json")
-        return self._request(req, 5)
+        return self._request(req)
 
     def delete(self, path: str) -> tuple[int, dict]:
-        return self._request(urllib.request.Request(f"{self.base}{path}", method="DELETE"), 30)
+        return self._request(urllib.request.Request(f"{self.base}{path}", method="DELETE"))
 
     def stop(self) -> None:
         if self.httpd is not None:
@@ -215,6 +232,7 @@ def ui_factory(monkeypatch, capsys):
         return httpd
 
     monkeypatch.setattr(ui_server, "make_server", make_and_report)
+    wait_for_the_engine(monkeypatch)
     hubs: list[UiThread] = []
 
     def make(registry: Path, bind: str = "127.0.0.1", extra_args: tuple[str, ...] = ()) -> UiThread:

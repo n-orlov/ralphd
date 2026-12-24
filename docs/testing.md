@@ -1194,6 +1194,10 @@ A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that 
 claim in the log, a stub that is up), not from the spawn, so an agent class that starts the
 agent slower than the cap still reaches the behaviour under test.
 
+The hub gives up on a run's engine after 5 s of real time. `hub_in_process`, `hub_ui` and
+`make_hub` hold that at `wait_bound()` (`wait_for_the_engine` in `tests/hub_inprocess.py`), so an
+engine in the test's process that a loaded agent slows down still gets to answer.
+
 A `ralphctl` call that starts a real engine through the stub docker
 (`STUB_DOCKER_LIVE_ENGINE`) gets its API port from `held_port` in
 `tests/held_port.py`: one outside the range the kernel picks ports from, held by

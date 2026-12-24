@@ -20,7 +20,7 @@ import pytest
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.covers import covers
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_bound
 
 pytestmark = covers("SPEC §4.6", reference=True)
 
@@ -1028,7 +1028,7 @@ async def _abort_a_parked_engine(entry, built: list):
     engine = asyncio.create_task(amain())
     ready = asyncio.ensure_future(asyncio.gather(
         signal("parked").wait(), signal("listening").wait()))
-    done, _ = await asyncio.wait({engine, ready}, timeout=30,
+    done, _ = await asyncio.wait({engine, ready}, timeout=scaled(30),
                                  return_when=asyncio.FIRST_COMPLETED)
     assert ready in done, (
         f"engine ended before parking: {engine.result()!r}"
@@ -1044,7 +1044,7 @@ async def _abort_a_parked_engine(entry, built: list):
         "port": int((root / "api.port").read_text()),
     }
     async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{seen['port']}", timeout=10) as c:
+            base_url=f"http://127.0.0.1:{seen['port']}", timeout=wait_bound()) as c:
         resp = await c.post("/abort", json={})
     seen["abort_status"] = resp.status_code
     # a normal engine exit: amain() itself returns, it does not hang in the
