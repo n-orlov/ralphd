@@ -14,27 +14,76 @@ wrapper first -- it is retried on the backoff schedule and REFUNDED, so
 directories on disk still do, and are asserted here instead). The fail-fast
 itself is unchanged: MAX_CONSECUTIVE_INSTANT_FAILURES identical instant
 failures still abort with the same diagnosis, in seconds, without burning an
-approach. Task 010 (B.4): the backoff schedule is the shared stub-`pi`
-launcher's all-zero one (nothing here is about the schedule -- the streak is
-what ends the run); tests/test_instant_infra_retry.py proves the fast-fail
-against the real default 4h outage budget.
+approach. Task 010 (B.4): the backoff schedule is all zeros, from the shared
+stub-`pi` launcher and the shared supervisor harness alike (nothing here is
+about the schedule -- the streak is what ends the run);
+tests/test_instant_infra_retry.py proves the fast-fail against the real default
+4h outage budget.
+
+The nodes whose result depends on an attempt being "instant" drive the whole
+job loop (`run_job`) on scripted attempts that report a 0.6 s duration. The
+engine decides "instant" from the attempt's own measured wall time
+(< INSTANT_FAILURE_MAX_DURATION_S, 5 s), so with a spawned engine and stub a
+loaded agent that took longer than that to start the stub turned an instant
+failure into an ordinary one. The scripted attempt makes the duration the
+test's input. The work-fault half and the stagnation node do not depend on
+that limit and keep their spawned engine.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 
-from tests.conftest import LiveRun
-from tests.flowlib import wait_engine_exit
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import atomic_write_json
+from tests.component.engine.test_instant_infra_retry import _instant_crash, _ok_result
+from tests.conftest import LiveRun, ScriptedRunner, make_supervisor
+from tests.event_wait import scaled
 
 __all__ = ["engine_factory"]
 
-def test_instant_planning_failures_abort_fast_without_burning_approaches(engine_factory):
-    e = engine_factory(
-        job={"on_complete": "exit", "max_approaches": 3, "iterations": 30},
-        stub_env={"STUB_INSTANT_FAIL_COUNT": "10"})
-    assert wait_engine_exit(e, timeout=60) == 1
-    status = json.loads((e.run_dir / "status.json").read_text())
+NO_CREDENTIALS = "stub: simulated instant startup failure (no LLM credentials)"
+
+
+def _plan(sup: LoopSupervisor, _prompt: str) -> IterationResult:
+    atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
+        {"id": task_id, "title": f"do thing {task_id}",
+         "successCriteria": f"thing {task_id} is done"}
+        for task_id in ("001", "002")
+    ]})
+    result = _ok_result()
+    result.final_text = "planned\n" + json.dumps(
+        {"proposal_path": "plan-proposal.json", "summary": "planned"})
+    return result
+
+
+def _no_credentials(_sup: LoopSupervisor, _prompt: str) -> IterationResult:
+    return _instant_crash(NO_CREDENTIALS)
+
+
+def _run_to_the_end(root: Path, script: dict) -> tuple[str, LoopSupervisor]:
+    """The whole job loop over scripted attempts: `script` is
+    `{phase: [step, ...]}`, the last step of a phase repeating."""
+    sup = make_supervisor(
+        root, ScriptedRunner(script), run_id="e2e", prd=True,
+        status={"state": "starting"}, on_complete="exit", max_approaches=3,
+        iterations=30)
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(60.0)))
+    return state, sup
+
+
+def _iteration_phases(sup: LoopSupervisor) -> list[str]:
+    return [json.loads((d / "meta.json").read_text())["phase"]
+            for d in sorted((sup.run.root / "iterations").iterdir())]
+
+
+def test_instant_planning_failures_abort_fast_without_burning_approaches(tmp_path):
+    state, sup = _run_to_the_end(tmp_path, {"planning": [_no_credentials]})
+    assert state == "aborted"
+    status = sup.run.read_status()
     # Must fail fast via the instant-failure carve-out (state=aborted, a
     # clear diagnostic reason) -- NOT via the no-progress escalation path
     # (which would eventually also reach a terminal failure, but only
@@ -43,28 +92,24 @@ def test_instant_planning_failures_abort_fast_without_burning_approaches(engine_
     assert "credential" in status["reason"].lower() or "instant" in status["reason"].lower()
     # Never got past approach 1 -- the carve-out must trip well before any
     # approach-switch, in exactly MAX_CONSECUTIVE_INSTANT_FAILURES (3)
-    # iterations, not the 10 the stub was configured to keep failing for.
+    # iterations, although every planning attempt would keep failing.
     assert status["approach"] == 1
     # Task 010: all three attempts were retried as infra faults, so they are
     # refunded -- the broken environment costs the job no iteration budget.
     assert status["iterationsUsed"] == 0
-    iters = sorted((e.run_dir / "iterations").iterdir())
-    assert [json.loads((d / "meta.json").read_text())["phase"] for d in iters] == \
-        ["planning", "planning", "planning"]
+    assert _iteration_phases(sup) == ["planning", "planning", "planning"]
 
 
-def test_instant_worker_failures_abort_fast_without_burning_approaches(engine_factory):
-    # Skip the first invocation (planning succeeds normally, producing
-    # tasks.json) then instant-fail every worker iteration after that --
-    # mirrors the real incident, where planning itself never even ran
-    # under the broken credentials (it presumably used a cached/earlier
-    # tasks.json) and only the worker loop kept crashing.
-    e = engine_factory(
-        job={"on_complete": "exit", "max_approaches": 3, "iterations": 30},
-        stub_env={"STUB_INSTANT_FAIL_SKIP": "1",
-                  "STUB_INSTANT_FAIL_COUNT": "10"})
-    assert wait_engine_exit(e, timeout=60) == 1
-    status = json.loads((e.run_dir / "status.json").read_text())
+def test_instant_worker_failures_abort_fast_without_burning_approaches(tmp_path):
+    # Planning succeeds normally, producing tasks.json, then every worker
+    # iteration after that fails instantly -- mirrors the real incident,
+    # where planning itself never even ran under the broken credentials (it
+    # presumably used a cached/earlier tasks.json) and only the worker loop
+    # kept crashing.
+    state, sup = _run_to_the_end(
+        tmp_path, {"planning": [_plan], "worker": [_no_credentials]})
+    assert state == "aborted"
+    status = sup.run.read_status()
     assert status["state"] == "aborted"
     assert "credential" in status["reason"].lower() or "instant" in status["reason"].lower()
     assert status["approach"] == 1
@@ -73,12 +118,12 @@ def test_instant_worker_failures_abort_fast_without_burning_approaches(engine_fa
     # instead of the carve-out). Only the healthy planning iteration is
     # charged: task 010 refunds the three retried instant attempts.
     assert status["iterationsUsed"] == 1
-    assert len(list((e.run_dir / "iterations").iterdir())) == 4
-    tasks = json.loads((e.run_dir / "tasks.json").read_text())["tasks"]
-    assert all(t["status"] == "pending" for t in tasks)
+    assert _iteration_phases(sup) == ["planning", "worker", "worker", "worker"]
+    tasks = sup.run.read_tasks()["tasks"]
+    assert [t["status"] for t in tasks] == ["pending", "pending"]
 
 
-def test_claim_rollback_is_two_directional_by_fault_class(engine_factory, tmp_path_factory):
+def test_claim_rollback_is_two_directional_by_fault_class(tmp_path_factory):
     """Task 123 (#60): the harness's pre-spawn `in-progress` claim (task
     116) on the task a worker iteration is assigned must be rolled back to
     the task's PRIOR status when that iteration never reaches the model at
@@ -90,23 +135,19 @@ def test_claim_rollback_is_two_directional_by_fault_class(engine_factory, tmp_pa
     off, and rolling it back too would erase that the task was actually
     being worked on.
 
-    Two separate engine processes, each over its OWN tmp dir
-    (`engine_factory`'s own fixture reuses one `tmp_path` for every engine
-    it starts within a single test -- fine for every other test in this
-    module, which only ever starts one, but wrong here since the two
-    directions need two independent run dirs).
+    Two separate runs, each over its OWN tmp dir: the two directions need
+    two independent run dirs.
     """
     # Direction 1: infra fault (never reached the model) -> rolled back to
-    # `pending` -- the same STUB_INSTANT_FAIL_COUNT shape as the test above,
+    # `pending` -- the same scripted instant failures as the test above,
     # asserted independently here so this node's own two assertions do not
     # depend on that test surviving unmodified.
-    e_infra = engine_factory(
-        job={"on_complete": "exit", "max_approaches": 3, "iterations": 30},
-        stub_env={"STUB_INSTANT_FAIL_SKIP": "1",
-                  "STUB_INSTANT_FAIL_COUNT": "10"})
-    assert wait_engine_exit(e_infra, timeout=60) == 1
-    infra_tasks = json.loads((e_infra.run_dir / "tasks.json").read_text())["tasks"]
-    assert all(t["status"] == "pending" for t in infra_tasks)
+    state, sup = _run_to_the_end(
+        tmp_path_factory.mktemp("infra_fault"),
+        {"planning": [_plan], "worker": [_no_credentials]})
+    assert state == "aborted"
+    infra_tasks = sup.run.read_tasks()["tasks"]
+    assert [t["status"] for t in infra_tasks] == ["pending", "pending"]
 
     # Direction 2: work fault (reached the model, failed doing the task) ->
     # left `in-progress`, never silently reverted to `pending`. Because

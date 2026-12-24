@@ -97,7 +97,8 @@ class _RealEngine:
 
     def status(self) -> dict:
         with urllib.request.urlopen(
-                f"http://127.0.0.1:{self.port}/status", timeout=5) as resp:
+                f"http://127.0.0.1:{self.port}/status",
+                timeout=scaled(5)) as resp:
             return json.loads(resp.read())
 
     def stop(self) -> None:
