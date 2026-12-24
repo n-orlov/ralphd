@@ -1,7 +1,7 @@
 """The per-scenario L2 stack of the distributed scenarios (``DistStack``): every container, network
 and volume it makes (the one-off helper included) carries the full label set and is recorded;
-teardown by recorded id and then by label leaves nothing after success, failure and timeout, and
-says so when it cannot; with a registry it only pulls; and the next session reaps what a killed one
+teardown by recorded id and then by label leaves nothing after success, failure and timeout, the
+images' first starts and a failure while preparing them included, and says so when it cannot; with a registry it only pulls; and the next session reaps what a killed one
 left. A fake daemon answers and a hand-set clock stands for time."""
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from ralphd.testing import l2
 from ralphd.testing.l2.docker import DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
-from ralphd.testing.l2.stack import ROLE_LABEL
+from ralphd.testing.l2.stack import LABEL, ROLE_LABEL
 from tests.l2_fakes import FakeDaemon
 
 REGISTRY = "registry.example:5000"
@@ -61,6 +61,11 @@ def rig(tmp_path):
     return Rig(tmp_path)
 
 
+def is_warm(args: list[str]) -> bool:
+    """A command that makes the container of an image's first start."""
+    return args[0] in ("create", "run") and f"{ROLE_LABEL}=warm" in args
+
+
 def run_all(stack: l2.DistStack) -> None:
     for name in stack.roles:
         stack.run(name, "python", "-m", "ralphd.dist.worker", "/state/config.json")
@@ -72,14 +77,14 @@ def test_every_container_network_and_volume_has_the_full_label_set_and_is_record
     with rig.up() as stack:
         run_all(stack)
         stack.helper("controller", "python", "-c", "pass")
-        helper = next(a for _, a in rig.daemon.commands("create"))
+        helper = next(a for _, a in rig.daemon.commands("create") if not is_warm(a))
         assert "type=volume,src=l2-att-1-controller,dst=/state" in helper, "not on the catalogue"
         recorded = {(e["kind"] + "s", e["id"]) for e in stack.records.events
                     if e["event"] == "stack.created"}
         held = {(kind, oid): labels for _, kind, oid, labels in rig.daemon.objects()}
         by_kind = {k: sum(kind == k for kind, _ in held) for k in ("containers", "networks",
                                                                   "volumes")}
-        assert by_kind == {"containers": 4, "networks": 1, "volumes": 3}
+        assert by_kind == {"containers": 6, "networks": 1, "volumes": 3}     # two warm-ups
         assert set(held) == recorded
         for labels in held.values():
             assert labels["ralphd.ci"] == "att-1"
@@ -167,7 +172,9 @@ def test_a_bring_up_that_fails_half_way_leaves_nothing(rig):
 def test_teardown_removes_by_recorded_id_first_and_then_what_only_the_label_finds(rig):
     with rig.up() as stack:
         run_all(stack)
-        recorded = list(stack.ids.values())
+        warmed = [oid for oid, box in rig.daemon.state[""]["containers"].items()
+                  if box["labels"][ROLE_LABEL] == "warm"]
+        recorded = warmed + list(stack.ids.values())
         # made under this attempt's label but never recorded (a command cut off after it acted)
         rig.daemon.state[""]["containers"]["unrecorded"] = {
             "name": "unrecorded", "labels": stack.labels()}
@@ -413,7 +420,7 @@ def test_the_scenario_deadline_starts_once_the_images_are_there(tmp_path, monkey
             rig.daemon.registry[f"{registry}/l2/{base}"] = {"linux/amd64"}
 
     def slow(host, args):
-        if args[0] in ("pull", "build") or "--rm" in args:
+        if args[0] in ("pull", "build", "start") or is_warm(args):
             rig.clock.now += 150                # each one alone outlasts the whole deadline of 100
 
     rig.daemon.fail.append(slow)
@@ -425,19 +432,128 @@ def test_the_scenario_deadline_starts_once_the_images_are_there(tmp_path, monkey
     assert [a[0] for a in fetched].count("pull") == (2 if registry else 0)
     assert len(fetched) == 4    # a base and a top for each role, each once: start found them locally
     # each role's image was started once, before any of the stack's own objects
-    warmed = [a for _, a in rig.daemon.log if a[0] == "run" and "--rm" in a]
+    warmed = [a for _, a in rig.daemon.log if is_warm(a)]
     assert [rig.daemon._labels(a) for a in warmed] == [owned, owned]     # for the reaper
     assert [a[a.index("--entrypoint") + 2] for a in warmed] == [
         rig.images.ref(r) for r in ("dist-controller", "dist-worker")]
     verbs = [a[0] if a[0] == "run" else " ".join(a[:2]) for _, a in rig.daemon.log]
-    assert verbs.index("network create") > max(i for i, (_, a) in enumerate(rig.daemon.log) if "--rm" in a)
+    started = [i for i, (_, a) in enumerate(rig.daemon.log) if a[:2] == ["start", "-a"]]
+    assert len(started) == 2 and verbs.index("network create") > max(started)
     assert rig.daemon.objects() == []
+
+
+def _make_container(rig, host, args) -> None:
+    """The daemon carries out a warm-up's ``create``, whatever becomes of the reply."""
+    rig.daemon._run(rig.daemon.state[host], [a for a in args if a != "--rm"], state="created")
+
+
+def _reply_lost(rig, nth: int, error: BaseException):
+    seen = []
+
+    def lost(host, args):
+        if is_warm(args):
+            seen.append(args)
+            if len(seen) == nth:
+                _make_container(rig, host, args)
+                raise error
+
+    return lost
+
+
+def _start_fails(rig, answer):
+    def failed(host, args):
+        if args[:2] == ["start", "-a"]:
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+    return failed
+
+
+def _reap_fails(rig, _):
+    def failed(host, args):
+        if args[0] == "ps" and f"label={LABEL}" in args:       # the reap lists every attempt's
+            return Result(1, "", "daemon busy")
+
+    return failed
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    pytest.param(lambda rig: _reply_lost(rig, 1, DockerTimeout("no reply")), DockerTimeout,
+                 id="first-create-reply-lost"),
+    pytest.param(lambda rig: _reply_lost(rig, 2, DockerTimeout("no reply")), DockerTimeout,
+                 id="second-create-reply-lost"),
+    pytest.param(lambda rig: _reply_lost(rig, 1, KeyboardInterrupt()), KeyboardInterrupt,
+                 id="interrupted-inside-create"),
+    pytest.param(lambda rig: _start_fails(rig, DockerTimeout("hung")), DockerTimeout,
+                 id="start-times-out"),
+    pytest.param(lambda rig: _start_fails(rig, Result(1, "", "exec format error")), l2.DockerError,
+                 id="first-start-fails"),
+    pytest.param(lambda rig: _reap_fails(rig, None), l2.DockerError, id="the-reap-after-it-fails"),
+])
+@pytest.mark.parametrize("took", [0, 500], ids=["at-once", "past-the-deadline"])
+def test_a_preparation_that_fails_leaves_no_warm_up_container(rig, fault, error, took):
+    planted = fault(rig)
+
+    def slow(host, args):
+        if is_warm(args):
+            rig.clock.now += took                # preparing outlasts the whole scenario deadline
+
+    rig.daemon.fail += [slow, planted]
+    with pytest.raises(error), rig.up(deadline=100, reserve=30):
+        pytest.fail("never up")
+    assert any(is_warm(a) for _, a in rig.daemon.log), "no warm-up container was ever asked for"
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize("end", ["success", "failure", "timeout"])
+def test_every_warm_up_container_is_labelled_recorded_and_removed(rig, end):
+    made = []
+    error = {"success": None, "failure": AssertionError, "timeout": l2.StackTimeout}[end]
+    with pytest.raises(error) if error else contextlib.nullcontext(), rig.up() as stack:
+        made += [(oid, box["labels"]) for oid, box in rig.daemon.state[""]["containers"].items()]
+        assert [labels for _, labels in made] == [stack.labels(**{ROLE_LABEL: "warm"})] * 2
+        recorded = {e["id"] for e in stack.records.events
+                    if e["event"] == "stack.created" and e["kind"] == "container"}
+        assert recorded == {oid for oid, _ in made}
+        if end == "failure":
+            raise AssertionError("deliberate failure in the body")
+        if end == "timeout":
+            rig.clock.now += 71
+            stack.run("controller", "true")
+    assert len(made) == 2
+    removed = [a for _, a in rig.daemon.commands("rm")]
+    assert removed == [["rm", "-f", "-v", *[oid for oid, _ in made]]], "not by the recorded ids"
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize("fault", [
+    pytest.param(lambda rig: _reply_lost(rig, 1, DockerTimeout("no reply")), id="reply-lost"),
+    pytest.param(lambda rig: _start_fails(rig, DockerTimeout("no reply")), id="start-times-out"),
+])
+@pytest.mark.parametrize("daemon", ["keeps", "will-not-list"])
+def test_a_cleanup_that_fails_after_a_warm_up_is_reported_beside_its_failure(rig, fault, daemon):
+    planted = fault(rig)
+
+    def gone(host, args):
+        if daemon == "will-not-list" and args[0] == "ps" and rig.daemon.commands("create"):
+            return Result(1, "", "daemon gone")
+
+    rig.daemon.refuse_rm = True
+    rig.daemon.fail += [planted, gone]
+    with pytest.raises(l2.CleanupError, match="att-1") as err, rig.up():
+        pytest.fail("never up")
+    assert isinstance(err.value.__cause__, DockerTimeout)
+    assert "no reply" in str(err.value.__cause__)
+    assert "endpoint:local" in str(err.value)
+    assert rig.daemon.objects()
 
 
 def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
     with rig.up() as stack:
         run_all(stack)
         cid = stack.ids["worker-a"]
+        mark = len(rig.daemon.log)              # past the images' first starts
         stack.stop("worker-a")
         assert rig.box(cid)["state"] == "exited"
         stack.resume("worker-a")
@@ -447,7 +563,7 @@ def test_restart_stop_start_and_the_network_cut_act_on_the_recorded_id(rig):
         assert rig.box(cid)["networks"] == {}
         stack.connect("worker-a")
         assert rig.box(cid)["networks"] == {NET: {"worker-a"}}, "the name it was reached by"
-        acted = [a for _, a in rig.daemon.log
+        acted = [a for _, a in rig.daemon.log[mark:]
                  if a[0] in ("stop", "start", "restart") or a[1:2] in (["connect"],
                                                                        ["disconnect"])]
         assert [a[-1] for a in acted] == [cid] * 5

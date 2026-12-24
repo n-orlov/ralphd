@@ -634,8 +634,8 @@ class DistStack(Stack):
     ``roles`` maps each container's name (its network alias) to the image role it runs, all on the
     endpoint the placement gives the controller. ``DistStack.up`` reaps what dead sessions left,
     ensures each image role (with a registry, pull only: a miss fails and nothing is built into it or
-    pushed) and starts each once (``WARM_IMAGE``, removed when it ends) before the scenario's time
-    starts, and makes the stack's network and volumes. The
+    pushed) and starts each once (``WARM_IMAGE``) before the scenario's time starts, and makes the
+    stack's network and volumes. The
     scenario then starts its containers in the order it needs (``run``), runs one-off helpers on their
     volumes (``helper``) and restarts, stops or cuts them off by their recorded ids.
 
@@ -644,10 +644,12 @@ class DistStack(Stack):
     scenario, the images' pull, build and first start not included, and its last ``reserve`` seconds are kept for
     teardown: each docker command in the body is cut to what is left before the reserve, and when the reserve begins an interval timer raises
     ``StackTimeout`` in the body, whatever it is doing (a wait or a loop without docker included).
-    Teardown as a whole ends by the deadline, however slow the daemon is: each of its commands may use
-    at most half of the time teardown has left, so a hung one leaves the later ones theirs. Teardown
-    removes by recorded id, then by label, and an object it cannot remove (or cannot prove gone) in
-    that time raises ``CleanupError``, chained onto the failure that was already under way.
+    Teardown runs however far ``up`` got: when preparing the images fails or times out, it has the
+    reserve from that moment. Teardown as a whole ends by the deadline, however slow the daemon is:
+    each of its commands may use at most half of the time teardown has left, so a hung one leaves the
+    later ones theirs. Teardown removes by recorded id, then by label, and an object it cannot remove
+    (or cannot prove gone) in that time raises ``CleanupError``, chained onto the failure that was
+    already under way.
 
     The timer is ``SIGALRM``'s, so ``up`` runs on the main thread, as a ``with`` statement of the
     test itself, and refuses when something else already uses that timer.
@@ -739,11 +741,15 @@ class DistStack(Stack):
             self.images.ensure_role(d, role, no_build=bool(self.placement.registry))
 
     def warm_images(self, d: Docker) -> None:
-        """Start each role's image once and let it end (``WARM_IMAGE``)."""
+        """Start each role's image once and let it end (``WARM_IMAGE``). The container is made and
+        recorded before it is started, so teardown removes it with the rest; one whose ``create``
+        reply never came is found there by its label."""
         for role in sorted(set(self.roles.values())):
-            d.run("run", "--rm", "--name", self.name(f"warm-{role}"), "--network", "none",
-                  *label_args("--label", self.labels(**{ROLE_LABEL: "warm"})),
-                  "--entrypoint", "sh", self.images.ref(role), "-c", WARM_IMAGE)
+            cid = d.out("create", "--name", self.name(f"warm-{role}"), "--network", "none",
+                        *label_args("--label", self.labels(**{ROLE_LABEL: "warm"})),
+                        "--entrypoint", "sh", self.images.ref(role), "-c", WARM_IMAGE)
+            self._record(self.endpoint, "container", cid)
+            d.run("start", "-a", cid)
 
     def prepare(self) -> None:
         """The images and their first start, then the scenario's time: what an endpoint that does
@@ -751,8 +757,12 @@ class DistStack(Stack):
         not read for a while, is no part of the scenario. ``start`` then finds each one there."""
         t0 = self.clock()
         d = super().d(self.endpoint)                     # not cut to the scenario's deadline
-        self.ensure_images(d)
-        self.warm_images(d)
+        try:
+            self.ensure_images(d)
+            self.warm_images(d)
+        except BaseException:
+            self._ends = self.clock() + self.reserve     # teardown has its time from here
+            raise
         self.timings["prepare_s"] = round(self.clock() - t0, 3)
         print(f"l2 {self.attempt}: images ready after {self.timings['prepare_s']:g}s")
         self._ends = self.clock() + self.deadline
@@ -851,11 +861,11 @@ class DistStack(Stack):
                     roles=dict(DIST_ROLES if roles is None else roles), deadline=deadline,
                     reserve=reserve, clock=clock, docker=docker, records=records or images.records,
                     cpusets=cpusets if cpusets is not None else cpusets_from_env())
-        stack.prepare()
-        stack.reaped = reap_stale(placement, docker=lambda _url, key: stack.d(key),
-                                  records=stack.records)
         failure: BaseException | None = None
         try:
+            stack.prepare()
+            stack.reaped = reap_stale(placement, docker=lambda _url, key: stack.d(key),
+                                      records=stack.records)
             stack._arm()
             stack.start()
             yield stack
