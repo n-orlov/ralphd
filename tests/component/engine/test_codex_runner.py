@@ -1583,25 +1583,35 @@ def test_an_abort_takes_the_whole_process_group_of_codex_and_discards_the_claim(
     raw_path = tmp_path / "it" / "output.codex.jsonl"
     runner = CodexRunner(tmp_path / "ws", home_fn=lambda: tmp_path / "home")
     seen: dict = {}
+    real_wait = asyncio.wait
 
-    async def go():
-        task = asyncio.ensure_future(runner.run(
-            "the prompt", transcript, model=MODEL_REF, timeout_s=6))
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not (
-                pidfile.exists() and observe.exists() and raw_path.exists()
-                and "<promise>COMPLETE</promise>" in raw_path.read_text()):
-            await asyncio.sleep(0.05)
-        seen["child"] = int(pidfile.read_text())
-        seen["leader"] = json.loads(observe.read_text())["pid"]
-        seen["pgid"] = os.getpgid(seen["child"])
-        return await task
+    def claim_streamed():
+        try:
+            return True if "<promise>COMPLETE</promise>" in raw_path.read_text() else None
+        except FileNotFoundError:
+            return None
 
+    async def cap_after_the_claim(fs, *args, timeout=None, **kw):
+        if timeout == 6:
+            # The cap's 6 s count from the moment the claim is in the raw log,
+            # as in the cap-kill test above: on a loaded agent the stub can take
+            # longer to start than any fixed bound from the spawn. It writes the
+            # observation and its child's pid before it streams the claim, so
+            # both processes are read here, alive, before the cap runs.
+            await wait_for_event_async(
+                claim_streamed, what="the stub's completion claim in the raw log")
+            seen["child"] = int(pidfile.read_text())
+            seen["leader"] = json.loads(observe.read_text())["pid"]
+            seen["pgid"] = os.getpgid(seen["child"])
+        return await real_wait(fs, *args, timeout=timeout, **kw)
+
+    monkeypatch.setattr(runner_mod.asyncio, "wait", cap_after_the_claim)
     # The child the stub leaves behind is only reachable by the group SIGINT if
     # it does not inherit an ignored one: the CI lanes run pytest behind a
     # backgrounded shell step, where SIGINT is SIG_IGN down the whole tree.
     with sigint_default_for_children():
-        result = asyncio.run(go())
+        result = asyncio.run(runner.run(
+            "the prompt", transcript, model=MODEL_REF, timeout_s=6))
     child, leader, pgid = seen["child"], seen["leader"], seen["pgid"]
     # codex and its child share one group, led by codex itself
     assert pgid == leader
