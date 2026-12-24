@@ -162,6 +162,11 @@ from ..engine.state import (
     LAUNCH_FILE,
     LaunchRecordError,
     LAUNCH_SCHEMA,
+    LaunchLock,
+    LaunchLockHeld,
+    check_launch_record,
+    read_launch_record,
+    take_launch_lock,
     WORKSPACE_NAME_RE,
     mount_host_source,
     mount_source_is_path,
@@ -3013,6 +3018,15 @@ def _launches(run_id: str):
         lambda message: print(f"ralphctl: {message}", file=sys.stderr))
 
 
+def _take_launch_lock(run_id: str) -> LaunchLock:
+    """The run's launch lock (H.2), taken before the callbacks' one."""
+    try:
+        return take_launch_lock(config_root(run_id))
+    except LaunchLockHeld:
+        die(5, f"another launch of run {run_id} holds its launch lock -- try "
+               "again when that ends")
+
+
 def _say_callbacks_down(state) -> None:
     """A process that cannot be started is told and changes no exit code."""
     if state is not None:
@@ -3020,6 +3034,11 @@ def _say_callbacks_down(state) -> None:
 
 
 def cmd_start(args):
+    with contextlib.ExitStack() as held:  # the launch lock, however it ends
+        _start(args, held)
+
+
+def _start(args, held: contextlib.ExitStack):
     _apply_template(args)
     # Task 006 (#60 pillar 4 cleanup): `--fast-model`/`--model-strategy` are
     # retired -- refuse explicitly, naming the replacement, rather than
@@ -3111,6 +3130,7 @@ def cmd_start(args):
     # reach a file to fail ON), which is exactly the empty-stdout/stderr,
     # exit-1 shape `test_control_plane_auth_docker.py`'s script_c hit.
     _ensure_run_dir_agent_owned(cdir)
+    launch_lock = held.enter_context(_take_launch_lock(run_id))
     _drop_launch_record(cdir)
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
@@ -3552,12 +3572,9 @@ def cmd_start(args):
             elif ws_named:
                 meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
             launch["image"]["imageId"] = meta.get("imageId")
-            try:
-                write_launch_record(cdir, run_id, launch)
-            except (LaunchRecordError, OSError) as exc:
-                # the container is up: the record written before it stands
-                print("ralphctl: warning: the image id was not added to the "
-                      f"launch record: {exc}", file=sys.stderr)
+            _write_observed_launch_record(
+                cdir, run_id, launch,
+                "the image id was not added to the launch record")
             # not part of what the command prints
             write_in_run_dir(rdir, "host.json",
                              json.dumps({**meta, "recordOffset": record_offset}, indent=2))
@@ -3575,6 +3592,7 @@ def cmd_start(args):
                     _forget_callbacks(run_id)  # again, if that failed
             raise
     _say_callbacks_down(launches.ensure_process())
+    launch_lock.release()  # before the run is followed
     out(args, {**meta, "authenticated": bool(token),
                **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
@@ -3617,6 +3635,16 @@ def _removed_failed_container(run_id: str, created: list[str]) -> bool:
               file=sys.stderr)
         return False
     return True
+
+
+def _write_observed_launch_record(cdir: Path, run_id: str, launch: dict,
+                                  lost: str) -> None:
+    """Write the record of a launch whose container is up, so a failure is only
+    told, as `lost`: what the run's config dir held before stands."""
+    try:
+        write_launch_record(cdir, run_id, launch)
+    except (LaunchRecordError, OSError) as exc:
+        print(f"ralphctl: warning: {lost}: {exc}", file=sys.stderr)
 
 
 def _drop_launch_record(cdir: Path) -> None:
@@ -3993,8 +4021,9 @@ def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
     Ranked, most-specific-first:
 
     1. `--image` pins, as everywhere else.
-    2. **the image this run started on**, as recorded in its own run state
-       (`host.json`: the reference plus the daemon-observed content id). It is
+    2. **the image this run started on**, `prev_meta`: the image record of its
+       launch record, or `host.json` for a run without an intact one (the
+       reference plus the daemon-observed content id). It is
        reproduced exactly -- by reference while that reference still names the
        recorded image, by the recorded *id* once the reference has moved -- and
        on this path **no hash is computed and no build runs**: a resume after
@@ -4559,11 +4588,11 @@ def cmd_resume(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
-    # Run callbacks (PRD C.2): for a run that has some, its launch lock is held
-    # from before the running check until the new container's id is stored --
-    # a second `resume` waits here and checks after it has it -- and never
-    # while the run is followed.
-    with _launches(run_id) as launches:
+    # H.2: one launch of a run at a time. A second `resume` waits here and
+    # makes every check after it has the lock; neither lock is held while the
+    # run is followed. The callbacks' launch lock (PRD C.2), for a run that has
+    # registrations, is taken after this one.
+    with _take_launch_lock(run_id), _launches(run_id) as launches:
         launches.lock_if_registered()
         container = _resume_container(args, launches)
     if not args.detach:
@@ -4585,6 +4614,13 @@ def _resume_container(args, launches) -> str:
                f"holds this run dir's lock; `abort` or `stop` it first")
     if job_container.refusal:
         die(5, job_container.refusal)
+    # H.1/H.2: with an intact launch record, what this resume puts on the host
+    # comes from it, never from `host.json`, which the job can write.
+    record, not_intact = read_launch_record(cdir, run_id)
+    if record is None and not cdir.is_dir():
+        die(2, f"ralphctl resume: there is no intact launch record at "
+               f"{cdir / LAUNCH_FILE} ({not_intact}) -- the run's config "
+               "directory is gone")
     # Issue #297: resolve the run's docker access and, when it is on,
     # validate the socket BEFORE anything below mutates the run (the
     # container rm, the job.yaml top-up) -- a refused resume changes nothing.
@@ -4626,11 +4662,13 @@ def _resume_container(args, launches) -> str:
         # exited/stopped container occupying the name -- `docker run --name`
         # refuses to reuse a name already in use by any container.
         sh([DOCKER, "rm", "-f", job_container.id])
-    prev_meta = host_meta(run_id)
+    # A run without an intact record is still resumed from `host.json`.
+    prev_meta = host_meta(run_id) if record is None else record
+    prev_image = prev_meta if record is None else record["image"]
     # `--image` on resume pins as always; with no flag, reproduce the image this
-    # run started on from its own run state (task 036, H4), falling back to the
-    # recipe it started with (task 035) only when that image is gone.
-    resolved_image = _resume_image(args.image, job, prev_meta)
+    # run started on (task 036, H4), falling back to the recipe it started with
+    # (task 035) only when that image is gone.
+    resolved_image = _resume_image(args.image, job, prev_image)
     args.image = resolved_image["image"]
 
     ws = prev_meta.get("workspace")
@@ -4659,8 +4697,10 @@ def _resume_container(args, launches) -> str:
     # `.api-token`/`.control-token` straight into `rdir`, agent-readable)
     # before reading either value back -- so the values below always come
     # from `control_creds_dir`, and the exposed originals never survive a
-    # resume onto this build.
-    _migrate_legacy_control_creds(run_id, rdir)
+    # resume onto this build. A run with a launch record never had such files
+    # (H.1): what the run directory holds under their names is the job's.
+    if record is None:
+        _migrate_legacy_control_creds(run_id, rdir)
     ccdir = control_creds_dir(run_id)
     token_file = ccdir / ".api-token"
     if token_file.exists():
@@ -4750,6 +4790,18 @@ def _resume_container(args, launches) -> str:
 
     cmd = [DOCKER, "run", "-d", "--name", name, "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    launch = None
+    if record is not None:
+        # H.2: what this resume runs, written once the container is up. A
+        # record that could not be read back is refused before `docker run`.
+        launch = _launch_record(
+            run_id, workspace=ws, workspaces=ws_named,
+            image={**resolved_image, "imageId": None}, network=network,
+            mount_sources=record["mountSources"])
+        try:
+            check_launch_record(cdir, run_id, launch)
+        except LaunchRecordError as exc:
+            die(2, f"the launch record cannot be written: {exc}")
     # read before the engine starts and writes: where this launch's part of
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
@@ -4781,6 +4833,10 @@ def _resume_container(args, launches) -> str:
         meta["workspace"] = ws
     elif ws_named:
         meta["workspaces"] = ws_named
+    if launch is not None:
+        launch["image"]["imageId"] = meta.get("imageId")
+        _write_observed_launch_record(cdir, run_id, launch,
+                                      "the launch record was not updated")
     # not part of what the command prints
     write_in_run_dir(rdir, "host.json",
                      json.dumps({**meta, "recordOffset": record_offset}, indent=2))

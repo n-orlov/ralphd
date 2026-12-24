@@ -864,7 +864,9 @@
     "tests/component/spend/test_usage_accounting.py": 0.11,
     "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
     "tests/component/engine/test_principal_answer.py": 3.0,
-    "tests/component/cli/test_launch_record_seed.py": 0.2
+    "tests/component/cli/test_launch_record_seed.py": 0.2,
+    "tests/component/cli/test_cli_resume_launch_record.py": 1.0,
+    "tests/component/cli/test_cli_launch_lock.py": 4.8
    },
    "module_peaks": {},
    "node_seconds": {
@@ -3089,8 +3091,9 @@
     {
      "id": "component-33",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.1,
      "modules": [
+      "tests/component/cli/test_cli_resume_launch_record.py",
       "tests/component/cli/test_cli_status_gate_rejection_ending.py",
       "tests/component/docs/test_node_health.py",
       "tests/component/docs/test_workspace_reclaim.py",
@@ -3270,8 +3273,9 @@
     {
      "id": "component-34",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.9,
      "modules": [
+      "tests/component/cli/test_cli_launch_lock.py",
       "tests/component/distributed/test_l2_stack.py",
       "tests/component/docs/conformance/test_command_surface.py",
       "tests/component/docs/test_mutation_compare.py",

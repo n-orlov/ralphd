@@ -275,6 +275,10 @@ ralphctl resume <run> --iterations +500
   dropping it silently. `ralphctl status` shows it on the `docker:` line. A
   run with no recorded docker setting needs `--allow-docker` once; it is
   recorded from then on.
+- The workspaces, `--network` and the image come from the launch record
+  (`~/.ralphd/configs/<run>/launch.json`), not from `host.json`; a run from
+  before the record is resumed from `host.json`. A second `resume` waits up to
+  ten minutes for the first (`launch.lock`), then exits 5.
 - `--network` and the image default to what the run recorded. **Do not pin
   `--image` without a reason** — the default already reproduces the recorded
   image and keeps its provenance, which pinning discards.

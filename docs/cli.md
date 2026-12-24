@@ -288,7 +288,7 @@ ralphctl start --prd <file|-> [options]
 | `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
 | `--port <n>` | auto | host port for the API. When ralphctl picks the port and docker reports it already allocated (another container took it between the probe and the publish), `start`/`resume` retry on a fresh port, up to five tries; an explicit `--port` is never replaced. |
 | `--api-bind <addr>` | 127.0.0.1 | host interface to publish on |
-| `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json`; `resume` reuses it. Falls back to the registry's `network` (`ralphctl config`) if set. |
+| `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json` and the [launch record](#the-launch-record); `resume` reuses the latter's. Falls back to the registry's `network` (`ralphctl config`) if set. |
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
 | `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
@@ -3940,10 +3940,10 @@ continues the job instead of re-planning; `resume` just has to reproduce
 - `<run-dir>` and `<config-dir>` (creds/skills/pi config already staged
   there from the original `start` survive as-is — nothing to re-derive).
 - The workspace(s), if the original `start` used `--workspace` (the host
-  path(s) are recorded in `host.json` at `start` time — as `workspace` for a
-  single unnamed mount, `workspaces` (name→path) for the multi-repo case —
-  and reused verbatim; the positional resume command never needs
-  `--workspace` itself).
+  path(s) are recorded in the run's [launch record](#the-launch-record) — as
+  `workspace` for a single unnamed mount, `workspaces` (name→path) for the
+  multi-repo case — and reused verbatim; the positional resume command never
+  needs `--workspace` itself).
 - The recorded `.api-token`, if any (`-e RALPHD_API_TOKEN=...`), so the
   same client-side token keeps working against the new container. Read from
   `<control-creds-dir>` (task 003, requirement A, #201 -- host-only, never
@@ -4103,11 +4103,30 @@ socket for its next resume.
 run's [recorded setting](#docker-reap); without the flag the recorded one is
 kept.
 
+<a id="the-launch-record"></a>**The launch record.** `start` writes what it puts
+on the host (workspaces, image, network) to
+`<registry>/configs/<run>/launch.json`, which the job cannot write. With an
+intact record `resume` takes those three from it, or `--image` and
+`--network`, never from the run directory's `host.json`, and it moves no legacy
+token file. Once the new container is up it writes what it ran there; a failed
+`docker run` leaves the record as it was, and a record it could not read back
+(larger than 64 KiB) exits `2` before `docker run`. A run without an intact
+record is resumed from `host.json`.
+
+**One launch at a time.** `start` and `resume` hold the run's `launch.lock`, in
+the same directory, until `launch.json` and `host.json` are written; the file
+goes when they release it. A second
+`resume` waits for it and then makes its checks again: it exits `5` when it
+finds the first one's container running, and `2` when the `start` it waited for
+failed. A lock still held after ten minutes exits `5`, with a message to try
+again when that launch ends.
+
 `--image`, `--port`, `--api-bind`, `--network` (defaults
-to the network recorded at start time), `--no-detach` mirror
+to the launch record's network), `--no-detach` mirror
 `start`'s flags of the same name. `--image` on `resume` pins as always; with no
 flag, `resume` **reproduces the image this run started on** — the reference and
-content id recorded in the run's `host.json` (`imageId`), reused without hashing
+content id in the run's launch record (`imageId`; `host.json`'s for a run
+without an intact record), reused without hashing
 or building anything, even after the sources or the Dockerfile changed. Only
 when that image is gone from the daemon does it fall back to replaying the
 `base_image:`/`dockerfile:` recipe recorded in `job.yaml`, and to `ralphd:dev`
@@ -4122,8 +4141,8 @@ has to be, since `resume` has no such flags of its own to pass those values
 again with.
 
 **A run with callbacks.** While `resume` replaces the container of a run that
-has a registration, it holds that run's **launch lock**, a `flock` in the
-callbacks directory: from before it checks whether the container is running,
+has a registration, it also holds that run's callbacks **launch lock**, a
+`flock` in the callbacks directory, taken after `launch.lock`: from before it checks whether the container is running,
 across the port retries of `docker run`, until the new container's id is stored,
 and never while it follows the run (`--no-detach`). A second `resume` waits for
 the lock and checks after it has it. While the lock is held, the [callback

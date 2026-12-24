@@ -1,0 +1,238 @@
+"""One launch of a run at a time (H.2): `start` and `resume` hold `launch.lock` in the run's
+config directory, taken before the callbacks' launch lock.
+
+The docker script and `ralphctl` are those of test_cli_start_on_event.py. A `ralphctl` that has
+to wait is a process of its own, and the kernel says what it waits for.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+from pathlib import Path
+
+import pytest
+
+from ralphd.cli import main as cli_main
+from ralphd.engine import state
+from tests.component.cli.test_cli_start_on_event import Desk, desk  # noqa: F401
+from tests.component.cli.test_cli_start_on_event import lock_is_held as file_is_locked
+from tests.event_wait import wait_bound, wait_for_event
+
+
+def lock_file(desk: Desk) -> Path:
+    return desk.cdir() / "launch.lock"
+
+
+def lock_is_held(path: Path) -> bool:
+    """Held, by the file that is at `path` now: a released launch lock leaves none."""
+    return path.exists() and file_is_locked(path)
+
+
+def blocked_on(pid: int, path: Path | None = None) -> bool:
+    """Whether the kernel lists the process as waiting for a `flock`, on `path` if given."""
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        if fields[1] != "->" or fields[2] != "FLOCK" or fields[5] != str(pid):
+            continue
+        if path is None or (path.exists()
+                            and fields[6].rsplit(":", 1)[1] == str(path.stat().st_ino)):
+            return True
+    return False
+
+
+def wait_until_blocked(child, path: Path | None = None) -> None:
+    wait_for_event(lambda: True if blocked_on(child.pid, path) else None,
+                   what=f"a wait for the lock {path or ''}")
+
+
+def output_of(child) -> tuple[int, str]:
+    _out, err = child.communicate(timeout=wait_bound())
+    return child.returncode, err
+
+
+def start_argv(desk: Desk, registered: bool) -> list[str]:
+    options = ["--on-event", desk.noting()] if registered else []
+    return ["start", "--prd", str(desk.prd), "--llm", "none", "--run-id", "my-run", *options]
+
+
+def holder_at_docker_run(desk: Desk, holder: str, registered: bool, mark: str):
+    """A `start` or `resume` that docker holds at `docker run`; released, its container is
+    `mark`ed `running` or `exited`."""
+    if holder == "resume":
+        assert desk.cli(*start_argv(desk, registered)).returncode == 0
+        desk.mark("exited")
+    held = desk.hold("on-run")
+    desk.hook("on-run", (desk.dir / "on-run").read_text() + f"touch '{desk.dir / mark}'")
+    first = desk.spawn(*(start_argv(desk, registered) if holder == "start"
+                         else ["resume", "my-run"]))
+    desk.marked(held)
+    return first
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+@pytest.mark.parametrize("holder", ["start", "resume"])
+def test_a_second_resume_waits_and_checks_the_running_container(desk, holder, registered):
+    with desk.store.try_lock_process():  # the children start no process
+        first = holder_at_docker_run(desk, holder, registered, "running")
+        second = desk.spawn("resume", "my-run")
+        wait_until_blocked(second, lock_file(desk))
+        desk.release()
+        first_code, first_err = output_of(first)
+        code, err = output_of(second)
+
+    assert first_code == 0, first_err
+    assert code == 5 and "still running" in err, err
+    assert len(desk.calls("run")) == (1 if holder == "start" else 2), "the holder's only"
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+@pytest.mark.parametrize("holder", ["start", "resume"])
+def test_a_container_that_exits_at_once_does_not_let_a_second_resume_in(desk, holder,
+                                                                        registered):
+    """No running container refuses the second one here: only the lock keeps it out, until the
+    first has written its records. It then finds the exited container and resumes."""
+    with desk.store.try_lock_process():
+        first = holder_at_docker_run(desk, holder, registered, "exited")
+        second = desk.spawn("resume", "my-run")
+        wait_until_blocked(second, lock_file(desk))
+        desk.release()
+        first_code, first_err = output_of(first)
+        code, err = output_of(second)
+
+    assert first_code == 0, first_err
+    assert code == 0, err
+    runs = len(desk.calls("run"))
+    assert runs == (2 if holder == "start" else 3)
+    calls = desk.calls()
+    last_run = len(calls) - 1 - calls[::-1].index(desk.calls("run")[-1])
+    assert any(c.startswith("rm ") for c in calls[:last_run]), "the exited one was removed"
+
+
+def test_a_resume_that_waited_for_a_start_that_failed_exits_2(desk):
+    held = desk.hold("on-run")
+    desk.hook("on-run", (desk.dir / "on-run").read_text() + "echo no-room >&2; exit 125")
+    first = desk.spawn(*start_argv(desk, False))
+    desk.marked(held)
+    second = desk.spawn("resume", "my-run")
+    wait_until_blocked(second, lock_file(desk))
+    desk.release()
+    first_code, first_err = output_of(first)
+    code, err = output_of(second)
+
+    assert first_code == 1 and "no-room" in first_err, first_err
+    assert code == 2 and "no intact launch record" in err, err
+    assert len(desk.calls("run")) == 1
+    assert not desk.rdir().exists() and not desk.cdir().exists()
+
+
+@pytest.mark.parametrize("holder", ["start", "resume"])
+def test_the_launch_lock_is_taken_before_the_callbacks_one(desk, holder):
+    if holder == "resume":
+        assert desk.cli(*start_argv(desk, True)).returncode == 0
+        desk.mark("exited")
+    before = len(desk.calls())
+    with desk.store.try_lock_process(), desk.store.launch_lock(desk.run()):
+        child = desk.spawn(*(start_argv(desk, True) if holder == "start"
+                             else ["resume", "my-run"]))
+        wait_until_blocked(child)
+        assert lock_is_held(lock_file(desk))
+        assert not [c for c in desk.calls()[before:] if c.startswith(("inspect", "run "))]
+    code, err = output_of(child)
+
+    assert code == 0, err
+
+
+@contextlib.contextmanager
+def held_by_another(path: Path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def test_a_refused_resume_leaves_no_lock_file(desk):
+    assert desk.cli(*start_argv(desk, False)).returncode == 0
+    assert not lock_file(desk).exists()
+    desk.mark("running")
+
+    result = desk.cli("resume", "my-run")
+
+    assert result.returncode == 5, result.stderr
+    assert not lock_file(desk).exists()
+
+
+def test_a_resume_gives_up_on_a_lock_held_past_the_limit(desk, monkeypatch):
+    assert desk.cli(*start_argv(desk, True)).returncode == 0
+    desk.mark("exited")
+    before = desk.calls()
+    job = (desk.cdir() / "job.yaml").read_bytes()
+    launches = desk.launches()
+    monkeypatch.setattr(state, "LAUNCH_LOCK_LIMIT_S", 0.05)
+
+    with held_by_another(lock_file(desk)):
+        result = desk.cli("resume", "my-run", "--iterations", "+3")
+
+    assert result.returncode == 5, result.stderr
+    assert "another launch of run my-run holds its launch lock" in result.stderr
+    assert "try again when that ends" in result.stderr
+    assert desk.calls() == before, "nothing was asked before the lock"
+    assert (desk.cdir() / "job.yaml").read_bytes() == job
+    assert desk.launches() == launches
+
+
+def test_a_start_gives_up_on_a_lock_held_past_the_limit(desk, monkeypatch):
+    """A config directory left by a deleted run of the id, whose lock another process holds."""
+    desk.cdir().mkdir(parents=True)
+    monkeypatch.setattr(state, "LAUNCH_LOCK_LIMIT_S", 0.05)
+
+    with held_by_another(lock_file(desk)):
+        result = desk.cli(*start_argv(desk, False))
+
+    assert result.returncode == 5, result.stderr
+    assert "holds its launch lock" in result.stderr
+    assert not desk.calls("run")
+    assert not (desk.cdir() / "launch.json").exists()
+
+
+@pytest.mark.parametrize("holder", ["start", "resume"])
+def test_the_lock_is_free_while_the_run_is_followed(desk, monkeypatch, holder):
+    if holder == "resume":
+        assert desk.cli(*start_argv(desk, False)).returncode == 0
+        desk.mark("exited")
+    held: list[bool] = []
+    monkeypatch.setattr(cli_main, "_follow_to_the_end",
+                        lambda args, run_id: held.append(lock_is_held(lock_file(desk))))
+    monkeypatch.setattr(cli_main, "_no_detach_exit_code", lambda *a: 0)
+
+    argv = start_argv(desk, False) if holder == "start" else ["resume", "my-run"]
+    result = desk.cli(*argv, "--no-detach")
+
+    assert result.returncode == 0, result.stderr
+    assert held == [False]
+
+
+@pytest.mark.parametrize("holder", ["start", "resume"])
+def test_the_lock_is_held_until_host_json_is_written(desk, monkeypatch, holder):
+    if holder == "resume":
+        assert desk.cli(*start_argv(desk, False)).returncode == 0
+        desk.mark("exited")
+    held: list[bool] = []
+    write = cli_main.write_in_run_dir
+
+    def noting(rdir, name, *args, **kwargs):
+        if name == "host.json":
+            held.append(lock_is_held(lock_file(desk)))
+        return write(rdir, name, *args, **kwargs)
+
+    monkeypatch.setattr(cli_main, "write_in_run_dir", noting)
+    argv = start_argv(desk, False) if holder == "start" else ["resume", "my-run"]
+
+    result = desk.cli(*argv)
+
+    assert result.returncode == 0, result.stderr
+    assert held == [True]
+    assert not lock_is_held(lock_file(desk))

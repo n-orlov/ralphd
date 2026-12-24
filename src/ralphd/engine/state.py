@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import threading
 import time
@@ -2344,15 +2345,114 @@ def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None
     return _parse_launch_record(cdir, run_id, data)
 
 
-def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
-    """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
-    that `read_launch_record` would not accept raises `LaunchRecordError` and
-    leaves what is there."""
+def check_launch_record(cdir: Path, run_id: str, record: dict) -> str:
+    """The text `write_launch_record` would write. A record that
+    `read_launch_record` would not accept raises `LaunchRecordError`."""
     text = json.dumps(record, indent=2) + "\n"
     _, problem = _parse_launch_record(cdir, run_id, text.encode("utf-8"))
     if problem:
         raise LaunchRecordError(problem)
-    atomic_write(Path(cdir) / LAUNCH_FILE, text)
+    return text
+
+
+def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
+    """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
+    that `read_launch_record` would not accept raises `LaunchRecordError` and
+    leaves what is there."""
+    atomic_write(Path(cdir) / LAUNCH_FILE,
+                 check_launch_record(cdir, run_id, record))
+
+
+# One launch of a run at a time (H.2): `start` and `resume` hold an exclusive
+# `flock` on this file of the run's config dir while they launch.
+LAUNCH_LOCK_FILE = "launch.lock"
+LAUNCH_LOCK_LIMIT_S = 600.0  # the longest a launch waits for it
+
+
+class LaunchLockHeld(RuntimeError):
+    """Another launch still held the run's launch lock at the limit."""
+
+
+class LaunchLock:
+    """A run's launch lock as `take_launch_lock` took it. Leaving the `with`
+    block, `release` or the end of the process gives it up. A release removes
+    the file, so that a refused launch leaves nothing behind."""
+
+    def __init__(self, fd: int | None, path: Path | None = None) -> None:
+        self._fd = fd
+        self._path = path
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            # while still locked, and only our own file: a waiter for this one
+            # finds it gone and asks the path again
+            if _names_file(self._path, fd):
+                with contextlib.suppress(OSError):
+                    os.unlink(self._path)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> "LaunchLock":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def take_launch_lock(cdir: Path) -> LaunchLock:
+    """Take the launch lock in config dir `cdir`, waiting at most
+    `LAUNCH_LOCK_LIMIT_S` for another holder (`LaunchLockHeld`). Without a
+    config dir there is nothing to lock. A lock file that was removed while
+    this waited, by its holder's release or with its config dir, is not the
+    run's lock any more: the path is asked again.
+    Call it from the main thread: the limit is a `SIGALRM`."""
+    path = Path(cdir) / LAUNCH_LOCK_FILE
+    deadline = time.monotonic() + LAUNCH_LOCK_LIMIT_S
+    while True:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except FileNotFoundError:
+            return LaunchLock(None)
+        try:
+            _flock_within(fd, deadline - time.monotonic())
+            current = _names_file(path, fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if current:
+            return LaunchLock(fd, path)
+        os.close(fd)
+
+
+def _names_file(path: Path, fd: int) -> bool:
+    """Whether `path` still names the file `fd` has open."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+
+
+def _flock_within(fd: int, seconds: float) -> None:
+    """Lock `fd` exclusively, or raise `LaunchLockHeld` after `seconds`."""
+    with contextlib.suppress(BlockingIOError):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    if seconds <= 0:
+        raise LaunchLockHeld
+
+    def expired(signum, frame):
+        raise LaunchLockHeld
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    timer = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+        signal.signal(signal.SIGALRM, previous or signal.SIG_DFL)
 
 
 # A run's config dir also records its label prefix with the id of its newest job
