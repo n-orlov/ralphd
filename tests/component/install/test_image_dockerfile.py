@@ -449,6 +449,8 @@ def test_a_changed_recipe_is_replayed_only_once_the_recorded_image_is_gone(ctl, 
     started = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert ctl.start("df-resume-edit", "--dockerfile", str(recipe)).returncode == 0
     assert ctl.of("run")[0][-1] == started
+    # Its rebuild from the Dockerfile is what a run without a launch record gets, so `start`'s is dropped.
+    (ctl.registry / "configs" / "df-resume-edit" / "launch.json").unlink()
     recipe.write_text(RECIPE + "RUN apt-get install -y maven\n")
     edited = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert edited != started

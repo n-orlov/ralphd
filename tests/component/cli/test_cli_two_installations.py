@@ -367,6 +367,7 @@ def test_an_older_run_with_no_container_is_not_guessed_about(sides, fake, comman
     side = _solo(sides)
     _setting(side, "later")
     seed_run(side.ctl.registry, RUN, state="running" if command == "doctor-fix" else "succeeded")
+    seed_launch_record(side.ctl.registry, RUN)
     before = side.files()
 
     res = _command(side, "rm-force" if command == "rm" else "stop-force" if command == "stop" else command)
