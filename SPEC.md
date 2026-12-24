@@ -462,7 +462,9 @@ docker run -d --name ralphd-<run-id> --init \
   step; a volume is not a path). The run directory, the config directory and its
   mounted `run-secrets` and `record` directories must have no symlink on the way
   to them below the state directory, which may be a symlink itself; a missing one
-  of the two mounted directories is created as before. A refusal exits `2`. The
+  of the two mounted directories is created as before. The same holds for the
+  docker proxy's socket directory when the resume has docker access. A refusal
+  exits `2`. The
   first changes nothing. The second leaves what was done by then, as a failed
   `docker run` does: it starts no container, writes no record and adds no
   callbacks' launch. `start` records each path resolved, so a workspace or source
@@ -10510,7 +10512,8 @@ These names are reserved (§6.6). The socket directory gets the ownership handli
 of the run directory: a launcher running as root gives it to the agent's uid.
 `start` makes it just before `docker run`, in place of one that was left under
 its id; with docker access or without, it ends with exit `1` and no container if
-it cannot remove that one. A `start` that fails from there on removes the
+it cannot remove that one. A `resume` that mounts it does the same after the old
+container is removed. A `start` that fails from there on removes the
 directory with the run's (§3.2), and one that fails earlier has made none. `rm`
 and the hub's delete remove it after the teardown and before the run's
 directories. A teardown that fails leaves it with them, and so does a socket
@@ -10530,8 +10533,19 @@ fails refuses too. An image that is not on the daemon is pulled before it is
 checked; a failed pull ends `start` with exit `1`. `start` decides all of this
 before it makes anything of the run, after it has refused, with exit `2`, a
 `<sock>` that is missing or is not a socket. Without `--allow-docker` nothing is checked.
-`resume` mounts the socket at `/var/run/docker.sock` and passes neither
-`RALPHD_HOST_DOCKER_*` variable, so a resumed job has no proxy.
+**`resume` passes the same contract.** With docker access on (the record, or a
+flag), it checks the socket and then the image, last in its first step, before
+it writes a budget change, removes the old container or touches the callbacks'
+launch. The image is the one this resume runs: the recorded one, `--image`, the
+default image, or a cached `base_image` derivative, pulled first if it is not on
+the daemon. A `base_image` derivative that is not built yet counts as one with
+the label, since the generated Dockerfile carries it, and nothing is pulled for
+it. The refusals are `start`'s, exit `2` with nothing changed, under the run's
+recorded prefix and `docker_reap`. A run without a `docker_reap` record resumes
+as `caller` unless `--docker-reap` is given, and reserved names in the recorded
+settings are dropped. An old container that cannot be removed ends the resume
+with exit `1`: nothing is started, and the docker access record and the launch
+record stay as they were.
 
 **Every launcher gives each new run's engine a control token of its own**
 (`RALPHD_CONTROL_TOKEN`), with docker access or without; `ralphctl start` does.

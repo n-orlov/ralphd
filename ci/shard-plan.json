@@ -229,6 +229,8 @@
    "module_seconds": {
     "tests/component/cli/test_callbacks_caller.py": 44.76,
     "tests/component/cli/test_callbacks_launches.py": 18.86,
+    "tests/component/cli/test_cli_resume_order.py": 4.7,
+    "tests/component/cli/test_cli_resume_docker_contract.py": 3.0,
     "tests/component/cli/test_callbacks_payload.py": 0.68,
     "tests/component/cli/test_callbacks_process.py": 71.8,
     "tests/component/cli/test_callbacks_promise.py": 39.31,
@@ -2457,7 +2459,7 @@
     {
      "id": "component-12",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 238.2,
      "modules": [
       "tests/component/cli/test_cli_provider_wire.py",
       "tests/component/docs/test_host_like_dev_layout_mechanics.py",
@@ -2472,7 +2474,8 @@
       "tests/component/judges/test_non_findings_park_contracts.py",
       "tests/component/judges/test_petition_hold_bound.py",
       "tests/component/judges/test_review_early_verdict_tool.py",
-      "tests/component/spend/test_spend_provider_interrupt.py"
+      "tests/component/spend/test_spend_provider_interrupt.py",
+      "tests/component/cli/test_cli_resume_docker_contract.py"
      ],
      "nodes": [
       "tests/component/engine/test_contract_ladder_writer_limit.py::test_a_later_matching_reply_at_the_writer_limit_repairs_a_channel_whose_first_readback_differed[final]",
@@ -3471,7 +3474,7 @@
     {
      "id": "component-39",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.8,
      "modules": [
       "tests/component/cli/test_cli_docker.py",
       "tests/component/cli/test_cli_model_per_tier.py",
@@ -3485,7 +3488,8 @@
       "tests/component/install/test_image_recorded.py",
       "tests/component/judges/test_criteria_amendment_authority.py",
       "tests/component/judges/test_review_truncation_retry.py",
-      "tests/component/spend/test_spend_warning.py"
+      "tests/component/spend/test_spend_warning.py",
+      "tests/component/cli/test_cli_resume_order.py"
      ],
      "nodes": [
       "tests/component/docs/test_jenkinsfile_gate_guard.py::test_a_build_wide_or_constant_lock_in_a_shard_closure_fails[lock-by-label-lock(resource: 'ralphd-l2-' + env.NODE_NAME) {\\n                  run()-lock(label: 'l2', quantity: 1) {\\n                  run()]",

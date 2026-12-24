@@ -131,8 +131,38 @@ and records it for every run, with docker access or without. `resume` keeps the
 recorded value unless it is given `--docker-reap`, never reads the registry's
 file for it, and resumes a run from before the record as `caller`. Another value
 exits `2` before anything is created. A `docker-reap.json` that cannot be used
-refuses a bare `resume` with exit `2`; `--docker-reap` settles it. The recorded
-value does not yet change which containers are removed.
+refuses a bare `resume` with exit `2`; `--docker-reap` settles it. With docker
+access, the labelling proxy of the job image marks each container the job
+creates `<prefix>.reap=yes` or `no` by this value, and no reap removes one marked
+`no`.
+
+<a id="changes-by-default"></a>By default a run reaps what it reaped before: for
+a user who sets nothing, no command and no end of a run removes a container that
+it left alone. What does change for that user:
+
+- containers show up to three more labels, and events of the docker proxy appear
+  in a run with docker access;
+- a container whose image the proxy could not inspect, and whose creator did not
+  send the labels itself, is kept even if the image carries them;
+- a `<prefix>.run` with another run's id is replaced by this run's. A
+  `ralphctl` running inside a job therefore needs its own label prefix to manage
+  runs of its own;
+- your own script that removes by the run label, or by both labels, now finds
+  more containers;
+- a container that an agent, or its image, labelled with the role `job` has an
+  empty role instead;
+- a container that already carried a label named `<prefix>.reap` with the value
+  `no` is no longer reaped;
+- `rm` and `doctor` name containers that are kept, and an image without the
+  proxy gives a warning;
+- new refusals. The proxy answers `400` to requests that no docker client sends
+  (a create body that is not a JSON object, `Labels` of another type, a field
+  given twice, a request target that is not a path, a create route spelled with
+  percent-encoding, contradictory framing headers), `413` to a create body over
+  16 MiB, and, under `all` and `all-but-kept` only, `403` to a create route that
+  it cannot label. `start` and `resume` with docker access exit `2` for an image
+  without the proxy where its labels are needed, and the engine exits `6` when
+  the proxy does not come up.
 
 **One state directory is one installation.** Two installations on one host need
 different state directories **and** different prefixes, for example a
@@ -561,16 +591,19 @@ containers; grant it only to PRDs you trust as much as your own shell. ralphctl
 prints this warning to stderr at launch.
 
 A job image with the label `ralphd.docker-proxy=1` (those `ralphctl` builds)
-gets the socket behind a proxy that labels what the job creates: `start` mounts
+gets the socket behind a proxy that labels what the job creates: `start`, and
+`resume` with docker access, mount
 it at `/run/ralphd-docker/host.sock`, with the run's socket directory
 `<registry>/sockets/<run>/` beside it, and `rm` and the hub's delete remove that
-directory. A `start` that finds one left under its id replaces it, and ends with
-exit `1` if it cannot. An image without the label gets the socket at `/var/run/docker.sock`
+directory. A `start` that finds one left under its id replaces it, and so does a
+`resume` that needs one; either ends with exit `1` if it cannot. An image without the label gets the socket at `/var/run/docker.sock`
 and a warning that labels are not enforced; it is pulled first if it is not on
 the daemon. Such an image is refused with exit `2` under a label prefix other
 than `ralphd`, under a `docker_reap` other than `caller`, and while a container
 of the same run id that is labelled `<prefix>.reap=no` exists, for example one
-that `rm` of an earlier run left. `SPEC.md` §13.2 lists everything that is
+that `rm` of an earlier run left. `resume` makes these checks last, after the
+socket's, and before it changes anything; a `base_image` derivative that it has
+yet to build counts as an image with the proxy and is not pulled. `SPEC.md` §13.2 lists everything that is
 passed. The variables in that list are reserved: `--env`, `--llm-env` and
 `--forward-env` do not pass them on.
 
@@ -4127,6 +4160,19 @@ and reports such a refusal as a [refused run](#refused-and-busy), with its reaso
 lives in the config dir, never in the run dir's `host.json`: the run dir is
 writable from inside the container, so the agent cannot grant itself the
 socket for its next resume.
+
+With docker access on, `resume` passes the job container what `start` passes
+(`SPEC.md` §13.2 lists it), and refuses with exit `2`, before it changes
+anything, an image without the label `ralphd.docker-proxy=1` under a label
+prefix other than `ralphd`, under a `docker_reap` other than `caller`, or while a
+container of the run labelled `<prefix>.reap=no` exists. Elsewhere such an image
+gets the socket as it is, with a warning that labels are not enforced. Pass
+`--image` with an image built by this version, or `--no-allow-docker`. The image
+checked is the one the resume runs; a `base_image` derivative that is not built
+yet counts as one with the proxy and is not pulled.
+
+If the old container cannot be removed, `resume` exits `1` and starts nothing;
+the docker access record and the launch record stay as they were.
 
 **`docker_reap`.** `resume --docker-reap caller|all|all-but-kept` changes the
 run's [recorded setting](#docker-reap); without the flag the recorded one is

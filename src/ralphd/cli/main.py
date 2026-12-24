@@ -1979,34 +1979,50 @@ def _image_runs_proxy(ref: str) -> bool:
     return isinstance(labels, dict) and labels.get(DOCKER_PROXY_LABEL) == "1"
 
 
-def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str) -> bool:
+def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str,
+                       resuming: argparse.Namespace | None = None) -> bool:
     """PRD A.4, for a launch with docker access, before it changes anything:
     True for an image that runs the labelling proxy. One that does not gets the
     host's socket as it is, with one warning line, and is refused with exit 2
     where that would break a promise: under another prefix than the default,
     under another `docker_reap` than `caller`, and while a container of this
     prefix and run id carries `<prefix>.reap=no`, which the older engine in
-    such an image could remove."""
+    such an image could remove. `resuming` is `resume`'s arguments: a refusal
+    there names its own ways on."""
     if _image_runs_proxy(ref):
         return True
     missing = f"the image {ref} lacks the label {DOCKER_PROXY_LABEL}=1"
+    if resuming is None:
+        who, unchanged = "--allow-docker", "nothing was started"
+        image_option, another = "", "another --run-id"
+    else:
+        who, unchanged = "ralphctl resume", "nothing was changed"
+        image_option, another = " (--image REF)", "pass --no-allow-docker"
+
+    def refuse(why: str) -> NoReturn:
+        if resuming is not None and not resuming.image:
+            resuming.resume_options = "--image REF"
+        die(2, f"{who}: {missing}{why}")
+
     if prefix != siblings_mod.DEFAULT_LABEL_PREFIX or docker_reap != DEFAULT_DOCKER_REAP:
         setting = (f"the label prefix {prefix!r}" if prefix != siblings_mod.DEFAULT_LABEL_PREFIX
                    else f"docker_reap {docker_reap!r}")
-        die(2, f"--allow-docker: {missing}, so nothing would label what the job creates: "
-               f"it is refused under {setting}. Use a job image built by this version")
+        otherwise = (f" -- {unchanged}. Use a job image built by this version{image_option}, "
+                     f"or {another}" if resuming is not None
+                     else ". Use a job image built by this version")
+        refuse(f", so nothing would label what the job creates: it is refused under "
+               f"{setting}{otherwise}")
     found, error = siblings_mod.list_candidates(
         run_id, lambda argv: sh([DOCKER, *argv]), prefix)
     if error:
-        die(2, f"--allow-docker: {missing}, and the containers of run {run_id} cannot be "
-               f"listed ({error}), so none of them may be labelled {prefix}.reap=no -- "
-               "nothing was started; fix docker access and retry")
+        refuse(f", and the containers of run {run_id} cannot be listed ({error}), so none of "
+               f"them may be labelled {prefix}.reap=no -- {unchanged}; fix docker access and "
+               "retry")
     kept = [f"{c.name} ({c.id[:12]})" for c in found if c.kept]
     if kept:
-        die(2, f"--allow-docker: {missing}, and the engine in it could remove the containers "
-               f"of run {run_id} labelled {prefix}.reap=no: {', '.join(kept)} -- nothing was "
-               "started. Use a job image built by this version, another --run-id, or remove "
-               "them by hand")
+        refuse(f", and the engine in it could remove the containers of run {run_id} labelled "
+               f"{prefix}.reap=no: {', '.join(kept)} -- {unchanged}. Use a job image built by "
+               f"this version{image_option}, {another}, or remove them by hand")
     print(f"ralphctl: warning: {missing}: labels are not enforced for this run, and the job "
           "gets the host docker socket as it is", file=sys.stderr)
     return False
@@ -3772,15 +3788,17 @@ def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
             else source for source in sources}
 
 
-def _path_problem(run_id: str, sources: list[tuple[str, str]]) -> str | None:
+def _path_problem(run_id: str, sources: list[tuple[str, str]],
+                  also_mounted: list[Path] | None = None) -> str | None:
     """H.4: why a host path that a relaunch mounts may not be mounted: a symlink
     below the state directory (which may be one itself) on the way to the run
     directory, the config directory or its mounted subdirectories, or a source
     of `sources`, (path, recorded resolved path) pairs, that is missing or
-    resolves elsewhere. A missing directory is none: `resume` creates it."""
+    resolves elsewhere. A missing directory is none: `resume` creates it.
+    `also_mounted`: further directories of ralphd's own that are mounted."""
     state = registry()
     for mounted in (run_root(run_id), run_secrets_dir(run_id),
-                    task_record_dir(run_id)):
+                    task_record_dir(run_id), *(also_mounted or ())):
         for path in (mounted, *mounted.parents):
             if path == state:
                 break
@@ -3820,13 +3838,14 @@ def _warn_of_reachable_records(run_id: str, workspaces: list[str],
 
 
 def _replace_proxy_socket_dir(run_id: str, proxied: bool) -> None:
-    """A.3: the socket directory of a `start`, just before its container. One
-    that is there was left under the id by an earlier run and is not this run's,
-    so a `start` that cannot remove it ends, whether it needs one or not."""
+    """A.3: the socket directory of a launch, before its container. One that is
+    there was left under the id by an earlier launch or run, so a `start` that
+    cannot remove it ends, whether it needs one or not, and so does a `resume`
+    that needs one."""
     left = remove_proxy_socket_dir(run_id)
     if left:
-        die(1, f"{left}. It is an earlier run's: remove it by hand and start "
-               "again; the run is not started")
+        die(1, f"{left}. An earlier launch left it: remove it by hand and try "
+               "again; no container was started")
     if not proxied:
         return
     path = proxy_socket_dir(run_id)
@@ -4272,6 +4291,27 @@ def _resume_job_image(job: dict) -> dict:
         return {"image": DEFAULT_IMAGE, "imageSource": IMAGE_SOURCE_DEFAULT,
                 "imageHash": None, "imageBase": None, "imageDockerfile": None}
     return resolve_job_image(None, base=base)
+
+
+def _resume_image_to_check(found: dict | None, job: dict) -> str | None:
+    """PRD A.4: the image of a `resume` to check for the proxy's label, `found`
+    being `_resume_image`'s answer. None for a `base_image` derivative that is
+    not built yet: it counts as one that runs the proxy, as the generated
+    Dockerfile carries the label, and nothing is pulled for it. Asks only."""
+    if found is not None:
+        return found["image"]
+    base = job.get("base_image") or None
+    if not base:
+        return DEFAULT_IMAGE
+    supply = image.find_inputs(None)
+    if not supply.buildable:
+        return None  # `_resume_job_image` says that it cannot be built
+    with _image_inputs_tree(supply) as src:
+        try:
+            tag = image.derive(src, base).tag
+        except image.ImageInputError as e:
+            die(2, f"cannot derive a job image from base {base}: {e} -- nothing was changed")
+    return tag if image_exists(tag) else None
 
 
 def _resume_image(pinned: str | None, prev_meta: dict) -> dict | None:
@@ -4988,6 +5028,7 @@ class ResumePlan:
     allow_docker: bool
     docker_src: str
     docker_reap: str
+    proxied: bool                  # the image runs the labelling proxy (A.4)
 
 
 def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
@@ -5080,22 +5121,28 @@ def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
     checked += [(source, mount_sources[source])
                 for source in map(mount_host_source, wiring["mounts"])
                 if source and mount_source_is_path(source)]
-    problem = _path_problem(run_id, checked)
+    wanted = (args.allow_docker if args.allow_docker is not None
+              else (read_docker_access(cdir) or {}).get("allow_docker"))
+    problem = _path_problem(run_id, checked,
+                            [proxy_socket_dir(run_id)] if wanted else [])
     if problem:
         die(2, f"ralphctl resume: {problem} -- nothing was changed")
-    # Issue #297: resolve the run's docker access and, when it is on,
-    # validate the socket BEFORE anything below mutates the run (the
-    # container rm, the job.yaml top-up) -- a refused resume changes nothing.
+    docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
+    # A.4, last in step 1: with docker access (issue #297: the recorded one
+    # unless a flag says otherwise), the socket, then the image
     allow_docker, docker_src = _resolve_resume_docker_access(args, cdir)
+    proxied = False
     if allow_docker:
         _validated_docker_sock(docker_src, cdir)
-    docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
+        ref = _resume_image_to_check(found_image, job)
+        proxied = ref is None or _check_proxy_image(
+            run_id, ref, prefix, docker_reap, resuming=args)
     return ResumePlan(
         job_container=job_container, record=record, job=job,
         image=found_image, ws=ws, ws_named=ws_named, wiring=wiring,
         mount_sources=mount_sources, checked=checked,
         allow_docker=allow_docker, docker_src=docker_src,
-        docker_reap=docker_reap)
+        docker_reap=docker_reap, proxied=proxied)
 
 
 def _resume_container(args, launches, plan: ResumePlan) -> str:
@@ -5142,7 +5189,11 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     if job_container.id is not None:
         # exited/stopped container occupying the name -- `docker run --name`
         # refuses to reuse a name already in use by any container.
-        sh([DOCKER, "rm", "-f", job_container.id])
+        removal = sh([DOCKER, "rm", "-f", job_container.id])
+        if removal.returncode != 0 and not _is_missing_container_answer(
+                removal.stderr, job_container.id):
+            die(1, f"could not remove the old container {name}: "
+                   f"{removal.stderr.strip()} -- no container was started")
     # `--image` on resume pins as always; with no flag, reproduce the image this
     # run started on (task 036, H4). Only when that image is gone, or, without
     # an intact record, when the choice is `--default-image`, is the
@@ -5256,7 +5307,8 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
                               docker_args, env_args)
     if allow_docker:
         _d, _e = _docker_access_args(rdir, run_id, ws, ws_named,
-                                     source=docker_src, cdir=cdir)
+                                     source=docker_src, cdir=cdir,
+                                     proxy=plan.proxied, docker_reap=docker_reap)
         docker_args += _d
         env_args += _e
         if docker_src == "recorded":
@@ -5283,8 +5335,11 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
         check_launch_record(cdir, run_id, launch)
     except LaunchRecordError as exc:
         die(2, f"the launch record cannot be written: {exc}")
+    if plan.proxied:
+        _replace_proxy_socket_dir(run_id, True)
     # H.2 step 3: the paths once more. What step 2 did stays.
-    problem = _path_problem(run_id, plan.checked)
+    problem = _path_problem(run_id, plan.checked,
+                            [proxy_socket_dir(run_id)] if plan.proxied else [])
     if problem:
         die(2, f"ralphctl resume: {problem} -- no container was started and the "
                "launch record was not written")

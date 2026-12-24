@@ -1,0 +1,308 @@
+"""The order of `resume`, and of the resume that `doctor --fix` runs (PRD v0.44 H.2, A.4).
+
+Step 1 checks, in this order, the running container, the prefix record, the owner of the
+container, the launch record, the image the record names, the mounted paths, and with docker
+access the socket and the image. A refusal there changes nothing. Steps 2 to 4 remove the old
+container, check the paths again, add the callbacks' launch, run the container and then write
+`launch.json` and `host.json`."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import socket
+from pathlib import Path
+
+import pytest
+
+from ralphd.cli import callbacks_register
+from ralphd.cli import main as cli
+from tests.component.cli.test_cli_auto_resume_launch_record import (
+    SPENT,
+    _changing,
+    _dangling,
+    _guard,
+    _launches,
+    _sweep,
+)
+from tests.component.cli.test_cli_resume_launch_record import (  # noqa: F401
+    NAME,
+    RUN,
+    _another_installations_container,
+    _dir,
+    _resume,
+    _started,
+    _state,
+    ctl,
+)
+from tests.component.cli.test_cli_resume_paths import _between_the_checks, _swap
+
+IMAGE = "job:1"
+LABEL = {"ralphd.docker-proxy": "1"}
+COMMANDS = ["resume", "doctor"]
+
+
+@pytest.fixture
+def docker_sock(ctl, monkeypatch):
+    path = ctl.tmp / "docker.sock"
+    with socket.socket(socket.AF_UNIX) as listening:
+        listening.bind(str(path))
+        monkeypatch.setenv("RALPHD_DOCKER_SOCK", str(path))
+        yield path
+
+
+@pytest.fixture
+def run(ctl, docker_sock):
+    """A registered run with docker access, a strict `docker_reap`, a workspace and an image that
+    runs the proxy, whose job container has exited."""
+    ctl.fake.images = {IMAGE}
+    ctl.fake.image_labels[IMAGE] = LABEL
+    workspace = _dir(ctl, "ws")
+    _started(ctl, "--allow-docker", "--docker-reap", "all", "--image", IMAGE,
+             "--workspace", str(workspace), "--on-event", "true")
+    return ctl
+
+
+# -- one fault for each check of step 1, in the order of the checks -------------------
+
+def _running(ctl, monkeypatch) -> None:
+    ctl.fake.named(NAME).state = "running"
+
+
+def _prefix_record(ctl, monkeypatch) -> None:
+    """A record that cannot be read names no container. Beside a running one the record is lost
+    instead: the container is then looked for as `ralphd-<run-id>` (F.2), so both checks can
+    be made."""
+    path = ctl.config_dir(RUN) / "namespace.json"
+    if ctl.fake.named(NAME).state == "running":
+        path.unlink()
+    else:
+        path.write_text("{damaged")
+
+
+def _owner(ctl, monkeypatch) -> None:
+    _another_installations_container(ctl)
+
+
+def _launch_record(ctl, monkeypatch) -> None:
+    (ctl.config_dir(RUN) / "launch.json").write_text("{cut")
+
+
+def _gone_image(ctl, monkeypatch) -> None:
+    with (ctl.config_dir(RUN) / "job.yaml").open("a") as job:
+        job.write('dockerfile: "/ci/Dockerfile"\n')
+    ctl.fake.images = set()
+
+
+def _changed_path(ctl, monkeypatch) -> None:
+    _swap(ctl, ctl.tmp / "ws")
+
+
+def _socket(ctl, monkeypatch) -> None:
+    monkeypatch.setenv("RALPHD_DOCKER_SOCK", str(ctl.tmp / "absent.sock"))
+
+
+def _image(ctl, monkeypatch) -> None:
+    ctl.fake.image_labels.pop(IMAGE)
+
+
+# name: (the fault, the exit status, what the refusal says)
+FAULTS = {
+    "running": (_running, 5, "is still running"),
+    "prefix record": (_prefix_record, 5, f"the label prefix of run {RUN} is not known"),
+    "owner": (_owner, 5, "is not the container of run"),
+    "launch record": (_launch_record, 2, "no intact launch record at"),
+    "gone image": (_gone_image, 2, "is gone from this daemon"),
+    "changed path": (_changed_path, 2, "resolves to"),
+    "socket": (_socket, 2, "docker socket"),
+    "image": (_image, 2, "lacks the label ralphd.docker-proxy=1"),
+}
+# A container that is not the run's is not the run's running container, so these two are never
+# both wrong. Every other pair is.
+PAIRS = [pair for pair in itertools.combinations(FAULTS, 2) if pair != ("running", "owner")]
+
+
+def _expected(faults: tuple[str, ...]) -> tuple[int, list[str]]:
+    """The exit status of a run with `faults` and the refusals it is told: that of the earliest
+    check, except that the prefix record's and the launch record's come together."""
+    order = [name for name in FAULTS if name in faults]
+    said = order[:1]
+    if order[0] == "prefix record" and "launch record" in order:
+        said.append("launch record")
+    return FAULTS[order[0]][1], said
+
+
+def _refusal(run, monkeypatch, command: str, faults: tuple[str, ...]) -> tuple[int, str]:
+    """Put `faults` in and resume by `command`: the exit status and what was said. Nothing of the
+    run changes, and docker is asked to change nothing."""
+    before: list = []
+
+    def break_it() -> None:
+        for name in [n for n in FAULTS if n in faults]:
+            FAULTS[name][0](run, monkeypatch)
+        before.append((_state(run), len(run.fake.calls)))
+
+    if command == "resume":
+        break_it()
+        res = _resume(run, "--iterations", "+3")
+        code, said = res.returncode, res.stderr
+    else:
+        _dangling(run)
+        _guard(run).write_text(json.dumps(SPENT))
+        sweep = cli._auto_resume_dangling
+
+        def listed_then_broken(args, dangling):
+            assert [entry["runId"] for entry in dangling] == [RUN]
+            break_it()
+            return sweep(args, dangling)
+
+        monkeypatch.setattr(cli, "_auto_resume_dangling", listed_then_broken)
+        swept, _ = _sweep(run)
+        assert swept["resumed"] == swept["gaveUp"] == swept["waiting"] == [], swept
+        [entry] = swept["failed"]
+        code, said = entry["exitCode"], entry["error"]
+        assert entry["command"].startswith(f"ralphctl resume {RUN}"), entry
+    [(state, asked)] = before
+    assert _state(run) == state
+    assert not _changing(run.fake.calls[asked:])
+    return code, said
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("fault", FAULTS)
+def test_each_check_of_step_1_refuses_and_changes_nothing(run, monkeypatch, command, fault):
+    files = [run.config_dir(RUN) / name for name in
+             ("job.yaml", "namespace.json", "docker-access.json", "launch.json")]
+    assert all(path.is_file() for path in files), "what a refusal has to leave as it was"
+    assert list((run.tmp / "callbacks").rglob("*.json")), "the run is registered"
+
+    code, said = _refusal(run, monkeypatch, command, (fault,))
+
+    assert (code, FAULTS[fault][2] in said) == (FAULTS[fault][1], True), said
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("faults", PAIRS, ids=[" + ".join(pair) for pair in PAIRS])
+def test_two_faults_get_the_refusal_of_the_earlier_check(run, monkeypatch, command, faults):
+    expected, told = _expected(faults)
+
+    code, said = _refusal(run, monkeypatch, command, faults)
+
+    assert code == expected, said
+    assert [name for name in faults if FAULTS[name][2] in said] == told, said
+    if len(told) == 2:
+        assert said.count("ralphctl: ") <= 1, "one message"
+
+
+def test_the_image_refusal_of_automatic_resume_says_what_to_add(run, monkeypatch):
+    _image(run, monkeypatch)
+    _dangling(run)
+
+    swept, _ = _sweep(run)
+
+    [entry] = swept["failed"]
+    assert entry["command"] == f"ralphctl resume {RUN} --image REF"
+
+
+# -- a relaunch, in order --------------------------------------------------------------
+
+def _recording(ctl, monkeypatch) -> tuple[list[str], list]:
+    """The steps of a relaunch as they happen, and the run's state when step 1 has passed."""
+    steps: list[str] = []
+    passed: list = []
+
+    def noting(owner, name: str, step, *, when=lambda *args: True) -> None:
+        real = getattr(owner, name)
+
+        def call(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            if when(*args):
+                steps.append(step)
+            return answer
+
+        monkeypatch.setattr(owner, name, call)
+
+    check = cli._check_resume
+
+    def step_1(*args, **kwargs):
+        before = _state(ctl)
+        plan = check(*args, **kwargs)
+        assert _state(ctl) == before, "step 1 writes nothing"
+        steps.append("step 1's checks passed")
+        passed.append(plan)
+        return plan
+
+    monkeypatch.setattr(cli, "_check_resume", step_1)
+    noting(cli, "_path_problem", "path check")
+    noting(cli, "_replace_proxy_socket_dir", "socket directory")
+    noting(callbacks_register.Launches, "add", "callbacks' launch")
+    noting(cli, "_write_observed_launch_record", "launch.json")
+    noting(cli, "write_in_run_dir", "host.json", when=lambda rdir, name, *a: name == "host.json")
+    noting(ctl.fake, "_rm", "old container removed")
+    noting(ctl.fake, "_run", "docker run", when=lambda args: "-d" in args)
+    return steps, passed
+
+
+def _relaunch(ctl, command: str) -> tuple[int, str]:
+    """Resume by `command`: the exit status and what was said."""
+    if command == "resume":
+        res = _resume(ctl)
+        return res.returncode, res.stderr
+    _dangling(ctl)
+    swept, _ = _sweep(ctl)
+    if swept["resumed"] == [RUN]:
+        return 0, ""
+    [entry] = swept["failed"]
+    said = entry["error"]
+    assert said.startswith("resume exited "), entry
+    return int(said.removeprefix("resume exited ").partition(":")[0]), said
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_relaunch_goes_through_the_steps_in_order(run, monkeypatch, command):
+    launched = len(_launches(run))
+    steps, _ = _recording(run, monkeypatch)
+
+    code, said = _relaunch(run, command)
+
+    assert code == 0, said
+    assert steps == ["path check", "step 1's checks passed", "old container removed",
+                     "socket directory", "path check", "callbacks' launch", "docker run",
+                     "launch.json", "host.json"]
+    assert len(_launches(run)) == launched + 1
+
+
+def _kept(ctl) -> dict:
+    """The docker access record, the launch record and the callbacks' launch."""
+    paths = [ctl.config_dir(RUN) / "docker-access.json", ctl.config_dir(RUN) / "launch.json",
+             *sorted((ctl.tmp / "callbacks").rglob("*.json"))]
+    return {str(path): Path(path).read_bytes() for path in paths}
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_path_swapped_after_step_1_is_refused_in_step_3(run, monkeypatch, command):
+    kept, host = _kept(run), run.host_json(RUN)
+    steps, _ = _recording(run, monkeypatch)
+    done = _between_the_checks(run, monkeypatch, lambda: _swap(run, run.tmp / "ws"))
+
+    code, said = _relaunch(run, command)
+
+    assert done and code == 2 and str(run.tmp / "ws") in said, said
+    assert steps[-2:] == ["socket directory", "path check"], "nothing was launched"
+    assert _kept(run) == kept and run.host_json(RUN) == host
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_an_old_container_that_cannot_be_removed_starts_nothing(run, monkeypatch, command):
+    kept, host = _kept(run), run.host_json(RUN)
+    steps, _ = _recording(run, monkeypatch)
+    run.fake.rm_error = "device or resource busy"
+    launched = len(_launches(run))
+
+    code, said = _relaunch(run, command)
+
+    assert code == 1 and "could not remove the old container" in said, said
+    assert "device or resource busy" in said
+    assert steps == ["path check", "step 1's checks passed", "old container removed"]
+    assert len(_launches(run)) == launched and run.fake.named(NAME) is not None
+    assert _kept(run) == kept and run.host_json(RUN) == host
