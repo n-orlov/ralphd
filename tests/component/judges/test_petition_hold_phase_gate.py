@@ -16,6 +16,7 @@ from tests.conftest import ScriptedRunner, attach_runner
 from tests.component.judges.test_petition_hold_prompt_adjudication import (
     HELD, OBLIGATION, TITLE, _completing_worker, _judge, _no_task_worker,
     _park_recorder, _run_to_park, _supervisor)
+from tests.event_wait import scaled
 
 
 def _phase(pid: str, gate: str = "closed") -> dict:
@@ -92,7 +93,7 @@ def test_a_confirmed_hold_behind_a_gate_reselects_the_open_phase(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     # One adjudication, then the open phase's chain in order; the review
     # after it is the build gate's own (its tasks are all terminal now), and
@@ -188,7 +189,7 @@ def test_a_gate_held_only_by_a_dead_task_is_not_a_petition_hold(tmp_path):
         "review": [_judge([])], "worker": [_no_task_worker] * 5}))
     snapshot = _park_recorder(sup)
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert snapshot == {}, snapshot
     assert not state.read_events(sup.run.root, types=("input.parked",))

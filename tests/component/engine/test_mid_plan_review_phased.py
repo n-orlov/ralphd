@@ -25,6 +25,7 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import ScriptedRunner, attach_runner, scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _init_workspace, _ok, _worker)
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="mid-plan-review-phased", run_root="run", workspace="workspace",
@@ -100,7 +101,7 @@ def _run(tmp_path, *, phased: bool, **cfg):
     sup = _supervisor(
         tmp_path, {"planning": [_plan(phased)], "worker": [_worker],
                    "verify": [_verify], "review": [review]}, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final, review
 
 
@@ -194,7 +195,7 @@ def test_a_non_vigilant_restart_into_the_worker_state_emits_no_second_event(tmp_
     # this test out on a loaded CI agent.
     attach_runner(again, ScriptedRunner({"worker": [_worker]}))
     again.budget_left = lambda: False
-    asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+    asyncio.run(asyncio.wait_for(again._step_worker(), scaled(60)))
     assert again.runner.calls == {}
     assert len(_events(sup, "mid_plan_review.suppressed_phased")) == 1
 
@@ -224,7 +225,7 @@ def test_a_restart_into_the_worker_state_over_scripted_hats_emits_no_second_even
     scripted = attach_runner(again, ScriptedRunner({"worker": [_worker]}))
     assert isinstance(again.runner, ScriptedRunner) and again.runner is scripted
     again.budget_left = lambda: False
-    asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+    asyncio.run(asyncio.wait_for(again._step_worker(), scaled(60)))
     assert again.runner.calls == {}
     assert [e["approach"] for e in
             _events(sup, "mid_plan_review.suppressed_phased")] == [1]
@@ -237,7 +238,7 @@ def test_a_restart_into_a_later_approach_emits_that_approachs_own_event_once(tmp
         again._approach = 2
         attach_runner(again, ScriptedRunner({"worker": [_worker]}))
         again.budget_left = lambda: False
-        asyncio.run(asyncio.wait_for(again._step_worker(), 60))
+        asyncio.run(asyncio.wait_for(again._step_worker(), scaled(60)))
         assert again.runner.calls == {}
     assert [e["approach"] for e in
             _events(sup, "mid_plan_review.suppressed_phased")] == [1, 2]

@@ -28,6 +28,7 @@ import fcntl
 import json
 import threading
 import time
+import types
 
 import pytest
 
@@ -51,16 +52,22 @@ def test_acquire_lock_bound_is_a_named_constant_justified_against_216(tmp_path):
     assert "0.16" in comment and "0.32" in comment
 
 
-def test_lock_free_on_first_attempt_returns_without_sleeping(tmp_path):
-    """A.3: the happy path never sleeps."""
+def test_lock_free_on_first_attempt_returns_without_sleeping(tmp_path, monkeypatch):
+    """A.3: the happy path never sleeps. The sleep `acquire_lock` uses is
+    replaced by a recorder, so the claim is about the call and not about how
+    fast a loaded host happens to run it."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        state_mod,
+        "time",
+        types.SimpleNamespace(
+            monotonic=time.monotonic, sleep=lambda s: sleeps.append(s)
+        ),
+    )
     run = RunDir(tmp_path / "run")
-    started = time.monotonic()
     fh = run.acquire_lock()
-    elapsed = time.monotonic() - started
     try:
-        # Well under even one poll interval -- a genuine no-sleep return,
-        # not merely "faster than the full timeout".
-        assert elapsed < state_mod.ACQUIRE_LOCK_POLL_INTERVAL_S
+        assert sleeps == []
     finally:
         fh.close()
 

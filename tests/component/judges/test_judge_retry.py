@@ -21,6 +21,7 @@ from ralphd.engine.config import HatBundle, JobConfig
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RETRY_PROMPT = REPO_ROOT / "src" / "ralphd" / "prompts" / "judge_retry.md"
@@ -91,7 +92,7 @@ def _run(root: Path, gate_steps: list, **cfg):
         {"planning": [_plan], "worker": [_worker], "review": [_review],
          "verdict_gate": gate_steps},
         peer_verdict_gate=True, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     return sup, final
 
 
@@ -217,7 +218,7 @@ def _run_unparking(root: Path, gate_steps: list, **cfg):
         {"planning": [_plan], "worker": [_worker], "review": [_review],
          "verdict_gate": gate_steps},
         peer_verdict_gate=True, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     faults = [e for e in state.read_events(root, types=("infra_retry",))
               if e.get("judgeFault")]
     return sup, final, faults

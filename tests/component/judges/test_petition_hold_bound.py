@@ -33,6 +33,7 @@ import pytest
 from ralphd.engine import transitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import scaled
 
 HELD_TASK_ID = "001"
 DEP_A = "002"
@@ -97,7 +98,7 @@ def test_a_petition_only_hold_spends_no_no_task_iteration_and_parks(tmp_path):
 
     sup._park_until_resumed = parked
     with pytest.raises(_Parked):
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert runner.phases_seen == [], runner.phases_seen
     status = sup.run.read_status()

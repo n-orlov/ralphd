@@ -225,22 +225,40 @@ def _engine_exit_shape(run) -> str:
 
 
 def _pid_children(pid: int) -> list[int]:
-    """Every direct child of `pid`, read off `/proc/<pid>/task/*/children`
-    (best-effort: a pid that has already exited, or that this process lacks
-    permission to inspect, simply contributes no children)."""
+    """Every direct child of `pid`, read off `/proc/<pid>/task/*/children`,
+    or, when none of those files can be read (a kernel without
+    CONFIG_PROC_CHILDREN has none), off the parent pid in every
+    `/proc/<n>/stat` (best-effort: a pid that has already exited simply has
+    no children)."""
     out: list[int] = []
-    task_dir = Path(f"/proc/{pid}/task")
+    read_any = False
     try:
-        tid_dirs = list(task_dir.iterdir())
+        tid_dirs = list(Path(f"/proc/{pid}/task").iterdir())
     except OSError:
-        return out
+        tid_dirs = []
     for tid_dir in tid_dirs:
         try:
             text = (tid_dir / "children").read_text().strip()
         except OSError:
             continue
-        if text:
-            out.extend(int(x) for x in text.split())
+        read_any = True
+        out.extend(int(x) for x in text.split())
+    return out if read_any else _pid_children_by_stat(pid)
+
+
+def _pid_children_by_stat(pid: int) -> list[int]:
+    """Every process whose `/proc/<n>/stat` names `pid` as its parent."""
+    out: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_bytes()
+        except OSError:  # exited since the listing
+            continue
+        # The name can hold anything, so count the fields from the last ")".
+        if int(stat.rpartition(b")")[2].split()[1]) == pid:
+            out.append(int(entry.name))
     return out
 
 

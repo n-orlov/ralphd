@@ -1653,8 +1653,8 @@ is left of it (`RALPHD_JOB_STARTED_AT`, `RALPHD_JOB_BOUND_MINUTES`, less a
 in the lane's `RALPHD_TIMEOUT_EVIDENCE_DIR` -- then sends TERM, KILL after a
 grace period, and exits 1: an ordinary failure, with the reason in the log.
 
-The inner bounds per lane (seconds) are pinned and never raised: lint 300 +
-60 + 60 + 180 (ruff, then the layout guard's source check, then its collect-only check: the two layout guard bounds are paid for by ruff's and the source check's, which were lowered, so the sum is unchanged), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), an extended shard 600 + 2400 (its stage timeout is the plan's `minutes`, 55).
+The inner bounds per lane (seconds) are pinned and never raised: lint 180 +
+60 + 180 + 180 (the venv build, ruff, then the layout guard's source check, then its collect-only check: the venv build takes well under a minute from the wheelhouse, so its bound leaves both guard checks 180 s), a shard 300 + 1200, the browser gate 300 + 600 + 600 (the gate selection, then the Responses client proof), an extended shard 600 + 2400 (its stage timeout is the plan's `minutes`, 55).
 Each lane's sum stays under its stage timeout less a 300 s reserve (a shard's and the browser gate's
 stage timeout is 30 minutes, lint's 15).
 

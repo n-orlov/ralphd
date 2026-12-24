@@ -80,6 +80,7 @@ from ralphd.engine.runner import (
 )
 from ralphd.engine.state import RunDir, atomic_write_json, task_blocks_completion
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -508,7 +509,7 @@ def test_an_earned_plan_complete_is_progress_even_when_the_plan_did_not_change(t
                              "review": _review_verified})
     plan_all_done(sup)
     sup.iterations_used = 1
-    outcome = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    outcome = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     msgs = _log_messages(root)
     assert "3 iterations with no task progress" not in msgs, msgs
     assert sup.runner.phases == ["worker", "worker", "worker", "review"]

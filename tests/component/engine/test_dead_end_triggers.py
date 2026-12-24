@@ -23,6 +23,7 @@ from ralphd.engine import resolver as resolver_mod
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.covers import covers
+from tests.event_wait import scaled
 
 pytestmark = covers("SPEC §4.6", reference=True)
 
@@ -677,7 +678,7 @@ def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cu
         "resolver": [_escalate]}))
     snapshot = _park_recorder(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     except _Parked:
         pass
 
@@ -699,7 +700,7 @@ def _run_chain_to_the_end(sup, judge, verifier=None):
         "resolver": [_escalate]}))
     snapshot = _park_recorder(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     except _Parked:
         pass
     return runner, snapshot

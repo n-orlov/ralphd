@@ -26,6 +26,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor, scripted_supervisor
+from tests.event_wait import scaled
 
 PRICED = "prov/priced-model"
 PRICING = "pricing:\n  models:\n    \"prov/*\": {input: 1.0, output: 2.0}\n"
@@ -443,7 +444,7 @@ def test_the_capped_hat_is_dispatched_again_once_the_cap_is_lifted(tmp_path):
     first = sup_for(root, {"planning": [_plan(0.1)], "worker": [_work(0.6)]},
                     spend_caps=_caps(overall={"worker": 1.0}), max_approaches=3)
     RunDir(root=root).update_status(state="starting")
-    assert asyncio.run(asyncio.wait_for(first._run_job_core(), 120)) == "exhausted"
+    assert asyncio.run(asyncio.wait_for(first._run_job_core(), scaled(120))) == "exhausted"
     assert first.runner.calls["worker"] == 2
     status = json.loads((root / "status.json").read_text())
     assert status["exhaustedBudget"] == "spend:worker"
@@ -453,7 +454,7 @@ def test_the_capped_hat_is_dispatched_again_once_the_cap_is_lifted(tmp_path):
     assert lifted["overall"]["worker"] == _entry(2.0, "budget")
     second = sup_for(root, {"worker": [_work(0.6)]}, spend_caps=lifted,
                      max_approaches=3)
-    final = asyncio.run(asyncio.wait_for(second._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(second._run_job_core(), scaled(120)))
     assert second.runner.calls["worker"] >= 1, "the capped hat was not dispatched"
     status = json.loads((root / "status.json").read_text())
     assert status["spend"]["overall"]["worker"] > 1.2

@@ -41,6 +41,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 
 # -- scaffolding -----------------------------------------------------------
@@ -193,7 +194,7 @@ async def test_a_cancellation_requested_from_outside_is_honoured(tmp_path):
     sup.runner.run = hang                       # type: ignore[method-assign]
 
     task = asyncio.ensure_future(sup._run_iteration_once("worker"))
-    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.wait_for(started.wait(), timeout=scaled(5))
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -294,7 +295,7 @@ async def test_a_cancellation_mid_iteration_is_not_turned_into_a_fault(tmp_path)
     sup.runner.run = hang                       # type: ignore[method-assign]
 
     task = asyncio.ensure_future(sup._run_iteration_once("worker"))
-    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.wait_for(started.wait(), timeout=scaled(5))
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

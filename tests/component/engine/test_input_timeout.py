@@ -41,6 +41,7 @@ from ralphd.engine.state import atomic_write_json, read_events
 from tests.component.judges.test_rejection_ladder import (
     APPROACH_LEFT_EDGE, CURE_EDGE, JUDGES, PARK_EDGE, _drive, _finding, _make,
     _status, _supervisor)
+from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -98,7 +99,7 @@ def _events(sup, kind: str) -> list[dict]:
 def _run_paused(sup) -> tuple:
     """The parked step as the dispatch loop runs it: the edge it returns must
     be one the transition table declares from `paused`."""
-    outcome = asyncio.run(asyncio.wait_for(sup._step_paused(), 30))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_paused(), scaled(30)))
     if outcome[0] == "advance":
         assert sup._advance("paused", outcome[1], outcome[2]) == outcome[1]
     return outcome
@@ -233,7 +234,7 @@ def test_the_run_deadline_is_frozen_for_the_whole_park(tmp_path):
         await asyncio.sleep(0)
         return sup._pause.is_set()
     sup._wait_pause_event = wait   # type: ignore[method-assign]
-    outcome = asyncio.run(asyncio.wait_for(run(), 30))
+    outcome = asyncio.run(asyncio.wait_for(run(), scaled(30)))
 
     assert outcome[:2] == ("advance", "cure")
     parked_s = clock.t - T0
@@ -271,7 +272,7 @@ def test_expiry_is_absolute_so_a_fresh_engine_process_keeps_it(tmp_path):
         return second._pause.is_set()
     second._wait_pause_event = wait   # type: ignore[method-assign]
 
-    final = asyncio.run(asyncio.wait_for(second._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(second._run_job_core(), scaled(60)))
 
     assert seen["state"] == "awaiting_input"
     assert seen["question"] == saved_question
@@ -305,7 +306,7 @@ def test_a_fresh_process_over_an_expired_park_takes_the_timeout_outcome(
             second.run.read_status()["inputQuestion"])
         second._pause.clear()
         return await second._step_paused()
-    outcome = asyncio.run(asyncio.wait_for(go(), 30))
+    outcome = asyncio.run(asyncio.wait_for(go(), scaled(30)))
 
     assert outcome[:2] == ("advance", "replan")
     (event,) = _events(second, "input.timed_out")

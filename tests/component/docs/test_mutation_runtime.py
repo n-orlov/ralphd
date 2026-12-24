@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from tests.event_wait import scaled
 
 pytest_plugins = ["pytester"]
 
@@ -420,7 +421,7 @@ class FakeTicker:
             before = len(self.lines)
             self.clock.now += mutation.PROGRESS_INTERVAL
             self.queue.put(True)
-            assert self.printed.wait_for(lambda: len(self.lines) > before, timeout=30), \
+            assert self.printed.wait_for(lambda: len(self.lines) > before, timeout=scaled(30)), \
                 "the heartbeat printed no progress line"
 
     def close(self) -> None:

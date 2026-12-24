@@ -18,6 +18,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -371,8 +372,9 @@ def test_run_bounded_reaches_a_grandchild_through_a_term_obeying_parent(tmp_path
 def test_children_of_reports_a_missing_pgrep_on_stderr_instead_of_no_children(
     tmp_path,
 ):
-    """Task 009 (M.3): with `/proc/<pid>/task/<pid>/children` unreadable
-    (a nonexistent pid) and `pgrep` absent from `PATH`, `children_of()` must
+    """Task 009 (M.3): with `/proc/<pid>/task/<pid>/children` and
+    `/proc/<pid>/stat` unreadable (a nonexistent pid) and `pgrep` absent from
+    `PATH`, `children_of()` must
     say so on stderr, not silently emit nothing indistinguishable from "this
     pid really has no children" -- the exact missing-tool-reads-as-absent-
     result shape steer 008 diagnosed, one level down in the same function's
@@ -452,3 +454,130 @@ def test_the_inner_bound_is_clamped_to_the_jobs_remaining_wall_clock(tmp_path):
     body = (evidence_dir / "late-step.expired").read_text(encoding="utf-8")
     assert f"effective_bound_s={effective}" in body
     assert "declared_bound_s=600" in body
+
+
+CHILDREN_FILE_LINE = 'children_file="/proc/${pid}/task/${pid}/children"'
+
+
+def _script_without_the_children_file() -> str:
+    """The script as it runs on a kernel without CONFIG_PROC_CHILDREN: the
+    path it looks the children up in does not exist."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert text.count(CHILDREN_FILE_LINE) == 1
+    return text.replace(
+        CHILDREN_FILE_LINE, 'children_file="/proc/${pid}/task/${pid}/no-such-file"'
+    )
+
+
+def _ended(pid: int) -> bool:
+    """Gone, or a zombie that waits for whoever adopted it to collect it."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return True
+    return stat.rpartition(b")")[2].split()[0] == b"Z"
+
+
+@pytest.mark.timeout(30)
+def test_run_bounded_reaches_a_grandchild_on_a_kernel_without_the_children_file(
+    tmp_path,
+):
+    copy = tmp_path / "run_bounded.sh"
+    copy.write_text(_script_without_the_children_file(), encoding="utf-8")
+    copy.chmod(0o755)
+    bin_dir = _restricted_bin_dir(
+        tmp_path, ["bash", "sh", "sleep", "cat", "mkdir", "date", "tr", "env"]
+    )
+
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    parent = tmp_path / "spawns_grandchild.sh"
+    parent.write_text(
+        "#!/usr/bin/env bash\n"
+        "sleep 30 &\n"
+        "gc=$!\n"
+        f"echo $gc >'{grandchild_pid_file}'\n"
+        "wait $gc\n",
+        encoding="utf-8",
+    )
+    parent.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir)
+    env["RALPHD_TIMEOUT_EVIDENCE_DIR"] = str(tmp_path / "evidence")
+
+    try:
+        result = subprocess.run(
+            [str(copy), "1", "no children file", "--", str(parent)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        # Not reached: it still sleeps, and holds the pipe open.
+        os.kill(int(grandchild_pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+        raise
+
+    assert result.returncode == 1, result.stdout
+    assert f"{MARKER} no children file exceeded" in result.stdout
+    assert "children_of:" not in result.stdout
+    assert _ended(int(grandchild_pid_file.read_text(encoding="utf-8")))
+
+
+@pytest.mark.timeout(30)
+def test_the_stat_scan_reads_the_parent_after_a_name_with_spaces_and_brackets(tmp_path):
+    """A process name can hold spaces, brackets and line breaks, so the parent
+    pid is the second field after the LAST `)` of its `stat`."""
+    match = re.search(
+        r"^children_of\(\) \{.*?\n\}\n", _script_without_the_children_file(), re.S | re.M
+    )
+    assert match, "children_of() not found verbatim in run_bounded.sh"
+    bin_dir = _restricted_bin_dir(tmp_path, ["bash"])
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir)
+
+    rename = "open('/proc/self/comm', 'w').write('a) S 1\\n(b'); print(flush=True); input()"
+    child = subprocess.Popen(
+        [sys.executable, "-c", rename], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        child.stdout.readline()
+        assert b"(a) S 1\n(b)" in Path(f"/proc/{child.pid}/stat").read_bytes()
+        result = subprocess.run(
+            ["bash", "-c", match.group(0) + f"\nchildren_of {os.getpid()}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+    finally:
+        child.communicate(b"\n", timeout=10)
+
+    assert str(child.pid) in result.stdout.split(), result
+    assert result.stderr == ""
+
+
+@pytest.mark.timeout(30)
+def test_run_bounded_ends_a_command_that_outlives_the_child_it_waits_for(tmp_path):
+    """The command itself is signalled after its children, not only them: one
+    that goes on to its next step when a child dies would otherwise run past
+    the bound until it finished by itself."""
+    steps = tmp_path / "steps.sh"
+    steps.write_text(
+        "#!/usr/bin/env bash\n"
+        "for step in 1 2 3 4 5 6 7 8; do sleep 1; done\n"
+        "echo survived-the-bound\n",
+        encoding="utf-8",
+    )
+    steps.chmod(0o755)
+
+    result = _run(
+        ["1", "steps label", "--", str(steps)],
+        RALPHD_TIMEOUT_EVIDENCE_DIR=str(tmp_path / "evidence"),
+    )
+
+    assert result.returncode == 1, result.stdout
+    assert f"{MARKER} steps label exceeded" in result.stdout
+    assert "survived-the-bound" not in result.stdout

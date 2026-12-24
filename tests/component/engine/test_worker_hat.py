@@ -249,7 +249,7 @@ async def _drive_until_exhausted(sup: LoopSupervisor) -> None:
     it neither ends `failed` nor parks. The helper asserts exactly that
     landing, so no caller can mistake some other ending for the stagnation
     one it meant to drive."""
-    await asyncio.wait_for(sup._run_job_core(), 120)
+    await asyncio.wait_for(sup._run_job_core(), scaled(120))
     status = sup.run.read_status()
     assert status.get("state") == "exhausted", status
     assert status.get("exhaustedBudget") == "approaches", status
@@ -2711,7 +2711,7 @@ def test_the_review_verified_gate_asks_the_same_predicate(tmp_path):
     sup = _svd013_supervisor(root, {"review": [_review_verifies]})
     sup._approach = 1
 
-    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), 30.0))
+    outcome = asyncio.run(asyncio.wait_for(sup._step_review(), scaled(30.0)))
 
     assert outcome != ("done", "succeeded")
     assert outcome[:2] == ("advance", "worker")
@@ -3137,6 +3137,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.conftest import supervisor_factory
+from tests.event_wait import scaled
 
 eotr008_REPO_ROOT = Path(__file__).resolve().parents[3]
 REVIEW_MD = (eotr008_REPO_ROOT / "src" / "ralphd" / "prompts" / "review.md").read_text()

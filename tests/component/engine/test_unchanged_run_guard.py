@@ -30,6 +30,7 @@ from pathlib import Path
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 GOLDEN = (Path(__file__).parent.parent.parent / "fixtures"
           / "unchanged_run_040" / "trace.json")
@@ -113,7 +114,7 @@ def trace_of_the_scenario(root: Path, monkeypatch) -> dict:
         return status
     monkeypatch.setattr(RunDir, "update_status", spy)
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     events = [json.loads(x) for x in
               (root / "events.jsonl").read_text().splitlines() if x.strip()]
     status = sup.run.read_status()

@@ -142,8 +142,9 @@ shape-over-time (not error text) decides which one is in front of the loop (§8.
 
 Multi-job orchestration, queueing, or parallel-job scheduling — **the `--json` CLI is
 deliberately sufficient for an external orchestrator**, human, script, or agent · a
-daemon or supervisor process of any kind (self-recovery rides on `ralphctl doctor
---fix` invoked from the operator's own cron/systemd) · remote/daemon mode as a
+daemon or supervisor process that runs or recovers jobs (self-recovery rides on `ralphctl
+doctor --fix` invoked from the operator's own cron/systemd; the one background process of
+`ralphctl` only delivers run callbacks, §3.1) · remote/daemon mode as a
 *product* — the `--api-token` + `--api-bind` options already make it possible; TLS,
 discovery and making it *nice* are out · agent runtimes beyond the `pi`, `claude-code`
 and `codex` harnesses (no opencode backend) · provider or model failover on
@@ -258,6 +259,7 @@ terminals see the same truth.
 | `ralphd-engine` | container, PID 1 | the job | `amain()`: takes the run-dir lock, checks `schemaVersion`, places creds and skills, builds the redaction set, copies the PRD if needed, then runs `LoopSupervisor.run_job()` and `uvicorn` as two asyncio tasks in one event loop. |
 | `pi` | container, child of the engine | one iteration | the coding agent. Fresh process per iteration; NDJSON on stdout is scrubbed and appended to `iterations/NNNN/output.jsonl`. Killed by process group on every exit path — never orphaned. |
 | `ralphctl ui` | host, foreground | until Ctrl-C | the hub: `/api/...` JSON over the registry, proxying each run's live API and degrading to the run dir; the static bundle on every other path, with unmatched paths falling back to `index.html`. |
+| the callback process (`python -m ralphd.cli.callbacks_process`) | host, detached | while a callback registration is live or a deleted run's callback file is left | one per user: reads the records of the runs that have a callback, asks docker about them and starts the calls (§3.3). `ralphctl` starts it on demand. |
 | sibling containers | host docker daemon | as the job decides | toolchains the thin image lacks (§3.4). Siblings of the job container, not children — the daemon knows no parentage between them. |
 
 `ralphd-engine` is configured entirely by `RALPHD_*` environment variables and the
@@ -415,8 +417,9 @@ must not confuse them:
 
 ### 3.3 Host layout
 
-Everything host-side lives under one directory, `~/.ralphd/`, overridable in full via
-`RALPHD_REGISTRY` (which is how the test suite gets a throwaway registry):
+Everything host-side about runs lives under one directory, `~/.ralphd/`, overridable in
+full via `RALPHD_REGISTRY` (which is how the test suite gets a throwaway registry). Run
+callbacks keep their own per-user directory outside it (below).
 
 ```
 ~/.ralphd/                       # the "registry" — RALPHD_REGISTRY overrides
@@ -445,7 +448,7 @@ Everything host-side lives under one directory, `~/.ralphd/`, overridable in ful
 │   ├── operator-termination.json# durable record of an operator abort/stop
 │   ├── auto-resume.json         # crash-loop guard: attempts, lastAt, maxAttempts
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace
+│   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset
 │   └── .lock
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
 │   ├── .control-token (0600)  # unconditional; the mutating-only gate's secret
@@ -476,6 +479,265 @@ byte-for-byte from files instead of from whatever the resuming shell happens to 
 in its environment — replaying `llm-wiring.json`'s `env`/`mounts` first, then
 `env-wiring.json`'s pairs in their original order, so a later duplicate name still
 wins exactly as the original `-e` flags did.
+
+**The callbacks directory** holds what a client machine knows about run callbacks. It is
+one per user, across all registries: `~/.local/state/ralphd/callbacks/`, or
+`RALPHD_CALLBACKS_DIR`. It has mode `0700` and every file in it `0600`, whatever the
+umask. Nothing creates it before something is written or locked there.
+
+```
+~/.local/state/ralphd/callbacks/     # RALPHD_CALLBACKS_DIR overrides
+├── registry.lock                    # held for every write or removal of the next two
+├── registrations/cb-<8 hex>.json    # one registration: one command for one run
+├── runs/<run key>.json              # one run file per run: there while it has registrations
+├── runs/<run key>.lock              # that run's launch lock
+├── inboxes/<inbox key>.json         # one inbox, written only under its lock
+├── inboxes/<inbox key>.lock         # the inbox lock
+├── inboxes/<inbox key>.sh           # the script of that inbox
+├── process.lock                     # held by the callback process as long as it lives
+├── log · log.1                      # the log, each at most 1 MiB
+└── log.lock
+```
+
+A **run** there is its state directory, resolved to a real path, plus its run id, so one
+run id in two registries is two runs. An **inbox** is a command string, compared byte for
+byte, across runs and registries. Both keys are SHA-256 digests. JSON files are replaced
+atomically, so a reader sees a whole file, and carry `"schema": 1`; a file with a higher
+number is neither used, overwritten nor removed, and is named in the log. Of a
+registration with a higher number only the run id (`run`) is read, to tell whether a run
+file is still needed. The locks are
+`flock`s, which the kernel frees when their holder dies, and a lock file is never replaced
+or removed. A `start` or `resume` takes a run's launch lock exclusively and grows its file
+by one byte; the callback process takes it shared. No command and no trace of a callback
+is written into a run directory, a config directory, `job.yaml` or a container. A
+workspace that contains the user's home shows these files to the job, as it does every
+other file there.
+
+**Reading a run's record for callbacks** (`cli/callbacks_reader.py`) is behind one call:
+the wake-ups after a position, and whether the latest launch has ended. The wake-ups and
+the fields handed out are the table of [docs/cli.md](docs/cli.md#run-callbacks-what-wakes-one-and-what-it-receives).
+A **launch** is one job container of a run; the launches are given in order, each with the
+size of the record when it began, and covers the record from there to the next one's. Its
+one ending is an ending stored with the launch, else the first `state` event with an
+ending's value in the part it covers; a stored ending follows all other events of its
+launch.
+
+- **The position** is the byte offset after the last complete line covered, the SHA-256 of
+  that line and of the record's first line, and the number of launch endings covered. An
+  ending not yet covered is handed out even when its line lies before the offset.
+- Only complete lines are read; a half line at the end is left for the next look. A line
+  that is not a JSON object, has no positive integer `id` or no string `type`, or is longer
+  than 1 MiB is skipped and counted. JSON is meant strictly: `NaN`, `Infinity`, a byte order
+  mark and bytes that are not UTF-8 make a line a bad one.
+- `events.jsonl`, `host.json` and `operator-termination.json` are opened without following
+  a symlink and only as regular files; anything else counts as missing, and so does one of
+  the last two over 1 MiB. The engine never rotates or rewrites the record.
+- **Cut or rewritten:** the line before the offset is no longer the one remembered but the
+  first line is. The record is read again from the registration's start position, or from
+  the beginning if that is gone, so events can be repeated, with the same ids.
+- **Deleted:** the first line is a different one, or the run directory is gone. A record
+  that was empty, or holds no complete line for the moment, is neither.
+- **A first line is noted and the record holds no complete line:** the run can be a new one
+  with the id of a deleted one (§10.2), so nothing is handed out, neither an ending stored in
+  the run file nor the open park a registration began with, and nothing is covered. The
+  record's first complete line decides: the noted one, and what waits goes out; another one,
+  and the run was deleted.
+- **Stated limit:** a change further up that leaves both remembered lines in place is not
+  noticed, and after a cut before the latest launch's offset an ending can be missed.
+
+**Launches and endings** (`cli/callbacks_launches.py`). A launch is one job container of a
+run: `start` makes the first, each `resume` another. Every `start` and `resume`, with or
+without a callback, writes the size of `events.jsonl` just before its `docker run` to
+`host.json` as `recordOffset` (0 for a new run); the two commands do not print it.
+
+- **The run file** lists the launches in order, each with a random `id`, its `offset`, its
+  `container` id once known, `startedAt` and, for a launch added by `start` or `resume`,
+  `take`, the number of the take of the launch lock it was added under. A container id is
+  used only if it is 12 to 64 hexadecimal characters. A new launch is added in one write,
+  which also ends the one before it, and is taken back after a failed `docker run`: the
+  launch and the ending that write added go, an ending that was there before stays.
+- **An existing run** with no run file gets one with a single launch from `host.json`: the
+  container id, `startedAt` and `recordOffset`. Where `recordOffset` is missing, or is not
+  an integer between 0 and the record's size, the offset is the start of the record's last
+  `budget_seeded` line, or 0 if there is none.
+- **A launch has one ending, the first of these to be seen;** later ones are ignored, and
+  its event id is made from the launch's id. `status.json` is not consulted.
+  1. The first `state` event with an ending's value in what the launch covers.
+  2. A resume: when the launch is followed by another and the record holds no ending for
+     it, adding that launch writes `stopped` or `container_died` into the run file.
+  3. Docker, for the latest launch only, while the record holds no ending for it (table
+     below). The death is written into the run file, with its reason and the time, before
+     it is offered, so a restart, an unanswering docker or a later `stop` leaves it as it
+     is.
+- The reason is `stopped` when the run directory holds an `operator-termination.json` of an
+  operator (not one the job caused itself) that is newer than the launch's `startedAt`, else
+  `container_died`. An ending's time is its line's, or the time it was written into the run
+  file.
+
+| docker says about the container | result |
+|---|---|
+| nothing is asked, because `start` or `resume` holds the run's launch lock | nothing |
+| any answer, after the launch lock was taken while docker was asked, or the latest launch changed | the look counts for nothing, also when the lock is free again; the next one is a first look |
+| running | nothing |
+| unknown: no docker client, no answer within 10 s, daemon unreachable, query refused or malformed | nothing is decided, and it is asked again |
+| exited or absent, for the first time | noted; asked again after 60 s |
+| exited or absent again, at least 60 s later, and no byte was added to the record in between | the launch ended: `stopped` or `container_died` |
+| exited or absent, and the record grew or an answer in between was another one | it counts as the first time again |
+
+The question is the strict liveness reading of §10.4 (four states, unknown among them),
+asked with the docker settings and environment of a registration, about the container id,
+or about `ralphd-<run>` when the id is not known. A look begins only with the launch lock,
+taken shared without waiting, and keeps it until the docker command has been started, so
+none begins during a `resume`. It does not hold it while docker answers, so a `resume`
+does not wait for the answer. The death is written under that lock again, and only if the
+launch is still the latest and has no ending. A look counts from docker's answer: a line
+written while docker was answering is growth for that look, not for the next one.
+
+- **Stated limit:** a first registration that races a `resume`, or comes before the first
+  `budget_seeded` line of a container launched without `recordOffset`, can take the previous
+  launch's ending for the current one. Register after `resume` has returned.
+
+**Event ids** are `ev-` plus the first 24 hexadecimal characters of a SHA-256: for a line,
+over the run (state directory and id) and the line's bytes; for an ending, over the run and
+the launch's id. So an id is the same at every read and differs for one run id in two
+state directories. An event's **time** is settled at its first read, from its `ts` or, when
+that is no time with a zone or lies in the future, from the clock; it stays the same while
+the event waits, also when the time in `ts` has passed since. A time from the clock is held in
+memory only, so a new callback process settles it again, with the same event id.
+
+**One call** (`cli/callbacks_caller.py`). Each call of an inbox is made by its own process,
+the caller, started in a session of its own; the call, the command with it, reaches it on
+stdin. So the death or restart of whoever started it neither stops a call nor loses its
+result.
+
+- The command is run by `/bin/sh` from the inbox's script file, so its text is in no
+  argument list that ralphd starts. The event data is on **stdin only**, never in an
+  argument or an environment variable; it is all readable also after the caller has died.
+  The command's output is discarded. Its **working directory** is the user's home.
+- Its **environment** is only these variables, as they were when the callback was
+  registered: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+  `TZ`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
+  `RALPHD_DOCKER`, `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG` (the shell may add its
+  own, such as `PWD`). An inbox uses those of its newest registration. A command that needs
+  a secret reads it from its own file.
+- **Time limit:** 120 s. Then the command's process group gets SIGTERM, and SIGKILL 10 s
+  later; that is a failure, whatever the exit code. The 10 s are for the whole group: a
+  child still has them when its shell has ended on SIGTERM. The call ends sooner only when
+  nothing of the group is left.
+- **Success is exit code 0.** A failure is `exit <n>`, `signal <n>`, `timeout`,
+  `interrupted` (the caller died) or `not started`.
+- **A call ends when its shell ends** within the time limit, and what is left of its
+  process group is then killed. Work that is meant to outlive the call has to leave the group.
+- **Launch locks.** A call that delivers a run's ending comes with that run's launch lock,
+  held shared since before the call was decided. The caller releases it once the attempt is
+  recorded and the command's process is started, or when it makes no call. Neither the
+  command nor anything it starts inherits it.
+- **One at a time.** The caller takes the inbox's `flock`, or makes no call. It makes none
+  either unless the inbox's registrations and saved positions are still those the call was
+  made up from and no pause after a failure runs. It records the attempt, runs the command,
+  saves the new positions or the failure itself, and unlocks explicitly, also when some
+  process still has the file open. Whoever takes the lock next and finds an attempt without
+  a result records the failure `interrupted`, and the pause applies. No pid is used to
+  decide who owns an inbox. Different inboxes do not wait for each other.
+- **The command inherits the open lock**, in a process group that is not the caller's. If
+  the caller is killed, the lock stays held while the command, or a child of it that kept
+  the file open, is alive.
+- **The inbox file** holds the position of each of its registrations, the attempt under way
+  (`callId`, `startedAt`) and the failure record `{"since", "tries", "last", "nextTryAt"}`.
+  The pause after a failure is 30 s, then 1, 2, 4, 8 and from then on every 10 minutes. A
+  success resets it, saves the positions of the registrations that still exist, by id, and
+  so leaves one that was removed and made again during the call its own. A crash between
+  the command's end and the save repeats the call, with the same event ids.
+- **Stated limits**, all of them only after a caller was killed: the command has no time
+  limit any more, and its inbox waits until every process that kept the file open has
+  ended, a detached one included. A command or child that closes or unlocks the inherited
+  file, for example a program that replaces the shell and closes what it does not know, is
+  not waited for, so a retry can run beside it.
+
+**Which calls are due** (`cli/callbacks_schedule.py`). One look reads every registration and
+then starts, for each inbox, the call that is due.
+
+- A registration's **waiting events** are those after its saved position, or after its start
+  position before the first success, preceded in that case by the open park it was
+  registered with. The same event for two registrations of one inbox is listed once.
+- A call is due 45 s after the earliest waiting event's time, or at once when a `run_ended`
+  waits. While the pause after a failure runs none is; what failed still waits, so the next
+  try follows the pause. An inbox whose lock is held, or whose caller has not ended, gets
+  no second call, and an inbox file of a higher schema gets none.
+- Every registration of the inbox is in the call, with the position it was read from and the
+  one a success saves. Only the caller saves them, so a new process goes on where the old
+  one stopped.
+- A look takes each run's launch lock (§10.2) shared and without waiting, and reads the
+  registration, the run file and the record under it. While a `start` or `resume` holds the
+  lock, no call that is decided then delivers an ending of the run or counts it as covered,
+  with no failure recorded for it; the run's other events go out as usual and its
+  registrations are live. A call that delivers an ending keeps the lock until its command
+  has been started, and a `start` or `resume` waits that long, never for the command. So an
+  ending that a `resume` notes and takes back is never seen, and no line that a new launch
+  writes is taken for one of the launch before.
+- A registration made while a `resume` is in `docker run` counts the ending of the launch
+  before as covered. Its first call waits until the launch lock is free, since a failed
+  `docker run` makes that launch the latest again and its ending due.
+- A registration is **idle** when the run's latest launch has ended and nothing of it waits.
+- The registrations and run file of a deleted run are removed, after a second look under the
+  registry lock: the run may be there again. So is a deleted run's file that no registration is
+  left of. Bad record lines and a registration that cannot be read are counted in the log once.
+- A run with a registration has a run file. The run file is written before the first
+  registration, and every removal takes the registrations first: the run file goes only once
+  none of the run is left, one of a higher schema included. A run file that had to stay goes
+  with the next `on-event --remove` of the run, or once the run is deleted, when nothing holds
+  it any more. A registration file that cannot
+  be read or is skipped (a higher schema, damaged, or another name than an id's; damaged
+  also means that it does not hold its own id, or lacks or garbles what listing or delivery reads)
+  is another run's only if its `run` can be read, is not empty and differs from the run's
+  id; else it counts as the run's and keeps the run file. Its `stateDir` is not looked at.
+  Stated limit: such a file that names the same run id under another state directory, or no
+  run id, keeps the run file too, so a later `start` with that id can be refused until it is
+  removed.
+
+**The background process** (`cli/callbacks_process.py`). One process serves every
+registration of the user, in all state directories.
+
+- **One per user.** It holds the `flock` of `process.lock` as long as it lives; a second one
+  that cannot get it exits 0. No pid file is used, and a crash or a reboot frees the lock.
+- **It starts on demand.** Every `ralphctl` command, between parsing its arguments and
+  running, starts it when a registration is live and the lock is free. It is detached: a
+  session of its own, no terminal, the working directory `/`, stdin, stdout and stderr on
+  `/dev/null`, no other descriptor of the command's, and only the environment variables a
+  call gets, plus `RALPHD_CALLBACKS_DIR`, made absolute, when it is set. The look changes
+  neither the command's output nor its exit code, and with nothing registered it is one
+  directory check. `on-event` looks again after it registers, since the process may have
+  ended in between. A command that could not remove a deleted run's callback files starts it
+  whatever is registered.
+- It looks at the records every 2 s (the pass above) and asks docker about each run that
+  has a registration which is not idle, **in a thread of that run's own**, with the settings
+  of its newest registration: at once, then 60 s after the previous look returned. A slow
+  docker so delays no call.
+- **It exits when no registration is live** and nothing of a deleted run is left. A file that
+  could not be removed is tried again at every look, holds no other run's back and is logged
+  once; a registration or run file that cannot be read counts as one to come back to. It makes
+  sure of that, and gives up its lock, while it holds the registry lock, so nothing is
+  registered in between. **SIGTERM** ends it at once. A call under way is not touched: its
+  caller has a session of its own. A deleted run's file that was still left then goes once the
+  process runs again.
+- **Upgrades.** When the file this module was loaded from is replaced, the process checks
+  that the new code can be imported and runs its own command line again (`exec`), with the
+  lock held throughout, so that no command starts a second process meanwhile. When that
+  cannot be done it logs it and exits 1, and the next `ralphctl` command starts it again. The
+  check, the process and its callers compile the source and read no cached bytecode: that
+  of the old code looks current when a replaced file has its size and modification time.
+- Its log is the callbacks directory's `log`. It names times, its pid, registration, run and
+  call ids, files of the callbacks directory, counts, exit codes, kinds of error and skipped
+  lines, never a command or text from an event.
+- **As a service** (`cli/callbacks_service.py`). `on-event install` defines the same command
+  line, without a command or an environment, as the systemd user unit
+  `ralphd-callbacks.service` (`Restart=on-failure`, `WantedBy=default.target`,
+  `KillMode=process`, so that what a command left outside its process group is not killed
+  with the process) or as the launchd agent `ralphd.callbacks` (`RunAtLoad`, `KeepAlive`
+  only after an unsuccessful exit). Nothing depends on it; §10.4.
+
+**The call's JSON** (`cli/callbacks_payload.py`) has the order, id and folding of
+[docs/cli.md](docs/cli.md#run-callbacks-what-wakes-one-and-what-it-receives).
 
 Run ids are `adjective-animal-HHMM` by default (`gen_run_id()`) or supplied with
 `--run-id`. `ralphctl runs` is a scan of `runs/*/status.json`, newest first, with live
@@ -638,10 +900,19 @@ out of scope (#319 item 2).
 | `src/ralphd/engine/skills.py` | `place_skills()`: rebuild `~/.pi/agent/skills/` from scratch (symlinks) out of mounted skills, API-origin overlay skills that win over same-named mounted ones, and tombstones — cheap enough to re-run after every mutation, so skill CRUD needs no restart. `link_skills()` links the same sources into a `claude-code` iteration's config dir, and `verify_placement()` checks both roots. |
 | `src/ralphd/engine/llm.py` | The mid-run LLM path: `PUT /config/llm` writes the env-override set to the overlay (read fresh each iteration) and deep-merges a `models.json` fragment into the file `pi` itself reads, so a rotated key applies to the next invocation. `provider_keys()`/`check_hat_routes()` (§3.1) take `home` as a required keyword-only argument — no ambient `$HOME` fallback — so a caller that omits it gets a `TypeError` before either ever reads a filesystem path. |
 | `src/ralphd/cli/main.py` | `ralphctl`: every subcommand, the `docker run` assembly for `start`/`resume`, the registry and its defaults, templates, run-id generation, the API client, `--json` output and exit codes, `logs`/`watch` streaming and `tail`-style argv preprocessing, `doctor`/`doctor --fix`/`repair`, the auto-resume opt-in and its crash-loop guard, and `AUTO_RESUME_DEFAULT` as the single default literal. |
+| `src/ralphd/cli/callbacks_store.py` | The callbacks directory (§3.3): its registration, run and inbox files with their schema and atomic replacement, the registry lock (the only way to write a registration or run file), the launch lock per run, the inbox lock and the bounded log. |
 | `src/ralphd/cli/log_render.py` | The shared NDJSON→lines pretty renderer: iteration/phase headers, streamed assistant text, tool calls as one-liners, thinking collapsed to a single marker per block, per-iteration usage/cost footers, errors highlighted. `tty=False` yields plain text with no ANSI and no `\r`. Lives here, not in `main.py`, because the hub must import it without a cycle. |
 | `src/ralphd/cli/image.py` | The job image, declaratively and docker-free: which files are inputs (`IMAGE_INPUTS`), how they hash to a tag, the packaged-inputs fallback for an install with no checkout (`PACKAGED_FILES`), and the text of the generated derived recipe (§3.2). Runs no builds — `cli/main.py` does that. |
 | `src/ralphd/cli/patch.py` | Reading a reflect phase's `suggestions.diff` (§16): parse a unified diff, select a subset of its files up front (`select_patches`, §17 entry 2), plan it against a target tree (which paths it would touch, the new content, one structured rejection per hunk that does not fit — naming the file and the `@@` header), and write only under a separate `apply_plan()` call, all-or-nothing. No `git`/`patch` subprocess, no fuzzy matching, no renames: a diff this cannot apply is refused, never guessed at. Prints nothing and reads no run directory — `cli/main.py` owns the verb. |
 | `src/ralphd/cli/versions.py` | The one dotted-version helper (`parse_version`, `compare_versions`; a malformed version parses to `None` and compares as unknown). Pure and stdlib-only; `cli/ui_server.py` uses it for the run payload's `undeferAvailable` and the missing-undefer-route message (§11.3), and the `claude-code` and `codex` wrappers' version gates compare the CLI version to their minimum with `compare_versions` (each only extracts the dotted version from its CLI's output). |
+| `src/ralphd/cli/callbacks_register.py` | Registering a command for a run, listing and removing (§10.4): where a registration of an existing run starts, the open park it stores, the id that a repeat keeps and the removal of the run file with the last registration. Also what `start` and `resume` do while they replace a run's container (§10.2): the launch lock, a new run's registration, the new launch and taking it back. |
+| `src/ralphd/cli/callbacks_reader.py` | Reading a run's record for callbacks (§3.3): the table of wake-ups, positions and launch endings, event ids and the checks on what is handed out. |
+| `src/ralphd/cli/callbacks_launches.py` | A run's launches and the one ending of each (§3.3): the launch list of a run file, adding a launch and taking it back, and the two looks at docker that find a dead container. |
+| `src/ralphd/cli/callbacks_caller.py` | One call of one inbox (§3.3): the caller process, the command's script, environment, time limit and process group, and the attempt, positions or failure it saves under the inbox lock. |
+| `src/ralphd/cli/callbacks_schedule.py` | Which callback calls are due (§3.3): what of each registration waits, the burst, the pause after a failure, idle registrations and the removal of a deleted run's files. |
+| `src/ralphd/cli/callbacks_service.py` | The callback process as a user service (§10.4): the systemd unit and the launchd agent that `on-event install` writes and `uninstall` removes. |
+| `src/ralphd/cli/callbacks_process.py` | The background process of the callbacks (§3.3): the one per user, how a command starts it, its loop, the docker threads, the exit when nothing is live and its replacement after an upgrade. |
+| `src/ralphd/cli/callbacks_payload.py` | The JSON of one call (§3.3): the order over runs, the call id and the folding of a backlog over 64 KiB. |
 | `src/ralphd/cli/ui_server.py` | The hub server: `/api/runs` and `/api/runs/<id>[/logs,/prd,/steering,/documents,/artifacts,/fault,/cost,/iterations/<n>,/steer,/retry,/unpause,/tasks/<task>/undefer]` over the registry (`DELETE /api/runs/<id>` for a terminal run), proxying a run's live API with a short timeout and falling back to the run dir (`"live": false`) rather than 500-ing on the four views that have a live answer at all; renders log tails, cost breakdowns, fault explanations and iteration detail through the same modules `ralphctl` prints, server-side, so the browser only displays strings; serves the static bundle with `index.html` fallback. Task 013: `rendered_log_lines`'s tail request tries `render_index.bounded_tail` first, on both its live and dead-run surfaces alike (reading the run directory directly serves either identically) — `bounded_tail` walks backward across however many earlier iterations still carry a usable render index when the requested line count exceeds the latest iteration's own rendered output, so only when no usable index covers the request (no iteration yet, or an iteration the walk still needs has no usable index) does the older, growth-based outer fetch (`_fetch_live_tail`/`_fetch_dead_tail`) run at all. Task 014: when that render index is unusable (genuinely absent, truncated, or version/size-mismatched) so this outer fetch is the one answering, it no longer accepts a fetch merely because it already rendered enough lines — if the raw text's own `collapseSeed` still discloses an `unresolved` flag (`log_merge`'s own guess, never a measurement), the loop keeps doubling its bound and re-fetching, paying whatever scan the transcript demands, until either the flag resolves or there is provably no more of this iteration left to read (`content_lines < bound`). A guessed flag is never rendered as if it were certain, and an already-streamed suffix is never replayed in its place. The byte bound is a property of the indexed read only: a cold read with no usable index is a correctness scan with no byte bound, and can read the whole latest-iteration transcript. Task 015 (v0.26 requirement C.4, #271/#272): the absent-index cost above is paid at most once per iteration -- originally scoped to the LATEST iteration alone. `_ABSENT_INDEX_CACHE` (module-level, `{run_id: {iteration number: ((inode, size, mtime_ns, ctime_ns), index)}}`, the same per-run-id shape/LRU discipline `_bound_run_cache` already applies to `_LOG_TAIL_CACHE`/`_ITERATION_ROW_CACHE`/etc., capped and dropped by `_drop_run_detail_caches` on `delete_run`) is a HUB-owned cache, never written into any run dir the hub only reads: it holds, per run id, one entry PER ITERATION NUMBER, so a tail spanning several unindexed/unusably-indexed cold iterations caches each of their scans independently rather than sharing one slot the newest iteration's own scan would otherwise evict. Task cure-01-02-2 (v0.26 requirement C.4, D.1; DoD 3) re-keys each entry's own identity witness from a size-only pair to the full `(inode, size, mtime_ns)` triple `render_index` itself already uses -- a size-only key let two DIFFERENT runs' same-numbered iterations collide whenever their transcripts happened to share a byte count, a correctness gap size alone could not close; the finer witness also means a live iteration's in-place, same-size rewrite (whose mtime moves even though neither its inode nor its size do) is caught exactly as `render_index`'s own witness already catches it. Task cure-01-03-2 (v0.26 requirement C.1/C.3, D.1; DoD 3) extends that triple to a quadruple by adding `ctime_ns`: an ordinary, timestamp-preserving rewrite that restores the transcript's original mtime via `os.utime` afterwards leaves the triple unchanged, but always moves ctime (a normal write cannot restore it the way it can mtime), so both the cache's own lookup and `render_index.bounded_tail(..., index=)`'s witness check on an already-cached index now catch it too. `_absent_index_cache_get`/`_absent_index_cache_put` are the read/write sides (`compute_render_index`, never `write_index`, so the run dir is never touched); `_absent_index_cache_lookup_or_rebuild_refused(run_root, run_id)` builds `bounded_tail`'s new `on_missing=` callback (`render_index.py`, above) for `rendered_log_lines`'s FIRST, always-attempted pass: a hit in the per-iteration cache is reused outright, an iteration with an on-disk `render_index.json` that exists but was refused is rebuilt from the transcript's current bytes right here and cached (folding in task cure-01-01-4's own single-iteration `_refused_index_rebuild`, now retired), and an iteration with neither -- but this SAME run already has at least one OTHER iteration number cached and still valid for its current on-disk identity -- is rebuilt eagerly too (task cure-01-02-3, v0.26 requirement C.4, D.1; DoD 3, review-135): declining here would make `bounded_tail` abandon the WHOLE walk and fall through to the growth-based fetch below, which reads every iteration the tail needs straight off disk with no cache of its own, rescanning that OTHER, genuinely unchanged iteration's full bytes purely because THIS one changed -- exactly the falsifying case a review caught (a two-cold-iteration tail, only the newer one appended to or rewritten, still re-read the older, unchanged one's ~11.8M bytes). An iteration with neither an on-disk index nor ANY other iteration of this run cached and valid declines (`None`) exactly as an absent index always has, falling through to the growth-based fetch below -- so a lone or still-growing absent-index iteration with nothing else of its run cached yet never pays a from-scratch rebuild on every single poll merely because its own size changed again; only a run that already has another settled iteration's cache worth protecting pays the eager rebuild instead. Deliberately never keyed off the mere PRESENCE of a same-numbered cache entry regardless of whether it still matches, since this cache is shared, by run id and iteration number alone, across every run this hub process ever serves, and a bare stale entry left behind by an unrelated earlier run reusing the same id and number would otherwise force a needless eager rebuild -- the OTHER-iteration check above always re-validates through `_absent_index_cache_get`'s own identity check against THIS run's iterations, never a bare presence test. Once that first attempt fails and the older growth-based fetch (`_fetch_live_tail`/`_fetch_dead_tail`) has resolved the tail some other way, `_absent_index_cache_fill(run_root, run_id, n, force=grew)` walks `bounded_tail`'s backward walk a second time with an `on_missing` that builds and caches (`_absent_index_cache_put`) every iteration still found missing or unusable -- not merely the latest one (task 015's own original scope) -- so a LATER repeated tail spanning the SAME cold iterations is served entirely by the first, lookup-only pass, never rescanning any of them again. `force` (task cure-01-04, v0.26 requirement C.4, DoD 3; unchanged by this task) is the caller's own report of whether ITS scan actually needed the growth-based fetch's own FULL-ask bound to resolve (both fetch functions' own third return value); an iteration is skipped (a silent no-op, no cache write) only when `force` is false AND that iteration's own legacy `collapse_index.json` is present and valid -- PRD P's own cheap, collapse-index-bounded fixtures resolve within a couple of growth rounds without ever reading their iteration's own transcript in full, so building a whole extra render index for one here would be a NEW cost this task must not add. Any transcript growth, in-place rewrite or replacement at all changes an iteration's own identity and the next request against it scans (and recaches) again, so staleness only ever costs a repeat of that ONE iteration's own scan, never a wrong render and never every other iteration's own already-cached coverage. |
 | `src/ralphd/cli/llm_profiles.py` | Named-profile loading and host-side resolution: `${env:}`/`${file:}`/`${cmd:}` references evaluated exactly once, before the container starts, into `env`/`mounts`/`pi`. The `host` and `none` built-ins never reach this module. `MASK` is what `llm show` prints instead of a value. |
 | `src/ralphd/cli/web/index.html` | The hub shell — one page, no framework, no build step. |
@@ -3674,7 +3945,7 @@ strictly append-only.
 ├── operator-termination.json # the operator's abort/stop intent (§4.6), when recorded -- archived on resume (below), never carried forward
 ├── auto-resume.json         # host-side crash-loop guard bookkeeping
 ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
-├── host.json                # host-side container/registry metadata
+├── host.json                # host-side container/registry metadata; `recordOffset` is the size of `events.jsonl` just before the latest `docker run`
 ├── .tasks-last-good.json    # last `tasks.json` that parsed; written only on a failed read (§5.3)
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
 │                           #   task 004 moved it to <config>/<run-id>/record/tasks.json,
@@ -3817,6 +4088,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `usage` | object | token and cost totals, plus `byPhase`, `byApproach` and `byTier` buckets |
 | `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start. v0.40 (#325) adds a sibling `providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`, the same spend per provider (the provider of the iteration's `model`); a 0.39 `spend` has none and gets it rebuilt from the iteration records' `model` |
 | `spendWarned` | array of strings \| absent | v0.39 (#321): the spend caps already warned about (`spend.warning`, §4.5), one string per cap and approach (`<level>[:<approach>]:<hat>:<cap>`), so a resumed run does not warn twice. Absent until a cap first reaches 80 % |
+| `budgetWarned` | array of strings \| absent | the run budgets (`iterations`, `deadline`) that were near at the last iteration boundary and have been warned about (`budget.warning`, §5.4), so each crossing warns once, also across a resume. Absent while empty |
 | `createdAt` | string | UTC ISO-8601, first status write |
 | `startedAt` | string | when the loop entered `running` in the CURRENT episode; each episode rewrites it |
 | `firstStartedAt` | string | optional; when the run's first episode entered `running`. Written once and never rewritten by a later episode. An engine that resumes a run lacking it writes the run's earliest recorded start (the earliest of the first `events.jsonl` line as the engine found it, every `previousEndings[].startedAt` and `startedAt`, read before the history is trimmed to its cap), or no `firstStartedAt` at all when none is on record, never its own or another later episode's start; absent on a run recorded before the field existed and not yet resumed |
@@ -4117,7 +4389,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].origin` | string | absent (planner-authored, the ordinary case) \| `"steer"` \| `"worker"` \| `"review-cure"` -- engine-written the instant a task is inserted OUTSIDE ordinary planning, never by the agent itself: `"steer"` (`TASK_ORIGIN_STEER`) the moment the `steer` hat's own edit inserts one (v0.14 requirement I, #98, task 013), `"worker"` (`TASK_ORIGIN_WORKER`) the moment an accepted `proposed_tasks` split proposal inserts one (v0.14 requirement N, #102, task 021). `state.is_steering_origin()`/`is_worker_origin()` are the one-place readers every surface that marks such a task (`format_task_status`, the CLI table, the hub row/dialog) calls, so an injected task is never indistinguishable from one the planner reasoned about. A worker-origin task also carries `tasks[].splitFrom`, the id of the task it was split out of. `"review-cure"` (`TASK_ORIGIN_REVIEW_CURE`, `is_review_cure_origin`) is the third such marker -- every task `state.insert_cure_tasks` writes, whether a cure task for a blocking finding, a re-take task for an `invalidates` path, or (#209 defect 4) a remedy task built from a REFUTED petition's `substance` remedy; the last of those also carries `tasks[].remedyFor`, the obligation text it was built from, stamped by `state.cure_task_from_finding` and by nothing else exactly as `splitFrom` is, and read back off disk as that insertion's own idempotence key. A task that REPLACES a cure -- its `tasks[].supersedes` chain reaches a review-cure task of the current cure pass (`state.current_pass_cure_task_ids`; ancestry from an earlier pass is stale) -- is a cure whatever its own `origin` (`state.is_review_cure`): the worker and verify prompts, the outstanding-cure guard and the confirmation review's `reopens` matching all call that one predicate, and a `reopens` naming a replacement resolves to the root cure. Two walks start from a replacement and must not be confused. *Historical reopen lineage*: only the first link -- from the replacement to the cure it replaces -- is resolved against the current pass; every later link (`reopensCureTaskId` to an earlier pass's task, that task's own `supersedes`) is history and is followed unrestricted to the original root (`state.review_cure_lineage_ids`, `root_cure_task_id`); it answers which finding a cure ultimately reopens and is never what a substitute is held to. *The A.4 carry rule* (PRD v0.43 A.4, `cure.criteria_carried`): a resolver or steer insert that replaces a cure carries the NEAREST review cure's effective `cured_when` into its own `successCriteria`, found along the `supersedes` chain only (`state.cure_replacement_chain_ids`), so a cure that reopened an earlier pass's finding supplies its own, later clause and the reopen history (`reopensCureTaskId`) is never followed to the original root. An applicable operator replacement ruling on a task of that chain (the nearest one, two hops included) supplies its text instead of the `cured_when`; a waiver carries nothing; and a clause already present verbatim in the criteria is not appended again (`state.carry_cure_criteria`, `state.effective_cure_criteria`). |
 | `tasks[].formReverify` | object | optional, engine-written (PRD v0.43 A.7): `{obligation, remedy}` on a `petitioned` task whose petition review REFUTED with a `form` remedy -- a pending form re-verification, run by `LoopSupervisor._reverify_pending_form_remedies` before the petition hold check, any phase dispatch or any success; removed by the verdict (`validated` or `failed`) or when a settlement, supersession or operator status ruling cancels it. Absent on a 0.42 record |
 | `tasks[].reopensCureTaskId` | string | v0.27 requirement B.5 foundation (#274): present only on a cure task built from a finding that itself carried `reopens` -- a confirmation review's own claim (B.1) that a listed prior finding is still open. Stamped by `state.cure_task_from_finding`, read back by `_review_cure_pass_available`'s identity-based comparison on a confirmation review (B.4, task 007, `state.root_cure_task_id`), which follows this field back to the cure task's own root finding rather than ever comparing a finding id's spelling or its `clause` text. Absent on every ordinary rejection-derived cure task, on every re-take/reopened-record task `insert_cure_tasks` also writes, and on a remedy task (#209 defect 4) -- exactly the same absence discipline `tasks[].remedyFor` above already holds to for the fields it does not apply to. |
-| `tasks[].reviewProbes` | array of strings | v0.43 requirement A.2: present only on a review-cure task built from a finding whose probe directory (`<run dir>/artifacts/review-probes/<attempt>/<n>/`, `n` the finding's 1-based position in the review's findings list) held regular files when the cure was inserted, and on a task that replaces such a cure (`supersedes`; `state.carry_review_probes`): the absolute paths of those files, also listed in the task's `description` under `### Reviewer probes`. Absent otherwise -- the same absence discipline as `remedyFor`. Where the files come from: every runner start of a review dispatch whose findings can become cures (the final review, a phase review and the mid-plan review; not the mid-run petition adjudication or a peer verdict gate) -- an infrastructure retry of the same iteration, a judge retry and a crashed attempt's re-ask each included -- is given a fresh random attempt id -- never the iteration number, whose slot an interrupted iteration reuses -- and the probe directory `<run dir>/artifacts/review-probes/<attempt>/`, rendered in its prompt under `## Reviewer probes`; the id of the latest start, whose result is the one the engine acts on, is kept in the one-line file `<run dir>/artifacts/review-probes/latest` (no `status.json` key and no event, so a run with no probes reads exactly as on 0.42), which is how a cure taken after a restart still knows the accepted attempt, and a phase review's record (`artifacts/phase-reviews/<phase>-r<round>-review.json`) carries it as `probeAttempt` beside `findings`. `review.md` tells review to copy the test proving blocking finding `n` into `<dir>/<n>/`, `n` being the finding's 1-based position in the `findings` list it writes; the engine keeps each finding's original position through the filtering of a cure pass (residual and waived findings), the phase record and an input park, with no schema field (`FINDING_SCHEMA` is unchanged), and ignores any other attempt's directory. A peer verdict gate's cure carries none. What the prompts say of them (built for the case, absent for a cure without probes; none names this repository's own test documentation or runner wrapper): the worker's `## Fixing a review finding` section is followed by a step telling it to commit the probes as regression tests in the project's own test layout with its own runner, and to rewrite a probe that asserts behaviour the PRD does not require, saying so in the commit message; verify's `## Checking the rule, not just the listed cases` section tells it to run those committed tests and reject when one fails or was never committed; a confirmation review's `## Confirmation review` section lists, under `### Reviewer probes of the previous pass's cures`, the previous granted pass's cure tasks that carry `reviewProbes` and tells review to run their committed regression tests before writing any new probe |
+| `tasks[].reviewProbes` | array of strings | v0.43 requirement A.2: present only on a review-cure task built from a finding whose probe directory (`<run dir>/artifacts/review-probes/<attempt>/<n>/`, `n` the finding's 1-based position in the review's findings list) held regular files when the cure was inserted, and on a task that replaces such a cure (`supersedes`; `state.carry_review_probes`): the absolute paths of those files, also listed in the task's `description` under `### Reviewer probes`. Absent otherwise -- the same absence discipline as `remedyFor`. Where the files come from: every runner start of a review-hat dispatch (the final review, a phase review, the mid-plan review and the bounded mid-run petition adjudication; not a peer verdict gate, which is a different hat) -- an infrastructure retry of the same iteration, a judge retry, a crashed attempt's re-ask and a contract re-ask of its reply each included (a contract re-ask that reaches the model, not a repair the engine takes from a fenced block of the reply's own text; the re-ask's directory starts as a copy of the probes of the original dispatch whose reply it repairs, never of an earlier re-ask's, and the review findings files (`review-findings.md`, `review-findings.json`) are put back before every re-ask as the original dispatch wrote them, byte for byte and each file on its own (content that is not UTF-8 is copied back, never decoded, and neither stops the other file or the re-ask) -- written from the bytes the ladder read from the original reply before any re-ask ran and read back after, so a put-back counts as done only when the files then hold exactly those bytes, whatever became of the on-disk snapshot in `<run dir>/artifacts/review-reask-origin/` (its manifest or a copy could not be written, or a re-ask wrote over it); that snapshot is kept while the ladder runs only for a process killed mid-ladder, put back at the next engine start (a snapshot a file could not be restored from stays for the start after), and is dropped when the ladder ends; the files are put back too when every re-ask fails, and a re-ask's reply that is accepted keeps its own rewrite -- so a file a discarded re-ask wrote, moved or removed, and a findings list it rewrote or deleted, never reaches a later re-ask or a cure, and its prompt says so, while a probe the accepted re-ask moves to a finding's corrected position stays with it through the phase record, a park and a restart) -- is given a fresh random attempt id -- never the iteration number, whose slot an interrupted iteration reuses -- and the probe directory `<run dir>/artifacts/review-probes/<attempt>/`, rendered in its prompt under `## Reviewer probes`; the id of the attempt whose reply the engine acts on (the latest start; after a contract re-ask, the re-ask that repaired the reply, or the original start when every re-ask failed) is kept in the one-line file `<run dir>/artifacts/review-probes/latest`, except that a petition-only adjudication start or re-ask gets a directory (and the path and position rule in its prompt) but never becomes `latest`: its replies create no finding-derived cure and supply no finding probes (a REFUTED `substance` remedy still inserts its remedy cure, `remedyFor`, which carries no `reviewProbes`), so they do not disturb the accepted attempt or the original finding positions a finding-derived cure reads; the review findings files (`review-findings.md`, `review-findings.json`) as the episode found them are held in `<run dir>/artifacts/review-channel-hold/` and put back when it ends (a file that was absent is removed), and a hold a killed process left is released when the next engine episode starts, so neither the adjudication's first call nor a re-ask of it can change which findings, or which positions, a later finding-derived cure reads, and its prompt says the reply is petition-only. That does not depend on the put-back: when a finding-producing review's reply is settled (its dispatch returned, and again when its contract ladder ended -- the final review, a phase review and the mid-plan review; never a petition-only dispatch) the engine records the review findings files as that review was accepted with them in `<run dir>/artifacts/review-accepted/`: a manifest (`held.json`) naming each file's SHA-256 is written first, then a copy of each file -- the original reply's bytes as the ladder read them when it acts on the original reply (every re-ask failed, whatever any put-back did), the answering re-ask's when it acts on a repaired one; and the original reply's files are only those its dispatch itself supplied (the accepted-dispatch isolation rule): as every review runner start begins the engine notes each findings file's bytes and identity (device, inode, modification and change times, size), and when a finding-producing dispatch returns a reply the engine acts on, a file its last start left untouched -- what an interrupted or infrastructure-retried start, a cancelled petition runner still unwinding or a killed process left there -- is removed from the sidecar and never recorded, so a rejection that writes no findings files supplies no findings, its contract re-asks start from none, and no finding-derived cure follows from it, in the same engine or after a restart; and a file it did change is its own only when no other writer of the findings files was alive at any moment while it ran -- another review runner start, a contract re-ask (a cancelled petition re-ask's runner is not stopped by the cancel and may still be running) or a contract ladder's thread, of this supervisor or of one started afresh over the same run directory in the same process -- else the dispatch's findings are recorded unavailable, as are a repaired contract re-ask's when another writer was alive while it ran, so a draft such a writer adds while the next review runs creates no cure and lists no probe, whether or not that review writes findings of its own (the isolation is promised only from writers of the running engine process whose review has not returned; it is not promised for a process that outlives its review or its engine, such as a hat a dead engine left running, whose late writes are a residual and are not tracked on disk); a contract ladder cut short by a cancel starts no further re-ask and puts nothing back after it (findings files that cannot be read when the start begins or when the dispatch returns are recorded unavailable; in a run directory no review dispatch of this engine has run in -- no `review-probes/` and no record, one a 0.42 engine wrote -- the files its first start finds are taken as they stand, while files present after a phase review cleared the record are never so taken), and the prompt of a finding-producing dispatch says only the findings files it writes are its findings -- and every finding-derived cure (the cure pass, the rejection's curability and ladder decision, a phase review's record and its markdown, the mid-plan review's cure) reads its findings and their original positions only from bytes matching those digests: the copy, else the live file while it still holds the same bytes. The live files are never read otherwise: when no bytes match -- the copy could not be written and a draft has since replaced the live file, the manifest itself could not be written, or the files a repaired re-ask started from could not be put back before it ran (recorded as unavailable, with a `review.accepted_findings_unavailable` event, as is a manifest that could not be written) -- the reader returns a contract error and no finding-derived cure is derived at all, so a draft a petition-only reply or a cancelled runner still unwinding wrote after the put-back, or one a put-back failed to replace, creates no cure and moves no probe, before or after a restart. A phase review that clears the findings files marks the record cleared; until the next review is accepted, and in a run directory with no record and no `review-probes/` (one a 0.42 engine wrote), the findings files are read as they stand, since no review dispatch of this engine has written them since, and a petition-only dispatch first records them as they stand before it runs (the probe attempt itself needs no `status.json` key and no event, so a run with no probes reads exactly as on 0.42), which is how a cure taken after a restart still knows the accepted attempt, and a phase review's record (`artifacts/phase-reviews/<phase>-r<round>-review.json`) carries it as `probeAttempt` beside `findings`. `review.md` tells review to copy the test proving blocking finding `n` into `<dir>/<n>/`, `n` being the finding's 1-based position in the `findings` list it writes; the engine keeps each finding's original position through the filtering of a cure pass (residual and waived findings), the phase record and an input park, with no schema field (`FINDING_SCHEMA` is unchanged), and ignores any other attempt's directory. A peer verdict gate's cure carries none. What the prompts say of them (built for the case, absent for a cure without probes; none names this repository's own test documentation or runner wrapper): the worker's `## Fixing a review finding` section is followed by a step telling it to commit the probes as regression tests in the project's own test layout with its own runner, and to rewrite a probe that asserts behaviour the PRD does not require, saying so in the commit message; verify's `## Checking the rule, not just the listed cases` section tells it to run those committed tests and reject when one fails or was never committed; a confirmation review's `## Confirmation review` section lists, under `### Reviewer probes of the previous pass's cures`, the previous granted pass's cure tasks that carry `reviewProbes` and tells review to run their committed regression tests before writing any new probe |
 
 The harness picks the task before each worker iteration
 (`engine.scheduler.select_next_task`): the first `validation-failed` task, else the first
@@ -4720,6 +4992,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `reflect_tombstone_cleared` | `path` | a successful reflect attempt removed a stale `reflection/FAILED.md` left by an earlier one (§12.2) |
 | `reflect_skipped` | `attempted`, `signal`, `reason` | a signal was taking the engine down, or a spend cap on `reflect` or `total` refused the reflection (`attempted: false`) or interrupted it mid-attempt (`attempted: true`; `signal` is null in both; §4.5), so the reflect phase rendered no verdict (§8.4) |
 | `spend.warning` | `hat`, `level`, `approach`, `cap`, `spend`, `threshold`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a cap's spend first reached 80 % of it (`threshold` is `0.8`), once per overall cap and once per approach for a per-approach cap (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `approach` the approach it was reached in. The engine POSTs the same fact to the configured notifier (a `notification.sent`/`notification.failed` event follows). Emitted only on a run with `spend_caps` |
+| `budget.warning` | `budget`, and `used`, `limit` (`iterations`) or `deadlineAt`, `remainingS` (`deadline`) | written at an iteration boundary, before the next iteration is counted and before its `iteration.start`. `iterations`: `used`, the iterations counted against the budget (every refund subtracted), is at least 80 % of `limit`. `deadline`: the seconds left to the current deadline (`deadlineAt`, extensions included; `remainingS`, never below 0) are at most 20 % of the time from this launch's start to that deadline. Once per crossing: status.json `budgetWarned` names the budgets warned about, a budget that is no longer near at a later boundary leaves it and can warn again. Needs no notifier and changes no decision |
+| `plan_review.rejected` | `approach`, `revisionsUsed`, `settled` | the peer plan reviewer objected, or named no usable verdict, and the engine acted on it. `settled: false`: the planner gets another revision, and `revisionsUsed` counts that one. `settled: true`: the plan goes ahead regardless (the revision bound is reached, or the revision is refused over recorded work), and `revisionsUsed` is the number already used. An approval, and the re-ask of an interrupted reviewer, write none |
 | `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `action` is `replan` (a per-approach cap on a non-last approach, from any step), or `exhausted`, whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
 | `spend.unpriced` | `hat`, `model`, `rate`, `counted`, `number`, `kind`, `provider` (the last two when the model's provider carries a cap: `kind: provider`) | v0.39 (#321): an iteration on a capped hat (v0.40: or on a capped provider, whose overall and per-approach counters take `counted`) came back unpriced and was counted at the highest rate the pricing chain knows for the model's family (`rate`, USD per million tokens per counter), `counted` dollars (§4.5) |
 | `spend.interrupted` | `hat`, `level`, `cap`, `spend`, `overshoot`, `source`, `iterationHat`, `kind` (provider caps only: `provider`) | v0.39 (#321): a live iteration's running cost plus the capped key's own prior spend (the hat's counter for a hat cap, the provider's counter for a provider cap, the run total for `total`) reached a spend cap and the runner ended the iteration through the `iteration_timeout_s` kill path (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `spend` is the figure at the crossing, `overshoot` is `spend - cap`, `iterationHat` the hat that was running. Emitted only on a run with `spend_caps`; the next dispatch check then applies B.2 |
@@ -4756,6 +5030,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `pre_review_gate.passed` | `approach`, `passId`, `judge`, `planPhase` (phase passes only), `exitStatus` (`0`), `timedOut` (`false`), `repairTaskId` and `rerun` (`true`; only for the rerun after a repair) | v0.43 requirement A.3: the project's `pre_review_gate_cmd` exited 0 for a granted cure pass whose cure tasks and replacements had settled; the pass carries on to its confirmation review. Emitted by `LoopSupervisor._run_pre_review_gate_if_due`, once per episode (none for an episode an abort ended) |
 | `pre_review_gate.failed` | `approach`, `passId`, `judge`, `planPhase` (phase passes only), `exitStatus` (`null` on a timeout), `timedOut`, `outputTail` | v0.43 requirement A.3: the gate exited non-zero or ran past its timeout (the iteration cap or the job's remaining time, whichever is less); `outputTail` is the last 4,000 characters of its output with every known secret redacted. The first failure of a pass also carries `repairTaskId` (the one repair task it inserted; the hold stays); a failed rerun carries `repairTaskId` and `rerun` (`true`), and releases the hold: the pass carries on to its confirmation review |
 | `review.finding_downgraded` | `approach`, `clause`, `evidence` | v0.27 requirement B.3 (#274, task 006); cure-01-01 (VG-01): on a CONFIRMATION review (`LoopSupervisor._is_confirmation_review` -- at least one `cure-lineage.json` entry naming the approach under review has `kind: "granted"`, and the rule reads the most recent of those, `LoopSupervisor._latest_granted_cure_pass`; a `kind: "remedy"` entry, a REFUTED-petition remedy insertion, never triggers this on its own and never replaces or narrows which granted pass's own findings the rule below reads), a `severity: "blocking"` finding carrying no `reopens` value that resolves to one of the current confirmation section's own listed cure task ids (cure-01-02-2, PRD B.3/B.5: `LoopSupervisor._confirmation_review_listed_cure_task_ids`, itself keyed on that same most recent GRANTED pass; an unrelated or unresolved `reopens` string is treated exactly like no `reopens` at all) and no `regression: true` (the failure is caused by a change inside the diff range the confirmation review was told to check) is downgraded to `severity: "residual"` BEFORE the verdict is computed -- `findings.apply_confirmation_review_downgrade`, applied inside `LoopSupervisor._review_findings_channel`, so every reader of that list (`_review_contract_ladder`'s entry check and re-ask validation, which run BEFORE `_review_verdict`; `_review_verdict`'s schema/contract checks and its `review.verdict_recomputed` residual-recomputation branch; `_review_success_verdict_label`, `_review_rejection_signature`) sees the post-downgrade severities -- a `{"verdict": "verified"}` reply beside an unlinked blocking finding is therefore accepted without a re-ask. Emitted once per downgraded finding per review pass, however many times the channel is re-read. `reopens`/`regression` are both optional, undeclared-required additions to `FINDING_SCHEMA` -- no new REQUIRED field. Two things always stay blocking with neither field, never downgraded: an exposed secret, and a requirement whose behaviour is absent altogether (`findings.confirmation_review_exempt`, reading the finding's own optional `always_blocking_exception` field -- `"exposed_secret"` or `"absent_behavior"`, its only two accepted values -- never a text match over `clause`/`evidence`). Never emitted on a first review of an approach (no GRANTED `cure-lineage.json` entry yet) or from the bounded mid-run adjudication episode or mid-plan review (`mid_run=True`; neither folds in the confirmation-review section) |
+| `review.accepted_findings_unavailable` | `approach`, `reason` | PRD v0.43 A.2.1: the engine holds no trustworthy record of the accepted review's findings (`artifacts/review-accepted/held.json` says `unavailable`, or could not be written) -- the files could not be read (when the accepted dispatch's last runner start began, or when it returned), another writer of the findings files was alive while that start or the answering contract re-ask ran, the record could not be written, or a repaired contract re-ask ran over findings files that could not be put back first -- so no finding-derived cure is derived from them. Optional, additive |
 | `task.dependency_repointed` | `taskId`, `removed` (the ids dropped, sorted), `added` (the ids gained, sorted), `dependsOn` (the new full list), `reason`, `source` (`"worker-repoint"`, `"cure-insertion"`, `"steer-replacement"` or `"resolver-replacement"`) | #209 defect 7, widened by task 003 (requirement E.1) and task 004 (requirement E.2): an existing task's whole `dependsOn` list was replaced -- from a worker's own optional `proposed_task_updates` report (`state.apply_worker_dependency_repoints`, `source: "worker-repoint"`), or from one of two engine-driven re-points that both write `source: "cure-insertion"`: `state._repoint_dependents_onto_cure_task`'s dependent-repointing of a cure insertion, and `petitions.apply_confirmed_petition_adjudications` adding a CONFIRMED entry's `replacement_task_id` to each dependent of the `petitioned` task it settles (the settled edge stays, so `removed` is empty) -- one event per dependent whose write actually changes, either way -- the ACCEPTED-write sibling of `task.dependency_edge_rejected`, whose `taskId`/`reason`/`source` field names it copies. Standing for the worker-repoint write is `state.task_blocked_by`'s own derived doom over a `pending` task; only a `failed`/`skipped` edge may be dropped and the replacement may name none at all; the entry's mandatory `reason` also lands on the task's own `notes`, because the lint can check the graph's shape but never the semantic claim that the new edge carries the dead one's work, so this event plus that note are what let review and the operator judge it after the fact. Standing for a `"cure-insertion"` write is either the finding's own naming of a `failed` task in its `clause`/`evidence`, or a CONFIRMED petition adjudication naming the `petitioned` task's own obligation; its `reason` is a fixed sentence naming what covers the removed task's scope (or, for a CONFIRMED settlement, naming the replacement), and lands on `events.jsonl` only, never on the dependent's own `notes` |
 | `petition.remedy_task_inserted` | `approach`, `obligation`, `taskId`, `finding` | #209 defect 4: a REFUTED petition adjudication whose remedy is WORK (`remedy_type` resolving to `substance`) became one cure task (a chain of them for a marked list longer than five items, PRD v0.43 A.6: one event per part, each `finding` carrying `chain_part`/`chain_parts`), through the same `state.insert_cure_tasks` call review's own cure pass makes (`petitions.refuted_remedy_cure_findings` decides, `LoopSupervisor._insert_refuted_remedy_tasks` writes) -- one line per inserted task, `finding` the synthesized blocking-finding record verbatim, mirroring `approach.cure_pass`'s own `findings` key. Emitted from the mid-run adjudication episode (§4.6) and from an ordinary run-ending review pass alike (v0.23 requirement D.2, task 019, #220 -- before that task the call was restricted to the mid-run episode, the one dispatch site whose inserted task the worker loop was guaranteed to act on; v0.23 requirement D.1's own new `review_cure_pending_at_verified` terminal-success blocker for a non-terminal `review-cure`-origin task made an approach-end insertion safe too), and it increments NEITHER `curePasses` nor `gateCurePasses`, so a remedy can never spend `cure_pass_ceiling` out from under review's or the peer verdict gate's own cure pass |
 | `task.verify_skipped_exhausted` | `taskId`, `validationAttempts`, `limit` | a task reached the verify dispatch in `awaiting-validation` with its verify budget already spent (`validationAttempts >= VALIDATION_ATTEMPT_LIMIT`); no verifier ran, and the task moved to `failed` with `failureKind: validation-exhausted` in the same step |
@@ -7150,7 +7425,10 @@ no transcripts at all renders `(no transcript yet)`.
 `?follow=true` replays the (possibly tail-limited) snapshot and then continues
 live from where that snapshot's *true, untailed* end was — the byte offset of
 the last iteration's `output.jsonl` at snapshot time, plus whether that
-iteration had already ended. Anchoring on the untailed end is what stops a
+iteration had already ended. That end is read in the same step as the snapshot,
+not after the replay has been read by the client, so an iteration that runs while
+a slow client is still reading the replay is streamed, never taken as part of the
+snapshot. Anchoring on the untailed end is what stops a
 `tail`ed follow from re-emitting or skipping lines at the handover. From there
 the follower walks forward: emit the `start` boundary for an iteration it has
 not opened, stream new bytes as they land, emit the `end` boundary once
@@ -7236,7 +7514,14 @@ containers, follows them, steers them, and reads their run dirs. It lives in
 `src/ralphd/cli/` — `main.py` (the parser and every command), plus
 `log_render.py` for the transcript, `ui_server.py` for the hub (§11),
 `image.py` for the job-image hash, `patch.py` for reading a reflect phase's
-proposed diff, `versions.py` for the one dotted-version comparison, and
+proposed diff, `versions.py` for the one dotted-version comparison,
+`callbacks_store.py` for the callbacks directory (§3.3),
+`callbacks_register.py` for registering a callback, listing and removing,
+`callbacks_reader.py` for what of a run's record wakes a callback,
+`callbacks_launches.py` for a run's launches and their endings,
+`callbacks_caller.py` for one call of one callback command,
+`callbacks_schedule.py` for which calls are due, `callbacks_process.py` for the background process, `callbacks_service.py` for running it as a user service, `callbacks_payload.py` for the JSON of one,
+and
 `llm_profiles.py` for the profiles — on
 the standard library alone
 (`argparse`, `urllib.request`, `json`, `subprocess`, plus `yaml` for the
@@ -7293,6 +7578,7 @@ subcommand is mandatory.
 | `abort <id>` | terminate the job, recording state `aborted` |
 | `stop <id>` | shut down and remove an idle finished container |
 | `rm <id>` | delete a run's registry dir (`--force` stops a leftover container first) |
+| `on-event [<id>]` | register a command that is called on this machine when the run needs attention or ends (`--exec CMD`), list the registrations, remove them (`--remove [ID]`); `on-event install`, `uninstall` set the callback process up as a user service or take that away; exit `0`/`1`/`2`/`3`, §10.4 |
 | `repair <id>` | diagnose (or, guarded, patch) an inconsistent run dir |
 | `artifacts <id> …` | `ls`/`pull` the run's artifacts straight off disk |
 | `router <id> [ls\|show] [N]` | this run's router calls: which legal edge the router picked for an ambiguous state, and its own cost/tokens -- never a work iteration |
@@ -7321,6 +7607,27 @@ transcript, `status.json`'s fault and usage blocks, the run's own prose) is
 written by the engine atomically, so the run dir is authoritative for a live job
 and a long-dead one alike. There is therefore no live/snapshot distinction to
 report and no notice to print.
+
+**Callbacks in `status` and on removal.** For a run with a callback registration, and only
+then, `status` adds a `callbacks` line and a `--json` object `{"registered", "process",
+"failing"}`, with `error` beside a `process` of `down`: the number of the run's
+registrations; `running`, `restarted`, `down` or `not needed` (all of them idle, §3.3); and
+the failure record of each of their inboxes that is failing. It shows no command and changes
+no exit code. `rm` and the hub's delete share one removal sequence (`remove_run_state`),
+which, once the run directory is gone, removes the run's registrations and run file. A run
+directory that is still there keeps them, `stop`, `abort`, `pause` and `repair` touch
+neither. Deletion is one-way. The run directory is deleted first, with no callbacks lock held;
+once it is gone, the registrations and the run file are removed under the registry lock, and a
+user without a callbacks directory gets none. `on-event --exec` stores its registration and
+then, still under that lock, looks for the run directory: without it, it removes what it
+stored and exits `3`. So in either order of a delete and a first registration nothing is left.
+When the files cannot be removed, the run is deleted all the same: `rm` exits `0`, the hub
+answers as for any deletion, stderr (the hub's log) names the file in the way and the reason,
+and the callback process, started if it is not running, removes them at a later look and does
+not end before (§3.3). A refused registration that cannot take out what it stored, and a
+failed `start --on-event`, report it and leave it to the process in the same way. A `start`
+that uses the id again, with `--on-event` or without, removes such leftovers before it resolves
+or builds the job image, and exits `1` there when it cannot (§10.2).
 
 `logsf <id>` is an alias for `logs <id> --follow`, and `logs <id> -100`,
 `-100f` and `-f` are tail-style shorthands. Argparse cannot parse a bare
@@ -7366,6 +7673,7 @@ returns immediately.
 | `--model-strategy` (retired) | n/a | same shape as `--fast-model` above -- accepted-but-hidden, refused with exit `2` naming the replacement |
 | `--thinking LEVEL` | unset | `pi` thinking level |
 | `--price-strategy S` | `none` | derive a cost for routes the provider does not price (or prices with an implausible zero): `aws` uses the built-in Bedrock rate table (§8.6) |
+| `--on-event CMD` | none | registers `CMD` as a run callback of the new run (repeatable; below) |
 | `--notifier-url URL` | unset | endpoint the notify hat tool POSTs operator updates to (PRD requirement B.2, #197); written to `job.yaml` as `notifier_url` (§10.2 precedence: `RALPHD_NOTIFIER_URL` beats it; without the flag a `--template`'s own `notifier_url:` key (§6.7) or a hand-set key in the run's own `job.yaml` still reaches it; unset means unconfigured) |
 | `--review-clone-protocol PATH` | unset | workspace-relative executable the `review` and `verdict_gate` hats run inside their disposable clone to prove the clone is measuring itself, in place of the prompts' Python `pip install -e .` / `__file__` recipe (#208); written to `job.yaml` as `review_clone_protocol` (so `resume` replays it), and reachable without the flag via a `--template`'s own key (§6.7) or a hand-set key in the run's own `job.yaml`. Rendered to every hat as the `## Disposable-clone protocol (operator-authorized)` block; the engine neither runs nor validates it. Unset leaves the prompts' Python recipe in force, which a product with no `pyproject.toml` cannot satisfy |
 | `--llm PROFILE` | `host` | `host`, `none`, or a name under `<registry>/llm-profiles/` |
@@ -7488,6 +7796,82 @@ default reference. Every step down from the recorded image is a warning on
 stderr naming what could not be reproduced; none of them refuses the resume
 (§3.2).
 
+**Run callbacks at launch** (`cli/callbacks_register.py`). `start --on-event CMD`
+(repeatable) puts a registration for each distinct command, and the run's first
+launch, on disk before `docker run`; the registration starts at the beginning of the
+record, so no event is missed, even when the run ends before `start` returns. `start
+--json` then adds `"callbacks": ["cb-…"]`, and without the option its output has no
+such field. An empty command or one longer than 8 KiB exits `2` before anything is
+created. A registration that cannot be stored exits `1` before `docker run`, after
+removing what `start` had created. A failed `docker run` removes the registrations
+and the run file with the run's directories, its control directory included. A
+callback process that cannot be started changes no exit code. When an argument begins
+with `--on-event` or an accepted abbreviation of it, no usage error of `start` repeats
+an argument, which can be part of an unquoted command (§10.4 has the whole rule).
+
+**An id used again.** Every `start`, with `--on-event` or without, removes the
+registrations and the run file that a deleted run of the same id left
+(`callbacks_register.forget_previous`), after it has found no run with that id and before
+it resolves or builds the job image, so that no old callback is called for the new run.
+A registration has its run file (§3.3), so
+the run file alone marks that an id has callbacks. Without one, or when it cannot be
+looked up, `start` lists and reads nothing else of the callbacks and goes on: what
+cannot be listed or read there changes neither its output nor its exit code, up to a
+callbacks directory without any access. With one, the files are a deleted run's:
+`start` removes the registrations of the id and then the run file. If it cannot, it
+exits `1` with no image built and nothing created, says that the callbacks are left from
+a deleted run of that id and names the path to remove: a file it cannot remove, a registration file
+that keeps the run file (§3.3), or a directory it cannot list.
+
+**Stated limit:** a callback of a deleted run can be called for a new run with the same
+id only if the delete could not remove it, the background process has not removed it
+since, the callbacks directory could not be looked at when the id was used again, and
+no first line of the old record had been noted for it. In every other case the new
+record's first line shows that the run is another one (§3.3), and the old registration
+is removed; until the new record has that line, nothing is called for it. The worst case
+is that what was left stays registered for the new run and is called for its wake-ups
+until it is removed (`on-event --remove`, `rm`); the run itself is never touched. A first
+line is noted in a registration made when the record had one, else with the first
+successful call; the callback process also remembers the one it read, as long as it runs.
+
+**The launch lock.** While `start` or `resume` replaces the container of a run that
+has registrations, it holds a `flock` for that run in the callbacks directory: from
+before `resume` checks whether the container is running, across the port retries of
+`docker run`, until the new container's id is in the run file, and never while it
+follows the run (`--no-detach`). A second `resume` waits for the lock and checks
+after it has it. While the lock is held, the process looks for no ending of that
+run, neither in docker nor in the record nor in the run file, and decides on no
+call that delivers one. A call with an ending that was decided before keeps the lock
+shared until its command has been started, not while the command runs, and `resume`
+waits that long. A look at docker keeps it in the same way until docker has been
+started; one that is under way when `resume` takes the lock is discarded (§3.3). If
+the CLI dies, the kernel releases the lock and docker is asked (§3.3), so a run that
+was registered and never got a container is reported as `container_died`.
+
+`resume` changes the run file just before `docker run`, in one write: the new
+launch, which makes idle registrations live again, and the previous launch's ending
+where one is due. A failed `docker run` takes back what it wrote; an ending that was
+there before stays. A registration made meanwhile then has that launch as the latest
+one again and gets its ending. A `resume` that stops earlier has changed nothing in
+the run file. It then makes sure that the process runs. A callbacks directory it
+cannot use is named on stderr and changes no exit code. `doctor --fix` resumes
+through the same code. For a run without a registration, `resume` writes
+`recordOffset` (§3.3) and does nothing else of this.
+
+`resume` tells a run with a registration by its run file and the registrations that can
+be read. A run file that cannot be looked up says nothing either way: without a readable
+registration of the run, also because the registrations cannot be listed, `resume` then
+goes on as for a run without one and names nothing. Beside a run file, a registration
+file that cannot be read can be this run's, so it counts as one: the launch lock is taken
+and the launch added. Registrations that cannot be listed are named on stderr there.
+
+- **Stated limits:** register after `resume` has returned, since a first
+  registration that races one can take the previous launch's ending for the current
+  one. A resume by an older `ralphctl`, or from another user's account, adds no
+  launch: its wake-ups and its ending may not be delivered. The same holds,
+  with nothing said, for a resume that can neither look up the run file nor read a
+  registration of the run: nothing tells the run from one without callbacks.
+
 **A resumed run always appends an explicit `running` state event.** The engine
 emits it unconditionally at startup (`src/ralphd/engine/loop.py`, carrying
 `resumed: true|false`), so `events.jsonl` — which is append-only across
@@ -7575,9 +7959,19 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 
 stderr, not stdout, so `--raw` keeps its byte-for-byte wire contract and a pipe
 into `jq` or `tee` behaves identically for a live and a dead run. A `--follow`
-against an unreachable run prints that snapshot and returns cleanly with
-`… (nothing to follow)` appended, instead of hanging on a container that will
-never answer. `--iteration n` reads from disk the same way. A run id with no
+is narrower: it prints that snapshot and returns cleanly with `… (nothing to follow)` appended
+only when nothing listens at the run's API (connection refused, or no API
+address recorded) or the run is over (its `status.json` has a terminal state):
+a `GET /status` that times out while the run is not over does not end the
+follow, which goes on to follow the run. A followed stream that the engine ends
+exits `0`. One that is cut while the run is not over exits `4` with one line on
+stderr that the output is incomplete because the connection ended; `ralphctl`
+does not reconnect. Whether a response was cut is read from its HTTP framing:
+it is whole only when the last chunk of a chunked body arrived (its `0` is
+enough, the line breaks after it carry no output), or all the bytes its
+`Content-Length` declares; one with neither framing cannot show that and counts
+as cut. The same holds for the backlog a pretty follow fetches
+first. `--iteration n` reads from disk the same way. A run id with no
 run dir at all is still exit `3`.
 
 A run whose `iterations/` dir is empty — it just started, or died before its
@@ -7874,6 +8268,55 @@ check, and the remedy text it prints, are one implementation shared with
 three surfaces can never disagree about whether a run is a zombie or recommend
 different next commands.
 
+**Run callbacks (`on-event`).** `on-event <id> --exec CMD` registers a command for an
+existing run, `on-event [<id>]` lists the registrations and `on-event <id> --remove [ID]`
+removes one or all of the run's. It works from the run directory and the callbacks
+directory (§3.3) alone, calls no API, and writes nothing into the run or config directory.
+
+- A registration starts at the end of the record's complete lines. What is still in force
+  there is delivered too, and only that: the open park (the last `input.parked` without
+  `timeoutAtPark: true` that no `input.answered`, `input.timed_out` or `state` other than
+  `awaiting_input` follows) and the latest launch's ending. Both are fixed at registration:
+  the park is stored in the registration, and its start position counts every ending but
+  the latest launch's as covered.
+- The same command for the same run keeps its id and changes nothing. It returns without
+  waiting for the callback process or a call.
+- Exit codes: `0`, also when the process cannot be started (the registration stands and
+  stderr says why); `1` when the callbacks directory cannot be used; `2` for a usage error
+  (an unknown option is one, never a run id), an empty command or one over 8 KiB; `3` for an
+  unknown run or registration id, or a run directory that cannot be read. The last refuses
+  registering, listing and removing for that run; the listing of all runs is printed first,
+  and stderr names each such run.
+- No output or error holds a registered command, not even part of it. One rule on the
+  arguments alone decides whether a usage error hides those it would quote. The first
+  argument that is a command of `ralphctl` is the command: `--remove status on-event` is a
+  `status`. For `on-event` they are hidden. For `start`, and when no argument is a command,
+  they are hidden if any argument begins with `--on-event` or an abbreviation of it that the
+  parser accepts, also as the value of another option. A usage error of every other command
+  says what it refuses. The exit code is `2` either way. **Stated limit:** `start` can hide
+  its arguments although no callback was meant, when another option's value begins with
+  `--on-event`; the other way round, a command line that names another command first is
+  treated as that command's.
+- The command is visible in the argument list of the registering `ralphctl` and in the
+  shell's history, so a secret belongs in a file that the command reads.
+- A callback works only while the client machine is on; what was not delivered before `rm`
+  is lost. A call is a hint, not the source of truth: it may repeat, carries no text written
+  by a model or a job, and can neither answer nor change a run. There is no webhook and no
+  remote target.
+- **The service.** `on-event install` and `uninstall` are the verbs only without `--exec` and
+  `--remove`. With a systemd user manager (`systemctl --user show-environment` succeeds),
+  `install` writes `ralphd-callbacks.service` in the user's unit directory, reloads, enables
+  and starts it, and says that it starts at boot without a login only with lingering enabled,
+  which it does not enable. On macOS it writes the launchd agent `ralphd.callbacks` and loads
+  it. A repeat restarts or reloads only when the definition changed. With neither it exits `1`
+  and says that callbacks continue with the next `ralphctl` command. `uninstall` disables and
+  removes what is there and exits `0` when there is nothing; when the manager cannot be
+  reached or does not disable the service it exits `1` and the file stays. For launchd only
+  exit `113` of `launchctl list ralphd.callbacks` (service not found) means not loaded: any
+  other failure is an error of either verb. An `install` that fails puts back the definition
+  that was there, so that a repeat makes the change. A stop by the service manager may kill a call
+  under way, which is then made again.
+
 ### 10.5 Inspecting a finished job
 
 `ralphctl status <id>` is the one-screen answer. It prefers the live API and
@@ -8028,7 +8471,7 @@ it is what an external orchestrator drives ralphd through, and it is
 deliberately sufficient to run a job end to end without ever parsing human
 output. It is honoured by `start`, `runs`, `status`, `tasks`, `watch`,
 `resume`, `steer` (including `--list`), `interrupt`, `pause`, `unpause`,
-`retry`, `budget`, `abort`, `stop`, `rm`, `repair`, `iteration`, `fault`,
+`retry`, `budget`, `abort`, `stop`, `rm`, `on-event`, `repair`, `iteration`, `fault`,
 `cost`, `docs`, `artifacts`, `doctor`, `config`, and the `ls`-style actions of
 `skills`, `creds`, `prompts` and `llm`. `logs` uses `--raw`
 instead, since its machine form is the engine's own NDJSON.
@@ -8093,7 +8536,7 @@ validation-failed / in-progress flags) beside the rendered cells.
 | `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing with neither the API nor a readable `status.json` in the run dir reporting a verdict; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
-| `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream` |
+| `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream`; a followed log stream cut while the run is not over |
 | `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container; `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
 | `130` | a follow was interrupted with Ctrl+C | `logs -f`, `logsf` |
 

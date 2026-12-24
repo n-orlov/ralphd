@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import struct
+import threading
 import time
 
 import pytest
@@ -1526,3 +1529,45 @@ def test_startup_log_scrub_hides_a_short_lined_value_however_the_streams_cut_it(
         lines = shown.splitlines()
         assert "engine: stdout checkpoint" in lines, (streams, shown)
         assert "engine: stderr checkpoint" in lines, (streams, shown)
+
+
+# --------------------------------------------------------------------------
+# another program on a dead run's port: no answer of an engine
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("answer", [
+    pytest.param(None, id="connection-reset"),
+    pytest.param(b"", id="closed-without-an-answer"),
+    pytest.param(b"220 not http\r\n", id="not-http"),
+    pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{", id="cut-short"),
+])
+def test_status_falls_back_to_the_run_dir_when_the_port_gives_no_http_answer(
+        ctl, answer):
+    rdir = _seed_status(ctl, "tst-foreign", state="failed")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(30)
+
+        def serve_once():
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(30)
+                conn.recv(65536)
+                if answer is None:  # close with a reset
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack("ii", 1, 0))
+                else:
+                    conn.sendall(answer)
+
+        host = json.loads((rdir / "host.json").read_text())
+        host["apiUrl"] = f"http://127.0.0.1:{server.getsockname()[1]}"
+        (rdir / "host.json").write_text(json.dumps(host))
+        thread = threading.Thread(target=serve_once, daemon=True)
+        thread.start()
+        res = ctl.run("--json", "status", "tst-foreign")
+        thread.join(30)
+
+    assert not thread.is_alive()
+    assert res.returncode == 0, res.stderr
+    assert "API unreachable" in res.stderr
+    shown = json.loads(res.stdout)
+    assert (shown["state"], shown["live"]) == ("failed", False)

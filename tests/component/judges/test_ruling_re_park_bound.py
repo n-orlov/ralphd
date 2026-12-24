@@ -23,7 +23,7 @@ from pathlib import Path
 
 from ralphd.engine import contracts, findings, transitions
 from ralphd.engine.runner import IterationResult
-from tests.conftest import supervisor_factory
+from tests.conftest import review_rewrites_its_findings, supervisor_factory
 from tests.component.judges.test_discretionary_gate import _CURE_REOPEN_FINDING, _lane_fixture_tasks
 from tests.event_wait import scaled
 
@@ -169,6 +169,7 @@ def test_a_ruled_rejection_in_a_fresh_approach_cures_like_any_other(tmp_path):
     sup1._approach = 2
     findings.write_findings_json(sup1.run.findings_json_file, curable_wall)
     sup1.runner.run = _rejecting_runner("same wall recurs in approach 2")  # type: ignore[method-assign]
+    review_rewrites_its_findings(sup1)
 
     assert _bounded(sup1._step_review()) == (
         "advance", "cure", "rejected_curable_pass_available")

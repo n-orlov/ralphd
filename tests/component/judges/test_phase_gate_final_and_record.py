@@ -22,6 +22,7 @@ from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _git, _init_workspace, _ok, _plan, _worker)
+from tests.event_wait import scaled
 
 _supervisor = scripted_supervisor(
     run_id="phase-gate-final", run_root="run", workspace="workspace",
@@ -70,7 +71,7 @@ def _run(tmp_path, fakes, *, peer_on, **cfg):
         tmp_path, {"planning": [_plan], "worker": [fakes.worker],
                    "review": [fakes.review], "verdict_gate": [fakes.peer]},
         peer_verdict_gate=peer_on, **cfg)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final
 
 
@@ -317,7 +318,7 @@ def test_archiving_copies_the_phase_records_and_the_next_approach_starts_empty(t
                    "review": [review]},
         max_approaches=2, peer_verdict_gate=False, cure_pass_ceiling=0,
         iterations=60)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     assert final == "succeeded", sup.run.read_status()
     # approach one ran its phase review and a rejecting final review
     assert reviews[0] == (1, True) and reviews[1] == (1, False)

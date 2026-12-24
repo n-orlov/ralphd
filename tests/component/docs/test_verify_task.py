@@ -32,8 +32,9 @@ PLAN = json.loads((REPO / "ci" / "shard-plan.json").read_text())
 
 
 def _component_modules(area: str) -> set[str]:
-    return {m for shard in PLAN["selections"]["component"]["shards"] for m in shard["modules"]
-            if tier_layers.area_of(m) == area}
+    # A module the plan splits by node sits in a shard's `nodes`, not its `modules`.
+    return {m for shard in PLAN["selections"]["component"]["shards"]
+            for m in vt.shard_plan.shard_modules(shard) if tier_layers.area_of(m) == area}
 
 
 def _chosen_component(chosen) -> set[str]:
@@ -94,7 +95,7 @@ def test_a_diff_over_two_areas_runs_both_and_names_the_plan_shards_they_sit_in()
     assert set(chosen["component"]) <= shard_ids
     for shard_id, modules in chosen["component"].items():
         planned = next(s for s in PLAN["selections"]["component"]["shards"] if s["id"] == shard_id)
-        assert set(modules) <= set(planned["modules"])
+        assert set(modules) <= set(vt.shard_plan.shard_modules(planned))
 
 
 def test_a_diff_that_touches_no_area_runs_unit_alone():
@@ -105,7 +106,8 @@ def test_a_diff_that_touches_no_area_runs_unit_alone():
 
 def test_a_diff_of_test_support_runs_every_area():
     chosen = vt.select(PLAN, ["tests/conftest.py"], TABLE)
-    all_planned = {m for s in PLAN["selections"]["component"]["shards"] for m in s["modules"]}
+    all_planned = {m for s in PLAN["selections"]["component"]["shards"]
+                   for m in vt.shard_plan.shard_modules(s)}
     assert _chosen_component(chosen) >= all_planned
 
 

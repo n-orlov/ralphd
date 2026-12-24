@@ -33,6 +33,7 @@ from tests.component.judges.test_phase_gate_ladder import _sup as _phase_sup
 from tests.component.judges.test_rejection_ladder import (
     APPROACH_LEFT_EDGE, CURE_EDGE, JUDGES, PARK_EDGE, _drive, _finding, _make,
     _status)
+from tests.event_wait import scaled
 
 from ralphd.cli.main import _format_gate_rejection_ending_lines
 from ralphd.engine import answer as answering
@@ -327,7 +328,7 @@ def test_abort_ends_a_parked_last_round_question(tmp_path, judge):
 
     sup.abort("operator abort")
 
-    assert asyncio.run(asyncio.wait_for(sup._step_paused(), 30)) == ("tail",)
+    assert asyncio.run(asyncio.wait_for(sup._step_paused(), scaled(30))) == ("tail",)
     assert _used(sup) == 1 and _cure_ids(sup) == []
 
 

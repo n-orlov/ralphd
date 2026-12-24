@@ -30,6 +30,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 M = "001"
 ORD = "002"
@@ -117,7 +118,7 @@ def _sup(root: Path, handlers: dict, tasks: list[dict], clock: Clock,
 
 
 def _go(sup: LoopSupervisor) -> str:
-    return asyncio.run(asyncio.wait_for(sup._run_job_core(), 30.0))
+    return asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
 
 
 def _events(root: Path, *names: str) -> list[dict]:

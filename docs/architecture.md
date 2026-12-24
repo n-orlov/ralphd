@@ -1829,7 +1829,8 @@ container and lets the CLI read state even when the container is dead.
 ~/.ralphd/runs/<run-id>/          # mounted at /run/ralphd in the container
 ├── status.json         # engine-maintained: phase, iteration, approach, verdict
 ├── host.json           # host-side facts ralphctl recorded: apiUrl, container,
-│                       #   workspace path(s), network, resolved image
+│                       #   workspace path(s), network, resolved image,
+│                       #   the record's size at the launch (recordOffset)
 ├── prd.md              # original PRD
 ├── composite-prd.md    # approach ≥2 only
 ├── tasks.json          # task state: the engine-generated view of the protected plan record (the record is authoritative; an external edit is reported and restored)
@@ -1999,6 +2000,53 @@ the agent never has to guess what's under `/workspace` from a directory
 listing. `host.json` records the mapping as `workspaces` (name→host path)
 instead of the single-mode `workspace` key, and `ralphctl resume` remounts
 every named workspace the same way on the fresh container.
+
+### Run callbacks: the client's own directory
+
+What a client machine knows about run callbacks is not run state and is not in the run
+directory, which the agent can write. It lives in
+`~/.local/state/ralphd/callbacks/` (`RALPHD_CALLBACKS_DIR` overrides it), one per user,
+mode 0700 with every file 0600, and `cli/callbacks_store.py` is the one module that
+reads and writes its JSON files:
+
+| file | one per | written under |
+|---|---|---|
+| `registrations/cb-<8 hex>.json` | command registered for a run | the registry lock (`registry.lock`) |
+| `runs/<run key>.json` | run with registrations | the registry lock |
+| `inboxes/<inbox key>.json` | command, across runs and registries | that inbox's lock (`inboxes/<inbox key>.lock`) |
+
+Beside them are a launch lock per run (`runs/<run key>.lock`), the script of each inbox
+(`inboxes/<inbox key>.sh`) and the log (`log`, at most 1 MiB, plus one older `log.1`). A
+run is its resolved state directory plus its run id; an inbox is the command, compared
+byte for byte. The JSON files are replaced atomically and carry `"schema": 1`, and one with a
+higher number is left alone and named in the log. The other files have no schema: the script
+is the command's text, also replaced atomically; the log is text to which lines are appended,
+renamed to `log.1` when it is full; and of a lock file only its size can mean something, which
+for a launch lock counts how often it was taken exclusively. All locks are `flock`s, so a
+killed holder frees them, and their files stay. Nothing about a callback reaches a run directory,
+a config directory or a container. A deleted run takes its registrations and run file
+with it: `remove_run_state`, the one removal sequence of `rm` and the hub's delete,
+removes them once the run directory is gone (`callbacks_register.forget_deleted`). The
+deletion is one-way: no lock of the callbacks is held while the directory goes, and nothing is
+put back. A first registration that races it is caught by `register`, which looks for the run
+directory after storing, under the registry lock. What either cannot remove is told on stderr
+and left to the callback process, which is started for it and stays until it is gone. Every
+`start` clears what a deleted run of its id left before it resolves or builds the job image
+(`callbacks_register.forget_previous`), and does not start the run if it cannot. It looks
+for that run's run file alone: every removal takes the registrations first
+(`Registry.drop_run`), so an id without a run file has no callbacks. Without one, or when it
+cannot be looked at, nothing else of the callbacks is read and the start is not held up; what
+that leaves of a deleted run is told from the new one by the first line of the record, within
+the limit in SPEC.md 10.2. The layout is in SPEC.md 3.3.
+
+**The callback process** (`cli/callbacks_process.py`) is the one long-lived process
+`ralphctl` starts on the host. There is one per user, held to that by the lock
+`process.lock`, detached from the command that started it, and it lives only while a
+registration is live or a deleted run's file is still to be removed: it reads the records,
+asks docker in a thread per run and starts one short-lived caller process per call. It runs
+no job and recovers none. SPEC.md 3.1 and 3.3 describe how it starts, ends and replaces
+itself after an upgrade. `on-event install` can also have the user's systemd or launchd run
+it at login (`cli/callbacks_service.py`).
 
 ## 4. Container engine
 
@@ -5088,9 +5136,25 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.1 verify is told why it rejected.** `LoopSupervisor._verify_task_extra` adds the previous
   rejection's `validationNotes` (last 4,000 characters, with a cut marker) to a verify prompt only
   when `validationAttempts` is above zero, so a first or reopened verify carries none.
-- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start gets a
+- **A.2 the reviewer's probes become the cure's regression tests.** Each review runner start, and each
+  contract re-ask of a review reply (`_review_contract_ladder`, seeded with the original reply's probes, never a discarded re-ask's,
+  and with the original's findings files put back before each re-ask and after an exhausted ladder from the bytes it read before
+  any re-ask, then read back (`_put_back_review_channel`); `review-reask-origin/` is only for a process killed mid-ladder), gets a
   fresh probe directory (`<artifacts>/review-probes/<attempt>/`, the latest attempt kept in the
-  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A finding
+  one-line `latest` file) and the reviewer files the test proving finding `n` under `<n>/`. A
+  petition-only adjudication never becomes `latest`, and `_hold_review_channel`/`_release_review_channel`
+  put the review findings files back when it ends (and at the next start after a kill). A finding-derived cure does
+  not depend on that put-back: `_record_accepted_review_findings` writes a manifest of each findings file's digest, then a copy
+  of the bytes, into `review-accepted/` when a finding-producing review's reply is settled -- only
+  the files that dispatch's own last runner start wrote (`_settle_review_dispatch_channel` compares
+  each file's bytes and identity with `_review_channel_fingerprint`'s, taken as the start began, and
+  removes a file left untouched, so a rejection that writes no findings supplies none; and it records
+  none at all when another writer of the files -- a review runner start, a contract re-ask, a contract
+  ladder's thread, tracked per run directory by `_review_channel_writer` -- was alive while the start
+  ran, `_ReviewWriterWindow`; a cancelled petition re-ask's runner keeps running, so this is what keeps
+  its late draft out) -- and
+  `_review_findings(accepted=True)` reads only bytes matching that digest (the copy, else the unchanged live file) for the cure pass,
+  curability, the phase ladder, the phase record and the mid-plan cure; with none it derives no cure. A finding
   keeps its original position through filtering, phase records and input parks, so a cure lists only
   its own files (`reviewProbes`, in its description); a replacement inherits them
   (`state.carry_review_probes`), and the worker, verify and confirmation-review prompts tell each hat to

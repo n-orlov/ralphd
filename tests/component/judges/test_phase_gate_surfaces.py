@@ -26,6 +26,7 @@ from tests.conftest import scripted_supervisor
 from tests.component.judges.test_phase_gate_cure import _rejecting, _seeded_sup
 from tests.component.judges.test_phase_review_dispatch import (
     _events, _init_workspace, _ok, _plan, _worker)
+from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -43,7 +44,7 @@ def _run(tmp_path, hats):
     _init_workspace(tmp_path / "workspace")
     RunDir(root=tmp_path / "run").update_status(state="starting")
     sup = _supervisor(tmp_path, hats)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 60))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(60)))
     return sup, final
 
 

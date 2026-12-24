@@ -26,6 +26,7 @@ from tests.conftest import ScriptedRunner, attach_runner
 from tests.component.judges.test_petition_hold_prompt_adjudication import (
     DEP_A, HELD, OBLIGATION, TITLE, _Parked, _completing_worker, _judge,
     _no_task_worker, _park_recorder, _run_to_park, _supervisor)
+from tests.event_wait import scaled
 
 
 def _chain_plan() -> list[dict]:
@@ -77,7 +78,7 @@ def test_a_chain_hold_confirmed_reselects_the_head_of_the_chain(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), 30.0))
+    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert runner.phases_seen[:2] == ["review", "worker"], runner.phases_seen
     assert seen[0]["claimed"] == [DEP_A], seen

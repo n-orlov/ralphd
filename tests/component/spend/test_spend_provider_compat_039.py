@@ -30,6 +30,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.component.spend import test_spend_enforcement as enf
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 AIGW = "aigw-openai"
 MODELS = {"planning": f"{AIGW}/gpt-5", "worker": f"{AIGW}/gpt-5",
@@ -69,7 +70,7 @@ def _events(root: Path, type_: str) -> list[dict]:
 def _continue(root: Path, caps: dict, handlers: dict):
     sup = sup_for(root, handlers, models=dict(MODELS), spend_caps=caps,
                   max_approaches=1, tasks=[dict(t) for t in TASKS_039], approach=1)
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), 120))
+    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     return sup, final, json.loads((root / "status.json").read_text())
 
 

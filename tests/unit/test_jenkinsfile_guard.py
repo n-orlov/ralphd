@@ -58,9 +58,9 @@ LANES = {"Lint": ("lint", 15), "Browser gate": ("browser-gate", 30)}
 # tier -> the commands its case arm must run, verbatim
 TIER_COMMANDS = {
     "lint": [
-        'scripts/run_bounded.sh 300 "lint venv build" -- ci/jenkins-venv.sh',
+        'scripts/run_bounded.sh 180 "lint venv build" -- ci/jenkins-venv.sh',
         'scripts/run_bounded.sh 60 "ruff check" -- .venv/bin/ruff check . --select E9,F63,F7,F821',
-        'scripts/run_bounded.sh 60 "layout guard" -- .venv/bin/python ci/check_layout.py',
+        'scripts/run_bounded.sh 180 "layout guard" -- .venv/bin/python ci/check_layout.py',
         'scripts/run_bounded.sh 180 "layout guard, collected markers" -- .venv/bin/python ci/check_layout.py --collect',
     ],
     "shard": [
@@ -97,9 +97,8 @@ TIER_COMMANDS = {
         'docker image rm -f "ralphd:test-${RALPHD_RUN_ID}" "ralphd:test-${RALPHD_RUN_ID}-base"',
     ],
 }
-# The inner bounds each tier has always had (a shard's and the browser gate's are the new
-# lanes' own); a tier may never raise them.
-TIER_BOUNDS = {"lint": [300, 60, 60, 180], "shard": [300, 1200], "browser-gate": [300, 600, 600],
+# The inner bounds of each tier; a tier may never raise them.
+TIER_BOUNDS = {"lint": [180, 60, 180, 180], "shard": [300, 1200], "browser-gate": [300, 600, 600],
                "extended": [600, 2400]}
 # The stage timeout of an extended shard, in minutes (ci/extended_plan.py's resources.minutes).
 EXTENDED_MINUTES = 55
