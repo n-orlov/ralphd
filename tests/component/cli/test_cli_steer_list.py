@@ -427,12 +427,19 @@ def test_real_engine_live_then_container_gone(live, hub_in_process, tmp_path, ca
     hold_file.touch()
 
     def applied_yet():
-        _, current = _cli_entries(
+        live_flag, current = _cli_entries(
             run.ralphctl("--json", "steer", "steercli", "--list"))
-        return current if current[0]["state"] == STEERING_APPLIED else None
+        return current if live_flag and current[0]["state"] == STEERING_APPLIED else None
 
     applied = _wait_for(applied_yet, what="the loop consuming the entry")
-    assert _hub_entries(server, "steercli") == (True, applied)
+
+    def hub_live():
+        # the hub gives the API 5 s and then answers off disk: one such answer of a
+        # busy engine on a loaded host says nothing about what the live one holds
+        answer = _hub_entries(server, "steercli")
+        return answer if answer[0] else None
+
+    assert _wait_for(hub_live, what="a live answer from the hub") == (True, applied)
 
     # the human table names the state and the operator's own --name
     table = run.ralphctl("steer", "steercli", "--list")
