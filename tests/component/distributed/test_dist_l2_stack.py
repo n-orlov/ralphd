@@ -18,6 +18,7 @@ from ralphd.testing import l2
 from ralphd.testing.l2.docker import DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
+from ralphd.testing.l2.stack import ROLE_LABEL
 from tests.l2_fakes import FakeDaemon
 
 REGISTRY = "registry.example:5000"
@@ -412,16 +413,24 @@ def test_the_scenario_deadline_starts_once_the_images_are_there(tmp_path, monkey
             rig.daemon.registry[f"{registry}/l2/{base}"] = {"linux/amd64"}
 
     def slow(host, args):
-        if args[0] in ("pull", "build"):
+        if args[0] in ("pull", "build") or "--rm" in args:
             rig.clock.now += 150                # each one alone outlasts the whole deadline of 100
 
     rig.daemon.fail.append(slow)
     with rig.up(deadline=100, reserve=30) as stack:
         assert stack.remaining() == 70          # all of the body's time
         run_all(stack)                          # and the roles' images are there to run
+        owned = stack.labels(**{ROLE_LABEL: "warm"})
     fetched = [a for _, a in rig.daemon.log if a[0] in ("pull", "build")]
     assert [a[0] for a in fetched].count("pull") == (2 if registry else 0)
     assert len(fetched) == 4    # a base and a top for each role, each once: start found them locally
+    # each role's image was started once, before any of the stack's own objects
+    warmed = [a for _, a in rig.daemon.log if a[0] == "run" and "--rm" in a]
+    assert [rig.daemon._labels(a) for a in warmed] == [owned, owned]     # for the reaper
+    assert [a[a.index("--entrypoint") + 2] for a in warmed] == [
+        rig.images.ref(r) for r in ("dist-controller", "dist-worker")]
+    verbs = [a[0] if a[0] == "run" else " ".join(a[:2]) for _, a in rig.daemon.log]
+    assert verbs.index("network create") > max(i for i, (_, a) in enumerate(rig.daemon.log) if "--rm" in a)
     assert rig.daemon.objects() == []
 
 

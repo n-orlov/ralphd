@@ -98,6 +98,17 @@ def built(tmp_path_factory) -> tuple[l2.Placement, ImageSet]:
     return placement, images
 
 
+def timeline(stack: l2.DistStack) -> str:
+    """The stack's timings, then each docker command of the scenario with the seconds since its
+    stack was up: where a failed scenario's time went."""
+    events = stack.records.events
+    up = max((i for i, one in enumerate(events) if one["event"] == "stack.up"), default=0)
+    said = [f"stack: {stack.timings}"]
+    said += [f"{one['t'] - events[up]['t']:7.2f} {' '.join(word[:40] for word in one['argv'][:6])}"
+             for one in events[up:] if one["event"] == "docker"]
+    return "\n".join(said)
+
+
 class Dist:
     """The controller and the two workers of one stack."""
 
@@ -302,6 +313,7 @@ def distributed(built: tuple[l2.Placement, ImageSet]) -> Iterator[Dist]:
             one.start_controller()
             yield one
         except BaseException:
+            print(timeline(stack))
             for name in stack.ids:
                 print(stack.log_tail(name, 60))
             raise

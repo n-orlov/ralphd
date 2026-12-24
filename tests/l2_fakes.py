@@ -11,7 +11,7 @@ from ralphd.testing.l2.docker import Docker, Result
 from ralphd.testing.l2.placement import Placement
 
 VALUE_FLAGS = {"--name", "--network", "--network-alias", "--memory", "--label", "--mount",
-               "-p", "-e", "--cpuset-cpus"}
+               "-p", "-e", "--cpuset-cpus", "--entrypoint"}
 # An image ref's role: what follows the registry path or the local prefix, without the tag.
 LOCAL_PREFIX = "ralphd-l2-"
 
@@ -251,6 +251,8 @@ class FakeDaemon:
             else:
                 break
         name = flags["--name"][0]
+        if "--rm" in a[:i]:                     # run to its end and gone
+            return Result(0)
         oid = self._id()
         networks = {net: set(flags.get("--network-alias", []))
                     for net in flags.get("--network", [])}

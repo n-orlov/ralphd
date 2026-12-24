@@ -43,6 +43,7 @@ from tests.e2e.test_dist_l2_docker import (
     STATE,
     Dist,
     _docker_up,
+    timeline,
 )
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
@@ -232,6 +233,7 @@ def proxied(built: tuple[l2.Placement, ImageSet]) -> Iterator[Proxied]:
             one.join(WORKER)
             yield one
         except BaseException:
+            print(timeline(stack))
             for name in stack.ids:
                 print(stack.log_tail(name, 60))
             raise
