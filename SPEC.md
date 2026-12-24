@@ -522,8 +522,8 @@ docker run -d --name ralphd-<run-id> --init \
   is kept. `rm` names each container the reap left for its `reap=no` (a `left
   container <id> (<name>)` line; `keptContainers` `[{id, name}]` in `--json` and
   in the hub's answer, both only when there is one). `remove_run_state`, the one removal
-  sequence, then goes: teardown (or the reap alone), run directory, config
-  directory, run callbacks. A job container or sibling docker would not remove,
+  sequence, then goes: teardown (or the reap alone), the proxy's socket
+  directory (§13.2), run directory, config directory, run callbacks. A job container or sibling docker would not remove,
   or a refused listing, raises `RunRemovalError` before any directory is
   touched (exit `5`, `500` from the hub); docker's missing-container answer
   counts as removed. The engine's own reap (role `sibling`) reads the same
@@ -718,6 +718,8 @@ callbacks keep their own per-user directory outside it (below).
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
 │   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset
 │   └── .lock
+├── sockets/<run-id>/            # the labelling proxy's socket directory, mounted into a job
+│                                #   with docker access whose image runs the proxy (§13.2)
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
 │   ├── .control-token (0600)  # unconditional; the mutating-only gate's secret
 │   └── .api-token (0600)      # only when --api-token was passed
@@ -1039,8 +1041,9 @@ The image is deliberately thin on toolchains and the agent runs as non-root `age
 so a job cannot `apt-get install` a missing compiler. The heavyweight answer is a
 derived image per job; the general answer is **run the toolchain work in a sibling
 container with the host workspace bind-mounted**, which keeps the shipped image
-unchanged. `ralphctl start --allow-docker` enables it by mounting the host docker
-socket (`RALPHD_DOCKER_SOCK`, default `/var/run/docker.sock`) and adding its group via
+unchanged. `ralphctl start --allow-docker` enables it by giving the job the host docker
+socket (`RALPHD_DOCKER_SOCK`, default `/var/run/docker.sock`), behind the labelling
+proxy where the image runs one (§13.2), and adding the socket's group via
 `--group-add <gid>` computed at launch.
 
 **That opt-in is root-equivalent, and there is no partial-trust variant.** A container
@@ -6006,6 +6009,10 @@ variable is left behind gets sent to the vendor's real endpoint and rejected (th
 observed failure: `AccessDeniedException: Invalid API Key format`). A prefix glob
 (`--forward-env 'AWS_*'`) is the safe way to keep a family intact.
 
+The variables of the launch contract for docker access (§13.2) are reserved: no flag of
+the three passes one on, a recorded setting with such a name is dropped on `resume`,
+`repair --env` records none, and each dropped name is told on stderr.
+
 Everything resolved at `start` is persisted per run, so a `resume` reproduces it
 byte-for-byte whatever the resuming shell happens to hold:
 
@@ -10449,7 +10456,7 @@ independently checks the workspace for "secrets in committed files".
 
 ### 13.2 Docker access
 
-`ralphctl start --allow-docker` mounts the host docker socket (default
+`ralphctl start --allow-docker` gives the job the host docker socket (default
 `/var/run/docker.sock`, overridable via `RALPHD_DOCKER_SOCK`) and adds its group
 with `--group-add <gid>`, computed at launch because the gid differs per host.
 Containers the job starts are **siblings** on the host daemon, not children.
@@ -10480,6 +10487,51 @@ and a flagged resume write the record atomically. The record lives in the config
 is writable from inside the container, and a grant the agent could write would
 be a root escalation on the next unattended resume. `ralphctl status` and the
 hub show it as `dockerAccess` / a `docker:` line (§5.2).
+
+**The launch contract.** Everything `ralphctl start` passes for docker access, so
+that another launcher can do the same. The image is one with the label
+`ralphd.docker-proxy=1`; `<sock>` is the host daemon's socket path.
+
+| passed | value | when |
+| --- | --- | --- |
+| mount | `<sock>:/run/ralphd-docker/host.sock` | always |
+| mount | `<registry>/sockets/<run-id>:/run/ralphd-docker-proxy` | always |
+| `--group-add` | the group id of `<sock>` | always |
+| `RALPHD_HOST_WORKSPACE` | the host path of the workspace | one unnamed `--workspace` |
+| `RALPHD_HOST_WORKSPACES` | a JSON object, workspace name to host path | named workspaces |
+| `RALPHD_HOST_RUN_DIR` | the host path of the run directory | always |
+| `RALPHD_RUN_ID` | the run id | always |
+| `RALPHD_RUN_LABEL_PREFIX` | the run's label prefix (§3.2) | a prefix other than `ralphd`, with docker access or without |
+| `RALPHD_DOCKER_REAP` | the run's `docker_reap` (§3.2) | always |
+| `RALPHD_HOST_DOCKER_SOCK` | `<sock>` | always |
+| `RALPHD_HOST_DOCKER_PROXY_DIR` | the host path of the socket directory; its presence tells the engine to start the proxy | always |
+
+These names are reserved (§6.6). The socket directory gets the ownership handling
+of the run directory: a launcher running as root gives it to the agent's uid.
+`start` removes one that a failed removal left under its id, and `rm` and the
+hub's delete remove it after the teardown and before the run's directories; a
+teardown that fails leaves it with them. A `start` that fails removes it with the
+run's directories.
+
+**An image without the label** gets `<sock>:/var/run/docker.sock` in place of the
+two mounts, neither `RALPHD_HOST_DOCKER_*` variable, and one warning line saying
+that labels are not enforced for this run. It is refused with exit `2` under
+another prefix than `ralphd`, under another `docker_reap` than `caller`, and while
+a container with this prefix and run id carries `<prefix>.reap=no`, which the
+older engine in such an image could remove (`rm` leaves such containers, so a new
+run that takes the id can meet them; the message names them). A listing that
+fails refuses too. An image that is not on the daemon is pulled before it is
+checked; a failed pull ends `start` with exit `1`. `start` decides all of this
+before it makes anything of the run. Without `--allow-docker` nothing is checked.
+`resume` mounts the socket at `/var/run/docker.sock` and passes neither
+`RALPHD_HOST_DOCKER_*` variable, so a resumed job has no proxy.
+
+**Every launcher gives each new run's engine a control token of its own**
+(`RALPHD_CONTROL_TOKEN`), with docker access or without; `ralphctl start` does.
+A dead run's recorded port can be taken by another run's engine, and the token is
+what makes that engine refuse a command meant for the dead one. An engine
+started without a token, such as that of an old run resumed without one, takes
+mutating requests without it, as before.
 
 **The images.** In both job images (`container/Dockerfile` and the derived
 recipe of §3.2) `/var/run/docker.sock` is a symlink to

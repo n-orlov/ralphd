@@ -230,6 +230,8 @@ class FakeDocker:
         # refs exist, and a successful `docker build -t <ref>` adds its tag (an honest cache).
         self.images: set[str] | None = None
         self.image_ids: dict[str, str] = {}   # a ref's content id; a ref not here answers fake_image_id
+        self.image_labels: dict[str, dict[str, str]] = {}  # a ref's labels; a ref not here has none
+        self.pull_error: str | None = None    # `docker pull` exits 1 with this stderr
         self.build_lines = 3                  # how many lines of output a build prints
         self.build_fails = False              # a build prints its output and exits 1, without its tag
         self.dockerfiles: list[str] = []      # the text of each build's `-f` file, read as it ran
@@ -325,7 +327,15 @@ class FakeDocker:
                 return "", 1, ""
             if "--format" in argv and argv[argv.index("--format") + 1] == "{{.Id}}":
                 return self.image_id(argv[-1]) + "\n", 0, ""
+            if "--format" in argv and argv[argv.index("--format") + 1] == "{{json .Config.Labels}}":
+                return json.dumps(self.image_labels.get(argv[-1])) + "\n", 0, ""
             return "", 0, ""
+        if cmd == "pull":
+            if self.pull_error is not None:
+                return "", 1, self.pull_error
+            if self.images is not None:
+                self.images.add(argv[-1])
+            return f"{argv[-1]}\n", 0, ""
         if cmd == "version":
             return "29.5.3\n", 0, ""
         if cmd == "logs":

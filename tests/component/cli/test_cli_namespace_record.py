@@ -149,6 +149,8 @@ def test_docker_reap_is_the_flag_else_the_config_else_caller_and_resume_keeps_it
         _config(ctl, docker_reap=filed)
     argv = ["--docker-reap", flag] if flag else []
     argv += ["--allow-docker"] if docker else []
+    # a strict value takes an image that runs the labelling proxy
+    ctl.fake.image_labels[IMAGE] = {"ralphd.docker-proxy": "1"}
 
     _start(ctl, *argv, env=env)
     assert _reap(ctl) == recorded

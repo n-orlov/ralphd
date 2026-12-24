@@ -4136,9 +4136,14 @@ image builds):
   socket. There is no partial-trust variant (socket proxies that allow `run`
   at all still allow arbitrary mounts). ralphctl prints a loud warning at
   launch; use only with PRDs you trust as much as your own shell.
-- **Mechanics.** ralphctl mounts the socket (default `/var/run/docker.sock`,
-  overridable via `RALPHD_DOCKER_SOCK`) and adds the socket's group via
-  `--group-add <gid>` (computed at launch — the gid differs per host). The
+- **Mechanics.** ralphctl gives the job the socket (default
+  `/var/run/docker.sock`, overridable via `RALPHD_DOCKER_SOCK`) and adds the
+  socket's group via `--group-add <gid>` (computed at launch — the gid differs
+  per host). For an image labelled `ralphd.docker-proxy=1`, `start` mounts it
+  where only the engine looks, beside the run's own socket directory, and the
+  engine puts the labelling proxy between the two; an image without the label
+  gets the socket at `/var/run/docker.sock`, or is refused where its creates
+  would have to be labelled (SPEC §13.2 has the launch contract). The
   containers the job starts are **siblings** on the host daemon, not children.
 - **Recorded per run, replayed on every container (#297).** Docker access
   is a property of the run, not of one launch: `start` writes it, on or off,

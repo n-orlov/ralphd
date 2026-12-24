@@ -188,11 +188,11 @@ passed its check, may be gone by then.
 
 <a id="removal-order"></a>**The order of a removal** (`rm`, `rm --force`, the
 hub's delete): the checks above; the job container's teardown, or the reap alone
-when there is no job container; the run directory and the config directory; the
-run callbacks last. A teardown or reap that fails part way (a container docker
+when there is no job container; the docker proxy's socket directory; the run
+directory and the config directory; the run callbacks last. A teardown or reap that fails part way (a container docker
 would not remove, a listing it refused) ends the command there with exit `5`
-(`500` from the hub): what was removed stays removed, and the run directory, the
-config directory and the callbacks stay. Run it again once docker is in order.
+(`500` from the hub): what was removed stays removed, and the socket directory,
+the run directory, the config directory and the callbacks stay. Run it again once docker is in order.
 
 What this changes for a user who sets nothing:
 
@@ -548,14 +548,28 @@ itself -- which is why `ralphctl docs <run> job.yaml` (redacted the same
 mechanical way as everything else in that file) is where an operator reads
 it, not `JobConfig`.
 
-Docker siblings (`--allow-docker`) — default **off**. Mounts the host docker
+Docker siblings (`--allow-docker`) — default **off**. Gives the job the host docker
 socket (default `/var/run/docker.sock`; override with `RALPHD_DOCKER_SOCK`)
 and adds the socket's group to the container so the agent can run
 `docker build` / `docker run`. **Warning: the docker socket is root-equivalent
 access to the host** — the job can mount any host path and start privileged
 containers; grant it only to PRDs you trust as much as your own shell. ralphctl
-prints this warning to stderr at launch. Sibling rules the agent is told (and
-you should know):
+prints this warning to stderr at launch.
+
+A job image with the label `ralphd.docker-proxy=1` (those `ralphctl` builds)
+gets the socket behind a proxy that labels what the job creates: `start` mounts
+it at `/run/ralphd-docker/host.sock`, with the run's socket directory
+`<registry>/sockets/<run>/` beside it, and `rm` and the hub's delete remove that
+directory. An image without the label gets the socket at `/var/run/docker.sock`
+and a warning that labels are not enforced; it is pulled first if it is not on
+the daemon. Such an image is refused with exit `2` under a label prefix other
+than `ralphd`, under a `docker_reap` other than `caller`, and while a container
+of the same run id that is labelled `<prefix>.reap=no` exists, for example one
+that `rm` of an earlier run left. `SPEC.md` §13.2 lists everything that is
+passed. The variables in that list are reserved: `--env`, `--llm-env` and
+`--forward-env` do not pass them on.
+
+Sibling rules the agent is told (and you should know):
 
 - **Docker access belongs to the run, not to one container (#297).** `start`
   records it — on or off — in `<registry>/configs/<run>/docker-access.json`

@@ -253,6 +253,7 @@
     "tests/component/cli/test_cli_docker.py": 15.64,
     "tests/component/cli/test_cli_docker_access_replay.py": 55.21,
     "tests/component/cli/test_cli_docker_default.py": 1.5,
+    "tests/component/cli/test_cli_docker_proxy_contract.py": 3.0,
     "tests/component/cli/test_cli_doctor_enriched.py": 27.72,
     "tests/component/cli/test_cli_doctor_fix.py": 61.05,
     "tests/component/cli/test_cli_doctor_notifier_config.py": 14.48,
@@ -3345,10 +3346,11 @@
     {
      "id": "component-37",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.1,
      "modules": [
       "tests/component/cli/test_callbacks_table.py",
       "tests/component/cli/test_cli_docker_access_replay.py",
+      "tests/component/cli/test_cli_docker_proxy_contract.py",
       "tests/component/cli/test_cli_network.py",
       "tests/component/cli/test_cli_rubric_status.py",
       "tests/component/cli/test_cli_suggestions_subset.py",

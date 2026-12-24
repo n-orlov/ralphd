@@ -67,6 +67,7 @@ from ..engine.config import (
 from ..engine import findings
 from ..engine import petitions
 from ..engine import dead_end as dead_end_mod
+from ..engine import docker_access
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
 from ..engine import providers as providers_mod
@@ -401,6 +402,12 @@ def _bind_task_record_mount(run_id: str, mounts: list) -> None:
 # strongest version of "neither read nor replace" there is.
 def control_creds_dir(run_id: str) -> Path:
     return registry() / "control" / run_id
+
+
+def proxy_socket_dir(run_id: str) -> Path:
+    """PRD A.3: the run's own directory for the labelling proxy's socket, mounted
+    into a job container with docker access whose image runs the proxy."""
+    return registry() / "sockets" / run_id
 
 
 def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
@@ -1379,14 +1386,23 @@ def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, 
 
 
 def _docker_access_args(rdir: Path, run_id: str, ws, ws_named, *,
-                        source: str, cdir: Path | None = None
+                        source: str, cdir: Path | None = None,
+                        proxy: bool = False, docker_reap: str | None = None
                         ) -> tuple[list[str], list[str]]:
     """The `docker run` args (socket mount + group) and env
-    (`RALPHD_HOST_*`, `RALPHD_RUN_ID`) that give a job container docker
-    access -- the single copy `start` and `resume` share, re-validating the
-    socket and printing the ROOT-EQUIVALENT warning every time."""
+    (`RALPHD_HOST_*`, `RALPHD_RUN_ID`, `RALPHD_DOCKER_REAP`) that give a job
+    container docker access -- the single copy `start` and `resume` share,
+    re-validating the socket and printing the ROOT-EQUIVALENT warning every
+    time. With `proxy` (PRD A.3) the host's socket is mounted where only the
+    engine looks, with the run's proxy socket directory beside it."""
     sock, gid = _validated_docker_sock(source, cdir)
-    docker_args = ["-v", f"{sock}:/var/run/docker.sock", "--group-add", str(gid)]
+    sockets = proxy_socket_dir(run_id)
+    if proxy:
+        docker_args = ["-v", f"{sock}:{docker_access.RAW_SOCKET_DIR / docker_access.RAW_SOCKET_NAME}",
+                       "-v", f"{sockets}:{docker_access.PROXY_DIR}"]
+    else:
+        docker_args = ["-v", f"{sock}:/var/run/docker.sock"]
+    docker_args += ["--group-add", str(gid)]
     env_args: list[str] = []
     if ws:
         env_args += ["-e", f"RALPHD_HOST_WORKSPACE={ws}"]
@@ -1395,6 +1411,11 @@ def _docker_access_args(rdir: Path, run_id: str, ws, ws_named, *,
         env_args += ["-e", f"RALPHD_HOST_WORKSPACES={hostwss}"]
     env_args += ["-e", f"RALPHD_HOST_RUN_DIR={rdir}",
                  "-e", f"RALPHD_RUN_ID={run_id}"]
+    if docker_reap:
+        env_args += ["-e", f"RALPHD_DOCKER_REAP={docker_reap}"]
+    if proxy:
+        env_args += ["-e", f"RALPHD_HOST_DOCKER_SOCK={sock}",
+                     "-e", f"RALPHD_HOST_DOCKER_PROXY_DIR={sockets}"]
     print(_DOCKER_SOCK_WARNING, file=sys.stderr)
     return docker_args, env_args
 
@@ -1591,6 +1612,27 @@ def _write_extra_env_wiring(cdir: Path, pairs: list[str]) -> None:
         return
     path.write_text(json.dumps({"extra_env": pairs}, indent=2))
     os.chmod(path, 0o600)
+
+
+#: PRD A.4: the variables of the launch contract for docker access. Only a
+#: launcher sets them, so no setting of a run passes one on.
+RESERVED_LAUNCH_ENV = frozenset({
+    "RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES", "RALPHD_HOST_RUN_DIR",
+    "RALPHD_RUN_ID", "RALPHD_RUN_LABEL_PREFIX", "RALPHD_DOCKER_REAP",
+    "RALPHD_HOST_DOCKER_SOCK", "RALPHD_HOST_DOCKER_PROXY_DIR"})
+
+
+def _without_reserved_env(pairs: list[str]) -> list[str]:
+    """`pairs` (`NAME=value`, or `NAME` for docker to forward) without the
+    reserved names, each of which is told on stderr."""
+    kept, dropped = [], []
+    for pair in pairs:
+        name = pair.partition("=")[0]
+        (dropped if name in RESERVED_LAUNCH_ENV else kept).append(pair)
+    for name in dict.fromkeys(pair.partition("=")[0] for pair in dropped):
+        print(f"ralphctl: warning: {name} is reserved for the launcher and is not passed on",
+              file=sys.stderr)
+    return kept
 
 
 def _read_extra_env_wiring(cdir: Path) -> list[str]:
@@ -1881,6 +1923,64 @@ def inspect_image(ref: str) -> tuple[bool, str | None]:
     if res.returncode != 0:
         return False, None
     return True, res.stdout.strip() or None
+
+
+#: PRD A.4: the image label of a job image that runs the labelling proxy. It
+#: describes the image, so its name does not follow the label prefix.
+DOCKER_PROXY_LABEL = "ralphd.docker-proxy"
+
+
+def _image_runs_proxy(ref: str) -> bool:
+    """Whether the image carries `ralphd.docker-proxy=1`. One that is not on
+    this daemon is pulled first; a failed pull ends the command (exit 1)."""
+    argv = [DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", ref]
+    res = sh(argv)
+    if res.returncode != 0:
+        print(f"ralphctl: pulling job image {ref} to check it", file=sys.stderr)
+        pulled = sh([DOCKER, "pull", ref])
+        if pulled.returncode != 0:
+            die(1, f"docker pull {ref} failed: {pulled.stderr.strip()}")
+        res = sh(argv)
+        if res.returncode != 0:
+            die(1, f"docker image inspect {ref} failed: {res.stderr.strip()}")
+    try:
+        labels = json.loads(res.stdout)
+    except ValueError:
+        return False
+    return isinstance(labels, dict) and labels.get(DOCKER_PROXY_LABEL) == "1"
+
+
+def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str) -> bool:
+    """PRD A.4, for a launch with docker access, before it changes anything:
+    True for an image that runs the labelling proxy. One that does not gets the
+    host's socket as it is, with one warning line, and is refused with exit 2
+    where that would break a promise: under another prefix than the default,
+    under another `docker_reap` than `caller`, and while a container of this
+    prefix and run id carries `<prefix>.reap=no`, which the older engine in
+    such an image could remove."""
+    if _image_runs_proxy(ref):
+        return True
+    missing = f"the image {ref} lacks the label {DOCKER_PROXY_LABEL}=1"
+    if prefix != siblings_mod.DEFAULT_LABEL_PREFIX or docker_reap != DEFAULT_DOCKER_REAP:
+        setting = (f"the label prefix {prefix!r}" if prefix != siblings_mod.DEFAULT_LABEL_PREFIX
+                   else f"docker_reap {docker_reap!r}")
+        die(2, f"--allow-docker: {missing}, so nothing would label what the job creates: "
+               f"it is refused under {setting}. Use a job image built by this version")
+    found, error = siblings_mod.list_candidates(
+        run_id, lambda argv: sh([DOCKER, *argv]), prefix)
+    if error:
+        die(2, f"--allow-docker: {missing}, and the containers of run {run_id} cannot be "
+               f"listed ({error}), so none of them may be labelled {prefix}.reap=no -- "
+               "nothing was started; fix docker access and retry")
+    kept = [f"{c.name} ({c.id[:12]})" for c in found if c.kept]
+    if kept:
+        die(2, f"--allow-docker: {missing}, and the engine in it could remove the containers "
+               f"of run {run_id} labelled {prefix}.reap=no: {', '.join(kept)} -- nothing was "
+               "started. Use a job image built by this version, another --run-id, or remove "
+               "them by hand")
+    print(f"ralphctl: warning: {missing}: labels are not enforced for this run, and the job "
+          "gets the host docker socket as it is", file=sys.stderr)
+    return False
 
 
 def container_image_id(container: str) -> str | None:
@@ -3124,6 +3224,10 @@ def _start(args, held: contextlib.ExitStack):
     resolved_image = resolve_job_image(args.image, base=args.base_image,
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
+    # A.4: what docker access may do with this image, decided before anything
+    # of the new run is made
+    proxied = bool(args.allow_docker) and _check_proxy_image(
+        run_id, args.image, label_prefix(), docker_reap)
     _drop_deleted_runs_records(run_id)
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
@@ -3150,6 +3254,12 @@ def _start(args, held: contextlib.ExitStack):
     if not launch_lock.held or not rdir.is_dir() or any(rdir.iterdir()):
         die(2, f"run {run_id} already exists: another launch of it came first")
     _drop_launch_record(cdir)
+    # A.3: a socket directory that a failed removal left is not this run's
+    sockets = proxy_socket_dir(run_id)
+    shutil.rmtree(sockets, ignore_errors=True)
+    if proxied:
+        sockets.mkdir(parents=True, exist_ok=True)
+        _ensure_run_dir_agent_owned(sockets)
     # What names the run's containers is on disk before anything else is: a
     # start that ends early leaves no run whose prefix is not known. The prefix
     # first: a `docker_reap` record without it reads as a lost prefix.
@@ -3442,7 +3552,8 @@ def _start(args, held: contextlib.ExitStack):
     port_args = _network_args(args.network, args.api_bind, port,
                               docker_args, env_args)
     if args.allow_docker:
-        _d, _e = _docker_access_args(rdir, run_id, ws, ws_named, source="flag")
+        _d, _e = _docker_access_args(rdir, run_id, ws, ws_named, source="flag",
+                                     proxy=proxied, docker_reap=docker_reap)
         docker_args += _d
         env_args += _e
     for sdir in args.skills or []:
@@ -3515,15 +3626,11 @@ def _start(args, held: contextlib.ExitStack):
                 print(f"ralphctl: warning: --forward-env {pattern} not set on host",
                       file=sys.stderr)
         for name in names:
-            entry = f"{name}={os.environ[name]}"
-            env_args += ["-e", entry]
-            extra_env.append(entry)
-    for kv in args.llm_env or []:
-        env_args += ["-e", kv]
-        extra_env.append(kv)
-    for kv in args.env or []:
-        env_args += ["-e", kv]
-        extra_env.append(kv)
+            extra_env.append(f"{name}={os.environ[name]}")
+    extra_env += [*(args.llm_env or []), *(args.env or [])]
+    extra_env = _without_reserved_env(extra_env)
+    for entry in extra_env:
+        env_args += ["-e", entry]
     _write_extra_env_wiring(cdir, extra_env)
     # Host-side setting: the engine never resumes itself, so this is only
     # ever read back by `ralphctl` (task 027's `doctor --fix`); it is
@@ -3601,7 +3708,7 @@ def _start(args, held: contextlib.ExitStack):
             # record. First, so that nothing below can keep it.
             _drop_launch_record(cdir)
             if _removed_failed_container(run_id, created):
-                for made in (rdir, ccdir):
+                for made in (sockets, rdir, ccdir):
                     shutil.rmtree(made, ignore_errors=True)
                 _remove_locked_config_dir(cdir, launch_lock)
                 if callbacks:
@@ -5087,7 +5194,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read
     # from this resuming shell's own (possibly absent/different) env.
-    for entry in _read_extra_env_wiring(cdir):
+    for entry in _without_reserved_env(_read_extra_env_wiring(cdir)):
         env_args += ["-e", entry]
 
     docker_args: list[str] = []
@@ -9512,8 +9619,8 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
 
-    F.3's order: the teardown or the reap, the run and config directories,
-    the run callbacks last. A teardown or reap that fails part way (a job
+    F.3's order: the teardown or the reap, the proxy's socket directory (A.3),
+    the run and config directories, the run callbacks last. A teardown or reap that fails part way (a job
     container or a sibling docker would not remove, a listing it refused)
     raises `RunRemovalError` before any directory is touched: what was removed
     stays removed, the run's state and callbacks stay. `RunRemovalRefused` is
@@ -9542,6 +9649,9 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
         raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
         raise RunRemovalError(f"{problem} — {run_id} was not deleted")
+    sockets = proxy_socket_dir(run_id)  # there only for a run with a proxy
+    if sockets.exists():
+        shutil.rmtree(sockets, ignore_errors=True)
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
@@ -10015,7 +10125,8 @@ def cmd_repair(args):
                 order.append(k)
             by_name[k] = v
             updated_keys.append(k)
-        new_pairs = [f"{k}={by_name[k]}" for k in order]
+        new_pairs = _without_reserved_env([f"{k}={by_name[k]}" for k in order])
+        updated_keys = [k for k in updated_keys if k not in RESERVED_LAUNCH_ENV]
         _write_extra_env_wiring(cdir, new_pairs)
         _append_run_event(rdir, "repair", action="env", keys=updated_keys)
         result = {"runId": run_id, "action": "env", "keys": updated_keys}

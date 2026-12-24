@@ -175,9 +175,12 @@ ralphctl start --prd PRD.md --workspace ~/Projects/thing \
   last_cure_pass`) before the last cure round of a phase or final review, so the
   operator answers with `ralphctl answer`. `--mid-plan-review` does nothing on a
   phased plan (`mid_plan_review.suppressed_phased` is logged once).
-- **`--allow-docker`** mounts the host docker socket: root-equivalent host
+- **`--allow-docker`** gives the job the host docker socket: root-equivalent host
   access. Only for a PRD you trust, and only when the work genuinely needs
-  sibling containers.
+  sibling containers. An image without the label `ralphd.docker-proxy=1` cannot
+  label what the job creates: `start` warns, or exits 2 under another label
+  prefix, another `--docker-reap` than `caller`, or a kept container of the same
+  run id.
 - **`--skills` / `--creds` are copied at start and are not recorded in
   `job.yaml`.** When relaunching or reproducing a run, diff against the previous
   run's config dir instead of trusting `job.yaml` to tell you what it had.
