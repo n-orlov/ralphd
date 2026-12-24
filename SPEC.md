@@ -444,10 +444,12 @@ docker run -d --name ralphd-<run-id> --init \
   refuse it with exit `5` before the launch record is read (the message of a
   refusing prefix record then reads it, to name both). Past them, a config
   directory without a `job.yaml` has nothing to resume: without an intact
-  record it exits `2`, whatever the options; an empty run directory is refused
-  like any other run without a record, and says so. A `resume` that
-  had no config directory to take the lock in exits `2` as well, unless it found
-  the container running.
+  record it exits `2`, whatever the options. That message, like the one for a
+  `start` that is not complete, still names the options the choice lacks, and
+  says what the run needs first. An empty run directory is refused like any
+  other run without a record, and says so. A `resume` that had no config
+  directory to take the lock in exits `2` as well, unless it found the container
+  running.
   A `start` that finds, once it has the lock, that another launch of the id
   came first exits `2` and removes nothing.
 - **Host writes into the run directory** (`write_in_run_dir`,

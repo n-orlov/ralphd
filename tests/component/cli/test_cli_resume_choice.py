@@ -247,8 +247,56 @@ def test_a_second_resume_that_waited_for_a_start_that_failed_exits_2(desk, optio
 
     assert first_code == 1 and "no-room" in first_err, first_err
     assert code == 2 and "no intact launch record" in err, err
+    assert ("--no-workspace" in err and "--default-image" in err) == (not options), err
     assert len(desk.calls("run")) == 1, "the start's only"
     assert not desk.rdir().exists() and not desk.cdir().exists()
+
+
+# -- a run whose `start` is not complete: the options are named, and are not enough ---------------
+
+UNFINISHED = ("only-directories", "no-config-directory", "no-job-yaml")
+
+
+def _unfinished(ctl, how: str) -> Path:
+    """What a `start` leaves that was killed early; or a run that lost its `job.yaml`."""
+    if how == "no-job-yaml":
+        path = _old_run(ctl)
+        (path.parent / "job.yaml").unlink()
+        return path
+    (ctl.registry / "runs" / RUN).mkdir(parents=True)
+    path = ctl.config_dir(RUN) / "launch.json"
+    if how == "only-directories":
+        path.parent.mkdir(parents=True)
+    return path
+
+
+@pytest.mark.parametrize("given, lacks", [
+    ((), ("--workspace DIR[:NAME]", "--no-workspace", "--image REF", "--default-image")),
+    (("--no-workspace",), ("--image REF", "--default-image")),
+    (("--default-image",), ("--workspace DIR[:NAME]", "--no-workspace")),
+    (CHOICE, ()),
+], ids=["nothing", "no-workspace", "default-image", "whole-choice"])
+@pytest.mark.parametrize("how", UNFINISHED)
+def test_an_unfinished_start_is_refused_naming_the_options_too(ctl, how, given, lacks):
+    path = _unfinished(ctl, how)
+
+    said = _refused(ctl, *given)
+
+    assert f"no intact launch record at {path} (there is no record; " in said, said
+    for option in ("--workspace DIR[:NAME]", "--no-workspace", "--image REF", "--default-image"):
+        assert (option in said) == (option in lacks), said
+    assert (f"Add the options: ralphctl resume {RUN} " in said) == bool(lacks), said
+    assert "let its `ralphctl start` end" in said, said
+
+
+def test_the_prefix_record_and_a_missing_job_yaml_are_named_in_one_message(ctl):
+    path = _unfinished(ctl, "no-job-yaml")
+    prefix_record = ctl.config_dir(RUN) / "namespace.json"
+    prefix_record.write_text("{damaged")
+
+    said = _refused(ctl, *CHOICE, code=5)
+
+    assert str(prefix_record) in said and str(path) in said and "job.yaml" in said, said
 
 
 # -- the legacy token files ----------------------------------------------------

@@ -4660,7 +4660,7 @@ def cmd_resume(args):
     had_config = cdir.is_dir()
     with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
         if had_config and not cdir.is_dir():
-            _die_not_launched(run_id, _CONFIG_DIR_GONE)
+            _die_not_launched(args, run_id, _CONFIG_DIR_GONE)
         _require_run(run_id)
         launches.lock_if_registered()
         container = _resume_container(args, launches, launch_lock.held)
@@ -4672,12 +4672,16 @@ def cmd_resume(args):
 _CONFIG_DIR_GONE = "the run's config directory is gone"
 
 
-def _die_not_launched(run_id: str, why: str) -> NoReturn:
+def _die_not_launched(args, run_id: str, why: str) -> NoReturn:
+    """Exit 2 for a run whose `start` is not complete, for the reason `why`: no
+    launch choice helps before it is, and the message still names the options."""
     cdir = config_root(run_id)
-    _record, not_intact = read_launch_record(cdir, run_id)
-    die(2, f"ralphctl resume: there is no intact launch record at "
-           f"{cdir / LAUNCH_FILE} ({not_intact or 'it was only just written'}) "
-           f"-- {why}")
+    record, not_intact = read_launch_record(cdir, run_id)
+    if record is None:
+        die(2, _launch_refusal(args, run_id, record, not_intact, why))
+    die(2, f"ralphctl resume: found no intact launch record at "
+           f"{cdir / LAUNCH_FILE} before now (it was only just written): {why} "
+           f"-- nothing was changed. Try again: ralphctl resume {run_id}")
 
 
 _NOT_COMPLETE = "a `ralphctl start` of the run is not complete, or never was"
@@ -4694,10 +4698,13 @@ def _never_launched(run_id: str) -> str | None:
 
 
 def _launch_refusal(args, run_id: str, record: dict | None,
-                    not_intact: str | None) -> str | None:
+                    not_intact: str | None,
+                    not_launched: str | None = None) -> str | None:
     """H.3: why the launch record, with the options given, refuses this resume.
     An intact one fixes the workspaces; without one the options must be the
-    whole launch choice. Nothing is taken from `host.json`."""
+    whole launch choice, and there must be a run to resume: `not_launched`, or
+    `_never_launched`, says why there is none. Nothing is taken from
+    `host.json`."""
     path = config_root(run_id) / LAUNCH_FILE
     if record is not None:
         given = [flag for flag, on in (("--workspace", args.workspace),
@@ -4716,18 +4723,29 @@ def _launch_refusal(args, run_id: str, record: dict | None,
                         "(--workspace DIR[:NAME] ... | --no-workspace)"))
     if not (args.image or args.default_image):
         missing.append(("the image", "(--image REF | --default-image)"))
-    if not missing:
+    not_launched = not_launched or _never_launched(run_id)
+    if not missing and not not_launched:
         return None
     why = not_intact
-    if not any(run_root(run_id).iterdir()):
+    if not_launched:
+        why = f"{why}; {not_launched}"
+    elif not any(run_root(run_id).iterdir()):
         why = (f"{why}; the run directory {run_root(run_id)} is empty: a "
                "`ralphctl start` of the run is not complete, or its files were "
                "removed")
-    what, options = zip(*missing)
-    return (f"ralphctl resume: there is no intact launch record at {path} "
-            f"({why}), and the launch choice lacks {' and '.join(what)} -- "
-            "nothing was changed, and nothing is taken from host.json. Add the "
-            f"options: ralphctl resume {run_id} {' '.join(options)}")
+    said = f"ralphctl resume: there is no intact launch record at {path} ({why})"
+    if missing:
+        what, options = zip(*missing)
+        said += f", and the launch choice lacks {' and '.join(what)}"
+        then = f"Add the options: ralphctl resume {run_id} {' '.join(options)}"
+    else:
+        then = "The options given are the whole launch choice"
+    if not_launched:
+        then += (". First, whatever the options, the run needs its job.yaml: let "
+                 "its `ralphctl start` end, or start the run again if that was "
+                 "cut short")
+    return (f"{said} -- nothing was changed, and nothing is taken from "
+            f"host.json. {then}")
 
 
 def _resume_container(args, launches, locked: bool) -> str:
@@ -4753,7 +4771,7 @@ def _resume_container(args, launches, locked: bool) -> str:
     # directory. A `start` that has only made its directories, or was killed
     # there, has no prefix record to miss yet.
     if half_made:
-        _die_not_launched(run_id, _NOT_COMPLETE)
+        _die_not_launched(args, run_id, _NOT_COMPLETE)
     if job_container.refusal:
         refusal = job_container.refusal
         # H.3: when F.2's record refuses, the launch record is checked too,
@@ -4770,10 +4788,10 @@ def _resume_container(args, launches, locked: bool) -> str:
     record, not_intact = read_launch_record(cdir, run_id)
     # Without the lock there was no config directory to take it in: one that is
     # there by now is a `start`'s that is under way.
-    never_launched = _never_launched(run_id) if record is None else None
-    if never_launched or not locked:
-        _die_not_launched(run_id, never_launched or
-                          "a `ralphctl start` of the run is under way")
+    if not locked:
+        _die_not_launched(args, run_id,
+                          (record is None and _never_launched(run_id))
+                          or "a `ralphctl start` of the run is under way")
     refusal = _launch_refusal(args, run_id, record, not_intact)
     if refusal:
         die(2, refusal)

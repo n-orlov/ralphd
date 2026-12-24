@@ -4131,7 +4131,9 @@ ralphctl resume <run-id> --workspace ~/src/project --image ralphd:dev
 ```
 
 `--network` stays optional; without it the run gets docker's default network. A
-partial choice is refused, naming what is missing. The resume then records what
+partial choice is refused, naming what is missing. A run whose `start` was cut
+short before it wrote `job.yaml` gets the same message, but no option is enough
+for it: start the run again. The resume then records what
 it ran, so the next one needs no options; with an intact record `--workspace`,
 `--no-workspace` and `--default-image` exit `2`. An old run's `host.json`, in
 its run directory, names the workspaces, image and network it used; check them
