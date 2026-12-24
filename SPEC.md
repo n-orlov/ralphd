@@ -10508,10 +10508,16 @@ that another launcher can do the same. The image is one with the label
 
 These names are reserved (§6.6). The socket directory gets the ownership handling
 of the run directory: a launcher running as root gives it to the agent's uid.
-`start` removes one that a failed removal left under its id, and `rm` and the
-hub's delete remove it after the teardown and before the run's directories; a
-teardown that fails leaves it with them. A `start` that fails removes it with the
-run's directories.
+`start` makes it just before `docker run`, in place of one that was left under
+its id; with docker access or without, it ends with exit `1` and no container if
+it cannot remove that one. A `start` that fails from there on removes the
+directory with the run's (§3.2), and one that fails earlier has made none. `rm`
+and the hub's delete remove it after the teardown and before the run's
+directories. A teardown that fails leaves it with them, and so does a socket
+directory that cannot be removed: `rm` exits `5`, the hub answers `500`, and the
+run stays. The job may have changed the mode of the directory or of one it made
+in it; that alone keeps nothing, since a removal first gives the owner's rights
+back.
 
 **An image without the label** gets `<sock>:/var/run/docker.sock` in place of the
 two mounts, neither `RALPHD_HOST_DOCKER_*` variable, and one warning line saying
@@ -10522,7 +10528,8 @@ older engine in such an image could remove (`rm` leaves such containers, so a ne
 run that takes the id can meet them; the message names them). A listing that
 fails refuses too. An image that is not on the daemon is pulled before it is
 checked; a failed pull ends `start` with exit `1`. `start` decides all of this
-before it makes anything of the run. Without `--allow-docker` nothing is checked.
+before it makes anything of the run, after it has refused, with exit `2`, a
+`<sock>` that is missing or is not a socket. Without `--allow-docker` nothing is checked.
 `resume` mounts the socket at `/var/run/docker.sock` and passes neither
 `RALPHD_HOST_DOCKER_*` variable, so a resumed job has no proxy.
 

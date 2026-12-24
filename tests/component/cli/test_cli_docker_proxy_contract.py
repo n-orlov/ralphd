@@ -224,6 +224,17 @@ def test_a_pulled_image_without_the_label_is_checked_too(ctl):
     assert f"{ctl.sock}:/var/run/docker.sock" in _ran(ctl)
 
 
+@pytest.mark.parametrize("sock, why", [("absent.sock", "not found"), ("plain", "is not a socket")])
+def test_a_docker_socket_that_cannot_be_had_leaves_nothing_of_the_run(ctl, sock, why):
+    (ctl.tmp / "plain").write_text("x")
+
+    res = _start(ctl, "--allow-docker", code=2,
+                 env={"RALPHD_DOCKER_SOCK": str(ctl.tmp / sock)})
+
+    assert why in res.stderr
+    _nothing_was_made(ctl)
+
+
 def test_an_image_that_cannot_be_pulled_ends_the_start(ctl):
     ctl.fake.images = set()
     ctl.fake.pull_error = "manifest unknown"
@@ -322,6 +333,86 @@ def test_a_start_that_reuses_the_id_replaces_the_socket_directory(ctl, argv):
     assert not (_sockets(ctl) / "docker.sock").exists()
 
 
+def _closed(path) -> None:
+    """The socket directory as a job can leave it: read-only, with its socket file and a
+    directory of the job's in it that nobody may enter."""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "docker.sock").write_text("left")
+    (path / "made" / "deeper").mkdir(parents=True)
+    (path / "made" / "deeper" / "file").write_text("left")
+    (path / "made" / "deeper").chmod(0o000)
+    (path / "made").chmod(0o000)
+    path.chmod(0o500)
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """Directories that cannot be removed while they are in this set, as one that holds another
+    user's files cannot."""
+    real, paths = cli.shutil.rmtree, set()
+
+    def refuse(target, ignore_errors=False, **kwargs):
+        if target not in paths:
+            real(target, ignore_errors=ignore_errors, **kwargs)
+        elif not ignore_errors:
+            raise PermissionError(13, "Permission denied", str(target / "docker.sock"))
+
+    monkeypatch.setattr(cli.shutil, "rmtree", refuse)
+    return paths
+
+
+@pytest.mark.parametrize("argv", [["--allow-docker"], []], ids=["docker access", "none"])
+def test_a_start_replaces_a_socket_directory_that_was_closed(ctl, monkeypatch, argv):
+    _closed(_sockets(ctl))
+    seen = []
+    real = ctl.fake._run
+
+    def run(args):
+        seen.append(os.listdir(_sockets(ctl)) if _sockets(ctl).exists() else None)
+        return real(args)
+
+    monkeypatch.setattr(ctl.fake, "_run", run)
+
+    _start(ctl, *argv)
+
+    assert seen == [[] if argv else None]
+    if argv:
+        assert os.access(_sockets(ctl), os.W_OK)
+
+
+@pytest.mark.parametrize("argv", [["--allow-docker"], []], ids=["docker access", "none"])
+def test_a_start_that_cannot_replace_the_socket_directory_ends_and_leaves_no_run(
+        ctl, held, argv):
+    _sockets(ctl).mkdir(parents=True)
+    (_sockets(ctl) / "docker.sock").write_text("another user's")
+    held.add(_sockets(ctl))
+
+    res = _start(ctl, *argv, code=1)
+
+    assert f"{_sockets(ctl)} could not be removed" in res.stderr
+    assert f"{_sockets(ctl) / 'docker.sock'}: Permission denied" in res.stderr
+    _nothing_was_made(ctl, directories=("runs", "configs", "control"))
+
+
+def test_a_link_in_the_place_of_the_socket_directory_is_not_followed(ctl):
+    elsewhere = _workspace(ctl, "elsewhere")
+    (elsewhere / "file").write_text("mine")
+    _sockets(ctl).parent.mkdir(parents=True)
+    _sockets(ctl).symlink_to(elsewhere)
+
+    _start(ctl, "--allow-docker")
+
+    assert _sockets(ctl).is_dir() and not _sockets(ctl).is_symlink()
+    assert (elsewhere / "file").read_text() == "mine"
+
+
+def test_a_start_that_fails_before_the_launch_has_made_no_socket_directory(ctl):
+    res = _start(ctl, "--allow-docker", "--creds", str(ctl.tmp / "absent"), code=2)
+
+    assert "absent" in res.stderr
+    assert not _sockets(ctl).exists()
+
+
 def test_a_failed_start_leaves_no_socket_directory(ctl, monkeypatch):
     seen = []
 
@@ -390,6 +481,69 @@ def test_a_failed_teardown_keeps_the_socket_directory_with_the_run(ctl, monkeypa
     assert not _delete(ctl, monkeypatch, how)
 
     assert _sockets(ctl).is_dir() and (ctl.registry / "runs" / RUN).is_dir()
+
+
+@pytest.mark.parametrize("how", ["rm", "hub delete"])
+def test_removal_takes_a_socket_directory_that_the_job_closed(ctl, monkeypatch, how):
+    _ended_with_docker_access(ctl)
+    outside = _workspace(ctl, "outside")
+    outside.chmod(0o750)
+    (_sockets(ctl) / "link").symlink_to(outside)
+    _closed(_sockets(ctl))
+
+    assert _delete(ctl, monkeypatch, how)
+
+    assert not os.path.lexists(_sockets(ctl)) and not (ctl.registry / "runs" / RUN).exists()
+    assert outside.stat().st_mode & 0o777 == 0o750, "a link in it is not followed"
+
+
+def test_an_empty_directory_of_another_user_in_it_is_removed_too(ctl, monkeypatch):
+    _ended_with_docker_access(ctl)
+    theirs = _sockets(ctl) / "theirs"
+    theirs.mkdir()
+    real = cli.Path.chmod
+
+    def chmod(path, mode, **kwargs):
+        if path == theirs:
+            raise PermissionError(1, "Operation not permitted", str(path))
+        real(path, mode, **kwargs)
+
+    monkeypatch.setattr(cli.Path, "chmod", chmod)
+
+    assert _delete(ctl, monkeypatch, "rm")
+
+    assert not _sockets(ctl).exists()
+
+
+def test_rm_keeps_the_run_while_its_socket_directory_cannot_be_removed(ctl, held):
+    _ended_with_docker_access(ctl)
+    held.add(_sockets(ctl))
+
+    res = ctl.run("rm", RUN, "--yes", "--force")
+
+    assert res.returncode == 5
+    assert f"{_sockets(ctl)} could not be removed" in res.stderr
+    assert f"{RUN} was not deleted" in res.stderr
+    assert (ctl.registry / "runs" / RUN).is_dir() and ctl.config_dir(RUN).is_dir()
+
+    held.clear()
+    again = ctl.run("rm", RUN, "--yes", "--force")
+
+    assert again.returncode == 0, again.stderr
+    assert not _sockets(ctl).exists() and not (ctl.registry / "runs" / RUN).exists()
+
+
+def test_the_hub_keeps_the_run_while_its_socket_directory_cannot_be_removed(
+        ctl, held, monkeypatch):
+    _ended_with_docker_access(ctl)
+    held.add(_sockets(ctl))
+    monkeypatch.setenv("RALPHD_REGISTRY", str(ctl.registry))
+    monkeypatch.setenv("RALPHD_DOCKER", "docker")
+
+    code, answer = ui_server.delete_run(ctl.registry, RUN)
+
+    assert code == 500 and f"{_sockets(ctl)} could not be removed" in answer["error"]
+    assert (ctl.registry / "runs" / RUN).is_dir() and ctl.config_dir(RUN).is_dir()
 
 
 # ------------------------------------------------------------- the reserved names

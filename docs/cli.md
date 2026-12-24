@@ -193,6 +193,10 @@ directory and the config directory; the run callbacks last. A teardown or reap t
 would not remove, a listing it refused) ends the command there with exit `5`
 (`500` from the hub): what was removed stays removed, and the socket directory,
 the run directory, the config directory and the callbacks stay. Run it again once docker is in order.
+A socket directory that cannot be removed, for example because it holds another
+user's files, ends the command in the same way, with the run and config
+directories and the callbacks kept: the message names what is in the way, so
+remove that by hand and run it again.
 
 What this changes for a user who sets nothing:
 
@@ -560,7 +564,8 @@ A job image with the label `ralphd.docker-proxy=1` (those `ralphctl` builds)
 gets the socket behind a proxy that labels what the job creates: `start` mounts
 it at `/run/ralphd-docker/host.sock`, with the run's socket directory
 `<registry>/sockets/<run>/` beside it, and `rm` and the hub's delete remove that
-directory. An image without the label gets the socket at `/var/run/docker.sock`
+directory. A `start` that finds one left under its id replaces it, and ends with
+exit `1` if it cannot. An image without the label gets the socket at `/var/run/docker.sock`
 and a warning that labels are not enforced; it is pulled first if it is not on
 the daemon. Such an image is refused with exit `2` under a label prefix other
 than `ralphd`, under a `docker_reap` other than `caller`, and while a container
@@ -5752,7 +5757,8 @@ JSON endpoints served under `/api/`:
   naming the container): a container docker neither shows nor reports missing (an
   unreachable or refusing daemon) answers `409` "cannot tell whether this run's
   container exists …" with nothing deleted, and a container docker will not
-  remove answers `500` with the run kept. Callback registrations that cannot be removed
+  remove, or a docker proxy's socket directory that cannot be removed, answers
+  `500` with the run kept. Callback registrations that cannot be removed
   change no answer: they are removed after the run, and what stays is said in the hub's log
   ([`rm`](#ralphctl-rm-run-id---force)).
 

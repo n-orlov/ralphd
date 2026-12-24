@@ -410,6 +410,35 @@ def proxy_socket_dir(run_id: str) -> Path:
     return registry() / "sockets" / run_id
 
 
+def _give_owner_rights(directory: Path) -> None:
+    """Let the owner list and empty `directory`. Another user's cannot be
+    changed, which does not say that it cannot be removed."""
+    if not directory.is_symlink():
+        with contextlib.suppress(OSError):
+            directory.chmod(0o700)
+
+
+def remove_proxy_socket_dir(run_id: str) -> str | None:
+    """Remove the run's proxy socket directory, if there is one; why it is
+    still there otherwise. The job could write to it, and change its mode or
+    that of a directory it made in it, so each gets its owner's rights back
+    first."""
+    path = proxy_socket_dir(run_id)
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            _give_owner_rights(path)
+            for parent, names, _ in os.walk(path):
+                for name in names:
+                    _give_owner_rights(Path(parent, name))
+            shutil.rmtree(path)
+    except OSError as exc:
+        return (f"the docker proxy's socket directory {path} could not be "
+                f"removed ({exc.filename or path}: {exc.strerror or exc})")
+    return None
+
+
 def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
     """Task 003 (requirement A.5, #201): self-heal a run directory a
     pre-change build created. Before this task, `start`/`resume` wrote
@@ -3216,6 +3245,10 @@ def _start(args, held: contextlib.ExitStack):
     # builds no image. While the id has no directory, nothing can be registered
     # for the new run.
     _forget_previous_callbacks(run_id)
+    # A.4: a docker socket that cannot be had is refused before the image is
+    # resolved, and so before anything of the new run is made
+    if args.allow_docker:
+        _validated_docker_sock("flag")
     # Requirement H1/H4 (#20): resolve -- and, on a cache miss, BUILD -- the
     # job image *before* any run state exists, so a failed build aborts here
     # instead of leaving a half-registered run dir behind. An explicit
@@ -3254,12 +3287,6 @@ def _start(args, held: contextlib.ExitStack):
     if not launch_lock.held or not rdir.is_dir() or any(rdir.iterdir()):
         die(2, f"run {run_id} already exists: another launch of it came first")
     _drop_launch_record(cdir)
-    # A.3: a socket directory that a failed removal left is not this run's
-    sockets = proxy_socket_dir(run_id)
-    shutil.rmtree(sockets, ignore_errors=True)
-    if proxied:
-        sockets.mkdir(parents=True, exist_ok=True)
-        _ensure_run_dir_agent_owned(sockets)
     # What names the run's containers is on disk before anything else is: a
     # start that ends early leaves no run whose prefix is not known. The prefix
     # first: a `docker_reap` record without it reads as a lost prefix.
@@ -3660,6 +3687,7 @@ def _start(args, held: contextlib.ExitStack):
     created: list[str] = []  # the id of this launch's container
     with launches:
         try:
+            _replace_proxy_socket_dir(run_id, proxied)
             try:
                 write_launch_record(cdir, run_id, launch)
             except (LaunchRecordError, OSError) as exc:
@@ -3708,7 +3736,10 @@ def _start(args, held: contextlib.ExitStack):
             # record. First, so that nothing below can keep it.
             _drop_launch_record(cdir)
             if _removed_failed_container(run_id, created):
-                for made in (sockets, rdir, ccdir):
+                left = remove_proxy_socket_dir(run_id)
+                if left:
+                    print(f"ralphctl: warning: {left}", file=sys.stderr)
+                for made in (rdir, ccdir):
                     shutil.rmtree(made, ignore_errors=True)
                 _remove_locked_config_dir(cdir, launch_lock)
                 if callbacks:
@@ -3786,6 +3817,25 @@ def _warn_of_reachable_records(run_id: str, workspaces: list[str],
                   f"its writable mount {source} reaches the state directory {state}",
                   file=sys.stderr)
             return
+
+
+def _replace_proxy_socket_dir(run_id: str, proxied: bool) -> None:
+    """A.3: the socket directory of a `start`, just before its container. One
+    that is there was left under the id by an earlier run and is not this run's,
+    so a `start` that cannot remove it ends, whether it needs one or not."""
+    left = remove_proxy_socket_dir(run_id)
+    if left:
+        die(1, f"{left}. It is an earlier run's: remove it by hand and start "
+               "again; the run is not started")
+    if not proxied:
+        return
+    path = proxy_socket_dir(run_id)
+    try:
+        path.mkdir(parents=True)
+    except OSError as exc:
+        die(1, f"the docker proxy's socket directory {path} cannot be made: "
+               f"{exc.strerror or exc}")
+    _ensure_run_dir_agent_owned(path)
 
 
 def _removed_failed_container(run_id: str, created: list[str]) -> bool:
@@ -9594,7 +9644,8 @@ def container_record_exists(run_id: str) -> bool:
 
 
 class RunRemovalError(RuntimeError):
-    """The run was not deleted: a container could not be removed."""
+    """The run was not deleted: a container or the docker proxy's socket
+    directory could not be removed."""
 
 
 class RunRemovalRefused(RunRemovalError):
@@ -9621,8 +9672,9 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
 
     F.3's order: the teardown or the reap, the proxy's socket directory (A.3),
     the run and config directories, the run callbacks last. A teardown or reap that fails part way (a job
-    container or a sibling docker would not remove, a listing it refused)
-    raises `RunRemovalError` before any directory is touched: what was removed
+    container or a sibling docker would not remove, a listing it refused), or a
+    socket directory that cannot be removed,
+    raises `RunRemovalError` before the run's directories are touched: what was removed
     stays removed, the run's state and callbacks stay. `RunRemovalRefused` is
     the one for a `job`-role container that turned up after `check_reap` and
     does not pass; the reap then removes nothing.
@@ -9649,9 +9701,10 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
         raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
         raise RunRemovalError(f"{problem} — {run_id} was not deleted")
-    sockets = proxy_socket_dir(run_id)  # there only for a run with a proxy
-    if sockets.exists():
-        shutil.rmtree(sockets, ignore_errors=True)
+    problem = remove_proxy_socket_dir(run_id)
+    if problem:
+        raise RunRemovalError(f"{problem} — {run_id} was not deleted; remove "
+                              "that directory by hand and try again")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
