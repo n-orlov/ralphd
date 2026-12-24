@@ -3247,6 +3247,10 @@ class LoopSupervisor:
         is ralphctl's job, and RALPHD_SELF_CONTAINER_ID names the one id
         never to touch. The prompt states the rule *and* the why -- a bare
         prohibition tends to get "optimised" away by the next model.
+
+        Every label is written with the run's own prefix, what the reaps take
+        follows `RALPHD_DOCKER_REAP`, and the removal command leaves
+        `<prefix>.reap=no`, as every reap does.
         """
         host_ws = os.environ.get("RALPHD_HOST_WORKSPACE")
         host_wss = os.environ.get("RALPHD_HOST_WORKSPACES")
@@ -3254,6 +3258,37 @@ class LoopSupervisor:
         if not host_ws and not host_wss and not host_run:
             return ""
         run_id = os.environ.get("RALPHD_RUN_ID", "")
+        prefix = siblings.job_label_prefix()
+        run, role, reap, keep = (siblings.label_key(name, prefix)
+                                 for name in ("run", "role", "reap", "keep"))
+        filters = (f"--filter label={run}=$RALPHD_RUN_ID "
+                   f"--filter label={role}=sibling")
+        # an image's labels pass to every container made from it, so a build
+        # is labelled only under the default prefix
+        default = prefix == siblings.DEFAULT_LABEL_PREFIX
+        build_label = f"--label {run}=$RALPHD_RUN_ID " if default else ""
+        images_note = "label them too, and " if default else ""
+        reaped = {
+            "all": (
+                "every container you create through this docker socket is "
+                "labelled as this run's sibling, whatever labels you give it, "
+                "and is removed when the run ends and by `ralphctl "
+                f"stop`/`rm`; `{keep}` is ignored. Start nothing here that "
+                "must outlive the job."),
+            "all-but-kept": (
+                "every container you create through this docker socket is "
+                "labelled as this run's sibling and is removed when the run "
+                "ends and by `ralphctl stop`/`rm`, except one you create with "
+                f"`--label {keep}=1`: it is labelled `{reap}=no` and left on "
+                "the host."),
+        }.get(os.environ.get("RALPHD_DOCKER_REAP", ""), (
+            f"when the run ends, the containers labelled both `{run}` with "
+            f"this run's id and `{role}=sibling` are removed; `ralphctl "
+            f"stop`/`rm` remove every container labelled `{run}` with this "
+            "run's id. A container "
+            "you create without that label (neither your command nor its image "
+            f"sets it) is labelled `{reap}=no` and left on the host, so label "
+            "what you want removed."))
         lines = ["\n## Docker siblings\n",
                  ("The host docker socket is mounted: `docker` starts SIBLING "
                   "containers on the HOST daemon, not children of this container.\n"),
@@ -3275,23 +3310,23 @@ class LoopSupervisor:
         self_id_shown = f" (= `{self_id}`)" if self_id else ""
         lines.append(
             f"- Label every sibling with BOTH `--label "
-            f"ralphd.run=$RALPHD_RUN_ID` (= `{run_id}`) and `--label "
-            "ralphd.role=sibling` so it gets reaped with this job and can be "
+            f"{run}=$RALPHD_RUN_ID` (= `{run_id}`) and `--label "
+            f"{role}=sibling` so it gets reaped with this job and can be "
             "told apart from the job container; prefer `--rm` for anything "
             "short-lived.\n"
+            f"- **What gets reaped:** {reaped}\n"
             "- **Never clean up by the run label alone.** THIS container — the "
-            "job itself — also carries `ralphd.run=$RALPHD_RUN_ID` (plus "
-            "`ralphd.role=job`), so `docker rm -f $(docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID)` kills the run mid-iteration: "
+            f"job itself — also carries `{run}=$RALPHD_RUN_ID` (plus "
+            f"`{role}=job`), so `docker rm -f $(docker ps -aq --filter "
+            f"label={run}=$RALPHD_RUN_ID)` kills the run mid-iteration: "
             "the agent process dies, the iteration's work and transcript are "
             "lost, and the run dir is left non-terminal. Always add the role "
             "filter so the query can only ever match siblings:\n"
-            "  - list: `docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID --filter "
-            "label=ralphd.role=sibling`\n"
-            "  - remove: `docker rm -f $(docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID --filter "
-            "label=ralphd.role=sibling)`\n"
+            f"  - list: `docker ps -aq {filters}`\n"
+            f"  - remove: `docker ps -a {filters} --format "
+            f"'{{{{.ID}}}} {{{{.Label \"{reap}\"}}}}' "
+            "| awk '$2 != \"no\" {print $1}' | xargs -r docker rm -f`, which "
+            f"leaves those labelled `{reap}=no`\n"
             f"- `$RALPHD_SELF_CONTAINER_ID`{self_id_shown} is this job's own "
             "container: never `docker stop`/`rm`/`kill` it, and never pass it "
             "to a command that removes what it lists.\n"
@@ -3302,7 +3337,7 @@ class LoopSupervisor:
             "with mid-run, with the two-filter form above.\n"
             "- Images you build and volumes you create live on the HOST and "
             "outlive this job (`ralphctl stop`/`rm` reap labeled *containers* "
-            "only) — label them too, and delete any you did not mean to keep.\n"
+            f"only) — {images_note}delete any you did not mean to keep.\n"
             "- **Need a toolchain this image lacks?** Run it in a sibling "
             "instead of trying to install it: this image is deliberately thin "
             "(Python/Node) and `agent` cannot `apt-get`. Proven working this "
@@ -3311,10 +3346,10 @@ class LoopSupervisor:
             "  - Commit a small `ci/Dockerfile` (base image + just that "
             "toolchain) and a `ci/run.sh` wrapper in the target repo, so the "
             "setup is reproducible without you, then build it here: "
-            "`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`\n"
+            f"`docker build -t <repo>-ci {build_label}ci/`\n"
             "  - Run each command in a throwaway sibling: `docker run --rm "
-            "--user 1000:1000 --label ralphd.run=$RALPHD_RUN_ID "
-            "--label ralphd.role=sibling "
+            f"--user 1000:1000 --label {run}=$RALPHD_RUN_ID "
+            f"--label {role}=sibling "
             f"-v {ws_mount}:/workspace -w /workspace <repo>-ci <cmd>`\n"
             "  - `--user 1000:1000` is mandatory (this container and the host "
             "user are both uid 1000): a root sibling leaves root-owned files "

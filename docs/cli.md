@@ -569,9 +569,13 @@ you should know):
   label=ralphd.run=$RALPHD_RUN_ID)` also matches the job container: the run
   dies mid-iteration, that iteration's work and transcript are lost and the run
   dir is left non-terminal (issue #7). The sanctioned form adds the role
-  filter — `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter
-  label=ralphd.role=sibling` — and end-of-run reaping is ralphctl's job, not
-  the agent's. Host-side, `stop`/`rm` filter on the run label alone on purpose
+  filter and leaves `reap=no` — `docker ps -a --filter
+  label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+  '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+  docker rm -f` — and end-of-run reaping is ralphctl's job, not
+  the agent's. The prompt writes these labels with the run's prefix, says which
+  containers will be reaped under the run's `docker_reap`, and labels an image
+  build only under the default prefix. Host-side, `stop`/`rm` filter on the run label alone on purpose
   (they *should* take the job container too).
 - Prefer `--rm` for short-lived siblings; detached unlabeled containers,
   built images, and volumes outlive the job (only *containers* are reaped).

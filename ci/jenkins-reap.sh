@@ -6,7 +6,8 @@
 # cannot remove what they left: it chowns the tree and makes it owner-accessible. Root inside a
 # throwaway container is the only identity that can, so this runs one, from
 # the same pinned image the fast lane uses. Also removes any container this
-# build (BUILD_TAG) or its docker tier (RALPHD_RUN_ID) left running.
+# build (BUILD_TAG) or its docker tier (RALPHD_RUN_ID) left running, except one
+# labelled ralphd.reap=no.
 #
 # POSIX sh (no bash): the agent offers docker, git and a POSIX sh, nothing else (docs/ci.md).
 set -eu
@@ -15,7 +16,8 @@ ws=${WORKSPACE:-$PWD}
 image=${PY_IMAGE:?"PY_IMAGE (the pinned python image) is not set"}
 
 for label in ${BUILD_TAG:+"ralphd.ci=$BUILD_TAG"} ${RALPHD_RUN_ID:+"ralphd.run=$RALPHD_RUN_ID"}; do
-  ids=$(docker ps -aq --filter "label=$label")
+  listing=$(docker ps -a --filter "label=$label" --format '{{.ID}} {{.Label "ralphd.reap"}}')
+  ids=$(printf '%s\n' "$listing" | awk 'NF && $2 != "no" { print $1 }')
   if [ -n "$ids" ]; then
     echo "removing containers labelled $label"
     # shellcheck disable=SC2086

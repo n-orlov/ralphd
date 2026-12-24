@@ -44,6 +44,7 @@ safe to share:
 - `ci/jenkins-reap.sh` removes only the containers labelled with this build's own `BUILD_TAG` or
   `RALPHD_RUN_ID` (both carry the build number and the shard), never by name, never node-wide and
   never by prune, and chowns and makes owner-accessible only `$WORKSPACE` (`tests/component/docs/test_reap_scope.py`).
+  It and `ci/jenkins-shard-clean.sh` leave a container labelled `ralphd.reap=no`.
 - Lane containers are named `ralphd-ci-<BUILD_TAG>-<lane>`; a docker shard's images are tagged
   `ralphd:test-<RALPHD_RUN_ID>`; the L2 stacks label every container, network and volume with their
   own attempt id and remove by that label. The one published host port (an L2 stack's)

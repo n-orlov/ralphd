@@ -4174,9 +4174,12 @@ image builds):
   label every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling` and
   prefer `--rm`; the `role` label is what lets sibling cleanup run from inside
   the job without deleting the job container itself. The idiom the prompt (and
-  every doc here) teaches is therefore two-filter, never run-label-only:
-  `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter
-  label=ralphd.role=sibling`. **Never clean up by the run label alone:** the
+  every doc here) teaches is therefore two-filter, never run-label-only, and
+  leaves `reap=no`, read from the same listing: `docker ps -a --filter
+  label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+  '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+  docker rm -f` (the prompt writes the labels with the run's prefix).
+  **Never clean up by the run label alone:** the
   one-filter form matches the job
   container too, so `docker rm -f` over it kills the run mid-iteration, loses
   that iteration's work and transcript, and leaves the run dir non-terminal
@@ -4245,8 +4248,10 @@ Load-bearing details, each of them a failure mode when omitted:
    should be given the job's LLM gateway access.
 5. **Sibling-only cleanup.** Every sibling carries `ralphd.role=sibling` in
    addition to the run label so that mid-run cleanup can exclude the job
-   container: `docker rm -f $(docker ps -aq --filter
-   label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling)`.
+   container, and leaves `reap=no`: `docker ps -a --filter
+   label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+   '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+   docker rm -f`.
    Filtering on `ralphd.run` alone matches the job container itself and kills
    the run mid-iteration (§6 above, issue #7); `$RALPHD_SELF_CONTAINER_ID` is
    the id never to touch, and end-of-run reaping is `ralphctl`'s job.

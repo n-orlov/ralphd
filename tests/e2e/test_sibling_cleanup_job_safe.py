@@ -3,18 +3,20 @@
 tests/test_sibling_cleanup_guidance.py proves the sibling-only cleanup rule is
 *present* in the prompt and the docs (text assertions). This module proves the
 rule actually *works* against a real docker daemon: it builds a labeled fleet
-(a job container carrying `ralphd.run=<rid>` + `ralphd.role=job`, two siblings
-carrying `ralphd.run=<rid>` + `ralphd.role=sibling`, plus a sibling of an
-unrelated run), then executes the exact cleanup command lifted verbatim from
-the two places an agent copies it from -- the rendered prompt
-(`LoopSupervisor._docker_siblings_note()`) and
-`examples/skills/toolchain-sibling/SKILL.md` -- and asserts the siblings are
-removed while the job container is still *running*. The command text is never
-retyped here: it is extracted from the source of truth, so a future edit that
-drops the `role=sibling` filter fails this test instead of a real run.
+(a job container carrying `ralphd.run=<rid>` + `ralphd.role=job`, a disposable
+sibling carrying `ralphd.run=<rid>` + `ralphd.role=sibling`, one that also
+carries `ralphd.reap=no`, plus a sibling of an unrelated run), then executes the
+exact cleanup command lifted verbatim from the two places an agent copies it
+from -- the rendered prompt (`LoopSupervisor._docker_siblings_note()`) and
+`examples/skills/toolchain-sibling/SKILL.md` -- and asserts that only the
+disposable sibling is removed and the job container is still *running*. It does
+so under the default label prefix and under another one. The command text is
+never retyped here: it is extracted from the source of truth, so a future edit
+that drops the `role=sibling` filter fails this test instead of a real run.
 
 The counterpart is asserted too: host-side `ralphctl stop`/`rm` still reap
-everything with the run label alone (job container included) -- that asymmetry
+everything with the run label alone (job container included), the `reap=no` one
+excepted -- that asymmetry
 is deliberate (issue #7) and must not be "fixed" by narrowing the reap query.
 
 The module creates and reaps job containers, so it never uses the host's daemon:
@@ -83,30 +85,32 @@ class Fleet:
     job container does: `ralphctl` recognises its own job container by it.
     """
 
-    def __init__(self, image: str, daemon):
+    def __init__(self, image: str, daemon, prefix: str = "ralphd"):
         self.daemon = daemon
+        self.prefix = prefix
         self.registry = Path(os.environ["RALPHD_REGISTRY"])  # `isolated_env`'s
         self.run_id = f"t037-{uuid.uuid4().hex[:8]}"
         assert self.run_id != os.environ.get("RALPHD_RUN_ID")
         self.other_run_id = f"t037-other-{uuid.uuid4().hex[:8]}"
         self.image = image
-        self.job = f"ralphd-{self.run_id}"          # main.job_container_name()
-        self.siblings = [f"{self.run_id}-sib1", f"{self.run_id}-sib2"]
+        self.job = f"{prefix}-{self.run_id}"        # main.job_container_name()
+        self.sibling = f"{self.run_id}-sib"
+        self.kept = f"{self.run_id}-kept"
         self.bystander = f"{self.other_run_id}-sib"
-        self.names = [self.job, *self.siblings, self.bystander]
+        self.names = [self.job, self.sibling, self.kept, self.bystander]
         self.run_dir = self.registry / "runs" / self.run_id
 
     def start(self) -> None:
         self.run_dir.mkdir(parents=True)
         self._up(self.job, self.run_id, "job", "-v", f"{self.run_dir}:/run/ralphd")
-        for name in self.siblings:
-            self._up(name, self.run_id, "sibling")
+        self._up(self.sibling, self.run_id, "sibling")
+        self._up(self.kept, self.run_id, "sibling", "--label", f"{self.prefix}.reap=no")
         self._up(self.bystander, self.other_run_id, "sibling")
 
     def _up(self, name: str, run_id: str, role: str, *args: str) -> None:
         res = d("run", "-d", "--name", name,
-                "--label", f"ralphd.run={run_id}",
-                "--label", f"ralphd.role={role}",
+                "--label", f"{self.prefix}.run={run_id}",
+                "--label", f"{self.prefix}.role={role}",
                 *args, self.image, "sleep", "600")
         assert res.returncode == 0, res.stderr
         assert_isolated(self.daemon, res.stdout.strip())
@@ -137,27 +141,26 @@ def fleet(isolated_env, image):
 # The cleanup command, lifted verbatim from the two places agents copy it from
 # ---------------------------------------------------------------------------
 
-def _rendered_note(run_id: str) -> str:
+def _rendered_note(run_id: str, prefix: str = "ralphd") -> str:
     env = {"RALPHD_HOST_WORKSPACE": "/host/ws", "RALPHD_HOST_RUN_DIR": "/host/run",
-           "RALPHD_RUN_ID": run_id, "RALPHD_SELF_CONTAINER_ID": f"ralphd-{run_id}"}
-    old = {k: os.environ.get(k) for k in env}
-    os.environ.update(env)
-    try:
+           "RALPHD_RUN_ID": run_id, "RALPHD_SELF_CONTAINER_ID": f"{prefix}-{run_id}"}
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in env.items():
+            mp.setenv(key, value)
+        mp.setenv("RALPHD_RUN_LABEL_PREFIX", prefix)
+        mp.delenv("RALPHD_DOCKER_REAP", raising=False)
         return LoopSupervisor._docker_siblings_note()
-    finally:
-        for k, v in old.items():
-            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
-def _prompt_cleanup_command(run_id: str) -> str:
+def _prompt_cleanup_command(run_id: str, prefix: str) -> str:
     """The sanctioned `remove:` one-liner out of the `## Docker siblings` note.
 
     The note also quotes the *forbidden* form (as the thing not to run), so the
     sanctioned one is addressed by its `remove:` bullet rather than by being
     the only match.
     """
-    note = _rendered_note(run_id)
-    cmds = re.findall(r"remove: `(docker rm -f \$\(docker ps [^`]*\))`", note)
+    note = _rendered_note(run_id, prefix)
+    cmds = re.findall(r"remove: `(docker ps -a [^`]*docker rm -f)`", note)
     assert len(cmds) == 1, f"expected exactly one removal one-liner, got {cmds}"
     return cmds[0]
 
@@ -184,25 +187,31 @@ def documented_cleanup(request):
     """Callable(run_id) -> the exact documented cleanup shell snippet."""
     if request.param == "prompt":
         return _prompt_cleanup_command
-    return lambda run_id: _skill_cleanup_command()
+    return lambda run_id, prefix: _skill_cleanup_command()
 
 
-def test_documented_cleanup_removes_siblings_and_spares_the_job(
-        fleet, documented_cleanup):
-    snippet = documented_cleanup(fleet.run_id)
-    # Both sources filter on the run label *and* role=sibling -- that pairing
-    # is what makes the command safe to run from inside the job container.
-    assert "label=ralphd.run=$RALPHD_RUN_ID" in snippet
-    assert "label=ralphd.role=sibling" in snippet
+@pytest.mark.parametrize("prefix", ["ralphd", "acme"])
+def test_documented_cleanup_removes_only_the_disposable_sibling(
+        isolated_env, image, documented_cleanup, prefix):
+    fleet = Fleet(image, isolated_env, prefix)
+    env = {k: v for k, v in os.environ.items() if k != "RALPHD_RUN_LABEL_PREFIX"}
+    env["RALPHD_RUN_ID"] = fleet.run_id
+    if prefix != "ralphd":  # the launcher sets it only when it is not the default
+        env["RALPHD_RUN_LABEL_PREFIX"] = prefix
+    try:
+        fleet.start()
+        snippet = documented_cleanup(fleet.run_id, prefix)
+        res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True,
+                             timeout=scaled(180), env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        _assert_only_the_disposable_sibling_is_gone(fleet)
+    finally:
+        fleet.teardown()
 
-    res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True,
-                         timeout=scaled(180),
-                         env={**os.environ, "RALPHD_RUN_ID": fleet.run_id,
-                              "PATH": os.environ["PATH"]})
-    assert res.returncode == 0, res.stdout + res.stderr
 
-    for name in fleet.siblings:
-        assert not _exists(name), f"sibling {name} survived the cleanup"
+def _assert_only_the_disposable_sibling_is_gone(fleet: Fleet) -> None:
+    assert not _exists(fleet.sibling), "the disposable sibling survived the cleanup"
+    assert _running(fleet.kept), "the cleanup removed a sibling labelled reap=no"
     # The whole point: the container the agent runs in is untouched and still
     # running -- not merely present, so a `stop` would fail this too.
     assert _running(fleet.job), "the documented cleanup killed the job container"
@@ -216,6 +225,7 @@ def test_the_forbidden_form_really_does_delete_the_job_container(fleet):
     generated and can never be this job's own label (asserted again below)."""
     assert fleet.run_id != os.environ.get("RALPHD_RUN_ID")
     snippet = _prompt_forbidden_command(fleet.run_id)
+    assert "label=ralphd.run=$RALPHD_RUN_ID" in snippet
     assert "ralphd.role" not in snippet
 
     res = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True,
@@ -239,8 +249,8 @@ def test_ralphctl_stop_and_rm_still_reap_everything(fleet):
                          capture_output=True, text=True, timeout=scaled(180))
     assert res.returncode == 0, res.stdout + res.stderr
     assert not _exists(fleet.job), "stop left the job container behind"
-    for name in fleet.siblings:
-        assert not _exists(name), f"stop left sibling {name} behind"
+    assert not _exists(fleet.sibling), "stop left the sibling behind"
+    assert _running(fleet.kept), "stop removed a sibling labelled reap=no"
     assert _running(fleet.bystander), "stop reached another run's sibling"
 
     # `rm` reaps siblings created after the container went away, and the dir.
@@ -250,4 +260,5 @@ def test_ralphctl_stop_and_rm_still_reap_everything(fleet):
     assert res.returncode == 0, res.stdout + res.stderr
     assert not _exists(late), "rm left a labeled sibling behind"
     assert not run_dir.exists()
+    assert _running(fleet.kept), "rm removed a sibling labelled reap=no"
     assert _running(fleet.bystander), "rm reached another run's sibling"

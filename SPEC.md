@@ -914,10 +914,21 @@ failure mode when omitted:
 
 ```bash
 # the only in-container cleanup form, ever:
-docker rm -f $(docker ps -aq \
+docker ps -a \
   --filter label=ralphd.run=$RALPHD_RUN_ID \
-  --filter label=ralphd.role=sibling)
+  --filter label=ralphd.role=sibling \
+  --format '{{.ID}} {{.Label "ralphd.reap"}}' |
+  awk '$2 != "no" {print $1}' | xargs -r docker rm -f
 ```
+
+It keeps both filters and leaves a container labelled `ralphd.reap=no`, read from the
+same listing. The prompt writes every label with the run's prefix (§3.2), says which
+containers the reaps take under the run's `RALPHD_DOCKER_REAP` (`caller` when unset,
+`all`, `all-but-kept`; §13.2), and labels an image build only under the default prefix,
+because an image's labels pass to every container made from it. The example skill and
+its `run.sh` write `${RALPHD_RUN_LABEL_PREFIX:-ralphd}`. Tested by
+`tests/component/judges/test_sibling_prompt.py` and, on the isolated daemon,
+`tests/e2e/test_sibling_cleanup_job_safe.py`.
 
 **Filtering on `label=ralphd.run=<id>` alone is forbidden inside the container.** The
 job container carries that label too, so the one-filter form selects the container the
@@ -5628,8 +5639,9 @@ prompt fresh, in `LoopSupervisor.build_prompt()`:
    the paths of the PRD, `tasks.json`, the handoff notes and the artifacts dir;
 4. a `## Docker siblings` section, only when `--allow-docker` set the
    `RALPHD_HOST_*` vars — the host-path rule, the two labels every sibling must
-   carry (`ralphd.run=<run-id>` **and** `ralphd.role=sibling`), and why a cleanup
-   sweep must filter on both;
+   carry (`ralphd.run=<run-id>` **and** `ralphd.role=sibling`, written with the
+   run's prefix), which containers will be reaped, and why a cleanup sweep must
+   filter on both and leave `reap=no` (§3.4);
 5. a `## Credentials` section, only when `~/.creds/*.env` is non-empty (§7.4);
 6. pending operator steering — as a MUST-take-priority block in phases that may
    consume it, or as an explicitly read-only "not for this phase" note in
@@ -10208,6 +10220,28 @@ exit code `6` (`EXIT_DOCKER_PROXY`), the reason on stderr and in a `log` event.
 It does not write `createdAt` or any ending, and it never falls back to the raw
 socket.
 
+**What the labels do not promise.** Labels are bookkeeping, not a sandbox. They
+protect against accidents, not against a hostile job: through the proxy, a job can
+still remove any container on the host. Docker access stays equivalent to root on
+the host, and `ralphctl` keeps saying so. Each of these escapes labelling, and that
+is not a defect:
+
+- a container started privileged, in the host's pid namespace, or with a mount that
+  reaches the socket other than by a bind of one of its paths (the daemon's socket
+  path, `/var/run/docker.sock`, `/run/docker.sock`): a parent directory such as
+  `/var/run`, a symlink, a volume that points there;
+- by default (`docker_reap` `caller`), what a sibling creates through a socket it
+  mounted, and the creates that pass unlabelled;
+- `docker exec -u 0` into the job's own container, or `--volumes-from` it;
+- containers inside another daemon that the job starts, and those the daemon itself
+  creates during a classic build;
+- a run whose mode is `unprotected`, and a run of an older image;
+- an agent that deletes the proxy's socket file. It loses its docker access, not the
+  labelling of what it made;
+- an older `ralphctl`, which does not know `<prefix>.reap=no` and removes by the run
+  label as it always did;
+- a container that the daemon or a person relabels, or recreates, outside the job.
+
 Since the escalation is all-or-nothing, the mitigations are about the job not
 destroying *itself*:
 
@@ -10216,7 +10250,7 @@ destroying *itself*:
 | the job container is identifiable | always labelled `ralphd.run=<run-id>` **and** `ralphd.role=job`, with or without `--allow-docker` |
 | siblings are identifiable | prompts instruct labelling every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling`, and preferring `--rm` |
 | the job knows its own id | `RALPHD_SELF_CONTAINER_ID` carries the `ralphd-<run-id>` name the CLI chose — known before `docker run` returns, and accepted anywhere docker accepts an id |
-| cleanup cannot self-destruct | the documented idiom is two-filter, always: `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling` |
+| cleanup cannot self-destruct | the documented idiom is two-filter, always, and skips `reap=no`: `docker ps -a --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format '{{.ID}} {{.Label "ralphd.reap"}}' \| awk '$2 != "no" {print $1}' \| xargs -r docker rm -f` |
 
 **Never clean up by the run label alone.** The one-filter form matches the job
 container too, so `docker rm -f` over it kills the run mid-iteration, loses that
@@ -10683,7 +10717,7 @@ expensive to rediscover.
 | --- | --- |
 | The auto-resume default lives in exactly one literal: `AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`. Every reader — the flag layering, the registry-config default, the pre-existing-run fallback, `doctor --fix` — goes through it, and the tests are parameterised over its value rather than spelling the boolean out, so flipping it is a one-line change that does not rewrite the suite. v0.7 flipped it (§8.8) and that is exactly what it cost: the one literal, the two tests that are *about* the default, and the fixtures that meant "an opted-out run" and now say `--no-auto-resume`. | `tests/component/cli/test_cli_auto_resume.py` (imports the constant and greps the source line) |
 | There is exactly one log-merge implementation. Only `src/ralphd/log_merge.py` may synthesise a `ralphd.iteration` boundary out of a `meta.json`, and only a named allowlist of modules may read `output.jsonl` at all (`log_merge.py`, `engine/api.py`'s single-iteration raw route, `engine/loop.py` which writes it, `engine/redact.py`). | `tests/component/hub/test_log_merge.py::test_no_duplicate_merge_implementation`, plus `::test_api_and_on_disk_merge_are_identical` asserting the live and on-disk paths agree byte-for-byte |
-| The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon and the job container must survive; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/e2e/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_siblings_and_spares_the_job`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
+| The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon, where it must remove the disposable sibling only and leave the job container, a `reap=no` sibling and another run's; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/e2e/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_only_the_disposable_sibling`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
 | No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/component/docs/conformance/test_command_surface.py::test_the_documents_teach_the_sibling_only_cleanup_filter` (the `cleanup.*` clauses), `::test_a_drifted_cleanup_document_fails_naming_the_clause`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`; `tests/component/engine/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
 | The infra signature table holds family by family, with negative cases. Each family — DNS, TCP connect/teardown, half-closed stream, TLS, the SDK's opaque `Connection error.`, gateway 5xx, back-pressure, Bedrock/capacity — is asserted, and so is the converse: ordinary agent failure text is **not** infra. Named regression cases pin the exact strings observed in real incidents. | `tests/unit/test_fault_classifier.py` (`::test_infra_signature_family_classifies_infra` and `::test_ordinary_agent_failure_text_is_not_infra`, both parameterised, plus the `::test_regression_*` cases) |
 | An operator-initiated termination is never an infra fault, and never enters the retry loop, whatever the text says. | `tests/component/engine/test_operator_abort_carve_out.py` (`::test_operator_abort_beats_every_infra_signal`, `::test_operator_abort_never_triggers_the_infra_retry_loop`, `::test_stale_interrupt_with_nothing_running_does_not_shield`) |

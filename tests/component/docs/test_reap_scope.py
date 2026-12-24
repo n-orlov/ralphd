@@ -5,17 +5,22 @@ never by name, never node-wide and never by prune, and chowns only $WORKSPACE.
 
 The real script runs under a `docker` stub that records every call and answers `ps` with the ids of
 the containers whose labels match the filter, from a node holding this build's and a running
-neighbour build's containers."""
+neighbour build's containers.
+
+A container labelled `ralphd.reap=no` is left by the reaper and by the shard cleanup that runs it
+(ci/jenkins-shard-clean.sh), which also looks for earlier builds' containers by name."""
 
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 REAP = REPO / "ci" / "jenkins-reap.sh"
+SHARD_CLEAN = REPO / "ci" / "jenkins-shard-clean.sh"
 
 NODE = {  # container id -> its labels, on one agent running two builds of one branch
     "mine-lane": {"ralphd.ci": "jenkins-ralphd-ci-b-41-fast-01"},
@@ -25,41 +30,67 @@ NODE = {  # container id -> its labels, on one agent running two builds of one b
     "unlabelled": {},
 }
 
-STUB = """#!/bin/sh
-printf '%s\\n' "$*" >> "$REAP_LOG"
-if [ "$1" = ps ]; then
-  exec python3 -c '
-import json, sys
-node = json.load(open(sys.argv[1]))
-args = sys.argv[2:]
-want = [a for i, a in enumerate(args) if i and args[i - 1] == "--filter"]
+# `ps` with label and name filters, `-q` or a `--format` of ids, names and labels, and `rm`, over
+# the node file; every call is recorded as its argv
+STUB = f"""#!{sys.executable}
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["REAP_LOG"], "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+path = os.environ["REAP_NODE"]
+node = json.load(open(path))
+if args[:1] == ["rm"]:
+    gone = [a for a in args[1:] if a != "-f"]
+    node = {{cid: labels for cid, labels in node.items() if cid not in gone}}
+    json.dump(node, open(path, "w"))
+if args[:1] != ["ps"]:
+    sys.exit(0)
+
+def matches(cid, labels, flt):
+    kind, _, want = flt.partition("=")
+    if kind == "name":
+        return re.search(want, cid) is not None
+    if kind == "volume":
+        return False
+    key, eq, value = want.partition("=")
+    return key in labels and (not eq or labels[key] == value)
+
+wanted = [a for i, a in enumerate(args) if i and args[i - 1] == "--filter"]
 for cid, labels in node.items():
-    if want and all(k in labels and labels[k] == v for k, v in (w[len("label="):].split("=", 1) for w in want)):
-        print(cid)
-    elif not want:
-        print(cid)
-' "$REAP_NODE" "$@"
-fi
-exit 0
+    if all(matches(cid, labels, f) for f in wanted):
+        if "--format" not in args:
+            print(cid)
+            continue
+        line = args[args.index("--format") + 1]
+        line = line.replace("{{{{.ID}}}}", cid).replace("{{{{.Names}}}}", cid)
+        print(re.sub(r'\\{{\\{{\\.Label "([^"]*)"\\}}\\}}', lambda m: labels.get(m[1], ""), line))
 """
 
 
-def _reap(tmp_path: Path, **env: str) -> list[list[str]]:
+def _run(tmp_path: Path, argv: list[str], node: dict, **env: str):
+    """`argv` under the stub client, on `node` (container id, which is also its name -> labels):
+    the finished process, the docker calls and the ids the node still holds."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = bin_dir / "docker"
     stub.write_text(STUB)
     stub.chmod(0o755)
-    node = tmp_path / "node.json"
-    node.write_text(json.dumps(NODE))
+    state = tmp_path / "node.json"
+    state.write_text(json.dumps(node))
     log = tmp_path / "docker.log"
     log.touch()
-    base = {k: v for k, v in os.environ.items() if k not in ("BUILD_TAG", "RALPHD_RUN_ID")}
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("BUILD_TAG", "RALPHD_RUN_ID", "MUTATION_BUILD_TAG")}
     run_env = dict(base, PATH=f"{bin_dir}:{os.environ['PATH']}", REAP_LOG=str(log),
-                   REAP_NODE=str(node), PY_IMAGE="python:pinned", **env)
-    done = subprocess.run(["sh", str(REAP)], env=run_env, capture_output=True, text=True)
+                   REAP_NODE=str(state), PY_IMAGE="python:pinned", **env)
+    done = subprocess.run(argv, env=run_env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    return [line.split() for line in log.read_text().splitlines()]
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    return done, calls, set(json.loads(state.read_text()))
+
+
+def _reap(tmp_path: Path, **env: str) -> list[list[str]]:
+    return _run(tmp_path, ["sh", str(REAP)], NODE, **env)[1]
 
 
 def test_the_reaper_removes_only_this_builds_labelled_containers_and_chowns_only_its_workspace(tmp_path):
@@ -102,4 +133,36 @@ def test_the_reaper_never_prunes_stops_or_selects_by_name():
     code = "\n".join(line for line in REAP.read_text().splitlines() if not line.lstrip().startswith("#"))
     for banned in ("prune", "docker stop", "docker kill", "name=", "--all", "docker ps -a\n"):
         assert banned not in code, banned
-    assert 'docker ps -aq --filter "label=$label"' in code
+    assert """docker ps -a --filter "label=$label" --format '{{.ID}} {{.Label "ralphd.reap"}}'""" in code
+
+
+LANE = "jenkins-ralphd-mutation-40-mutation-hub-01"
+EARLIER = "ralphd-ci-jenkins-ralphd-mutation-39-mutation-hub-01-mutation-hub-01"
+EARLIER_KEPT = "ralphd-ci-jenkins-ralphd-mutation-38-mutation-hub-01-mutation-hub-01"
+MARKED = {  # one build's containers, some marked to be kept
+    "lane": {"ralphd.ci": LANE},
+    "lane-kept": {"ralphd.ci": LANE, "ralphd.reap": "no"},
+    "tier": {"ralphd.run": LANE},
+    "tier-yes": {"ralphd.run": LANE, "ralphd.reap": "yes"},
+    "tier-kept": {"ralphd.run": LANE, "ralphd.reap": "no"},
+    EARLIER: {},
+    EARLIER_KEPT: {"ralphd.reap": "no"},
+}
+
+
+def test_the_reaper_leaves_a_container_labelled_reap_no(tmp_path):
+    _, _, left = _run(tmp_path, ["sh", str(REAP)], MARKED, WORKSPACE=str(tmp_path),
+                      BUILD_TAG=LANE, RALPHD_RUN_ID=LANE)
+    assert set(MARKED) - left == {"lane", "tier", "tier-yes"}
+
+
+def test_the_shard_cleanup_leaves_the_kept_containers_and_does_not_count_them_as_stuck(tmp_path):
+    ws = tmp_path / "job"
+    ws.mkdir()
+    done, _, left = _run(tmp_path, ["sh", str(SHARD_CLEAN), "hub-01"], MARKED, WORKSPACE=str(ws),
+                         BUILD_TAG=LANE, RALPHD_RUN_ID=LANE,
+                         MUTATION_BUILD_TAG="jenkins-ralphd-mutation-40")
+    assert set(MARKED) - left == {"lane", "tier", "tier-yes", EARLIER}
+    line = done.stdout.strip().splitlines()[-1]
+    assert "could not remove" not in line, line
+    assert line.endswith(f"; removed earlier builds' containers: {EARLIER}"), line
