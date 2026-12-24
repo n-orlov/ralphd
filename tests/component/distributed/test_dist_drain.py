@@ -5,7 +5,8 @@ From every state a seeded schedule reaches, a copy made by replaying up to it
 transitions, settled, with every invariant holding at every transition and no move made while one
 that comes before it waits (`in_order`). The fixed scenarios cover the order, each way of settling and
 each way of failing to. The states of the first prefixes are drained here and those of the rest in
-`test_dist_drain_prefixes.py`: together the two would be above half their lane's limit.
+`test_dist_drain_prefixes.py` and `test_dist_drain_prefixes_rest.py`: fewer modules would put one above
+half its lane's limit.
 """
 
 from __future__ import annotations

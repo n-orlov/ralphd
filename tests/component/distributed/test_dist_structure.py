@@ -9,6 +9,11 @@ Three things hold of it:
   Those are called only where `ALONE` says, and the ledger's commit only under its lock;
 * the removal of any declared call, planted in a copy of its module, is reported.
 
+The planted cases are many, so they are spread over modules that import the tables from here, each well
+under half its lane's limit: the removed calls here, the callees only named in
+`test_dist_structure_named.py` and `test_dist_structure_named_rest.py`, the removed guard asks in
+`test_dist_structure_asks.py`.
+
 The tables are written by hand. A call that moves is moved here too: nothing derives them from the
 source they are checked against.
 
@@ -1242,8 +1247,8 @@ def test_a_removed_call_is_reported(package: Package, caller: str, callee: str) 
     assert f"{caller} no longer calls {callee}" in call_problems(copy) + write_problems(copy)
 
 
-@pytest.mark.parametrize("caller, callee, which", calls_to_cut())
-def test_a_callee_only_named_is_reported(package: Package, caller: str, callee: str, which: int) -> None:
+def check_a_callee_only_named(package: Package, caller: str, callee: str, which: int) -> None:
+    """One call on the way to `callee` planted as its name only, with its arguments and without them."""
     for arguments in (True, False):
         copy = with_name_only(package, caller, callee, which, arguments)
         assert f"{caller} no longer calls {callee}" in call_problems(copy) + write_problems(copy)
@@ -1298,17 +1303,6 @@ def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
         assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
         lost = {f"{entry} no longer reaches {guard}" for guard in ENTRIES[entry].split()}
         assert lost <= set(reach_problems(copy))
-
-
-@pytest.mark.parametrize(
-    "caller, guard, which",
-    [pytest.param(caller, guard, which, id=f"{caller}!{guard}-{which}")
-     for (caller, guard), times in sorted(declared_asks().items()) for which in range(times)],
-)
-def test_a_removed_ask_is_reported(package: Package, caller: str, guard: str, which: int) -> None:
-    times = declared_asks()[caller, guard]
-    for copy in (without_ask(package, caller, guard, which), without_asking(package, caller, guard, which)):
-        assert f"{caller} asks about {guard} {times - 1} times, not {times}" in call_problems(copy)
 
 
 @pytest.mark.parametrize("writer", sorted(HANDED))
