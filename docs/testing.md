@@ -1136,9 +1136,10 @@ memory-only-key degrade under test.
 
 ## The isolated docker daemon
 
-An e2e test that starts, stops or reaps job containers runs on a docker daemon of its own, never on
-the host's. `tests/e2e/isolated_docker.py` starts `dockerd` in one privileged container, from
-docker's daemon image pinned by digest, and offers three fixtures:
+A new or moved e2e test that starts, stops or reaps job containers runs on a docker daemon of its
+own, never on the host's. Older docker-sibling modules still use the host's daemon, under a label
+prefix of their own (below). `tests/e2e/isolated_docker.py` starts `dockerd` in one privileged
+container, from docker's daemon image pinned by digest, and offers three fixtures:
 
 | fixture | scope | what it gives |
 |---|---|---|

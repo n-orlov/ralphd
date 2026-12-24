@@ -4037,11 +4037,12 @@ continues the job instead of re-planning; `resume` just has to reproduce
 - The recorded `.api-token`, if any (`-e RALPHD_API_TOKEN=...`), so the
   same client-side token keeps working against the new container. Read from
   `<control-creds-dir>` (task 003, requirement A, #201 -- host-only, never
-  bind-mounted into any container; self-healed off `<run-dir>/.api-token`
-  on the first resume of a run a pre-task-003 build started). The job can
-  write that directory, so only a regular file of at most 4 KiB is read,
-  never through a symlink; anything else under either token name is deleted
-  without being read. A file that was read and is not UTF-8 text is deleted
+  bind-mounted into any container). Only a run without an [intact launch
+  record](#the-launch-record), which a pre-task-003 build may have started,
+  has its `<run-dir>/.api-token` and `.control-token` moved there, by its
+  first resume. The job can write the run directory, so only a regular file of
+  at most 4 KiB is read, never through a symlink; anything else under either
+  token name is deleted without being read. A file that was read and is not UTF-8 text is deleted
   and not moved.
 - **The recorded `.control-token` (task 004, #62 candidate 1, requirement
   A), unconditionally** -- unlike `.api-token`, this one exists on every

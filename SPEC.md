@@ -699,8 +699,9 @@ callbacks keep their own per-user directory outside it (below).
 │                                #   default_llm_profile, network, auto_resume,
 │                                #   price_strategy, model,
 │                                #   thinking, input_timeout_min
-│                                # plus the nested `pricing:` map, which
-│                                #   `config set` cannot write (§8.6)
+│                                # plus the nested `pricing:` map (§8.6),
+│                                #   `label_prefix` and `docker_reap` (§3.2),
+│                                #   which `config set` cannot write
 ├── llm-profiles/<name>.yaml     # named LLM profiles (env/mounts/pi fragments)
 ├── templates/<name>/            # job templates: job.yaml + optional prd/skills/creds
 ├── runs/<run-id>/               # bind-mounted at /run/ralphd — the source of truth
@@ -739,7 +740,12 @@ callbacks keep their own per-user directory outside it (below).
     │                            #   root-owned 0700 directory with only root-owned
     │                            #   ancestors above it in the container (task 004,
     │                            #   requirement B, #202) -- §5.1.1
-    └── auto-resume.json         # host-side opt-in; never passed into the container
+    ├── launch.json              # the launch record: workspaces, image, network, wiring sources (§3.2)
+    ├── namespace.json           # the run's label prefix and newest container id (§3.2)
+    ├── docker-reap.json         # the run's `docker_reap` (§3.2)
+    ├── docker-access.json       # docker access, on or off (§13.2)
+    ├── launch.lock              # held by the `start` or `resume` under way (§3.2)
+    └── auto-resume.json         # host-side opt-in; the engine does not read it
 ```
 
 The split between `runs/<id>/` and `configs/<id>/` is load-bearing rather than
@@ -4328,7 +4334,6 @@ strictly append-only.
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
 │                           #   task 004 moved it to <config>/<run-id>/record/tasks.json,
 │                           #   bind-mounted at /var/lib/ralphd/record — §5.1.1)
-├── .api-token               # the run's API bearer token, mode 0600
 ├── .lock                    # exclusive flock held by the live engine; holds its pid
 ├── steering/
 │   ├── NNN-<name>.md        # one operator steering message
@@ -4362,8 +4367,9 @@ strictly append-only.
 └── artifacts/               # agent-produced deliverables; reflection/ for §4.1
 ```
 
-Everything above is engine-written except `host.json`, `auto-resume.json` and
-`.api-token`, which `ralphctl` writes on the host; `operator-termination.json` is
+Everything above is engine-written except `host.json` and `auto-resume.json`,
+which `ralphctl` writes on the host (the API tokens are not here but in
+`control/<run-id>/`, §3.3); `operator-termination.json` is
 written by whichever side recorded the intent (its `source` field says which).
 `steering/`, `iterations/`, `approaches/` and `artifacts/` are created when
 `RunDir` is constructed, so they exist even for a run that never got anywhere.
@@ -5599,6 +5605,8 @@ from everything it has *done*, and is mounted read-only at `/config`.
 ├── prompts/           # optional operator overrides of the phase prompts
 ├── llm-wiring.json    # resolved LLM env + mounts for this run, mode 0600
 ├── env-wiring.json    # resolved --forward-env/--llm-env/--env pairs, mode 0600
+├── launch.json        # the launch record: workspaces, image, network (§3.2)
+├── namespace.json · docker-reap.json · docker-access.json   # §3.2, §13.2
 └── auto-resume.json   # the start-time auto-resume opt-in
 ```
 
@@ -5656,11 +5664,16 @@ shell, is the durable record of how a job was wired.
 ├── pi/                 pi provider config (models.json, settings.json, auth.json)
 ├── llm-wiring.json     resolved `--llm` env + mounts        (0600, host-only)
 ├── env-wiring.json     resolved --forward-env/--llm-env/--env (0600, host-only)
+├── launch.json         workspaces, image, network (§3.2)      (host-only)
+├── namespace.json      label prefix, container id (§3.2)      (host-only)
+├── docker-reap.json    the run's `docker_reap` (§3.2)         (host-only)
+├── docker-access.json  docker access, on or off (§13.2)       (host-only)
 └── auto-resume.json    the run's `auto_resume` opt-in       (plain, host-only)
 ```
 
-The last three are **host-side only**: `ralphctl` reads them, nothing in the
-engine opens them, and no HTTP route returns them. Everything else is job input
+Those marked host-only are **host-side only**: `ralphctl` reads them, nothing in the
+engine opens them, and no engine route returns them (`ralphctl status` and the hub show
+the docker access record as `dockerAccess`, §5.2). Everything else is job input
 the engine reads at startup and — for prompts, skills and creds — again on every
 iteration.
 
@@ -6038,7 +6051,7 @@ the overridden value, not the original `start`'s. A run whose config dir
 has no such file resumes with nothing extra and no error. Neither secret file
 is under the run dir (host-visible history) and neither is returned by any HTTP
 route — the same at-rest pattern as `<config-dir>/pi/models.json` and
-`<run-dir>/.api-token`.
+`<registry>/control/<run-id>/.api-token`.
 
 **`ralphctl repair <run-id> --env KEY=VAL`** is the sanctioned editor for
 `env-wiring.json` — the alternative being a hand-edit of a `0600` JSON file, done
@@ -8005,11 +8018,11 @@ jobs; the server dependencies stay on the engine side of the same wheel,
 inside the job image.
 
 Everything `ralphctl` knows lives in two places: the **registry** on disk
-(`~/.ralphd`, or `$RALPHD_REGISTRY`), holding `runs/<run-id>/` and
-`configs/<run-id>/`; and the **run's container API**, at the `apiUrl` recorded
-in `runs/<run-id>/host.json`, authenticated with `runs/<run-id>/.api-token`
-when one exists. Commands that report history read the run dir; commands that
-change a live job's behaviour call the API; several do both in that order of
+(`~/.ralphd`, or `$RALPHD_REGISTRY`), holding `runs/<run-id>/`,
+`configs/<run-id>/` and `control/<run-id>/`; and the **run's container API**, at
+the `apiUrl` recorded in `runs/<run-id>/host.json`, authenticated with
+`control/<run-id>/.api-token` when one exists. Commands that report history read
+the run dir; commands that change a live job's behaviour call the API; several do both in that order of
 preference — ask the engine, fall back to disk when the container is gone
 (§10.3, §10.5).
 
@@ -8227,8 +8240,8 @@ is to reproduce `start`'s docker wiring for the *same* run:
 - the workspace mount(s), read back from the launch record (§3.2;
   `workspace` for a single unnamed mount, `workspaces` as name→path for the
   multi-repo case), so `resume` needs no `--workspace` flag of its own;
-- the recorded `.api-token`, so a client-side token keeps working against the
-  new container;
+- the recorded tokens (`control/<run-id>/`, §3.3), so a client-side token keeps
+  working against the new container;
 - the LLM wiring resolved at `start` time, replayed from
   `<config-dir>/llm-wiring.json` (mode `0600`);
 - the `--forward-env`/`--llm-env`/`--env` pairs resolved at `start` time,
@@ -10468,7 +10481,8 @@ independently checks the workspace for "secrets in committed files".
   `0700` and holds `llm-wiring.json` (the resolved `--llm` env, so `resume`
   reproduces the wiring from a different shell), `env-wiring.json` (the ordered
   `--forward-env`/`--llm-env`/`--env` pairs), `pi/models.json` (a resolved
-  `apiKey`) and the staged `creds/` copies; the run dir's `.api-token` is `0600`.
+  `apiKey`) and the staged `creds/` copies; `.api-token` and `.control-token` are
+  `0600` in `control/<run-id>/`, which no container mounts.
   That is filesystem permissions, not encryption, and there is no keyring
   integration. `ralphctl repair --env KEY=VAL` edits the persisted wiring in
   place without echoing a value — its audit event records key names only.
@@ -10718,9 +10732,9 @@ some other way; what this closes is the one demonstrated, cheap route.
 - **Token.** `--api-token <t>` (or `auto`, which generates
   `secrets.token_urlsafe(24)`) makes a middleware require `Authorization: Bearer
   <t>` on every route except `/healthz`, answering `401` with `{"title":
-  "unauthorized", "status": 401}` otherwise. The CLI writes the token to the run
-  dir's `.api-token` (`0600`) and sends it on every call; the hub proxy reads the
-  same file per run.
+  "unauthorized", "status": 401}` otherwise. The CLI writes the token to
+  `<registry>/control/<run-id>/.api-token` (`0600`) and sends it on every call; the
+  hub proxy reads the same file per run.
 - **Bind.** `--api-bind` (default `127.0.0.1`) is the host-side address of the
   publish rule. With `--network host` there is no publish rule at all — docker
   ignores `-p` in the host network namespace — so the CLI injects `RALPHD_PORT`

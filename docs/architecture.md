@@ -2943,11 +2943,13 @@ created ─ starting ─ running ─┬─ succeeded ─┐
 ```
 
 - `on_complete: exit` (default) — container exits with 0 (succeeded) / 1
-  (failed/aborted). Suits scripted/batch use; state remains in the run dir
-  either way.
+  (failed, aborted or exhausted). The verdict is read from `status.json`, never
+  from the exit code (`SPEC.md`, "The engine's exit codes"). Suits
+  scripted/batch use; state remains in the run dir either way.
 - `on_complete: idle` — engine stays up, API remains queryable, agent is
   never spawned again. An explicit debugging opt-in: the operator collects
-  outputs / post-mortems, then `ralphctl stop`.
+  outputs / post-mortems, then `ralphctl stop`. An abort by signal and an
+  exhausted run end without idling.
 
 ### Completion hook (PRD req 26)
 
@@ -3794,6 +3796,9 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
 Every operator-escalation pause holds the loop first (`self.pause()`) and only
 then notifies, through `LoopSupervisor._notify_escalation_delivery` (up to 3
 attempts with bounded backoff, then `notification.escalation_undelivered`).
+Every escalation message, a single best-effort one included, also writes one
+`notification.escalation` event before any send, with or without a notifier
+(`LoopSupervisor._escalation_message`; SPEC.md §4.6 lists the messages).
 The POSTed text is never the full diagnostic: two builders produce the same
 bounded header -- run id, `pauseReason`, `approach n of m`, blocking and
 residual counts, tasks reopened/inserted, spend this approach, the hub URL
