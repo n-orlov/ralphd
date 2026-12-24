@@ -21,6 +21,7 @@ Each request gets a connection of its own to the daemon, closed after its answer
 
 from __future__ import annotations
 
+import argparse
 import json
 import posixpath
 import re
@@ -785,3 +786,25 @@ class Proxy:
                 _shutdown(sock)
         for thread in threads:
             thread.join()
+
+
+# -- the process -------------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> None:
+    """Serve, as a process of its own, a listening socket inherited from the engine."""
+    parser = argparse.ArgumentParser(prog="ralphd.docker_proxy")
+    parser.add_argument("--listen-fd", type=int, required=True)
+    parser.add_argument("--upstream", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--proxy-socket", required=True)
+    parser.add_argument("--host-socket")
+    parser.add_argument("--prefix", default=DEFAULT_PREFIX)
+    parser.add_argument("--reap", choices=REAP_VALUES, default=REAP_VALUES[0])
+    args = parser.parse_args(argv)
+    rules = Rules(run_id=args.run_id, proxy_socket=args.proxy_socket,
+                  host_socket=args.host_socket, prefix=args.prefix, reap=args.reap)
+    Proxy(socket.socket(fileno=args.listen_fd), args.upstream, rules).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

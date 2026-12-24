@@ -848,7 +848,8 @@
     "tests/component/spend/test_subscription_cost.py": 0.82,
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
-    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27
+    "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
+    "tests/component/engine/test_docker_proxy_engine.py": 4.0
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2671,7 +2672,7 @@
     {
      "id": "component-21",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 239.1,
      "modules": [
       "tests/component/cli/test_callbacks_launches.py",
       "tests/component/cli/test_cli_doctor_notifier_config.py",
@@ -2679,6 +2680,7 @@
       "tests/component/engine/test_cure_worker_prompt.py",
       "tests/component/engine/test_debt_ledger.py",
       "tests/component/engine/test_deferred_until_poller.py",
+      "tests/component/engine/test_docker_proxy_engine.py",
       "tests/component/engine/test_llm_test_v031.py",
       "tests/component/engine/test_progress_budget_estimate_surface_task028.py",
       "tests/component/engine/test_rate_limit_wait.py",

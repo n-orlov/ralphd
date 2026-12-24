@@ -911,6 +911,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `steering.received` / `steering.consumed` | steering file name; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
 | `signal` | COMPLETE / VERIFIED / task-verified detected |
 | `log` | engine-level notices (timeouts, retries, failures) |
+| `docker_access.labels` | written once at startup by an engine that runs the docker labelling proxy (SPEC.md §13.2): `mode` (`enforced` \| `unprotected`), `labelPrefix`, `reap` (`docker_reap`). A run with docker access and no such event has no proxy: its labels are only what the prompt asked for |
 | `infra_retry` | an infra-classified attempt is being retried: phase, attempt, error, `backoffS` (`null` when giving up), `waitedS`, `budgetS` |
 | `infra_wait` | a backoff wait started: the full `infraWait` payload (`since`, `attempt`, `error`, `phase`, `nextAttemptAt`, `waitedS`, `budgetS`, `remainingS`) plus `backoffS`; the run is now `health: "degraded"` |
 | `infra_recovered` | an iteration reached the model again: `health: "ok"`, `infraWaitTotalS` — the outage episode is over and `infraWait` is back to `null` |
