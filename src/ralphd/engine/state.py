@@ -2178,9 +2178,10 @@ LAUNCH_SCHEMA = 1
 LAUNCH_MAX_BYTES = 64 * 1024
 # `--workspace DIR[:NAME]`'s rule for NAME, shared with the CLI's parser.
 WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-# The image id is null until the container is up: the size limit counts it at its
-# full length (`"sha256:<64 hex>"` as JSON) from the first write on.
+# The image id is null until the container is up: the size limit, on read and on
+# write, counts it at no less than its full length (`"sha256:<64 hex>"` as JSON).
 _LAUNCH_IMAGE_ID_JSON_BYTES = len('"sha256:' + "0" * 64 + '"')
+_LAUNCH_TOO_LARGE = "it is larger than 64 KiB"
 
 
 class LaunchRecordError(ValueError):
@@ -2278,6 +2279,14 @@ def _launch_problem(cdir: Path, run_id: str, doc: Any) -> str | None:
     return None
 
 
+def _launch_size_problem(json_bytes: int, image_id: str | None) -> str | None:
+    """The one size rule, for a record of `json_bytes` bytes of JSON."""
+    # the shortest JSON the id can be stored as, so it never counts for less
+    shortest = json.dumps(image_id, ensure_ascii=False).encode("utf-8", "surrogatepass")
+    reserve = max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - len(shortest))
+    return _LAUNCH_TOO_LARGE if json_bytes + reserve > LAUNCH_MAX_BYTES else None
+
+
 def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None]:
     """`(record, None)` for the intact launch record of run `run_id` in its
     config dir `cdir`, else `(None, why it is not intact)`. A field this
@@ -2301,13 +2310,14 @@ def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None
         return None, f"it cannot be read: {exc.strerror}"
     finally:
         os.close(fd)
-    if len(data) > LAUNCH_MAX_BYTES:
-        return None, "it is larger than 64 KiB"
+    if len(data) > LAUNCH_MAX_BYTES:  # cut off by the read: do not parse it
+        return None, _LAUNCH_TOO_LARGE
     try:
         doc = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         return None, f"it is not JSON: {exc}"
-    problem = _launch_problem(cdir, run_id, doc)
+    problem = (_launch_problem(cdir, run_id, doc)
+               or _launch_size_problem(len(data), doc["image"]["imageId"]))
     return (None, problem) if problem else (doc, None)
 
 
@@ -2315,13 +2325,10 @@ def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
     """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
     that `read_launch_record` would not accept raises `LaunchRecordError` and
     leaves what is there."""
-    problem = _launch_problem(cdir, run_id, record)
-    if not problem:
-        image_id = json.dumps(record["image"]["imageId"])
-        size = len(json.dumps(record, indent=2) + "\n")
-        size += max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - len(image_id))
-        if size > LAUNCH_MAX_BYTES:
-            problem = "it is larger than 64 KiB"
+    problem = (_launch_problem(cdir, run_id, record)
+               # ASCII: `atomic_write_json` escapes everything else
+               or _launch_size_problem(len(json.dumps(record, indent=2) + "\n"),
+                                       record["image"]["imageId"]))
     if problem:
         raise LaunchRecordError(problem)
     atomic_write_json(Path(cdir) / LAUNCH_FILE, record)

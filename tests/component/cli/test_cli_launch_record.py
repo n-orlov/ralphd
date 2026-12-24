@@ -205,6 +205,66 @@ def test_the_size_limit_counts_the_image_id_at_its_full_length(cdir):
         write_launch_record(cdir, RUN, over)
 
 
+def _image_id_record(image_id, size: int) -> dict:
+    """A record holding `image_id` that is `size` bytes as JSON with a full id in its place."""
+    record = {**RECORD, "image": {**RECORD["image"], "imageId": FULL_ID}, "later": ""}
+    record["later"] = "x" * (size - len(json.dumps(record, indent=2) + "\n"))
+    return {**record, "image": {**RECORD["image"], "imageId": image_id}}
+
+
+def _write_direction(cdir, record) -> str | None:
+    try:
+        write_launch_record(cdir, RUN, record)
+    except LaunchRecordError as exc:
+        assert not (cdir / LAUNCH_FILE).exists()
+        return str(exc)
+    assert read_launch_record(cdir, RUN) == (record, None)
+    return None
+
+
+def _read_direction(cdir, record) -> str | None:
+    (cdir / LAUNCH_FILE).write_text(json.dumps(record, indent=2) + "\n")
+    read, why = read_launch_record(cdir, RUN)
+    assert read == (None if why else record)
+    return why
+
+
+@pytest.mark.parametrize("direction", [_write_direction, _read_direction],
+                         ids=["write", "read"])
+@pytest.mark.parametrize("image_id", [None, FULL_ID, "sha256:abc"],
+                         ids=["null", "full", "short"])
+@pytest.mark.parametrize("size, reason", [(65536, None), (65537, "it is larger than 64 KiB")])
+def test_both_directions_count_the_image_id_at_its_full_length(cdir, direction, image_id,
+                                                               size, reason):
+    assert direction(cdir, _image_id_record(image_id, size)) == reason
+
+
+@pytest.mark.parametrize("image_id", [None, "é" * 20], ids=["null", "raw non-ASCII"])
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_compact_record_is_read_under_the_same_size_rule(cdir, image_id, over):
+    """A record this version did not serialize: one line, UTF-8, no escapes."""
+    def stored(record) -> bytes:
+        return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
+
+    record = {**RECORD, "image": {**RECORD["image"], "imageId": image_id}, "later": ""}
+    counted = len(stored(record)) - len(stored(image_id)) + len(stored(FULL_ID))
+    record["later"] = "x" * (65536 + over - counted)
+    (cdir / LAUNCH_FILE).write_bytes(stored(record))
+
+    assert read_launch_record(cdir, RUN) == (
+        (None, "it is larger than 64 KiB") if over else (record, None))
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_an_image_id_longer_than_a_full_one_counts_at_its_own_length(cdir, over):
+    long_id = FULL_ID + "a" * 100
+    record = _image_id_record(long_id, 65536 - 100 + over)
+    reason = "it is larger than 64 KiB" if over else None
+
+    assert _write_direction(cdir, record) == reason
+    assert _read_direction(cdir, record) == reason
+
+
 # ------------------------------------------------------------------ `ralphctl start`
 
 def _start(ctl, *argv: str, returncode: int = 0):
