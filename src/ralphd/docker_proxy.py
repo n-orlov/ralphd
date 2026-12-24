@@ -3,9 +3,10 @@
 Standard library only, and nothing from ``ralphd.engine`` or ``ralphd.cli``: it runs as a process of
 its own, as another user than the agent's where it can (PRD A.1, A.3).
 
-* **Framing.** Every request of a kept-alive connection is parsed, not only the first. Bodies are
-  streamed, never collected. A head the daemon could read otherwise than the proxy does (both
-  ``Content-Length`` and ``Transfer-Encoding``, differing lengths, a bare line feed, a folded
+* **Framing.** Every request of a kept-alive connection is parsed, not only the first. The body
+  of a container create is collected, up to a limit, before anything goes to the daemon; all other
+  bodies are streamed, never collected. A head the daemon could read otherwise than the proxy does
+  (both ``Content-Length`` and ``Transfer-Encoding``, differing lengths, a bare line feed, a folded
   header) is refused and the connection closed.
 * **Paths.** A target goes on byte for byte. It is decoded and normalised only to decide which rule
   applies.
