@@ -25,11 +25,13 @@ import threading
 import urllib.request
 from pathlib import Path
 
+from ralphd.cli import ui_server
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api
+from tests.event_wait import scaled
 
 
 def _start_signalling_server():
@@ -104,7 +106,7 @@ class _RealEngine:
         self._sock.close()
 
 
-def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
+def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process, monkeypatch):
     """The genuine article: a real run's engine holds `state: "paused"` with
     `pausedBy: "operator"` on `status.json` (`LoopSupervisor.pause`, the
     method `POST /pause` calls -- `paused` is the operator's alone).
@@ -112,6 +114,12 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
     unpause mechanism -- reaches the SAME `POST /resume` route
     `ralphctl unpause` calls, and the pause is released on the real engine's
     own `/status`, not merely echoed back by the hub."""
+    # The hub's proxy gives a run 5 s to answer. A real engine on a slow agent
+    # can take longer, so here alone that bound follows the agent's wait scale.
+    proxy_json = ui_server._proxy_json
+    monkeypatch.setattr(
+        ui_server, "_proxy_json",
+        lambda *args, **kwargs: proxy_json(*args, **kwargs, timeout=scaled(5)))
     run_id = "hub-unpause-live"
     engine = _RealEngine(tmp_path, run_id)
     try:
