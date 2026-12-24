@@ -1189,6 +1189,11 @@ fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
 
+A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that cap with
+`HeldCap` from the same module: the cap counts from an event the test names (the agent's
+claim in the log, a stub that is up), not from the spawn, so an agent class that starts the
+agent slower than the cap still reaches the behaviour under test.
+
 A `ralphctl` call that starts a real engine through the stub docker
 (`STUB_DOCKER_LIVE_ENGINE`) gets its API port from `held_port` in
 `tests/held_port.py`: one outside the range the kernel picks ports from, held by

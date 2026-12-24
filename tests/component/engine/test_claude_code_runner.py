@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import signal
 import site
 import time
 from pathlib import Path
@@ -24,6 +26,7 @@ from ralphd.engine import skills as skills_mod
 from ralphd.engine.runner import CLAUDE_CODE_ROOT_REFUSAL, ClaudeCodeRunner, IterationResult
 from ralphd.engine.skills import verify_placement
 from ralphd.harness.claude_code import BUILTIN_TOOLS, EFFORT_TABLE
+from tests.event_wait import HeldCap, scaled, wait_for_event_async
 
 REPO = Path(__file__).resolve().parents[3]
 STUB = REPO / "tests" / "stub-claude" / "claude"
@@ -62,6 +65,23 @@ def _obs(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def _observed_pid(path: Path) -> int | None:
+    """The stub's pid once its observation is complete on disk, else None."""
+    try:
+        return _obs(path)["pid"]
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _deaf_stub(path: Path) -> int | None:
+    """The stub's pid once it has started and ignores SIGINT, else None."""
+    pid = _observed_pid(path)
+    if pid is None:
+        return None
+    mask = re.search(r"^SigIgn:\s*([0-9a-f]+)$", Path(f"/proc/{pid}/status").read_text(), re.M)
+    return pid if int(mask[1], 16) & 1 << (signal.SIGINT - 1) else None
+
+
 def _gone(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat") as fh:
@@ -89,7 +109,7 @@ def _live_group_members(pgid: int) -> list[int]:
 
 
 def _wait_gone(pid: int, bound_s: float = 5.0) -> bool:
-    deadline = time.monotonic() + bound_s
+    deadline = time.monotonic() + scaled(bound_s)
     while time.monotonic() < deadline:
         if _gone(pid):
             return True
@@ -439,17 +459,18 @@ def test_timeout_kills_the_group(tmp_path, monkeypatch):
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
-    t0 = time.monotonic()
-    # 10 s, not less: the wrapper (Agent SDK import) and the stub must both
-    # have started, and the stub written its observation, before the
-    # timeout fires; on a busy CI host that alone took over 3 s.
-    result = _run(_runner(tmp_path), tmp_path, timeout_s=10)
+    # The cap counts from the moment the stub is up and deaf to SIGINT, not
+    # from the spawn: the wrapper (Agent SDK import) and the stub start slower
+    # than any literal cap on a loaded agent.
+    cap = HeldCap(monkeypatch, runner_mod, 1, lambda: _deaf_stub(observe),
+                  what="the stub CLI to start and ignore SIGINT")
+    result = _run(_runner(tmp_path), tmp_path, timeout_s=1)
     assert result.timed_out
-    assert time.monotonic() - t0 < 30
+    assert cap.since_armed() < scaled(30)
     stub_pid = _obs(observe)["pid"]
     assert _wait_gone(stub_pid), "the stub CLI outlived the iteration"
     (pgid,) = pgids
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + scaled(5)
     while _live_group_members(pgid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert _live_group_members(pgid) == []
@@ -473,10 +494,9 @@ def test_interrupt_ends_the_iteration_as_aborted(tmp_path, monkeypatch):
     async def go():
         task = asyncio.ensure_future(runner.run(
             "the prompt", (tmp_path / "it").joinpath("output.jsonl"),
-            model=MODEL_REF, timeout_s=60))
-        deadline = time.monotonic() + 30
-        while not observe.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
+            model=MODEL_REF, timeout_s=scaled(60)))
+        await wait_for_event_async(
+            lambda: _observed_pid(observe), what="the stub CLI's observation", bound=scaled(30))
         assert runner.interrupt()
         return await task
 

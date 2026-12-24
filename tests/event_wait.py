@@ -135,6 +135,36 @@ async def wait_for_event_async(
         await sleep(min(interval, remaining))
 
 
+class HeldCap:
+    """The iteration cap of a runner under test, counted from an event instead of from the spawn.
+
+    A runner counts its cap (`timeout_s`) from the moment it spawned the agent. A test that needs
+    the agent to have done something before the cap fires would race the agent's start against
+    that literal, and an agent class that starts it slower than the cap loses. `HeldCap` patches
+    the `asyncio.wait` of the runner's module: the wait whose timeout is `cap` first waits for
+    `check` to yield a value (or for the awaited task to end, so a dead agent is seen at once),
+    then runs unchanged with its own timeout. `since_armed()` is the time since that moment.
+    """
+
+    def __init__(self, monkeypatch, runner_module, cap: float,
+                 check: Callable[[], T | None], *, what: str) -> None:
+        self._armed: float | None = None
+        real_wait = asyncio.wait
+
+        async def wait(fs, *args, timeout=None, **kw):
+            if timeout == cap and self._armed is None:
+                await wait_for_event_async(
+                    lambda: True if any(f.done() for f in fs) else check(), what=what)
+                self._armed = time.monotonic()
+            return await real_wait(fs, *args, timeout=timeout, **kw)
+
+        monkeypatch.setattr(runner_module.asyncio, "wait", wait)
+
+    def since_armed(self) -> float:
+        assert self._armed is not None, "the runner never waited on the cap this test holds"
+        return time.monotonic() - self._armed
+
+
 def settle(seconds: float, *, sleep: Callable[[float], None] = time.sleep) -> None:
     """Pause for `seconds` of real time, for a test that must see something NOT happen.
 
