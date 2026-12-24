@@ -1997,9 +1997,11 @@ side instead — one job container, several checked-out repos. The container
 gets `RALPHD_WORKSPACES=<comma-separated names>`, which every phase prompt's
 "Job context" section reads to list each mounted name/path explicitly, so
 the agent never has to guess what's under `/workspace` from a directory
-listing. `host.json` records the mapping as `workspaces` (name→host path)
-instead of the single-mode `workspace` key, and `ralphctl resume` remounts
-every named workspace the same way on the fresh container.
+listing. `host.json` shows the mapping as `workspaces` (name→host path)
+instead of the single-mode `workspace` key. The run's launch record
+(`launch.json` in the config directory, which the job cannot write) holds it in
+the same form, and from there `ralphctl resume` remounts every named workspace
+the same way on the fresh container.
 
 ### Run callbacks: the client's own directory
 
@@ -3867,8 +3869,11 @@ Everything the job needs is mapped in by the CLI. Three mount points:
 └── pi/                 # pi settings fragments (models.json, provider config)
 ```
 
-Both `*-wiring.json` files are mode `0600` and never served by any HTTP route;
-the rest of `/config` is the operator's own input.
+Both `*-wiring.json` files are mode `0600` and never served by any HTTP route.
+`ralphctl` also keeps its own records of the run there, which the job can read
+and not write: `launch.json`, `namespace.json`, `docker-reap.json`,
+`docker-access.json` and `auto-resume.json` (`SPEC.md`, "The container model").
+The rest of `/config` is the operator's own input.
 
 - **Skills**: directories of instruction files (`SKILL.md` convention), forwarded
   **explicitly and scoped per job** — `ralphctl start --skills <dir>` (repeatable),

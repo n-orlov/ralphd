@@ -495,10 +495,12 @@ back per request (a `resume` rewrites it, so it is never cached at startup).
 All six are explicit `null`s for a run dir whose `host.json` records nothing
 (pre-v0.6, or a `host.json` written before the container's id could be
 observed) — absence is never a third case. `ralphctl status` renders the pair as
-`image: ralphd:9f2c1a4b7d80  (id 0f1e2d3c4b5a)`, and `ralphctl resume` prefers
-this record over re-deriving a tag from possibly-changed sources, so a resume
-continues on the image the run started on instead of silently swapping the
-engine mid-run (see docs/cli.md).
+`image: ralphd:9f2c1a4b7d80  (id 0f1e2d3c4b5a)`. This record is for display:
+the job can write `host.json`, so `ralphctl resume` never takes the image from
+it. It takes the image from the run's launch record in the config directory
+(`launch.json`), which holds the same fields, so a resume continues on the image
+the run started on instead of silently swapping the engine mid-run (see
+docs/cli.md).
 
 #### `health` and `infraWait`
 

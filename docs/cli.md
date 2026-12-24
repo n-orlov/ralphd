@@ -506,7 +506,7 @@ one (task 030's `engineVersion`) — `image:     ralphd:9f2c1a4b7d80  (engine
 separate line, and never changing the tag's own spelling.
 
 **Resuming on the same image.** `ralphctl resume` must not swap the engine
-mid-run, so it prefers that record over re-resolving anything, ranked:
+mid-run, so it prefers the recorded image over re-resolving anything, ranked:
 
 1. `--image <ref>` pins, as everywhere else;
 2. **the image this run started on**, from its
