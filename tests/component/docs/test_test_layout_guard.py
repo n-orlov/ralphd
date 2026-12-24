@@ -520,6 +520,11 @@ _WRAPPED_SELECTIONS = [
     ("scripts/run.sh", f"bash -ec 'pytest -m {SMOKE}'\n", 1),
     ("ci/check", f"#!/usr/bin/env bash\necho \"$(pytest -m {FAST})\"\n", 2),
     ("scripts/run.sh", f"cat <<'EOF'\ndon't\nEOF\nbash <<EOF\npytest -m {SMOKE}\nEOF\n", 5),
+    # the guard leaves a line undecoded only when it cannot select: outside a script, an escape may
+    # spell the flag's dash or a letter of the name, and quotes may split the name
+    ("Makefile", f"check:\n\tpytest $'\\x2dm' {FAST}\n", 2),
+    ("Makefile", f"check:\n\tpytest -m $'\\x66{FAST[1:]}'\n", 2),
+    ("Makefile", f"check:\n\tpytest -m {FAST[:2]}'{FAST[2:]}'\n", 2),
 ]
 
 

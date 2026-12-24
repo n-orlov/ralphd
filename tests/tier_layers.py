@@ -307,6 +307,22 @@ def area_for_path(rel_path: str, table: Mapping[str, str]) -> str | None:
     return table[best] if best is not None else None
 
 
+def _all_nodes(tree: ast.AST) -> list[ast.AST]:
+    """`list(ast.walk(tree))`, the same nodes in the same order, without its generators: the walks
+    over every module are a large part of the guard's time."""
+    nodes = [tree]
+    for node in nodes:  # the list grows while it is read: breadth first, as `ast.walk` goes
+        for name in node._fields:
+            value = getattr(node, name, None)
+            if value.__class__ is list:
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        nodes.append(item)
+            elif isinstance(value, ast.AST):
+                nodes.append(value)
+    return nodes
+
+
 def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS) -> dict[str, int]:
     """Layer marker name -> the first line that applies it, for each of `markers` a source
     file applies anywhere (a decorator, a `pytestmark`, a parametrize `marks=`, a call,
@@ -460,7 +476,7 @@ def _collect_dump(root: Path, modules: Iterable[str], variable: str) -> tuple[in
 # its value are looked for among those decoded words only, and the value is read as the pytest mark
 # expression it is, so a retired name counts only where it names a marker (`docker(mode='fast')`
 # names `docker`; `mode` and `'fast'` are a keyword and its value). No pattern is matched against
-# the raw text of a line to decide whether it holds an option.
+# the raw text of a line to decide that it holds an option.
 
 RETIRED_TIERS = ("smoke", "fast")
 _TIER_NAMES = "|".join(RETIRED_TIERS)
@@ -482,6 +498,28 @@ _MARKERS_INI = re.compile(
 _OUTSIDE_THE_LANES = re.compile(r"\boutside\s+the\s+lanes\b", re.IGNORECASE)
 _TIER_SCAN_LIMIT = 2_000_000
 RETIRED_TIER_EXEMPT_PREFIXES = ("docs/prds/",)
+
+
+# Three facts about the readings below let most of a checkout skip the decoding, with the same
+# findings. No reading makes a character it was not given except from a backslash escape, so a word
+# starting with `-` (every option) needs a `-` or a backslash in what is decoded. Without a
+# backslash, decoding only drops quotes and `$`, so a word naming a retired tier needs the name in
+# the text with those dropped. The declaration patterns spell the name out as it stands. These
+# only say what a text cannot hold; whether it holds it is read from the decoded words.
+_QUOTING = str.maketrans("", "", "'\"$")
+
+
+def _may_hold_an_option(text: str) -> bool:
+    return "-" in text or "\\" in text
+
+
+def _spells_a_retired_name(text: str) -> bool:
+    return any(map(text.__contains__, RETIRED_TIERS))
+
+
+def _may_name_a_retired_tier(text: str) -> bool:
+    """Whether some word decoded from `text` may name a retired tier."""
+    return "\\" in text or _spells_a_retired_name(text.translate(_QUOTING))
 
 
 def retired_tier_problems(root: Path) -> list[str]:
@@ -525,7 +563,9 @@ def retired_tier_problems(root: Path) -> list[str]:
             lane_selection = False
             named: list[str] = commands.pop(number, [])  # once each, whatever reading found them
             for reading in readings:
-                if not shell:  # a script's selections are its commands', read whole above
+                # a script's selections are its commands', read whole above
+                # (a lane selection matters only to an annotation, whatever names it holds)
+                if not shell and _may_hold_an_option(reading) and (annotated or _may_name_a_retired_tier(reading)):
                     words = _shell_words(reading)
                     for expr in _line_expressions(reading, words):
                         extra, lane = _expression_problems(rel, number, expr, outside)
@@ -533,7 +573,7 @@ def retired_tier_problems(root: Path) -> list[str]:
                         lane_selection = lane_selection or lane
                     for names in _override_declarations(words):
                         named.append(f"{rel}:{number}: declares the retired {names} marker")
-                for declaration in _TIER_DECLARATIONS:
+                for declaration in _TIER_DECLARATIONS if _spells_a_retired_name(reading) else ():
                     found = declaration.search(reading)
                     if found:
                         named.append(f"{rel}:{number}: declares the retired {found.group(1)} marker")
@@ -1185,9 +1225,13 @@ _WRAPPED_ARGV = re.compile(
 
 
 def _shell_selections(line: str) -> list[list[str]]:
-    """The retired names `line`'s `-m` options select, read as bash reads the line: every line is
-    decoded, whatever it looks like before decoding."""
-    return _argv_selections(_shell_words(line)) if len(line) > 1 else []  # a word of one character is no option
+    """The retired names `line`'s `-m` options select, read as bash reads the line. A line is left
+    undecoded only when no reading of it could name one (`_may_hold_an_option`,
+    `_may_name_a_retired_tier`)."""
+    # a word of one character is no option
+    if len(line) < 2 or not _may_hold_an_option(line) or not _may_name_a_retired_tier(line):
+        return []
+    return _argv_selections(_shell_words(line))
 
 
 def _registered_names(value: object) -> list[str]:
@@ -1284,7 +1328,7 @@ def _python_findings(text: str) -> tuple[list[tuple[int, int, list[str]]], list[
         return [], []
     selections: list[tuple[int, int, list[str]]] = []
     declarations: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
+    for node in _all_nodes(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for names in _shell_selections(node.value):
                 selections.append((node.lineno, node.end_lineno or node.lineno, names))
@@ -1410,6 +1454,8 @@ def _declared_marker_entries(text: str) -> list[tuple[int, str]]:
     position in the list and however its key is spelled (bare, quoted or dotted): a bare `<name>`
     or a `<name>: <description>` string of an array, an indented line of an ini value, or a line
     of a TOML string value (a `\\n` escape or a multi-line string's own line breaks)."""
+    if not _spells_a_retired_name(text):  # an entry is a piece of the text, its name unchanged
+        return []
     found: list[tuple[int, str]] = []
     for match in _MARKERS_ARRAY.finditer(text):
         for offset, entry in _array_strings(text, match.end() - 1):
@@ -1501,7 +1547,7 @@ class _AmbientFlow:
         self.strings: dict[str, set[str]] = {}
         # the module's nodes and its bindings, walked once: every round of the fixpoint below,
         # the imports and the marker lines read the same lists
-        self._nodes = list(ast.walk(tree))
+        self._nodes = _all_nodes(tree)
         self._bind_imports()
         bindings = list(self._bindings())
         grew = True
