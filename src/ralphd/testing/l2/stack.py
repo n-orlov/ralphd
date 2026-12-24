@@ -656,9 +656,10 @@ class DistStack(Stack):
     leaves the later ones theirs. Teardown removes by recorded id, then by label, and goes on until
     a listing of each kind has come back empty: a removal or a listing that fails is tried again
     while there is time, the last try beginning within ``reserve`` seconds. After a create that was
-    never answered an empty listing counts only ``LATE_CREATE_S`` into teardown: the daemon may
-    still be making the object. What teardown cannot remove (or cannot prove gone) in that time
-    raises ``CleanupError``, chained onto the failure that was already under way. A record that
+    never answered an empty listing counts only if it began ``LATE_CREATE_S`` or more into
+    teardown: the daemon may still be making the object, and a reply that arrives later than that
+    shows no more than the daemon held when it was asked. What teardown cannot remove (or cannot
+    prove gone) in that time raises ``CleanupError``, chained onto the failure that was already under way. A record that
     cannot be written keeps no removal from running: teardown goes on, and the error is raised after
     it unless there is a failure to report already.
 
@@ -927,7 +928,7 @@ class DistStack(Stack):
                                          for ids in kinds.values()):
                 raise CleanupError(
                     f"attempt {stack.attempt} left objects behind: {down['left']}; could not "
-                    f"list: {down['unverified']}; errors: {down['errors']}") from failure
+                    f"verify: {down['unverified']}; errors: {down['errors']}") from failure
             if stack._unwritten and failure is None:
                 raise stack._unwritten[0]
 
@@ -936,7 +937,8 @@ class DistStack(Stack):
         cannot remove), until every kind's listing is empty. A command that fails or times out keeps
         no other one from running and is tried again (see the class). ``left`` is what was last
         known of each kind not proven gone, ``unverified`` the endpoints whose last answer about a
-        kind was none."""
+        kind was none, or came from a listing begun before an unanswered create could no longer
+        appear."""
         t0 = self.clock()
         self._begin_teardown()
         until = min(self._teardown_ends, t0 + self.reserve)       # no try begins after that
@@ -957,29 +959,31 @@ class DistStack(Stack):
         for (kind, ep), ids in known.items():
             attempted(remove_ids, self.d(ep), kind, ids)
         unproven, unlisted = everything, set(everything)
-        for sweep in range(max(2, int(self.reserve / SWEEP_AGAIN_S))):
+        settled = t0 + LATE_CREATE_S if self._unanswered else t0
+        early: set = set()              # its last listing began before ``settled``
+        for sweep in range(int(self.reserve / SWEEP_AGAIN_S) + 2):    # time ends it, not the count
             if sweep > 1:               # the second only looks whether the first one's removals held
                 if until - self.clock() <= SWEEP_AGAIN_S:
                     break
                 self.pause(SWEEP_AGAIN_S)
             for kind, ep in unproven:
+                began = self.clock()
                 found = attempted(list_labelled, self.d(ep), self.attempt, [kind])
                 if found is None:       # not listed: what is known to have been there is tried again
                     unlisted.add((kind, ep))
                 else:
                     unlisted.discard((kind, ep))
                     known[kind, ep] = [f.id for f in found]
+                    (early.add if began < settled else early.discard)((kind, ep))
                 attempted(remove_ids, self.d(ep), kind, known[kind, ep])
-            unproven = [at for at in everything if at in unlisted or known[at]]
+            unproven = [at for at in everything if at in unlisted or at in early or known[at]]
             if not unproven:
-                if not self._unanswered or self.clock() - t0 >= LATE_CREATE_S:
-                    break
-                unproven = everything
+                break
         self.objects.clear()
         left = {f"endpoint:{ep}": {kind: known[kind, ep] for kind in KINDS}
                 for ep in self.placement.endpoints}
         unverified = [f"endpoint:{ep}" for ep in self.placement.endpoints
-                      if any((kind, ep) in unlisted for kind in KINDS)]
+                      if any((kind, ep) in unlisted | early for kind in KINDS)]
         rec = {"teardown_s": round(self.clock() - t0, 3), "left": left, "unverified": unverified,
                "errors": list(dict.fromkeys(errors))}
         self._note(self.records.emit, "stack.down", attempt=self.attempt, **rec)

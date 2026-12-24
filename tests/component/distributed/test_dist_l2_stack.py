@@ -674,6 +674,97 @@ def test_a_container_the_daemon_makes_after_its_create_was_given_up_is_removed(r
     assert rig.daemon.objects() == []
 
 
+def _lost_create_made_later(rig, lost, listing: str, seconds: float, nth: int = 1):
+    """The first command ``lost`` names gets no reply. The daemon makes its object only after it
+    has read what teardown's ``nth`` listing of kind ``listing`` asks for, and that reply arrives
+    ``seconds`` later: an empty one, whatever the daemon holds by then."""
+    asked, listed = [], []
+
+    def late(host, args):
+        if not asked and lost(args):
+            asked.append(args)
+            raise DockerTimeout("no reply")
+        if (asked and args[:len(LISTINGS[listing])] == LISTINGS[listing]
+                and f"label={LABEL}=att-1" in args):
+            listed.append(rig.clock.now)
+            if len(listed) == nth:
+                rig.daemon.runner(["docker", *asked[0]], None, 1.0)
+                rig.clock.now += seconds
+                return Result(0, "")
+
+    rig.daemon.fail.append(late)
+
+
+def _is_create(kind: str):
+    return lambda args: args[:2] == [kind, "create"]
+
+
+@pytest.mark.parametrize(("lost", "listing", "seconds", "nth"), [
+    pytest.param(is_warm, "networks", 6, 1, id="slow-networks-listing"),
+    pytest.param(is_warm, "volumes", 6, 1, id="slow-volumes-listing"),
+    pytest.param(is_warm, "containers", 6, 1, id="containers-reply-from-before-the-boundary"),
+    pytest.param(is_warm, "containers", 2, 6, id="the-last-containers-reply-from-before-it"),
+    pytest.param(is_warm, "networks", 12, 3, id="slow-networks-listing-in-a-later-try"),
+    pytest.param(_is_create("network"), "volumes", 6, 1, id="late-network-slow-volumes-listing"),
+    pytest.param(_is_create("network"), "networks", 6, 1, id="late-network-delayed-reply"),
+    pytest.param(_is_create("volume"), "volumes", 6, 1, id="late-volume-delayed-reply"),
+])
+def test_an_empty_listing_begun_before_the_late_create_boundary_proves_nothing(
+        rig, lost, listing, seconds, nth):
+    _lost_create_made_later(rig, lost, listing, seconds, nth)
+    began = rig.clock.now
+    with pytest.raises(DockerTimeout, match="no reply"), rig.up(deadline=100, reserve=30):
+        pytest.fail("never up")
+    assert rig.daemon.objects() == []
+    assert rig.clock.now <= began + 30
+
+
+@pytest.mark.parametrize(("reserve", "clean"), [(4, False), (5, False), (6, True), (30, True)])
+def test_a_lost_reply_is_clean_only_with_a_listing_begun_at_the_late_create_boundary(
+        rig, reserve, clean):
+    """An idle daemon: what decides is whether the reserve lets a listing begin late enough."""
+    rig.daemon.fail.append(_reply_lost(rig, 1, DockerTimeout("no reply")))
+    listed = []
+
+    def noted(host, args):
+        if args[0] == "ps" and f"label={LABEL}=att-1" in args:
+            listed.append(rig.clock.now)
+
+    rig.daemon.fail.insert(0, noted)
+    began = rig.clock.now
+    with pytest.raises(DockerTimeout if clean else l2.CleanupError) as err, \
+            rig.up(deadline=100, reserve=reserve):
+        pytest.fail("never up")
+    assert rig.daemon.objects() == []
+    assert (listed[-1] >= began + 5) is clean
+    if not clean:
+        assert "could not verify: ['endpoint:local']" in str(err.value)
+        assert "no reply" in str(err.value.__cause__)
+
+
+@pytest.mark.parametrize("by", ["answer", "timeout"])
+def test_a_reply_from_before_the_boundary_and_no_later_one_is_reported(rig, by):
+    _lost_create_made_later(rig, is_warm, "containers", 6)
+    listed = []
+
+    def gone(host, args):
+        if args[0] == "ps" and f"label={LABEL}=att-1" in args:
+            listed.append(args)
+            if len(listed) > 1:
+                if by == "timeout":
+                    raise DockerTimeout("daemon gone")
+                return Result(1, "", "daemon gone")
+
+    rig.daemon.fail.insert(0, gone)
+    began = rig.clock.now
+    with pytest.raises(l2.CleanupError, match="could not verify.*endpoint:local") as err, \
+            rig.up(deadline=100, reserve=30):
+        pytest.fail("never up")
+    assert "no reply" in str(err.value.__cause__)
+    assert rig.daemon.objects(), "the late container is what could not be verified"
+    assert rig.clock.now <= began + 30
+
+
 def test_a_teardown_that_meets_no_fault_lists_each_kind_once_and_never_waits(rig):
     began = rig.clock.now
     with rig.up() as stack:
