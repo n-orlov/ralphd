@@ -28,7 +28,12 @@ from ralphd.cli.callbacks_launches import (
 )
 from ralphd.cli.callbacks_reader import Position, read_run, record_size
 from ralphd.cli.callbacks_store import Run, Store
-from ralphd.engine.state import record_operator_termination
+from ralphd.engine.state import (
+    NAMESPACE_FILE,
+    record_operator_termination,
+    write_docker_reap,
+    write_run_namespace,
+)
 from tests.component.cli.test_cli_docker import STUB_DOCKER, ctl  # noqa: F401  (fixture)
 from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
@@ -77,6 +82,13 @@ class FakeDocker:
         self.log = directory / "asked"
         self.answer("exited")
 
+    @classmethod
+    def at(cls, directory: Path) -> FakeDocker:
+        """The docker that is already in `directory`."""
+        self = cls.__new__(cls)
+        self.path, self.log = directory / "docker", directory / "asked"
+        return self
+
     def answer(self, what: str) -> None:
         (self.path.parent / "answer").write_text(what)
 
@@ -93,12 +105,14 @@ class FakeDocker:
 class Case:
     """One run, its callbacks directory, a fake docker and a fake clock."""
 
-    def __init__(self, tmp_path: Path) -> None:
-        self.directory = tmp_path / "state" / "runs" / "my-run"
+    def __init__(self, tmp_path: Path, state: str = "state") -> None:
+        self.directory = tmp_path / state / "runs" / "my-run"
         self.directory.mkdir(parents=True)
-        self.run = Run.at(tmp_path / "state", "my-run")
+        self.configs = tmp_path / state / "configs" / "my-run"
+        self.run = Run.at(tmp_path / state, "my-run")
         self.store = Store(tmp_path / "callbacks")
-        self.docker = FakeDocker(tmp_path / "fake-docker")
+        fake = tmp_path / "fake-docker"  # one for both state directories
+        self.docker = FakeDocker(fake) if not fake.exists() else FakeDocker.at(fake)
         self.clock = Clock()
         self.lines = 0
 
@@ -112,6 +126,12 @@ class Case:
 
     def size(self) -> int:
         return record_size(self.directory)
+
+    def recorded(self, prefix: str) -> None:
+        """What `start` leaves in the run's config directory."""
+        self.configs.mkdir(parents=True, exist_ok=True)
+        write_docker_reap(self.configs, "caller", "start")
+        write_run_namespace(self.configs, prefix, None)
 
     def host(self, **fields) -> None:
         document = {"runId": "my-run", "container": CONTAINER,
@@ -421,6 +441,76 @@ def test_a_resumed_launch_is_asked_about_by_name_until_its_id_is_known(case):
     case.look(watch)
     assert [asked[0].split()[-1] for asked in case.docker.asked()] == [
         "ralphd-my-run", "fedcba987654"]
+
+
+# -- the run's own label prefix (F.4) -----------------------------------------
+
+FOREIGN = {"RALPHD_LABEL_PREFIX": "foreign"}
+
+
+def launched_without_an_id(tmp_path: Path, state: str, prefix: str | None) -> Case:
+    case = Case(tmp_path, state)
+    if prefix is not None:
+        case.recorded(prefix)
+    case.host(container=None)
+    case.record("budget_seeded")
+    callbacks_register.register(case.store, case.run, f"tell-{state}",
+                                {**case.docker.env(), **FOREIGN})
+    return case
+
+
+def look_with_a_foreign_prefix(case: Case, watch: DockerWatch, after: float = 0.0) -> bool:
+    case.clock.passed += after
+    return watch.look(case.run, {**case.docker.env(), **FOREIGN})
+
+
+def asked_names(case: Case) -> list[str]:
+    return [asked[0].split()[-1] for asked in case.docker.asked()]
+
+
+def test_each_state_directory_is_looked_at_under_its_own_runs_prefix_only(tmp_path,
+                                                                          monkeypatch):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "foreign")
+    alpha = launched_without_an_id(tmp_path, "one", "alpha")
+    beta = launched_without_an_id(tmp_path, "two", "beta")
+    older = launched_without_an_id(tmp_path, "three", None)
+    for case, name in [(alpha, "alpha-my-run"), (beta, "beta-my-run"),
+                       (older, "ralphd-my-run")]:
+        watch = case.watch()
+        before = len(asked_names(case))
+        assert not look_with_a_foreign_prefix(case, watch)
+        assert look_with_a_foreign_prefix(case, watch, after=60)
+        assert asked_names(case)[before:] == [name, name]
+        assert case.reasons() == ["container_died"]
+
+
+@pytest.mark.parametrize("damage", ["lost", "invalid"])
+def test_a_run_that_lost_its_record_is_not_asked_about_and_its_ending_still_wakes(
+        tmp_path, monkeypatch, damage):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "foreign")
+    case = launched_without_an_id(tmp_path, "one", "alpha")
+    if damage == "lost":
+        (case.configs / NAMESPACE_FILE).unlink()
+    else:
+        (case.configs / NAMESPACE_FILE).write_text("{")
+    watch = case.watch()
+    for after in (0, 60, 60):
+        assert not look_with_a_foreign_prefix(case, watch, after=after)
+    assert case.docker.asked() == []
+    assert not resume_would_wait(case)
+    assert case.reasons() == []
+    case.record("state", state="succeeded")
+    assert case.reasons() == ["succeeded"]
+
+
+def test_a_launch_with_an_id_is_asked_about_by_it_without_the_record(tmp_path):
+    case = Case(tmp_path)
+    case.recorded("alpha")
+    (case.configs / NAMESPACE_FILE).unlink()
+    case.host()
+    case.register()
+    case.look(case.watch())
+    assert asked_names(case) == [CONTAINER]
 
 
 @pytest.mark.parametrize("marker, reason", [

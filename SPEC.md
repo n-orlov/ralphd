@@ -657,8 +657,13 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 | exited or absent, and the record grew or an answer in between was another one | it counts as the first time again |
 
 The question is the strict liveness reading of §10.4 (four states, unknown among them),
-asked with the docker settings and environment of a registration, about the container id,
-or about `ralphd-<run>` when the id is not known. A look begins only with the launch lock,
+asked with the docker settings and environment of a registration, about the container id.
+When the id is not known it is asked about the name under the prefix that
+`namespace.json` in the run's config directory records (in the registration's state
+directory), or about `ralphd-<run>` for a run with neither that record nor
+`docker-reap.json`; no `RALPHD_LABEL_PREFIX` or `config.yaml` setting counts. For a run
+whose record is lost or unusable docker is not asked: the answer is unknown, and only the
+record ends such a launch. A look begins only with the launch lock,
 taken shared without waiting, and keeps it until the docker command has been started, so
 none begins during a `resume`. It does not hold it while docker answers, so a `resume`
 does not wait for the answer. The death is written under that lock again, and only if the

@@ -5882,6 +5882,10 @@ nothing.
   notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
   exited or absent, at least 60 seconds apart, with nothing added to the record in between.
   A docker that does not answer decides nothing.
+  It is asked about the launch's container id, and while that is not known about the job
+  container's name under the run's own [recorded prefix](#recorded-prefix), whatever the
+  setting is. A run that has lost that record is not asked about by name: such a launch ends
+  through the run's record or a `resume`.
 - One situation can give two wake-ups, for example a rejection and the park that follows.
 
 A callback reads one line of UTF-8 JSON on stdin, then end of file:
