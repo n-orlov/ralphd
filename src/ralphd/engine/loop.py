@@ -3284,11 +3284,14 @@ class LoopSupervisor:
         }.get(os.environ.get("RALPHD_DOCKER_REAP", ""), (
             f"when the run ends, the containers labelled both `{run}` with "
             f"this run's id and `{role}=sibling` are removed; `ralphctl "
-            f"stop`/`rm` remove every container labelled `{run}` with this "
-            "run's id. A container "
-            "you create without that label (neither your command nor its image "
-            f"sets it) is labelled `{reap}=no` and left on the host, so label "
-            "what you want removed."))
+            f"stop`/`rm` remove those labelled `{run}` with this run's id, "
+            f"whatever their role. Both leave every container labelled "
+            f"`{reap}=no`, even one that carries those labels. The docker "
+            "socket sets that label itself, whatever value you give it: a "
+            f"container you create without `{run}` naming this run (neither "
+            f"your command nor its image sets it) gets `{reap}=no` and is left "
+            f"on the host, also when you label it `{role}=sibling`. So give "
+            "what you want removed both labels."))
         lines = ["\n## Docker siblings\n",
                  ("The host docker socket is mounted: `docker` starts SIBLING "
                   "containers on the HOST daemon, not children of this container.\n"),

@@ -10259,7 +10259,7 @@ the two-filter form appears in every copy of the idiom — phase prompt, example
 skill, architecture doc, CLI doc — and why three tests keep it that way (§14.3).
 In-container cleanup is optional anyway: end-of-run reaping is the CLI's job, and
 `ralphctl stop`/`rm` reap by run label alone, host-side and deliberately, because
-there the job container *should* go too. Labelled images and volumes survive both
+there the job container *should* go too; they leave `reap=no` as well. Labelled images and volumes survive both
 and are your cleanup.
 
 ### 13.3 API exposure

@@ -67,11 +67,18 @@ def test_the_removal_command_keeps_both_filters_and_skips_reap_no_from_one_listi
 
 @pytest.mark.parametrize("prefix", PREFIXES)
 @pytest.mark.parametrize("reap", (None, "caller"))
-def test_by_default_the_note_says_what_an_unlabelled_container_becomes(render, prefix, reap):
+def test_by_default_the_note_says_which_containers_with_the_labels_are_kept(render, prefix, reap):
     line = _reaped(render(prefix, reap))
     assert f"labelled both `{prefix}.run` with this run's id and `{prefix}.role=sibling`" in line
-    assert f"`ralphctl stop`/`rm` remove every container labelled `{prefix}.run`" in line
-    assert f"is labelled `{prefix}.reap=no` and left on the host" in line
+    assert (f"`ralphctl stop`/`rm` remove those labelled `{prefix}.run` with this run's id, "
+            "whatever their role") in line
+    # neither reap takes a container that matches its filter and is labelled `reap=no`, as one the
+    # job created with the role label only is
+    assert (f"Both leave every container labelled `{prefix}.reap=no`, even one that carries those "
+            "labels") in line
+    assert (f"gets `{prefix}.reap=no` and is left on the host, also when you label it "
+            f"`{prefix}.role=sibling`") in line
+    assert "every container labelled `" + prefix + ".run`" not in line
     assert f"{prefix}.keep" not in line
 
 
