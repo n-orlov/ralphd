@@ -70,14 +70,16 @@ def _running(ctl, monkeypatch) -> None:
 
 
 def _prefix_record(ctl, monkeypatch) -> None:
-    """A record that cannot be read names no container. Beside a running one the record is lost
-    instead: the container is then looked for as `ralphd-<run-id>` (F.2), so both checks can
-    be made."""
-    path = ctl.config_dir(RUN) / "namespace.json"
-    if ctl.fake.named(NAME).state == "running":
-        path.unlink()
-    else:
-        path.write_text("{damaged")
+    (ctl.config_dir(RUN) / "namespace.json").write_text("{damaged")
+
+
+def _invalid_prefix(ctl, monkeypatch) -> None:
+    (ctl.config_dir(RUN) / "namespace.json").write_text(
+        json.dumps({"labelPrefix": "not valid", "containerId": None}))
+
+
+def _lost_prefix_record(ctl, monkeypatch) -> None:
+    (ctl.config_dir(RUN) / "namespace.json").unlink()
 
 
 def _owner(ctl, monkeypatch) -> None:
@@ -118,8 +120,10 @@ FAULTS = {
     "image": (_image, 2, "lacks the label ralphd.docker-proxy=1"),
 }
 # A container that is not the run's is not the run's running container, so these two are never
-# both wrong. Every other pair is.
-PAIRS = [pair for pair in itertools.combinations(FAULTS, 2) if pair != ("running", "owner")]
+# both wrong. A running container beside a record that cannot be read has a test of its own.
+# Every other pair is here.
+PAIRS = [pair for pair in itertools.combinations(FAULTS, 2)
+         if pair not in (("running", "owner"), ("running", "prefix record"))]
 
 
 def _expected(faults: tuple[str, ...]) -> tuple[int, list[str]]:
@@ -132,14 +136,18 @@ def _expected(faults: tuple[str, ...]) -> tuple[int, list[str]]:
     return FAULTS[order[0]][1], said
 
 
-def _refusal(run, monkeypatch, command: str, faults: tuple[str, ...]) -> tuple[int, str]:
+def _put_in(faults: tuple[str, ...]) -> list:
+    return [FAULTS[name][0] for name in FAULTS if name in faults]
+
+
+def _refusal(run, monkeypatch, command: str, faults: list) -> tuple[int, str]:
     """Put `faults` in and resume by `command`: the exit status and what was said. Nothing of the
     run changes, and docker is asked to change nothing."""
     before: list = []
 
     def break_it() -> None:
-        for name in [n for n in FAULTS if n in faults]:
-            FAULTS[name][0](run, monkeypatch)
+        for fault in faults:
+            fault(run, monkeypatch)
         before.append((_state(run), len(run.fake.calls)))
 
     if command == "resume":
@@ -176,7 +184,7 @@ def test_each_check_of_step_1_refuses_and_changes_nothing(run, monkeypatch, comm
     assert all(path.is_file() for path in files), "what a refusal has to leave as it was"
     assert list((run.tmp / "callbacks").rglob("*.json")), "the run is registered"
 
-    code, said = _refusal(run, monkeypatch, command, (fault,))
+    code, said = _refusal(run, monkeypatch, command, _put_in((fault,)))
 
     assert (code, FAULTS[fault][2] in said) == (FAULTS[fault][1], True), said
 
@@ -186,12 +194,35 @@ def test_each_check_of_step_1_refuses_and_changes_nothing(run, monkeypatch, comm
 def test_two_faults_get_the_refusal_of_the_earlier_check(run, monkeypatch, command, faults):
     expected, told = _expected(faults)
 
-    code, said = _refusal(run, monkeypatch, command, faults)
+    code, said = _refusal(run, monkeypatch, command, _put_in(faults))
 
     assert code == expected, said
     assert [name for name in faults if FAULTS[name][2] in said] == told, said
     if len(told) == 2:
         assert said.count("ralphctl: ") <= 1, "one message"
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("unreadable", [_prefix_record, _invalid_prefix],
+                         ids=["damaged", "invalid"])
+def test_a_running_container_beside_an_unreadable_prefix_record_gets_the_records_refusal(
+        run, monkeypatch, command, unreadable):
+    """The one pair that does not get the earlier check's refusal: the container's name comes from
+    the record, and no command guesses a prefix (F.2)."""
+    code, said = _refusal(run, monkeypatch, command, [_running, unreadable])
+
+    assert code == 5, said
+    assert FAULTS["prefix record"][2] in said and FAULTS["running"][2] not in said, said
+    assert str(run.config_dir(RUN) / "namespace.json") in said
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+def test_a_running_container_is_found_without_the_lost_prefix_record(run, monkeypatch, command):
+    """A lost record is no unreadable one: the container is looked for as `ralphd-<run-id>`."""
+    code, said = _refusal(run, monkeypatch, command, [_running, _lost_prefix_record])
+
+    assert code == 5 and FAULTS["running"][2] in said, said
+    assert FAULTS["prefix record"][2] not in said
 
 
 def test_the_image_refusal_of_automatic_resume_says_what_to_add(run, monkeypatch):

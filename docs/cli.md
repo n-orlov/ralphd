@@ -4246,7 +4246,9 @@ running, under any label prefix. A running container gives `5` before the launch
 record is read, whatever state that is in, also when an earlier launch of a
 reused id left it, under this installation's prefix or as `ralphd-<run-id>` (one
 under a prefix that the installation no longer has, and no record names, is not
-looked for: exit `2`). An
+looked for: exit `2`). The container's name comes from `namespace.json`: when that
+file cannot be read or is invalid, docker is not asked, and the `5` names the
+file instead of the running container. An
 established run whose run directory was emptied keeps its checks: `5` when its
 label prefix is not known or the container is another installation's, and only
 then `2` when its launch record is not intact either. A lock still held after ten

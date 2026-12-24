@@ -8243,7 +8243,9 @@ of them from `host.json`; it reads and moves no legacy token file out of the
 run directory either. Its order is: the launch lock and the callbacks' lock,
 the running container (exit `5`, before the record is read), the run's prefix
 record and the owner check (§3.2; a `start` that has only made the run's
-directories, with no container running, exits `2` instead), then the read of the
+directories, with no container running, exits `2` instead; a `namespace.json`
+that cannot be used names no container to look for, so its refusal, exit `5`,
+is the answer also while a container of the run is running), then the read of the
 launch record and, without an intact one, the launch choice (§3.2), all before
 its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
 the container is up, so a failed `docker run` leaves it as it was. Legacy token
