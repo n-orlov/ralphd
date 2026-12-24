@@ -17,6 +17,7 @@ from ralphd.cli import main as cli
 from ralphd.engine.state import write_docker_reap, write_run_namespace
 from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed, job_container_id, reap_listing
 from tests.hub_inprocess import seed_run
+from tests.launch_record_seed import seed_launch_record
 
 RUN = "r1"
 NAME = f"ralphd-{RUN}"
@@ -47,8 +48,10 @@ def ctl(tmp_path, monkeypatch, capsys):
 
 
 def _seed(ctl, state: str = "succeeded", **container):
-    """A run as a version before the records left it, and its exited job container."""
+    """A run as a version before the container records left it, with a launch record, and its
+    exited job container."""
     seed_run(ctl.registry, RUN, state=state)
+    seed_launch_record(ctl.registry, RUN)
     found = add_job_container(ctl.fake, ctl.registry, RUN)
     for attribute, value in container.items():
         setattr(found, attribute, value)

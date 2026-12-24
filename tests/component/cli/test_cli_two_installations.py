@@ -20,6 +20,7 @@ from ralphd.cli import main as cli
 from ralphd.engine.state import DOCKER_REAP_FILE
 from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed, stray_listing
 from tests.hub_inprocess import seed_run
+from tests.launch_record_seed import seed_launch_record
 
 RUN = "r1"
 OTHER_ID = "r2"
@@ -348,6 +349,7 @@ def test_an_older_run_is_acted_on_under_a_changed_setting_while_its_container_pa
     side = _solo(sides)
     _setting(side, "later")
     seed_run(side.ctl.registry, RUN)
+    seed_launch_record(side.ctl.registry, RUN)
     add_job_container(fake, side.ctl.registry, RUN)
 
     argv = {"stop": ("stop", RUN), "resume": _argv("resume", side), "rm": ("rm", RUN, "--yes", "--force")}
@@ -379,6 +381,7 @@ def test_automatic_resume_takes_up_an_older_run_whose_container_passes(sides, fa
     side = _solo(sides)
     _setting(side, "later")
     seed_run(side.ctl.registry, RUN, state="running")
+    seed_launch_record(side.ctl.registry, RUN)
     add_job_container(fake, side.ctl.registry, RUN)
 
     res = side.run(*_argv("automatic-resume", side))

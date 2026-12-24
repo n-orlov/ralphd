@@ -301,7 +301,7 @@ def test_agent_written_host_json_cannot_grant_docker(ctl, unix_sock):
 
 
 def test_legacy_run_without_record_behaves_as_before(ctl, unix_sock):
-    _seed_run(ctl, "tst-legacy")
+    _seed_run(ctl, "tst-legacy", launch_record=False)
     res = ctl.run("resume", "tst-legacy", env={"RALPHD_DOCKER_SOCK": str(unix_sock)})
     assert res.returncode == 0, res.stderr
     assert not _has_docker(_runs(ctl)[0])

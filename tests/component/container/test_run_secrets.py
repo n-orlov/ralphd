@@ -73,7 +73,7 @@ def test_resume_self_heals_a_pre_task020_run_with_no_run_secrets_dir_yet(ctl):
     """A run/config dir seeded before this task landed has no
     `run-secrets/` directory at all -- `resume` creates and mode-fixes it
     rather than assuming it already exists."""
-    rdir, cdir = _seed_run(ctl, "tst-secrets-heal")
+    rdir, cdir = _seed_run(ctl, "tst-secrets-heal", launch_record=False)
     sdir = cdir / "run-secrets"
     assert not sdir.exists()
 

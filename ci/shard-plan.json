@@ -863,7 +863,8 @@
     "tests/component/spend/test_tier_cost_breakdown.py": 0.72,
     "tests/component/spend/test_usage_accounting.py": 0.11,
     "tests/component/spend/test_zero_quote_basis_notice.py": 0.27,
-    "tests/component/engine/test_principal_answer.py": 3.0
+    "tests/component/engine/test_principal_answer.py": 3.0,
+    "tests/component/cli/test_launch_record_seed.py": 0.2
    },
    "module_peaks": {},
    "node_seconds": {
@@ -2309,11 +2310,12 @@
     {
      "id": "component-06",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 235.4,
      "modules": [
       "tests/component/cli/test_callbacks_store.py",
       "tests/component/cli/test_cli_rule.py",
       "tests/component/cli/test_cli_start_dead_container_report.py",
+      "tests/component/cli/test_launch_record_seed.py",
       "tests/component/container/test_run_secrets.py",
       "tests/component/docs/test_extended_plan.py",
       "tests/component/docs/test_mutation_plan.py",

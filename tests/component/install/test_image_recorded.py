@@ -37,6 +37,7 @@ import httpx
 import pytest
 from tests.component.install.test_image_build import repo_tag
 from tests.docker_boundary import InProcessCtl
+from tests.launch_record_seed import seed_launch_record
 
 from ralphd.cli import image, main
 from ralphd.engine.api import create_app
@@ -63,7 +64,7 @@ def stub_id(ref: str) -> str:
 
 
 def seed(c: InProcessCtl, run_id: str, *, host_extra: dict | None = None,
-         job_extra: dict | None = None) -> tuple[Path, Path]:
+         job_extra: dict | None = None, launch_record: bool = True) -> tuple[Path, Path]:
     """A terminal run dir a `resume` can be pointed at, with whatever image
     record (or none) the test wants in its host.json."""
     rdir = c.registry / "runs" / run_id
@@ -80,6 +81,8 @@ def seed(c: InProcessCtl, run_id: str, *, host_extra: dict | None = None,
     (rdir / "host.json").write_text(json.dumps(host))
     (rdir / "status.json").write_text(json.dumps(
         {"runId": run_id, "state": "failed", "verdict": "unverified"}))
+    if launch_record:
+        seed_launch_record(c.registry, run_id)
     return rdir, cdir
 
 
@@ -306,7 +309,7 @@ def test_a_pruned_recorded_image_falls_back_to_the_recipe(ctl):
 def test_a_run_dir_with_no_record_and_no_recipe_still_resumes(ctl):
     """A pre-v0.6 run dir: nothing recorded, nothing to replay. The pre-035
     default, under a word of its own so no surface reads it as a pin."""
-    seed(ctl, "rec-nothing")
+    seed(ctl, "rec-nothing", launch_record=False)
     res = ctl.run("resume", "rec-nothing")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == main.DEFAULT_IMAGE
