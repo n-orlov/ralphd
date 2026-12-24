@@ -113,8 +113,10 @@ answers `400` (`{"title": "bad request", "status": 400, "detail": "invalid
 - **`X-Ralphd-Principal`** — mutating routes (ignored on reads). 1 to 128
   characters of printable ASCII, no leading or trailing space. It names who
   sent the request and is recorded as `principal` on the request's
-  `api.request` event. It is a name, not a credential: whoever holds the
-  control token can claim any name.
+  `api.request` event. A steer also keeps it on its
+  [record](#get-steering). It is a name, not a credential: whoever holds the
+  control token can claim any name. Without the header no record gets the key,
+  and an absent key reads as "not attributed".
 
 ## Status & observation
 
@@ -940,7 +942,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `iteration.start` / `iteration.end` | number, phase, model / exit, sentinel, error, `faultClass` (`null` \| `"infra"` \| `"work"` \| `"signal"` \| `"rate_limit"` \| `"refused"` \| `"output_truncated"`, identical to the iteration's `meta.json` — see `GET /iterations`) |
 | `iteration.attempt_archived` | a reused iteration number's earlier, crashed attempt was archived before the new one wrote: `number`, `attempt` (`1` for the oldest), `path` (`iterations/NNNN/attempts/NN`), `files` |
 | `task` | task id + old/new status (+ `approach`, the approach that recorded the move; absent in older run dirs) — emitted live while a worker iteration is still running (polled every ~0.25s against `tasks.json`), not only after the iteration ends, so `pending -> in-progress` is observable in real time |
-| `steering.received` / `steering.consumed` | steering file name; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
+| `steering.received` / `steering.consumed` | steering file name; `steering.received` also carries `principal` when the request named one; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
 | `signal` | COMPLETE / VERIFIED / task-verified detected |
 | `api.request` | a mutating request with [`X-Ralphd-Correlation-Id`](#request-headers) was answered: `method`, `route` (the route's template, such as `/tasks/{task_id}/undefer`, never the path or a body), `status`, `correlationId`, and `principal` when that header was given. Any event a request's own handler writes carries the same `correlationId`; an event without one is uncorrelated |
 | `log` | engine-level notices (timeouts, retries, failures) |
@@ -1083,6 +1085,7 @@ Lists this run's steering messages, oldest first — one entry per
 | `consumed` | the same fact as a bool (the pre-v0.6 key, unchanged) |
 | `bytes` / `hasBody` | size, and whether there is any non-blank text |
 | `body` | the message text |
+| `principal` | who sent it: the [`X-Ralphd-Principal`](#request-headers) of the `POST /steering` or `POST /interrupt` that stored the message. A name, not a credential. Absent when the request named nobody. It is kept when the message is settled or redelivered, and it is not written into the message file or into a hat's prompt |
 
 A run nobody steered answers `[]`. The entries come from the single shared
 reader `ralphd.engine.state.steering_entries`, which the hub also uses to read

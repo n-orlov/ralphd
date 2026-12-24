@@ -574,6 +574,7 @@
     "tests/component/engine/test_planning_reflection_additions.py": 0.14,
     "tests/component/engine/test_prd_brief_prompts.py": 3.85,
     "tests/component/engine/test_pre_review_gate.py": 71.12,
+    "tests/component/engine/test_principal_steer.py": 3.0,
     "tests/component/engine/test_progress_budget_estimate_surface_task028.py": 0.23,
     "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py": 2.92,
     "tests/component/engine/test_progress_budget_surface_task014.py": 4.48,
@@ -791,6 +792,7 @@
     "tests/component/judges/test_phase_gate_worker_edges.py": 3.38,
     "tests/component/judges/test_phase_review_dispatch.py": 4.4,
     "tests/component/judges/test_phase_review_prompt.py": 0.22,
+    "tests/component/judges/test_principal_prompts.py": 1.5,
     "tests/component/judges/test_progress_claim_corroboration.py": 1.32,
     "tests/component/judges/test_refuted_remedy_form_vs_substance.py": 0.2,
     "tests/component/judges/test_rejection_ladder.py": 5.73,
@@ -2984,7 +2986,7 @@
     {
      "id": "component-29",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 238.1,
      "modules": [
       "tests/component/cli/test_cli_effort_map.py",
       "tests/component/cli/test_cli_repair.py",
@@ -2995,6 +2997,7 @@
       "tests/component/engine/test_infra_deadline_extension.py",
       "tests/component/engine/test_plan_ingestion_warnings_surfaced.py",
       "tests/component/engine/test_plan_phases_no_phase_guard.py",
+      "tests/component/engine/test_principal_steer.py",
       "tests/component/engine/test_wait_task_prompt.py",
       "tests/component/hub/test_hub_rule.py",
       "tests/component/judges/test_duplicate_petition_findings.py",
@@ -3008,7 +3011,7 @@
     {
      "id": "component-30",
      "class": "light",
-     "recorded_seconds": 235.1,
+     "recorded_seconds": 236.6,
      "modules": [
       "tests/component/cli/test_cli_logs_resumed_run.py",
       "tests/component/cli/test_cli_resume_llm_wiring.py",
@@ -3024,6 +3027,7 @@
       "tests/component/hub/test_hub_current_iteration.py",
       "tests/component/install/test_image_packaged_inputs.py",
       "tests/component/judges/test_confirmed_petition_incurable_remainder.py",
+      "tests/component/judges/test_principal_prompts.py",
       "tests/component/judges/test_progress_claim_corroboration.py",
       "tests/component/spend/test_pricing_aws.py",
       "tests/component/spend/test_spend_provider_legacy_readers.py"

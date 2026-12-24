@@ -204,6 +204,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                 return JSONResponse(
                     {"title": "bad request", "status": 400,
                      "detail": f"invalid {name} header"}, status_code=400)
+        # for the handlers that store it on a record (D): checked, or None
+        request.state.principal = principal
 
         def answered(status: int) -> None:
             if correlation_id is None or not mutating:
@@ -1002,13 +1004,14 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
 
     # -- steering & control ------------------------------------------------
     @app.post("/steering", status_code=202)
-    async def steer(body: dict):
+    async def steer(request: Request, body: dict):
         if finished():
             raise problem(409, "job finished", "steering has no effect")
         message = (body or {}).get("message", "").strip()
         if not message:
             raise problem(422, "message required")
-        fname = run.add_steering(message, (body or {}).get("name"))
+        fname = run.add_steering(message, (body or {}).get("name"),
+                                 principal=request.state.principal)
         return {"file": fname}
 
     @app.post("/rule", status_code=202)
@@ -1045,7 +1048,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         return steering_entries(run.root)
 
     @app.post("/interrupt")
-    async def interrupt(body: dict | None = None):
+    async def interrupt(request: Request, body: dict | None = None):
         # v0.25 task 028b (PRD requirement K.3/K.4, #267): `finished()`
         # gates BEFORE any steering is enqueued -- the measured defect on
         # `deck-phase4c` was `run.add_steering` landing here and THEN this
@@ -1063,7 +1066,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         if finished():
             raise problem(409, "job finished", "no iteration to interrupt")
         if body and body.get("message"):
-            run.add_steering(body["message"], body.get("name"))
+            run.add_steering(body["message"], body.get("name"),
+                             principal=request.state.principal)
         result = loop.interrupt_or_wake()
         return {"interrupted": True, **result}
 

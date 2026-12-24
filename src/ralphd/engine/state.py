@@ -2776,7 +2776,9 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
                for BOTH `pending` and `outstanding`, since neither is
                consumed on disk; only the ledger tells them apart,
       `body`   the message text (omit with `bodies=False` for list views
-               that only need the header line; `hasBody` is always there).
+               that only need the header line; `hasBody` is always there),
+      `principal` who sent it (PRD v0.44 D), from the ledger record; the
+               key is absent when the sender named nobody.
 
     Deliberately a plain function over a path, not a `RunDir` method, for the
     same reason as `prd_path`: the host side reads a registry run dir without
@@ -2828,6 +2830,8 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
             # yet, never invented.
             "notes": record.get("notes"),
         }
+        if record.get("principal") is not None:
+            entry["principal"] = record["principal"]
         if bodies:
             entry["body"] = text
         out.append(entry)
@@ -2890,6 +2894,17 @@ def _write_steering_ledger_records(run_root: Path, records: dict) -> None:
     path = steering_ledger_path(run_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, records)
+
+
+def record_steering_principal(run_root: Path, name: str,
+                              principal: str) -> None:
+    """Note on `name`'s record who sent it (PRD v0.44 D). Every other writer
+    of the ledger keeps the keys it does not own, so it stays through
+    settlement and redelivery. A record holding only this is a pending steer.
+    """
+    records = steering_ledger_records(run_root)
+    records[name] = {**(records.get(name) or {}), "principal": principal}
+    _write_steering_ledger_records(run_root, records)
 
 
 def record_steering_consumption(run_root: Path, names, iteration: int) -> dict:
@@ -13844,7 +13859,8 @@ class RunDir:
             f.write(line + "\n")
 
     # -- steering --------------------------------------------------------
-    def add_steering(self, message: str, name: str | None = None) -> str:
+    def add_steering(self, message: str, name: str | None = None, *,
+                     principal: str | None = None) -> str:
         existing = sorted(self.steering_dir.glob(STEERING_GLOB))
         seq = int(existing[-1].name[:3]) + 1 if existing else 1
         suffix = name or "steering"
@@ -13857,7 +13873,10 @@ class RunDir:
             suffix = m.group(1)
         fname = f"{seq:03d}-{suffix}.md"
         atomic_write(self.steering_dir / fname, message.rstrip() + "\n")
-        self.emit("steering.received", file=fname)
+        attributed = {} if principal is None else {"principal": principal}
+        if attributed:
+            record_steering_principal(self.root, fname, principal)
+        self.emit("steering.received", file=fname, **attributed)
         # v0.25 task 028a (PRD requirement K.1/K.2, #267): ring the loop's
         # own wake bell, if one is registered (`set_wake_event`, called by
         # `LoopSupervisor.__init__` in production; never in a bare

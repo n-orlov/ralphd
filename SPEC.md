@@ -4233,7 +4233,7 @@ strictly append-only.
 ├── steering/
 │   ├── NNN-<name>.md        # one operator steering message
 │   ├── .consumed.json       # names already actioned by an iteration
-│   └── .ledger.json         # per-message ledger: consumption + the steer hat's settlement claim (§4.6)
+│   └── .ledger.json         # per-message ledger: consumption + the steer hat's settlement claim (§4.6), and the sender's `principal` (§9.1)
 ├── waivers/
 │   └── NNN.json             # one operator WAIVER (v0.36, #304): {clause, finding, judge, ts, note},
 │                           #   bound to a PRD clause, never a task id; untouched by an approach
@@ -5252,7 +5252,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.deferral_timed_out` | `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` | the condition never came true before `deadlineAt`; the task is released and its record keeps `deferralTimedOut` for its next prompt; `outputTail` is the last poll's, at most 2 KB, redacted |
 | `task.deferral_refused` | `taskId`, `rounds`, `cap` | the task had already deferred behind tasks `defer_behind_tasks_cap` times (job config, default `3`); the report went back through the contract ladder and the refusal is recorded in `status.json`'s `lastRefusedWorkerSplit` for the worker's next prompt. The task is on ordinary progress accounting |
 | `task.undeferred` | `taskId`, `until`, `reason`, `by` (`"operator"`) | the loop applied an operator's `POST /tasks/{task_id}/undefer`: the task's `deferredUntil`/`deferredReason` were cleared (`until`/`reason` are the cleared values) before the next task selection; a release whose task was no longer deferred emits nothing and writes nothing. `state.task_transition_history` renders it as an operator cut (`kind: "undeferred"`, cause `operator: undeferred (...)`), distinct from a deferral expiring |
-| `steering.received` | `file` | a steering message was stored |
+| `steering.received` | `file`, `principal`? | a steering message was stored |
 | `steering.consumed` | `file`, `iteration` | an actionable phase finished cleanly with it (§4.6) |
 | `infra_wait` | the whole `infraWait` payload plus `backoffS` | a backoff wait starts |
 | `infra_retry` | `phase`, `attempt`, `maxAttempts`, `error`, `noTrafficTimeout`, `instantFailure`, `backoffS`, `waitedS`, `budgetS`; a judge fault also carries `judgeFault: true` | an attempt classified as an infra fault, including a judge fault that outlived `judge_retry_max` retries (v0.36 F.3; `backoffS` is `null` once the outage budget is spent) |
@@ -7557,6 +7557,14 @@ request has no effect and writes no event.
 
 A principal is a name, not a credential: whoever holds the control token can
 claim any name.
+
+A record of an operator action stores the name as `principal`; without the
+header the key is absent, which reads as "not attributed", never as a guessed
+name. The engine does not put it into a hat's prompt. For a steer (`POST
+/steering`, `POST /interrupt`) it is written on the `steering.received` event
+and on the message's record in `steering/.ledger.json`, where settling and
+redelivery keep it; `GET /steering` returns it. The message file the hats read
+is unchanged.
 
 Every response repeats a valid correlation id, a refused token's included.
 Each event that the request's own handler writes carries it as
