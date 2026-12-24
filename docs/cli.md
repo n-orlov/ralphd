@@ -4119,7 +4119,10 @@ goes when they release it. A second
 `resume` waits for it and then makes its checks again: it exits `5` when it
 finds the first one's container running, and `2` when the `start` it waited for
 failed (`3`, "run not found", when it comes after that `start` has cleaned up)
-or has only just made the run's directories, under any label prefix. An
+or has only just made the run's directories with no container of the run
+running, under any label prefix. A running container gives `5` before the launch
+record is read, whatever state that is in, also when an earlier launch of a
+reused id left it, under this installation's prefix or as `ralphd-<run-id>`. An
 established run whose run directory was emptied keeps its checks: `5` when its
 label prefix is not known or the container is another installation's, and only
 then `2` when its launch record is not intact either. A lock still held after ten

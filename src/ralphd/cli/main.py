@@ -1282,7 +1282,7 @@ class JobContainer:
         return self.state in (CONTAINER_RUNNING, CONTAINER_EXITED)
 
 
-def inspect_job_container(run_id: str) -> JobContainer:
+def inspect_job_container(run_id: str, *, half_made: bool = False) -> JobContainer:
     """F.3's check, with F.2's rule for a run whose prefix is not recorded:
     one `docker inspect` of the run's container name.
 
@@ -1291,9 +1291,11 @@ def inspect_job_container(run_id: str) -> JobContainer:
     whose prefix is not known (its record lost, or older under another prefix)
     is looked for as `ralphd-<run-id>`, and goes ahead only if that exists and
     passes. An id the registry does not hold has no record to miss: it is
-    looked for under the installation's prefix, and no container is no run."""
+    looked for under the installation's prefix, and no container is no run.
+    With `half_made`, a `start` that has only made the run's directories, the
+    same holds: it has no record yet."""
     namespace = _run_namespace(run_id)
-    known = run_root(run_id).exists()
+    known = run_root(run_id).exists() and not half_made
     prefix = namespace.prefix
     unknown_prefix = None
     if not known:
@@ -4689,14 +4691,20 @@ def _resume_container(args, launches, locked: bool) -> str:
     # then F.2's record and F.3's check, before the launch record is read and
     # before anything is changed.
     job_container = inspect_job_container(run_id)
+    half_made = _only_made(run_id)
+    if (half_made and job_container.prefix != label_prefix()
+            and not (job_container.running and job_container.refusal is None)):
+        # Such a run keeps no prefix yet, and the container that an earlier
+        # launch of a reused id left running has the installation's.
+        job_container = inspect_job_container(run_id, half_made=True)
     prefix, name = job_container.prefix, job_container.name
     if job_container.running and job_container.refusal is None:
         die(5, f"container {name} is still running -- a live engine already "
                f"holds this run dir's lock; `abort` or `stop` it first")
     # F.2 and F.3 refuse an established run, also one whose job emptied its run
     # directory. A `start` that has only made its directories, or was killed
-    # there, has no prefix record to miss yet, and no container.
-    if _only_made(run_id):
+    # there, has no prefix record to miss yet.
+    if half_made:
         _die_not_launched(run_id, _NOT_COMPLETE)
     if job_container.refusal:
         die(5, job_container.refusal)

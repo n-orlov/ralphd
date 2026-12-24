@@ -408,20 +408,25 @@ docker run -d --name ralphd-<run-id> --init \
   directory gone and exits `2`; that `start` renames the directory before it
   empties it and gives the lock up at once, so no `resume` puts a lock file into
   a directory that is being removed. A `resume` that comes later finds no run and
-  exits `3`. A `resume` between the moment `start` makes its directories and
-  the moment it has the lock finds no intact record and exits `2`, under any
-  label prefix: the run directory is empty and the config directory holds none
-  of `namespace.json`, `docker-reap.json`, `job.yaml` and `launch.json`. Such a
-  run has no prefix record to miss and no container to own, so only the run's
-  own container, found running, comes before this refusal (exit `5`). What a
-  deleted run of the id left does not change that: `start` removes those four
-  files, holding the lock for it, before it makes the run directory. With one of
+  exits `3`. A running container of the run comes before the launch record: a
+  `resume` that finds it exits `5` without reading the record, whatever state
+  that is in. Without one, a `resume` between the moment `start` makes its
+  directories and the moment it has the lock finds no intact record and exits
+  `2`, under any label prefix: the run directory is empty and the config
+  directory holds none of `namespace.json`, `docker-reap.json`, `job.yaml` and
+  `launch.json`. Such a run has no prefix record to miss. What a deleted run of
+  the id left in the config directory does not change that: `start` removes
+  those four files, holding the lock for it, before it makes the run directory.
+  A container that run left running does: `resume` looks for it, for such a run,
+  under the installation's prefix and as `ralphd-<run-id>`, and exits `5` when
+  it passes the owner check of §3.2. With one of
   the four files the run is established, also when its run directory was emptied
   or its launch record was lost, and the prefix record and the owner check
   refuse it with exit `5` before the launch record is read. Past them, an empty
   run directory, or a config directory without a `job.yaml`, is not a run from
-  before the launch record: without an intact one it exits `2`. A `resume` that had no config directory to take the lock in exits
-  `2` as well.
+  before the launch record: without an intact one it exits `2`. A `resume` that
+  had no config directory to take the lock in exits `2` as well, unless it found
+  the container running.
   A `start` that finds, once it has the lock, that another launch of the id
   came first exits `2` and removes nothing.
 - **Host writes into the run directory** (`write_in_run_dir`,
@@ -8156,9 +8161,10 @@ directory, so with an intact record `resume` takes the workspaces, the image
 and the network from `launch.json`, or `--image` and `--network`, and nothing
 of them from `host.json`; it reads and moves no legacy token file out of the
 run directory either. Its order is: the launch lock and the callbacks' lock,
-the running container, the run's prefix record and the owner check (§3.2; a
-`start` that has only made the run's directories exits `2` instead), then the
-read of the launch record, all before its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
+the running container (exit `5`, before the record is read), the run's prefix
+record and the owner check (§3.2; a `start` that has only made the run's
+directories, with no container running, exits `2` instead), then the read of the
+launch record, all before its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
 the container is up, so a failed `docker run` leaves it as it was. A run without
 an intact record is resumed from `host.json`, its legacy token files moved.
 

@@ -5,11 +5,13 @@ refusal leaves; and when the record is written again."""
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
 from ralphd.cli import callbacks_process
+from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_store import ENV_DIR
 from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
@@ -262,3 +264,72 @@ def test_a_record_that_could_not_be_read_back_is_refused_before_docker_run(ctl):
     assert "launch record cannot be written" in res.stderr
     assert not ctl.of("run")
     assert (ctl.config_dir(RUN) / "launch.json").read_bytes() == before
+
+
+# -- a running container before a directory-only start (H.2 step 1) -----------
+
+def _resume_before_start_has_its_lock(ctl, monkeypatch) -> list:
+    """A `start` of the deleted run's id, with a `resume` once it has made its directories and
+    before it holds the launch lock: what that resume answered and what it left unchanged."""
+    take = cli_main._take_launch_lock
+    seen: list = []
+
+    def taking(run_id):
+        if not seen and (ctl.registry / "runs" / RUN).exists():
+            seen.append(None)  # the resume's own lock goes through
+            assert not list((ctl.registry / "runs" / RUN).iterdir())
+            before, asked = _state(ctl), len(ctl.fake.calls)
+            res = _resume(ctl, "--iterations", "+3")
+            seen[0] = (res, before, _state(ctl), ctl.fake.calls[asked:])
+        return take(run_id)
+
+    monkeypatch.setattr(cli_main, "_take_launch_lock", taking)
+    ctl.start(RUN)
+    return seen
+
+
+def _exits_5_and_changes_nothing(res, before, after, calls, name: str) -> None:
+    assert res.returncode == 5, res.stderr
+    assert f"container {name} is still running" in res.stderr, res.stderr
+    assert after == before
+    assert calls and all(argv[0] == "inspect" for argv in calls), calls
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+@pytest.mark.parametrize("prefix", ["ralphd", "acme"])
+def test_a_reused_id_with_the_earlier_container_running_exits_5(ctl, monkeypatch, prefix,
+                                                                registered):
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", prefix)
+    name = f"{prefix}-{RUN}"
+    res = ctl.start(RUN, *(["--on-event", "true"] if registered else []))
+    assert res.returncode == 0, res.stderr
+    ctl.fake.named(name).state = "running"
+    shutil.rmtree(ctl.registry / "runs" / RUN)
+
+    [seen] = _resume_before_start_has_its_lock(ctl, monkeypatch)
+
+    _exits_5_and_changes_nothing(*seen, name)
+
+
+@pytest.mark.parametrize("made", ["run-directory", "both-directories"])
+@pytest.mark.parametrize("earlier", ["ralphd", "acme"])
+def test_a_killed_start_of_a_reused_id_leaves_the_running_container_its_5(ctl, monkeypatch,
+                                                                          earlier, made):
+    """The earlier launch ran under the installation's prefix, or as `ralphd-<run-id>` before
+    the installation had another one. Without a config directory there is no lock to take."""
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", earlier)
+    name = f"{earlier}-{RUN}"
+    res = ctl.start(RUN)
+    assert res.returncode == 0, res.stderr
+    ctl.fake.named(name).state = "running"
+    monkeypatch.setenv("RALPHD_LABEL_PREFIX", "acme")
+    shutil.rmtree(ctl.registry / "runs" / RUN)
+    shutil.rmtree(ctl.config_dir(RUN))
+    (ctl.registry / "runs" / RUN).mkdir()
+    if made == "both-directories":
+        ctl.config_dir(RUN).mkdir()
+    before, asked = _state(ctl), len(ctl.fake.calls)
+
+    res = _resume(ctl)
+
+    _exits_5_and_changes_nothing(res, before, _state(ctl), ctl.fake.calls[asked:], name)
