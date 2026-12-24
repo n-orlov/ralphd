@@ -46,7 +46,7 @@ _ARTIFACT_ROW_TEXT = (
     " + e.textContent).join(' | ')")
 
 
-def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw):
+def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw, monkeypatch):
     """Task 024 (#18.3): what the job left behind in `artifacts/` -- above all
     the reflect phase's post-mortem report and the prompt/skill diff it proposes
     -- is browsable from the run detail page and opens in a dialog, for a run
@@ -85,6 +85,10 @@ def test_run_detail_browses_artifacts_and_opens_the_reflect_report(tmp_path, pw)
     server = UiServer(registry)
     server.wait_ready()
     try:
+        # On a loaded agent the browser can leave a click unanswered past playwright-cli's 5 s action
+        # deadline, even at the wait scale. This session gets four times that, still beneath the
+        # 30 s command timeout above it; it has to be set before `open` starts the browser.
+        monkeypatch.setenv("PLAYWRIGHT_MCP_TIMEOUT_ACTION", str(round(scaled(20_000))))
         pw.open(f"{server.base}/#/run/run-arts-dialog")
         _wait_for_count_ge(pw, _ARTIFACT_ITEMS, 2)
         rows = pw.eval_js(_ARTIFACT_ROW_TEXT)
