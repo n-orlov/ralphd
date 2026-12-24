@@ -470,6 +470,7 @@
     "tests/component/engine/test_dispatch_meta_no_verdict_task028.py": 0.15,
     "tests/component/engine/test_docker_image_share.py": 2.04,
     "tests/component/engine/test_docker_proxy.py": 2.0,
+    "tests/component/engine/test_docker_proxy_labels.py": 2.0,
     "tests/component/engine/test_docker_run_report.py": 0.12,
     "tests/component/engine/test_e2e.py": 206.03,
     "tests/component/engine/test_effort_map.py": 2.9,
@@ -2260,7 +2261,7 @@
     {
      "id": "component-05",
      "class": "light",
-     "recorded_seconds": 235.2,
+     "recorded_seconds": 237.2,
      "modules": [
       "tests/component/cli/test_cli_route_task_selection.py",
       "tests/component/cli/test_doctor_codex_runtime.py",
@@ -2277,7 +2278,8 @@
       "tests/component/judges/test_materiality_rubric.py",
       "tests/component/judges/test_phase_gate_final_and_record.py",
       "tests/component/judges/test_rejection_ladder.py",
-      "tests/component/spend/test_no_spend_caps_run_unchanged.py"
+      "tests/component/spend/test_no_spend_caps_run_unchanged.py",
+      "tests/component/engine/test_docker_proxy_labels.py"
      ]
     },
     {

@@ -11,6 +11,9 @@ its own, as another user than the agent's where it can (PRD A.1, A.3).
   applies.
 * **Tunnels.** The connection becomes a two-way byte tunnel, with half-close, when the daemon answers
   ``101``, or answers an attach or exec start with a ``200`` that has no framing.
+* **Creates.** A container create is the one request that is rewritten: its body gets the run's
+  labels, and under a strict ``docker_reap`` its mounts of the docker socket are led to this proxy's
+  own socket. The creates that cannot be labelled are reported, or refused under a strict value.
 
 Each request gets a connection of its own to the daemon, closed after its answer.
 """
@@ -23,15 +26,26 @@ import re
 import select
 import socket
 import threading
-from urllib.parse import unquote_to_bytes
+from collections.abc import Callable
+from dataclasses import dataclass
+from urllib.parse import quote, unquote_to_bytes
 
 #: The longest head (request or status line and headers) read, as Go's server limits it.
 MAX_HEAD_BYTES = 1 << 20
 _BLOCK = 1 << 16
 #: How long a closing connection waits for a client that neither sends nor closes.
 _LINGER_IDLE_S = 5.0
+#: The largest body of a container create, which is collected in order to be rewritten.
+MAX_CREATE_BYTES = 16 << 20
+#: The values of ``docker_reap``; all but the first are strict.
+REAP_VALUES = ("caller", "all", "all-but-kept")
+#: The prefix of an installation that sets none, and of every older one.
+DEFAULT_PREFIX = "ralphd"
+#: Where docker clients look for the socket, whatever its path on the host.
+_SOCKET_PATHS = ("/var/run/docker.sock", "/run/docker.sock")
 
-_REASONS = {400: "Bad Request", 431: "Request Header Fields Too Large", 502: "Bad Gateway"}
+_REASONS = {400: "Bad Request", 403: "Forbidden", 413: "Content Too Large",
+            431: "Request Header Fields Too Large", 502: "Bad Gateway"}
 _TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _HEX = re.compile(rb"[0-9A-Fa-f]+")
 _VERSION_PREFIX = re.compile(r"^/v[0-9.]+(?=/)")
@@ -49,6 +63,28 @@ class _Refused(Exception):
 
 class _Stopped(Exception):
     """A read was interrupted by the thread that owns the connection."""
+
+
+@dataclass(frozen=True)
+class Rules:
+    """What the proxy does to the creates of one run."""
+
+    run_id: str
+    #: The host path of the proxy's own listening socket.
+    proxy_socket: str
+    #: The host path of the daemon's socket, when the launcher said it.
+    host_socket: str | None = None
+    prefix: str = DEFAULT_PREFIX
+    #: The run's ``docker_reap``.
+    reap: str = "caller"
+
+    def __post_init__(self):
+        if self.reap not in REAP_VALUES:
+            raise ValueError(f"unknown docker_reap value: {self.reap!r}")
+
+    @property
+    def strict(self) -> bool:
+        return self.reap != "caller"
 
 
 def versionless(path: str) -> str:
@@ -196,8 +232,9 @@ def _copy_length(reader: _Reader, send, length: int) -> None:
         length -= len(data)
 
 
-def _copy_chunked(reader: _Reader, send) -> None:
-    """Pass one chunked body on as it arrives, byte for byte, up to and with its last CRLF."""
+def _copy_chunked(reader: _Reader, send, data=None) -> None:
+    """Pass one chunked body on as it arrives, byte for byte, up to and with its last CRLF. With
+    ``data``, the chunks' own bytes go there and ``send`` gets only what frames them."""
     while True:
         line = reader.line()
         size = line.partition(b";")[0].strip(b" \t\r\n")
@@ -207,7 +244,7 @@ def _copy_chunked(reader: _Reader, send) -> None:
         remaining = int(size, 16)
         if not remaining:
             break
-        _copy_length(reader, send, remaining)
+        _copy_length(reader, data or send, remaining)
         end = reader.line()
         if end != b"\r\n":
             raise _Refused("a chunk is longer than its size")
@@ -221,11 +258,162 @@ def _copy_chunked(reader: _Reader, send) -> None:
             return
 
 
+def _discard(_data: bytes) -> None:
+    pass
+
+
+def _collect_body(reader: _Reader, chunked: bool, length: int | None, limit: int) -> bytes:
+    """The whole body of a request, without its framing; refused with 413 over ``limit``."""
+    body = bytearray()
+    too_large = _Refused(f"the body of a container create is over {limit} bytes", 413)
+
+    def take(data: bytes) -> None:
+        if len(body) + len(data) > limit:
+            raise too_large
+        body.extend(data)
+
+    if chunked:
+        _copy_chunked(reader, _discard, take)
+    elif length:
+        if length > limit:
+            raise too_large
+        _copy_length(reader, take, length)
+    return bytes(body)
+
+
 def _shutdown(sock: socket.socket, how: int = socket.SHUT_RDWR) -> None:
     try:
         sock.shutdown(how)
     except OSError:
         pass  # already gone
+
+
+# -- creates -----------------------------------------------------------------------------------
+
+class _Object(dict):
+    """A JSON object that remembers which keys it was given more than once. The daemon matches keys
+    without regard to case, by Unicode folding."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        seen: set[str] = set()
+        self.repeated: set[str] = set()
+        for key, _ in pairs:
+            folded = key.casefold()
+            (self.repeated if folded in seen else seen).add(folded)
+
+
+def _field(obj: dict, name: str):
+    """The value the daemon reads for the field ``name`` (casefolded): the last one given."""
+    return next((obj[key] for key in reversed(obj) if key.casefold() == name), None)
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _create_body(raw: bytes) -> _Object:
+    """The body of a container create; refused if the daemon and the proxy could read it apart."""
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_Object,
+                          parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        raise _Refused("the body of a container create is not a JSON object")
+    host = _field(body, "hostconfig")
+    repeated = body.repeated & {"labels", "hostconfig"}
+    if isinstance(host, _Object):
+        repeated |= host.repeated & {"binds", "mounts"}
+    if repeated:
+        raise _Refused(f"a key is given twice: {', '.join(sorted(repeated))}")
+    return body
+
+
+def _resolved(path: str) -> str | None:
+    """An absolute ``path`` with its dot segments and repeated slashes resolved as text; None for
+    anything else, such as the name of a volume."""
+    return "/" + posixpath.normpath(path).lstrip("/") if path.startswith("/") else None
+
+
+def _socket_mounts(body: dict, rules: Rules) -> bool:
+    """Whether the create mounts the docker socket; under a strict value those mounts are rewritten
+    to the proxy's socket, their targets and options kept."""
+    host = _field(body, "hostconfig")
+    if not isinstance(host, dict):
+        return False
+    sockets = {_resolved(path) for path in (*_SOCKET_PATHS, rules.host_socket) if path}
+    found = False
+    binds, mounts = _field(host, "binds"), _field(host, "mounts")
+    for index, bind in enumerate(binds if isinstance(binds, list) else []):
+        if not isinstance(bind, str):
+            continue
+        source, colon, rest = bind.partition(":")
+        if colon and _resolved(source) in sockets:
+            found = True
+            if rules.strict:
+                binds[index] = f"{rules.proxy_socket}:{rest}"
+    for mount in mounts if isinstance(mounts, list) else []:
+        if not isinstance(mount, dict) or _field(mount, "type") != "bind":
+            continue
+        source = _field(mount, "source")
+        if isinstance(source, str) and _resolved(source) in sockets:
+            found = True
+            if rules.strict:
+                for key in mount:
+                    if key.casefold() == "source":
+                        mount[key] = rules.proxy_socket
+    return found
+
+
+def _set_labels(body: dict, rules: Rules, image_labels: Callable[[object], dict | None]) -> None:
+    """Give the create's body its one ``Labels`` (PRD A.1 and A.5's table). ``image_labels`` reads
+    the labels of the image the body names, or None if it cannot."""
+    given = _field(body, "labels")
+    if given is not None and not isinstance(given, dict):
+        raise _Refused("Labels is neither an object nor null")
+    labels = dict(given or {})
+    run, role, reap = (f"{rules.prefix}.{name}" for name in ("run", "role", "reap"))
+    if rules.strict:
+        kept = rules.reap == "all-but-kept" and labels.get(f"{rules.prefix}.keep") == "1"
+        labels[role] = "sibling"
+    else:
+        # Docker adds an image's labels, and the body wins whenever it has the key.
+        image: dict | None = {}
+        if run not in labels or role not in labels:
+            image = image_labels(_field(body, "image"))
+        kept = (labels[run] if run in labels else (image or {}).get(run)) != rules.run_id
+        # The role "job" is the launcher's alone. An empty value, not a dropped key: a dropped one
+        # would let the image's apply.
+        if role in labels:
+            if labels[role] == "job":
+                labels[role] = ""
+        elif image is None or image.get(role) == "job":
+            labels[role] = ""
+    labels[run] = rules.run_id
+    labels[reap] = "no" if kept else "yes"
+    if rules.prefix != DEFAULT_PREFIX:  # or the default installation takes it for its own
+        labels[f"{DEFAULT_PREFIX}.run"] = labels[f"{DEFAULT_PREFIX}.role"] = ""
+    for key in [key for key in body if key.casefold() == "labels"]:
+        del body[key]
+    body["Labels"] = labels
+
+
+def _with_length(head: _Head, length: int) -> _Head:
+    """``head`` framed for a body of ``length`` bytes that is all here."""
+    replaced = (b"content-length", b"transfer-encoding", b"trailer", b"expect")
+    first, *headers = head.raw[:-4].split(b"\r\n")
+    lines = [first, *(line for line in headers if line.partition(b":")[0].lower() not in replaced),
+             b"Content-Length: %d" % length, b""]
+    return _Head([line + b"\r\n" for line in lines])
+
+
+def _unlabelled_route(kind: str, path: str) -> str:
+    """The name of a create that is not labelled: no query, and no id of a service."""
+    path = versionless(path)
+    if kind == "service" and path != "/services/create":
+        return "/services/<id>/update"
+    return path
 
 
 # -- one request -------------------------------------------------------------------------------
@@ -322,6 +510,54 @@ class _Connection:
         self._linger()
         return False
 
+    def _image_labels(self, version: str, image: object) -> dict | None:
+        """The labels of ``image``, asked of the daemon once; None if it cannot be read."""
+        if not isinstance(image, str) or not image:
+            return None
+        sock = self.proxy.connect()
+        if sock is None:
+            return None
+        try:
+            sock.sendall(f"GET {version}/images/{quote(image, safe='/:@')}/json HTTP/1.1\r\n"
+                         "Host: docker\r\nConnection: close\r\n\r\n".encode())
+            reader = _Reader(sock)
+            head = _read_head(reader)
+            if head is None or head.first.split(b" ")[1] != b"200":
+                return None
+            chunked, length = _framing(head)
+            body = bytearray()
+            if chunked:
+                _copy_chunked(reader, _discard, body.extend)
+            elif length is not None:
+                _copy_length(reader, body.extend, length)
+            else:
+                while data := reader.some():
+                    body.extend(data)
+            labels = (json.loads(body)["Config"] or {}).get("Labels") or {}
+            return labels if isinstance(labels, dict) else None
+        except (_Refused, OSError, EOFError, ValueError, LookupError, TypeError, AttributeError,
+                RecursionError):
+            return None
+        finally:
+            self.proxy.forget(sock)
+
+    def _rewrite_create(self, head: _Head, path: str, chunked: bool, length: int | None,
+                        ) -> tuple[_Head, bytes, bool]:
+        """Collect a container create and rewrite it: the head and body to send on, and whether it
+        mounts the docker socket."""
+        if "100-continue" in head.tokens("expect"):
+            self.client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        body = _create_body(_collect_body(self.reader, chunked, length, MAX_CREATE_BYTES))
+        version = _VERSION_PREFIX.match(path)
+        _set_labels(body, self.proxy.rules,
+                    lambda image: self._image_labels(version[0] if version else "", image))
+        mounts_socket = _socket_mounts(body, self.proxy.rules)
+        try:
+            data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+        except (ValueError, RecursionError):
+            raise _Refused("the body of a container create is not a JSON object") from None
+        return _with_length(head, len(data)), data, mounts_socket
+
     def _request(self) -> bool:
         """Answer the next request; False when the connection is finished."""
         try:
@@ -346,17 +582,34 @@ class _Connection:
             meant = create_route(method, decoded)
             if meant is not None and meant != create_route(method, path):
                 raise _Refused(f"{versionless(decoded)} has to be spelled plainly")
+            body = b""
+            unlabelled: dict | None = None  # what to report once the request is on its way
+            if meant == "container":
+                head, body, mounts_socket = self._rewrite_create(head, path, chunked, length)
+                chunked, length = False, 0
+                if mounts_socket and not self.proxy.rules.strict:
+                    unlabelled = {"route": "/containers/create", "reason": "socket_mount"}
+            elif meant is not None:
+                route = _unlabelled_route(meant, decoded)
+                if self.proxy.rules.strict:
+                    raise _Refused(f"{route} creates something that cannot be labelled, and "
+                                   f"docker_reap {self.proxy.rules.reap} refuses it", 403)
+                unlabelled = {"route": route}
         except _Refused as refused:
             return self._refuse(refused.status, refused.message)
+        except EOFError:
+            return False  # the client went away inside the body
 
         upstream = self.proxy.connect()
         if upstream is None:
             return self._refuse(502, "the docker daemon cannot be reached")
         try:
-            upstream.sendall(head.raw)
+            upstream.sendall(head.raw + body)
         except OSError:
             self.proxy.forget(upstream)
             return self._refuse(502, "the docker daemon closed the connection")
+        if unlabelled is not None:
+            self.proxy.report("docker_proxy.unlabelled", unlabelled)
         side = _ClientSide(self.reader, upstream, chunked, length)
         side.start()
         try:
@@ -450,15 +703,19 @@ class _Connection:
 # -- the server --------------------------------------------------------------------------------
 
 class Proxy:
-    """Serve the listening unix socket ``listener`` with the daemon at the path ``upstream``.
+    """Serve the listening unix socket ``listener`` with the daemon at the path ``upstream``, under
+    ``rules``. ``report`` is called with an event's type and its data.
 
     The listener is the caller's: it may be shared with the process that opened it, so it is neither
     shut down nor closed here.
     """
 
-    def __init__(self, listener: socket.socket, upstream: str):
+    def __init__(self, listener: socket.socket, upstream: str, rules: Rules,
+                 report: Callable[[str, dict], None] = lambda event, data: None):
         self.listener = listener
         self.upstream = upstream
+        self.rules = rules
+        self.report = report
         self._lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
         self._threads: set[threading.Thread] = set()
