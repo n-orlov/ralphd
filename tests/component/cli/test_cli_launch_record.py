@@ -282,9 +282,10 @@ SPELLINGS = {
 
 
 @pytest.mark.parametrize("over", [0, 1])
-@pytest.mark.parametrize("image_id, spelling", SPELLINGS.values(), ids=SPELLINGS.keys())
-def test_both_directions_count_an_image_id_as_it_is_stored(cdir, image_id, spelling, over):
+@pytest.mark.parametrize("name", SPELLINGS)  # a surrogate as a parameter breaks allure's report
+def test_both_directions_count_an_image_id_as_it_is_stored(cdir, name, over):
     """The writer and the reader agree on the same bytes, whatever the id's spelling."""
+    image_id, spelling = SPELLINGS[name]
     counted = 65536 + over - max(0, len(spelling) - len(json.dumps(FULL_ID)))
     record = _image_id_record(image_id, counted)
     text = json.dumps(record, indent=2) + "\n"
