@@ -78,9 +78,14 @@ def _parts_the_items_run() -> tuple:
 
 
 def _assert_the_parts_are_the_whole_scan(root: Path, parts) -> None:
-    """Under each rule, every file of the whole scan is in exactly one of `parts`."""
-    whole = tier_layers.layout_scan(root)
-    pieces = [tier_layers.layout_scan(root, part) for part in parts]
+    """Under each rule, every file of the whole scan is in exactly one of `parts`. Both sides read
+    one git listing of the tree: a running lane writes and removes untracked, unignored coverage
+    data files at the root of the checkout, so two listings of it need not agree."""
+    listing = tier_layers._git_listing(Path(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tier_layers, "_git_listing", lambda _root: listing)
+        whole = tier_layers.layout_scan(root)
+        pieces = [tier_layers.layout_scan(root, part) for part in parts]
     for rule, files in whole.items():
         assert files, f"the {rule} rule scans nothing"
         assert sorted(rel for piece in pieces for rel in piece[rule]) == sorted(files), rule
@@ -812,6 +817,23 @@ def test_the_parts_read_the_files_of_the_whole_scan_and_each_retired_tier_file_o
     scan = tier_layers.layout_scan(root)
     assert whole == sorted(scan["markers"] + scan["retired_tiers"])
     assert len(set(scan["retired_tiers"])) == len(scan["retired_tiers"])
+
+
+def test_the_proof_of_the_parts_holds_while_files_appear_in_the_checkout(tmp_path, monkeypatch):
+    """A new untracked file before every listing of the tree, as a lane's coverage writer makes."""
+    parts = _parts_the_items_run()
+    root = _git_repo(tmp_path, _a_file_in_every_part(len(parts)))
+    real = tier_layers._git_listing
+    written: list[Path] = []
+
+    def listing_after_a_write(at):
+        written.append(at / f".coverage.lane.{len(written)}")
+        written[-1].write_bytes(b"\0")
+        return real(at)
+
+    monkeypatch.setattr(tier_layers, "_git_listing", listing_after_a_write)
+    _assert_the_parts_are_the_whole_scan(root, parts)
+    assert written
 
 
 @pytest.mark.parametrize("victim", [
