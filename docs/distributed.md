@@ -664,8 +664,8 @@ holds due by the drain's end must be committed.
 
 ### The schedule suite
 
-`tests/component/distributed/test_dist_schedules_00.py` to `_14.py` run 300 schedules of 30 steps over the
-two nodes and three runs, 20 schedules to a module (`ralphd.testing.distfake.batches`). Each drain of a schedule is
+`tests/component/distributed/test_dist_schedules_00.py` to `_29.py` run 300 schedules of 30 steps over the
+two nodes and three runs, 10 schedules to a module (`ralphd.testing.distfake.batches`). Each drain of a schedule is
 its own test item, 900 in all, named `test_drain[sNNN-last]`, `test_drain[sNNN-drawn1]` and
 `test_drain[sNNN-drawn2]` for the schedule of index `NNN`. Each schedule asks J1 and J3 to J8 after every
 transition, and J2 of the history as far as it goes after every transition and in full at each verdict.

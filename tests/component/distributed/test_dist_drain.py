@@ -3,10 +3,10 @@
 From every state a seeded schedule reaches, a copy made by replaying up to it
 (`ralphd.testing.distfake.drain.reach`) is drained free of faults: it must quiesce within 400
 transitions, settled, with every invariant holding at every transition and no move made while one
-that comes before it waits (`in_order`). The fixed scenarios cover the order, each way of settling and
-each way of failing to. The states of the first prefixes are drained here and those of the rest in
-`test_dist_drain_prefixes.py` and `test_dist_drain_prefixes_rest.py`: fewer modules would put one above
-half its lane's limit.
+that comes before it waits (`in_order`). The fixed scenarios, here, cover the order, each way of settling
+and each way of failing to. The states of the prefixes are drained by `drain_a_prefix` in
+`test_dist_drain_prefixes.py` and `test_dist_drain_prefixes_rest.py`, apart from the scenarios: fewer
+modules would put one near half its lane's limit.
 """
 
 from __future__ import annotations
@@ -54,7 +54,6 @@ pytestmark = pytest.mark.component
 # launcher and engine. The stop, holds and a detached engine have their scenarios below.
 DRAINED = SETTINGS.replay or Schedule(SETTINGS.base, 37)
 PREFIXES = range(STEPS_PER_SCHEDULE + 1)  # the initial state and the state after each step
-HERE = PREFIXES[:9]  # the prefixes this module drains, the fixed scenarios beside them
 # a prefix whose states take one test near its time limit on a loaded CI agent -> the tests that share them
 PARTS = {7: 4, 9: 4, 13: 2, 20: 2}
 
@@ -245,11 +244,6 @@ async def drain_a_prefix(tmp_path, monkeypatch, prefix: int, part: int, parts: i
             await drain(one, prefix=begun)
 
         await copies.of(drained)
-
-
-@pytest.mark.parametrize("prefix, part, parts", shares(HERE))
-async def test_the_drain_from_every_state_of_a_prefix(tmp_path, monkeypatch, prefix, part, parts) -> None:
-    await drain_a_prefix(tmp_path, monkeypatch, prefix, part, parts)
 
 
 # ---- the order ----------------------------------------------------------------------------------------
