@@ -4202,7 +4202,8 @@ container of the run labelled `<prefix>.reap=no` exists. Elsewhere such an image
 gets the socket as it is, with a warning that labels are not enforced. Pass
 `--image` with an image built by this version, or `--no-allow-docker`. The image
 checked is the one the resume runs; a `base_image` derivative that is not built
-yet counts as one with the proxy and is not pulled.
+yet counts as one with the proxy and is not pulled. An image that cannot be
+pulled or inspected for this check also exits `2`, before anything changes.
 
 If the old container cannot be removed, `resume` exits `1` and starts nothing;
 the docker access record and the launch record stay as they were.

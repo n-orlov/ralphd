@@ -1980,19 +1980,22 @@ def inspect_image(ref: str) -> tuple[bool, str | None]:
 DOCKER_PROXY_LABEL = "ralphd.docker-proxy"
 
 
-def _image_runs_proxy(ref: str) -> bool:
+def _image_runs_proxy(ref: str, resuming: bool = False) -> bool:
     """Whether the image carries `ralphd.docker-proxy=1`. One that is not on
-    this daemon is pulled first; a failed pull ends the command (exit 1)."""
+    this daemon is pulled first. A pull or an inspection that fails ends the
+    command: `start` with exit 1, a `resume`, whose step 1 this is (H.2), with
+    exit 2 and nothing changed."""
+    code, unchanged = (2, " -- nothing was changed") if resuming else (1, "")
     argv = [DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", ref]
     res = sh(argv)
     if res.returncode != 0:
         print(f"ralphctl: pulling job image {ref} to check it", file=sys.stderr)
         pulled = sh([DOCKER, "pull", ref])
         if pulled.returncode != 0:
-            die(1, f"docker pull {ref} failed: {pulled.stderr.strip()}")
+            die(code, f"docker pull {ref} failed: {pulled.stderr.strip()}{unchanged}")
         res = sh(argv)
         if res.returncode != 0:
-            die(1, f"docker image inspect {ref} failed: {res.stderr.strip()}")
+            die(code, f"docker image inspect {ref} failed: {res.stderr.strip()}{unchanged}")
     try:
         labels = json.loads(res.stdout)
     except ValueError:
@@ -2010,7 +2013,7 @@ def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str,
     prefix and run id carries `<prefix>.reap=no`, which the older engine in
     such an image could remove. `resuming` is `resume`'s arguments: a refusal
     there names its own ways on."""
-    if _image_runs_proxy(ref):
+    if _image_runs_proxy(ref, resuming=resuming is not None):
         return True
     missing = f"the image {ref} lacks the label {DOCKER_PROXY_LABEL}=1"
     if resuming is None:
@@ -4337,11 +4340,11 @@ def _resume_image_to_check(found: dict | None, job: dict) -> str | None:
     supply = image.find_inputs(None)
     if not supply.buildable:
         return None  # `_resume_job_image` says that it cannot be built
-    with _image_inputs_tree(supply) as src:
-        try:
+    try:
+        with _image_inputs_tree(supply) as src:
             tag = image.derive(src, base).tag
-        except image.ImageInputError as e:
-            die(2, f"cannot derive a job image from base {base}: {e} -- nothing was changed")
+    except (image.ImageInputError, OSError) as e:
+        die(2, f"cannot derive a job image from base {base}: {e} -- nothing was changed")
     return tag if image_exists(tag) else None
 
 
@@ -5389,11 +5392,12 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     if res.returncode != 0:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
-    # the prefix before `docker_reap`, as at `start`
-    write_run_namespace(cdir, prefix, cid)
-    write_docker_reap(cdir, docker_reap, "resume")
+    # H.2 step 4: the callbacks' container and release before the id goes into
+    # `namespace.json`; then the prefix before `docker_reap`, as at `start`.
     launches.container(res.stdout.strip())
     launches.release()
+    write_run_namespace(cdir, prefix, cid)
+    write_docker_reap(cdir, docker_reap, "resume")
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
     # or a legacy run's absence of one -- exactly as it was.

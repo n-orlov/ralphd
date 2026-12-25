@@ -8291,7 +8291,11 @@ that cannot be used names no container to look for, so its refusal, exit `5`,
 is the answer also while a container of the run is running), then the read of the
 launch record and, without an intact one, the launch choice (§3.2), all before
 its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
-the container is up, so a failed `docker run` leaves it as it was. Legacy token
+the container is up, so a failed `docker run` leaves it as it was. After `docker
+run` the writes are, in order: the callbacks' container and release, the
+container id in `namespace.json` (and the `docker_reap` record), the docker
+access record when a flag was given, `launch.json`, `host.json`; then the
+callbacks' process starts and the launch lock is released. Legacy token
 files are moved only for a run without an intact record, under the explicit
 choice, once the old container is removed; a refused resume moves none.
 
@@ -10587,7 +10591,9 @@ default image, or a cached `base_image` derivative, pulled first if it is not on
 the daemon. A `base_image` derivative that is not built yet counts as one with
 the label, since the generated Dockerfile carries it, and nothing is pulled for
 it. The refusals are `start`'s, exit `2` with nothing changed, under the run's
-recorded prefix and `docker_reap`. A run without a `docker_reap` record resumes
+recorded prefix and `docker_reap`; so is a pull or an inspection of that image
+that fails, which on `resume` exits `2` rather than `start`'s `1`, and which
+automatic resume reports with that code, without counting an attempt. A run without a `docker_reap` record resumes
 as `caller` unless `--docker-reap` is given, and reserved names in the recorded
 settings are dropped. An old container that cannot be removed ends the resume
 with exit `1`: nothing is started, and the docker access record and the launch

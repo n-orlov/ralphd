@@ -3,8 +3,9 @@
 Step 1 checks, in this order, the running container, the prefix record, the owner of the
 container, the launch record, the image the record names, the mounted paths, and with docker
 access the socket and the image. A refusal there changes nothing. Steps 2 to 4 remove the old
-container, check the paths again, add the callbacks' launch, run the container and then write
-`launch.json` and `host.json`."""
+container, check the paths again, add the callbacks' launch, run the container, record it for
+the callbacks and release their lock, and then write `namespace.json`, `launch.json` and
+`host.json`."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import pytest
 
 from ralphd.cli import callbacks_register
 from ralphd.cli import main as cli
+from ralphd.engine.state import LaunchLock, LaunchLockHeld, take_launch_lock
 from tests.component.cli.test_cli_auto_resume_launch_record import (
     SPENT,
     _changing,
@@ -235,6 +237,75 @@ def test_the_image_refusal_of_automatic_resume_says_what_to_add(run, monkeypatch
     assert entry["command"] == f"ralphctl resume {RUN} --image REF"
 
 
+# -- an image that step 1 cannot obtain or inspect -------------------------------------
+
+
+def _labels_unreadable(ctl, monkeypatch) -> None:
+    """The image's labels cannot be read: before a pull, and after one that succeeds."""
+    answer = ctl.fake._answer
+
+    def no_labels(argv):
+        if argv[:2] == ["image", "inspect"] and "{{json .Config.Labels}}" in argv:
+            return "", 1, "could not inspect image labels"
+        return answer(argv)
+
+    monkeypatch.setattr(ctl.fake, "_answer", no_labels)
+
+
+def _unpullable(ctl, monkeypatch) -> None:
+    _labels_unreadable(ctl, monkeypatch)
+    ctl.fake.pull_error = "manifest unknown"
+
+
+def _underivable(ctl, monkeypatch) -> None:
+    """The record's image is gone and the tag of the `base_image` rebuild cannot be worked out."""
+    with (ctl.config_dir(RUN) / "job.yaml").open("a") as job:
+        job.write('base_image: "base:1"\n')
+    ctl.fake.images = set()
+
+    def unreadable(*args, **kwargs):
+        raise PermissionError("image inputs are unreadable")
+
+    monkeypatch.setattr(cli.image, "derive", unreadable)
+
+
+UNAVAILABLE = {
+    "pull": (_unpullable, f"docker pull {IMAGE} failed: manifest unknown"),
+    "inspect": (_labels_unreadable,
+                f"docker image inspect {IMAGE} failed: could not inspect image labels"),
+    "derive": (_underivable, "cannot derive a job image from base base:1: image inputs are "),
+}
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("cause", UNAVAILABLE)
+def test_an_image_that_cannot_be_checked_is_a_step_1_refusal(run, monkeypatch, command, cause):
+    fault, diagnostic = UNAVAILABLE[cause]
+
+    code, said = _refusal(run, monkeypatch, command, [fault])
+
+    assert code == 2 and diagnostic in said and "nothing was changed" in said, said
+
+
+@pytest.mark.parametrize("launch_record", [True, False], ids=["--image", "--default-image"])
+def test_a_chosen_image_that_cannot_be_pulled_is_a_step_1_refusal(run, launch_record):
+    if launch_record:
+        reference, options = "job:unavailable", ["--image", "job:unavailable"]
+    else:
+        (run.config_dir(RUN) / "launch.json").unlink()
+        reference, options = cli.DEFAULT_IMAGE, ["--no-workspace", "--default-image"]
+    run.fake.pull_error = "manifest unknown"
+    before = _state(run)
+
+    res = _resume(run, *options)
+
+    assert res.returncode == 2, res.stderr
+    assert f"docker pull {reference} failed: manifest unknown" in res.stderr
+    assert _state(run) == before
+    assert not run.of("run") and not run.of("rm")
+    assert run.of("pull") == [["pull", reference]]
+
+
 # -- a relaunch, in order --------------------------------------------------------------
 
 def _recording(ctl, monkeypatch) -> tuple[list[str], list]:
@@ -301,6 +372,72 @@ def test_a_relaunch_goes_through_the_steps_in_order(run, monkeypatch, command):
                      "socket directory", "path check", "callbacks' launch", "docker run",
                      "launch.json", "host.json"]
     assert len(_launches(run)) == launched + 1
+
+
+def _recording_step_4(ctl, monkeypatch) -> tuple[list[str], list[bool]]:
+    """`_recording`, with every write and release after `docker run` too, and whether the
+    launch lock was held at each write of `namespace.json`."""
+    steps, _ = _recording(ctl, monkeypatch)
+    held: list[bool] = []
+
+    def noting(owner, name: str, step: str, *, when=lambda *args: True) -> None:
+        real = getattr(owner, name)
+
+        def call(*args, **kwargs):
+            noted = when(*args)  # before the call: a release forgets what it held
+            answer = real(*args, **kwargs)
+            if noted:
+                steps.append(step)
+            return answer
+
+        monkeypatch.setattr(owner, name, call)
+
+    write = cli.write_run_namespace
+
+    def locked_write(cdir, *args):
+        try:
+            take_launch_lock(cdir, wait=False).release()
+            held.append(False)
+        except LaunchLockHeld:
+            held.append(True)
+        return write(cdir, *args)
+
+    monkeypatch.setattr(cli, "write_run_namespace", locked_write)
+    launches = callbacks_register.Launches
+    noting(launches, "container", "callbacks' container")
+    noting(launches, "release", "callbacks' lock released",
+           when=lambda self: self._lock is not None)
+    noting(cli, "write_run_namespace", "namespace.json")
+    noting(cli, "write_docker_reap", "docker_reap")
+    noting(cli, "_write_docker_access_setting", "docker access record")
+    noting(launches, "ensure_process", "callbacks' process")
+    noting(LaunchLock, "release", "launch lock released", when=lambda self: self.held)
+    return steps, held
+
+
+@pytest.mark.parametrize("case", [*COMMANDS, "resume with a docker flag",
+                                  "first resume of an old run"])
+def test_step_4_records_the_callbacks_container_before_namespace_json(run, monkeypatch, case):
+    options: list[str] = []
+    if case == "resume with a docker flag":
+        options = ["--allow-docker", "--docker-reap", "all-but-kept"]
+    elif case == "first resume of an old run":
+        (run.config_dir(RUN) / "launch.json").unlink()
+        options = ["--workspace", str(run.tmp / "ws"), "--image", IMAGE]
+    steps, held = _recording_step_4(run, monkeypatch)
+
+    if case == "doctor":
+        code, said = _relaunch(run, case)
+    else:
+        res = _resume(run, *options)
+        code, said = res.returncode, res.stderr
+
+    assert code == 0, said
+    flagged = ["docker access record"] if "--allow-docker" in options else []
+    assert steps[steps.index("docker run") + 1:] == [
+        "callbacks' container", "callbacks' lock released", "namespace.json", "docker_reap",
+        *flagged, "launch.json", "host.json", "callbacks' process", "launch lock released"]
+    assert held == [True]
 
 
 def _kept(ctl) -> dict:
