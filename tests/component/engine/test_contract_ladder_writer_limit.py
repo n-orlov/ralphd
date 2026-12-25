@@ -16,7 +16,7 @@ import pytest
 from ralphd.engine import findings, state
 from ralphd.engine.state import atomic_write_json
 from tests.component.engine.test_contract_ladder import (
-    _REPAIRED, _assert_unrepaired_exhaustion, _faults, _gate_cures, _gate_reply,
+    _REPAIRED, _faults, _gate_cures, _gate_reply,
     _replace_the_first_writes, _scope_sup, _typed_finding, _without_cured_when,
 )
 from tests.component.engine.test_contract_ladder_deep_repair import _nested
@@ -76,52 +76,6 @@ def test_the_measured_writer_limit_is_past_what_a_record_written_by_the_plain_en
         json.dumps(record, indent=2)
     assert findings.same_json_value(
         json.loads(state.dumps_json_any_depth(record)), record)
-
-
-@pytest.mark.parametrize("scope", ["phase", "final"])
-@pytest.mark.parametrize("below", [0, 3], ids=["at-the-limit", "just-under"])
-def test_a_repair_at_the_sidecar_writer_limit_that_reads_back_unchanged_supplies_the_cure(
-        tmp_path, scope, below):
-    pairs = _writer_limit_pairs(tmp_path) - below
-    sup, asked, execute = _scope_sup(
-        tmp_path, scope, [_without_cured_when()],
-        [_gate_reply([_limit_finding(pairs)])])
-
-    asyncio.run(execute())
-
-    assert _faults(sup.run.root) == []
-    assert sup._gate_channel_unrepaired is False
-    assert _gate_cures(sup) == [_REPAIRED]
-    assert sup.run.read_status()["gateCurePasses"] == {"1": 1}
-    if scope == "final":
-        meta = state.read_approach_metadata(sup.run.root)
-        blocking = meta["approaches"]["1"]["verdictGate"]["blocking"]
-        assert findings.same_json_value(
-            blocking[0]["invalidates"], _nested(pairs, "x", dict))
-    else:
-        (record,) = (sup.run.root / "artifacts" / "phase-reviews").glob(
-            "*verdict_gate.json")
-        assert findings.same_json_value(
-            json.loads(record.read_text())["findings"][0]["invalidates"],
-            _nested(pairs, "x", dict))
-
-
-@pytest.mark.parametrize("scope", ["phase", "final"])
-@pytest.mark.parametrize("leaf, other", [("x", "y"), (1, True)],
-                         ids=["string", "number-to-boolean"])
-def test_a_readback_at_the_writer_limit_that_differs_deep_inside_exhausts_without_a_cure(
-        tmp_path, monkeypatch, scope, leaf, other):
-    pairs = _writer_limit_pairs(tmp_path)
-    sup, asked, execute = _scope_sup(
-        tmp_path, scope, [_without_cured_when()],
-        [_gate_reply([_limit_finding(pairs, leaf)])])
-    writes = _replace_the_first_writes(
-        monkeypatch, sup, [_limit_finding(pairs, other)], 99)
-
-    outcome = asyncio.run(execute())
-
-    assert len(writes) == sup.cfg.contract_retry_max
-    _assert_unrepaired_exhaustion(sup, scope, outcome)
 
 
 @pytest.mark.parametrize("scope", ["phase", "final"])

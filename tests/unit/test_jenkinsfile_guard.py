@@ -1335,7 +1335,7 @@ DISPATCH_MUTATIONS = {"tier-removed", "shadowed-by-an-earlier-glob-arm", "shadow
     (TIER_SCRIPT, "tier-removed", "  arm64-worker)", "  arm64-worker-gone)"),
     (TIER_SCRIPT, "tier-runs-nothing", "tests/e2e/test_l2_arm64_worker_docker.py", "tests/e2e"),
     # The arm is intact but the dispatch never reaches it (the second review finding's own case
-    # first). tests/component/docs/test_jenkinsfile_gate_guard.py runs the tier for the same cases.
+    # first). tests/component/docs/test_jenkinsfile_gate_guard_union_arm64.py runs the tier for them.
     (TIER_SCRIPT, "shadowed-by-an-earlier-glob-arm", "  lint)\n", "  arm64-*)\n    ;;\n\n  lint)\n"),
     (TIER_SCRIPT, "shadowed-by-an-alternation", "  lint)\n", "  lint|arm64-worker)\n"),
     (TIER_SCRIPT, "shadowed-by-a-quoted-arm", "  lint)\n", "  'arm64-worker')\n    ;;\n  lint)\n"),

@@ -59,6 +59,9 @@ transcript byte before the cut -- the scan that used to push the
 times the cap. `test_invalid_collapse_index_does_not_scan_the_transcript`
 holds the same rule for two sibling shapes of an invalid legacy index: a
 truncated (malformed) file and one written by a newer engine build.
+
+The main test's `index_kind="rebuilt"` cases run here; its `index_kind="live"` cases run in
+test_live_logs_prefix_read_bound_live_index.py, so that no one module holds all of them.
 """
 
 from __future__ import annotations
@@ -229,7 +232,7 @@ def _assert_bounded_and_exact(tmp_path, monkeypatch, prelude_count, gap_count,
 @covers("SPEC §11.4")
 @pytest.mark.parametrize("collapse", _COLLAPSE_KINDS)
 @pytest.mark.parametrize("surface", ["live", "disk"])
-@pytest.mark.parametrize("index_kind", ["live", "rebuilt"])
+@pytest.mark.parametrize("index_kind", ["rebuilt"])
 @pytest.mark.parametrize("prefix_name", _PREFIX_NAMES)
 @pytest.mark.parametrize("prelude_count,gap_count", _FIXTURES)
 def test_live_logs_prefix_stays_within_the_bound_and_renders_exactly(
