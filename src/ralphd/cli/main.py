@@ -1965,6 +1965,10 @@ _MISSING_IMAGE_ANSWER = re.compile(
     r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
     re.IGNORECASE)
 
+#: What `docker image inspect --format '{{.Id}}'` answers: a digest. Podman
+#: leaves the algorithm out.
+_IMAGE_ID_ANSWER = re.compile(r"(?:[a-z0-9]+:)?[0-9a-f]{64,}")
+
 
 def inspect_image(ref: str, undecided: list[str] | None = None
                   ) -> tuple[bool, str | None]:
@@ -1979,6 +1983,8 @@ def inspect_image(ref: str, undecided: list[str] | None = None
 
     An inspection that fails without docker saying that it has no such image
     also answers `(False, None)`, and is described in `undecided` when given.
+    One that succeeds with an answer that is not an image id is described there
+    too; the image is still present.
     """
     res = sh([DOCKER, "image", "inspect", "--format", "{{.Id}}", ref])
     if res.returncode != 0:
@@ -1987,7 +1993,18 @@ def inspect_image(ref: str, undecided: list[str] | None = None
             undecided.append(f"docker image inspect {ref} failed: "
                              f"{said or f'exit {res.returncode}'}")
         return False, None
-    return True, res.stdout.strip() or None
+    answer = res.stdout.strip()
+    if undecided is not None and not _IMAGE_ID_ANSWER.fullmatch(answer):
+        undecided.append(f"docker image inspect {ref} failed: its answer is not an "
+                         f"image id: {answer[:200]!r}")
+    return True, answer or None
+
+
+def _is_label_set(answer: object) -> bool:
+    """Whether a decoded `{{json .Config.Labels}}` answer is an image's labels:
+    an object whose values are strings, or null for an image without any."""
+    return answer is None or (isinstance(answer, dict)
+                              and all(isinstance(value, str) for value in answer.values()))
 
 
 #: PRD A.4: the image label of a job image that runs the labelling proxy. It
@@ -2013,8 +2030,8 @@ def _image_runs_proxy(ref: str, resuming: bool = False) -> bool:
             die(code, f"docker image inspect {ref} failed: {res.stderr.strip()}{unchanged}")
     try:
         labels = json.loads(res.stdout)
-        readable = labels is None or isinstance(labels, dict)
-    except ValueError:
+        readable = _is_label_set(labels)
+    except (ValueError, RecursionError):
         readable = False
     if not readable:
         die(code, f"docker image inspect {ref} failed: its answer is not the image's "
@@ -4398,8 +4415,9 @@ def _resume_image(pinned: str | None, prev_meta: dict,
     (hash/base/dockerfile) is carried forward on path 2, because it is
     literally the same image. Every degradation is announced on stderr.
 
-    An image whose inspection fails is taken as gone. When that decided the
-    answer, `undecided`, when given, holds what docker said.
+    An image whose inspection fails is taken as gone. When that, or an answer
+    that is not an image id, decided the outcome, `undecided`, when given,
+    holds what docker said.
     """
     if pinned:
         return {"image": pinned, "imageSource": IMAGE_SOURCE_PINNED,
@@ -4422,9 +4440,12 @@ def _resume_image(pinned: str | None, prev_meta: dict,
             # can say otherwise) -- the whole promise, for one docker call.
             return recorded(ref)
         short = format_image_id(rec_id)
-        if rec_id and inspect_image(rec_id, undecided)[0]:
-            if undecided:
-                undecided.clear()
+        of_id: list[str] = []
+        id_present = bool(rec_id) and inspect_image(rec_id, of_id)[0]
+        if undecided is not None:
+            # with the recorded id here, what its reference names is no matter
+            undecided[:] = of_id if id_present else [*undecided, *of_id]
+        if id_present:
             warn(IMAGE_RECORDED_MOVED_NOTICE.format(ref=ref, short=short))
             return recorded(rec_id)
         if present:

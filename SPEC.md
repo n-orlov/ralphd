@@ -10581,7 +10581,8 @@ older engine in such an image could remove (`rm` leaves such containers, so a ne
 run that takes the id can meet them; the message names them). A listing that
 fails refuses too. An image that is not on the daemon is pulled before it is
 checked; a failed pull ends `start` with exit `1`, and so does an inspection that
-fails or whose answer is not the image's labels. `start` decides all of this
+fails or whose answer is not the image's labels (an object whose values are all
+strings, or `null` for none). `start` decides all of this
 before it makes anything of the run, after it has refused, with exit `2`, a
 `<sock>` that is missing or is not a socket. Without `--allow-docker` nothing is checked.
 **`resume` passes the same contract.** With docker access on (the record, or a
@@ -10595,7 +10596,8 @@ it. The refusals are `start`'s, exit `2` with nothing changed, under the run's
 recorded prefix and `docker_reap`. An image that cannot be had or inspected is
 refused the same way, with exit `2` rather than `start`'s `1`, and automatic
 resume reports that code without counting an attempt: a pull that fails, an
-inspection that fails or whose answer is not the image's labels, a `base_image`
+inspection that fails or whose answer is not the image's labels, one of the
+recorded image or of the derivative whose answer is not an image id, a `base_image`
 derivative whose tag cannot be worked out or that this install has no source to
 build, and an inspection of the recorded image or of the derivative that fails
 without docker saying that it has no such image, since then it is not known to be

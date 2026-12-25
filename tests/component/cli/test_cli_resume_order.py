@@ -262,10 +262,13 @@ _labels_unreadable = _labels_answer("", 1, "could not inspect image labels")
 _labels_not_json = _labels_answer("not labels\n", 0, "")
 
 
-def _labels_not_json_as_caller(ctl, monkeypatch) -> None:
-    """Under this `docker_reap` an image that lacks the label would be run, with a warning."""
-    cli.write_docker_reap(ctl.config_dir(RUN), "caller", "start")
-    _labels_not_json(ctl, monkeypatch)
+def _as_caller(fault):
+    """`fault` under the `docker_reap` that would run an image without the label, with a warning."""
+    def put_in(ctl, monkeypatch) -> None:
+        cli.write_docker_reap(ctl.config_dir(RUN), "caller", "start")
+        fault(ctl, monkeypatch)
+
+    return put_in
 
 
 def _unpullable(ctl, monkeypatch) -> None:
@@ -321,6 +324,25 @@ def _recorded_id_unknown(ctl, monkeypatch) -> None:
                 ("", 1, "daemon is overloaded"))
 
 
+def _id_answer(asked, answer: str):
+    """The fault that docker answers `answer` for the id of each image whose reference `asked`
+    takes."""
+    return lambda ctl, monkeypatch: _inspecting(
+        ctl, monkeypatch, lambda argv: "{{.Id}}" in argv and asked(argv[-1]), (answer, 0, ""))
+
+
+def _derivative_id_unreadable(ctl, monkeypatch) -> None:
+    _rebuildable(ctl)
+    _id_answer(lambda ref: ref.startswith("ralphd-derived:"), "<no value>\n")(ctl, monkeypatch)
+
+
+def _recorded_id_unreadable(ctl, monkeypatch) -> None:
+    """The record's reference has moved, and docker's answer about the recorded id is no id."""
+    ctl.fake.image_ids[IMAGE] = "sha256:" + "9" * 64
+    _id_answer(lambda ref: ref.startswith("sha256:"), "\n")(ctl, monkeypatch)
+
+
+NOT_AN_ID = "failed: its answer is not an image id"
 NOT_LABELS = f"docker image inspect {IMAGE} failed: its answer is not the image's labels"
 UNAVAILABLE = {
     "pull": (_unpullable, f"docker pull {IMAGE} failed: manifest unknown"),
@@ -328,9 +350,17 @@ UNAVAILABLE = {
                 f"docker image inspect {IMAGE} failed: could not inspect image labels"),
     "derive": (_underivable, "cannot derive a job image from base base:1: image inputs are "),
     "labels not JSON": (_labels_not_json, f"{NOT_LABELS}: 'not labels'"),
-    "labels not JSON, docker_reap caller": (_labels_not_json_as_caller, NOT_LABELS),
+    "labels not JSON, docker_reap caller": (_as_caller(_labels_not_json), NOT_LABELS),
     "labels cut short": (_labels_answer('{"ralphd.docker-proxy":', 0, ""), NOT_LABELS),
     "labels a list": (_labels_answer('["ralphd.docker-proxy=1"]\n', 0, ""), NOT_LABELS),
+    **{f"label value {value}, docker_reap caller": (
+        _as_caller(_labels_answer(json.dumps({name: value}) + "\n", 0, "")), NOT_LABELS)
+       for name, value in [("ralphd.docker-proxy", ["1"]), ("ralphd.docker-proxy", 1),
+                           ("ralphd.docker-proxy", None), ("ralphd.docker-proxy", {"1": "1"}),
+                           ("maintainer", True)]},
+    "label value beside a good one": (
+        _labels_answer(json.dumps({**LABEL, "maintainer": ["me"]}) + "\n", 0, ""), NOT_LABELS),
+    "labels nested too deep": (_labels_answer('{"a":' * 200_000, 0, ""), NOT_LABELS),
     "no answer": (_labels_answer("", 0, ""), NOT_LABELS),
     "nothing to derive from": (_no_source_to_derive, "no ralphd source to layer on"),
     "derivative": (_derivative_unknown, "failed: daemon is overloaded"),
@@ -338,6 +368,13 @@ UNAVAILABLE = {
     "recorded, no recipe": (_recorded_unknown_without_a_recipe,
                             f"docker image inspect {IMAGE} failed: daemon is overloaded"),
     "recorded id": (_recorded_id_unknown, "failed: daemon is overloaded"),
+    "reference's id not an id": (
+        _id_answer(lambda ref: True, "<no value>\n"), f"{NOT_AN_ID}: '<no value>'"),
+    "reference's id empty": (
+        _id_answer(lambda ref: ref == IMAGE, "\n"),
+        f"docker image inspect {IMAGE} {NOT_AN_ID}: ''"),
+    "recorded id not an id": (_recorded_id_unreadable, f"{NOT_AN_ID}: ''"),
+    "derivative's id not an id": (_derivative_id_unreadable, f"{NOT_AN_ID}: '<no value>'"),
 }
 
 
@@ -358,6 +395,21 @@ def test_an_image_whose_labels_are_null_has_none(run, monkeypatch):
     code, said = _refusal(run, monkeypatch, "resume", [])
 
     assert code == 2 and "lacks the label ralphd.docker-proxy=1" in said, said
+
+
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("labels", [None, {}, {"maintainer": "me"}, {"ralphd.docker-proxy": ""}],
+                         ids=json.dumps)
+def test_a_readable_answer_without_the_label_still_runs_under_docker_reap_caller(
+        run, monkeypatch, command, labels):
+    """Only an answer that is not labels is refused; an older image keeps its warning (A.4)."""
+    _as_caller(_labels_answer(json.dumps(labels) + "\n", 0, ""))(run, monkeypatch)
+    steps, _ = _recording(run, monkeypatch)
+
+    code, said = _relaunch(run, command)
+
+    assert code == 0, said
+    assert steps.count("docker run") == 1
 
 
 def test_a_moved_image_whose_recorded_id_is_here_needs_no_answer_for_its_reference(
