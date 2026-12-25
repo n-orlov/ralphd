@@ -28,9 +28,9 @@ from ralphd.testing.distfake.driver import Driver, ProcessDied
 
 # the three drains of a schedule: from its last state, and from the first and the second drawn state
 DRAINS: tuple[str, ...] = ("last", "drawn1", "drawn2")
-# 10 schedules to a module: its items run one after another on one worker, and the whole of it stays
-# well under half its lane's limit on a CI agent that runs at less than half the usual speed
-MODULES = 30
+# 6 schedules to a module: its items run one after another on one worker, and the whole of it stays
+# under half its lane's limit on a CI agent several times slower than usual
+MODULES = 50
 STEPS = 30  # of one schedule
 # a schedule of the exhaustive set -> the items that share its states, about 30 states to an item at most
 EXHAUSTIVE: dict[int, int] = {

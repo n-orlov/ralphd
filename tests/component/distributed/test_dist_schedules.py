@@ -2,7 +2,7 @@
 
 Each schedule checks J1 to J8 at every transition and is drained free of faults from its last state and
 from two earlier states drawn from it (`ralphd.testing.distfake.batches`), one test item for each drain.
-The items run in the modules `test_dist_schedules_00.py` to `test_dist_schedules_29.py`, by `run_item`
+The items run in the modules `test_dist_schedules_00.py` to `test_dist_schedules_49.py`, by `run_item`
 here; an item's id names the schedule and the drain, and ``RALPHD_DIST_SCHEDULE=<base>:<index>`` gives it
 the base seed it failed at. Each item records its CPU time in the junit report, beside its wall time. This
 module tests what the suite is made of.
@@ -87,13 +87,13 @@ def collected() -> list[tuple[str, str, int, int]]:
 def test_the_items_are_the_300_schedules_with_three_drains_each_and_no_other() -> None:
     every = [(index, drain) for index in range(300) for drain in range(3)]
     assert scheduling.SCHEDULE_COUNT == 300 and len(batches.DRAINS) == 3 and batches.gate_items() == every
-    # one module runs its items on one worker, one after another: no module holds more than 10 schedules
+    # one module runs its items on one worker, one after another: no module holds more than 6 schedules
     assert [list(batches.module_indexes(module)) for module in range(batches.MODULES)] == [
-        list(range(module * 10, module * 10 + 10)) for module in range(30)
+        list(range(module * 6, module * 6 + 6)) for module in range(50)
     ]
     found = collected()
     assert Counter(module for module, *_ in found) == {
-        f"test_dist_schedules_{module:02d}.py": 30 for module in range(30)
+        f"test_dist_schedules_{module:02d}.py": 18 for module in range(50)
     }
     assert sorted((index, drain) for _, _, index, drain in found) == every  # none missing, none twice
     assert len({ident for _, ident, _, _ in found}) == 900

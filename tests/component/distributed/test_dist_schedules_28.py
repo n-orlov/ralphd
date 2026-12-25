@@ -1,4 +1,4 @@
-"""F.1's fault schedules of indexes 280 to 289, one item for each drain (`test_dist_schedules.py`)."""
+"""F.1's fault schedules of indexes 168 to 173, one item for each drain (`test_dist_schedules.py`)."""
 
 from __future__ import annotations
 

@@ -5,8 +5,9 @@ From every state a seeded schedule reaches, a copy made by replaying up to it
 transitions, settled, with every invariant holding at every transition and no move made while one
 that comes before it waits (`in_order`). The fixed scenarios, here, cover the order, each way of settling
 and each way of failing to. The states of the prefixes are drained by `drain_a_prefix` in
-`test_dist_drain_prefixes.py` and `test_dist_drain_prefixes_rest.py`, apart from the scenarios: fewer
-modules would put one near half its lane's limit.
+`test_dist_drain_first_prefixes.py`, `test_dist_drain_prefixes.py` and
+`test_dist_drain_prefixes_rest.py`, apart from the scenarios: fewer modules would put one near half its
+lane's limit.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ pytestmark = pytest.mark.component
 # launcher and engine. The stop, holds and a detached engine have their scenarios below.
 DRAINED = SETTINGS.replay or Schedule(SETTINGS.base, 37)
 PREFIXES = range(STEPS_PER_SCHEDULE + 1)  # the initial state and the state after each step
+HERE = PREFIXES[:9]  # the prefixes that test_dist_drain_first_prefixes.py drains
 # a prefix whose states take one test near its time limit on a loaded CI agent -> the tests that share them
 PARTS = {7: 4, 9: 4, 13: 2, 20: 2}
 
