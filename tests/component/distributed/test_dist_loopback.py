@@ -274,8 +274,18 @@ class Loopback:
         return engine
 
     async def command(self, command: str, kind: str) -> dict:
-        reply = await self.ask("command", id=command, run=RUN, kind=kind, arguments={})
-        assert (reply["ok"], reply["state"]) == (True, "answered"), reply
+        """The command's answer. A reply of ``pending``, the controller's request timeout having passed
+        with no answer yet, is asked for again with the same id, as a client does: an id acts once.
+        Any other reply, a refusal included, is judged as it is."""
+
+        async def answered() -> dict:
+            while True:
+                reply = await self.ask("command", id=command, run=RUN, kind=kind, arguments={})
+                if (reply["ok"], reply.get("state")) != (True, "pending"):
+                    return reply
+
+        reply = await asyncio.wait_for(answered(), wait_bound())
+        assert (reply["ok"], reply.get("state")) == (True, "answered"), reply
         return reply
 
     # ---- the end ----------------------------------------------------------------------------------
@@ -363,6 +373,55 @@ async def test_a_restart_during_a_live_run_keeps_the_engine(restarted: str) -> N
             what="the engine to end",
         )
         assert read_lock(one.run_dir) is LockState.FREE
+
+
+async def test_a_command_answered_pending_is_asked_again_with_its_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with loopback() as one:
+        await one.join()
+        await one.linked()
+        await one.ask("submit", run=RUN, payload=HELD, node=NODE)
+        await one.held()
+        ask, asked = one.ask, []
+
+        async def late(verb: str, **arguments: Any) -> dict:
+            reply = await ask(verb, **arguments)
+            asked.append(arguments["id"])
+            # in place of the first reply, the one a client gets when the request timeout passes first
+            return reply if len(asked) > 1 else {"ok": True, "id": arguments["id"], "state": "pending"}
+
+        monkeypatch.setattr(one, "ask", late)
+        assert (await one.command("once", "note"))["result"] == 1
+        assert asked == ["once", "once"]
+        monkeypatch.undo()
+
+        await one.command("release", "release")
+        await one.completed(final=EVENTS)  # the engine takes every waiting command before it exits
+        assert read_counter(one.run_dir) == 1
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"ok": False, "reason": "node_unreachable"},
+        {"ok": False, "id": "once", "state": "pending"},
+        {"ok": True, "id": "once", "state": "unknown"},
+    ],
+    ids=["refused", "refused-pending", "another-state"],
+)
+async def test_a_command_with_any_other_reply_fails_without_a_second_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first: dict
+) -> None:
+    asked = []
+
+    async def ask(self: Loopback, verb: str, **arguments: Any) -> dict:
+        asked.append((verb, arguments["id"]))
+        return first if len(asked) == 1 else {"ok": True, "id": "once", "state": "answered", "result": 1}
+
+    monkeypatch.setattr(Loopback, "ask", ask)
+    async with FrameRelay(FrameProxy(seed=98), "", name=NODE) as relay:
+        with pytest.raises(AssertionError):
+            await Loopback(tmp_path, relay).command("once", "note")
+    assert asked == [("command", "once")]
 
 
 async def test_a_worker_cut_off_while_its_engine_emits_delivers_every_event_once() -> None:

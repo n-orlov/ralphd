@@ -10,6 +10,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from tests.component.distributed.test_dist_drain import HERE, PREFIXES, drain_a_prefix, shares
+from tests.component.distributed.test_dist_drain_first_prefixes import TESTS as EARLY
 from tests.component.distributed.test_dist_drain_prefixes import TESTS as FIRST
 from tests.component.distributed.test_dist_drain_prefixes import THERE
 
@@ -20,7 +21,7 @@ TESTS = shares(THERE)[1::2]  # the tests of the later prefixes that are this mod
 
 def test_the_three_drain_modules_hold_every_prefix_once() -> None:
     assert [*HERE, *THERE] == list(PREFIXES)
-    assert sorted(case.id for case in [*FIRST, *TESTS]) == sorted(case.id for case in shares(THERE))
+    assert sorted(case.id for case in [*EARLY, *FIRST, *TESTS]) == sorted(case.id for case in shares(PREFIXES))
 
 
 @pytest.mark.parametrize("prefix, part, parts", TESTS)

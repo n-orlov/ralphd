@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zlib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -346,7 +347,37 @@ def _layer_marker_uses(source: str, markers: Iterable[str] = LAYER_MARKERS,
     return {marker: lines[0] for marker, lines in found.items()}
 
 
-def layout_problems(root: Path) -> list[str]:
+def layout_part(rel_path: str, count: int) -> int:
+    """Which of `count` parts of the layout scan holds a file: a function of its path alone, the
+    same in every process, so a file added later falls into one part without being listed."""
+    return zlib.crc32(rel_path.encode("utf-8", "surrogateescape")) % count
+
+
+def _files_of_part(files: list[str], part: tuple[int, int] | None) -> list[str]:
+    if part is None:
+        return files
+    index, count = part
+    return [rel for rel in files if layout_part(rel, count) == index]
+
+
+def _marker_rule_files(root: Path) -> list[str]:
+    """The files the layer-marker rule reads: every Python file of a layer under tests/."""
+    rels = (path.relative_to(root).as_posix() for path in sorted(Path(root, "tests").rglob("*.py")))
+    return [rel for rel in rels
+            if layer_of(rel) is not None and "/." not in rel and "__pycache__" not in rel]
+
+
+def layout_scan(root: Path, part: tuple[int, int] | None = None) -> dict[str, list[str]]:
+    """The files `layout_problems(root, part)` puts each rule to: the test modules whose place is
+    judged (`modules`), the files read for layer markers (`markers`) and the files read for a
+    retired tier (`retired_tiers`). `part` is (index, count), see `layout_problems`."""
+    root = Path(root)
+    return {"modules": _files_of_part(list_test_modules(root), part),
+            "markers": _files_of_part(_marker_rule_files(root), part),
+            "retired_tiers": _files_of_part(_retired_tier_files(root), part)}
+
+
+def layout_problems(root: Path, part: tuple[int, int] | None = None) -> list[str]:
     """Every way the tree at `root` breaks the layout rule: a test module found by the scan
     of the checkout outside tests/unit/, tests/component/<area>/ and tests/e2e/, a component
     module outside the nine areas, a layer marker that contradicts the directory, and a selection or
@@ -360,11 +391,15 @@ def layout_problems(root: Path) -> list[str]:
     their directory's (`collected_layer_contradictions`): it does not read spellings at all, so
     a marker applied at collection through an alias, a bound method, a computed name or another
     module is named even when the source analysis saw nothing. A collection that fails is a
-    problem too, since its items cannot be judged (the guard fails closed)."""
+    problem too, since its items cannot be judged (the guard fails closed).
+
+    Without `part` this is the whole scan (ci/check_layout.py). `part`, as (index, count), puts
+    every rule above to the files of that one part alone (`layout_part`): every rule judges one
+    file at a time, so the `count` parts together give the lines of the whole scan."""
     root = Path(root)
     problems: list[str] = []
     findings: dict = {}  # source text -> its `_python_findings`, parsed and walked once
-    for module in list_test_modules(root):
+    for module in _files_of_part(list_test_modules(root), part):
         layer = layer_of(module)
         if layer is None:
             problems.append(
@@ -372,16 +407,14 @@ def layout_problems(root: Path) -> list[str]:
         elif layer == "component" and area_of(module) not in AREAS:
             problems.append(
                 f"{module}: tests/component/ holds only the areas {', '.join(AREAS)}, not {area_of(module)!r}")
-    for path in sorted(Path(root, "tests").rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
+    for rel in _files_of_part(_marker_rule_files(root), part):
         layer = layer_of(rel)
-        if layer is None or "/." in rel or "__pycache__" in rel:
-            continue
         others = [m for m in LAYER_MARKERS if m != layer]
-        uses = _layer_marker_uses(path.read_text(encoding="utf-8", errors="replace"), others, findings)
+        source = (root / rel).read_text(encoding="utf-8", errors="replace")
+        uses = _layer_marker_uses(source, others, findings)
         for used, lineno in sorted(uses.items()):
             problems.append(f"{rel}:{lineno}: applies the {used} marker but lives under the {layer} layer")
-    problems.extend(retired_tier_problems(root, findings))
+    problems.extend(retired_tier_problems(root, findings, part))
     return problems
 
 
@@ -530,11 +563,8 @@ def _may_name_a_retired_tier(text: str) -> bool:
     return "\\" in text or _spells_a_retired_name(text.translate(_QUOTING))
 
 
-def retired_tier_problems(root: Path, findings: Mapping | None = None) -> list[str]:
-    """One line per place in a first-party text file outside docs/prds/ that selects by a retired
-    tier name through `-m` (alone or inside an expression), declares either as a marker, or
-    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`).
-    `findings` holds the `_python_findings` already read, by source text."""
+def _retired_tier_files(root: Path) -> list[str]:
+    """Every first-party file of the checkout at <root>, the retired-tier rule's candidates."""
     root = Path(root)
     listing = _git_listing(root)
     if listing is not None:
@@ -550,8 +580,19 @@ def retired_tier_problems(root: Path, findings: Mapping | None = None) -> list[s
                            if not is_generated_dir(here / d, at_root=here == root)]
             files.extend((here / name).relative_to(root).as_posix() for name in filenames)
         files.sort()
+    return files
+
+
+def retired_tier_problems(root: Path, findings: Mapping | None = None,
+                          part: tuple[int, int] | None = None) -> list[str]:
+    """One line per place in a first-party text file outside docs/prds/ that selects by a retired
+    tier name through `-m` (alone or inside an expression), declares either as a marker, or
+    annotates a `-m` selection as "outside the lanes" while it keeps a lane (`LANE_MARKERS`).
+    `findings` holds the `_python_findings` already read, by source text. `part` restricts the
+    files read to one part of the layout scan (`layout_problems`)."""
+    root = Path(root)
     problems: list[str] = []
-    for rel in files:
+    for rel in _files_of_part(_retired_tier_files(root), part):
         if rel.startswith(RETIRED_TIER_EXEMPT_PREFIXES):
             continue
         path = root / rel

@@ -910,7 +910,7 @@ does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/t
 it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
 can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
 
-The 300 seeded schedules are drained in two sets. The gate, in `tests/component/distributed/test_dist_schedules_00.py` to `_14.py`,
+The 300 seeded schedules are drained in two sets. The gate, in `tests/component/distributed/test_dist_schedules_00.py` to `_49.py`,
 drains each of them from its last state and two drawn earlier ones. The full matrix, the exhaustive drain set,
 drains 20 fixed schedules from every state each visits: schedule 0 and the contradiction schedules of ordinals
 0 to 18.

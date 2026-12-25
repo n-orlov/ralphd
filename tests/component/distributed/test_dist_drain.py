@@ -3,10 +3,11 @@
 From every state a seeded schedule reaches, a copy made by replaying up to it
 (`ralphd.testing.distfake.drain.reach`) is drained free of faults: it must quiesce within 400
 transitions, settled, with every invariant holding at every transition and no move made while one
-that comes before it waits (`in_order`). The fixed scenarios cover the order, each way of settling and
-each way of failing to. The states of the first prefixes are drained here and those of the rest in
-`test_dist_drain_prefixes.py` and `test_dist_drain_prefixes_rest.py`: fewer modules would put one above
-half its lane's limit.
+that comes before it waits (`in_order`). The fixed scenarios, here, cover the order, each way of settling
+and each way of failing to. The states of the prefixes are drained by `drain_a_prefix` in
+`test_dist_drain_first_prefixes.py`, `test_dist_drain_prefixes.py` and
+`test_dist_drain_prefixes_rest.py`, apart from the scenarios: fewer modules would put one near half its
+lane's limit.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ pytestmark = pytest.mark.component
 # launcher and engine. The stop, holds and a detached engine have their scenarios below.
 DRAINED = SETTINGS.replay or Schedule(SETTINGS.base, 37)
 PREFIXES = range(STEPS_PER_SCHEDULE + 1)  # the initial state and the state after each step
-HERE = PREFIXES[:9]  # the prefixes this module drains, the fixed scenarios beside them
+HERE = PREFIXES[:9]  # the prefixes that test_dist_drain_first_prefixes.py drains
 # a prefix whose states take one test near its time limit on a loaded CI agent -> the tests that share them
 PARTS = {7: 4, 9: 4, 13: 2, 20: 2}
 
@@ -247,15 +248,19 @@ async def drain_a_prefix(tmp_path, monkeypatch, prefix: int, part: int, parts: i
         await copies.of(drained)
 
 
-@pytest.mark.parametrize("prefix, part, parts", shares(HERE))
-async def test_the_drain_from_every_state_of_a_prefix(tmp_path, monkeypatch, prefix, part, parts) -> None:
-    await drain_a_prefix(tmp_path, monkeypatch, prefix, part, parts)
-
-
 # ---- the order ----------------------------------------------------------------------------------------
 
 
-async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkeypatch) -> None:
+DISPATCH_PARTS = range(4)  # the tests that share the states below: one near its time limit on a loaded CI agent
+
+
+def dispatch_share(states: range, part: int) -> range:
+    """The states of `part`: every `len(DISPATCH_PARTS)`-th one."""
+    return states[part :: len(DISPATCH_PARTS)]
+
+
+@pytest.mark.parametrize("part", DISPATCH_PARTS)
+async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkeypatch, part: int) -> None:
     """At every state in which a queued job and an engine both wait, the job goes first."""
     steps = [SUBMIT, step("submit", "run-2", "node-b", True), FINISH]
     copies = Copies(tmp_path, monkeypatch, Schedule(0, 0))
@@ -267,7 +272,7 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
         return before, one.transitions
 
     both = 0
-    for state in range(*await copies.of(reached)):
+    for state in dispatch_share(range(*await copies.of(reached)), part):
 
         async def drained(one: Driver, state: int = state) -> bool:
             await reach(one, steps, state)
@@ -281,7 +286,14 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
             return "an engine" in waits
 
         both += await copies.of(drained)
-    assert both
+    assert both  # in each part
+
+
+def test_the_parts_of_the_dispatch_test_are_the_whole() -> None:
+    marks = test_the_controller_dispatches_before_an_engine_steps.pytestmark
+    (mark,) = [one for one in marks if one.name == "parametrize"]
+    states = range(3, 100)
+    assert sorted(state for part in mark.args[1] for state in dispatch_share(states, part)) == list(states)
 
 
 async def test_the_admission_of_a_hello_sends_nothing_before_the_frames_that_wait_are_delivered(driver) -> None:

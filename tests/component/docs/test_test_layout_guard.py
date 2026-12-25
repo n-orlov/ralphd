@@ -57,9 +57,42 @@ VENV_CFG = "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.1
 
 
 # --- the real tree ---------------------------------------------------------
+# The scan of the checkout runs in fixed parts, one item each: a file belongs to a part by its path
+# alone (`tier_layers.layout_part`) and every rule, the retired tiers included, is put to it there.
+# The whole scan in one item took 119 s of its 120 s bound on a loaded agent.
 
-def test_the_repository_tree_obeys_the_layout_rule():
-    assert layout_problems(REPO) == []
+REAL_TREE_PARTS = tuple((index, 8) for index in range(8))
+
+
+@pytest.mark.parametrize("part", REAL_TREE_PARTS,
+                         ids=[f"part{index}of{count}" for index, count in REAL_TREE_PARTS])
+def test_the_repository_tree_obeys_the_layout_rule(part):
+    assert layout_problems(REPO, part) == []
+
+
+def _parts_the_items_run() -> tuple:
+    """The parts as the item above is parametrized with them, not as a name says they are."""
+    [mark] = [m for m in test_the_repository_tree_obeys_the_layout_rule.pytestmark
+              if m.name == "parametrize"]
+    return tuple(mark.args[1])
+
+
+def _assert_the_parts_are_the_whole_scan(root: Path, parts) -> None:
+    """Under each rule, every file of the whole scan is in exactly one of `parts`. Both sides read
+    one git listing of the tree: a running lane writes and removes untracked, unignored coverage
+    data files at the root of the checkout, so two listings of it need not agree."""
+    listing = tier_layers._git_listing(Path(root))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tier_layers, "_git_listing", lambda _root: listing)
+        whole = tier_layers.layout_scan(root)
+        pieces = [tier_layers.layout_scan(root, part) for part in parts]
+    for rule, files in whole.items():
+        assert files, f"the {rule} rule scans nothing"
+        assert sorted(rel for piece in pieces for rel in piece[rule]) == sorted(files), rule
+
+
+def test_the_parts_the_items_run_are_the_whole_scan_of_the_repository():
+    _assert_the_parts_are_the_whole_scan(REPO, _parts_the_items_run())
 
 
 def test_no_flat_module_is_exempt_and_the_flows_directory_is_gone():
@@ -413,8 +446,9 @@ def test_the_lane_markers_select_the_hand_marked_nodes_and_give_them_the_lane_bo
 # No tracked file outside docs/prds/ selects by the `smoke` or `fast` tier through `-m`, or declares
 # either as a marker; `tier_layers.retired_tier_problems` reads every first-party text file and
 # `layout_problems` (run by the lint lane too) includes it. Planted files in a temp git repository
-# show it name each shape; the real tree is held to it, and the lane markers stay applicable. The
-# retired names are assembled from halves, so this module neither selects by them nor declares them.
+# show it name each shape; the real tree is held to it by the parts above, and the lane markers stay
+# applicable. The retired names are assembled from halves, so this module neither selects by them nor
+# declares them.
 
 SMOKE = "smo" + "ke"
 FAST = "fa" + "st"
@@ -431,10 +465,6 @@ def _git_repo(root: Path, files: dict[str, str], *, track: bool = True) -> Path:
     if track:
         subprocess.run([*git, "add", "-A"], cwd=root, check=True)
     return root
-
-
-def test_the_repository_selects_and_declares_no_retired_tier():
-    assert tier_layers.retired_tier_problems(REPO) == []
 
 
 def test_the_retired_names_are_not_registered_and_the_lane_markers_still_are():
@@ -709,3 +739,119 @@ def test_the_layout_guard_names_a_retired_tier_selection_and_a_lane_kept_outside
     problems = layout_problems(root)
     assert len(problems) == 1 and problems[0].startswith("tests/unit/test_x.py:1:"), problems
     assert f"selects by the retired {SMOKE}" in problems[0]
+
+
+# --- the parts of the real tree's scan ---------------------------------------
+
+def _a_file_in_every_part(count: int) -> dict[str, str]:
+    """Clean test modules, which all three rules read, until each of `count` parts holds one."""
+    files: dict[str, str] = {}
+    held: set[int] = set()
+    number = 0
+    while len(held) < count:
+        rel = f"tests/unit/test_clean_{number}.py"
+        files[rel] = "def test_x(): pass\n"
+        held.add(tier_layers.layout_part(rel, count))
+        number += 1
+    return files
+
+
+def test_a_violation_of_each_rule_is_found_by_the_item_whose_part_holds_the_file(tmp_path, monkeypatch):
+    violations = {
+        "tools/test_stray.py": ("def test_x(): pass\n", "a test module outside"),
+        "tests/component/bogus/test_area.py": ("def test_x(): pass\n", "holds only the areas"),
+        "tests/unit/test_marked.py": (
+            "import pytest\n\n@pytest.mark.e2e\ndef test_x(): pass\n", "applies the e2e marker"),
+        "tests/component/engine/conftest.py": (
+            "import pytest\n\npytestmark = pytest.mark.unit\n", "applies the unit marker"),
+        "scripts/run.sh": (f"pytest -q -m {SMOKE}\n", "selects by the retired"),
+        "ci/run.py": (f'ARGS = ("pytest -m "\n        "{FAST}")\n', "selects by the retired"),
+        "ci/Jenkinsfile": (f"def args = ['pytest', '-m',\n    '{FAST}']\n", "selects by the retired"),
+        "pyproject.toml": (f'markers = [\n    "{FAST}",\n]\n', "declares the retired"),
+        "SPEC.md": (f"pytest -m 'not docker and not browser'    # everything {OUTSIDE}\n",
+                    "keeps the nightly lane"),
+    }
+    parts = _parts_the_items_run()
+    root = _git_repo(tmp_path, {**_a_file_in_every_part(len(parts)),
+                                **{rel: source for rel, (source, _) in violations.items()}})
+    whole = layout_problems(root)
+    assert sorted(line.split(":")[0] for line in whole) == sorted(violations), whole
+    for rel, (_, text) in violations.items():
+        assert [text in line for line in whole if line.startswith(f"{rel}:")] == [True], (rel, whole)
+
+    monkeypatch.setitem(globals(), "REPO", root)  # the items now scan the planted tree
+    holding = set()
+    for index, count in parts:
+        expected = [line for line in whole
+                    if tier_layers.layout_part(line.split(":")[0], count) == index]
+        assert layout_problems(root, (index, count)) == expected
+        if expected:
+            holding.add(index)
+            with pytest.raises(AssertionError):
+                test_the_repository_tree_obeys_the_layout_rule((index, count))
+        else:
+            test_the_repository_tree_obeys_the_layout_rule((index, count))
+    assert len(holding) > 1  # the violations are spread over several items
+
+
+def test_the_parts_read_the_files_of_the_whole_scan_and_each_retired_tier_file_once(tmp_path, monkeypatch):
+    """What the scan opens, not what `layout_scan` lists: a layer's Python file once for its
+    markers and once for its retired tiers, any other file once."""
+    parts = _parts_the_items_run()
+    root = _git_repo(tmp_path, {**_a_file_in_every_part(len(parts)), "tests/helper.py": "X = 1\n",
+                                "tests/unit/helper.py": "X = 1\n", "docs/notes.md": "text\n"})
+    reads: list[str] = []
+    real = Path.read_text
+
+    def recording(path, *args, **kwargs):
+        if path.is_relative_to(root):
+            reads.append(path.relative_to(root).as_posix())
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", recording)
+    assert layout_problems(root) == []
+    whole, reads[:] = sorted(reads), []
+    for part in parts:
+        assert layout_problems(root, part) == []
+    assert sorted(reads) == whole
+    scan = tier_layers.layout_scan(root)
+    assert whole == sorted(scan["markers"] + scan["retired_tiers"])
+    assert len(set(scan["retired_tiers"])) == len(scan["retired_tiers"])
+
+
+def test_the_proof_of_the_parts_holds_while_files_appear_in_the_checkout(tmp_path, monkeypatch):
+    """A new untracked file before every listing of the tree, as a lane's coverage writer makes."""
+    parts = _parts_the_items_run()
+    root = _git_repo(tmp_path, _a_file_in_every_part(len(parts)))
+    real = tier_layers._git_listing
+    written: list[Path] = []
+
+    def listing_after_a_write(at):
+        written.append(at / f".coverage.lane.{len(written)}")
+        written[-1].write_bytes(b"\0")
+        return real(at)
+
+    monkeypatch.setattr(tier_layers, "_git_listing", listing_after_a_write)
+    _assert_the_parts_are_the_whole_scan(root, parts)
+    assert written
+
+
+@pytest.mark.parametrize("victim", [
+    "tests/unit/test_clean_0.py",    # every rule reads it
+    "tests/unit/helper.py",          # the marker and retired-tier rules
+    "docs/notes.md",                 # the retired-tier rule alone
+])
+def test_the_proof_of_the_parts_fails_when_one_part_is_dropped_or_one_file_taken_out(
+        tmp_path, monkeypatch, victim):
+    parts = _parts_the_items_run()
+    root = _git_repo(tmp_path, {**_a_file_in_every_part(len(parts)),
+                                "tests/unit/helper.py": "X = 1\n", "docs/notes.md": "text\n"})
+    _assert_the_parts_are_the_whole_scan(root, parts)
+    for dropped in parts:
+        with pytest.raises(AssertionError):
+            _assert_the_parts_are_the_whole_scan(root, [part for part in parts if part != dropped])
+    real = tier_layers._files_of_part
+    monkeypatch.setattr(tier_layers, "_files_of_part", lambda files, part: [
+        rel for rel in real(files, part) if part is None or rel != victim])
+    with pytest.raises(AssertionError):
+        _assert_the_parts_are_the_whole_scan(root, parts)

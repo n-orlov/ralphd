@@ -653,6 +653,15 @@ def big_spec(extra=None):
             SMALL: [(f"test_s{i}", 20.0) for i in range(5)], **(extra or {})}
 
 
+def recut_at_half(plan, modules):
+    """`plan` cut again (`resolve_plan`) at half the recorded time of the largest of `modules` in its
+    component selection, which makes that module one above the target: (module, target, plan)."""
+    seconds = plan["selections"]["component"]["module_seconds"]
+    module = max((m for m in modules if m in seconds), key=seconds.get)
+    target = round(seconds[module] / 2, 1)
+    return module, target, sp.resolve_plan(plan, {sp.TARGET_ENV: str(target)})
+
+
 def split_nodes(plan, module=BIG, selection="component"):
     return [(shard["id"], n) for shard in plan["selections"][selection]["shards"]
             for n in shard.get("nodes", []) if sp.module_of(n) == module]
@@ -952,36 +961,35 @@ def test_resource_classes_are_those_of_the_0_42_plan_for_whole_and_split_modules
     before = json.loads(CLASSES_0_42.read_text(encoding="utf-8"))["selections"]
     plan = checked_in_plan()
     assert set(before) == set(plan["selections"])
-    whole_checked = split_checked = 0
-    for name, selection in plan["selections"].items():
-        for shard in selection["shards"]:
-            for module in shard["modules"]:
-                if module in before[name]:
-                    assert shard["class"] == before[name][module], (name, shard["id"], module)
-                    whole_checked += 1
-            for node in sp.shard_nodes(shard):
-                module = sp.module_of(node)
-                if module in before[name]:
-                    assert shard["class"] == before[name][module], (name, shard["id"], node)
-                    split_checked += 1
-    # the baseline covers the plan, not a corner of it: most modules, and the split module's nodes
+
+    def checked(made):
+        whole, split = 0, set()
+        for name, selection in made["selections"].items():
+            for shard in selection["shards"]:
+                for module in shard["modules"]:
+                    if module in before[name]:
+                        assert shard["class"] == before[name][module], (name, shard["id"], module)
+                        whole += 1
+                for node in sp.shard_nodes(shard):
+                    module = sp.module_of(node)
+                    if module in before[name]:
+                        assert shard["class"] == before[name][module], (name, shard["id"], node)
+                        split.add(module)
+        return whole, split
+
+    whole_checked, _ = checked(plan)
+    # the plan as it stands, and cut again so that a module the baseline knows is split by node
+    big, _, recut = recut_at_half(plan, before["component"])
+    _, split_checked = checked(recut)
+    # the baseline covers the plan, not a corner of it: most modules, and a split module's nodes
     assert whole_checked >= 0.9 * sum(len(v) for v in before.values())
-    codex = "tests/component/engine/test_codex_runner.py"
-    assert codex in before["component"] and split_checked > 0
+    assert big in split_checked
 
 
 def test_the_checked_in_plan_splits_the_oversized_module_and_no_shard_is_above_the_target():
     assert sp.DEFAULT_TARGET_SECONDS == 240.0
     plan = checked_in_plan()
     assert plan["generated_with"]["target_seconds"] == 240.0
-    codex = "tests/component/engine/test_codex_runner.py"
-    component = plan["selections"]["component"]
-    assert component["module_seconds"][codex] > 240
-    homes = {s["id"] for s in component["shards"] if any(sp.module_of(n) == codex
-                                                          for n in s.get("nodes", []))}
-    assert len(homes) >= 2
-    assert all(codex not in sp.shard_nodes(s) and codex not in s["modules"]
-               for s in component["shards"])
     for name, selection in plan["selections"].items():
         for shard in selection["shards"]:
             assert shard["recorded_seconds"] <= sp.DEFAULT_TARGET_SECONDS, (name, shard["id"])
@@ -989,3 +997,14 @@ def test_the_checked_in_plan_splits_the_oversized_module_and_no_shard_is_above_t
             if seconds > sp.DEFAULT_TARGET_SECONDS:
                 assert any(module in {sp.module_of(n) for n in s.get("nodes", [])}
                            for s in selection["shards"]), module
+    # The files that were far above the target (test_codex_runner.py among them) are cut into sibling
+    # modules, so the oversized module is shown on the same plan cut again at half its largest one.
+    big, target, recut = recut_at_half(plan, plan["selections"]["component"]["module_seconds"])
+    component = recut["selections"]["component"]
+    assert component["module_seconds"][big] > target
+    homes = [s for s in component["shards"] if any(sp.module_of(n) == big
+                                                   for n in s.get("nodes", []))]
+    assert len(homes) >= 2
+    assert all(big not in sp.shard_nodes(s) and big not in s["modules"]
+               for s in component["shards"])
+    assert all(s["recorded_seconds"] <= target for s in homes), homes

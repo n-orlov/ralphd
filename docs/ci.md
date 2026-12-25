@@ -606,7 +606,7 @@ or `-m`, a skip or an early return in a test) reads as the worker not running, s
 The same guard reads the tier's dispatch: `tier` is read once from `$1` and dispatched on once, nothing
 before the `case` can exit, return, exec or re-point it, and no arm above `arm64-worker)` has a pattern that
 also matches `arm64-worker` (bash runs the first arm that matches, so an empty `arm64-*)` above it would run
-instead). Text can still miss a shadow, so `tests/component/docs/test_jenkinsfile_gate_guard.py` also runs
+instead). Text can still miss a shadow, so `tests/component/docs/test_jenkinsfile_gate_guard_union_arm64.py` also runs
 `ci/jenkins-tier.sh arm64-worker` in a scratch tree with stubs that log each call in place of the bound, the
 venv's python and `docker`. The tier passes only if it runs the worker module through one bounded pytest
 call and then `ci/junit_require.py` on that run's JUnit file, and fails when pytest ran no test, skipped
@@ -1736,7 +1736,8 @@ map entry, command and timeout, each tier's commands and inner bounds
 `EXTENDED`, the reports, the badges, the images job's workspace cleanup, the 14-day and 10-build discarders and `keepAll: false`, `notifyTelegram` last in
 cleanup, the README badge block, and that the images are built in Prepare through `ImageSet`
 by content hash. `tests/component/docs/test_jenkinsfile_gate_guard.py` holds the gate's shape, each
-check against a planted bad file: a shard stage written by hand and not generated from the plan, a
+check against a planted bad file (the planted cases of the union of selections are in its sibling
+`test_jenkinsfile_gate_guard_union_arm64.py`): a shard stage written by hand and not generated from the plan, a
 shard stage without its bound or over 30 minutes, a literal agent label in a `node()`, the global
 lock (and a lock outside the L2 stages), a node block not run through `twoTries` or a retry other
 than its one `retry(count: 2)` (one only on a lost agent, a third try, one around the whole gate), a

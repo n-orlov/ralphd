@@ -951,7 +951,7 @@ def _assert_interleaved_ignored_suffix_stays_bounded_and_matches_full_render(
     # reads it alone, so `collapse_index.json` stays absent as before);
     # the cold no-index scan on this shape is a correctness-only control
     # with no byte cap
-    # (`test_log_merge_bounded_reads.py::test_cold_no_index_legacy_shapes_
+    # (`test_log_merge_bounded_reads_prelude.py::test_cold_no_index_legacy_shapes_
     # render_the_exact_full_tail_on_both_hub_surfaces`).
     from ralphd import render_index
     for run_root in (small_root, large_root):
