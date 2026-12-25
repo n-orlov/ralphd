@@ -60,8 +60,10 @@ times the cap. `test_invalid_collapse_index_does_not_scan_the_transcript`
 holds the same rule for two sibling shapes of an invalid legacy index: a
 truncated (malformed) file and one written by a newer engine build.
 
-The main test's `index_kind="rebuilt"` cases run here; its `index_kind="live"` cases run in
-test_live_logs_prefix_read_bound_live_index.py, so that no one module holds all of them.
+The main test is shared by two modules, so that no one module holds all of its cases. For every
+prefix this one runs both index kinds, each on both surfaces, each with and without the stale
+collapse index (`_COMBINATIONS_HERE`: every pair of those values occurs); the remaining
+combinations run in test_live_logs_prefix_read_bound_other_combinations.py.
 """
 
 from __future__ import annotations
@@ -78,7 +80,7 @@ from tests.component.engine.test_d1_real_pirunner_active_iteration_reads_within_
 from tests.component.cli.test_log_render_bounded_tail import _count_transcript_bytes  # noqa: F401 (re-exported via _measured_call)
 from tests.component.hub.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
 from tests.covers import covers
-from tests.param_cases import cases_of
+from tests.param_cases import cases_where
 
 # PRD Q's own canonical fixture, then both of its named silent-prelude
 # depths -- byte-for-byte the same three combinations
@@ -250,9 +252,20 @@ def test_live_logs_prefix_stays_within_the_bound_and_renders_exactly(
                               prefix_name, index_kind, surface, collapse)
 
 
-test_live_logs_prefix_stays_within_the_bound_and_renders_exactly = cases_of(
+# The (index_kind, surface, collapse) combinations this module runs, for every prefix of every
+# fixture. Any two of the three parameters take all four pairs of their values, so neither module is
+# without an index kind on a surface, or without one beside a stale collapse index.
+_COMBINATIONS_HERE = (
+    ("live", "live", "absent"),
+    ("live", "disk", "stale"),
+    ("rebuilt", "live", "stale"),
+    ("rebuilt", "disk", "absent"),
+)
+
+test_live_logs_prefix_stays_within_the_bound_and_renders_exactly = cases_where(
     test_live_logs_prefix_stays_within_the_bound_and_renders_exactly,
-    index_kind="rebuilt")
+    ("index_kind", "surface", "collapse"),
+    lambda *combination: combination in _COMBINATIONS_HERE)
 
 
 @pytest.mark.parametrize("collapse", _INVALID_COLLAPSE_SIBLINGS)

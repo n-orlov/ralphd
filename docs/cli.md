@@ -5468,7 +5468,8 @@ JSON endpoints served under `/api/`:
   EOF), and just as well at an arbitrary PREFIX of either named fixture --
   not only wherever a real subprocess happens to publish at
   (`tests/component/hub/test_live_logs_prefix_read_bound.py` and, for the
-  live writer's own index, `test_live_logs_prefix_read_bound_live_index.py`: PRD Q's canonical
+  remaining combinations of the cases named here,
+  `test_live_logs_prefix_read_bound_other_combinations.py`: PRD Q's canonical
   fixture and both silent-prelude depths, each truncated one line short
   of its own full transcript and to 35%, 60%, 83% and 97% of its own raw
   line count, on both surfaces, first and a repeated request, once

@@ -427,7 +427,7 @@ def _write_engine_indexes(run_root: pathlib.Path, n: int = 1) -> None:
     carry the index a real engine-recorded iteration has. The cold,
     no-index read is a correctness scan with no byte cap (C.3), covered
     separately by `test_cold_no_index_legacy_shapes_render_the_exact_full_tail_on_both_hub_surfaces`
-    on these same transcript shapes. The transcript bytes are asserted
+    (test_log_merge_bounded_reads_prelude.py) on these same transcript shapes. The transcript bytes are asserted
     untouched, so the fixture's own sizes and contents are unchanged."""
     itdir = run_root / "iterations" / f"{n:04d}"
     before = (itdir / OUTPUT_FILENAME).read_bytes()
