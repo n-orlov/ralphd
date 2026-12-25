@@ -245,6 +245,18 @@ def test_an_image_that_cannot_be_pulled_ends_the_start(ctl):
     _nothing_was_made(ctl)
 
 
+def test_an_image_whose_labels_cannot_be_read_ends_the_start(ctl, monkeypatch):
+    """Such an answer does not say that the image lacks the label, so it is no older image."""
+    answer = ctl.fake._answer
+    monkeypatch.setattr(ctl.fake, "_answer", lambda argv: (
+        ("not labels\n", 0, "") if "{{json .Config.Labels}}" in argv else answer(argv)))
+
+    res = _start(ctl, "--allow-docker", code=1)
+
+    assert f"docker image inspect {CAPABLE} failed: its answer is not" in res.stderr
+    _nothing_was_made(ctl)
+
+
 # ------------------------------------------------------------- a kept container of the run
 
 def _rm_leaving_a_kept_container(ctl) -> str:

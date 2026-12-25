@@ -324,7 +324,7 @@ class FakeDocker:
             return self._rm(argv[1:])
         if cmd == "image" and argv[1:2] == ["inspect"]:
             if not self.has_image(argv[-1]):
-                return "", 1, ""
+                return "", 1, f"Error response from daemon: No such image: {argv[-1]}\n"
             if "--format" in argv and argv[argv.index("--format") + 1] == "{{.Id}}":
                 return self.image_id(argv[-1]) + "\n", 0, ""
             if "--format" in argv and argv[argv.index("--format") + 1] == "{{json .Config.Labels}}":

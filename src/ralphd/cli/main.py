@@ -1959,7 +1959,15 @@ def image_exists(ref: str) -> bool:
     return sh([DOCKER, "image", "inspect", ref]).returncode == 0
 
 
-def inspect_image(ref: str) -> tuple[bool, str | None]:
+#: What `docker image inspect` says, in full, of an image the daemon has not.
+#: The reference is not compared: docker names it in its own spelling.
+_MISSING_IMAGE_ANSWER = re.compile(
+    r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
+    re.IGNORECASE)
+
+
+def inspect_image(ref: str, undecided: list[str] | None = None
+                  ) -> tuple[bool, str | None]:
     """`(present, image id)` for a reference on the local daemon (task 036).
 
     Two questions in one call because they must be answered about the same
@@ -1968,9 +1976,16 @@ def inspect_image(ref: str) -> tuple[bool, str | None]:
     like `ralphd:dev` moves under a run). `(False, None)` for an absent
     reference; `(True, None)` when the daemon has it but would not say which id
     (never inferred as absence -- unknown is not gone).
+
+    An inspection that fails without docker saying that it has no such image
+    also answers `(False, None)`, and is described in `undecided` when given.
     """
     res = sh([DOCKER, "image", "inspect", "--format", "{{.Id}}", ref])
     if res.returncode != 0:
+        said = res.stderr.strip()
+        if undecided is not None and not _MISSING_IMAGE_ANSWER.fullmatch(said):
+            undecided.append(f"docker image inspect {ref} failed: "
+                             f"{said or f'exit {res.returncode}'}")
         return False, None
     return True, res.stdout.strip() or None
 
@@ -1982,9 +1997,9 @@ DOCKER_PROXY_LABEL = "ralphd.docker-proxy"
 
 def _image_runs_proxy(ref: str, resuming: bool = False) -> bool:
     """Whether the image carries `ralphd.docker-proxy=1`. One that is not on
-    this daemon is pulled first. A pull or an inspection that fails ends the
-    command: `start` with exit 1, a `resume`, whose step 1 this is (H.2), with
-    exit 2 and nothing changed."""
+    this daemon is pulled first. A pull or an inspection that fails, or one
+    whose answer is not a set of labels, ends the command: `start` with exit 1,
+    a `resume`, whose step 1 this is (H.2), with exit 2 and nothing changed."""
     code, unchanged = (2, " -- nothing was changed") if resuming else (1, "")
     argv = [DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", ref]
     res = sh(argv)
@@ -1998,9 +2013,13 @@ def _image_runs_proxy(ref: str, resuming: bool = False) -> bool:
             die(code, f"docker image inspect {ref} failed: {res.stderr.strip()}{unchanged}")
     try:
         labels = json.loads(res.stdout)
+        readable = labels is None or isinstance(labels, dict)
     except ValueError:
-        return False
-    return isinstance(labels, dict) and labels.get(DOCKER_PROXY_LABEL) == "1"
+        readable = False
+    if not readable:
+        die(code, f"docker image inspect {ref} failed: its answer is not the image's "
+                  f"labels: {res.stdout.strip()[:200]!r}{unchanged}")
+    return (labels or {}).get(DOCKER_PROXY_LABEL) == "1"
 
 
 def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str,
@@ -4339,16 +4358,21 @@ def _resume_image_to_check(found: dict | None, job: dict) -> str | None:
         return DEFAULT_IMAGE
     supply = image.find_inputs(None)
     if not supply.buildable:
-        return None  # `_resume_job_image` says that it cannot be built
+        die(2, f"{IMAGE_NO_SOURCE_TO_DERIVE.format(base=base)} -- nothing was changed")
     try:
         with _image_inputs_tree(supply) as src:
             tag = image.derive(src, base).tag
     except (image.ImageInputError, OSError) as e:
         die(2, f"cannot derive a job image from base {base}: {e} -- nothing was changed")
-    return tag if image_exists(tag) else None
+    undecided: list[str] = []
+    present, _ = inspect_image(tag, undecided)
+    if undecided:
+        die(2, f"{undecided[0]} -- nothing was changed")
+    return tag if present else None
 
 
-def _resume_image(pinned: str | None, prev_meta: dict) -> dict | None:
+def _resume_image(pinned: str | None, prev_meta: dict,
+                  undecided: list[str] | None = None) -> dict | None:
     """The image a `resume` finds on this daemon -- requirement H4's core
     promise (task 036). Asks only; nothing is built.
 
@@ -4373,6 +4397,9 @@ def _resume_image(pinned: str | None, prev_meta: dict) -> dict | None:
     same host.json fields `cmd_start` does); provenance recorded at `start`
     (hash/base/dockerfile) is carried forward on path 2, because it is
     literally the same image. Every degradation is announced on stderr.
+
+    An image whose inspection fails is taken as gone. When that decided the
+    answer, `undecided`, when given, holds what docker said.
     """
     if pinned:
         return {"image": pinned, "imageSource": IMAGE_SOURCE_PINNED,
@@ -4389,13 +4416,15 @@ def _resume_image(pinned: str | None, prev_meta: dict) -> dict | None:
         print(f"ralphctl: warning: {notice}", file=sys.stderr)
 
     if ref:
-        present, current_id = inspect_image(ref)
+        present, current_id = inspect_image(ref, undecided)
         if present and (not rec_id or not current_id or current_id == rec_id):
             # the recorded reference still names the recorded image (or nobody
             # can say otherwise) -- the whole promise, for one docker call.
             return recorded(ref)
         short = format_image_id(rec_id)
-        if rec_id and inspect_image(rec_id)[0]:
+        if rec_id and inspect_image(rec_id, undecided)[0]:
+            if undecided:
+                undecided.clear()
             warn(IMAGE_RECORDED_MOVED_NOTICE.format(ref=ref, short=short))
             return recorded(rec_id)
         if present:
@@ -5124,13 +5153,14 @@ def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
     # removed.
     job_path = cdir / "job.yaml"
     job = _read_job_yaml(job_path)
+    undecided: list[str] = []
     found_image = _resume_image(args.image,
-                                record["image"] if record else {})
+                                record["image"] if record else {}, undecided)
     if found_image is None:
         refusal = _image_refusal(run_id, record, job)
         if refusal:
             args.resume_options = "--image REF"
-            die(2, refusal)
+            die(2, "\n".join([refusal, *undecided]))
     # H.3: the chosen workspaces are checked as `start` checks its own, here,
     # before anything is changed.
     ws: str | None = None
@@ -5168,6 +5198,8 @@ def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
     proxied = False
     if allow_docker:
         _validated_docker_sock(docker_src, cdir)
+        if undecided:  # whether the recorded image is gone is not known
+            die(2, f"{undecided[0]} -- nothing was changed")
         ref = _resume_image_to_check(found_image, job)
         proxied = ref is None or _check_proxy_image(
             run_id, ref, prefix, docker_reap, resuming=args)

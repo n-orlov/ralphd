@@ -240,16 +240,32 @@ def test_the_image_refusal_of_automatic_resume_says_what_to_add(run, monkeypatch
 # -- an image that step 1 cannot obtain or inspect -------------------------------------
 
 
-def _labels_unreadable(ctl, monkeypatch) -> None:
-    """The image's labels cannot be read: before a pull, and after one that succeeds."""
+def _inspecting(ctl, monkeypatch, asked, reply: tuple[str, int, str]) -> None:
+    """Docker answers `reply` to each image inspection whose argv `asked` takes."""
     answer = ctl.fake._answer
 
-    def no_labels(argv):
-        if argv[:2] == ["image", "inspect"] and "{{json .Config.Labels}}" in argv:
-            return "", 1, "could not inspect image labels"
+    def answered(argv):
+        if argv[:2] == ["image", "inspect"] and asked(argv):
+            return reply
         return answer(argv)
 
-    monkeypatch.setattr(ctl.fake, "_answer", no_labels)
+    monkeypatch.setattr(ctl.fake, "_answer", answered)
+
+
+def _labels_answer(*reply):
+    """The fault that every question for an image's labels, also after a pull, gets `reply`."""
+    return lambda ctl, monkeypatch: _inspecting(
+        ctl, monkeypatch, lambda argv: "{{json .Config.Labels}}" in argv, reply)
+
+
+_labels_unreadable = _labels_answer("", 1, "could not inspect image labels")
+_labels_not_json = _labels_answer("not labels\n", 0, "")
+
+
+def _labels_not_json_as_caller(ctl, monkeypatch) -> None:
+    """Under this `docker_reap` an image that lacks the label would be run, with a warning."""
+    cli.write_docker_reap(ctl.config_dir(RUN), "caller", "start")
+    _labels_not_json(ctl, monkeypatch)
 
 
 def _unpullable(ctl, monkeypatch) -> None:
@@ -257,11 +273,16 @@ def _unpullable(ctl, monkeypatch) -> None:
     ctl.fake.pull_error = "manifest unknown"
 
 
-def _underivable(ctl, monkeypatch) -> None:
-    """The record's image is gone and the tag of the `base_image` rebuild cannot be worked out."""
+def _rebuildable(ctl) -> None:
+    """The record's image is gone, and job.yaml holds a `base_image` recipe to rebuild it from."""
     with (ctl.config_dir(RUN) / "job.yaml").open("a") as job:
         job.write('base_image: "base:1"\n')
     ctl.fake.images = set()
+
+
+def _underivable(ctl, monkeypatch) -> None:
+    """The tag of the `base_image` rebuild cannot be worked out."""
+    _rebuildable(ctl)
 
     def unreadable(*args, **kwargs):
         raise PermissionError("image inputs are unreadable")
@@ -269,11 +290,54 @@ def _underivable(ctl, monkeypatch) -> None:
     monkeypatch.setattr(cli.image, "derive", unreadable)
 
 
+def _no_source_to_derive(ctl, monkeypatch) -> None:
+    """This install has nothing to rebuild the `base_image` derivative from."""
+    _rebuildable(ctl)
+    supply = cli.image.InputsSupply(kind=cli.image.INPUTS_NONE)
+    monkeypatch.setattr(cli.image, "find_inputs", lambda root: supply)
+
+
+def _derivative_unknown(ctl, monkeypatch) -> None:
+    """Docker does not say whether the `base_image` derivative is built."""
+    _rebuildable(ctl)
+    _inspecting(ctl, monkeypatch, lambda argv: argv[-1].startswith("ralphd-derived:"),
+                ("", 1, "daemon is overloaded"))
+
+
+def _recorded_unknown(ctl, monkeypatch) -> None:
+    """Docker does not say whether the record's image is here; were it gone, it could be rebuilt."""
+    _rebuildable(ctl)
+    _inspecting(ctl, monkeypatch, lambda argv: argv[-1] == IMAGE, ("", 1, "daemon is overloaded"))
+
+
+def _recorded_unknown_without_a_recipe(ctl, monkeypatch) -> None:
+    _inspecting(ctl, monkeypatch, lambda argv: True, ("", 1, "daemon is overloaded"))
+
+
+def _recorded_id_unknown(ctl, monkeypatch) -> None:
+    """The record's reference has moved, and docker does not say whether its id is still here."""
+    ctl.fake.image_ids[IMAGE] = "sha256:" + "9" * 64
+    _inspecting(ctl, monkeypatch, lambda argv: argv[-1].startswith("sha256:"),
+                ("", 1, "daemon is overloaded"))
+
+
+NOT_LABELS = f"docker image inspect {IMAGE} failed: its answer is not the image's labels"
 UNAVAILABLE = {
     "pull": (_unpullable, f"docker pull {IMAGE} failed: manifest unknown"),
     "inspect": (_labels_unreadable,
                 f"docker image inspect {IMAGE} failed: could not inspect image labels"),
     "derive": (_underivable, "cannot derive a job image from base base:1: image inputs are "),
+    "labels not JSON": (_labels_not_json, f"{NOT_LABELS}: 'not labels'"),
+    "labels not JSON, docker_reap caller": (_labels_not_json_as_caller, NOT_LABELS),
+    "labels cut short": (_labels_answer('{"ralphd.docker-proxy":', 0, ""), NOT_LABELS),
+    "labels a list": (_labels_answer('["ralphd.docker-proxy=1"]\n', 0, ""), NOT_LABELS),
+    "no answer": (_labels_answer("", 0, ""), NOT_LABELS),
+    "nothing to derive from": (_no_source_to_derive, "no ralphd source to layer on"),
+    "derivative": (_derivative_unknown, "failed: daemon is overloaded"),
+    "recorded": (_recorded_unknown, f"docker image inspect {IMAGE} failed: daemon is overloaded"),
+    "recorded, no recipe": (_recorded_unknown_without_a_recipe,
+                            f"docker image inspect {IMAGE} failed: daemon is overloaded"),
+    "recorded id": (_recorded_id_unknown, "failed: daemon is overloaded"),
 }
 
 
@@ -285,6 +349,28 @@ def test_an_image_that_cannot_be_checked_is_a_step_1_refusal(run, monkeypatch, c
     code, said = _refusal(run, monkeypatch, command, [fault])
 
     assert code == 2 and diagnostic in said and "nothing was changed" in said, said
+
+
+def test_an_image_whose_labels_are_null_has_none(run, monkeypatch):
+    """Docker's answer for an image without labels is no failed inspection."""
+    _labels_answer("null\n", 0, "")(run, monkeypatch)
+
+    code, said = _refusal(run, monkeypatch, "resume", [])
+
+    assert code == 2 and "lacks the label ralphd.docker-proxy=1" in said, said
+
+
+def test_a_moved_image_whose_recorded_id_is_here_needs_no_answer_for_its_reference(
+        run, monkeypatch):
+    recorded = json.loads((run.config_dir(RUN) / "launch.json").read_text())["image"]["imageId"]
+    run.fake.images.add(recorded)
+    run.fake.image_labels[recorded] = LABEL
+    _inspecting(run, monkeypatch, lambda argv: argv[-1] == IMAGE, ("", 1, "daemon is overloaded"))
+
+    res = _resume(run)
+
+    assert res.returncode == 0, res.stderr
+    assert recorded in run.of("run")[-1]
 
 
 @pytest.mark.parametrize("launch_record", [True, False], ids=["--image", "--default-image"])
