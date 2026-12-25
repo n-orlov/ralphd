@@ -22,6 +22,7 @@ from ralphd.testing.l2.docker import Result, label_args
 # An image ref's role: what follows the registry path or the local prefix, without the tag.
 LOCAL_PREFIX = "ralphd-l2-"
 ARGUMENT_LIMIT = 128 * 1024     # bytes, the NUL at its end included: Linux's bound for one argument
+EXEC_BUDGET = 2 * 1024 * 1024   # bytes: what an 8 MiB stack leaves all arguments together
 READ_AHEAD = 4096               # how far past a request's body the daemon may have read already
 API_MOUNT = "--api-mount"       # one entry of a request's Mounts, as a fake `create` lists it
 
@@ -90,13 +91,17 @@ class DistStackDaemon:
         super().__init__(*args, **kwargs)
         self.image_volumes: dict[str, list[str]] = {}       # image role -> the VOLUMEs it declares
         self.timeouts: list[tuple[list[str], float]] = []   # every command's subprocess bound
+        # what this host's exec takes of one command's arguments, their NULs and pointers included;
+        # a small stack limit or a large environment lowers it
+        self.exec_budget = EXEC_BUDGET
 
     def runner(self, argv: list[str], stdin: str | None, timeout: float) -> Result:
         args = argv[3:] if argv[1:2] == ["--host"] else argv[1:]
         self.timeouts.append((args, timeout))
         if any("\0" in x for x in argv):
             raise ValueError("embedded null byte")
-        if any(len(x.encode()) >= ARGUMENT_LIMIT for x in argv):
+        sizes = [len(x.encode()) + 1 for x in argv]
+        if max(sizes) > ARGUMENT_LIMIT or sum(sizes) + 8 * len(argv) > self.exec_budget:
             raise OSError(errno.E2BIG, "Argument list too long", "docker")
         if args != ["system", "dial-stdio"]:
             return super().runner(argv, stdin, timeout)

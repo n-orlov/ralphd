@@ -8,6 +8,7 @@ what a killed one left. A fake daemon answers and a hand-set clock stands for ti
 from __future__ import annotations
 
 import contextlib
+import errno
 import signal
 import socket
 import sys
@@ -16,7 +17,7 @@ import threading
 import pytest
 
 from ralphd.testing import l2
-from ralphd.testing.distfake.l2daemon import DistStackDaemon
+from ralphd.testing.distfake.l2daemon import EXEC_BUDGET, DistStackDaemon
 from ralphd.testing.l2.docker import Docker, DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
@@ -205,6 +206,9 @@ def test_a_declared_path_no_mount_may_take_ends_the_warm_up_with_nothing_made(ri
 
 # Paths the daemon accepts and no argument list holds.
 NUL_PATHS = ["/a\0b", "/end\0", "/a\0\r\nb ", "/plain"]
+SMALL_STACK_BUDGET = 128 * 1024     # what exec takes of a command under a 512 KiB stack limit
+# Paths whose ``create`` is shorter than the 128 KiB one argument may have.
+UNDER_ONE_ARGUMENT = [f"/{i}/" + "x" * 250 + "\r\n" for i in range(400)]
 
 
 @pytest.mark.parametrize("declared", [
@@ -214,6 +218,7 @@ NUL_PATHS = ["/a\0b", "/end\0", "/a\0\r\nb ", "/plain"]
 ])
 def test_declared_paths_no_command_line_carries_reach_the_daemon_as_they_are(rig, declared):
     rig.daemon.image_volumes["dist-worker"] = declared
+    rig.daemon.exec_budget = SMALL_STACK_BUDGET
     seen, started = [], []
 
     def refuse_the_last(host, args):
@@ -268,7 +273,68 @@ def test_a_request_not_answered_with_an_id_leaves_no_container(rig, monkeypatch,
     assert rig.clock.now >= began + 5, "no listing late enough to prove that nothing appears"
 
 
-@pytest.mark.parametrize("declared", [["/data"], NUL_PATHS], ids=["plain", "nul"])
+def _warm_ups_sent_as_requests(rig) -> int:
+    return [args for args, _ in rig.daemon.timeouts].count(["system", "dial-stdio"])
+
+
+@pytest.mark.parametrize(("declared", "budget", "requests"), [
+    pytest.param({"dist-worker": UNDER_ONE_ARGUMENT}, 64 * 1024, 1,
+                 id="one-role-past-what-this-host-takes"),
+    pytest.param({"dist-controller": ["/var/log"], "dist-worker": ["/data", "/a\r\nb"]}, 700, 2,
+                 id="short-paths-and-no-room-left"),
+    pytest.param({}, 700, 2, id="no-paths-and-no-room-left"),
+    pytest.param({"dist-worker": UNDER_ONE_ARGUMENT}, SMALL_STACK_BUDGET, 0,
+                 id="under-what-this-host-takes"),
+])
+def test_a_warm_up_this_host_will_not_execute_is_sent_as_a_request(rig, declared, budget, requests):
+    """Whether the command can be given to a process is the host's answer, not a length of ours."""
+    rig.daemon.image_volumes.update(declared)
+    rig.daemon.exec_budget = budget
+    with rig.up() as stack:
+        assert _warm_ups_sent_as_requests(rig) == requests
+        boxes = rig.daemon.state[""]["containers"]
+        warmed = {boxes[oid]["ref"]: boxes[oid] for _, kind, oid in stack.objects
+                  if kind == "container"}
+        for role in ("dist-controller", "dist-worker"):
+            box = warmed.pop(rig.images.ref(role))
+            assert sorted((m["Destination"], m["Type"]) for m in box["mounts"]) == sorted(
+                (path, "tmpfs") for path in declared.get(role, []))
+            assert box["labels"] == stack.labels(**{ROLE_LABEL: "warm"})
+            assert box["state"] == "exited"
+        assert warmed == {}
+    assert rig.daemon.objects() == []
+
+
+def test_a_create_exec_refused_is_no_create_without_a_reply(rig):
+    """Nothing was asked of the daemon: teardown waits for no object that could still appear."""
+    rig.daemon.exec_budget = 700
+    rig.daemon.fail.append(_start_fails(rig, Result(1, "", "planted")))
+    began = rig.clock.now
+    with pytest.raises(l2.DockerError, match="planted"), rig.up():
+        pytest.fail("never up")
+    assert _warm_ups_sent_as_requests(rig) == 1
+    assert rig.daemon.objects() == []
+    assert rig.clock.now == began
+
+
+@pytest.mark.parametrize("error", [errno.ENOMEM, errno.EACCES])
+def test_an_exec_refused_for_anything_but_size_ends_the_warm_up(rig, error):
+    def refused(host, args):
+        if is_warm(args):
+            raise OSError(error, "planted", "docker")
+
+    rig.daemon.fail.append(refused)
+    with pytest.raises(OSError, match="planted"), rig.up():
+        pytest.fail("never up")
+    assert _warm_ups_sent_as_requests(rig) == 0
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize(("declared", "budget"), [
+    pytest.param(["/data"], EXEC_BUDGET, id="plain"),
+    pytest.param(NUL_PATHS, EXEC_BUDGET, id="nul"),
+    pytest.param(["/data"], 700, id="refused-by-exec"),
+])
 @pytest.mark.parametrize("fault", [
     pytest.param(lambda rig: _reply_lost(rig, 1, DockerTimeout("planted")), id="reply-lost"),
     pytest.param(lambda rig: _start_fails(rig, DockerTimeout("planted")), id="start-times-out"),
@@ -276,7 +342,9 @@ def test_a_request_not_answered_with_an_id_leaves_no_container(rig, monkeypatch,
         "image", "inspect"] and "Config.Volumes" in " ".join(a) and rig.daemon.commands("create")
         else None, id="the-second-image-will-not-be-inspected"),
 ])
-def test_a_warm_up_that_fails_on_an_image_with_volumes_leaves_no_volume(rig, fault, declared):
+def test_a_warm_up_that_fails_on_an_image_with_volumes_leaves_no_volume(
+        rig, fault, declared, budget):
+    rig.daemon.exec_budget = budget
     rig.daemon.image_volumes.update({"dist-controller": declared, "dist-worker": declared})
     rig.daemon.fail.append(fault(rig))
     with pytest.raises(l2.DockerError, match="planted"), rig.up():

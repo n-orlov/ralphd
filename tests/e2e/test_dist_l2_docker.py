@@ -13,8 +13,11 @@ wrote, and a cut is ``docker network disconnect``.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
+import os
+import resource
 import subprocess
 import time
 from collections.abc import Iterator
@@ -339,7 +342,48 @@ SPELLED_OTHERWISE = {"/fx-data/": "/fx-data", "/x/.": "/x", "//y//z/": "/y/z"}  
 # Paths no command line can carry. The daemon makes a container with a mount on a path that holds a
 # NUL; only the runtime refuses it, at the start ("mount field contains null byte").
 WITH_A_NUL = ["/nul\0x", "/nul\0", "/nul\0,\r\n:y", "/a\r\nb", "/sp ", "/c,d"]
-TOO_MANY = [f"/m{i}{'y' * 200}/{'z' * 240}\r\n:w" for i in range(330)]
+# Paths whose ``create`` is shorter than the 128 KiB one argument may have, and longer than what a
+# host with a small stack limit and a large environment can execute (``a_small_exec_limit``).
+TOO_MANY = [f"/m{i}{'y' * 200}/{'z' * 240}\r\n:w" for i in range(230)]
+ONE_ARGUMENT = 128 * 1024
+SMALL_STACK = 512 * 1024        # exec takes a quarter of it, arguments and environment together
+ENVIRONMENT = 40 * 1024
+
+
+@contextlib.contextmanager
+def a_small_exec_limit(d, room: int | None = None
+                       ) -> Iterator[list[tuple[list[str], int, int | None]]]:
+    """This process, and so every command it runs, on a host whose exec takes ``SMALL_STACK / 4``
+    bytes of arguments and environment together. The environment uses up ``ENVIRONMENT`` of them
+    more, or, with ``room``, all but about ``room``. Hands over what ``d`` ran: each command, the
+    bytes of its arguments, and the error number exec refused it with."""
+    ran: list[tuple[list[str], int, int | None]] = []
+    inner = d._runner
+
+    def noted(argv, stdin, timeout):
+        size = sum(len(os.fsencode(x)) + 1 for x in argv)
+        try:
+            result = inner(argv, stdin, timeout)
+        except OSError as exc:
+            ran.append((argv[1:], size, exc.errno))
+            raise
+        ran.append((argv[1:], size, None))
+        return result
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    with pytest.MonkeyPatch.context() as patch:
+        pad = ENVIRONMENT
+        if room is not None:        # each entry costs its bytes, "=", a NUL and a pointer
+            used = sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 10 for k, v in os.environ.items())
+            pad = SMALL_STACK // 4 - used - room
+        patch.setenv("L2_TEST_ENVIRONMENT", "x" * pad)
+        resource.setrlimit(resource.RLIMIT_STACK, (SMALL_STACK, hard))
+        d._runner = noted
+        try:
+            yield ran
+        finally:
+            d._runner = inner
+            resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
 
 
 @contextlib.contextmanager
@@ -415,19 +459,32 @@ def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
             assert inspect(".Labels", name, "volume")["ralphd.ci"] == stack.attempt
 
 
-@pytest.mark.parametrize(("declared", "starts"), [
-    pytest.param(WITH_A_NUL, False, id="a-nul-in-a-path"),
-    pytest.param(TOO_MANY, True, id="too-many-paths"),
-])
-def test_a_warm_up_mounts_a_tmpfs_on_declared_paths_no_command_line_carries(
-        built, declared, starts) -> None:
-    """The real daemon takes the create as a request: each path is mounted as it is declared, and the
-    container is recorded, whether or not the runtime then starts it."""
-    with declaring(built, declared) as (stack, d, inspect):
-        with contextlib.nullcontext() if starts else pytest.raises(l2.DockerError, match="docker start"):
+def test_a_warm_up_mounts_a_tmpfs_on_declared_paths_no_command_line_carries(built) -> None:
+    """A NUL in a path: the real daemon takes the create as a request, mounts each path as it is
+    declared and the container is recorded, though the runtime then refuses to start it."""
+    with declaring(built, WITH_A_NUL) as (stack, d, inspect):
+        with pytest.raises(l2.DockerError, match="docker start"):
             stack.warm_images(d)
+        destinations = assert_warm_up_mounts(stack, inspect, set(WITH_A_NUL))
+        print("warm-up:", ascii(destinations))
+
+
+@pytest.mark.parametrize(("declared", "room"), [
+    pytest.param(TOO_MANY, None, id="too-many-paths"),
+    pytest.param(["/data", "/a\r\nb", "/g:h", "/sp "], 600, id="few-paths-and-no-room-for-them"),
+])
+def test_a_warm_up_this_host_cannot_execute_mounts_every_declared_path(
+        built, declared, room) -> None:
+    """The host's own limit, under the length one argument may have: exec refuses the ``create``, the
+    daemon gets it as a request, and the warm-up starts with a tmpfs on every declared path."""
+    with declaring(built, declared) as (stack, d, inspect):
+        with a_small_exec_limit(d, room) as ran:
+            stack.warm_images(d)
+        [(_, size, refused)] = [x for x in ran if x[0][0] == "create"]
+        assert (refused, size < ONE_ARGUMENT) == (errno.E2BIG, True), size
+        assert [x[0] for x in ran].count(["system", "dial-stdio"]) == 1
         destinations = assert_warm_up_mounts(stack, inspect, set(declared))
-        print("warm-up:", ascii([path[:12] for path in destinations[:6]]), "of", len(destinations))
+        print(f"warm-up: create of {size} bytes refused by exec; {len(destinations)} tmpfs mounts")
 
 
 def test_restarts_during_a_live_run_keep_the_engine_and_a_queued_job_waits(built) -> None:

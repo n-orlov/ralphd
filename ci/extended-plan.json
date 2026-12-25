@@ -64,7 +64,7 @@
   "tests/e2e/test_dist_drain_states_33.py": 75.4,
   "tests/e2e/test_dist_drain_states_34.py": 72.1,
   "tests/e2e/test_dist_drain_states_35.py": 48.1,
-  "tests/e2e/test_dist_l2_docker.py": 131.8,
+  "tests/e2e/test_dist_l2_docker.py": 134.6,
   "tests/e2e/test_dist_l2_tls_proxy_docker.py": 137.5,
   "tests/e2e/test_docker_sibling_e2e.py": 300.0,
   "tests/e2e/test_engine_uid_boundary_docker.py": 300.0,
@@ -135,7 +135,7 @@
      "id": "e2e-ext-02",
      "class": "docker",
      "l2": true,
-     "recorded_seconds": 731.8,
+     "recorded_seconds": 734.6,
      "modules": [
       "tests/e2e/test_dist_l2_docker.py",
       "tests/e2e/test_l2_cleanup_docker.py",

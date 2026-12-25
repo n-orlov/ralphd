@@ -16,6 +16,7 @@ session's objects are left alone.
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import json
 import os
@@ -632,12 +633,6 @@ def _mount_value(*fields: str, dst: str) -> str:
     return line.replace("\r\n", "\r\r\n")
 
 
-def _fits_a_command_line(args: Sequence[str]) -> bool:
-    """Whether a process can be given ``args``: no argument may hold a NUL or be longer than 128 KiB,
-    the bound kept here for all of them together."""
-    return not any("\0" in x for x in args) and sum(len(x.encode()) + 1 for x in args) < 128 * 1024
-
-
 def _create_request(name: str, config: Mapping) -> str:
     """What ``docker system dial-stdio`` is to write to the daemon to create the container ``name``.
 
@@ -822,11 +817,19 @@ class DistStack(Stack):
               read: Callable[[str], str] = str) -> str:
         """Create one object and record its id, which ``read`` finds in the command's output. Until
         it is recorded it counts as unanswered: the daemon may have made it, or be making it still,
-        and only its label can find it."""
+        and only its label can find it. A command this host refuses to execute for its size asked
+        nothing of the daemon."""
         self._cap(0)                     # past the body's time nothing is asked of the daemon
         with self._lock:
             self._unanswered += 1
-        oid = read(d.out(*args, input=input))
+        try:
+            out = d.out(*args, input=input)
+        except OSError as exc:
+            if exc.errno == errno.E2BIG:             # refused by exec: no process ran
+                with self._lock:
+                    self._unanswered -= 1
+            raise
+        oid = read(out)
         self._record(self.endpoint, kind, oid)
         with self._lock:
             self._unanswered -= 1
@@ -851,8 +854,9 @@ class DistStack(Stack):
         """Start each role's image once and let it end (``WARM_IMAGE``), with a tmpfs on every path
         it declares as a volume. The container is made and recorded before it is started, so
         teardown removes it with the rest; one whose ``create`` reply never came is found there by
-        its label. Paths that no command line can carry (the daemon accepts a NUL in one, or more of
-        them than an argument list holds) are sent to the daemon as they are."""
+        its label. A create that no process can be given is sent to the daemon as a request: the
+        daemon accepts a NUL in a path, and more paths than this host's exec takes. That limit
+        moves with the stack limit and the environment, so the command is tried, not measured."""
         for role in sorted(set(self.roles.values())):
             targets, image = self._declared_volumes(d, role), self.images.ref(role)
             name, labels = self.name(f"warm-{role}"), self.labels(**{ROLE_LABEL: "warm"})
@@ -860,9 +864,14 @@ class DistStack(Stack):
                       *[x for target in targets
                         for x in ("--mount", _mount_value("type=tmpfs", dst=target))],
                       *label_args("--label", labels), "--entrypoint", "sh", image, "-c", WARM_IMAGE]
-            if _fits_a_command_line(create):
-                cid = self._make(d, "container", *create)
-            else:
+            cid = None
+            if "\0" not in "".join(create):
+                try:
+                    cid = self._make(d, "container", *create)
+                except OSError as exc:
+                    if exc.errno != errno.E2BIG:
+                        raise
+            if cid is None:
                 cid = self._make(d, "container", "system", "dial-stdio",
                                  read=functools.partial(_created_id, d),
                                  input=_create_request(name, {
