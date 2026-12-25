@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import SCALE_ENV
 from tests.flowlib import _pid_children, wait_engine_exit
 
 
@@ -139,6 +140,31 @@ def test_wait_engine_exit_returns_the_real_exit_code_without_raising(tmp_path):
     run = _FakeRun(proc, run_dir)
 
     assert wait_engine_exit(run, timeout=10) == 0
+
+
+def test_the_bound_follows_the_agent_class_wait_scale(tmp_path, monkeypatch):
+    """The engine under a scaled startup window takes longer on a slow agent,
+    so its exit is waited for at the same scale, and the dump names the bound
+    that was really waited."""
+    monkeypatch.setenv(SCALE_ENV, "3")
+    waited = []
+
+    class _Proc:
+        pid = 999999
+        stdout = None
+
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="synthetic-engine", timeout=timeout)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    with pytest.raises(AssertionError) as excinfo:
+        wait_engine_exit(_FakeRun(_Proc(), run_dir), timeout=60)
+
+    assert waited == [180.0]
+    assert "within 180" in str(excinfo.value), str(excinfo.value)
 
 
 def test_the_process_tree_finds_children_without_the_children_files(monkeypatch):

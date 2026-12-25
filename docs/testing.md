@@ -1189,6 +1189,10 @@ fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
 
+A test waits for a real engine to exit with `wait_engine_exit` in `tests/flowlib.py`, which
+scales its `timeout` itself: the startup window such a test shortens grows with the scale too.
+Pass it the plain number of seconds, not a `scaled()` one.
+
 A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that cap with
 `HeldCap` from the same module: the cap counts from an event the test names (the agent's
 claim in the log, a stub that is up), not from the spawn, so an agent class that starts the

@@ -6,7 +6,6 @@ import json
 import pytest
 from ralphd.engine.state import format_cost
 from tests.flowlib import wait_engine_exit
-from tests.event_wait import scaled
 from tests.unit.test_pricing_map import MAP
 
 # Task cure-01-01 (requirement I): the one engine-exit wait in this module,
@@ -40,7 +39,7 @@ def test_unpriced_run_with_a_pricing_map(engine_factory, tmp_path):
                             "model": "aigw-openai/gpt-5", "pricing": MAP},
                        stub_env={"STUB_UNPRICED_COUNT": "99",
                                  "HOME": str(fake_home)})
-    assert wait_engine_exit(e, timeout=scaled(ENGINE_EXIT_WAIT_S)) == 0
+    assert wait_engine_exit(e, timeout=ENGINE_EXIT_WAIT_S) == 0
 
     metas = [json.loads(p.read_text())
              for p in sorted(e.run_dir.glob("iterations/*/meta.json"))]
