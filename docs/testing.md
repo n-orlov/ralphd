@@ -1190,8 +1190,10 @@ fails if it waits out a fixed deadline. The stub-supervisor wait
 resume and LLM-header modules) goes through it.
 
 A test waits for a real engine to exit with `wait_engine_exit` in `tests/flowlib.py`, which
-scales its `timeout` itself: the startup window such a test shortens grows with the scale too.
-Pass it the plain number of seconds, not a `scaled()` one.
+waits exactly the `timeout` it is given on every agent class. A scenario that outruns it (several
+hung attempts, each waiting out a startup window) is not given a longer bound: it runs the job in
+process with scripted hats and a controlled clock
+(`tests/component/engine/test_flow_infra_ladder.py`).
 
 A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that cap with
 `HeldCap` from the same module: the cap counts from an event the test names (the agent's

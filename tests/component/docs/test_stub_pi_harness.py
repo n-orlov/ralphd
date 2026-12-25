@@ -235,9 +235,9 @@ NONZERO_BACKOFF_ALLOWLIST = {
         "backoffs actually spent, e.g. 0.05+0.1=0.15) over a real `ralphd-"
         "engine` subprocess -- the in-process class-level `_wait_out_backoff` "
         "stub cannot reach a spawned process, so proving the number booked "
-        "matches the schedule configured needs a real, small wait; every "
-        "schedule that would run longer is already `@pytest.mark.nightly`, "
-        "out of the default selection",
+        "matches the schedule configured needs a real, small wait; the "
+        "nodes with longer schedules run the job in process, where a wait is "
+        "booked and not slept",
     "test_flow_crash_resume_refunds.py":
         "the same infra-retry-ladder subject as test_flow_infra_ladder.py "
         "(task 016, requirement C.5), here combined with the crash/resume "

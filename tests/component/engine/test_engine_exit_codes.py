@@ -15,7 +15,7 @@ import signal
 import sys
 from pathlib import Path
 
-from tests.event_wait import wait_for_event
+from tests.event_wait import scaled, wait_for_event
 from tests.flowlib import events, status, wait_engine_exit
 
 from ralphd.testing.mockagent.__main__ import write_launchers
@@ -85,7 +85,7 @@ def _wait_signal_recorded(run, sig: signal.Signals) -> dict:
 
 
 def _exit_code(run) -> int:
-    return wait_engine_exit(run, timeout=60)
+    return wait_engine_exit(run, timeout=scaled(60))
 
 
 def _assert_aborted(run, term_class: str) -> dict:
