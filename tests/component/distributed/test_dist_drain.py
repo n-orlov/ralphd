@@ -251,7 +251,16 @@ async def drain_a_prefix(tmp_path, monkeypatch, prefix: int, part: int, parts: i
 # ---- the order ----------------------------------------------------------------------------------------
 
 
-async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkeypatch) -> None:
+DISPATCH_PARTS = range(4)  # the tests that share the states below: one near its time limit on a loaded CI agent
+
+
+def dispatch_share(states: range, part: int) -> range:
+    """The states of `part`: every `len(DISPATCH_PARTS)`-th one."""
+    return states[part :: len(DISPATCH_PARTS)]
+
+
+@pytest.mark.parametrize("part", DISPATCH_PARTS)
+async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkeypatch, part: int) -> None:
     """At every state in which a queued job and an engine both wait, the job goes first."""
     steps = [SUBMIT, step("submit", "run-2", "node-b", True), FINISH]
     copies = Copies(tmp_path, monkeypatch, Schedule(0, 0))
@@ -263,7 +272,7 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
         return before, one.transitions
 
     both = 0
-    for state in range(*await copies.of(reached)):
+    for state in dispatch_share(range(*await copies.of(reached)), part):
 
         async def drained(one: Driver, state: int = state) -> bool:
             await reach(one, steps, state)
@@ -277,7 +286,14 @@ async def test_the_controller_dispatches_before_an_engine_steps(tmp_path, monkey
             return "an engine" in waits
 
         both += await copies.of(drained)
-    assert both
+    assert both  # in each part
+
+
+def test_the_parts_of_the_dispatch_test_are_the_whole() -> None:
+    marks = test_the_controller_dispatches_before_an_engine_steps.pytestmark
+    (mark,) = [one for one in marks if one.name == "parametrize"]
+    states = range(3, 100)
+    assert sorted(state for part in mark.args[1] for state in dispatch_share(states, part)) == list(states)
 
 
 async def test_the_admission_of_a_hello_sends_nothing_before_the_frames_that_wait_are_delivered(driver) -> None:
