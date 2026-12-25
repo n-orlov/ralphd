@@ -1,13 +1,10 @@
 """Flow (task 015, requirement C.4): **the infra-retry ladder** -- retry,
-wait, recovered, and outage-budget exhaustion -- over a real `ralphd-engine`
-subprocess with the stub `pi` binary on PATH, `STUB_SLEEP=0`.
+wait, recovered, and outage-budget exhaustion.
 
 `LoopSupervisor._run_iteration_with_infra_retry` (task 008/010/015, #5)
-transparently retries a phase whenever `pi` produces zero LLM traffic before
-the startup watchdog fires (`STUB_INFRA_HANG_COUNT` -- the stub sleeps 9999s
-producing no stdout, the engine's own watchdog SIGINTs it after
-`infra_startup_timeout_s`). From the run's own record this shows up as three
-step-marking event types the ordinary flows never touch:
+transparently retries a phase whenever the agent produces zero LLM traffic
+before the startup watchdog fires. From the run's own record this shows up as
+three step-marking event types the ordinary flows never touch:
 
   * `infra_retry`  -- one per hung attempt, naming the attempt number and
     (unless the outage budget is already spent) the backoff about to be
@@ -17,19 +14,14 @@ step-marking event types the ordinary flows never touch:
   * `infra_recovered` -- the episode ends the moment an attempt finally
     reaches the model again, `health` back to `"ok"`.
 
-Two tests cover the two ways an outage episode can end, and a third covers
-the watchdog timing that makes either of them possible at all (folded in
-from `tests/test_infra_fault_retry.py` by task 020, C.9):
+Two nodes drive a real `ralphd-engine` subprocess with the stub `pi` binary on
+PATH (`STUB_INFRA_HANG_COUNT`: the stub sleeps producing no stdout until the
+engine's own watchdog SIGINTs it after `infra_startup_timeout_s`):
 
   * **recovered** -- two hung attempts, then a healthy one: the retries cost
     no iteration budget, the run finishes exactly as if the outage had never
     happened, and `infraWaitTotalS` records the two backoff waits actually
     spent (`test_two_infra_faults_are_retried_then_recovered`);
-  * **outage budget exhausted** -- a `RALPHD_INFRA_OUTAGE_BUDGET_S` far
-    below what a permanently hung endpoint would need: the wrapper gives up
-    once the episode's cumulative backoff wait reaches the budget, and the
-    run ends `aborted` with a reason naming the outage duration and the
-    spent/total budget (`test_outage_budget_exhaustion_aborts_naming_the_duration`);
   * **the startup window itself** -- a hung attempt is ended by
     `infra_startup_timeout_s`, not by the (900s, configured explicitly)
     `iteration_timeout_s` it would otherwise sit in: with the explicit
@@ -38,26 +30,36 @@ from `tests/test_infra_fault_retry.py` by task 020, C.9):
     the short one, finishes in a measured wall clock 45x under that timeout
     (`test_the_startup_watchdog_kills_a_hang_within_its_own_window`).
 
-Every backoff value and the outage budget below are named explicitly (never
-left to `tests/conftest.py`'s zero-backoff default, which would erase the
-subject), and are small enough that the whole module -- both nodes -- stays
-well under the 20s bound the task's own criterion sets: `_wait_out_backoff`
-books only the backoff value itself (clamped, never the real wall-clock
-overshoot -- see `loop.py`'s `_wait_out_backoff`), so the episode's
-cumulative-wait arithmetic that decides how many attempts fire before budget
-exhaustion is exact, not a race against process-spawn jitter.
+Three nodes need four or five hung attempts and run the job in this process
+with scripted hats, on a controlled clock (see the section's own comment):
+outage budget exhaustion with its whole step path, five faults ridden out
+free, and a dead endpoint whose terminal reason names the outage.
+
+Every backoff value and the outage budget are named explicitly (never left to
+`tests/conftest.py`'s zero-backoff default, which would erase the subject):
+`_wait_out_backoff` books only the backoff value itself (clamped, never the
+real wall-clock overshoot -- see `loop.py`'s `_wait_out_backoff`), so the
+episode's cumulative-wait arithmetic that decides how many attempts fire before
+budget exhaustion is exact, not a race against process-spawn jitter.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import re
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
-                                 status, wait_engine_exit)
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import atomic_write_json
+from tests.conftest import ScriptedRunner, supervisor_factory
+from tests.event_wait import SCALE_ENV
+from tests.flowlib import assert_step_sequence, events_of, flow_steps, status, wait_engine_exit
 
 # -- recovered: two hangs, then a healthy attempt ---------------------------
 
@@ -126,6 +128,83 @@ def test_two_infra_faults_are_retried_then_recovered(engine_factory):
         f"{st.get('infraWaitTotalS')!r}")
 
 
+# -- many hung attempts, on a controlled clock -------------------------------
+#
+# The nodes below ride out four and five hung attempts. Over real processes
+# each of those waits out a startup window and boots an agent, which on a
+# loaded agent host outruns the 60 s engine-exit wait. They run the whole job
+# (`LoopSupervisor.run_job`) in this process instead: the hats are scripted, a
+# hung attempt is the runner's own report of an elapsed startup window
+# (`no_traffic_timeout`) and each backoff is booked without being waited. The
+# real watchdog over a real process is what the two nodes above and below this
+# section drive.
+
+STARTUP_WINDOW_S = 1.0
+
+# How long a whole job of this module may take before the node calls it hung: the plain 60 s of
+# the `wait_engine_exit(run, timeout=60)` over a real engine, and like it the same on every agent
+# class. Never `scaled()`: `test_every_ladder_node_keeps_the_exit_bound_on_every_agent_class`.
+JOB_EXIT_BOUND_S = 60
+
+
+def _reply(payload: dict) -> IterationResult:
+    result = IterationResult(exit_code=0)
+    result.final_text = "done\n" + json.dumps(payload)
+    result.duration_s = 30.0
+    result.usage = {"input": 10, "output": 5, "totalTokens": 15}
+    return result
+
+
+def _planning(sup, prompt) -> IterationResult:
+    atomic_write_json(sup.run.root / "plan-proposal.json", {
+        "version": 1, "tasks": [{"id": "001", "title": "the only task",
+                                 "successCriteria": "it is done"}]})
+    return _reply({"proposal_path": "plan-proposal.json", "summary": "planned"})
+
+
+def _worker(sup, prompt) -> IterationResult:
+    return _reply({"verdict": "complete", "task_id": "001"})
+
+
+def _review(sup, prompt) -> IterationResult:
+    return _reply({"verdict": "verified"})
+
+
+def _hung(sup, prompt) -> IterationResult:
+    result = IterationResult(exit_code=-2)
+    result.no_traffic_timeout = True
+    result.duration_s = STARTUP_WINDOW_S
+    return result
+
+
+class _LadderRunner(ScriptedRunner):
+    """`ScriptedRunner` that also keeps the startup window of every dispatch."""
+
+    def __init__(self, handlers: dict):
+        super().__init__(handlers)
+        self.windows: list[tuple[str, float | None]] = []
+
+    async def run(self, prompt, transcript, **kw):
+        result = await super().run(prompt, transcript, **kw)
+        self.windows.append((self.phases_seen[-1], kw.get("startup_timeout_s")))
+        return result
+
+
+_ladder_supervisor = supervisor_factory(
+    _LadderRunner, prd=True, on_complete="exit",
+    infra_startup_timeout_s=STARTUP_WINDOW_S, infra_retry_backoff_max_s=300.0)
+
+
+def _run_ladder(root, *, worker: list, **cfg):
+    sup = _ladder_supervisor(root, {"planning": [_planning], "worker": worker,
+                                    "review": [_review]}, **cfg)
+    final_state = asyncio.run(asyncio.wait_for(sup.run_job(), JOB_EXIT_BOUND_S))
+    # Every dispatch is under the startup watchdog's window: without it a hung
+    # attempt would not end.
+    assert {window for _, window in sup.runner.windows} == {STARTUP_WINDOW_S}
+    return final_state, SimpleNamespace(run_dir=sup.run.root), sup.runner
+
+
 # -- outage budget exhausted -------------------------------------------------
 
 # Arithmetic (exact, per loop.py's `_run_iteration_with_infra_retry`):
@@ -152,21 +231,14 @@ ABORTED_STEPS = [
 ]
 
 
-def test_outage_budget_exhaustion_aborts_naming_the_duration(engine_factory):
-    run = engine_factory(
-        job={"run_id": "flow-infra-aborted", "on_complete": "exit",
-             "max_approaches": 1},
-        stub_env={
-            "STUB_TASKS": "1",
-            "STUB_INFRA_HANG_SKIP": "1",     # planning stays healthy
-            "STUB_INFRA_HANG_COUNT": "10",   # every worker attempt hangs
-            "RALPHD_INFRA_STARTUP_TIMEOUT": "1",
-            "RALPHD_INFRA_RETRY_BACKOFF_S": "0.1,0.2",
-            "RALPHD_INFRA_OUTAGE_BUDGET_S": "0.5",
-        })
-    assert wait_engine_exit(run, timeout=60) == 1, (
-        "flow infra ladder (aborted): the engine must exit non-zero once "
-        "the outage budget is spent")
+def test_outage_budget_exhaustion_aborts_naming_the_duration(tmp_path):
+    final_state, run, _ = _run_ladder(
+        tmp_path, worker=[_hung],            # every worker attempt hangs
+        run_id="flow-infra-aborted", max_approaches=1,
+        infra_retry_backoff_s=[0.1, 0.2], infra_outage_budget_s=0.5)
+    assert final_state == "aborted", (
+        "flow infra ladder (aborted): the job must end aborted once the "
+        "outage budget is spent")
 
     assert_step_sequence(flow_steps(run), ABORTED_STEPS,
                          flow="flow infra ladder (aborted)")
@@ -192,6 +264,57 @@ def test_outage_budget_exhaustion_aborts_naming_the_duration(engine_factory):
     assert st.get("health") == "degraded", (
         f"flow infra ladder (aborted): the run never recovered, so health "
         f"must still read 'degraded', got {st.get('health')!r}")
+
+
+# -- more faults than the old attempt cap, and a dead endpoint --------------
+
+
+def test_five_consecutive_infra_faults_are_ridden_out_free(tmp_path):
+    # No `infra_retry_max` at all: five hung worker attempts (the old default
+    # would have given up after three) are retried on a compressed schedule,
+    # then the healthy attempt finishes the only task. Charged budget is the
+    # happy path (planning + worker + review == 3) plus the one spare iteration
+    # v0.36 requirement B needs past a verdict (a verdict on the last charged
+    # iteration holds `exhausted`), so the run can only succeed if every
+    # retried attempt was refunded.
+    final_state, e, runner = _run_ladder(
+        tmp_path, worker=[_hung] * 5 + [_worker],
+        iterations=4, max_approaches=1,
+        infra_retry_backoff_s=[0.1, 0.2, 0.4], infra_outage_budget_s=60.0)
+    assert final_state == "succeeded"
+    assert runner.calls == {"planning": 1, "worker": 6, "review": 1}
+
+    st = status(e)
+    assert st["state"] == "succeeded"
+    assert st["verdict"] == "verified"
+    assert st["iterationsUsed"] == 3, "waiting out an outage costs no iterations"
+    assert st["approach"] == 1, "an infra outage never escalates the approach"
+
+    infra = events_of(e, "infra_retry")
+    assert [ev["attempt"] for ev in infra] == [1, 2, 3, 4, 5]
+    assert [ev["backoffS"] for ev in infra] == [0.1, 0.2, 0.4, 0.4, 0.4]
+    assert all(ev["maxAttempts"] is None for ev in infra), "no cap configured"
+    assert [ev["waitedS"] for ev in infra] == [0.0, 0.1, 0.3, 0.7, 1.1]
+
+
+def test_outage_budget_exhaustion_ends_terminal_naming_the_duration(tmp_path):
+    # A permanently broken endpoint: with a 2s outage budget the run gives up
+    # and the terminal reason tells the operator how long the outage lasted,
+    # how much of the budget went into waiting, and the last error.
+    final_state, e, _ = _run_ladder(
+        tmp_path, worker=[_hung],            # every worker attempt hangs
+        iterations=12, max_approaches=3,
+        infra_retry_backoff_s=[0.5, 1.0], infra_outage_budget_s=2.0)
+    assert final_state == "aborted"
+
+    st = status(e)
+    assert st["state"] == "aborted"
+    reason = st["reason"]
+    assert re.search(r"\d+s infra outage", reason), reason
+    assert "2s outage budget spent waiting" in reason
+    assert "no llm traffic" in reason.lower()
+    assert st["approach"] == 1
+    assert st["iterationsUsed"] == 1, "only the healthy planning iteration"
 
 
 # -- the startup watchdog's own window --------------------------------------
@@ -313,89 +436,45 @@ def test_the_startup_watchdog_kills_a_hang_within_its_own_window(engine_factory)
         "nothing about which timer fired")
 
 
-# ---------------------------------------------------------------------------
-# Task 021 (requirement C.10): the two black-box nodes folded in from
-# `tests/test_infra_outage_budget.py` (deleted in the same commit, one §
-# "Subsumed" row per node; that module's five UNIT nodes and the shared
-# `_infra_result`/`_ok_result`/`_stub_attempts` helpers its five importers
-# use moved, unchanged, to `tests/test_infra_retry_schedule.py`).
-#
-# Same subject as this flow, one tier up from its own nodes: MORE
-# consecutive infra faults than the historical 3-attempt cap allowed are
-# ridden out free (five, with the escalating backoff ladder and the
-# cumulative `waitedS` book asserted value by value), and a permanently dead
-# endpoint gives up naming the outage duration and the budget spent waiting.
-# Moved verbatim -- same `engine_factory`, same stub knobs, same assertions,
-# only the module and its own event reader changed (`flowlib.events_of`).
-#
-# Both keep `@pytest.mark.nightly` (task 048, B.5 follow-on): they drive a
-# REAL hang-timeout + real backoff ladder in the engine subprocess, so they
-# are inherently multi-second and were moved out of the fast tier rather
-# than have the very schedule they prove shrunk. The autouse class-level
-# `_wait_out_backoff` stub of `tests/conftest.py` (task 047, B.4) is a
-# no-op for them either way: the backoff being waited out here is inside the
-# engine's OWN process, configured through `RALPHD_INFRA_RETRY_BACKOFF_S`,
-# not in this test process -- which is exactly why these two nodes need no
-# `real_backoff` opt-out where the deleted module's unit half does.
-# ---------------------------------------------------------------------------
+# -- the exit bound of every node above --------------------------------------
 
 
-@pytest.mark.nightly
-def test_five_consecutive_infra_faults_are_ridden_out_free(engine_factory):
-    # No RALPHD_INFRA_RETRY_MAX at all: five hung worker invocations (the old
-    # default would have given up after three) are retried on a compressed
-    # schedule, then the healthy attempt finishes the only task. Charged
-    # budget is the happy path (planning + worker + review == 3) plus the one
-    # spare iteration v0.36 requirement B needs past a verdict (a verdict on
-    # the last charged iteration holds `exhausted`), so the run can only
-    # succeed if every retried attempt was refunded.
-    e = engine_factory(
-        job={"on_complete": "exit", "iterations": 4, "max_approaches": 1},
-        stub_env={
-            "STUB_TASKS": "1",
-            "STUB_INFRA_HANG_SKIP": "1",   # invocation 1 (planning) is healthy
-            "STUB_INFRA_HANG_COUNT": "5",  # the next five worker attempts hang
-            "RALPHD_INFRA_STARTUP_TIMEOUT": "1",
-            "RALPHD_INFRA_RETRY_BACKOFF_S": "0.1,0.2,0.4",
-            "RALPHD_INFRA_OUTAGE_BUDGET_S": "60",
-        })
-    assert wait_engine_exit(e, timeout=60) == 0
-
-    st = status(e)
-    assert st["state"] == "succeeded"
-    assert st["verdict"] == "verified"
-    assert st["iterationsUsed"] == 3, "waiting out an outage costs no iterations"
-    assert st["approach"] == 1, "an infra outage never escalates the approach"
-
-    infra = events_of(e, "infra_retry")
-    assert [ev["attempt"] for ev in infra] == [1, 2, 3, 4, 5]
-    assert [ev["backoffS"] for ev in infra] == [0.1, 0.2, 0.4, 0.4, 0.4]
-    assert all(ev["maxAttempts"] is None for ev in infra), "no cap configured"
-    assert [ev["waitedS"] for ev in infra] == [0.0, 0.1, 0.3, 0.7, 1.1]
+class _BoundRecorded(Exception):
+    """Ends a real-process node at its first engine-exit wait."""
 
 
-@pytest.mark.nightly
-def test_outage_budget_exhaustion_ends_terminal_naming_the_duration(engine_factory):
-    # A permanently broken endpoint: with a 2s outage budget the run gives up
-    # quickly and the terminal reason tells the operator how long the outage
-    # lasted, how much of the budget went into waiting, and the last error.
-    e = engine_factory(
-        job={"on_complete": "exit", "iterations": 12, "max_approaches": 3},
-        stub_env={
-            "STUB_TASKS": "1",
-            "STUB_INFRA_HANG_SKIP": "1",
-            "STUB_INFRA_HANG_COUNT": "20",  # every worker attempt hangs
-            "RALPHD_INFRA_STARTUP_TIMEOUT": "1",
-            "RALPHD_INFRA_RETRY_BACKOFF_S": "0.5,1",
-            "RALPHD_INFRA_OUTAGE_BUDGET_S": "2",
-        })
-    assert wait_engine_exit(e, timeout=60) == 1
+@pytest.mark.parametrize("agent_scale", ["1", "3", "4", "0.5"])
+@pytest.mark.parametrize("node", [
+    test_two_infra_faults_are_retried_then_recovered,
+    test_outage_budget_exhaustion_aborts_naming_the_duration,
+    test_five_consecutive_infra_faults_are_ridden_out_free,
+    test_outage_budget_exhaustion_ends_terminal_naming_the_duration,
+    test_the_startup_watchdog_kills_a_hang_within_its_own_window,
+], ids=lambda node: node.__name__)
+def test_every_ladder_node_keeps_the_exit_bound_on_every_agent_class(
+        monkeypatch, tmp_path, node, agent_scale):
+    """Runs the node itself at the wait scale of each agent class (1 and 3 in the gate, 4 in every
+    mutation lane, and one below 1) and records how long it would wait for its job to end: 60 s,
+    whether the job runs in this process or in an engine process of its own."""
+    monkeypatch.setenv(SCALE_ENV, agent_scale)
+    bounds = []
+    real_wait_for = asyncio.wait_for
 
-    st = status(e)
-    assert st["state"] == "aborted"
-    reason = st["reason"]
-    assert re.search(r"\d+s infra outage", reason), reason
-    assert "2s outage budget spent waiting" in reason
-    assert "no llm traffic" in reason.lower()
-    assert st["approach"] == 1
-    assert st["iterationsUsed"] == 1, "only the healthy planning iteration"
+    def wait_for(awaitable, timeout):
+        # The engine has waits of its own; only the wait for the whole job is this module's.
+        if getattr(awaitable, "cr_code", None) is LoopSupervisor.run_job.__code__:
+            bounds.append(timeout)
+        return real_wait_for(awaitable, timeout)
+
+    class RecordedProcess:
+        def wait(self, *, timeout):
+            bounds.append(timeout)
+            raise _BoundRecorded
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    if "engine_factory" in inspect.signature(node).parameters:
+        with pytest.raises(_BoundRecorded):
+            node(lambda **kw: SimpleNamespace(proc=RecordedProcess(), run_dir=tmp_path))
+    else:
+        node(tmp_path)
+    assert bounds == [60]

@@ -46,7 +46,6 @@ import pytest
 import json
 import subprocess
 
-from tests.event_wait import scaled
 from tests.flowlib import (assert_step_sequence, engine_exit_timeout_diagnostic,
                                  events_of, flow_steps, status, tasks,
                                  wait_engine_exit)
@@ -153,9 +152,9 @@ def test_the_second_curable_rejection_finds_the_cure_pass_spent_and_replans(
              # rejection finds the approach's allowance spent.
              "cure_pass_ceiling": 1},
         stub_env={"STUB_REVIEW_CURABLE_REJECT_COUNT": "2"})
-    # task 017 (F.2/F.4): this specific `proc.wait(timeout=scaled(60))` -- the
-    # node task 002 (A.2) measured -- keeps its bare shape deliberately. No
-    # barrier ahead of it, 60 s at the agent class's wait scale, and not routed through
+    # task 017 (F.2/F.4): this specific `proc.wait(timeout=60)` -- the node
+    # task 002 (A.2) measured -- keeps its bare shape deliberately. No
+    # barrier ahead of it, no bound raised, and not routed through
     # `wait_engine_exit`: F.4/non-negotiable 2 forbids all three, and the
     # guard test `test_engine_exit_wait_wiring.py` asserts this exact line
     # stays this exact shape.
@@ -163,18 +162,18 @@ def test_the_second_curable_rejection_finds_the_cure_pass_spent_and_replans(
     # task cure-01-07 (F.3/F.5, DoD 6): a bare `TimeoutExpired` here used to
     # leave a reader guessing between #216's two shapes with nothing to look
     # at. The wait itself is unchanged -- still the one bare
-    # `run.proc.wait(timeout=scaled(60))` call, nothing ahead of it -- but a timeout
+    # `run.proc.wait(timeout=60)` call, nothing ahead of it -- but a timeout
     # is now caught right here and turned into the SAME reusable
     # four-section diagnostic `wait_engine_exit` builds
     # (`engine_exit_timeout_diagnostic`), instead of routing the wait itself
     # through `wait_engine_exit` (still forbidden by F.4 for this one node).
     try:
-        assert run.proc.wait(timeout=scaled(60)) == 0, (
+        assert run.proc.wait(timeout=60) == 0, (
             "flow cure pass (spent): the engine did not exit 0 after approach 2 "
             "verified")
     except subprocess.TimeoutExpired:
         raise AssertionError(
-            engine_exit_timeout_diagnostic(run, scaled(60))) from None
+            engine_exit_timeout_diagnostic(run, 60)) from None
 
     assert_step_sequence(flow_steps(run), [
         "state:running",

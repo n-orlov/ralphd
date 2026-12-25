@@ -80,7 +80,7 @@ def test_ordinary_budget_exhaustion_with_tasks_incomplete_fails_with_no_review(
         job={"run_id": "flow-budget-ordinary", "on_complete": "exit",
              "iterations": 2, "max_approaches": 1},
         stub_env={"STUB_TASKS": "5"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (ordinary): the engine must exit "
         "non-zero once the iteration budget is spent with work outstanding")
 
@@ -131,7 +131,7 @@ def test_last_task_exhausting_the_budget_holds_exhausted_with_no_review(
         job={"run_id": "flow-budget-last-task-exhausts", "on_complete": "exit",
              "iterations": 3, "max_approaches": 1},
         stub_env={"STUB_TASKS": "2"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (retired grace node): the engine must "
         "exit non-zero once the run holds exhausted with no review")
 
@@ -170,7 +170,7 @@ def test_last_task_exhausting_the_budget_holds_exhausted_regardless_of_a_would_b
         job={"run_id": "flow-budget-last-task-exhausts-review-fails",
              "on_complete": "exit", "iterations": 3, "max_approaches": 1},
         stub_env={"STUB_TASKS": "2", "STUB_REVIEW_FAILS": "1"})
-    assert wait_engine_exit(run, timeout=60) == 1, (
+    assert wait_engine_exit(run, timeout=scaled(60)) == 1, (
         "flow budget/deadline/grace (retired grace node, would-be rejection): "
         "the engine must exit non-zero once the run holds exhausted with no "
         "review")
