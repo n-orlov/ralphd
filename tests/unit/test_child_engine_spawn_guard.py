@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -147,13 +148,19 @@ def find_unguarded_child_engine_spawns(root: Path) -> list[tuple[str, int, str]]
     violations: list[tuple[str, int, str]] = []
     for path in sorted(root.rglob("*.py")):
         text = path.read_text()
+        rel = path.relative_to(root).as_posix()
         if "RALPHD_ENGINE" not in text:
-            continue  # every finding needs the name in the file, so there is nothing to parse for
+            # Every finding needs the name in the file, so there is nothing to parse for. Python
+            # also takes other forms of its letters (NFKC) for the name: reported without parsing.
+            folded = unicodedata.normalize("NFKC", text)
+            if "RALPHD_ENGINE" in folded:
+                line = folded.count("\n", 0, folded.index("RALPHD_ENGINE")) + 1
+                violations.append((rel, line, f"RALPHD_ENGINE in disguise at {rel}:{line}"))
+            continue
         try:
             tree = ast.parse(text, filename=str(path))
         except SyntaxError:
             continue
-        rel = path.relative_to(root).as_posix()
         violations.extend(_scan_module(tree, text, rel))
     return violations
 
@@ -268,6 +275,10 @@ def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
         "import subprocess\n"
         "subprocess.run([\"true\"])\n"
     )
+    (tmp_path / "test_planted_wide_letter.py").write_text(
+        "import subprocess\n"
+        "subprocess.run([\uff32ALPHD_ENGINE, \"start\"])\n"
+    )
     parsed: list[str] = []
     real_parse = ast.parse
 
@@ -279,4 +290,7 @@ def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
     violations = find_unguarded_child_engine_spawns(tmp_path)
     monkeypatch.undo()
     assert parsed == ["test_planted_named.py"]
-    assert [v[:2] for v in violations] == [("test_planted_named.py", 4)]
+    assert [v[:2] for v in violations] == [
+        ("test_planted_named.py", 4),
+        ("test_planted_wide_letter.py", 2),
+    ]

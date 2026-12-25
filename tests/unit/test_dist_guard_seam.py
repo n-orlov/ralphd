@@ -8,6 +8,8 @@ nothing but tests and the test-support package can disable a guard.
 from __future__ import annotations
 
 import ast
+import re
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -229,6 +231,30 @@ def _module_of(root: Path, path: Path) -> str:
     return ".".join(parts)
 
 
+def _letter(c: str) -> str:
+    """`c` as it is or as any escape that a string literal may hold in its place."""
+    n = ord(c)
+    escapes = (rf"x(?i:{n:02x})", rf"{n:03o}", rf"u(?i:{n:04x})", rf"U(?i:{n:08x})")
+    return rf"(?:{c}|\\(?:{'|'.join(escapes)}|N\{{(?i:latin small letter {c})\}}))"
+
+
+# The seam's name with any letter escaped or the string literal continued on the next line.
+RESPELLED = re.compile(r"(?:\\\n)*".join(_letter(c) for c in "seam"))
+
+
+def _hidden_seam(module: str, text: str) -> list[str]:
+    """What a file whose text lacks `seam` can still hide from a scan that does not parse it."""
+    if f"{module}.".startswith(f"{SEAM_MODULE}."):
+        return ["line 1: is part of a package in the seam's place"]  # `from . import disabled`
+    # An identifier may use other forms of its letters, which Python folds with NFKC.
+    folded = unicodedata.normalize("NFKC", text)
+    hidden = RESPELLED.search(folded)
+    if hidden is None:
+        return []
+    line = folded.count("\n", 0, hidden.start()) + 1
+    return [f"line {line}: spells the seam's name in disguise"]
+
+
 def restricted_uses(root: Path) -> list[str]:
     """Seam uses beyond `enabled` anywhere under `root` (the `ralphd` dir) but the seam and distfake."""
     found: list[str] = []
@@ -237,12 +263,14 @@ def restricted_uses(root: Path) -> list[str]:
         if rel == SEAM_FILE.relative_to(SRC) or rel.parts[:2] == ("testing", "distfake"):
             continue
         text = path.read_text(encoding="utf-8")
-        # A file without the word is not parsed.  The only thing lost is a module name put together
-        # from adjacent string literals (or, the same trick, from escapes inside one): accepted.
+        module = _module_of(root, path)
+        # A file without the word is not parsed; `_hidden_seam` reports the ways round the word.
+        # The only thing lost is a module name put together from adjacent string literals: accepted.
         if "seam" not in text:
-            continue
-        tree = ast.parse(text, filename=str(path))
-        found += [f"{rel.as_posix()}: {p}" for p in _seam_uses(tree, _module_of(root, path), path)]
+            problems = _hidden_seam(module, text)
+        else:
+            problems = _seam_uses(ast.parse(text, filename=str(path)), module, path)
+        found += [f"{rel.as_posix()}: {p}" for p in problems]
     return found
 
 
@@ -338,3 +366,45 @@ def test_a_file_without_the_word_is_not_parsed_and_a_finding_is_still_reported(
     assert restricted_uses(tmp_path / "ralphd") == [
         "dist/controller/bad.py: line 2: uses seam.disabled"
     ]
+
+
+@pytest.mark.parametrize(
+    ("rel", "source"),
+    [
+        ("dist/other.py", "__import__('ralphd.dist.protocol.\\x73eam')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.s\\145am')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.se\\u0061m')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.sea\\x6D')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.sea\\U0000006d')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.\\N{Latin Small Letter S}eam')\n"),
+        ("dist/other.py", "__import__('ralphd.dist.protocol.se\\\nam')\n"),
+        ("dist/other.py", "from ralphd.dist.protocol import \u017feam as s\ns.disabled('x')\n"),
+        ("dist/other.py", "from ralphd.dist.protocol.\uff53eam import disabled\n"),
+        ("dist/protocol/seam/__init__.py", "from . import disabled\n"),
+        ("dist/protocol/seam/other.py", "from . import disabled\n"),
+    ],
+    ids=[
+        "hex",
+        "octal",
+        "u4",
+        "hex_upper",
+        "u8",
+        "named",
+        "continued_line",
+        "long_s",
+        "wide_letter",
+        "package_init",
+        "package_member",
+    ],
+)
+def test_a_use_that_avoids_the_plain_word_is_still_reported(
+    tmp_path: Path, rel: str, source: str
+) -> None:
+    root = tmp_path / "ralphd"
+    path = root / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(source, encoding="utf-8")
+    assert "seam" not in source
+    assert _seam_uses(ast.parse(source), _module_of(root, path), path)  # the rules see a use here
+    problems = restricted_uses(root)
+    assert len(problems) == 1 and problems[0].startswith(f"{rel}: line 1: "), problems
