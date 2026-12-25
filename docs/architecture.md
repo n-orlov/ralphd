@@ -4214,7 +4214,8 @@ image builds):
   run leaves `reap=no` too: every reap reads the label in the one listing that
   finds its candidates, so a failed listing removes nothing. `rm` names the
   containers it leaves and `status` counts them apart (`liveKept`). `ralphctl
-  doctor` reports stray labeled containers whose run id no longer has a registry
+  doctor` reports stray containers, labeled under the installation's own
+  prefix, whose run id no longer has a registry
   dir (report-only), and lists the kept ones of such runs as information.
   Anything unlabeled and detached outlives the job — the daemon has no parentage
   notion between a job and its siblings. Reaping is container-only: labeled

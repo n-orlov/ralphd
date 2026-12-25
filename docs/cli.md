@@ -5003,7 +5003,7 @@ auto_resume true`) is resumed through
 exactly the same code path as an operator-typed `ralphctl resume <id>` — so
 the fresh container reproduces the run's original wiring (run-dir/config-dir/
 workspace mounts, the `--llm`/`--env` wiring recorded at start time, the
-`ralphd.run` label) and cannot drift from it. Opted-out runs are still
+container name and labels under the run's recorded prefix) and cannot drift from it. Opted-out runs are still
 **reported** but never touched.
 
 `--json` adds `autoResume: {resumed: [...], skipped: [...], failed:

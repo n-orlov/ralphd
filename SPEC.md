@@ -7519,7 +7519,7 @@ name and surfaces it explicitly:
 `doctor` sweeps the whole registry rather than one run and reports two
 findings without changing anything: `danglingRegistryEntries` (recorded
 non-terminal, no *running* container, each entry naming its `liveness`) and
-`strayContainers` (a container with no
+`strayContainers` (a container labelled under the installation's own prefix with no
 registry entry; one labelled `<prefix>.reap=no` is listed apart, as information). Report-only is the default because both findings have benign
 explanations, and each carries a suggested remedy — resume first for a
 dangling run, or record the truth if resuming is not wanted. `doctor --fix`
@@ -8248,7 +8248,8 @@ is to reproduce `start`'s docker wiring for the *same* run:
   skills and `pi` config are already there and are reused as-is;
 - the workspace mount(s), read back from the launch record (§3.2;
   `workspace` for a single unnamed mount, `workspaces` as name→path for the
-  multi-repo case), so `resume` needs no `--workspace` flag of its own;
+  multi-repo case), so with an intact record `resume` needs no `--workspace`
+  and refuses one; without it, the operator gives the launch choice (§3.2);
 - the recorded tokens (`control/<run-id>/`, §3.3), so a client-side token keeps
   working against the new container;
 - the LLM wiring resolved at `start` time, replayed from
