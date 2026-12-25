@@ -5,9 +5,9 @@ module, which `--dist loadfile` runs on one worker, no longer takes most of a
 shard on its own. Helpers shared with that module are imported from it.
 
 The cases that take time are cut in four by test and `scope`, so that no one module holds them all:
-the phase-gate cases of the dispatcher's tail are here (with the shallow control, both scopes), and
-the rest are in the sibling modules _final, _repair and _repair_final, which import the shapes and
-helpers below.
+the phase-gate cases of the dispatcher's tail run here (with the shallow control, both scopes), its
+final-gate cases in _final, and the repaired record's cases in _repair and _repair_final. Each test is
+written once, with both scopes; `cases_of` picks the ones a module runs.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from tests.component.engine.test_contract_ladder import (
 )
 from tests.component.engine.test_contract_ladder_deep_repair import _nested
 from tests.component.engine.test_contract_ladder_writer_limit import _limit_finding, _writer_limit_pairs
+from tests.param_cases import cases_of
 
 
 # The dispatcher's own tail (`_finish_tail_unverified`, what `run()` calls
@@ -74,7 +75,7 @@ def test_the_dispatcher_tail_after_a_shallow_differing_readback_is_the_control(
     assert _run_record(sup)["state"] == _SHALLOW_TAIL[scope]
 
 
-@pytest.mark.parametrize("scope", ["phase"])
+@pytest.mark.parametrize("scope", ["phase", "final"])
 @pytest.mark.parametrize("frames", [0, 150], ids=["test-stack", "deeper-stack"])
 @_SHAPES
 def test_the_dispatcher_tail_after_a_differing_readback_at_the_writer_limit_ends_as_a_shallow_one(
@@ -95,3 +96,8 @@ def test_the_dispatcher_tail_after_a_differing_readback_at_the_writer_limit_ends
     record = _run_record(sup)
     assert record["state"] == _SHALLOW_TAIL[scope]
     assert _gate_cures(sup) == []
+
+
+test_the_dispatcher_tail_after_a_differing_readback_at_the_writer_limit_ends_as_a_shallow_one = cases_of(
+    test_the_dispatcher_tail_after_a_differing_readback_at_the_writer_limit_ends_as_a_shallow_one,
+    scope="phase")

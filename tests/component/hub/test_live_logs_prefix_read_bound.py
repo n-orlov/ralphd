@@ -78,6 +78,7 @@ from tests.component.engine.test_d1_real_pirunner_active_iteration_reads_within_
 from tests.component.cli.test_log_render_bounded_tail import _count_transcript_bytes  # noqa: F401 (re-exported via _measured_call)
 from tests.component.hub.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
 from tests.covers import covers
+from tests.param_cases import cases_of
 
 # PRD Q's own canonical fixture, then both of its named silent-prelude
 # depths -- byte-for-byte the same three combinations
@@ -232,7 +233,7 @@ def _assert_bounded_and_exact(tmp_path, monkeypatch, prelude_count, gap_count,
 @covers("SPEC §11.4")
 @pytest.mark.parametrize("collapse", _COLLAPSE_KINDS)
 @pytest.mark.parametrize("surface", ["live", "disk"])
-@pytest.mark.parametrize("index_kind", ["rebuilt"])
+@pytest.mark.parametrize("index_kind", ["live", "rebuilt"])
 @pytest.mark.parametrize("prefix_name", _PREFIX_NAMES)
 @pytest.mark.parametrize("prelude_count,gap_count", _FIXTURES)
 def test_live_logs_prefix_stays_within_the_bound_and_renders_exactly(
@@ -247,6 +248,11 @@ def test_live_logs_prefix_stays_within_the_bound_and_renders_exactly(
     `N` lines of that SAME truncated prefix exactly."""
     _assert_bounded_and_exact(tmp_path, monkeypatch, prelude_count, gap_count,
                               prefix_name, index_kind, surface, collapse)
+
+
+test_live_logs_prefix_stays_within_the_bound_and_renders_exactly = cases_of(
+    test_live_logs_prefix_stays_within_the_bound_and_renders_exactly,
+    index_kind="rebuilt")
 
 
 @pytest.mark.parametrize("collapse", _INVALID_COLLAPSE_SIBLINGS)

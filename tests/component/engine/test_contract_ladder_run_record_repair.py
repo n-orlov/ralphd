@@ -1,8 +1,8 @@
 """A.1.2: the run record after a repair at the writer limit, phase-gate cases.
 
-The `scope="phase"` cases of one test, whose other scope is in
-test_contract_ladder_run_record_repair_final.py: same name, same body. The shapes and helpers come from
-test_contract_ladder_run_record.py.
+The test is moved here whole from test_contract_ladder_run_record.py, where its shapes and helpers
+are. This module runs its `scope="phase"` cases; test_contract_ladder_run_record_repair_final.py
+runs the `scope="final"` ones, so that no one module holds them all.
 """
 
 from __future__ import annotations
@@ -27,9 +27,10 @@ from tests.component.engine.test_contract_ladder_run_record import (
     _tail_from_depth,
 )
 from tests.component.engine.test_contract_ladder_writer_limit import _writer_limit_pairs
+from tests.param_cases import cases_of
 
 
-@pytest.mark.parametrize("scope", ["phase"])
+@pytest.mark.parametrize("scope", ["phase", "final"])
 @pytest.mark.parametrize("decision", ["matching", "later-matching"])
 @_SHAPES
 def test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list(
@@ -54,3 +55,8 @@ def test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated
                    if a["approach"] == 1]
         assert findings.same_json_value(gate["blocking"][0]["invalidates"],
                                         sent["invalidates"])
+
+
+test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list = cases_of(
+    test_the_run_record_after_a_repair_at_the_writer_limit_carries_the_validated_list,
+    scope="phase")
