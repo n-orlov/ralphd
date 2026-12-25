@@ -294,7 +294,13 @@ def fault_cycle(one: Proxied, mode: str) -> None:
     assert ended - set_by > DETECTION
     again = one.linked(WORKER, other_than=link)
     assert again > link
-    retried = one.command("run-1", NOTE, "note")  # asked again with the id while the reply is `pending`
+
+    def settled():
+        # asked again with the id while the reply is `pending`; any other reply is judged as it is
+        reply = one.look("command", id=NOTE, run="run-1", kind="note", arguments={})
+        return None if reply["state"] == "pending" else reply
+
+    retried = one.wait(settled, "the answer to the retry")
     assert retried == {"id": NOTE, "state": "answered", "answer": "ok", "result": count}
     said = one.said_of_note(CONTROLLER, "controller: command")
     assert f"is sent as command on link {link} of {NODES[WORKER]}" in said, said
