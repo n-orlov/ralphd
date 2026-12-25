@@ -321,33 +321,73 @@ def distributed(built: tuple[l2.Placement, ImageSet]) -> Iterator[Dist]:
             raise
 
 
+# Declared paths that are already as the daemon cleans them. Bare, --mount's parser would drop the CR
+# of a CRLF and refuse a value that ends in whitespace; the rest it, or a simpler flag, could cut.
+AS_DECLARED = [
+    "/a\r\nb", "/a\r\r\nb", "/a\r\n\r\nb",
+    "/sp ", "/tab\t", "/lf\n", "/cr\r", "/crlf\r\n", "/nbsp\u00a0", "/vt\x0b", "/ff\x0c", "/nel\u0085",
+    "/ls\u2028", "/wide\u3000",
+    "/c,d", '/say"so', "/it's", "/l\nf", "/c\rr", "/e=f", "/g:h", "/g:ro", "/bs\\x", "/in space",
+    "/\u00e9", "/fx-data", "/fx-data/in",
+]
+SPELLED_OTHERWISE = {"/fx-data/": "/fx-data", "/x/.": "/x", "//y//z/": "/y/z"}  # -> cleaned
+# Left out, the daemon refusing each at create however the request puts it: a relative path ("invalid
+# mount path: ... mount path must be absolute"; with no mount asked it makes a volume of its own
+# there), "/" ("destination can't be '/'") and a path holding a NUL ("invalid argument").
+
+
 def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
-    """The real daemon, on an image that declares volumes: the warm-up container holds a tmpfs on
-    each of them and no volume, and it is the stack's own, labelled, recorded and removed."""
+    """The real daemon, on an image that declares volumes under names a parser can alter: the warm-up
+    container holds a tmpfs at each declared path and no volume, a scenario's container a labelled and
+    recorded volume at each, and all of them are removed."""
     placement, images = built
-    declared = ["/fx-data", "/fx-data/", "/fx-data/in", "/fx,comma"]  # one path spelled twice
+    declared = [*AS_DECLARED, *SPELLED_OTHERWISE]
+    cleaned = {SPELLED_OTHERWISE.get(path, path) for path in declared}
+    by_bind_flag = [path for path in declared if ":" not in path]  # -v reads a colon as a bind
+    by_change = [path for path in declared if ":" in path]
     stack = l2.DistStack(placement, images, l2.attempt_id(), roles={"probe": "dist-worker"},
                          records=images.records)
     d = l2.Stack.d(stack, stack.endpoint)  # as `prepare` does: not cut to a scenario's deadline
     stack.ensure_images(d)
     tag = f"ralphd-l2-fixture-volumes:{stack.attempt}"
+
+    def inspect(what: str, oid: str, *kind: str):
+        return json.loads(d.out(*kind, "inspect", "--format", f"{{{{json {what}}}}}", oid))
+
     try:
-        seed = d.out("create", *label_args("--label", stack.labels()), images.ref("dist-worker"))
-        d.run("commit", "--change", f"VOLUME {json.dumps(declared)}", seed, tag)
-        stack.images = SimpleNamespace(ref=lambda _role: tag)
+        # `create -v` keeps a path as it is; a VOLUME instruction trims the whitespace around it
+        seed = d.out("create", *label_args("--label", stack.labels()),
+                     *[x for path in by_bind_flag for x in ("-v", path)], images.ref("dist-worker"))
+        d.run("commit", "--change", f"VOLUME {json.dumps(by_change)}", seed, tag)
+        assert set(inspect(".Config.Volumes", tag, "image")) == set(declared)
+        stack.images = SimpleNamespace(ref=lambda _role: tag, plan_role=lambda _role: None,
+                                       ensure_role=lambda *_args, **_kw: None)
         stack.warm_images(d)
         [(_, kind, warm)] = stack.objects
         assert kind == "container"
-        mounts = json.loads(d.out("inspect", "--format", "{{json .Mounts}}", warm))
-        assert sorted((m["Destination"], m["Type"]) for m in mounts) == [
-            (path, "tmpfs") for path in ("/fx,comma", "/fx-data", "/fx-data/in")]
-        labels = json.loads(d.out("inspect", "--format", "{{json .Config.Labels}}", warm))
-        assert stack.labels(**{ROLE_LABEL: "warm"}).items() <= labels.items()
+        mounts = inspect(".Mounts", warm)
+        print("warm-up:", ascii(sorted(m["Destination"] for m in mounts)))
+        assert {m["Destination"] for m in mounts} == cleaned
+        assert (len(mounts), {m["Type"] for m in mounts}) == (len(cleaned), {"tmpfs"})
+        assert stack.labels(**{ROLE_LABEL: "warm"}).items() <= inspect(
+            ".Config.Labels", warm).items()
+
+        stack.start()
+        mounts = inspect(".Mounts", stack.run("probe", "true"))
+        assert {m["Destination"] for m in mounts} == cleaned | {"/state"}
+        assert {m["Type"] for m in mounts} == {"volume"}
+        recorded = {oid for _, kind, oid in stack.objects if kind == "volume"}
+        assert len(mounts) == len(cleaned) + 1 and {m["Name"] for m in mounts} == recorded
+        for name in recorded:
+            assert stack.labels().keys() <= inspect(".Labels", name, "volume").keys()
+            assert inspect(".Labels", name, "volume")["ralphd.ci"] == stack.attempt
+        seeded = [m["Name"] for m in inspect(".Mounts", seed)]
     finally:
-        down = stack.down()  # the seed too, by its label
+        down = stack.down()  # the seed too, by its label, and with it the volumes `-v` made
         d.run("rmi", tag, check=False)
     assert down["unverified"] == []
     assert not any(ids for kinds in down["left"].values() for ids in kinds.values())
+    assert [v for v in seeded if d.run("volume", "inspect", v, check=False).returncode == 0] == []
 
 
 def test_restarts_during_a_live_run_keep_the_engine_and_a_queued_job_waits(built) -> None:

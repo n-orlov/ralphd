@@ -16,9 +16,7 @@ session's objects are left alone.
 from __future__ import annotations
 
 import contextlib
-import csv
 import functools
-import io
 import json
 import os
 import posixpath
@@ -622,12 +620,15 @@ fi
 """
 
 
-def _mount_value(*fields: str) -> str:
-    """``--mount``'s value. Docker reads it as one line of CSV, so a comma or a quote in a path has
-    to be quoted."""
-    out = io.StringIO()
-    csv.writer(out, lineterminator="").writerow(fields)
-    return out.getvalue()
+def _mount_value(*fields: str, dst: str) -> str:
+    """``--mount``'s value for a mount at ``dst``, a cleaned path, which the daemon cleans back to
+    ``dst`` from what it is sent. The command line reads the value as one line of CSV: it drops the
+    CR of a CRLF, so each CR before an LF is written twice, and it refuses a value that ends in
+    whitespace, so the destination ends in ``/.``, which the daemon's cleaning takes off again."""
+    fields = (*fields, f"dst={dst.removesuffix('/')}/.")
+    line = ",".join('"' + x.replace('"', '""') + '"' if set(x) & set(',"\r\n') else x
+                    for x in fields)
+    return line.replace("\r\n", "\r\r\n")
 
 
 class _Bounded(Docker):
@@ -817,7 +818,7 @@ class DistStack(Stack):
         its label."""
         for role in sorted(set(self.roles.values())):
             over = [x for target in self._declared_volumes(d, role)
-                    for x in ("--mount", _mount_value("type=tmpfs", f"dst={target}"))]
+                    for x in ("--mount", _mount_value("type=tmpfs", dst=target))]
             cid = self._make(d, "container", "create", "--name", self.name(f"warm-{role}"),
                              "--network", "none", *over,
                              *label_args("--label", self.labels(**{ROLE_LABEL: "warm"})),
@@ -874,7 +875,7 @@ class DistStack(Stack):
                 *(["--cpuset-cpus", cpus] if cpus else []),
                 *[x for volume, target in self.mounts[name]
                   for x in ("--mount", _mount_value("type=volume", f"src={volume}",
-                                                    f"dst={target}"))]]
+                                                    dst=target))]]
 
     def run(self, name: str, *command: str, env: Mapping[str, str] | None = None) -> str:
         """Start the container ``name`` (a key of ``roles``), reachable by that name."""

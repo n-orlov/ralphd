@@ -8,6 +8,7 @@ that combines the two names it: ``class Daemon(DistStackDaemon, TheFake)``."""
 from __future__ import annotations
 
 import csv
+import io
 import json
 import posixpath
 import re
@@ -28,10 +29,20 @@ def _clean(path: str) -> str:
 
 
 def _mount(value: str) -> dict:
-    """One ``--mount`` value as ``docker inspect`` lists it under ``Mounts``."""
-    keys = dict(field.partition("=")[::2] for field in next(csv.reader([value])))
-    return {"Type": keys["type"], "Name": keys.get("src", ""),
-            "Destination": _clean(keys["dst"])}
+    """One ``--mount`` value as ``docker inspect`` lists it under ``Mounts``, read as the command
+    line reads it (one line of CSV that drops the CR of a CRLF, no value with whitespace around it)
+    and then as the daemon does (an absolute destination other than ``/``, cleaned). Raises
+    ``ValueError`` with the refusal."""
+    line = io.StringIO(value.replace("\r\n", "\n"), newline="")
+    keys = dict(field.partition("=")[::2] for field in next(csv.reader(line, strict=True)))
+    if any(x != x.strip() for x in keys.values()):
+        raise ValueError("value should not have whitespace")
+    if not keys["dst"].startswith("/"):
+        raise ValueError(f"invalid mount path: {keys['dst']!r} mount path must be absolute")
+    destination = _clean(keys["dst"])
+    if destination == "/":
+        raise ValueError("invalid specification: destination can't be '/'")
+    return {"Type": keys["type"], "Name": keys.get("src", ""), "Destination": destination}
 
 
 class DistStackDaemon:
@@ -79,7 +90,10 @@ class DistStackDaemon:
         return res
 
     def _run(self, st: dict, a: list[str]) -> Result:
-        mounts = [_mount(a[i + 1]) for i, flag in enumerate(a) if flag == "--mount"]
+        try:
+            mounts = [_mount(a[i + 1]) for i, flag in enumerate(a) if flag == "--mount"]
+        except ValueError as exc:                       # refused before anything is made
+            return Result(1, "", str(exc))
         covered = {mount["Destination"] for mount in mounts}
         if len(covered) < len(mounts):
             return Result(1, "", "Duplicate mount point")

@@ -88,7 +88,7 @@ def test_every_container_network_and_volume_has_the_full_label_set_and_is_record
         run_all(stack)
         stack.helper("controller", "python", "-c", "pass")
         helper = next(a for _, a in rig.daemon.commands("create") if not is_warm(a))
-        assert "type=volume,src=l2-att-1-controller,dst=/state" in helper, "not on the catalogue"
+        assert "type=volume,src=l2-att-1-controller,dst=/state/." in helper, "not on the catalogue"
         recorded = {(e["kind"] + "s", e["id"]) for e in stack.records.events
                     if e["event"] == "stack.created"}
         held = {(kind, oid): labels for _, kind, oid, labels in rig.daemon.objects()}
@@ -107,7 +107,7 @@ def test_every_container_network_and_volume_has_the_full_label_set_and_is_record
                                     if stack.name(name) in a)
         assert helper[helper.index("--network") + 1] == NET
         assert ("networks", stack.network_id) in recorded
-        assert "type=volume,src=l2-att-1-controller,dst=/state" in rig.box(
+        assert "type=volume,src=l2-att-1-controller,dst=/state/." in rig.box(
             stack.ids["controller"])["flags"]["--mount"]
     assert rig.daemon.objects() == []
 
@@ -117,8 +117,8 @@ def test_a_volume_an_image_declares_is_mounted_from_a_labelled_volume(rig):
     with rig.up() as stack:
         run_all(stack)
         mounts = rig.box(stack.ids["worker-a"])["flags"]["--mount"]
-        assert mounts == ["type=volume,src=l2-att-1-worker-a,dst=/state",
-                          "type=volume,src=l2-att-1-worker-a-1,dst=/data"]
+        assert mounts == ["type=volume,src=l2-att-1-worker-a,dst=/state/.",
+                          "type=volume,src=l2-att-1-worker-a-1,dst=/data/."]
         volumes = rig.daemon.state[""]["volumes"]
         assert volumes["l2-att-1-worker-a-1"]["labels"]["ralphd.ci"] == "att-1"
     assert rig.daemon.objects() == []
@@ -133,6 +133,12 @@ def _assert_every_volume_is_ours(rig, stack) -> None:
     assert all(one["labels"]["ralphd.ci"] == stack.attempt for one in volumes.values())
 
 
+# Paths that --mount, given them bare, would alter (a CRLF) or refuse (whitespace at the end).
+CRLF_PATHS = ["/a\r\nb", "/a\r\r\nb", "/a\r\n\r\nb"]
+ENDING_IN_WHITESPACE = ["/sp ", "/tab\t", "/lf\n", "/cr\r", "/crlf\r\n", "/nbsp\u00a0",
+                        "/vt\x0b", "/ff\x0c", "/nel\u0085", "/ls\u2028", "/wide\u3000"]
+
+
 @pytest.mark.parametrize(("declared", "mounted"), [
     pytest.param({"dist-worker": ["/data"]}, {"dist-worker": ["/data"]}, id="one-path"),
     pytest.param({"dist-controller": ["/state", "/var/log"], "dist-worker": ["/data", "/data/in"]},
@@ -143,6 +149,9 @@ def _assert_every_volume_is_ours(rig, stack) -> None:
                  id="paths-that-need-quoting-or-cleaning"),
     pytest.param({"dist-worker": ["/cache", "/cache/", "/state/"]},
                  {"dist-worker": ["/cache", "/state"]}, id="one-path-spelled-twice"),
+    pytest.param({"dist-worker": CRLF_PATHS}, {"dist-worker": CRLF_PATHS}, id="a-crlf-in-a-path"),
+    pytest.param({"dist-worker": ENDING_IN_WHITESPACE}, {"dist-worker": ENDING_IN_WHITESPACE},
+                 id="paths-ending-in-whitespace"),
 ])
 def test_a_warm_up_mounts_a_tmpfs_on_every_path_its_image_declares(rig, declared, mounted):
     rig.daemon.image_volumes.update(declared)
@@ -158,6 +167,35 @@ def test_a_warm_up_mounts_a_tmpfs_on_every_path_its_image_declares(rig, declared
                 (path, "tmpfs") for path in mounted.get(role, []))
         run_all(stack)                          # the scenario's own containers mount our volumes
         _assert_every_volume_is_ours(rig, stack)
+    assert rig.daemon.objects() == []
+
+
+def test_the_scenarios_own_volumes_are_mounted_where_the_image_declares_them(rig):
+    declared = CRLF_PATHS + ENDING_IN_WHITESPACE + ["/c,d \r\n", '/say "so" ']
+    rig.daemon.image_volumes["dist-worker"] = declared
+    with rig.up() as stack:
+        run_all(stack)
+        stack.helper("worker-a", "true")
+        workers = [box for box in rig.daemon.state[""]["containers"].values()
+                   if box["ref"] == rig.images.ref("dist-worker")
+                   and box["labels"][ROLE_LABEL] != "warm"]
+        assert len(workers) == 3                                    # two workers and the helper
+        for box in workers:
+            assert sorted(m["Destination"] for m in box["mounts"]) == sorted(declared + ["/state"])
+            assert {m["Type"] for m in box["mounts"]} == {"volume"}
+        _assert_every_volume_is_ours(rig, stack)
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize(("path", "refusal"), [
+    pytest.param("relative", "must be absolute", id="relative"),
+    pytest.param("relative ", "must be absolute", id="relative-before-a-space"),
+    pytest.param("/x/..", "can't be '/'", id="the-root"),
+])
+def test_a_declared_path_no_mount_may_take_ends_the_warm_up_with_nothing_made(rig, path, refusal):
+    rig.daemon.image_volumes["dist-worker"] = [path]
+    with pytest.raises(l2.DockerError, match=refusal), rig.up():
+        pytest.fail("never up")
     assert rig.daemon.objects() == []
 
 
