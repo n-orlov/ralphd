@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import __version__
 from .. import collapse_index, render_index, siblings
@@ -2108,7 +2108,7 @@ class LoopSupervisor:
         self, *, waive: object = None, accept: object = None,
         cure_rounds: object = None, approaches: object = None,
         note: str | None = None, note_name: str | None = None,
-        secret_handled: bool = False,
+        secret_handled: bool = False, principal: str | None = None,
     ) -> dict:
         """v0.36 requirement C: the ONE writer behind `ralphctl answer`,
         `POST /answer` and the hub's answer panel. Answers the findings park
@@ -2123,7 +2123,12 @@ class LoopSupervisor:
           (`approaches` N grants N approaches first when none is left); every
           blocking finding waived is a verdict `verified`;
         * `note` is recorded as a ruling (`RunDir.add_ruling`, the
-          `write_ruling` store) that reaches both judges and planning.
+          `write_ruling` store) that reaches both judges and planning; the
+          ruling file names `principal`, who sent the answer, when given.
+
+        `principal` is also on the outcome record (so on `inputAnswer` and
+        `input.answered`) and on every waiver the answer writes; without one
+        neither has the key.
 
         Nothing is written when the answer is refused
         (`answering.AnswerRefused`, naming what does apply). On success the
@@ -2140,25 +2145,25 @@ class LoopSupervisor:
             return self._answer_secret(question, secret_handled, waive=waive,
                                        accept=accept, cure_rounds=cure_rounds,
                                        approaches=approaches, note=note,
-                                       note_name=note_name)
+                                       note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.VERIFIED_UNCHANGED_KIND):
             return self._answer_verified_unchanged(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.PETITION_HOLD_KIND):
             return self._answer_petition_hold(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if isinstance(question, dict) and question.get("kind") == (
                 state.DEAD_END_KIND):
             return self._answer_dead_end(
                 question, secret_handled, waive=waive, accept=accept,
                 cure_rounds=cure_rounds, approaches=approaches, note=note,
-                note_name=note_name)
+                note_name=note_name, principal=principal)
         if secret_handled:
             raise answering.AnswerRefused(
                 "--secret-handled answers a `secret` question, and this run's "
@@ -2211,8 +2216,9 @@ class LoopSupervisor:
                 or "(no clause)",
                 finding=str(finding.get("text") or "").strip()
                 or str(finding.get("clause") or "(no finding text)"),
-                judge=judge, note=note_text))
-        ruling_file = (self.run.add_ruling(note_text, note_name)
+                judge=judge, note=note_text, principal=principal))
+        ruling_file = (self.run.add_ruling(note_text, note_name,
+                                           principal=principal)
                        if note_text else None)
         if plan.outcome == answering.OUTCOME_CURE:
             self.set_cure_pass_ceiling(
@@ -2235,6 +2241,8 @@ class LoopSupervisor:
             # v0.43 A.8: the carry-out of a cure from this park records the
             # cure edge on a peer-gate rejection (`gateRejectionEnding`).
             record["trigger"] = ladder.TRIGGER_LAST_CURE_PASS
+        if principal is not None:
+            record["principal"] = principal
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2255,18 +2263,26 @@ class LoopSupervisor:
                 "one (the park stays held)")
         return note.strip()
 
-    def _record_park_answer_note(self, record: dict, note_text: str | None,
-                                 note_name: str | None) -> None:
-        """Record the validated note as a ruling under `rulings/` and carry
-        its file name as `rulingFile` on the answer record (only when a note
-        was sent: an answer without one keeps its exact payload)."""
+    def _record_park_answer(self, record: dict, note_text: str | None,
+                                 note_name: str | None,
+                                 principal: str | None) -> None:
+        """Put on the answer record of a special-kind park who sent the
+        answer, when the request named one, then record the validated note as
+        a ruling under `rulings/` and carry its file name as `rulingFile`
+        (only when a note was sent: an answer with neither keeps its exact
+        payload)."""
+        if principal is not None:
+            record["principal"] = principal
         if note_text is None:
             return
-        record["rulingFile"] = self.run.add_ruling(note_text, note_name)
+        record["rulingFile"] = self.run.add_ruling(note_text, note_name,
+                                                   principal=principal)
 
     def _answer_petition_hold(self, question: dict, secret_handled: bool,
                               note: str | None = None,
-                              note_name: str | None = None, **others) -> dict:
+                              note_name: str | None = None,
+                              principal: str | None = None,
+                              **others) -> dict:
         """v0.38 A.5: the park's answer is the operator's `ralphctl amend`
         ruling (waiver or status), recorded host-side and applied by the
         worker loop; `ralphctl answer <run>` with no option only releases
@@ -2288,14 +2304,15 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []]}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
     def _answer_dead_end(self, question: dict, secret_handled: bool,
                          note: str | None = None,
-                         note_name: str | None = None, **others) -> dict:
+                         note_name: str | None = None,
+                         principal: str | None = None, **others) -> dict:
         """v0.41 A: `ralphctl answer <run>` with no option releases a
         `dead_end` park after the operator repaired the plan. The worker
         loop re-reads it from the top: a plan that is still stuck parks
@@ -2312,7 +2329,7 @@ class LoopSupervisor:
                   "deadEndKind": question.get("deadEndKind"),
                   "approach": question.get("approach"),
                   "tasks": list(question.get("tasks") or [])}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2322,6 +2339,7 @@ class LoopSupervisor:
                                    secret_handled: bool,
                                    note: str | None = None,
                                    note_name: str | None = None,
+                                   principal: str | None = None,
                                    **others) -> dict:
         """v0.38 B.2: `ralphctl answer <run>` with no option releases the
         `verified_unchanged` park. The run re-enters `review`, which
@@ -2341,14 +2359,15 @@ class LoopSupervisor:
         record = {"outcome": "verified_unchanged_released",
                   "kind": state.VERIFIED_UNCHANGED_KIND,
                   "approach": question.get("approach")}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
     def _answer_secret(self, question: dict, secret_handled: bool,
                        note: str | None = None,
-                       note_name: str | None = None, **others) -> dict:
+                       note_name: str | None = None,
+                       principal: str | None = None, **others) -> dict:
         """C.5: the one answer to a `secret` question is `--secret-handled`.
         Refused while the commit scan of the offending range still hits (the
         refusal names the hit's sha, part and variable, never the value);
@@ -2375,7 +2394,7 @@ class LoopSupervisor:
         record = {"outcome": "secret_handled", "kind": "secret",
                   "approach": question.get("approach"),
                   "baseSha": question.get("baseSha")}
-        self._record_park_answer_note(record, note_text, note_name)
+        self._record_park_answer(record, note_text, note_name, principal)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()
@@ -3247,6 +3266,10 @@ class LoopSupervisor:
         is ralphctl's job, and RALPHD_SELF_CONTAINER_ID names the one id
         never to touch. The prompt states the rule *and* the why -- a bare
         prohibition tends to get "optimised" away by the next model.
+
+        Every label is written with the run's own prefix, what the reaps take
+        follows `RALPHD_DOCKER_REAP`, and the removal command leaves
+        `<prefix>.reap=no`, as every reap does.
         """
         host_ws = os.environ.get("RALPHD_HOST_WORKSPACE")
         host_wss = os.environ.get("RALPHD_HOST_WORKSPACES")
@@ -3254,6 +3277,40 @@ class LoopSupervisor:
         if not host_ws and not host_wss and not host_run:
             return ""
         run_id = os.environ.get("RALPHD_RUN_ID", "")
+        prefix = siblings.job_label_prefix()
+        run, role, reap, keep = (siblings.label_key(name, prefix)
+                                 for name in ("run", "role", "reap", "keep"))
+        filters = (f"--filter label={run}=$RALPHD_RUN_ID "
+                   f"--filter label={role}=sibling")
+        # an image's labels pass to every container made from it, so a build
+        # is labelled only under the default prefix
+        default = prefix == siblings.DEFAULT_LABEL_PREFIX
+        build_label = f"--label {run}=$RALPHD_RUN_ID " if default else ""
+        images_note = "label them too, and " if default else ""
+        reaped = {
+            "all": (
+                "every container you create through this docker socket is "
+                "labelled as this run's sibling, whatever labels you give it, "
+                "and is removed when the run ends and by `ralphctl "
+                f"stop`/`rm`; `{keep}` is ignored. Start nothing here that "
+                "must outlive the job."),
+            "all-but-kept": (
+                "every container you create through this docker socket is "
+                "labelled as this run's sibling and is removed when the run "
+                "ends and by `ralphctl stop`/`rm`, except one you create with "
+                f"`--label {keep}=1`: it is labelled `{reap}=no` and left on "
+                "the host."),
+        }.get(os.environ.get("RALPHD_DOCKER_REAP", ""), (
+            f"when the run ends, the containers labelled both `{run}` with "
+            f"this run's id and `{role}=sibling` are removed; `ralphctl "
+            f"stop`/`rm` remove those labelled `{run}` with this run's id, "
+            f"whatever their role. Both leave every container labelled "
+            f"`{reap}=no`, even one that carries those labels. The docker "
+            "socket sets that label itself, whatever value you give it: a "
+            f"container you create without `{run}` naming this run (neither "
+            f"your command nor its image sets it) gets `{reap}=no` and is left "
+            f"on the host, also when you label it `{role}=sibling`. So give "
+            "what you want removed both labels."))
         lines = ["\n## Docker siblings\n",
                  ("The host docker socket is mounted: `docker` starts SIBLING "
                   "containers on the HOST daemon, not children of this container.\n"),
@@ -3275,23 +3332,23 @@ class LoopSupervisor:
         self_id_shown = f" (= `{self_id}`)" if self_id else ""
         lines.append(
             f"- Label every sibling with BOTH `--label "
-            f"ralphd.run=$RALPHD_RUN_ID` (= `{run_id}`) and `--label "
-            "ralphd.role=sibling` so it gets reaped with this job and can be "
+            f"{run}=$RALPHD_RUN_ID` (= `{run_id}`) and `--label "
+            f"{role}=sibling` so it gets reaped with this job and can be "
             "told apart from the job container; prefer `--rm` for anything "
             "short-lived.\n"
+            f"- **What gets reaped:** {reaped}\n"
             "- **Never clean up by the run label alone.** THIS container — the "
-            "job itself — also carries `ralphd.run=$RALPHD_RUN_ID` (plus "
-            "`ralphd.role=job`), so `docker rm -f $(docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID)` kills the run mid-iteration: "
+            f"job itself — also carries `{run}=$RALPHD_RUN_ID` (plus "
+            f"`{role}=job`), so `docker rm -f $(docker ps -aq --filter "
+            f"label={run}=$RALPHD_RUN_ID)` kills the run mid-iteration: "
             "the agent process dies, the iteration's work and transcript are "
             "lost, and the run dir is left non-terminal. Always add the role "
             "filter so the query can only ever match siblings:\n"
-            "  - list: `docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID --filter "
-            "label=ralphd.role=sibling`\n"
-            "  - remove: `docker rm -f $(docker ps -aq --filter "
-            "label=ralphd.run=$RALPHD_RUN_ID --filter "
-            "label=ralphd.role=sibling)`\n"
+            f"  - list: `docker ps -aq {filters}`\n"
+            f"  - remove: `docker ps -a {filters} --format "
+            f"'{{{{.ID}}}} {{{{.Label \"{reap}\"}}}}' "
+            "| awk '$2 != \"no\" {print $1}' | xargs -r docker rm -f`, which "
+            f"leaves those labelled `{reap}=no`\n"
             f"- `$RALPHD_SELF_CONTAINER_ID`{self_id_shown} is this job's own "
             "container: never `docker stop`/`rm`/`kill` it, and never pass it "
             "to a command that removes what it lists.\n"
@@ -3302,7 +3359,7 @@ class LoopSupervisor:
             "with mid-run, with the two-filter form above.\n"
             "- Images you build and volumes you create live on the HOST and "
             "outlive this job (`ralphctl stop`/`rm` reap labeled *containers* "
-            "only) — label them too, and delete any you did not mean to keep.\n"
+            f"only) — {images_note}delete any you did not mean to keep.\n"
             "- **Need a toolchain this image lacks?** Run it in a sibling "
             "instead of trying to install it: this image is deliberately thin "
             "(Python/Node) and `agent` cannot `apt-get`. Proven working this "
@@ -3311,10 +3368,10 @@ class LoopSupervisor:
             "  - Commit a small `ci/Dockerfile` (base image + just that "
             "toolchain) and a `ci/run.sh` wrapper in the target repo, so the "
             "setup is reproducible without you, then build it here: "
-            "`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`\n"
+            f"`docker build -t <repo>-ci {build_label}ci/`\n"
             "  - Run each command in a throwaway sibling: `docker run --rm "
-            "--user 1000:1000 --label ralphd.run=$RALPHD_RUN_ID "
-            "--label ralphd.role=sibling "
+            f"--user 1000:1000 --label {run}=$RALPHD_RUN_ID "
+            f"--label {role}=sibling "
             f"-v {ws_mount}:/workspace -w /workspace <repo>-ci <cmd>`\n"
             "  - `--user 1000:1000` is mandatory (this container and the host "
             "user are both uid 1000): a root sibling leaves root-owned files "
@@ -5845,7 +5902,8 @@ class LoopSupervisor:
         `ralphd.run=<run>` AND `ralphd.role=sibling`, never the run label
         alone -- this process runs inside the job container, which carries
         the first label too. Best effort: it emits `siblings.reaped` with the
-        count and any per-container error, and never changes the outcome.
+        count and any per-container error, and never changes the outcome. Both
+        labels carry the run's prefix (`siblings.job_label_prefix()`).
         `self.docker_runner` is the seam a test replaces with a fake client.
         """
         if final_state not in self._SIBLING_REAP_STATES:
@@ -5855,7 +5913,8 @@ class LoopSupervisor:
         try:
             runner = self.docker_runner or siblings.docker_runner()
             result = siblings.reap_siblings(self.cfg.run_id, runner,
-                                            sibling_only=True)
+                                            sibling_only=True,
+                                            prefix=siblings.job_label_prefix())
             self.run.emit("siblings.reaped", state=final_state,
                           **result.event_fields())
         except Exception as exc:  # never let a reap change the outcome
@@ -11082,9 +11141,11 @@ class LoopSupervisor:
             "validated|skipped <reason>` or "
             f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
             f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}`"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason=state.PETITION_HOLD_INPUT_TRIGGER,
+            question=question, task_ids=held_task_ids,
+            send=self._notify_input_event)
 
     def _park_for_commit_secret(self, base_sha: str | None,
                                 head_sha: str | None) -> None:
@@ -11144,24 +11205,26 @@ class LoopSupervisor:
             f"(secret in a commit; variable {hit.get('variable') or 'unknown'}); "
             f"`ralphctl answer {self.cfg.run_id} --secret-handled` answers "
             "it once the commit scan of the range is clean"))
-        if self.notifier is not None:
-            sha = hit.get("sha")
-            fault_lines = [
-                f"sha: {sha[:12] if sha else 'unknown'}",
-                f"part: {hit.get('part') or 'unknown'}",
-                f"variable: {hit.get('variable') or 'unknown'}",
-                "kind: secret (never expires)",
-            ]
-            answer_cmd = (
-                f"ralphctl answer {self.cfg.run_id} --secret-handled "
-                f"(refused while the commit scan of "
-                f"{(base_sha or 'the start')[:12]}..{(head_sha or 'HEAD')[:12]} "
-                "still hits: remove or rewrite the offending commit first; "
-                "a ruling does not release this park)")
-            digest = self._pause_escalation_digest_text(
-                state.SECRET_INPUT_TRIGGER, approach, answer_cmd, fault_lines)
-            self._notify_escalation_delivery(
-                digest, reason=state.SECRET_INPUT_TRIGGER)
+        sha = hit.get("sha")
+        fault_lines = [
+            f"sha: {sha[:12] if sha else 'unknown'}",
+            f"part: {hit.get('part') or 'unknown'}",
+            f"variable: {hit.get('variable') or 'unknown'}",
+            "kind: secret (never expires)",
+        ]
+        answer_cmd = (
+            f"ralphctl answer {self.cfg.run_id} --secret-handled "
+            f"(refused while the commit scan of "
+            f"{(base_sha or 'the start')[:12]}..{(head_sha or 'HEAD')[:12]} "
+            "still hits: remove or rewrite the offending commit first; "
+            "a ruling does not release this park)")
+        self._escalation_message(
+            self._pause_escalation_digest_text(
+                state.SECRET_INPUT_TRIGGER, approach, answer_cmd, fault_lines),
+            stage="raised", reason=state.SECRET_INPUT_TRIGGER,
+            question=question,
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason=state.SECRET_INPUT_TRIGGER))
 
     def _commit_range_scan_hit(self, question: dict) -> dict | None:
         """The commit scan of a `secret` question's offending range, now:
@@ -13055,18 +13118,19 @@ class LoopSupervisor:
             reason="verdict_gate_operator_input_needed", judge="verdict_gate",
             trigger=trigger or self._input_trigger(blocking),
             blocking=blocking, approach=approach)
-        if self.notifier is not None:
-            # The delivered digest names the `--cure-passes` lever on
-            # exactly the condition the full escalation text does: only an
-            # all-curable rejection can take a cure pass once the ceiling
-            # is raised; a mixed/all-incurable one takes its merits tail
-            # whatever the ceiling.
-            digest = self._operator_escalation_digest_text(
+        # The delivered digest names the `--cure-passes` lever on exactly
+        # the condition the full escalation text does: only an all-curable
+        # rejection can take a cure pass once the ceiling is raised; a
+        # mixed/all-incurable one takes its merits tail whatever the ceiling.
+        self._escalation_message(
+            self._operator_escalation_digest_text(
                 "verdict_gate_operator_input_needed", approach, findings_list,
                 cure_preview={}, cure_pass_ceiling_spent=all_curable,
-                replan_available=replan_available)
-            self._notify_escalation_delivery(
-                digest, reason="verdict_gate_operator_input_needed")
+                replan_available=replan_available),
+            stage="raised", reason="verdict_gate_operator_input_needed",
+            question=self._parked_input_question(),
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason="verdict_gate_operator_input_needed"))
 
     async def _verdict_gate_verdict(
             self, result) -> tuple[bool, dict | None, str | None]:
@@ -14274,8 +14338,9 @@ class LoopSupervisor:
                             heldTaskIds=held_task_ids,
                             dependentTaskIds=dependent_ids,
                             escalation=hold_text)
-                        if self.notifier is not None:
-                            self._notify(hold_text)
+                        self._escalation_message(
+                            hold_text, stage="raised", reason="petition_held",
+                            task_ids=held_task_ids, send=self._notify)
                     # v0.38 A.4: the episode runs on the FIRST hold, before
                     # any no-task worker iteration is spent.
                     episode_ran = (
@@ -19432,7 +19497,10 @@ class LoopSupervisor:
             reason=self.PHASE_GATE_PARK_REASON, judge=judge,
             trigger=decision.trigger or "cure_rounds_spent",
             blocking=blocking, approach=approach, plan_phase=pid)
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised", reason=self.PHASE_GATE_PARK_REASON,
+            question=self._parked_input_question(), plan_phase=pid,
+            send=self._notify_input_event)
         self._advance("worker", "paused", self.PHASE_GATE_PARK_REASON)
         return ("advance", "paused", self.PHASE_GATE_PARK_REASON)
 
@@ -19756,9 +19824,10 @@ class LoopSupervisor:
                "review already returned VERIFIED")
             + " on this HEAD and these task statuses; not dispatching it "
             "again"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason=state.VERIFIED_UNCHANGED_INPUT_TRIGGER,
+            question=question, send=self._notify_input_event)
         self._advance(judge, "paused", "verified_unchanged")
         return ("advance", "paused", "verified_unchanged")
 
@@ -20038,14 +20107,19 @@ class LoopSupervisor:
             # Only a run that really parked (and so announced the park)
             # announces the timeout: `operator_input_needed_pause: false`
             # never leaves `running` and sends nothing.
-            self._notify_input_event("\n".join([
-                f"run {self.cfg.run_id}: the input timeout fired on an "
-                "unanswered park",
-                f"judge: {judge}",
-                f"trigger: {question.get('trigger')}",
-                f"expiresAt: {question.get('expiresAt')}",
-                f"outcome taken: {self._timeout_outcome_sentence(question)}",
-            ]))
+            self._escalation_message(
+                "\n".join([
+                    f"run {self.cfg.run_id}: the input timeout fired on an "
+                    "unanswered park",
+                    f"judge: {judge}",
+                    f"trigger: {question.get('trigger')}",
+                    f"expiresAt: {question.get('expiresAt')}",
+                    "outcome taken: "
+                    f"{self._timeout_outcome_sentence(question)}",
+                ]),
+                stage="timed_out", reason=question.get("trigger"),
+                question=question, plan_phase=question.get("planPhase"),
+                send=self._notify_input_event)
         if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
             return self._rejection_cure_outcome(
                 judge, approach, last_round=(
@@ -20373,14 +20447,18 @@ class LoopSupervisor:
                       expiresAt=question.get("expiresAt"),
                       timeoutMin=self.cfg.input_timeout_min,
                       planPhase=question.get("planPhase"))
-        self._notify_input_event("\n".join([
-            f"run {self.cfg.run_id}: the input timeout fired on an "
-            "unanswered park",
-            f"plan phase: {question.get('planPhase')}",
-            f"judge: {judge}",
-            f"trigger: {question.get('trigger')}",
-            f"outcome taken: {outcome}",
-        ]))
+        self._escalation_message(
+            "\n".join([
+                f"run {self.cfg.run_id}: the input timeout fired on an "
+                "unanswered park",
+                f"plan phase: {question.get('planPhase')}",
+                f"judge: {judge}",
+                f"trigger: {question.get('trigger')}",
+                f"outcome taken: {outcome}",
+            ]),
+            stage="timed_out", reason=question.get("trigger"),
+            question=question, plan_phase=question.get("planPhase"),
+            send=self._notify_input_event)
         taken = await self._take_phase_input_outcome(
             str(question.get("planPhase")), judge, outcome)
         if taken[:2] == ("advance", "paused"):
@@ -20656,7 +20734,10 @@ class LoopSupervisor:
             blocking=blocking, approach=approach,
             unruled_petitions=(self._review_unruled_petitions
                                if review else None))
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised", reason=reason,
+            question=self._parked_input_question(),
+            send=self._notify_input_event)
 
     def _replace_cut_last_cure_pass_question(
             self, question: object) -> dict | None:
@@ -20721,7 +20802,11 @@ class LoopSupervisor:
             **self._escalation_preview_fields(approach, {}))
         self.run.emit("input.parked", **{k: v for k, v in replacement.items()
                                          if k != "parkedAt"})
-        self._notify_input_event(text)
+        self._escalation_message(
+            text, stage="raised",
+            reason=self.run.read_status().get("pauseReason"),
+            question=replacement, plan_phase=replacement.get("planPhase"),
+            send=self._notify_input_event)
         return replacement
 
     def _review_rejection_curable_findings(self, approach: int) -> bool:
@@ -21233,6 +21318,34 @@ class LoopSupervisor:
             log.exception("input-park notification failed for run %s",
                           self.cfg.run_id)
 
+    def _escalation_message(
+        self, text: str, *, stage: str, reason: str | None,
+        send: Callable[[str], None], question: dict | None = None,
+        plan_phase: str | None = None, task_ids: Iterable[str] = (),
+    ) -> None:
+        """The ONE way an escalation message leaves the engine: write its
+        `notification.escalation` event, whether or not a notifier is
+        configured, then hand `text` to `send` when one is. Callers have
+        already put the park or `operator_escalation` it reports on disk.
+        `send` owns retries, so they write no further event."""
+        run_id = self.cfg.run_id
+        hub_line = f"hub: {self._hub_deep_link()}"
+        message = "\n".join(
+            line for line in text.split("\n") if line != hub_line)
+        self.run.emit(
+            run_record.NOTIFICATION_ESCALATION_EVENT, runId=run_id,
+            stage=stage, reason=reason, approach=self._current_approach(),
+            planPhase=plan_phase,
+            question=None if question is None else {
+                key: question.get(key)
+                for key in ("kind", "trigger", "expiresAt")},
+            taskIds=list(task_ids), hubPath=f"/#/run/{run_id}",
+            # scrubbed before the cut: a value the cut halves would get past
+            # `emit`'s own scrub
+            text=redact.scrub_text(message)[:MAX_NOTIFY_CHARS])
+        if self.notifier is not None:
+            send(text)
+
     def _input_reminder_epoch(self, question: dict | None) -> float | None:
         """When the park's one reminder is due: 10 minutes before `expiresAt`,
         at half the timeout when the timeout is under 20 minutes. None when
@@ -21266,7 +21379,11 @@ class LoopSupervisor:
             f"if unanswered: {self._timeout_outcome_sentence(question)}",
             f"answer: ralphctl answer {self.cfg.run_id}",
         ]
-        self._notify_input_event("\n".join(lines))
+        self._escalation_message(
+            "\n".join(lines), stage="reminder",
+            reason=question.get("trigger"), question=question,
+            plan_phase=question.get("planPhase"),
+            send=self._notify_input_event)
 
     def _operator_escalation_digest_text(
         self, reason: str, approach: int, findings_list: list[dict] | None,
@@ -21685,12 +21802,15 @@ class LoopSupervisor:
                 blocking, reviewer_escalation=reviewer_escalation),
             blocking=blocking, approach=approach,
             unruled_petitions=self._review_unruled_petitions)
-        if self.notifier is not None:
-            self._notify_escalation_delivery(self._operator_escalation_digest_text(
+        self._escalation_message(
+            self._operator_escalation_digest_text(
                 "operator_input_needed", approach, findings_list,
                 effective_preview, cure_pass_ceiling_spent,
                 replan_available=replan_available),
-                reason="operator_input_needed")
+            stage="raised", reason="operator_input_needed",
+            question=self._parked_input_question(),
+            send=lambda digest: self._notify_escalation_delivery(
+                digest, reason="operator_input_needed"))
 
     def _ruling_honoured_for_approach(self, approach: int) -> dict | None:
         """Task 015 (PRD requirement A.4, #224): does a recorded operator
@@ -23006,10 +23126,15 @@ class LoopSupervisor:
         if reason == "resolver":
             self._park_for_dead_end(kind, task_ids, asked=question)
             return
-        self._notify_input_event(
+        self._escalation_message(
             f"run {self.cfg.run_id}: dead end ({kind}) escalated to the "
             f"operator, reason: {reason}. Tasks involved: "
-            f"{', '.join(task_ids) or 'none'}")
+            f"{', '.join(task_ids) or 'none'}",
+            stage="raised",
+            reason=("dead_end_budget" if reason == "budget"
+                    else "dead_end_contract"),
+            task_ids=task_ids,
+            send=self._notify_input_event)
 
     async def _dispatch_dead_end_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
@@ -23383,9 +23508,10 @@ class LoopSupervisor:
             f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
             f"`ralphctl answer {self.cfg.run_id}` releases it after the "
             "plan is repaired"))
-        if self.notifier is not None:
-            self._notify_input_event(
-                f"run {self.cfg.run_id} is parked in awaiting_input\n{text}")
+        self._escalation_message(
+            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
+            stage="raised", reason="dead_end", question=question,
+            task_ids=task_ids, send=self._notify_input_event)
 
     def _graph_fault_resolved(self) -> bool:
         """True when the plan as it stands holds a selectable task: what a

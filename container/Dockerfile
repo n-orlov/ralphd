@@ -102,6 +102,16 @@ FROM runtime
 COPY --chown=agent:agent . /opt/ralphd
 COPY --from=pip-packages /opt/pip-prefix/ /usr/local/
 
+# Docker access (SPEC.md 13.2): docker clients in the job use the usual socket path, which leads to
+# the labelling proxy's socket in the directory `ralphctl` mounts there. A launcher that still mounts
+# the daemon's socket at /var/run/docker.sock is followed through the link, and works as before. The
+# label tells `ralphctl` that this image can run the proxy, so its name does not follow the prefix.
+# Here and not in an earlier stage: CI's prebuilt job base ends before this stage, so it stays as is.
+RUN mkdir -p /var/run \
+    && rm -f /var/run/docker.sock \
+    && ln -s /run/ralphd-docker-proxy/docker.sock /var/run/docker.sock
+LABEL ralphd.docker-proxy=1
+
 # Requirement I (#48): NO `USER agent` here, on purpose. The engine starts as
 # root and immediately drops its *effective* uid to `agent` while keeping root
 # as its real and saved uid (src/ralphd/engine/privsep.py), so:

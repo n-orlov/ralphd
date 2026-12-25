@@ -2,6 +2,7 @@
   "src/ralphd/": "engine",
   "src/ralphd/__init__.py": "install",
   "src/ralphd/ambient_home_allowlist.py": "docs",
+  "src/ralphd/docker_proxy.py": "engine",
   "src/ralphd/siblings.py": "container",
   "src/ralphd/log_merge.py": "hub",
   "src/ralphd/render_index.py": "hub",

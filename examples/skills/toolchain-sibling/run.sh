@@ -16,11 +16,12 @@ CACHE_VOL="${CI_CACHE_VOL:-myrepo-ci-cache}"
 
 WS="${RALPHD_HOST_WORKSPACE:-$PWD}"   # host path, not this container's view
 # BOTH labels: the run label alone also matches the job container this agent
-# runs inside, so a cleanup filtered on it would delete the run. role=sibling
-# is what makes `--filter label=ralphd.run=$RALPHD_RUN_ID --filter
-# label=ralphd.role=sibling` safe to run from inside the job.
-LABEL=(--label ralphd.role=sibling)
-[ -n "${RALPHD_RUN_ID:-}" ] && LABEL+=(--label "ralphd.run=$RALPHD_RUN_ID")
+# runs inside, so a cleanup filtered on it would delete the run. The role label
+# is what makes a cleanup filtered on both safe to run from inside the job.
+# The labels start with the run's label prefix.
+LABEL=(--label "${RALPHD_RUN_LABEL_PREFIX:-ralphd}.role=sibling")
+[ -n "${RALPHD_RUN_ID:-}" ] &&
+  LABEL+=(--label "${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID")
 
 docker volume create "$CACHE_VOL" >/dev/null   # idempotent, unlabeled on purpose
 

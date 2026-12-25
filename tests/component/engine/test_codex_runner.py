@@ -31,7 +31,7 @@ from ralphd.engine.runner import CodexRunner, IterationResult
 from ralphd.harness import codex as codex_mod
 from ralphd.harness.codex import CODEX_EFFORT_TABLE
 from tests.conftest import sigint_default_for_children
-from tests.event_wait import wait_for_event_async
+from tests.event_wait import HeldCap, scaled, wait_for_event_async
 
 REPO = Path(__file__).resolve().parents[3]
 STUB = REPO / "tests" / "stub-codex" / "codex"
@@ -75,6 +75,17 @@ def _run(tmp_path: Path, name: str = "it", **kw) -> tuple[IterationResult, dict,
     obs_path = tmp_path / "observed.json"
     observed = json.loads(obs_path.read_text()) if obs_path.exists() else {}
     return result, observed, itdir
+
+
+_CLAIM_MARK = "<promise>COMPLETE</promise>"
+
+
+def _streamed(raw_log: Path, text: str) -> bool | None:
+    """True once the wrapper has written `text` to the raw log, else None."""
+    try:
+        return True if text in raw_log.read_text() else None
+    except FileNotFoundError:
+        return None
 
 
 def _config(obs: dict) -> dict:
@@ -1335,11 +1346,11 @@ def test_runner_interrupt_ends_the_iteration_aborted(tmp_path, monkeypatch):
 
     async def go():
         task = asyncio.ensure_future(runner.run(
-            "the prompt", transcript, model=MODEL_REF, timeout_s=60))
-        deadline = time.monotonic() + 30
-        while not observe.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(0.5)
+            "the prompt", transcript, model=MODEL_REF, timeout_s=scaled(60)))
+        # the stub installs its SIGINT handler before it streams this item
+        await wait_for_event_async(
+            lambda: _streamed(tmp_path / "it" / "output.codex.jsonl", "item.completed"),
+            what="the stub's first completed item in the raw log", bound=scaled(30))
         assert runner.interrupt()
         return await task
 
@@ -1492,30 +1503,14 @@ def test_a_cap_kill_keeps_the_workspace_edit_and_discards_the_completion_claim(
     monkeypatch.setattr(runner_mod, "SHUTDOWN_GRACE_S", 0.5)
     # The cap's 4 s count from the moment the claim is really in the raw
     # log, not from the spawn: on a loaded agent the stub can take longer
-    # than the cap to start and stream it (gate build 6 of
-    # v043-cures-converge-1 on bravo), so the cap fired first and the claim
-    # this test is about never reached the engine. The runner's own cap wait
-    # is held until that event, then runs unchanged.
+    # than the cap to start and stream it, so the cap fired first and the
+    # claim this test is about never reached the engine.
     raw_log = tmp_path / "it" / "output.codex.jsonl"
-    real_wait = asyncio.wait
-
-    def claim_streamed():
-        try:
-            return True if "<promise>COMPLETE</promise>" in raw_log.read_text() else None
-        except FileNotFoundError:
-            return None
-
-    async def cap_after_the_claim(fs, *args, timeout=None, **kw):
-        if timeout == 4:
-            await wait_for_event_async(
-                claim_streamed, what="the stub's completion claim in the raw log")
-        return await real_wait(fs, *args, timeout=timeout, **kw)
-
-    monkeypatch.setattr(runner_mod.asyncio, "wait", cap_after_the_claim)
-    t0 = time.monotonic()
+    cap = HeldCap(monkeypatch, runner_mod, 4, lambda: _streamed(raw_log, _CLAIM_MARK),
+                  what="the stub's completion claim in the raw log")
     result, _, itdir = _run(tmp_path, timeout_s=4)
     assert result.timed_out
-    assert time.monotonic() - t0 < 40
+    assert cap.since_armed() < scaled(40)
     # the claim really reached the engine before the cap: both streams carry it
     raw = (itdir / "output.codex.jsonl").read_text()
     assert '"agent_message"' in raw and "<promise>COMPLETE</promise>" in raw
@@ -1583,35 +1578,28 @@ def test_an_abort_takes_the_whole_process_group_of_codex_and_discards_the_claim(
     raw_path = tmp_path / "it" / "output.codex.jsonl"
     runner = CodexRunner(tmp_path / "ws", home_fn=lambda: tmp_path / "home")
     seen: dict = {}
-    real_wait = asyncio.wait
 
     def claim_streamed():
-        try:
-            return True if "<promise>COMPLETE</promise>" in raw_path.read_text() else None
-        except FileNotFoundError:
+        # the stub writes both files before it streams the claim, and is alive until the cap
+        if not _streamed(raw_path, _CLAIM_MARK):
             return None
+        seen["child"] = int(pidfile.read_text())
+        seen["leader"] = json.loads(observe.read_text())["pid"]
+        seen["pgid"] = os.getpgid(seen["child"])
+        return True
 
-    async def cap_after_the_claim(fs, *args, timeout=None, **kw):
-        if timeout == 6:
-            # The cap's 6 s count from the moment the claim is in the raw log,
-            # as in the cap-kill test above: on a loaded agent the stub can take
-            # longer to start than any fixed bound from the spawn. It writes the
-            # observation and its child's pid before it streams the claim, so
-            # both processes are read here, alive, before the cap runs.
-            await wait_for_event_async(
-                claim_streamed, what="the stub's completion claim in the raw log")
-            seen["child"] = int(pidfile.read_text())
-            seen["leader"] = json.loads(observe.read_text())["pid"]
-            seen["pgid"] = os.getpgid(seen["child"])
-        return await real_wait(fs, *args, timeout=timeout, **kw)
+    # The cap counts from the claim in the raw log, not from the spawn.
+    HeldCap(monkeypatch, runner_mod, 1, claim_streamed,
+            what="the stub's completion claim in the raw log")
 
-    monkeypatch.setattr(runner_mod.asyncio, "wait", cap_after_the_claim)
+    async def go():
+        return await runner.run("the prompt", transcript, model=MODEL_REF, timeout_s=1)
+
     # The child the stub leaves behind is only reachable by the group SIGINT if
     # it does not inherit an ignored one: the CI lanes run pytest behind a
     # backgrounded shell step, where SIGINT is SIG_IGN down the whole tree.
     with sigint_default_for_children():
-        result = asyncio.run(runner.run(
-            "the prompt", transcript, model=MODEL_REF, timeout_s=6))
+        result = asyncio.run(go())
     child, leader, pgid = seen["child"], seen["leader"], seen["pgid"]
     # codex and its child share one group, led by codex itself
     assert pgid == leader

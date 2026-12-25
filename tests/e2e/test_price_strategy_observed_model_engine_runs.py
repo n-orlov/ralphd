@@ -10,7 +10,6 @@ from tests.component.spend.test_price_strategy_derive import (
 )
 from ralphd.engine.state import format_cost
 from tests.flowlib import wait_engine_exit
-from tests.event_wait import scaled
 from tests.component.spend.test_price_strategy_observed_model import OBSERVED_PROVIDER, OBSERVED_MODEL
 
 # the gate runs these nodes, as it ran them below e2e
@@ -41,7 +40,7 @@ def observed_engine(tmp_path):
 
 def test_an_unpinned_engine_run_reports_derived_money(observed_engine):
     e = observed_engine()
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
+    assert wait_engine_exit(e, timeout=60) == 0
 
     metas = [json.loads(p.read_text())
              for p in sorted(e.run_dir.glob("iterations/*/meta.json"))]

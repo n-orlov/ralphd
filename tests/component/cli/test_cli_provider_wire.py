@@ -33,7 +33,9 @@ WIRED = {"wire": "openai-responses", "baseUrlEnv": "EXAMPLE_ENDPOINT",
 def ctl(tmp_path, capsys, monkeypatch, tmp_path_factory):
     """`ralphctl` in process over the in-process docker, on a temp registry."""
     with fake_docker_installed(monkeypatch, tmp_path_factory.mktemp("fake-docker")) as fake:
-        yield Ctl(tmp_path, capsys, fake)
+        runner = Ctl(tmp_path, capsys, fake)
+        runner.keep_containers = True  # a resume finds what start launched, and checks it
+        yield runner
 
 
 def mount_specs(argv: list[str]) -> list[str]:

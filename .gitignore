@@ -32,3 +32,6 @@ allure-results*/
 /junit/
 /previous/
 /.allure-tool-cache/
+
+# the isolated docker daemon of the e2e tests (tests/e2e/isolated_docker.py)
+.idd-*/

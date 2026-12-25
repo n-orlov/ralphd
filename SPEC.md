@@ -127,8 +127,8 @@ SonarQube — arrive as operator-prepared env files that the agent sources on de
 | **R5** | **"Done" is a claim; only verification is a verdict.** The worker's whole-plan `"plan_complete"` verdict (retiring the `<promise>COMPLETE</promise>` marker, v0.14 requirement O) gates entry to review and nothing else; the job succeeds only on the reviewer's own `{"verdict": "verified"}` contract report, and only when no steering is left unconsumed. A budget exhausted before review ever renders a judgement now **holds** — the run enters the non-terminal `exhausted` state with `verdict: null` (v0.24 requirements A–D, #169; named `exhausted` since v0.36) rather than being granted an extra off-budget review or ending terminal `failed`/`unverified` with the work done and nobody having looked at it — and a plan whose only unresolved tasks are `failed` ones is routed to review by the engine rather than left to stagnate (§5.3). | Otherwise a confident agent ends the job, and the two shapes that actually cost operators time recur: a "successful" run nobody re-checked, and a `failed/unverified` run whose work was in fact complete but whose last budgeted iteration went to finishing it instead of reviewing it. |
 | **R6** | **Secrets never reach disk or a transcript.** Credentials arrive as `<name>.env` files, are placed at `~/.creds/*.env` (mode `0600`) by the engine itself, and are never auto-exported into the agent's environment; only file *names* ever reach the run dir, the persisted job config, or a log line. On top of the prompt rule, redaction is **mechanical**: known secret values are scrubbed from `output.jsonl` at write time, from `events.jsonl` at emit time, and again as `GET /logs` serves. The redaction set is memory-only and no route returns it. | Otherwise one `cat` of a cred file, or one `docker inspect` of the engine container, writes a live token into host-visible history permanently — which prompt guidance alone demonstrably does not prevent. Persisting the redaction map to enable a second pass would put every secret on disk next to the transcript it protects, so that is forbidden too. |
 | **R7** | **Unknown cost reads as unknown, never as `$0.0000`.** An iteration with tokens but no provider-quoted price is marked `costPriced: false`; a run total mixing priced and unpriced iterations reads *partial*; an optional host-side pricing map may supply a *derived* cost, which lives in its own `costDerivedUSD` field with its own marker and is never merged into provider-reported `costUSD`. | Otherwise a 102M-token run reads as free, a cheap per-hat models table optimises against zeros, and no surface can distinguish "free" from "unmeasured". |
-| **R8** | **The engine cannot be killed by the agent it supervises.** The job container carries `ralphd.role=job` alongside `ralphd.run=<run-id>`, siblings carry `ralphd.role=sibling`, and the container is told its own name via `RALPHD_SELF_CONTAINER_ID`. Every documented cleanup command — prompt, skill example, docs — is the two-filter, sibling-only form. | Otherwise the idiom ralphd itself teaches deletes the job container mid-iteration: that iteration's work and transcript are lost and the run dir is left non-terminal, which is exactly how a run becomes a zombie that `status` reports as healthy and still-running. |
-| **R9** | **A job is resumable from its own run directory.** A fresh `ralphd-engine` over an existing run dir seeds `iterations_used` from the highest *completed* iteration, resumes the recorded approach, skips planning, and treats a topped-up `iterations` as remaining budget. `resume` reproduces the original `docker run` wiring from files (`llm-wiring.json`, `env-wiring.json`, `host.json`), not from the resuming shell. Concurrency is bounded by an exclusive `flock` on `<run-dir>/.lock`; an on-disk `schemaVersion` newer than the build refuses to run. | Otherwise recovery re-plans from scratch, or — worse — resumes into a credential-less container and fails instantly on every iteration because the `-e` flags only ever existed in the shell that typed `start`. Two engines over one run dir would interleave writes into `status.json` and `events.jsonl`. |
+| **R8** | **The engine cannot be killed by the agent it supervises.** The job container carries `ralphd.role=job` alongside `ralphd.run=<run-id>`, siblings carry `ralphd.role=sibling` (labels under the default prefix; another one takes the place of `ralphd`, §3.2), and the container is told its own name via `RALPHD_SELF_CONTAINER_ID`. Every documented cleanup command — prompt, skill example, docs — is the two-filter, sibling-only form. | Otherwise the idiom ralphd itself teaches deletes the job container mid-iteration: that iteration's work and transcript are lost and the run dir is left non-terminal, which is exactly how a run becomes a zombie that `status` reports as healthy and still-running. |
+| **R9** | **A job is resumable from its own run directory.** A fresh `ralphd-engine` over an existing run dir seeds `iterations_used` from the highest *completed* iteration, resumes the recorded approach, skips planning, and treats a topped-up `iterations` as remaining budget. `resume` reproduces the original `docker run` wiring from files (`launch.json`, `llm-wiring.json`, `env-wiring.json`), not from the resuming shell; a run without an intact launch record is resumed only with an explicit launch choice, never from `host.json`. Concurrency is bounded by an exclusive `flock` on `<run-dir>/.lock`; an on-disk `schemaVersion` newer than the build refuses to run. | Otherwise recovery re-plans from scratch, or — worse — resumes into a credential-less container and fails instantly on every iteration because the `-e` flags only ever existed in the shell that typed `start`. Two engines over one run dir would interleave writes into `status.json` and `events.jsonl`. |
 | **R10** | **The CLI's `--json` output is a stable machine interface.** Every command supports it, the schema is stable, human text goes to stderr on that path, and exit codes are documented (`0` success · `1` error · `2` usage · `3` unknown run · `4` API unreachable · `5` invalid in current state · `130` follow interrupted). Followers reconcile against live state: a terminal-state event ends a stream only when it is the log's last event *and* the engine is not live. | Otherwise the documented agent completion-wait (`ralphctl watch <id> --json \| jq …`) returns a *historical* `aborted` from before a resume and exits `0` while the job is still running — failing silently, successfully, and precisely after a crash recovery, which is when supervision matters most. |
 | **R11** | **Steering is never silently discarded.** A steering file is only marked consumed by a phase whose prompt tells the agent to act on it (`planning`, `worker`, `steer`); a `VERIFIED` verdict is refused while anything the exit gate names is outstanding — an **unsettled** steering file (deferred once through `steering_pending_at_verified`, so the ordinary dispatch loop routes it to the `steer` hat at absolute top priority) or a **non-terminal steering-origin task** (`settled` is not `done`, task 013/requirement I, #98); and every terminal `status.json` carries `unconsumedSteering`. | Otherwise a note accepted with `202` while the worker was in flight is recorded as consumed by a review iteration that was never going to act on it, or is stranded forever by a run that went terminal — and a terminal run never reads pending steering again. Gating on the *file* alone was not enough either: a message can be `consumed` with three quarters of the work it asked for undone. |
 | **R12** | **Zero environment coupling.** A job needs a docker daemon, a reachable LLM endpoint, and a writable directory. No cloud service, no CI, no secret manager, no corporate network; the container has no docker socket and no host network unless explicitly opted in. | Otherwise the thing cannot be run on a laptop, which is the only deployment target it has. |
@@ -269,7 +269,8 @@ no directory creation, no port bound, no lock taken — so they are safe to run 
 against a host with live jobs. Exit codes are disjoint and documented: `0` job
 succeeded, `1` job did not succeed, `2` no PRD at `/run/ralphd/prd.md` or
 `/config/prd.md`, `3` `EXIT_RUN_DIR_LOCKED` (another live engine holds
-`<run-dir>/.lock`), `4` `EXIT_SCHEMA_TOO_NEW`. `SIGTERM`/`SIGINT` to the engine abort
+`<run-dir>/.lock`), `4` `EXIT_SCHEMA_TOO_NEW`, `6` `EXIT_DOCKER_PROXY` (the
+docker proxy could not start, §13.2). `SIGTERM`/`SIGINT` to the engine abort
 the job and let the process wind down through the normal terminal path rather than
 dying mid-write. Task 009 (PRD v0.11 requirement D) adds one more: `5`
 `EXIT_UNROUTABLE_HAT_MODEL` — a configured hat's model ref names a provider
@@ -288,7 +289,8 @@ auth**; `--api-token` makes `Authorization: Bearer` mandatory on every route (§
 ### 3.2 The container model
 
 `ralphctl start` assembles one `docker run` invocation and records enough to
-reproduce it:
+reproduce it (shown under the default label prefix, `ralphd`; see "The label
+prefix" below):
 
 ```
 docker run -d --name ralphd-<run-id> --init \
@@ -302,7 +304,8 @@ docker run -d --name ralphd-<run-id> --init \
 ```
 
 - **The container name is chosen by the CLI**, in one place
-  (`job_container_name()` → `ralphd-<run-id>`), and doubles as
+  (`job_container_name()` → `ralphd-<run-id>` under the default prefix,
+  `<prefix>-<run-id>` in general), and doubles as
   `RALPHD_SELF_CONTAINER_ID`: docker accepts a name anywhere it accepts an id, and
   unlike the 64-hex id the name is known *before* `docker run` returns, so the agent
   can be told which container never to touch.
@@ -334,8 +337,209 @@ docker run -d --name ralphd-<run-id> --init \
   the *only* boundary between the job's API and the network; `doctor` flags the
   caveat rather than making the operator reconstruct it.
 - **Labels.** Both labels are always applied, with or without `--allow-docker`:
-  `ralphd.run=<run-id>` identifies the run, and `ralphd.role=job` distinguishes *this*
-  container from the siblings a job may start (§3.4).
+  the run label (`ralphd.run=<run-id>` under the default prefix) identifies the run,
+  and the role label (`ralphd.role=job`) distinguishes *this* container from the
+  siblings a job may start (§3.4).
+- **The label prefix.** The `ralphd` of the container name and of the labels is
+  `<prefix>`, `ralphd` by default: `RALPHD_LABEL_PREFIX`, else `label_prefix` in
+  `<registry>/config.yaml` (1 to 32 characters, a lower-case letter first, then
+  lower-case letters, digits, `_` or `.`, ending in a letter or digit; anything
+  else ends the command with exit `2`). One function in `siblings.py` gives the
+  container name and one the labels, for `start`, `resume`, `llm test` and both
+  reapers. Under another prefix the job container gets
+  `RALPHD_RUN_LABEL_PREFIX`, which the engine's reap reads and which is not the
+  setting of a `ralphctl` inside the job, and empty `ralphd.run` and
+  `ralphd.role` labels over any its image carries. Elsewhere in this document a
+  job container's name, or a container's run, role or reap label, written with
+  `ralphd` is the default one; a sentence that means the literal name under any
+  prefix says so. The image label `ralphd.docker-proxy` has no prefix.
+- **What a run records.** `<config-dir>/namespace.json`
+  (`{labelPrefix, containerId}`) holds the run's prefix and the id of its newest
+  job container. `start` writes it, with `containerId: null`, before it registers
+  callbacks or runs `docker run`, then the id from `docker run --cidfile`;
+  `resume` launches under the recorded prefix and records the new id. The run
+  dir would not do: the job can write it. `<config-dir>/docker-reap.json`
+  (`{docker_reap, setBy, at}`) holds the run's `docker_reap`, `caller`
+  (default), `all` or `all-but-kept`, for every run: `--docker-reap`, else
+  `docker_reap` in `<registry>/config.yaml`, else `caller` at `start`; the flag,
+  else the record, else `caller` at `resume`. Another value, or a record that
+  cannot be used and no flag, exits `2` before anything changes. With docker
+  access, the value decides how the labelling proxy marks what the job creates,
+  and no reap removes a container marked `<prefix>.reap=no` (§13.2).
+  `read_run_namespace` (`engine/state.py`) reads the prefix and tells apart `recorded`, `older`
+  (neither file: `ralphd`, while the installation's prefix is `ralphd`), `lost`
+  (a `docker_reap` record and no `namespace.json`) and `invalid`. A `start`
+  that reuses an id replaces both files, and writes them before any other file
+  of the run.
+- **The launch record.** `<config-dir>/launch.json` holds what a launch put on
+  the host: `{schema: 1, runId, workspace, workspaces, image, network,
+  mountSources}`. `workspace` is an absolute path or `null`, `workspaces` an
+  object of names (`--workspace`'s rule) to absolute paths, and at most one of
+  the two is set. `image` holds `image` (never `null`), `imageId`,
+  `imageSource`, `imageHash`, `imageBase` and `imageDockerfile` (string or
+  `null`). `network` is a name, or `null` for the default. `mountSources` maps
+  the host source of each mount of the LLM wiring to its resolved path, and a
+  volume's name to itself. One validator, `read_launch_record` and
+  `write_launch_record` (`engine/state.py`), serves both directions. A record
+  is **intact** when it is a regular file, opened without following a symlink,
+  of JSON at most 64 KiB (counted with `imageId`, as the file spells it, at
+  no less than the length of `"sha256:<64 hex>"`, so a record with a `null` or
+  a short id has room for the full one), with `schema` 1, this run's `runId`,
+  every field above of its type, and a `mountSources` entry for every mount in
+  `llm-wiring.json`. Anything else (missing, damaged, cut short, a symlink,
+  another run's, incomplete) is not intact, and the reader says why. An unknown
+  field is ignored. The writer puts the bytes it is about to write
+  through the reader's check, and refuses a record that would not read back.
+  `start` writes the record before `docker run`, with workspaces and wiring sources resolved, and again with the
+  image id docker observed once the container is up (if that write fails, it
+  warns and the first record stands). A record the writer refuses ends `start`
+  with exit `2` before `docker run`. A `start` drops the record a deleted run
+  of the id left, and one that fails leaves none: whatever fails up to the
+  write of `host.json` (a refused `docker run`, a docker client that cannot be
+  executed, an interrupt), it removes the record, then the container docker
+  made for this launch, by its id, then the run, control-token and config
+  directories. If that container cannot be removed, the directories stay
+  without the record, and stderr gives the commands that remove both. `rm` and
+  the hub's delete remove the record with the config directory. `resume` takes
+  the workspaces, the image and the network from an intact record (§13.1), and
+  writes what it ran once its container is up.
+- **A resume without an intact record** takes nothing from `host.json`. It
+  exits `2`, changes nothing and names the record's path, why it is not intact,
+  what the choice lacks and the options to add, unless the options give the
+  whole launch choice: the workspaces, as `--workspace DIR[:NAME]` (repeatable,
+  with `start`'s spelling, layout rule and checks, a name used twice being
+  refused too) or `--no-workspace`; and the image, as `--image REF` or
+  `--default-image` (what `resume` runs when nothing names an image:
+  `job.yaml`'s `base_image` recipe rebuilt, else the default image; for a
+  `dockerfile` recipe it is refused with exit `2`, naming `--image`).
+  `--network` stays optional;
+  without it the run gets the default network. The options are the consent:
+  `ralphctl` asks nothing on a terminal. The resume then goes on as any other,
+  resolves and records the workspaces and the LLM wiring's sources anew, and
+  writes the record once its container is up. With an intact record,
+  `--workspace`, `--no-workspace` and `--default-image` exit `2`. When the
+  prefix record (§3.2) refuses the run and the launch record refuses it too,
+  one message names both and the exit code is `5`. A run from before 0.44.0 has
+  no record, so its first resume needs the choice; `status`, `logs`, `runs`,
+  the hub and `doctor`'s reports read it as before. Automatic resume makes no
+  choice, so it cannot resume such a run: it reports it as refused (§8.8).
+- **One launch at a time.** `start` and `resume` hold an exclusive `flock` on
+  `<config-dir>/launch.lock` (`take_launch_lock`, `engine/state.py`).
+  `resume` takes it before its first check, `start` as soon as it has created
+  the config directory, and both before the callbacks' launch lock. They hold
+  it until `launch.json` and `host.json` are written, or until they exit, and
+  never while they follow the run; a release removes the file. Another launch waits, then makes every
+  check afresh; a lock still held after ten minutes (`LAUNCH_LOCK_LIMIT_S`)
+  exits `5`. Whether the run exists is one of these checks. A `resume` that waited for a `start` that failed finds the config
+  directory gone and exits `2`; that `start` renames the directory before it
+  empties it and gives the lock up at once, so no `resume` puts a lock file into
+  a directory that is being removed. A `resume` that comes later finds no run and
+  exits `3`. A running container of the run comes before the launch record: a
+  `resume` that finds it exits `5` without reading the record, whatever state
+  that is in. Without one, a `resume` between the moment `start` makes its
+  directories and the moment it has the lock finds no intact record and exits
+  `2`, under any label prefix: the run directory is empty and the config
+  directory holds none of `namespace.json`, `docker-reap.json`, `job.yaml` and
+  `launch.json`. Such a run has no prefix record to miss. What a deleted run of
+  the id left in the config directory does not change that: `start` removes
+  those four files, holding the lock for it, before it makes the run directory.
+  A container that run left running does: `resume` looks for it, for such a run,
+  under the installation's prefix and under the literal name `ralphd-<run-id>`, and exits `5` when
+  it passes the owner check of §3.2. It searches no other prefix: a container
+  under one that the installation no longer has and no record names is not found,
+  and the exit is `2`. With one of
+  the four files the run is established, also when its run directory was emptied
+  or its launch record was lost, and the prefix record and the owner check
+  refuse it with exit `5` before the launch record is read (the message of a
+  refusing prefix record then reads it, to name both). Past them, a config
+  directory without a `job.yaml` has nothing to resume: without an intact
+  record it exits `2`, whatever the options. That message, like the one for a
+  `start` that is not complete, still names the options the choice lacks, and
+  says what the run needs first. An empty run directory is refused like any
+  other run without a record, and says so. A `resume` that had no config
+  directory to take the lock in exits `2` as well, unless it found the container
+  running.
+  A `start` that finds, once it has the lock, that another launch of the id
+  came first exits `2` and removes nothing.
+- **The mounted paths.** `resume` checks every host path it mounts twice: in its
+  first step, before anything is changed, and again after the old container is
+  removed and the image is built, before the launch. A workspace or a source of
+  an LLM wiring mount must exist and resolve to its recorded path (a launch
+  choice records what the options and the sources resolve to in the first
+  step; a volume is not a path). The run directory, the config directory and its
+  mounted `run-secrets` and `record` directories must have no symlink on the way
+  to them below the state directory, which may be a symlink itself; a missing one
+  of the two mounted directories is created as before. The same holds for the
+  docker proxy's socket directory when the resume has docker access. A refusal
+  exits `2`. The
+  first changes nothing. The second leaves what was done by then, as a failed
+  `docker run` does: it starts no container, writes no record and adds no
+  callbacks' launch. `start` records each path resolved, so a workspace or source
+  given as a symlink works; repointing that link later changes nothing for a
+  workspace and refuses the resume for a wiring source, whose mount names the
+  link. The check assumes that no writable mount of the run reaches ralphd's
+  records (§3.3, with the same limit of the callbacks' files).
+- **Host writes into the run directory** (`write_in_run_dir`,
+  `engine/state.py`). The job can write the run directory, so these writes
+  follow no symlink in it: `host.json` from `start` and from `resume`,
+  `auto-resume.json`, `startup-failure.json` and the `status.json` of `repair
+  --set-state`. The helper opens the run directory and no link below it, writes
+  an exclusively created file of an unpredictable name and renames it over the
+  target, so a planted link is replaced and the file it names is unchanged.
+  Reads of these files, and other host writes into the run directory, are not
+  covered. The move of legacy `.api-token`/`.control-token` files out of the
+  run directory reads only a regular file of at most 4 KiB, never through a
+  symlink; anything else under those names is deleted unread. A file that was
+  read and is not UTF-8 text is deleted and not moved.
+- **The owner check** (`inspect_job_container` in `cli/main.py`,
+  `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
+  `resume`, the hub's delete and `repair` run one `docker inspect --type
+  container` of the run's container name, under the run's recorded prefix,
+  before any engine call or write, and then remove only the id it answered.
+  The container passes when its `<prefix>.run` label holds the run id and it
+  is the recorded `containerId` or binds this registry's run directory (same
+  string or same directory) at `/run/ralphd`. A failing container, a failed
+  or malformed inspection (only docker's missing-container answer means
+  absent) and an `invalid` record exit `5` (`409` from the hub) with nothing
+  changed. A run whose prefix is not known (`lost`, or `older` under another
+  prefix) goes ahead only if a container with the literal name `ralphd-<run-id>`
+  exists and passes, which then
+  writes its record; otherwise the refusal names the record and its content.
+  An id the registry does not hold is looked for under the installation's
+  prefix, and `stop` of one with no container exits `3`. `repair` refuses a
+  present container that fails, or a running one.
+- **Looking at a run** (`run_container_name`). `status` (its dangling check,
+  startup report and `liveSiblings`), `doctor`, `repair`, the follower of
+  `watch`, `_suggestions_midflight` and `budget`'s look for a live engine ask
+  docker under the run's recorded prefix; `runs` and `logs` ask it nothing.
+  For a run whose prefix is not known, each of these names the record, where it
+  belongs and its content, and asks docker nothing about the run: `repair
+  --set-state` and `--env` exit `5`, `budget` asks the engine, the midflight
+  look does not count the run. Only `doctor --fix`, which replaces a
+  container, looks for the literal name `ralphd-<run-id>` (`_dangling_run_entry(adopt=True)`)
+  and resumes a run whose one has exited and passes the owner check.
+  `doctor`'s stray search is one `docker ps` of the installation's own
+  `<prefix>.run` label, which prints each container's run id; it inspects none.
+- **The reap's check and the order of a removal.** `list_candidates`
+  (`siblings.py`) reads each container's id, `<prefix>.role` and
+  `<prefix>.reap` in one `docker ps` of the run label. Before `stop`, `rm` or
+  the hub's delete calls the engine, writes or removes anything, `check_reap`
+  runs that listing, leaves out `reap=no`, and holds every other container with
+  the role `job` to the owner check; a failure, a failed inspection or a failed
+  listing exits `5` (`409`). The reap lists again and repeats the check on
+  every `job` container before its first removal: if one fails, it removes
+  nothing, the command ends with exit `5` (`409`), and a run being deleted
+  is kept. `rm` names each container the reap left for its `reap=no` (a `left
+  container <id> (<name>)` line; `keptContainers` `[{id, name}]` in `--json` and
+  in the hub's answer, both only when there is one). `remove_run_state`, the one removal
+  sequence, then goes: teardown (or the reap alone), the proxy's socket
+  directory (§13.2), run directory, config directory, run callbacks. A job container or sibling docker would not remove,
+  or a refused listing, raises `RunRemovalError` before any directory is
+  touched (exit `5`, `500` from the hub); docker's missing-container answer
+  counts as removed. The engine's own reap (role `sibling`) reads the same
+  listing and leaves `reap=no` too; a listing that fails removes nothing. A taken-port retry removes only the id in the failed
+  attempt's own `--cidfile`, and `start` removes no container whose name it
+  clashes with.
 - **Environment wiring** injected by the CLI: `RALPHD_RUN_DIR`, `RALPHD_CONFIG_DIR`,
   `RALPHD_WORKSPACE_DIR` (baked into the image), `RALPHD_WORKSPACES`,
   `RALPHD_SELF_CONTAINER_ID`, `RALPHD_API_TOKEN`, `RALPHD_PORT`/`RALPHD_BIND` for
@@ -349,14 +553,88 @@ docker run -d --name ralphd-<run-id> --init \
   inherits the same uid. `ClaudeCodeRunner` never runs the wrapper as root: when
   the child's uid would be 0 it spawns nothing and records the in-band error
   `claude_code_runs_as_root`.
-- **Completion.** `on_complete: exit` (the default) exits the container `0` on
-  success and `1` otherwise, leaving state in the run dir either way;
+- **Completion.** `on_complete: exit` (the default) exits the container when the
+  run ends, `0` on success and `1` otherwise, leaving state in the run dir either
+  way (the [engine's exit codes](#the-engines-exit-codes));
   `on_complete: idle` keeps the engine and its API up with the agent never spawned
   again — an explicit debugging opt-in the operator ends with `ralphctl stop`.
 - **Self-protection.** The engine takes an exclusive non-blocking `flock` on
   `<run-dir>/.lock` at startup and exits `3` if another live engine holds it, without
   touching any other file. Because a `flock` is kernel-held and process-lifetime, a
   `SIGKILL`ed engine leaves no stale lock and a fresh one can start immediately.
+
+#### The engine's exit codes
+
+These are the exit codes of `ralphd-engine`, the job container's PID 1.
+`ralphctl`'s codes are different (§10.7).
+
+| code | meaning |
+|---|---|
+| `0` | the run succeeded |
+| `1` | the run ended aborted, failed or exhausted, or its record could not be written |
+| `2` | no PRD |
+| `3` | the run directory is locked by another engine |
+| `4` | the run directory's schema is newer than the engine |
+| `5` | a hat's model has no route |
+| `6` | the docker proxy could not start (§13.2) |
+
+An engine that crashes, on a `job.yaml` it cannot load for instance, also exits
+`1`, and a command line it cannot parse exits `2`. Neither leaves an ending, which
+the reading below takes as no verdict.
+
+An abort of an active run is `1`, whether it came from `POST /abort` or from a
+signal. With `on_complete: idle`, an abort by `POST /abort` idles until the engine
+is told to shut down (`POST /shutdown` or a signal), and an abort by signal ends
+without idling; both exit `1`. An exhausted run never idles.
+
+**The verdict comes from `status.json`, never from the exit code.** The engine
+writes its final state before it exits. Once the process is gone, read it so:
+
+- **aborted by request:** `state: "aborted"`, `verdict: "unverified"` and
+  `termination.class: "operator"`, for `POST /abort` and for a signal alike. A
+  signal after an operator's abort leaves the class `operator`. A signal nobody
+  claimed is recorded as `self-inflicted` first; the API server then raises the
+  same signal again once it has shut down, the engine takes an abort it has
+  already recorded as claimed, and the record it leaves says `operator`, with a
+  `reason` that still begins `self-inflicted termination:`. So the class does not
+  tell an unclaimed signal from `POST /abort`, and auto-resume (§8.8) does not
+  take such a run up. Only an engine killed between the two records leaves
+  `self-inflicted`;
+- **other aborts** may have no `termination`: an outage that outlasts its retries
+  is one. `faultClass: "record_write"` marks an abort because the record could not
+  be written;
+- `succeeded` and `failed` are what they say. `exhausted` is held for a resume, and
+  so is the `timed_out` of 0.35;
+- `finishing` means that the outcome is settled in `pendingTerminalState`, and only
+  the closing work was cut short;
+- any other state means that the engine died without a verdict, whatever the exit
+  code was, `0` included.
+
+A signal that reaches an ended engine that idles, the one `POST /shutdown` sends
+included, records a `termination` with class `operator` as well and leaves `state`
+and `verdict`: on a run that ended some other way, `termination` says nothing about
+how it ended.
+
+**Which start the file describes.** Codes `2` to `6` are refusals at startup and
+give no verdict. The `status.json` of an earlier episode may still be there, and a
+refused start may have migrated an old state or rebuilt spend counters in it. What
+tells the episodes apart is `createdAt`: the engine sets it once per start, after
+every refusal. A launcher that resumes a run keeps the old value. If it is
+unchanged or absent afterwards, this launch gave no verdict, even when the exit
+code was lost. If it changed, the file describes this launch, which may have
+finished an outcome that an earlier one had settled. The one exception is a record
+that could not be written at startup (code `1`), which leaves `createdAt` and sets
+a new `endedAt` with `faultClass: "record_write"`. Both times are whole seconds, so
+a launcher that relies on this starts a run again only in a later second than the
+recorded `createdAt` and `endedAt`.
+
+**The end of a launch is not a verdict.** A refusal with codes `2` to `6` writes no
+`state` event with an ending, so the run callbacks report that launch's end from
+docker (`container_died`, or `stopped` after an operator's stop), and the reading
+above still gives no verdict. A run that dies in `finishing` is reported the same
+way while `pendingTerminalState` holds its outcome, unless the record already holds
+its ending `state` event, which the engine writes before the status: that ending
+counts.
 
 #### The job image
 
@@ -393,9 +671,9 @@ must not confuse them:
   `image` reference, the daemon's observed `imageId`, `imageSource`
   (`pinned` \| `cached` \| `built` \| `unhashable` \| `recorded` \| `default`),
   the `imageHash` it was tagged by, and `imageBase`/`imageDockerfile` for a
-  derived image. That record is what lets `GET /status` and `ralphctl status` say
-  which engine a run is *actually* on, and lets `resume` reproduce the image
-  instead of re-resolving it from sources that have since changed (§10.2).
+  derived image. The launch record holds the same keys. `host.json`'s is what lets `GET /status` and `ralphctl status` say
+  which engine a run is *actually* on; the launch record's lets `resume`
+  reproduce the image instead of re-resolving it from sources that have since changed (§10.2).
 - **Staleness has four answers, not two.** `ralphctl doctor` reports `fresh`,
   `stale`, `missing` or `unknowable` — the last for a pin, for either of the
   other two namespaces, and for an install with nothing to hash — because a
@@ -428,8 +706,9 @@ callbacks keep their own per-user directory outside it (below).
 │                                #   default_llm_profile, network, auto_resume,
 │                                #   price_strategy, model,
 │                                #   thinking, input_timeout_min
-│                                # plus the nested `pricing:` map, which
-│                                #   `config set` cannot write (§8.6)
+│                                # plus the nested `pricing:` map (§8.6),
+│                                #   `label_prefix` and `docker_reap` (§3.2),
+│                                #   which `config set` cannot write
 ├── llm-profiles/<name>.yaml     # named LLM profiles (env/mounts/pi fragments)
 ├── templates/<name>/            # job templates: job.yaml + optional prd/skills/creds
 ├── runs/<run-id>/               # bind-mounted at /run/ralphd — the source of truth
@@ -450,6 +729,8 @@ callbacks keep their own per-user directory outside it (below).
 │   ├── api.port                 # the TCP port the engine API is bound to (decimal digits and a newline), written atomically once the socket is listening; with `RALPHD_PORT=0` the only report of the kernel's choice (§9.1)
 │   ├── host.json                # container id, port, apiUrl, the image record (§3.2), network, workspace, recordOffset
 │   └── .lock
+├── sockets/<run-id>/            # the labelling proxy's socket directory, mounted into a job
+│                                #   with docker access whose image runs the proxy (§13.2)
 ├── control/<run-id>/           # HOST-ONLY -- never bind-mounted into any container (task 003, #201)
 │   ├── .control-token (0600)  # unconditional; the mutating-only gate's secret
 │   └── .api-token (0600)      # only when --api-token was passed
@@ -466,7 +747,12 @@ callbacks keep their own per-user directory outside it (below).
     │                            #   root-owned 0700 directory with only root-owned
     │                            #   ancestors above it in the container (task 004,
     │                            #   requirement B, #202) -- §5.1.1
-    └── auto-resume.json         # host-side opt-in; never passed into the container
+    ├── launch.json              # the launch record: workspaces, image, network, wiring sources (§3.2)
+    ├── namespace.json           # the run's label prefix and newest container id (§3.2)
+    ├── docker-reap.json         # the run's `docker_reap` (§3.2)
+    ├── docker-access.json       # docker access, on or off (§13.2)
+    ├── launch.lock              # held by the `start` or `resume` under way (§3.2)
+    └── auto-resume.json         # host-side opt-in; the engine does not read it
 ```
 
 The split between `runs/<id>/` and `configs/<id>/` is load-bearing rather than
@@ -512,6 +798,21 @@ by one byte; the callback process takes it shared. No command and no trace of a 
 is written into a run directory, a config directory, `job.yaml` or a container. A
 workspace that contains the user's home shows these files to the job, as it does every
 other file there.
+
+ralphd's own records have the same limit, and what `resume` mounts (§3.2) is safe only
+on one assumption: **no writable mount source of a run** (a workspace, or an LLM wiring
+mount without `:ro`) **contains the state directory, or contains, is or lies inside the
+run's config directory**. A mount that breaks it lets the job write the config
+directory's records, the launch record and the docker access record included. It is not
+refused: whoever mounts such a directory has already given the job those records, or the
+shell start files of a home directory. `start` and `resume` print one warning line on
+stderr instead, saying that the job can change ralphd's own records, with the exit code
+unchanged; resolved paths are compared, so a state directory behind a symlink counts.
+Such a run is outside the promise that a relaunch takes nothing from a file the job can
+write. Outside it too are a job with docker access, which is root on the host, a person
+who edits the config directory, and another process that can write the same folders
+(a second live run on the same workspace, a container left by a job with docker access)
+and swaps a path between the check and the mount.
 
 **Reading a run's record for callbacks** (`cli/callbacks_reader.py`) is behind one call:
 the wake-ups after a position, and whether the latest launch has ended. The wake-ups and
@@ -585,8 +886,13 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
 | exited or absent, and the record grew or an answer in between was another one | it counts as the first time again |
 
 The question is the strict liveness reading of §10.4 (four states, unknown among them),
-asked with the docker settings and environment of a registration, about the container id,
-or about `ralphd-<run>` when the id is not known. A look begins only with the launch lock,
+asked with the docker settings and environment of a registration, about the container id.
+When the id is not known it is asked about the name under the prefix that
+`namespace.json` in the run's config directory records (in the registration's state
+directory), or about the literal name `ralphd-<run>` for a run with neither that record nor
+`docker-reap.json`; no `RALPHD_LABEL_PREFIX` or `config.yaml` setting counts. For a run
+whose record is lost or unusable docker is not asked: the answer is unknown, and only the
+record ends such a launch. A look begins only with the launch lock,
 taken shared without waiting, and keeps it until the docker command has been started, so
 none begins during a `resume`. It does not hold it while docker answers, so a `resume`
 does not wait for the answer. The death is written under that lock again, and only if the
@@ -751,8 +1057,9 @@ The image is deliberately thin on toolchains and the agent runs as non-root `age
 so a job cannot `apt-get install` a missing compiler. The heavyweight answer is a
 derived image per job; the general answer is **run the toolchain work in a sibling
 container with the host workspace bind-mounted**, which keeps the shipped image
-unchanged. `ralphctl start --allow-docker` enables it by mounting the host docker
-socket (`RALPHD_DOCKER_SOCK`, default `/var/run/docker.sock`) and adding its group via
+unchanged. `ralphctl start --allow-docker` enables it by giving the job the host docker
+socket (`RALPHD_DOCKER_SOCK`, default `/var/run/docker.sock`), behind the labelling
+proxy where the image runs one (§13.2), and adding the socket's group via
 `--group-add <gid>` computed at launch.
 
 **That opt-in is root-equivalent, and there is no partial-trust variant.** A container
@@ -789,14 +1096,26 @@ failure mode when omitted:
    `--network` (which may be `host`). They neither need nor should be given the job's
    LLM gateway access.
 5. **Sibling-only cleanup.** Every sibling carries `ralphd.role=sibling` in addition
-   to the run label, which is the entire point of the `role` label:
+   to the run label, which is the entire point of the `role` label. Under the default
+   prefix:
 
 ```bash
 # the only in-container cleanup form, ever:
-docker rm -f $(docker ps -aq \
+docker ps -a \
   --filter label=ralphd.run=$RALPHD_RUN_ID \
-  --filter label=ralphd.role=sibling)
+  --filter label=ralphd.role=sibling \
+  --format '{{.ID}} {{.Label "ralphd.reap"}}' |
+  awk '$2 != "no" {print $1}' | xargs -r docker rm -f
 ```
+
+It keeps both filters and leaves a container labelled `ralphd.reap=no`, read from the
+same listing. The prompt writes every label with the run's prefix (§3.2), says which
+containers the reaps take under the run's `RALPHD_DOCKER_REAP` (`caller` when unset,
+`all`, `all-but-kept`; §13.2), and labels an image build only under the default prefix,
+because an image's labels pass to every container made from it. The example skill and
+its `run.sh` write `${RALPHD_RUN_LABEL_PREFIX:-ralphd}`. Tested by
+`tests/component/judges/test_sibling_prompt.py` and, on the isolated daemon,
+`tests/e2e/test_sibling_cleanup_job_safe.py`.
 
 **Filtering on `label=ralphd.run=<id>` alone is forbidden inside the container.** The
 job container carries that label too, so the one-filter form selects the container the
@@ -808,10 +1127,17 @@ example, and docs — because an unexplained rule reads as optional advice to a 
 model. In-container cleanup is optional anyway: **reaping is `ralphctl`'s job.**
 
 Host-side, the filter is the opposite by design. `_reap_siblings()` — used by
-`ralphctl stop` and `ralphctl rm` — matches the **run label alone**, because there
-"take this run down" genuinely includes the job container. It is best-effort and never
-fails the command. `ralphctl doctor` reports stray labelled containers whose run id
-has no registry directory, report-only. Reaping is containers only: labelled *images*
+`ralphctl stop` and `ralphctl rm` — matches the **run label alone** (under the run's
+recorded prefix, once the job container passed the owner check of §3.2), because there
+"take this run down" genuinely includes the job container. It leaves containers
+labelled `<prefix>.reap=no`, as every reap does, and removes nothing when another one with the role `job`
+fails the same check (§3.2). For `stop` it is best-effort once that check has passed; for
+`rm` and the hub's delete a reap that fails part way keeps the run. `ralphctl doctor` reports stray containers, labelled under the installation's
+prefix, whose run id has no registry directory, report-only; those of them labelled
+`<prefix>.reap=no` it lists apart as information (`keptContainers` `[{id, runId}]` in
+`--json`, only when there is one), counting no problem and suggesting no removal.
+No reaper and no line of `doctor` acts on, or lists, a container because it lacks a
+label. Reaping is containers only: labelled *images*
 and *volumes* survive `stop`/`rm` deliberately, and anything the job left unlabelled
 and detached outlives it — the daemon has no parentage notion to fall back on.
 
@@ -821,7 +1147,9 @@ the engine, so the two cannot drift. When a run reaches `succeeded`, `failed`,
 `aborted`, `exhausted` or `timed_out` and the job has docker access (the
 `RALPHD_HOST_*` coordinates `start --allow-docker` exports are present), the
 engine removes every container labelled **both** `ralphd.run=<run>` **and**
-`ralphd.role=sibling`, best effort, and emits one `siblings.reaped` event with the
+`ralphd.role=sibling` (here and below under the run's label prefix, `ralphd` by
+default), except those labelled `ralphd.reap=no` (read from the same
+`docker ps` listing, so a listing that fails removes nothing), best effort, and emits one `siblings.reaped` event with the
 `count` removed and an `errors` map of container id → message for any it could not
 remove (a failed listing adds `error`). Unlike the host-side reaper it MUST add the
 role filter: it runs inside the job container, which carries the run label too. An
@@ -830,10 +1158,14 @@ and a run without docker access makes no docker call and emits nothing. The reap
 runs after the terminal state is on disk and never changes the outcome.
 `ralphctl status` of a run that is not running (terminal or `exhausted`) asks docker
 for the running `ralphd.run=<run>` containers and prints a `warning:` line with the
-count when there are any; `--json` carries the count as `liveSiblings` (`null` while
-the run is running or docker could not answer, `0` when none remain). Tested by
-`tests/component/engine/test_terminal_sibling_reap.py`. Grandchild containers without the label stay
-out of scope (#319 item 2).
+count of those a reap would take, when there are any; `--json` carries that count as
+`liveSiblings` (`null` while the run is running or docker could not answer, `0` when
+none remain). Those labelled `ralphd.reap=no` are counted apart, as `liveKept`, present
+only when not zero, on a `kept:` line. Tested by
+`tests/component/engine/test_terminal_sibling_reap.py` and
+`tests/component/cli/test_cli_reap_labels.py`. A container without the run's label is
+found by no reap and no listing; with docker access, the docker proxy (§13.2) is what
+puts the label on what a job creates (#319 item 2).
 
 ### 3.5 Module map
 
@@ -844,7 +1176,9 @@ out of scope (#319 item 2).
 | `src/ralphd/collapse_index.py` | Task 020 (requirement G): the engine-owned side index recording prefix-collapse state (`text_seen`/`thinking_seen`/`toolcall_seen`) for one iteration's `output.jsonl`, written once per iteration by the engine's own end-of-iteration bookkeeping and never by any render path. One segment per reset line (`message_start`, `ralphd.iteration`), each recording where every flag first fires inside it, so a bounded reader resolves the flags at any byte offset without re-reading the transcript. Absence, truncation, an unknown version or a size mismatch all fall back to a plain scan — never an error, never a wrong render. |
 | `src/ralphd/render_index.py` | Task 012 (v0.26 requirement C.1, #271): a successor side index beside `collapse_index.json` — `render_index.json`, one per iteration — that also records what a *bounded tail* needs: one checkpoint per raw transcript line (its byte offset, the cumulative count of pretty-rendered lines up to it, and `log_render`'s own render-state dict at that point), plus the same collapse segments `collapse_index.py` records (reusing its `_transitions`/`apply_transition` mirror of the renderer's own dispatch, so the two can never disagree). Unlike `collapse_index.json`, it is extended *while the iteration is still running*: `engine/runner.py`'s `pump()` — the one place `output.jsonl` is written live — feeds it every line through `LiveRenderIndex.feed` and periodically flushes it to disk (`LIVE_FLUSH_EVERY_LINES`, the base batch size). Task 012 (v0.27 requirement D.2, #275) schedules that periodic publish geometrically rather than at a fixed interval (`_next_flush_threshold`: the next publish is due once the checkpoint count has at least doubled since the last one, or grown by `LIVE_FLUSH_EVERY_LINES`, whichever needs more lines first), so the total records and bytes a whole iteration's live writer serialises grow linearly in the transcript's own line count instead of quadratically (each publish still rewrites the whole accumulated snapshot, but publishing at `every, 2x, 4x, ...` sums to a series bounded by `2x` the final count); `engine/loop.py`'s end-of-iteration bookkeeping then calls `write_index` once more as a belt-and-braces full rebuild. Task cure-01-01-4 (v0.27 PRD D.1 and D.2/D.3 together, DoD 4): that same geometric MAIN schedule leaves a growing UNPUBLISHED suffix between two publishes -- on the named PRD Q silent-prelude fixtures at prelude depths 1,000/1,700, large enough by itself to blow past the read-side bound below before the writer next republishes -- so `flush` also maintains a small side file, `TAIL_FILENAME` (`render_index.tail.ndjson`), appended to (never rewritten) every `LIVE_FLUSH_EVERY_LINES` checkpoints fed since the last MAIN publish or tail append, each append encoding only that one small batch (`_encode_checkpoint_columns`, the same column shapes `encode_index` uses for the whole file) so its own cost is O(batch), never O(total); a MAIN publish -- geometric or the end-of-iteration `force`/`write_index` rebuild -- covers everything any tail shard described and deletes the file at the same moment, so the SUM of every tail append across a whole iteration stays exactly one unit of work per checkpoint ever fed, however many times MAIN republishes. `load_index` decodes and appends every shard present, in order, to extend `checkpoints`/`transcriptBytes` past MAIN's own coverage, re-verifying the extended prefix's own tail exactly as it already verifies MAIN's; a tail file that is absent, or that exists but fails to decode or re-verify, simply leaves MAIN's own coverage as the answer, never a partially-trusted extension and never a reason to refuse the whole index. Its own `load_index` allows `transcriptBytes` to sit *behind* the transcript's current on-disk size (an ordinary, expected lag for a live iteration) — the caller treats the gap as an unindexed suffix to scan directly, never as reason to discard the index — but refuses one that claims to cover *more* than the transcript's actual size, or that is otherwise malformed, wrong-version or internally inconsistent. Beyond byte sizes (v0.26 requirements C.1/C.3, D.1): `load_index` now requires every checkpoint's `state` to carry EXACTLY `log_render.new_render_state()`'s own key set with correctly-typed values (never a bare `isinstance(state, dict)`), refusing a checkpoint whose `state` is missing a key, carries an unknown extra one, or holds a wrong-typed value — checked inside the containers too, on every checkpoint: boolean collapse flags, an object `tool_args`, a `tool_pending` object whose every value is a two-element `[name, args]` array with a string `name`, a string-or-`null` `open_tool_line`, and a `collapse_unresolved` array of strings — the shape that used to reach `log_render.render_to_text` (or `_state_from_json`'s hydration) and raise instead of falling back, and `bounded_tail` itself answers `None` rather than raising if a passed-in index's stored state still cannot be hydrated or rendered; and every checkpoint also carries `lineCrc32` (`zlib.crc32` of its raw line's bytes; an index without it — `version` 1 — is refused), against which `load_index` verifies a BOUNDED set of covered segments: `checkpoints[0]` (the transcript's first raw line, rendered from a fresh `new_render_state()`) and every segment lying wholly inside the covered prefix's last `VERIFY_WINDOW_BYTES` (128 KiB), rendered in order from the stored state just before that window. A segment matches only when its CRC-32, its rendered fragment count and the render state it leaves behind all equal its checkpoint's, so a stored `state`/`renderedLines` is re-derived from its predecessor's, never trusted blind; `bounded_tail`'s backward walk applies the same check to every segment it reads, and any mismatch refuses the index (the caller falls back to the exact full render). The resulting validity contract: a same-size rewrite or same-size replacement of the transcript is refused whenever it touches the first line, a line wholly inside that window, or a line the tail reads — every covered line when the covered prefix fits in the window — even when it would render identically; a valid append-only index is accepted and only its uncovered suffix is scanned, verification adding at most the first line plus `VERIFY_WINDOW_BYTES` to the tail's reads; and beyond the window too (task cure-01-01-4, the petition remedy for cure-01-03 criterion (1)) a same-size rewrite or replacement of any covered line the tail does not read is still refused, at no extra byte cost, by an engine-published identity/provenance witness rather than by reading the rewritten bytes, which the C.2 byte bound still forbids on a silent prefix: every index carries `transcriptInode`/`transcriptWitnessBytes`/`transcriptMtimeNs`/`transcriptCtimeNs` (the transcript's inode, size, mtime and ctime as of the moment the writer vouched for it) and a sticky `poisoned` flag; the engine's writer (`LiveRenderIndex.append`, the call `engine/runner.py`'s `pump()` makes for every line, and `write_index`) sets the transcript's mtime after each write to a provenance stamp derived from its inode and size; and `load_index` refuses, off one `stat()`, a poisoned index, a changed inode, a shorter transcript, a transcript at the witnessed size whose mtime OR ctime moved (task cure-01-03-2: an ordinary write that restores the original mtime via `os.utime` after a same-size in-place rewrite still moves ctime, which a normal write can never restore the way it can mtime, so checking ctime alongside mtime catches that rewrite too), and a longer one whose mtime is not the engine's stamp for its current inode and size. Before each write the writer checks the transcript is exactly as its own last write left it; the first time it is not, it poisons and republishes the index and never stamps again, so no later legitimate growth blesses a previously modified prefix (a writer that grows the transcript without `append` has broken the same chain of custody and poisons itself at its next publish). `bounded_tail` re-checks the witness after its own reads, so a transcript modified mid-read is refused rather than half-seen while the engine's own stamped appends in the meantime are not, and holds a passed-in (hub-cached) index to the same witness. Never written by a render path (`cli/log_render.py`, `log_merge.py`, `cli/ui_server.py`). Task 013 adds the read-side consumer, `bounded_tail(run_root, n)`. A checkpoint's `renderedLines` counts per-raw-line render fragments (a streamed text line spans many raw lines), so it rises on exactly the raw lines that print anything; checkpoint `state`s are deep copies, never shared with the live render state. `bounded_tail` builds the latest iteration's output from its end backward — the unindexed suffix a lagging live index does not cover yet (read in full, seeded from the last checkpoint's `state`), the synthesized "end" boundary once the iteration has finished, then the covered prefix's printing raw lines newest first, each located by binary search over `renderedLines` and re-rendered from its predecessor checkpoint's `state` — until the captured text fixes the last *N* lines. Bytes read are those printing lines plus the unindexed suffix, never the silent (recognized-but-nothing-rendered) transcript between them and the transcript's end, and the result equals the full render's last *N* lines. Returns `None` (never a wrong-but-plausible answer) when this one iteration cannot answer by itself: no valid index, a transcript that re-renders differently from its index, or fewer than *N* lines in the iteration. Task 015 (v0.26 requirement C.4, #271/#272) adds `bounded_tail`'s own `index=` keyword (an already-built index a caller passes in INSTEAD of `load_index`'s on-disk read, so a hub-owned cache built off a genuinely absent on-disk index can still be served through the exact same walk) and `latest_iteration_cache_key(run_root)` (the `(iteration number, transcript byte size)` pair `cli/ui_server`'s own cache keys its entries by, alongside the run id). Task cure-01-04 (v0.26 requirement C.2, DoD 3) extends `bounded_tail` past its own "fewer than *N* lines in the iteration" case: reaching the latest iteration's own byte 0 with still fewer than *N* lines no longer answers `None` (which used to send the whole caller straight into an unbounded rescan for an answer already fully known) -- it prepends that iteration's own genuine `ralphd.iteration` "start" boundary line (`_one_iteration_tail_text`, factored out of the single-iteration body this task replaces) and tries the PRECEDING iteration the identical way, purely off ITS own `render_index.json`, and keeps walking backward through however many iterations this run has. Reaching the run's very FIRST iteration's own byte 0 still short of *N* lines means there is genuinely no more history anywhere, indexed or not, so `bounded_tail` returns every line the run ever rendered instead of falling back; any iteration in the walk lacking a valid index (or disagreeing with one) still answers `None`, exactly as a single absent index always has. Every iteration but the latest is always read from its own on-disk index -- the hub's `index=` cache only ever describes the latest one. Task cure-01-02-2 (v0.26 requirement C.4, D.1; DoD 3) adds `bounded_tail`'s own `on_missing=` keyword: a callback invoked with an iteration number whenever this backward walk needs that iteration and finds no usable index for it (neither passed in via `index=` nor on disk), called BEFORE the walk gives up and answers `None` -- returning a fresh dict from it lets the walk retry that one iteration exactly as if `load_index` had found it on disk, so a hub-owned cache can now cover EVERY iteration a tail's walk needs, not merely the latest one `index=` alone ever could. Returning `None` from `on_missing` (declining) is exactly the old behaviour: the walk answers `None` and the caller's own unbounded fallback runs. Task 013 (v0.27 requirement D.1, #275): the file is written in a compact encoding (`version` 5, `encode_index`/`decode_index`, section 11.4) — each distinct checkpoint state stored once in `states`, `checkpoints` as parallel `byteOffsetDeltas`/`renderedLinesDeltas`/`stateIds`/`lineCrc32` integer arrays — because `load_index` reads it whole on every tail call -- so the index-read cost scales with the raw transcript lines before the tail in every iteration the walk touches, silent lines included, not with the tail alone -- and a whole tail call reads at most 1,000,000 bytes for the fixtures `tests/component/hub/test_tail_whole_call_read_bound.py` measures, not as a general guarantee across every transcript or history; the in-memory shape above is what `decode_index` returns. Task cure-01-01-4 (v0.27 PRD D.1 and D.2/D.3 together, DoD 4) extends that same bound to a read taken WHILE the iteration is still active, between two MAIN publishes -- `tests/component/engine/test_d1_real_pirunner_active_iteration_reads_within_cap.py` drives the real `engine/runner.py` `PiRunner.run` (a genuine subprocess, kept alive before its own EOF) through the named silent-prelude fixtures and reads through `ui_server.rendered_log_lines`'s own two surfaces, first and repeated, staying inside the same bound and rendering the exact same last two lines the full renderer does, because `load_index` now extends MAIN's own coverage with `TAIL_FILENAME`'s shards (above) before falling back to any raw suffix scan. Task 004 (v0.27 PRD D.2/D.3 together, #275): each entry in `states` is itself stored incrementally -- the first in full, every later one a diff (`_diff_state`/`_encode_states`) against the entry immediately before it in the same array, `tool_args`/`tool_pending` diffed key by key rather than copied whole -- because those two dicts grow by one entry per in-flight `toolCallId`, so a transcript with many `tool_execution_start` events never matched by their `tool_execution_end` left every distinct state's own full copy growing with however many calls were open, costing O(distinct states squared) bytes in total; `TAIL_FILENAME`'s own shards diff their first entry against `base_state` (the checkpoint immediately before that batch) rather than resetting to a full copy at every shard boundary. `tests/component/hub/test_render_index_linear_writer.py` drives the real writer through a text-only control, matched tool start/end pairs and never-ended tool starts alike, at 200/400/800 transcript lines, asserting every doubling at most doubles the total bytes and records `render_index.json` and `render_index.tail.ndjson` together publish. Task 005 (v0.27 PRD D.1, #275) extends the whole-call bound past the exact byte a real subprocess happens to publish at: `tests/component/hub/test_live_logs_prefix_read_bound.py` truncates PRD Q's canonical fixture and both silent-prelude depths to one line short of their own full transcript and to 35%, 60%, 83% and 97% of their own raw line count, and reads each prefix through `ui_server.rendered_log_lines` on both surfaces, first and a repeated request, once against the live writer's own published `render_index.json`/`render_index.tail.ndjson` for that exact prefix (fed through `LiveRenderIndex.append`/`.flush` one raw line at a time with no final forced flush, exactly `pump()`'s own cadence, so the writer's own on-disk state genuinely lags MAIN's geometric schedule the same way a real still-running iteration's does) and once against `write_index`'s from-scratch rebuild of the identical bytes -- each of those both with no `collapse_index.json` at all and with a finished iteration's `collapse_index.json` left stale for the prefix -- every one of those reads stays at or under 1,000,000 bytes and renders the full renderer's own last two lines of that exact prefix exactly. `resolve_flags_at_offset(itdir, cut_offset)` answers `collapse_index.resolve_flags_at_offset`'s three collapse flags off this index's own validated checkpoints (`None` when `load_index(..., verify_bytes=False)` refuses it -- every structural check and the identity/provenance witness, without the windowed byte re-verification); `log_merge.merge_entries_tail` consults it whenever `collapse_index.json` exists but fails to validate, so that case reads this index plus any unindexed gap before the cut instead of scanning every transcript byte before it. |
 | `src/ralphd/log_merge.py` | The one implementation of "a run's transcript": `iterations/NNNN/output.jsonl` in order, wrapped in synthesized `ralphd.iteration` boundary lines. Imported by the engine's `GET /logs` snapshot path *and* by host-side readers straight off the run dir, so both emit byte-identical lines. Scrubbing is an injected callback, never assumed. |
-| `src/ralphd/siblings.py` | v0.38 E (#319): sibling-container reaping shared by `ralphctl` and the engine. `run_filter_args` builds the label filter (the run label alone for `ralphctl stop`/`rm`; run label plus `ralphd.role=sibling` for the engine, which runs inside the job container), `list_containers`/`reap_siblings`/`live_container_count` take an injected docker `runner` (`docker_runner()` in production, a fake in tests), and `engine_has_docker_access` gates the engine's terminal reap. |
+| `src/ralphd/docker_proxy.py` | A standard-library HTTP proxy from one unix socket to another (`Proxy(listener, upstream, rules, report)`), for docker access; it imports nothing from the engine or the CLI, and the engine runs it as a process of its own (`python -I -m ralphd.docker_proxy`, on an inherited listening socket, its reports going as JSON lines down an inherited pipe, `--report-fd`; §13.2). Every request of a kept-alive connection is parsed, and each one gets a connection of its own to the daemon. The body of a container create is collected whole, up to 16 MiB, and rewritten before anything of the request goes to the daemon, so a create whose client goes away inside its body never reaches it; the proxy itself answers such a request's `Expect: 100-continue`. The bodies of all other requests, and of the answers it passes on, are streamed as they arrive and never collected. A request with both `Content-Length` and `Transfer-Encoding`, with differing `Content-Length` values, or with a head a second reader could split differently (a bare line feed, a folded header, a coding other than `chunked`, a coding under HTTP/1.0) is answered `400` and the connection closed. A target that does not start with `/` is answered `400`. A target is passed on byte for byte and is decoded and normalised only to choose the rule: a `POST` whose decoded form is `/containers/create`, `/services/create`, `/services/<id>/update`, or a `/libpod/` path ending in `/create`, `/play/kube` or `/kube/play` (each with or without a `/v[0-9.]+` version), while its sent form is not, is answered `400`; any other encoded path, such as an image name with `%2F`, passes. The connection becomes a two-way byte tunnel, with half-close, when the daemon answers `101`, or answers an attach or exec start with a `200` that has neither `Content-Length` nor chunked encoding; a refused upgrade stays ordinary HTTP. A daemon that cannot be reached is answered `502`. `POST /containers/create` is the one request it rewrites (`rules`: run id, prefix, `docker_reap`, the daemon socket's host path and the proxy's own). `Labels` (in any case of the key, one in what is sent on) gets `<prefix>.run` = the run id and `<prefix>.reap`. Under `caller`, `reap` is `yes` if the create would have had this run's `<prefix>.run` anyway (the body's value if the key is there, else the image's, else no) and `no` otherwise; a role `job` from the body, or from the image when the body has no role label, becomes the empty string, as does the role of a body without one whose image cannot be read. The image is asked for once, and only if the body lacks the `run` or `role` key. Under `all` and `all-but-kept` the role is `sibling` and `reap` is `yes`, except `no` for a body with `<prefix>.keep=1` under `all-but-kept`. Under another prefix than `ralphd`, `ralphd.run` and `ralphd.role` are set to the empty string. A mount (`HostConfig.Binds`, or `HostConfig.Mounts` of type `bind`) whose source is the daemon's host socket path, `/var/run/docker.sock` or `/run/docker.sock` (compared with dot segments and repeated slashes resolved as text) is left as sent under `caller` and reported as `docker_proxy.unlabelled` `{route, reason: "socket_mount"}`; under a strict value its source becomes the proxy's own socket. A create body that is not a JSON object, has `Labels` that is neither an object nor null, or gives `Labels`, `HostConfig`, `HostConfig.Binds` or `HostConfig.Mounts` twice (in any case) is answered `400`, and one over 16 MiB `413`. `/services/create`, `/services/<id>/update` and the `/libpod/` creating routes are not labelled: under `caller` they pass and are reported as `docker_proxy.unlabelled` `{route}`, under a strict value they are answered `403` with the route in the message. None of these refused requests reaches the daemon. Only a chunked body found malformed while it is being streamed is different: its request has already gone out, so the proxy ends it there and, if the daemon has not answered, answers `400`. |
+| `src/ralphd/engine/docker_access.py` | The engine's half of docker access (§13.2): shutting the raw socket's directory, opening the proxy's listening socket, starting `ralphd.docker_proxy`, waiting until it answers, replacing it when it dies, writing its reports as events and stopping it. A start that fails raises `ProxyStartError`. |
+| `src/ralphd/siblings.py` | v0.38 E (#319): sibling-container reaping shared by `ralphctl` and the engine, and the label prefix's naming functions (`container_name`, `run_labels`, `label_key`). `run_filter_args` builds the label filter (the run label alone for `ralphctl stop`/`rm`; run label plus `ralphd.role=sibling` for the engine, which runs inside the job container), `list_candidates` lists a run's containers with their role and `reap` labels; it, `reap_siblings` and `live_containers` (what a reap would take, and what `reap=no` keeps) take an injected docker `runner` (`docker_runner()` in production, a fake in tests), and `engine_has_docker_access` gates the engine's terminal reap. |
 | `src/ralphd/prompts/planning.md` | Planning phase: read the PRD, draft a file-borne `plan-proposal.json`, report a pointer plus the notes' `## Standing rules` block content through the `planning` contract (§4.2, §5.1), decide scope and optional `dependsOn`/`priority`. Its plan-building practices plan no paperwork: no task's deliverable is a tracked report, record, close-out, audit, evidence or re-take document; every implementation task names a test that fails if its behaviour is absent; closures are proven by an issue comment naming the commit and the test node; the tail is work → closures → sweeps, with nothing committed after the final sweep; run evidence goes to the run's artifacts directory, never into a commit; and the spec is updated in the same task as the behaviour it describes. |
 | `src/ralphd/prompts/worker.md` | Worker phase: the one-task-per-iteration rule with its reasons, the task pick rule, credential handling, and the sibling-cleanup prohibition. For a cure task (`state.is_review_cure`, the one predicate: a `review-cure`-origin task, or -- whatever its own `origin` -- a task whose `supersedes` chain reaches a review-cure task of the current cure pass, PRD v0.42 A.2), `LoopSupervisor._worker_assignment_extra` folds a "## Fixing a review finding" section into the dispatched prompt (via `build_prompt`'s own `extra` parameter): fix the CAUSE the task's own `successCriteria` names (the finding's `cured_when` verbatim, when the finding carried one), write and pass at least two cases of the same rule the finding did not list beside the finding's own examples, and petition rather than ship a fix narrower than `cured_when`. A replacement keeps its own `successCriteria` (authoritative) and the section renders the root cure's id (`state.root_cure_task_id`), its `cured_when` (from `cure-lineage.json`) and its probe history -- the recorded `task.verify_rejected` reasons of every task on its lineage (`state.review_cure_lineage_ids`: the replacements, a later pass's cure that reopened the finding, the root), `validationNotes` as the fallback. Where an operator `amend` ruling replaced or waived a cure's `cured_when` (`state.effective_cure_criteria`: the nearest ruling on the `supersedes` chain up to the nearest review-cure task, two hops included, never past a reopen to an earlier pass's cure), the section presents the original as HISTORICAL and the ruling's version -- or none, for a waiver -- as the rule (PRD v0.43 A.4), and every closing directive (fix the cause, two more cases of the rule, petition a conflict, no known gap) names that rule: the ruling's version under a `replace`, and under a `waive` none of them -- the worker is told instead not to write, test or petition cases of the waived text and to finish against the rest of its criteria (`LoopSupervisor._cure_worker_directives`). Absent for a task that is no cure and when no task is selected at all. For every task (PRD v0.42 A.4) the prompt also forbids reporting `complete` while the worker knows of a case the criteria reject: it fixes the case, splits the task or petitions; the cure section says it again. |
 | `src/ralphd/prompts/review.md` | Review phase: independently re-check every PRD requirement, re-verify criteria flagged as edited after a validation failure, report `{"verdict": "verified"}` or `{"verdict": "rejected", ...}` and write findings on rejection. Checks the product spec (`SPEC.md`, the user docs) against live behaviour, where the PRD's changes are described there, and treats a contradiction as blocking; numbers and claims in any other prose (commit messages, notes, issue comments, run artifacts, tracked reports) are neither evidence nor grounds for rejection. Never fix anything. When at least one `cure-lineage.json` entry naming the approach under review has `kind: "granted"` (`state.insert_cure_tasks`'s own `pass_kind`, written by review's own granted cure pass or the peer verdict gate's -- never by `kind: "remedy"`, a REFUTED-petition remedy insertion, which appends to the SAME `passes` list but is never itself a cure pass and, landing after a granted pass, never replaces or narrows what this section reads: cure-01-01/VG-01) -- `LoopSupervisor._confirmation_review_context` (v0.27 requirement B.1/B.2/B.3, #274, task 005) folds a "## Confirmation review" section into the dispatched prompt, built entirely from `cure-lineage.json` (task 004): every blocking finding of that most recent GRANTED entry (`LoopSupervisor._latest_granted_cure_pass`), named by the id of the cure task `insert_cure_tasks` built for it (e.g. `cure-01-02`), with its `clause` and `cured_when` (`unknown` for a cure recorded without one, never `None`); the diff range to check (`LoopSupervisor._render_diff_range`, PRD v0.42 A.3): `<preCureHead>..<current HEAD>` (that pass's own `preCureHead` to the workspace's live HEAD) when the workspace root is a git checkout, otherwise one `<path>: <pre>..<head>` line per git checkout directly under the workspace (the pass's `preCureRepoHeads` against each checkout's live head), where an endpoint that did not resolve -- an empty repository, a git failure, a 0.41 record that kept only the singular head -- renders as `unknown`, never `None`, and a workspace with no resolvable head at all states that the range is unknown and emits a `diff_range.unknown` warning event naming the workspace; the three checks, in this order — each listed finding closed at the level of its rule, the diff range breaks no requirement it touches, the tier suite named by the PRD is green at HEAD (run once) — and the rule not to re-audit a requirement the diff range did not touch. The same section states review's own confirmation-review-only linking obligation: every blocking finding it files must carry `reopens` (one of the listed cure task ids, naming a still-open finding) or `regression: true` (a failure caused by a change inside the diff range); a blocking finding carrying neither field is downgraded to residual (`review.finding_downgraded`, v0.27 requirement B.3, #274, task 006: `LoopSupervisor._review_findings_channel` applies `findings.apply_confirmation_review_downgrade` to the list it returns, so `_review_contract_ladder` -- which runs before `_review_verdict` -- and every later reader judge the post-downgrade severities, and a `verified` claim beside an unlinked blocking finding is no contradiction to re-ask over); an exposed secret and a requirement whose behaviour is absent altogether stay blocking regardless (`findings.confirmation_review_exempt`, its two `always_blocking_exception` values, `"exposed_secret"`/`"absent_behavior"`). Absent entirely for a first review of an approach with no GRANTED `cure-lineage.json` entry yet, and rebuilt identically from disk by a resumed process (nothing here is held only in memory). |
@@ -1627,7 +1961,8 @@ An operator's waiver of one judge finding is stored as one file,
 `<run_root>/waivers/NNN.json`, written only by `state.write_waiver` (through
 `RunDir.add_waiver`) and read only by `state.waiver_entries`. Each file holds the
 PRD `clause` the finding cites, the `finding` text, the `judge` that raised it,
-a `ts` timestamp and the operator's `note`. A waiver is bound to its clause and
+a `ts` timestamp and the operator's `note`, plus `principal` when the answer
+named who sent it (§9.1). A waiver is bound to its clause and
 finding text, never to a task id (ids restart at `001` after a replan) and never
 only to a rejection signature (a re-worded finding changes the signature while
 the clause stays). `_archive_approach()` and a replan neither move, rewrite nor
@@ -3595,6 +3930,59 @@ same way. `tests/component/engine/test_escalation_delivery.py` covers the retry,
 attempts and backoff, the undelivered event, that the hold takes effect
 regardless, and the incurable park.
 
+**An escalation message is an event, with or without a notifier (PRD v0.44
+C).** `LoopSupervisor._escalation_message` is the one method such a message
+goes through: it writes one `notification.escalation` event and then, when a
+notifier is configured, sends the text as described above. The event is written
+whether the notifier is configured, unreachable or absent, after the park or
+`operator_escalation` it reports and before the first attempt to send; retries
+write no other one, and two messages for one situation are two events. Its
+fields, beside `id` (which identifies the escalation), `ts` and `type`:
+
+| Field | Value |
+|---|---|
+| `runId` | the run |
+| `stage` | `raised`, `reminder` or `timed_out` |
+| `reason` | by the table below |
+| `approach` | the current approach |
+| `planPhase` | the plan phase the message is about, or null |
+| `question` | `{kind, trigger, expiresAt}` of the question the message is about, or null; a value the question lacks is null |
+| `taskIds` | the tasks the message is about, possibly empty |
+| `hubPath` | `/#/run/<run-id>`, to be put after any hub's address |
+| `text` | the message without its `hub:` line, cut at `MAX_NOTIFY_CHARS` |
+
+| Message (site in `engine/loop.py`) | `reason` | `taskIds` |
+|---|---|---|
+| `_park_for_commit_secret` | `commit_secret` | none |
+| `_pause_and_escalate_operator_input_needed` | review's park key (§5.2's identifier table) | none |
+| `_pause_and_escalate_gate_operator_input_needed` | the gate's park key (§5.2's identifier table) | none |
+| `_park_phase_gate` | `phase_gate_operator_input_needed` | none |
+| `_pause_and_escalate_last_cure_pass` | that of its `operator_escalation` | none |
+| `_replace_cut_last_cure_pass_question` | the `pauseReason` in `status.json` | none |
+| `_park_for_verified_unchanged` | `verified_unchanged` | none |
+| `_step_worker`, the petition hold's notice | `petition_held` | the held tasks |
+| `_park_for_petition_hold` | `petition_hold` | the held tasks |
+| `_park_for_dead_end` | `dead_end` | the tasks involved |
+| `_escalate_dead_end`, reasons `budget` and `contract` | `dead_end_budget`, `dead_end_contract` | the tasks involved |
+| `_send_input_reminder` | the question's trigger | none |
+| `_take_input_timeout_outcome`, when it notifies | the question's trigger | none |
+| `_carry_out_phase_input_timeout` | the question's trigger | none |
+
+`stage` is `reminder` for `_send_input_reminder`, `timed_out` for the two
+timeout rows and `raised` for every other one. An escalated dead end with the
+reason `resolver` parks, and the park's event is the only one. A timeout's event
+holds the question that timed out, which the engine has cleared by then; with
+`operator_input_needed_pause: false` the timeout sends nothing and writes no
+event.
+
+The persisted line is scrubbed like every event line, and the event never
+carries the notifier's address or a hub origin. It is not a send: the run
+record's notifications section does not count it. Other notices (version drift,
+rate limits, provider trouble, spend and the like) write none. A run recorded
+by an older engine has no such event; a reader falls back to
+`operator_escalation` and the question in `status.json`.
+`tests/component/engine/test_escalation_event.py` covers each row.
+
 **An undelivered escalation is visible on three surfaces without reading
 `events.jsonl` (task 005, PRD requirement A.5, #269).**
 `engine.state.escalation_pause_markers(run_root, status)` derives, from one
@@ -3691,8 +4079,13 @@ before the signal, read back out of `iterations/NNNN/output.jsonl` — and a
 `reason` that says all of that instead of a bare `signal 15`, both mirrored into
 `status.json`'s `termination` field (§5.2) for every reader that is not
 auto-resume. The residual: a raw `docker stop` by an operator who bypassed
-`ralphctl` is indistinguishable from a self-inflicted signal and is therefore
-resumable.
+`ralphctl` is indistinguishable from a self-inflicted signal.
+
+**A known limit of the running engine.** The class `self-inflicted` does not
+outlast an orderly shutdown: the API server raises the signal a second time, and
+the engine records `operator` for it (§3.2, the engine's exit codes), keeping the
+`self-inflicted termination:` text in `reason`. Such a run is not auto-resumed. The
+class stays only where the engine was killed before the second delivery.
 
 ### 4.7 Tiered provisioning
 
@@ -3950,14 +4343,13 @@ strictly append-only.
 │                           #   (the AUTHORITATIVE task record is NOT in the run dir:
 │                           #   task 004 moved it to <config>/<run-id>/record/tasks.json,
 │                           #   bind-mounted at /var/lib/ralphd/record — §5.1.1)
-├── .api-token               # the run's API bearer token, mode 0600
 ├── .lock                    # exclusive flock held by the live engine; holds its pid
 ├── steering/
 │   ├── NNN-<name>.md        # one operator steering message
 │   ├── .consumed.json       # names already actioned by an iteration
-│   └── .ledger.json         # per-message ledger: consumption + the steer hat's settlement claim (§4.6)
+│   └── .ledger.json         # per-message ledger: consumption + the steer hat's settlement claim (§4.6), and the sender's `principal` (§9.1)
 ├── waivers/
-│   └── NNN.json             # one operator WAIVER (v0.36, #304): {clause, finding, judge, ts, note},
+│   └── NNN.json             # one operator WAIVER (v0.36, #304): {clause, finding, judge, ts, note, principal?},
 │                           #   bound to a PRD clause, never a task id; untouched by an approach
 │                           #   archive or a replan, listed in the review, verdict-gate and
 │                           #   planning prompts as authoritative (§4.2)
@@ -3966,7 +4358,9 @@ strictly append-only.
 │                           #   `ralphctl rule --file`/`POST /rule`/the hub textarea, keyed to
 │                           #   `_review_rejection_signature`, never a task id (§4.6 below);
 │                           #   deliberately under the run root, NOT `config_root`/`amendments/`
-│                           #   (§13.4) -- a `POST /rule` handled in-container needs write access
+│                           #   (§13.4) -- a `POST /rule` handled in-container needs write access.
+│                           #   Header lines: `signature:` (optional), `ts:`, and the sender's
+│                           #   `principal:` (optional, §9.1); then a blank line and the text
 ├── iterations/
 │   └── NNNN/                # one iteration (§5.5)
 │       ├── meta.json        # what ran, how it ended, what it cost
@@ -3982,8 +4376,9 @@ strictly append-only.
 └── artifacts/               # agent-produced deliverables; reflection/ for §4.1
 ```
 
-Everything above is engine-written except `host.json`, `auto-resume.json` and
-`.api-token`, which `ralphctl` writes on the host; `operator-termination.json` is
+Everything above is engine-written except `host.json` and `auto-resume.json`,
+which `ralphctl` writes on the host (the API tokens are not here but in
+`control/<run-id>/`, §3.3); `operator-termination.json` is
 written by whichever side recorded the intent (its `source` field says which).
 `steering/`, `iterations/`, `approaches/` and `artifacts/` are created when
 `RunDir` is constructed, so they exist even for a run that never got anywhere.
@@ -4089,7 +4484,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `spend` | object \| absent | v0.39 (#321): the spend counters, `{overall: {<hat>: usd, total: usd}, byApproach: {"<n>": {<hat>: usd, total: usd}}}`, in dollars. See §8.6 "What counts as spend". Absent on a run with no finished iteration; a run dir from 0.38 gets it rebuilt at engine start. v0.40 (#325) adds a sibling `providers: {overall: {<provider>: usd}, byApproach: {"<n>": {<provider>: usd}}}`, the same spend per provider (the provider of the iteration's `model`); a 0.39 `spend` has none and gets it rebuilt from the iteration records' `model` |
 | `spendWarned` | array of strings \| absent | v0.39 (#321): the spend caps already warned about (`spend.warning`, §4.5), one string per cap and approach (`<level>[:<approach>]:<hat>:<cap>`), so a resumed run does not warn twice. Absent until a cap first reaches 80 % |
 | `budgetWarned` | array of strings \| absent | the run budgets (`iterations`, `deadline`) that were near at the last iteration boundary and have been warned about (`budget.warning`, §5.4), so each crossing warns once, also across a resume. Absent while empty |
-| `createdAt` | string | UTC ISO-8601, first status write |
+| `createdAt` | string | UTC ISO-8601, when the latest engine start that passed every refusal wrote its first status (§3.2) |
 | `startedAt` | string | when the loop entered `running` in the CURRENT episode; each episode rewrites it |
 | `firstStartedAt` | string | optional; when the run's first episode entered `running`. Written once and never rewritten by a later episode. An engine that resumes a run lacking it writes the run's earliest recorded start (the earliest of the first `events.jsonl` line as the engine found it, every `previousEndings[].startedAt` and `startedAt`, read before the history is trimmed to its cap), or no `firstStartedAt` at all when none is on record, never its own or another later episode's start; absent on a run recorded before the field existed and not yet resumed |
 | `endedAt` | string | this **episode**'s terminal write, reset when the next episode enters `running` (see "Ending fields are episode-scoped" below), so it can never predate `startedAt` and a terminal run's value is exactly what its final episode wrote |
@@ -4173,7 +4568,7 @@ nothing recording that they had been references), so every value of such a
 file is masked wholesale rather than guessed literal — the names still
 show. Empty for a run with no `--llm-header` wiring at all.
 
-`liveSiblings` (v0.38 E.2, #319) is host-merged the same way: the number of running `ralphd.run=<run>` containers when the run is not running (terminal or `exhausted`), else `null` (running, or docker could not answer).
+`liveSiblings` (v0.38 E.2, #319) is host-merged the same way: the number of running `ralphd.run=<run>` containers (under the run's label prefix, `ralphd` by default) a reap would take when the run is not running (terminal or `exhausted`), else `null` (running, or docker could not answer). `liveKept` is beside it only when not zero: the number of those labelled `ralphd.reap=no`, which no reap removes.
 
 `dockerAccess` (#297, v0.32.2) is host-merged the same way, by `ralphctl
 status` and the hub (`ui_server._with_docker_access`, which also adds the
@@ -4956,7 +5351,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 |---|---|---|
 | `state` | `state`, `resumed` | the loop enters `running` (with `resumed`), and once with the terminal state |
 | `run.fault` | `faultClass`, `reason`, `path` | v0.41 requirement H.3: the protected task record could not be written even after one repair and retry; `faultClass` is `"record_write"`. The `state` event that follows is `aborted`, and `status.json` carries the same `faultClass` and `reason`; `ralphctl resume` continues the run |
-| `siblings.reaped` | `state`, `count`, `errors` (and `error` when the listing failed) | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access and the engine removed the containers labelled `ralphd.run=<run>` and `ralphd.role=sibling`; `count` is how many were removed, `errors` maps each container id it could not remove to the reason. Never emitted by a run without docker access |
+| `siblings.reaped` | `state`, `count`, `errors` (and `error` when the listing failed) | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access and the engine removed the containers labelled `ralphd.run=<run>` and `ralphd.role=sibling` (under the run's label prefix, `ralphd` by default), except those labelled `ralphd.reap=no`; `count` is how many were removed, `errors` maps each container id it could not remove to the reason. Never emitted by a run without docker access |
 | `phase` | `phase`, `approach` | a `planning`/`worker`/`review` phase starts; `reflect` carries no approach |
 | `planning.warning` | `approach`, `warning` | v0.23 requirement F.1 (#222, task 022): the accepted-proposal path (`_step_planning`) surfaces one entry of `plan_ingestion.PlanIngestionResult.warnings` -- until this task accumulated but never read by anything at runtime, so `normalize_task_tiers`' degenerate-all-`hard`-tier warning and `normalize_task_estimated_iterations`' defaulted-estimate warning were invisible outside a unit test. One `log` event (`level: "warning"`) plus one of this event per warning string; a proposal that produces no warning emits neither |
 | `iteration.start` | `number`, `phase`, `model` | an iteration's agent process is about to start |
@@ -4974,7 +5369,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.deferral_timed_out` | `taskId`, `lastExitCode`, `outputTail`, `pollCount`, `deadlineAt` | the condition never came true before `deadlineAt`; the task is released and its record keeps `deferralTimedOut` for its next prompt; `outputTail` is the last poll's, at most 2 KB, redacted |
 | `task.deferral_refused` | `taskId`, `rounds`, `cap` | the task had already deferred behind tasks `defer_behind_tasks_cap` times (job config, default `3`); the report went back through the contract ladder and the refusal is recorded in `status.json`'s `lastRefusedWorkerSplit` for the worker's next prompt. The task is on ordinary progress accounting |
 | `task.undeferred` | `taskId`, `until`, `reason`, `by` (`"operator"`) | the loop applied an operator's `POST /tasks/{task_id}/undefer`: the task's `deferredUntil`/`deferredReason` were cleared (`until`/`reason` are the cleared values) before the next task selection; a release whose task was no longer deferred emits nothing and writes nothing. `state.task_transition_history` renders it as an operator cut (`kind: "undeferred"`, cause `operator: undeferred (...)`), distinct from a deferral expiring |
-| `steering.received` | `file` | a steering message was stored |
+| `steering.received` | `file`, `principal`? | a steering message was stored |
 | `steering.consumed` | `file`, `iteration` | an actionable phase finished cleanly with it (§4.6) |
 | `infra_wait` | the whole `infraWait` payload plus `backoffS` | a backoff wait starts |
 | `infra_retry` | `phase`, `attempt`, `maxAttempts`, `error`, `noTrafficTimeout`, `instantFailure`, `backoffS`, `waitedS`, `budgetS`; a judge fault also carries `judgeFault: true` | an attempt classified as an infra fault, including a judge fault that outlived `judge_retry_max` retries (v0.36 F.3; `backoffS` is `null` once the outage budget is spent) |
@@ -4997,11 +5392,12 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `action` is `replan` (a per-approach cap on a non-last approach, from any step), or `exhausted`, whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
 | `spend.unpriced` | `hat`, `model`, `rate`, `counted`, `number`, `kind`, `provider` (the last two when the model's provider carries a cap: `kind: provider`) | v0.39 (#321): an iteration on a capped hat (v0.40: or on a capped provider, whose overall and per-approach counters take `counted`) came back unpriced and was counted at the highest rate the pricing chain knows for the model's family (`rate`, USD per million tokens per counter), `counted` dollars (§4.5) |
 | `spend.interrupted` | `hat`, `level`, `cap`, `spend`, `overshoot`, `source`, `iterationHat`, `kind` (provider caps only: `provider`) | v0.39 (#321): a live iteration's running cost plus the capped key's own prior spend (the hat's counter for a hat cap, the provider's counter for a provider cap, the run total for `total`) reached a spend cap and the runner ended the iteration through the `iteration_timeout_s` kill path (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `spend` is the figure at the crossing, `overshoot` is `spend - cap`, `iterationHat` the hat that was running. Emitted only on a run with `spend_caps`; the next dispatch check then applies B.2 |
-| `budget_changed` | `field`, `previous`, `iterations`\|`maxApproaches`\|`iterationTimeoutS`\|`jobDeadlineEpochS`\|`curePassCeiling`\|`rateLimitMaxWaitS`\|`spendCaps`, `delta`, `iterationsUsed` (`iterations` field only), `source` | a live-engine budget knob was changed in flight via `PATCH /config/budget` -- task 003/#94 (a) widens `field` past `iterations` alone, task 010 (v0.27 requirement C.3) adds `curePassCeiling`, `rateLimitMaxWaitS` is the rate-limit wait ceiling (§8.4), and `spendCaps` (v0.39, #321; carries `previous` and `spendCaps`, the caps before and after, and no `delta`) is a `budget --spend`/`--spend-approach` change |
+| `budget_changed` | `field`, `previous`, `iterations`\|`maxApproaches`\|`iterationTimeoutS`\|`jobDeadlineEpochS`\|`curePassCeiling`\|`rateLimitMaxWaitS`\|`spendCaps`, `delta`, `iterationsUsed` (`iterations` field only), `source`, `principal`? (§9.1) | a live-engine budget knob was changed in flight via `PATCH /config/budget` -- task 003/#94 (a) widens `field` past `iterations` alone, task 010 (v0.27 requirement C.3) adds `curePassCeiling`, `rateLimitMaxWaitS` is the rate-limit wait ceiling (§8.4), and `spendCaps` (v0.39, #321; carries `previous` and `spendCaps`, the caps before and after, and no `delta`) is a `budget --spend`/`--spend-approach` change |
+| `api.request` | `method`, `route`, `status`, `correlationId`, `principal`? | a mutating API request that carried a correlation id was answered (§9.1). Any event a request's own handler writes carries its `correlationId` too |
 | `log` | `level`, `message` | anything the loop wants an operator to see: a no-progress approach, batching violations, instant-failure streaks, abort diagnostics |
 | `operator_escalation` | `approach`, `reason` (the escalating park's own key -- review's, the gate's or a plan phase gate's `phase_gate_operator_input_needed`, which also carries `planPhase`, §5.2's identifier table; all carry `replanAvailable`), `escalation`, and -- v0.23 requirement A.7 (#224, task 017; cure task cure-01-04, F04, widens the scope below) -- six more fields on EVERY review ladder park (an `awaiting_input` park, whichever trigger held it; a pause handed no `cure_preview` builds these off `LoopSupervisor._effective_cure_preview`'s own fresh `state.cure_pass_preview` walk over the current tasks and its blocking findings) -- never on any other park in this list: `taskIdsValidatedToPending` (`state.cure_pass_preview`'s own `reopenedTaskIds`, `[]` when nothing would be reopened), `insertCount` (that same preview's `insertCount`, still counted even when nothing would be reopened), `costSpentThisApproach`/`tokensSpentThisApproach` (`usage.byApproach[str(approach)]`'s own `state.format_cost` text and `totalTokens`, both possibly `null` for an approach with no usage yet), `approachOfMax` (`"approach <n> of <N>"`), and `hubLink` -- `JobConfig.hub_base_url` (optional, `RALPHD_HUB_BASE_URL` or a job.yaml `hub_base_url:` key, unconfigured by default, same shape as `notifier_url`) joined with `"/#/run/<runId>"` when configured, else the hub's own default loopback host with no port (`"http://127.0.0.1/#/run/<runId>"` -- the engine has no channel to learn the port `ralphctl ui --port` chose), never the bare relative fragment F04 named as not actionable from a phone notification. Task 007 (v0.26, #269) adds a SEVENTH field to that same widened set, `nextStepIfUnanswered` -- `"cure_pass"` \| `"archive_and_replan"` \| `"finishing"` (cure task cure-01-05, PRD v0.27 requirement C.4, DoD 3, adds the third value), `LoopSupervisor._review_cure_pass_available(approach)`'s own fresh, read-only verdict at the moment of pausing (never inferred from `taskIdsValidatedToPending`/`insertCount` above -- a reviewer-requested gate can be curable while reopening nothing), refined by `replan_available`/`approach < cfg.max_approaches` when no cure pass is available -- `"archive_and_replan"` when a fresh approach is still budgeted, `"finishing"` when this pause fires on the run's own LAST approach, since the archive/replan-or-finish tail (`_step_review`/`_step_verdict_gate`) then ends the run instead of starting a new one -- so the hub's own `parkedQuestion.consequence` (below) can name which of the three an unanswered pause is about to take without re-deriving it. Task 011 (v0.27 requirement C.4, #275), extended by cure task cure-01-05 and widened once more by task 003 (this wave): the six-item preview itself now names the edge `nextStepIfUnanswered` names, not the raw findings' own reopen prediction, whenever those two disagree -- exactly when `LoopSupervisor._review_cure_pass_available` says no, whatever the reason: the approach's own cure-round allowance already spent (`LoopSupervisor._cure_pass_ceiling_spent`; a same-set or superset rejection is not a reason on its own, since with rounds left it spends a round and cures, v0.36 requirement C.2), OR the findings were never curable at all (a mixed set, an all-incurable set, a criteria-tamper finding) -- reads `taskIdsValidatedToPending: []`/`insertCount: 0` here, never the real reopen/insert numbers a cure pass over the identical findings would have produced (task 003: before this task, a mixed/all-incurable set's own preview still read its "honest partial" `state.cure_pass_preview` reopen/insert count computed off the findings themselves -- one slot per finding whether or not that finding was itself curable -- even though no cure pass ever ran over it either; `_review_cure_pass_available` alone, not a narrower "was this structurally curable" gate first, is what this task's zeroing now keys off). The `escalation` text names the live lever that would change the outcome (`ralphctl budget <run> --cure-passes +N|N`, v0.27 requirement C.3, task 010) ONLY when the spent allowance is that actual cause -- never for a mixed/all-incurable set, which raising the allowance cannot fix. The delivered notification digest (`LoopSupervisor._operator_escalation_digest_text`) carries that note on exactly the same condition as the `escalation` text, and the note contrasts the cure edge with the edge an unanswered pause takes -- archive-and-replan while an approach is left, finishing the run on the last one. A park whose trigger is `cure_rounds_spent` names it too, on both surfaces, when the approach's cure-round allowance is what refuses its all-curable rejection a cure pass. The gate's park now carries this SAME six-item payload too (before task 011 it carried none): the gate's own C.1 park fires ONLY when the current approach's shared cure-round allowance is spent (task 002, this wave: for every blocking-set shape, not only the all-curable one), so its preview is always the zeroed `taskIdsValidatedToPending: []`/`insertCount: 0`; its text and its delivered notification digest both name `--cure-passes` only for an all-curable rejection (raising the ceiling cannot cure a mixed/all-incurable one, so that note is never appended to either surface for it) -- but (cure-01-05) `nextStepIfUnanswered` still reads `"finishing"`, never `"archive_and_replan"`, on this pause's own last approach, and (task 002) for ANY mixed/all-incurable rejection whatever approaches remain. The rendered `escalation` text for every one of these pauses also names each blocking finding's own `cured_when` verbatim, beside its `clause`/`evidence` (cure task cure-01-04, F04) | the engine paused or parked itself (§4.6): a rejection ladder park (§4.2), or one of the non-findings holds below; `reason` tells them apart. A no-progress approach, dependency-graph faults and a broken review channel raise no escalation (v0.36 requirements F, §4.2). v0.36 requirement B: review's park key names review's rejection-ladder park (§4.2, state `awaiting_input`) -- a rejection whose unwaived blocking findings include a `curable: false` one, that the reviewer escalated with `raise_operator_gate`, or that arrives with the approach's cure rounds spent holds, ON by default (`JobConfig.operator_input_needed_pause`), with `replanAvailable` recording whether an unanswered park would replan or end the approach budget. v0.27 requirement C.1 (task 008) adds the gate's park key: the peer verdict gate's park by the same ladder, for every blocking-set shape -- all-curable, mixed and all-incurable alike -- when a blocking finding is `curable: false` or the approach's `cure_pass_ceiling` allowance is spent. The 0.35 discretionary gate, repeated-signature park and per-ruling re-park are gone: nothing else raises this event for a rejection. Task 001 (PRD requirement A, #269): for review's park, this event's own `escalation` field always keeps the FULL text above, unedited; the notification actually POSTED for either park reason is a separate, bounded DIGEST (§4.6) that never carries a finding's evidence. Task 002 (#269 follow-on): each finding's own `resolve with:` `ralphctl amend` invocation -- present on the FULL text of every pause reason in this list, never only the two the digest above covers -- now names the finding by id (`F<n>`, matching the `Finding <n> (...)` header immediately above it) plus its own `clause`, instead of repeating that finding's `evidence` a second time inside the `--waive` argument; the evidence still appears exactly once, on the finding's own `evidence:` line, never inside the resolve command too |
 | `input.parked` | `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout`, and `planPhase` on a phase gate's park (the `inputQuestion` fields, §5.2 -- `parkedAt` is the event's own `ts`) | v0.36 requirement C.1/H.2: the run entered `awaiting_input` on a findings question (§4.1), or (v0.38 A.5, B.2/B.3) on a `petition_hold` or `verified_unchanged` question. Emitted once per park, at the park site, after `status.json` already reads `state: "awaiting_input"`. A findings park emits it after the `operator_escalation` event that carries the full escalation text. A `petition_hold` or `verified_unchanged` park emits NO `operator_escalation` event: its order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then one notification attempt (§12.3a); its payload is the whole `inputQuestion` except `parkedAt` -- the findings fields with `findings: []`, `judge` `null` or `review`/`verdict_gate`, `expiresAt: null`, `onTimeout: never`, plus `heldTasks`, `text` and (`verified_unchanged`) `reviewStateKey`, and never `planPhase` or `timeoutAtPark` |
-| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, and `planPhase` when the question was a phase gate's, and `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8) | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind` and `approach` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `baseSha`). Those answers write no waiver and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted` or `waiverFiles`; they carry `rulingFile` only when the answer's note was recorded as a ruling (v0.42 B.5): the event is emitted, then `resume()` clears the park (`run.unpaused`) |
+| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, and `planPhase` when the question was a phase gate's, and `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8); `principal`? (§9.1), on every kind of park | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind` and `approach` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `baseSha`). Those answers write no waiver and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted` or `waiverFiles`; they carry `rulingFile` only when the answer's note was recorded as a ruling (v0.42 B.5): the event is emitted, then `resume()` clears the park (`run.unpaused`) |
 | `task.verify_rejected` | `taskId`, `attempt`, `reason` | v0.41 B: a verify rejection of a task was recorded (one per rejection; the task record keeps only the latest `validationNotes`); the resolver's prompt lists every one |
 | `dead_end.detected` | `kind`, `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` (`unreachable`) or `faultKind` (`no_selectable`) | v0.41 A: the engine detected one of the four dead-end kinds (§4.6); status.json `deadEnd` is set in the same step |
 | `verdict_gate.no_verdict` | `hat`, `approach`, `reason` (`"output_truncated"` \| `"empty_reply"`, `"unparseable_reply"`, `"judge_crashed"` or `"judge_timed_out"` for a phase-scoped peer gate, §4.2), `parked` (always `false` since v0.36 F.3), and `outcome` (`"retry"` \| `"spent"` \| `"abort"`) unless no budget remained | the peer verdict gate had no verdict after every retry (§8.4); the fault is an infra fault under the outage budget: `outcome` says whether the gate is asked again after a backoff or the spent budget ends the run `unreviewed`; with no budget left the run ends `unreviewed` at once and `outcome` is absent |
@@ -5218,6 +5614,8 @@ from everything it has *done*, and is mounted read-only at `/config`.
 ├── prompts/           # optional operator overrides of the phase prompts
 ├── llm-wiring.json    # resolved LLM env + mounts for this run, mode 0600
 ├── env-wiring.json    # resolved --forward-env/--llm-env/--env pairs, mode 0600
+├── launch.json        # the launch record: workspaces, image, network (§3.2)
+├── namespace.json · docker-reap.json · docker-access.json   # §3.2, §13.2
 └── auto-resume.json   # the start-time auto-resume opt-in
 ```
 
@@ -5275,11 +5673,16 @@ shell, is the durable record of how a job was wired.
 ├── pi/                 pi provider config (models.json, settings.json, auth.json)
 ├── llm-wiring.json     resolved `--llm` env + mounts        (0600, host-only)
 ├── env-wiring.json     resolved --forward-env/--llm-env/--env (0600, host-only)
+├── launch.json         workspaces, image, network (§3.2)      (host-only)
+├── namespace.json      label prefix, container id (§3.2)      (host-only)
+├── docker-reap.json    the run's `docker_reap` (§3.2)         (host-only)
+├── docker-access.json  docker access, on or off (§13.2)       (host-only)
 └── auto-resume.json    the run's `auto_resume` opt-in       (plain, host-only)
 ```
 
-The last three are **host-side only**: `ralphctl` reads them, nothing in the
-engine opens them, and no HTTP route returns them. Everything else is job input
+Those marked host-only are **host-side only**: `ralphctl` reads them, nothing in the
+engine opens them, and no engine route returns them (`ralphctl status` and the hub show
+the docker access record as `dockerAccess`, §5.2). Everything else is job input
 the engine reads at startup and — for prompts, skills and creds — again on every
 iteration.
 
@@ -5435,7 +5838,8 @@ absent key means the engine's own `JobConfig` default applies, so every default
 lives in `engine/config.py` alone and is never duplicated host-side. Inside the
 container, `job.yaml` loses to the `RALPHD_*` overrides above and to nothing else.
 Two edits happen after the fact: `ralphctl resume --iterations +N` rewrites
-`job.yaml` on the host before the new container starts, while `ralphctl budget
+`job.yaml` on the host before the new container starts (and, with a principal, adds a
+`budget_changes` entry, §9.1), while `ralphctl budget
 <run-id> +N` changes only the **live** engine's counter and status.json —
 `/config/job.yaml` is a read-only mount, so the engine cannot rewrite it there.
 That live change still persists across a resume, because a fresh container's
@@ -5450,7 +5854,7 @@ pricing table — and deliberately excludes `api_token` and `extra`.
 
 `--workspace` decides what code the agent sees, and there are three shapes.
 
-| form | mount | recorded in `host.json` | container env |
+| form | mount | recorded in `launch.json` (§3.2), shown in `host.json` | container env |
 |---|---|---|---|
 | none | `/workspace` is the image's own directory: container-local, gone with the container | — | — |
 | `--workspace DIR` (one, unnamed) | `DIR` → `/workspace` | `workspace: <host path>` | — |
@@ -5474,7 +5878,7 @@ Two consequences worth designing for. With `--allow-docker`, sibling containers
 run on the *host* daemon, so their `-v` sources must be host paths: `ralphctl`
 injects `RALPHD_HOST_WORKSPACE` for the single case and `RALPHD_HOST_WORKSPACES`
 (a JSON name→path object) for the multi case, and the prompt lists them per name.
-And `ralphctl resume` remounts from `host.json` verbatim, so a resumed run never
+And `ralphctl resume` remounts what the run's launch record (§3.2) holds, so a resumed run never
 needs `--workspace` repeated — nor can it be quietly pointed somewhere else.
 
 ### 6.4 Prompts
@@ -5493,8 +5897,9 @@ prompt fresh, in `LoopSupervisor.build_prompt()`:
    the paths of the PRD, `tasks.json`, the handoff notes and the artifacts dir;
 4. a `## Docker siblings` section, only when `--allow-docker` set the
    `RALPHD_HOST_*` vars — the host-path rule, the two labels every sibling must
-   carry (`ralphd.run=<run-id>` **and** `ralphd.role=sibling`), and why a cleanup
-   sweep must filter on both;
+   carry (`ralphd.run=<run-id>` **and** `ralphd.role=sibling`, written with the
+   run's prefix), which containers will be reaped, and why a cleanup sweep must
+   filter on both and leave `reap=no` (§3.4);
 5. a `## Credentials` section, only when `~/.creds/*.env` is non-empty (§7.4);
 6. pending operator steering — as a MUST-take-priority block in phases that may
    consume it, or as an explicitly read-only "not for this phase" note in
@@ -5630,6 +6035,11 @@ variable is left behind gets sent to the vendor's real endpoint and rejected (th
 observed failure: `AccessDeniedException: Invalid API Key format`). A prefix glob
 (`--forward-env 'AWS_*'`) is the safe way to keep a family intact.
 
+`RALPHD_PRINCIPAL` (§9.1) and the variables of the launch contract for docker access
+(§13.2) are reserved: no flag of
+the three passes one on, a recorded setting with such a name is dropped on `resume`,
+`repair --env` records none, and each dropped name is told on stderr.
+
 Everything resolved at `start` is persisted per run, so a `resume` reproduces it
 byte-for-byte whatever the resuming shell happens to hold:
 
@@ -5650,7 +6060,7 @@ the overridden value, not the original `start`'s. A run whose config dir
 has no such file resumes with nothing extra and no error. Neither secret file
 is under the run dir (host-visible history) and neither is returned by any HTTP
 route — the same at-rest pattern as `<config-dir>/pi/models.json` and
-`<run-dir>/.api-token`.
+`<registry>/control/<run-id>/.api-token`.
 
 **`ralphctl repair <run-id> --env KEY=VAL`** is the sanctioned editor for
 `env-wiring.json` — the alternative being a hand-edit of a `0600` JSON file, done
@@ -6033,7 +6443,7 @@ Each pair goes through the same runner code path as an iteration, in a throwaway
 container from the run image, as the agent uid:
 
 ```
-docker run --rm -i --user 1000 --label ralphd.llm-test=<name> \
+docker run --rm -i --user 1000 --label <prefix>.llm-test=<name> \
   [--network <net>] <resolved env> <resolved mounts> [-v <staging>:/config:ro] \
   <image> --llm-ping --harness <h> [--model <m>]
 ```
@@ -7109,8 +7519,8 @@ name and surfaces it explicitly:
 `doctor` sweeps the whole registry rather than one run and reports two
 findings without changing anything: `danglingRegistryEntries` (recorded
 non-terminal, no *running* container, each entry naming its `liveness`) and
-`strayContainers` (a container with no
-registry entry). Report-only is the default because both findings have benign
+`strayContainers` (a container labelled under the installation's own prefix with no
+registry entry; one labelled `<prefix>.reap=no` is listed apart, as information). Report-only is the default because both findings have benign
 explanations, and each carries a suggested remedy — resume first for a
 dangling run, or record the truth if resuming is not wanted. `doctor --fix`
 auto-resumes exactly what that sweep matches, so both dangling shapes are
@@ -7190,9 +7600,24 @@ no new daemon.** A sweep that runs on a schedule the operator already
 understands, using the same detection logic as the report-only sweep, is
 easier to reason about and to switch off than a resident process with its own
 lifecycle. Each pass buckets what it did — `resumed`, `skipped`, `failed`,
-`waiting`, `gaveUp`, `operatorTerminated`, `recovered` — and re-checks the
+`waiting`, `gaveUp`, `operatorTerminated`, `recovered`, and `busy` when there
+is such a run — and re-checks the
 dangling condition immediately before each individual resume, because the
 sweep is not atomic and a run may have come back on its own since detection.
+
+**The sweep launches through `resume`'s own order.** For each opted-in run it
+takes the run's launch lock without waiting (`take_launch_lock(wait=False)`);
+a run whose lock is held is `busy`, nothing of it is checked, and the sweep goes
+on. A run that reached a terminal state since the scan is `recovered`. Then,
+before the crash-loop guard reads or writes anything, it runs `resume`'s step 1
+(`_check_resume`, the one function both use): every check that comes before the
+first write. A run refused there, a container that came back included, is a
+`failed` entry `{runId, error, exitCode, command}` with the command an operator
+runs; it is no attempt and no giving up, and `auto-resume.json`, `job.yaml` and
+the containers are untouched. Only a run that passes is asked of the guard and
+then launched, under the same lock, by the rest of `resume`
+(`_resume_container`); a refusal or failure from there on counts as a failed
+attempt. `doctor`'s exit code does not depend on any of this.
 
 A crash loop is guarded rather than retried forever.
 `AUTO_RESUME_MAX_ATTEMPTS` is `5` and `AUTO_RESUME_BACKOFF_S` is
@@ -7214,8 +7639,9 @@ sweep would helpfully restart the job the operator just killed. The marker
 makes that impossible, and such runs land in the `operatorTerminated` bucket.
 The refusal asks `is_operator_termination()`, not "does the file exist": a
 **self-inflicted** termination (§4.6) is an ordinary zombie from here on and is
-resumed like any other, which is what makes the agent accidentally killing its
-own supervisor a recoverable event rather than a permanent one.
+resumed like any other. That covers an engine killed before the signal is raised a
+second time (§4.6, the known limit); after an orderly shutdown the marker says
+`operator`.
 
 ## 9. HTTP API
 
@@ -7263,6 +7689,72 @@ and relies entirely on the network boundary. The token is excluded from
 `GET /version` returns `{"ralphd": <version>, "api": <API_VERSION>}` —
 `API_VERSION` is currently `1`. A client that needs to know whether a field
 exists asks this route rather than probing.
+
+Every route of the application also takes two optional request headers. Both
+are checked after the tokens: a refused token answers `401` whatever they
+hold. A bad value of either header that the route checks is a `400`, and the
+request has no effect and writes no event.
+
+| header | checked on | value |
+|---|---|---|
+| `X-Ralphd-Correlation-Id` | every route | 1 to 128 characters from `A-Z a-z 0-9 . _ : -` |
+| `X-Ralphd-Principal` | mutating routes | 1 to 128 characters of printable ASCII, no leading or trailing space |
+
+A principal is a name, not a credential: whoever holds the control token can
+claim any name.
+
+A record of an operator action stores the name as `principal`; without the
+header the key is absent, which reads as "not attributed", never as a guessed
+name. The engine does not put it into a hat's prompt. For a steer (`POST
+/steering`, `POST /interrupt`) it is written on the `steering.received` event
+and on the message's record in `steering/.ledger.json`, where settling and
+redelivery keep it; `GET /steering` returns it. The message file the hats read
+is unchanged. For a ruling (`POST /rule`, and the `note` sent with `POST
+/answer`) it is an optional `principal:` header line in the ruling file under
+`rulings/`; the prompts that render rulings do not include it. For an answer
+(`POST /answer`) it is a key of the `input.answered` event, whichever kind of
+park was answered, of `inputAnswer` where that is written, and of each waiver
+the answer writes to `waivers/NNN.json`; no prompt that lists waivers includes
+it. For a live budget change (`PATCH /config/budget`) it is a key of each
+`budget_changed` event of that request.
+
+Every response repeats a valid correlation id, a refused token's included.
+Each event that the request's own handler writes carries it as
+`correlationId`; no event written by another request or by the loop does,
+later effects of this request included (the loop winding down after an abort,
+say). So each **mutating** request that carries an id and passes the check of
+its tokens and headers also writes one `api.request` event when it is
+answered, an error of its handler included: `{method, route, status,
+correlationId}`, plus `principal` when the header was given. `route` is the
+route's template, such as `/tasks/{task_id}/undefer`, never the path or a
+body. A read repeats the id and writes nothing: the engine keeps no request
+log, so whoever sends a correlated read logs it. Without the header no event
+gets a new key and no `api.request` is written; a reader takes an event
+without `correlationId` as uncorrelated.
+
+`ralphctl` sends the correlation id with every request to an engine, streams
+and probes included, when `RALPHD_CORRELATION_ID` is set; an invalid value,
+the empty one included, ends every command with exit `2` before it does
+anything. The hub sends only what its own caller sent: its proxy and the
+requests of its delete's teardown carry that header, and none when the caller
+had none. Its delete refuses a bad id with `400` before any teardown.
+
+With `RALPHD_PRINCIPAL` set, `ralphctl` sends it as `X-Ralphd-Principal` with
+every mutating request to an engine; an invalid value, the empty one included,
+ends every command with exit `2` before it does anything. The variable is
+reserved (§6.6), so the job does not get it, and the hub started by `ralphctl
+ui` sends no principal, its delete's teardown included. `ralphctl` stamps the
+same name on the two records it writes on the host, and without the variable
+neither gets a new key or line. `job.yaml` gets an optional `budget_changes`
+list with one `{at, principal, via, keys}` entry for each `budget` command
+(`via: budget`) that writes a budget key there, and for each `resume` with a
+budget flag (`via: resume`); `keys` are the keys that command wrote
+(`iterations`, `max_approaches`, `job_timeout_s`, `iteration_timeout_s`,
+`rate_limit_max_wait_s`, `input_timeout_min`, `spend_caps`). A live change
+with no such key is recorded by its `budget_changed` events alone. An
+amendment (§13.4: replacement, waiver, status, wave or reopen ruling) gets an
+optional `principal:` header line, which `amend --repoint` keeps and no prompt
+includes.
 
 ### 9.2 Endpoints
 
@@ -7478,6 +7970,7 @@ the same shape with `title: "unauthorized"`.
 
 | status | when |
 |---|---|
+| `400` | a bad `X-Ralphd-Correlation-Id` or `X-Ralphd-Principal` (§9.1); the same shape, with `title: "bad request"` |
 | `401` | a token is configured and the `Authorization` header does not match; every path except `/healthz` |
 | `404` | a named iteration, artifact, skill, credential or PRD does not exist, including a path that escapes the artifacts root |
 | `409` | the request is well-formed but the run is in the wrong state for it |
@@ -7534,11 +8027,11 @@ jobs; the server dependencies stay on the engine side of the same wheel,
 inside the job image.
 
 Everything `ralphctl` knows lives in two places: the **registry** on disk
-(`~/.ralphd`, or `$RALPHD_REGISTRY`), holding `runs/<run-id>/` and
-`configs/<run-id>/`; and the **run's container API**, at the `apiUrl` recorded
-in `runs/<run-id>/host.json`, authenticated with `runs/<run-id>/.api-token`
-when one exists. Commands that report history read the run dir; commands that
-change a live job's behaviour call the API; several do both in that order of
+(`~/.ralphd`, or `$RALPHD_REGISTRY`), holding `runs/<run-id>/`,
+`configs/<run-id>/` and `control/<run-id>/`; and the **run's container API**, at
+the `apiUrl` recorded in `runs/<run-id>/host.json`, authenticated with
+`control/<run-id>/.api-token` when one exists. Commands that report history read
+the run dir; commands that change a live job's behaviour call the API; several do both in that order of
 preference — ask the engine, fall back to disk when the container is gone
 (§10.3, §10.5).
 
@@ -7686,6 +8179,7 @@ returns immediately.
 | `--skills DIR` | none | skill dir (or a dir of them); repeatable |
 | `--creds DIR` | none | copy `*.env`, `*.vars` and recognized extras into the job's creds |
 | `--allow-docker` | off | mount the host docker socket — root-equivalent host access; recorded on/off in `<config-dir>/docker-access.json` so every resume and auto-resume re-applies it (#297, §13.2) |
+| `--docker-reap caller\|all\|all-but-kept` | registry's `docker_reap`, else `caller` | the run's `docker_reap`, recorded in `<config-dir>/docker-reap.json`; `resume` takes the flag too and otherwise keeps the record (§3.2) |
 | `--image REF` | built `ralphd:<hash>`, or `$RALPHD_IMAGE` | pin a finished job image and run it as-is, hashing and building nothing (§3.2) |
 | `--base-image REF` | none | build the job image *on top of* this image: it only has to carry your toolchain, ralphd layers the engine and `pi` onto it and runs the derived `ralphd-derived:<hash>`. Mutually exclusive with `--image` |
 | `--dockerfile PATH` | none | build this Dockerfile (its own directory is the build context) into that base image instead of naming one that already exists; recorded in `job.yaml` and replayed by `resume` |
@@ -7752,11 +8246,12 @@ is to reproduce `start`'s docker wiring for the *same* run:
 
 - the run dir and config dir mounts — the PRD, `job.yaml`, staged creds,
   skills and `pi` config are already there and are reused as-is;
-- the workspace mount(s), read back from `host.json` (`workspace` for a
-  single unnamed mount, `workspaces` as name→path for the multi-repo case),
-  so `resume` never needs a `--workspace` flag of its own;
-- the recorded `.api-token`, so a client-side token keeps working against the
-  new container;
+- the workspace mount(s), read back from the launch record (§3.2;
+  `workspace` for a single unnamed mount, `workspaces` as name→path for the
+  multi-repo case), so with an intact record `resume` needs no `--workspace`
+  and refuses one; without it, the operator gives the launch choice (§3.2);
+- the recorded tokens (`control/<run-id>/`, §3.3), so a client-side token keeps
+  working against the new container;
 - the LLM wiring resolved at `start` time, replayed from
   `<config-dir>/llm-wiring.json` (mode `0600`);
 - the `--forward-env`/`--llm-env`/`--env` pairs resolved at `start` time,
@@ -7774,27 +8269,55 @@ is the supported way to correct a recorded value.
 
 `resume` recomputes only what must change for a new container: a fresh port
 (`--port`, else a free ephemeral one), `--api-bind`, `--network` (defaulting
-to the network recorded at start time), docker access (the run's recorded
+to the launch record's network), docker access (the run's recorded
 value unless `--allow-docker`/`--no-allow-docker` is passed and re-recorded;
 §13.2), and the
 budget — `--iterations +10` tops it up in `job.yaml` before the container
 starts, a bare `--iterations 30` sets it absolutely, omitting it continues
 with whatever remains. It refuses a run whose container is currently running
 (exit `5`), because a live engine already holds that run dir's lock; a
-container that merely *exited* is `docker rm -f`'d first to free the
-`ralphd-<run-id>` name.
+container that merely *exited* is `docker rm -f`'d first to free the run's
+container name (`ralphd-<run-id>` under the default prefix).
+
+**The launch record decides what goes on the host.** The job can write the run
+directory, so with an intact record `resume` takes the workspaces, the image
+and the network from `launch.json`, or `--image` and `--network`, and nothing
+of them from `host.json`; it reads and moves no legacy token file out of the
+run directory either. Its order is: the launch lock and the callbacks' lock,
+the running container (exit `5`, before the record is read), the run's prefix
+record and the owner check (§3.2; a `start` that has only made the run's
+directories, with no container running, exits `2` instead; a `namespace.json`
+that cannot be used names no container to look for, so its refusal, exit `5`,
+is the answer also while a container of the run is running), then the read of the
+launch record and, without an intact one, the launch choice (§3.2), all before
+its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
+the container is up, so a failed `docker run` leaves it as it was. After `docker
+run` the writes are, in order: the callbacks' container and release, the
+container id in `namespace.json` (and the `docker_reap` record), the docker
+access record when a flag was given, `launch.json`, `host.json`; then the
+callbacks' process starts and the launch lock is released. Legacy token
+files are moved only for a run without an intact record, under the explicit
+choice, once the old container is removed; a refused resume moves none.
 
 **The image is reproduced, not re-resolved.** A resume must not swap the engine
 out from under a half-finished run, so it ranks `--image <ref>` first (an
 explicit pin, as everywhere else), then **the image this run started on**, read
-from its own run state — by reference while that reference still names the
-recorded image id, by the recorded id once a mutable tag has moved. Only when
-that image is genuinely gone from the daemon does it replay the run's own
-`base_image:`/`dockerfile:` recipe from `job.yaml`, rebuilding it if it now
-means something else, and only a run dir that recorded neither falls back to the
-default reference. Every step down from the recorded image is a warning on
-stderr naming what could not be reproduced; none of them refuses the resume
-(§3.2).
+from its launch record (a run without an intact one has `--image` or
+`--default-image` instead) — by reference while that reference still names the
+recorded image id, by the recorded id once a mutable tag has moved (and by the
+reference, with a warning, when the recorded id is gone). When neither is on the
+daemon the image is gone, and **only a `base_image:` recipe is rebuilt**, from
+`job.yaml`, which the job cannot write, and ralphd's own image source. A
+`dockerfile:` recipe is never rebuilt by `resume`, since its Dockerfile and
+build context may lie where the job, or an earlier job, could write. With a
+`dockerfile:` recipe, or none, `resume` (automatic resume too) exits `2`,
+changes nothing, names the image that is gone and says to build it and give it
+with `--image`; the run keeps its recorded workspaces. The image is looked for
+before anything is changed; the rebuild runs after the old container is
+removed. A run without an intact record resumed with `--default-image` follows
+the same rule for its recipe, and one with no recipe runs the default
+reference. Every step down from the recorded image that goes on is a warning on
+stderr naming what could not be reproduced (§3.2).
 
 **Run callbacks at launch** (`cli/callbacks_register.py`). `start --on-event CMD`
 (repeatable) puts a registration for each distinct command, and the run's first
@@ -7803,8 +8326,9 @@ record, so no event is missed, even when the run ends before `start` returns. `s
 --json` then adds `"callbacks": ["cb-…"]`, and without the option its output has no
 such field. An empty command or one longer than 8 KiB exits `2` before anything is
 created. A registration that cannot be stored exits `1` before `docker run`, after
-removing what `start` had created. A failed `docker run` removes the registrations
-and the run file with the run's directories, its control directory included. A
+removing what `start` had created. A `start` that fails later, up to its write of
+`host.json`, removes the registrations and the run file with the run's directories,
+its control directory included, unless its container cannot be removed (§3.2). A
 callback process that cannot be started changes no exit code. When an argument begins
 with `--on-event` or an accepted abbreviation of it, no usage error of `start` repeats
 an argument, which can be part of an unquoted command (§10.4 has the whole rule).
@@ -8530,6 +9054,8 @@ validation-failed / in-progress flags) beside the rendered cells.
 
 ### 10.7 Exit codes
 
+These are `ralphctl`'s; the engine's own are in §3.2, the engine's exit codes.
+
 | code | meaning | examples |
 |------|---------|----------|
 | `0` | success | including a fallback that served on-disk data |
@@ -8695,6 +9221,17 @@ the PRD and the steering history proxy the container and fall back to the run di
 the iteration, document, artifact, fault and cost views are **on-disk only by
 design**, because the engine, the agent and `start` write those files into the run
 dir themselves and a live proxy would only add a way to disagree.
+
+**An answer that names another run is not this run's.** A dead run's recorded
+port can be taken by another run's engine. `ralphctl status`, and the hub before
+it uses a live answer to `/status`, `/tasks`, `/logs`, `/prd` or `/steering`,
+compare the `runId` of the engine's `GET /status` with the run asked for. On a
+difference the run's engine counts as not there: the reader goes on as when the
+API does not answer, and shows nothing of the other run. An answer without a
+`runId`, or a `/status` that fails while the read is answered, is used. An engine
+of another installation that runs the same run id cannot be told apart. The
+hub's run list only tests whether the port accepts a connection, and other
+`ralphctl` reads do not compare run ids.
 
 - **Parked-question card** (task 007, v0.26, #269; v0.36 requirement C.1) — shown
   for every run whose `status.state` is `awaiting_input` and for no other state:
@@ -9175,8 +9712,9 @@ panel's own name/text fields are cleared on a successful answer.
   sentence when it would not), and pressing it opens a confirm dialog that
   requires the run id to be **typed back** before `DELETE /api/runs/<id>` is
   sent. A non-terminal run is refused by the server, not merely hidden by the
-  UI, and the deletion runs through the CLI's own removal code rather than a
-  second implementation.
+  UI, and so is one whose job container fails the owner check of §3.2 (`409`);
+  the deletion runs through the CLI's own removal code rather than a second
+  implementation.
 
 Only one dialog exists at a time and closing it removes it, so the refresh
 loop running behind it — 4 seconds normally, backed off to 20 once the poll
@@ -9957,7 +10495,8 @@ independently checks the workspace for "secrets in committed files".
   `0700` and holds `llm-wiring.json` (the resolved `--llm` env, so `resume`
   reproduces the wiring from a different shell), `env-wiring.json` (the ordered
   `--forward-env`/`--llm-env`/`--env` pairs), `pi/models.json` (a resolved
-  `apiKey`) and the staged `creds/` copies; the run dir's `.api-token` is `0600`.
+  `apiKey`) and the staged `creds/` copies; `.api-token` and `.control-token` are
+  `0600` in `control/<run-id>/`, which no container mounts.
   That is filesystem permissions, not encryption, and there is no keyring
   integration. `ralphctl repair --env KEY=VAL` edits the persisted wiring in
   place without echoing a value — its audit event records key names only.
@@ -9969,7 +10508,7 @@ independently checks the workspace for "secrets in committed files".
 
 ### 13.2 Docker access
 
-`ralphctl start --allow-docker` mounts the host docker socket (default
+`ralphctl start --allow-docker` gives the job the host docker socket (default
 `/var/run/docker.sock`, overridable via `RALPHD_DOCKER_SOCK`) and adds its group
 with `--group-add <gid>`, computed at launch because the gid differs per host.
 Containers the job starts are **siblings** on the host daemon, not children.
@@ -10001,15 +10540,181 @@ is writable from inside the container, and a grant the agent could write would
 be a root escalation on the next unattended resume. `ralphctl status` and the
 hub show it as `dockerAccess` / a `docker:` line (§5.2).
 
+**The launch contract.** Everything `ralphctl start` passes for docker access, so
+that another launcher can do the same. The image is one with the label
+`ralphd.docker-proxy=1`; `<sock>` is the host daemon's socket path.
+
+| passed | value | when |
+| --- | --- | --- |
+| mount | `<sock>:/run/ralphd-docker/host.sock` | always |
+| mount | `<registry>/sockets/<run-id>:/run/ralphd-docker-proxy` | always |
+| `--group-add` | the group id of `<sock>` | always |
+| `RALPHD_HOST_WORKSPACE` | the host path of the workspace | one unnamed `--workspace` |
+| `RALPHD_HOST_WORKSPACES` | a JSON object, workspace name to host path | named workspaces |
+| `RALPHD_HOST_RUN_DIR` | the host path of the run directory | always |
+| `RALPHD_RUN_ID` | the run id | always |
+| `RALPHD_RUN_LABEL_PREFIX` | the run's label prefix (§3.2) | a prefix other than `ralphd`, with docker access or without |
+| `RALPHD_DOCKER_REAP` | the run's `docker_reap` (§3.2) | always |
+| `RALPHD_HOST_DOCKER_SOCK` | `<sock>` | always |
+| `RALPHD_HOST_DOCKER_PROXY_DIR` | the host path of the socket directory; its presence tells the engine to start the proxy | always |
+
+These names are reserved (§6.6). The socket directory gets the ownership handling
+of the run directory: a launcher running as root gives it to the agent's uid.
+`start` makes it just before `docker run`, in place of one that was left under
+its id; with docker access or without, it ends with exit `1` and no container if
+it cannot remove that one. A `resume` that mounts it does the same after the old
+container is removed. A `start` that fails from there on removes the
+directory with the run's (§3.2), and one that fails earlier has made none. `rm`
+and the hub's delete remove it after the teardown and before the run's
+directories. A teardown that fails leaves it with them, and so does a socket
+directory that cannot be removed: `rm` exits `5`, the hub answers `500`, and the
+run stays. The job may have changed the mode of the directory or of one it made
+in it; that alone keeps nothing, since a removal first gives the owner's rights
+back.
+
+**An image without the label** gets `<sock>:/var/run/docker.sock` in place of the
+two mounts, neither `RALPHD_HOST_DOCKER_*` variable, and one warning line saying
+that labels are not enforced for this run. It is refused with exit `2` under
+another prefix than `ralphd`, under another `docker_reap` than `caller`, and while
+a container with this prefix and run id carries `<prefix>.reap=no`, which the
+older engine in such an image could remove (`rm` leaves such containers, so a new
+run that takes the id can meet them; the message names them). A listing that
+fails refuses too. An image that is not on the daemon is pulled before it is
+checked; a failed pull ends `start` with exit `1`, and so does an inspection that
+fails or whose answer is not the image's labels (an object whose values are all
+strings, or `null` for none). `start` decides all of this
+before it makes anything of the run, after it has refused, with exit `2`, a
+`<sock>` that is missing or is not a socket. Without `--allow-docker` nothing is checked.
+**`resume` passes the same contract.** With docker access on (the record, or a
+flag), it checks the socket and then the image, last in its first step, before
+it writes a budget change, removes the old container or touches the callbacks'
+launch. The image is the one this resume runs: the recorded one, `--image`, the
+default image, or a cached `base_image` derivative, pulled first if it is not on
+the daemon. A `base_image` derivative that is not built yet counts as one with
+the label, since the generated Dockerfile carries it, and nothing is pulled for
+it. The refusals are `start`'s, exit `2` with nothing changed, under the run's
+recorded prefix and `docker_reap`. An image that cannot be had or inspected is
+refused the same way, with exit `2` rather than `start`'s `1`, and automatic
+resume reports that code without counting an attempt: a pull that fails, an
+inspection that fails or whose answer is not the image's labels, one of the
+recorded image or of the derivative whose answer is not an image id (`sha256:`
+and 64 hexadecimal digits, or the digits alone, as Podman answers), a `base_image`
+derivative whose tag cannot be worked out or that this install has no source to
+build, and an inspection of the recorded image or of the derivative that fails
+without docker saying that it has no such image, since then it is not known to be
+gone. A run without a `docker_reap` record resumes as `caller` unless `--docker-reap` is given, and reserved names in the recorded
+settings are dropped. An old container that cannot be removed ends the resume
+with exit `1`: nothing is started, and the docker access record and the launch
+record stay as they were.
+
+**Every launcher gives each new run's engine a control token of its own**
+(`RALPHD_CONTROL_TOKEN`), with docker access or without; `ralphctl start` does.
+A dead run's recorded port can be taken by another run's engine, and the token is
+what makes that engine refuse a command meant for the dead one. An engine
+started without a token, such as that of an old run resumed without one, takes
+mutating requests without it, as before.
+
+**The images.** In both job images (`container/Dockerfile` and the derived
+recipe of §3.2) `/var/run/docker.sock` is a symlink to
+`/run/ralphd-docker-proxy/docker.sock`, the labelling proxy's socket, and both
+carry the label `ralphd.docker-proxy=1`, which describes the image and so does
+not follow the label prefix. A launcher that mounts the daemon's socket at
+`/var/run/docker.sock` is followed through the link: the mount lands on its
+target, no proxy starts because `RALPHD_HOST_DOCKER_PROXY_DIR` is unset, and
+docker access works as it does without the link. Without docker access the link
+leads nowhere.
+
+**The labelling proxy in the job.** An engine started with
+`RALPHD_HOST_DOCKER_PROXY_DIR` (the host path of a socket directory of this run,
+mounted at `/run/ralphd-docker-proxy`, with the host daemon's socket at
+`/run/ralphd-docker/host.sock`) runs `ralphd.docker_proxy` between the two. It
+starts it once it holds the run directory's lock and has passed its other startup
+checks, and before the startup write of `status.json` that sets `createdAt`, so
+an engine refused the lock never touches a live run's socket. The listening
+socket is `docker.sock` in the proxy directory, owned by the agent's uid, with
+the raw socket's group and mode `0660`; a socket file of an earlier engine is
+replaced. The proxy takes the run id, the prefix (`RALPHD_RUN_LABEL_PREFIX`),
+`docker_reap` (`RALPHD_DOCKER_REAP`, `caller` when unset), the raw socket's host
+path (`RALPHD_HOST_DOCKER_SOCK`) and its own socket's host path. It runs through
+the reap, the completion command and idling, and stops with the engine. Without
+`RALPHD_HOST_DOCKER_PROXY_DIR` nothing of this happens.
+
+**Supervision.** The engine opens the listening socket once. The proxy inherits
+it and the write end of a reporting pipe, and no other descriptor of the
+engine's: its standard input and output are `/dev/null` and its standard error
+is that pipe. A proxy that dies after it has first answered is replaced by
+another on the same socket, and the engine writes `docker_proxy.restarted`
+`{exitStatus}`. A death is answered at once, unless the proxy that died lasted
+under 60 seconds and replaced another: in such a row the engine waits 1, 2, 4,
+8, 16 and then 30 seconds. While the proxy is down, docker calls wait or fail;
+they never go to the raw socket. A container that mounts the socket keeps the
+socket *file*, so its mount survives a restart. It does not survive a new engine
+(after a `resume`), which replaces the file: such a sibling from before has to be
+recreated.
+
+**The proxy's reports.** The proxy writes no file. It reports on the pipe, and
+the engine writes each event through the run directory's one event writer:
+`docker_proxy.unlabelled` `{route}`, with `reason: "socket_mount"` for a mount
+of the socket left as sent. The engine takes no other event and no other field
+from the pipe, and at most 512 characters of each, so an event holds the route,
+never a body or a label's value. Any other line on the pipe (a traceback of the
+proxy's) goes to the engine's own log.
+
+One `docker_access.labels` event `{mode, labelPrefix, reap}` is written at
+startup. A run with docker access and no such event has no proxy: there, labels
+are only what the prompt asked for. The two modes:
+
+| `mode` | when | the proxy runs as | the raw socket |
+| --- | --- | --- | --- |
+| `enforced` | the engine's real uid is 0 (the shipped image) | root: it is spawned inside `privsep`'s raised window, which closes before the engine waits for it | `/run/ralphd-docker` is made root's with mode `0700` before the first process that runs as the agent, so no such process can open it |
+| `unprotected` | any other real uid (the derived image, uid 1000) | the container's user | the agent could open it |
+
+The credentials' `setup.sh` runs before the proxy starts. Beside the proxy it is
+spawned as the agent in full (real, effective and saved uid), because a shell
+started with the engine's real uid 0 takes root back. So in an `enforced` run the
+script cannot open the raw socket, and the proxy's socket does not answer it yet:
+it has no docker at startup. A later run of the script, after a credentials
+change over the API, is dropped the same way and reaches the proxy. None of this
+is a sandbox (below): the proxy labels what is created through it.
+
+**A proxy that cannot start ends the engine** before the first iteration with
+exit code `6` (`EXIT_DOCKER_PROXY`), the reason on stderr and in a `log` event.
+It does not write `createdAt` or any ending, and it never falls back to the raw
+socket.
+
+**What the labels do not promise.** Labels are bookkeeping, not a sandbox. They
+protect against accidents, not against a hostile job: through the proxy, a job can
+still remove any container on the host. Docker access stays equivalent to root on
+the host, and `ralphctl` keeps saying so. Each of these escapes labelling, and that
+is not a defect:
+
+- a container started privileged, in the host's pid namespace, or with a mount that
+  reaches the socket other than by a bind of one of its paths (the daemon's socket
+  path, `/var/run/docker.sock`, `/run/docker.sock`): a parent directory such as
+  `/var/run`, a symlink, a volume that points there;
+- by default (`docker_reap` `caller`), what a sibling creates through a socket it
+  mounted, and the creates that pass unlabelled;
+- `docker exec -u 0` into the job's own container, or `--volumes-from` it;
+- containers inside another daemon that the job starts, and those the daemon itself
+  creates during a classic build;
+- a run whose mode is `unprotected`, and a run of an older image;
+- an agent that deletes the proxy's socket file. It loses its docker access, not the
+  labelling of what it made;
+- an older `ralphctl`, which does not know `<prefix>.reap=no` and removes by the run
+  label as it always did;
+- a container that the daemon or a person relabels, or recreates, outside the job.
+
 Since the escalation is all-or-nothing, the mitigations are about the job not
-destroying *itself*:
+destroying *itself*. The labels and the name below start with the run's label prefix
+(§3.2) and are written with the default, `ralphd`; under another one the job
+container's own `ralphd.run` and `ralphd.role` labels are empty:
 
 | mitigation | mechanism |
 | --- | --- |
-| the job container is identifiable | always labelled `ralphd.run=<run-id>` **and** `ralphd.role=job`, with or without `--allow-docker` |
-| siblings are identifiable | prompts instruct labelling every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling`, and preferring `--rm` |
-| the job knows its own id | `RALPHD_SELF_CONTAINER_ID` carries the `ralphd-<run-id>` name the CLI chose — known before `docker run` returns, and accepted anywhere docker accepts an id |
-| cleanup cannot self-destruct | the documented idiom is two-filter, always: `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling` |
+| the job container is identifiable | always carries the run label and the role label `job`, with or without `--allow-docker`: `ralphd.run=<run-id>` **and** `ralphd.role=job` under the default prefix, `<prefix>.run=<run-id>` **and** `<prefix>.role=job` under another |
+| siblings are identifiable | prompts instruct labelling every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling`, written with the run's prefix, and preferring `--rm` |
+| the job knows its own id | `RALPHD_SELF_CONTAINER_ID` carries the name the CLI chose, `ralphd-<run-id>` under the default prefix and `<prefix>-<run-id>` under another — known before `docker run` returns, and accepted anywhere docker accepts an id |
+| cleanup cannot self-destruct | the documented idiom is two-filter, always, and skips `reap=no`, under the default prefix: `docker ps -a --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format '{{.ID}} {{.Label "ralphd.reap"}}' \| awk '$2 != "no" {print $1}' \| xargs -r docker rm -f` |
 
 **Never clean up by the run label alone.** The one-filter form matches the job
 container too, so `docker rm -f` over it kills the run mid-iteration, loses that
@@ -10018,7 +10723,7 @@ the two-filter form appears in every copy of the idiom — phase prompt, example
 skill, architecture doc, CLI doc — and why three tests keep it that way (§14.3).
 In-container cleanup is optional anyway: end-of-run reaping is the CLI's job, and
 `ralphctl stop`/`rm` reap by run label alone, host-side and deliberately, because
-there the job container *should* go too. Labelled images and volumes survive both
+there the job container *should* go too; they leave `reap=no` as well. Labelled images and volumes survive both
 and are your cleanup.
 
 ### 13.3 API exposure
@@ -10053,9 +10758,9 @@ some other way; what this closes is the one demonstrated, cheap route.
 - **Token.** `--api-token <t>` (or `auto`, which generates
   `secrets.token_urlsafe(24)`) makes a middleware require `Authorization: Bearer
   <t>` on every route except `/healthz`, answering `401` with `{"title":
-  "unauthorized", "status": 401}` otherwise. The CLI writes the token to the run
-  dir's `.api-token` (`0600`) and sends it on every call; the hub proxy reads the
-  same file per run.
+  "unauthorized", "status": 401}` otherwise. The CLI writes the token to
+  `<registry>/control/<run-id>/.api-token` (`0600`) and sends it on every call; the
+  hub proxy reads the same file per run.
 - **Bind.** `--api-bind` (default `127.0.0.1`) is the host-side address of the
   publish rule. With `--network host` there is no publish rule at all — docker
   ignores `-p` in the host network namespace — so the CLI injects `RALPHD_PORT`
@@ -10415,7 +11120,7 @@ markers; below the lanes, the tiering is a matter of which stub a module reaches
 | **Pure unit** | no subprocess at all | `test_fault_classifier.py`, `test_pricing_map.py`, `test_pricing_aws.py`, `test_log_merge.py`, `test_durations.py`, `test_fault_class_meta.py` | pure functions: the infra signature table, pricing arithmetic and the shipped rate table, transcript merging, duration formatting | milliseconds |
 | **Live engine + stub `pi`** | a real `ralphd-engine` process launched directly, no docker, with `tests/stub-pi/pi` first on `PATH` | the engine, hub and judges modules that launch one | the whole loop, the API, retry/refund, reflection, steering, budgets, crash-and-resume — everything the engine does | seconds per module |
 | **CLI + recording stub `docker`** | `RALPHD_DOCKER` points at `tests/stub-docker/docker`, which appends every argv to a log and fakes just enough daemon behaviour | the CLI and container modules that read its log | that `ralphctl` builds the right `docker run` — labels, mounts, `-e` wiring, ports, network mode — and that `resume` reproduces it | seconds |
-| **Real docker siblings** (`-m docker`) | builds `container/Dockerfile` as a real image and drives the real daemon | `test_docker_sibling_e2e.py`, `test_sibling_cleanup_job_safe.py`, `test_cli_docker_integration.py`, `test_image_real_build.py` | the image actually works: creds land at `~/.creds`, skills are symlinked, the API is reachable, `stop` reaps, `resume` continues, `--no-detach` exits on the right verdict, the documented cleanup command spares the job container, and (`test_image_real_build.py`) the *generated* derived recipe really builds on a minimal base and really runs `ralphd-engine` | minutes; needs a socket |
+| **Real docker siblings** (`-m docker`) | builds `container/Dockerfile` as a real image and drives the real daemon | `test_docker_sibling_e2e.py`, `test_sibling_cleanup_job_safe.py`, `test_cli_docker_integration.py`, `test_cli_rm_force_docker.py` (these last three on a daemon of their own, never the host's: docs/testing.md), `test_image_real_build.py` | the image actually works: creds land at `~/.creds`, skills are symlinked, the API is reachable, `stop` reaps, `resume` continues, `--no-detach` exits on the right verdict, the documented cleanup command spares the job container, and (`test_image_real_build.py`) the *generated* derived recipe really builds on a minimal base and really runs `ralphd-engine` | minutes; needs a socket |
 | **Real browser** (`-m browser`) | shells out to `playwright-cli` (never imports it) driving real Chromium against a real `ralphctl ui` | `tests/e2e/test_browser_hub.py` and its siblings | the hub renders from real fixture and live run dirs, and its interactions have real effects — a submitted steering form creates a file under `steering/` | minutes; needs `playwright-cli` |
 | **Doc and guidance consistency** | greps the tree, walks the real argparse tree (`cli.main.build_parser`) and renders real prompts | `tests/component/docs/conformance/` (`test_command_surface.py`, `test_name_claims.py`, `test_stop_states.py`), `test_prompt_lint.py`, `test_sibling_cleanup_guidance.py`, `test_toolchain_sibling_guidance.py` | the docs, prompts and example skills say what the code does — including that every documented flag, subcommand, route and response field exists | milliseconds |
 
@@ -10476,7 +11181,7 @@ expensive to rediscover.
 | --- | --- |
 | The auto-resume default lives in exactly one literal: `AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`. Every reader — the flag layering, the registry-config default, the pre-existing-run fallback, `doctor --fix` — goes through it, and the tests are parameterised over its value rather than spelling the boolean out, so flipping it is a one-line change that does not rewrite the suite. v0.7 flipped it (§8.8) and that is exactly what it cost: the one literal, the two tests that are *about* the default, and the fixtures that meant "an opted-out run" and now say `--no-auto-resume`. | `tests/component/cli/test_cli_auto_resume.py` (imports the constant and greps the source line) |
 | There is exactly one log-merge implementation. Only `src/ralphd/log_merge.py` may synthesise a `ralphd.iteration` boundary out of a `meta.json`, and only a named allowlist of modules may read `output.jsonl` at all (`log_merge.py`, `engine/api.py`'s single-iteration raw route, `engine/loop.py` which writes it, `engine/redact.py`). | `tests/component/hub/test_log_merge.py::test_no_duplicate_merge_implementation`, plus `::test_api_and_on_disk_merge_are_identical` asserting the live and on-disk paths agree byte-for-byte |
-| The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon and the job container must survive; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/e2e/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_siblings_and_spares_the_job`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
+| The documented sibling-cleanup command leaves the job container alive. The two-filter form is run for real against a real daemon, where it must remove the disposable sibling only and leave the job container, a `reap=no` sibling and another run's; the forbidden one-filter form is *also* run, and must really delete it, so the test fails if the danger it guards ever stops being real. | `tests/e2e/test_sibling_cleanup_job_safe.py` (`-m docker`): `::test_documented_cleanup_removes_only_the_disposable_sibling`, `::test_the_forbidden_form_really_does_delete_the_job_container`, `::test_ralphctl_stop_and_rm_still_reap_everything` |
 | No copy of the docs, prompts or example skills teaches the run-label-only form, and every rendered prompt carries the safe one. | `tests/component/docs/conformance/test_command_surface.py::test_the_documents_teach_the_sibling_only_cleanup_filter` (the `cleanup.*` clauses), `::test_a_drifted_cleanup_document_fails_naming_the_clause`, `::test_rendered_prompt_has_no_run_label_only_cleanup_command`; `tests/component/engine/test_sibling_cleanup_guidance.py` for the per-prompt and self-id cases |
 | The infra signature table holds family by family, with negative cases. Each family — DNS, TCP connect/teardown, half-closed stream, TLS, the SDK's opaque `Connection error.`, gateway 5xx, back-pressure, Bedrock/capacity — is asserted, and so is the converse: ordinary agent failure text is **not** infra. Named regression cases pin the exact strings observed in real incidents. | `tests/unit/test_fault_classifier.py` (`::test_infra_signature_family_classifies_infra` and `::test_ordinary_agent_failure_text_is_not_infra`, both parameterised, plus the `::test_regression_*` cases) |
 | An operator-initiated termination is never an infra fault, and never enters the retry loop, whatever the text says. | `tests/component/engine/test_operator_abort_carve_out.py` (`::test_operator_abort_beats_every_infra_signal`, `::test_operator_abort_never_triggers_the_infra_retry_loop`, `::test_stale_interrupt_with_nothing_running_does_not_shield`) |

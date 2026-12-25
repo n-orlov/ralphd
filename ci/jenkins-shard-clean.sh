@@ -10,7 +10,8 @@
 #   * the lane's containers and those of its docker tier (ci/jenkins-reap.sh, by the lane's labels), which
 #     takes the shard's scratch with them (ms-* in the container's own temp directory), and hands the
 #     workspace back to the agent's account (the lane wrote it as uid 1000); a container still listed under
-#     either label afterwards is one it could not remove;
+#     either label afterwards is one it could not remove. A container labelled ralphd.reap=no is left, here and
+#     among the earlier builds' containers below, and is not one it could not remove;
 #   * every docker volume carrying either label, listed again afterwards in the same way;
 #   * the lane workspace .lanes/mutation-<id> (the lane's checkout, its venv, the mutant tree and every
 #     __pycache__ the runs compiled into it), the unstashed trees (mutation-prep), the result copy
@@ -46,7 +47,8 @@ fi
 # Whatever docker answered while removing, each label is asked again: a container or a volume still listed
 # under it (or a docker that cannot list) is named on the line.
 for label in ${BUILD_TAG:+"ralphd.ci=$BUILD_TAG"} ${RALPHD_RUN_ID:+"ralphd.run=$RALPHD_RUN_ID"}; do
-  if ! ids=$(docker ps -aq --filter "label=$label" 2>/dev/null) || [ -n "$ids" ]; then
+  if ! listing=$(docker ps -a --filter "label=$label" --format '{{.ID}} {{.Label "ralphd.reap"}}' 2>/dev/null) ||
+    [ -n "$(printf '%s\n' "$listing" | awk 'NF && $2 != "no"')" ]; then
     kept="$kept containers($label)"
   fi
   if vols=$(docker volume ls -q --filter "label=$label" 2>/dev/null) && [ -n "$vols" ]; then
@@ -76,10 +78,12 @@ case $number in
   '' | *[!0-9]*) job="" ;;  # no build tag ending in a build number: nothing to tell an earlier build by
 esac
 if [ -n "$job" ]; then
-  if ! names=$(docker ps -a --filter "name=ralphd-ci-$job-" --format '{{.Names}}' 2>/dev/null); then
+  if ! listing=$(docker ps -a --filter "name=ralphd-ci-$job-" --format '{{.Names}} {{.Label "ralphd.reap"}}' \
+    2>/dev/null); then
     kept="$kept containers(earlier builds)"
-    names=""
+    listing=""
   fi
+  names=$(printf '%s\n' "$listing" | awk 'NF && $2 != "no" { print $1 }')
   for name in $names; do
     rest=${name#"ralphd-ci-$job-"}
     [ "$rest" != "$name" ] || continue

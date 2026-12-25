@@ -67,6 +67,7 @@ from pathlib import Path
 import pytest
 
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import NESTED_PREFIX, nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures/consts used by name)
     REAL_DOCKER,
     _first_json_object,
@@ -129,7 +130,7 @@ def work_root():
 def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
         test_image, gateway_ip, work_root):
     run_id = _unique_run_id("e024-uidcfg")
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     prd = work_root / f"{run_id}-prd.md"
     prd.write_text("# E.2 uid-mismatch e2e\n\nDo nothing.\n")
@@ -176,6 +177,7 @@ def test_engine_binds_its_api_when_the_config_dir_owner_is_not_the_agent_uid(
         "-v", "/var/run/docker.sock:/var/run/docker.sock",
         "-v", f"{_host_path(work_root)}:{_host_path(work_root)}",
         "-e", f"RALPHD_REGISTRY={host_registry}",
+        "-e", f"RALPHD_LABEL_PREFIX={NESTED_PREFIX}",
         "-e", "HOME=/tmp",
         "--entrypoint", "ralphctl",
         test_image,

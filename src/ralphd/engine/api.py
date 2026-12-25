@@ -12,6 +12,8 @@ import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.routing import APIRoute
+from starlette.routing import Match
 
 from .. import API_VERSION, __version__
 from ..log_merge import (apply_tail, boundary_line, iteration_dirs, merge_entries,
@@ -48,6 +50,11 @@ from .skills import (
 )
 from .transitions import OPERATOR_RULEABLE_TASK_STATUSES
 from .state import (
+    CORRELATION_HEADER,
+    PRINCIPAL_HEADER,
+    correlated,
+    valid_correlation_id,
+    valid_principal,
     operator_status_ruling_decision,
     settled_petitioned_task_ids,
     unpause_refusal,
@@ -128,8 +135,7 @@ def resolve_iterations_spec(spec: object, current: int,
 def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
     app = FastAPI(title="ralphd", version=__version__)
 
-    @app.middleware("http")
-    async def auth(request: Request, call_next):
+    def token_refusal(request: Request) -> JSONResponse | None:
         if cfg.api_token and request.url.path != "/healthz":
             supplied = request.headers.get("authorization", "")
             if supplied != f"Bearer {cfg.api_token}":
@@ -159,7 +165,73 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                     {"title": "unauthorized", "status": 401,
                      "detail": "mutating routes require the control token"},
                     status_code=401)
-        return await call_next(request)
+        return None
+
+    def header(request: Request, name: str) -> str | None:
+        """The header's value, repeats joined as HTTP reads them; None when
+        the request has none."""
+        values = request.headers.getlist(name)
+        return ", ".join(values) if values else None
+
+    def echo_correlation(request: Request, response: Response) -> Response:
+        value = header(request, CORRELATION_HEADER)
+        if value is not None and valid_correlation_id(value):
+            response.headers[CORRELATION_HEADER] = value
+        return response
+
+    def api_route(request: Request) -> APIRoute | None:
+        """The application's own route this request reaches, or None (an
+        unknown path or method, the framework's documentation pages)."""
+        return next((r for r in app.routes if isinstance(r, APIRoute)
+                     and r.matches(request.scope)[0] is Match.FULL), None)
+
+    async def handle(request: Request, call_next) -> Response:
+        """Tokens first, then the two optional headers (PRD v0.44 D, E),
+        then the handler, whose events carry the request's correlation id."""
+        refusal = token_refusal(request)
+        if refusal is not None:
+            return refusal
+        route = api_route(request)
+        if route is None:
+            return await call_next(request)
+        mutating = classify_method(request.method) == "mutating"
+        correlation_id = header(request, CORRELATION_HEADER)
+        principal = header(request, PRINCIPAL_HEADER) if mutating else None
+        for name, value, valid in (
+                (CORRELATION_HEADER, correlation_id, valid_correlation_id),
+                (PRINCIPAL_HEADER, principal, valid_principal)):
+            if value is not None and not valid(value):
+                return JSONResponse(
+                    {"title": "bad request", "status": 400,
+                     "detail": f"invalid {name} header"}, status_code=400)
+        # for the handlers that store it on a record (D): checked, or None
+        request.state.principal = principal
+
+        def answered(status: int) -> None:
+            if correlation_id is None or not mutating:
+                return
+            run.emit("api.request", method=request.method, route=route.path,
+                     status=status,
+                     **({} if principal is None else {"principal": principal}))
+
+        with correlated(correlation_id):
+            try:
+                response = await call_next(request)
+            except Exception:
+                answered(500)
+                raise
+            answered(response.status_code)
+        return response
+
+    @app.middleware("http")
+    async def gate(request: Request, call_next):
+        return echo_correlation(request, await handle(request, call_next))
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception):
+        # Starlette's own answer to a handler that raised, with the header.
+        return echo_correlation(request, PlainTextResponse(
+            "Internal Server Error", status_code=500))
 
     def finished() -> bool:
         # Task 011 (v0.24 requirement C.1, #169): `exhausted` is deliberately
@@ -515,7 +587,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
 
     # -- iteration budget top-up (PRD req 3 / issue #3) ---------------------
     @app.patch("/config/budget")
-    async def patch_budget(body: dict | None = None):
+    async def patch_budget(request: Request, body: dict | None = None):
         """Raise (or lower), in flight, any of five budgets of a running job
         without restarting the container: `iterations` (PRD req 3 / issue
         #3), and -- task 003, #94 (a), operator-added scope -- `maxApproaches`,
@@ -652,6 +724,9 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         if has_spend_caps and spend_caps_mod.names_provider_cap(body["spendCaps"]):
             new_caps = decide_spend_caps()
 
+        # Who sent the request (PRD v0.44 D), on every `budget_changed` of it.
+        attributed = ({} if request.state.principal is None
+                      else {"principal": request.state.principal})
         result: dict = {}
 
         if has_iterations:
@@ -669,7 +744,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             loop.set_iteration_budget(value)
             run.emit("budget_changed", field="iterations", previous=previous,
                      iterations=value, delta=value - previous,
-                     iterationsUsed=used, source="api")
+                     iterationsUsed=used, source="api", **attributed)
             result.update(iterations=value, previous=previous, iterationsUsed=used)
 
         if has_max_approaches:
@@ -688,7 +763,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.max_approaches
             loop.set_max_approaches(value)
             run.emit("budget_changed", field="maxApproaches", previous=previous,
-                     maxApproaches=value, delta=value - previous, source="api")
+                     maxApproaches=value, delta=value - previous, source="api", **attributed)
             result.update(maxApproaches=value, previousMaxApproaches=previous)
 
         if has_iteration_timeout:
@@ -701,7 +776,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.iteration_timeout_s
             loop.set_iteration_timeout(value)
             run.emit("budget_changed", field="iterationTimeoutS", previous=previous,
-                     iterationTimeoutS=value, delta=value - previous, source="api")
+                     iterationTimeoutS=value, delta=value - previous, source="api", **attributed)
             result.update(iterationTimeoutS=value,
                           previousIterationTimeoutS=previous)
 
@@ -720,7 +795,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = loop.deadline_epoch
             loop.set_job_deadline(value)
             run.emit("budget_changed", field="jobDeadlineEpochS", previous=previous,
-                     jobDeadlineEpochS=value, delta=value - previous, source="api")
+                     jobDeadlineEpochS=value, delta=value - previous, source="api", **attributed)
             result.update(jobDeadlineEpochS=value,
                           previousJobDeadlineEpochS=previous,
                           deadlineAt=utc_from_epoch(value))
@@ -741,7 +816,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = loop.cure_pass_allowance
             loop.set_cure_pass_ceiling(value)
             run.emit("budget_changed", field="curePassCeiling", previous=previous,
-                     curePassCeiling=value, delta=value - previous, source="api")
+                     curePassCeiling=value, delta=value - previous, source="api", **attributed)
             result.update(curePassCeiling=value, previousCurePassCeiling=previous)
 
         if has_rate_limit_max_wait:
@@ -754,7 +829,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.rate_limit_max_wait_s
             loop.set_rate_limit_max_wait(value)
             run.emit("budget_changed", field="rateLimitMaxWaitS", previous=previous,
-                     rateLimitMaxWaitS=value, delta=value - previous, source="api")
+                     rateLimitMaxWaitS=value, delta=value - previous, source="api", **attributed)
             result.update(rateLimitMaxWaitS=value,
                           previousRateLimitMaxWaitS=previous)
 
@@ -769,7 +844,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.input_timeout_min
             loop.set_input_timeout_min(value)
             run.emit("budget_changed", field="inputTimeoutMin", previous=previous,
-                     inputTimeoutMin=value, delta=value - previous, source="api")
+                     inputTimeoutMin=value, delta=value - previous, source="api", **attributed)
             result.update(inputTimeoutMin=value, previousInputTimeoutMin=previous)
 
         if has_spend_caps:
@@ -778,7 +853,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             previous = cfg.spend_caps
             loop.set_spend_caps(new_caps)
             run.emit("budget_changed", field="spendCaps", previous=previous,
-                     spendCaps=new_caps, source="api")
+                     spendCaps=new_caps, source="api", **attributed)
             result.update(spendCaps=new_caps, previousSpendCaps=previous)
 
         return result
@@ -932,17 +1007,18 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
 
     # -- steering & control ------------------------------------------------
     @app.post("/steering", status_code=202)
-    async def steer(body: dict):
+    async def steer(request: Request, body: dict):
         if finished():
             raise problem(409, "job finished", "steering has no effect")
         message = (body or {}).get("message", "").strip()
         if not message:
             raise problem(422, "message required")
-        fname = run.add_steering(message, (body or {}).get("name"))
+        fname = run.add_steering(message, (body or {}).get("name"),
+                                 principal=request.state.principal)
         return {"file": fname}
 
     @app.post("/rule", status_code=202)
-    async def rule(body: dict):
+    async def rule(request: Request, body: dict):
         # Task 013 (v0.23 PRD requirement A.2, #224): the operator answer
         # channel's landing route. Deliberately a DISTINCT route from
         # `/steering` (`steer` is discounted by review by design) and from
@@ -958,7 +1034,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         text = (body or {}).get("text", "").strip()
         if not text:
             raise problem(422, "text required")
-        fname = run.add_ruling(text, (body or {}).get("name"))
+        fname = run.add_ruling(text, (body or {}).get("name"),
+                               principal=request.state.principal)
         # v0.36 D.1: a ruling is recorded at any time and reaches both judges
         # and planning, but it never releases an `awaiting_input` park: only
         # `POST /answer` (or the input timeout) leaves it.
@@ -975,7 +1052,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         return steering_entries(run.root)
 
     @app.post("/interrupt")
-    async def interrupt(body: dict | None = None):
+    async def interrupt(request: Request, body: dict | None = None):
         # v0.25 task 028b (PRD requirement K.3/K.4, #267): `finished()`
         # gates BEFORE any steering is enqueued -- the measured defect on
         # `deck-phase4c` was `run.add_steering` landing here and THEN this
@@ -993,7 +1070,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         if finished():
             raise problem(409, "job finished", "no iteration to interrupt")
         if body and body.get("message"):
-            run.add_steering(body["message"], body.get("name"))
+            run.add_steering(body["message"], body.get("name"),
+                             principal=request.state.principal)
         result = loop.interrupt_or_wake()
         return {"interrupted": True, **result}
 
@@ -1032,7 +1110,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         return {"paused": True}
 
     @app.post("/answer")
-    async def answer(body: dict | None = None):
+    async def answer(request: Request, body: dict | None = None):
         # v0.36 C.2: the ONE route that answers an `awaiting_input` findings
         # park; `ralphctl answer` and the hub panel both post here, and all
         # three reach `LoopSupervisor.answer`. Body (all optional):
@@ -1049,7 +1127,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                 cure_rounds=body.get("cureRounds"),
                 approaches=body.get("approaches"), note=body.get("note"),
                 note_name=body.get("name"),
-                secret_handled=bool(body.get("secretHandled")))
+                secret_handled=bool(body.get("secretHandled")),
+                principal=request.state.principal)
         except AnswerRefused as exc:
             raise problem(exc.status, "answer refused", exc.message)
 

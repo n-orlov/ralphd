@@ -25,7 +25,9 @@ REF = "example/model-a"
 @pytest.fixture
 def ctl(tmp_path, capsys, monkeypatch, tmp_path_factory):
     with fake_docker_installed(monkeypatch, tmp_path_factory.mktemp("fake-docker")) as fake:
-        yield Ctl(tmp_path, capsys, fake)
+        runner = Ctl(tmp_path, capsys, fake)
+        runner.keep_containers = True  # a resume finds what start launched, and checks it
+        yield runner
 
 
 def _profile(models: object = None, **top) -> dict:

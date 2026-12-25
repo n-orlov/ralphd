@@ -67,6 +67,11 @@ class AbsenceAssertion:
 
 ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
     AbsenceAssertion(
+        "test_principal_prompts.py", (47, 60), ("principal-7f3a9c-unique",),
+        "the rendered worker and review prompts of a run with an attributed "
+        "steer or ruling: the engine does not put the sender's name into a prompt "
+        "(PRD v0.44 D)", ALL),
+    AbsenceAssertion(
         "test_amendment_status_load_time.py", (469,), ("**id**: 001",),
         "the first worker prompt of a pass that began after an operator "
         "recorded a live `mode: status` ruling (GH #209 defect 6): the "

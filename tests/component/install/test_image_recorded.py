@@ -36,7 +36,8 @@ from pathlib import Path
 import httpx
 import pytest
 from tests.component.install.test_image_build import repo_tag
-from tests.docker_boundary import InProcessCtl
+from tests.docker_boundary import InProcessCtl, add_job_container
+from tests.launch_record_seed import seed_launch_record
 
 from ralphd.cli import image, main
 from ralphd.engine.api import create_app
@@ -63,7 +64,7 @@ def stub_id(ref: str) -> str:
 
 
 def seed(c: InProcessCtl, run_id: str, *, host_extra: dict | None = None,
-         job_extra: dict | None = None) -> tuple[Path, Path]:
+         job_extra: dict | None = None, launch_record: bool = True) -> tuple[Path, Path]:
     """A terminal run dir a `resume` can be pointed at, with whatever image
     record (or none) the test wants in its host.json."""
     rdir = c.registry / "runs" / run_id
@@ -80,7 +81,16 @@ def seed(c: InProcessCtl, run_id: str, *, host_extra: dict | None = None,
     (rdir / "host.json").write_text(json.dumps(host))
     (rdir / "status.json").write_text(json.dumps(
         {"runId": run_id, "state": "failed", "verdict": "unverified"}))
+    if launch_record:
+        seed_launch_record(c.registry, run_id)
     return rdir, cdir
+
+
+def registry_files(c: InProcessCtl) -> dict[str, bytes]:
+    """Every file of the registry with its bytes: what a refused `resume` must
+    leave as it was."""
+    return {str(p.relative_to(c.registry)): p.read_bytes()
+            for p in c.registry.rglob("*") if p.is_file()}
 
 
 def image_inspects(c: InProcessCtl) -> list[str]:
@@ -303,11 +313,95 @@ def test_a_pruned_recorded_image_falls_back_to_the_recipe(ctl):
     assert meta["imageBase"] == "ubuntu:24.04"
 
 
-def test_a_run_dir_with_no_record_and_no_recipe_still_resumes(ctl):
+def test_a_moved_reference_of_a_dockerfile_run_is_not_a_gone_image(ctl):
+    """The reference is still here, so nothing needs a rebuild: the recipe is
+    not consulted, and the resume goes on with today's warning."""
+    seed(ctl, "rec-moved-df",
+         host_extra={"image": "ralphd:dev", "imageId": RECORDED_ID},
+         job_extra={"dockerfile": "/ci/Dockerfile"})
+    ctl.fake.images = {"ralphd:dev"}
+    ctl.fake.image_ids = {"ralphd:dev": OTHER_ID}
+    res = ctl.run("resume", "rec-moved-df")
+    assert res.returncode == 0, res.stderr
+    assert ctl.of("run")[0][-1] == "ralphd:dev"
+    assert "may run a different engine" in res.stderr
+
+
+# --- a gone image is rebuilt only from a base_image recipe (PRD v0.44 H.3) --
+
+
+@pytest.mark.parametrize("recipe", [
+    {"dockerfile": "/ci/Dockerfile"},
+    {},
+], ids=["dockerfile", "no-recipe"])
+def test_a_gone_image_without_a_base_image_recipe_is_refused_then_pinned(ctl, tmp_path, recipe):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    seed(ctl, "rec-gone",
+         host_extra={"image": RECORDED_TAG, "imageId": RECORDED_ID,
+                     "workspace": str(workspace)},
+         job_extra=recipe)
+    add_job_container(ctl.fake, ctl.registry, "rec-gone")
+    ctl.fake.images = {"pin:9"}
+    before = registry_files(ctl)
+
+    res = ctl.run("resume", "rec-gone", "--iterations", "+3")
+    assert res.returncode == 2, res.stderr
+    assert RECORDED_TAG in res.stderr and "--image" in res.stderr
+    assert "nothing was changed" in res.stderr
+    assert ("never rebuilds a `dockerfile` recipe" in res.stderr) == bool(recipe)
+    assert ctl.of("rm") == [] and ctl.of("run") == [] and ctl.of("build") == []
+    assert registry_files(ctl) == before
+
+    res = ctl.run("resume", "rec-gone", "--image", "pin:9")
+    assert res.returncode == 0, res.stderr
+    run = ctl.of("run")[0]
+    assert run[-1] == "pin:9"
+    assert f"{workspace.resolve()}:/workspace" in run
+    assert ctl.of("build") == []
+
+
+def test_a_run_dir_with_no_record_rebuilds_a_base_image_recipe_for_the_default_image(ctl):
+    seed(ctl, "rec-old-base", launch_record=False,
+         job_extra={"base_image": "ubuntu:24.04"})
+    res = ctl.run("resume", "rec-old-base", "--no-workspace", "--default-image")
+    assert res.returncode == 0, res.stderr
+    derived = ctl.of("run")[0][-1]
+    assert derived.startswith(f"{image.DERIVED_REPO}:")
+    assert [a[2] for a in ctl.of("build")] == [derived]
+    assert ctl.host_json("rec-old-base")["imageBase"] == "ubuntu:24.04"
+
+
+def test_a_run_dir_with_no_record_never_rebuilds_a_dockerfile_recipe(ctl, tmp_path):
+    spec = tmp_path / "Dockerfile"
+    spec.write_text("FROM ubuntu:24.04\n")
+    seed(ctl, "rec-old-df", launch_record=False,
+         job_extra={"dockerfile": str(spec)})
+    add_job_container(ctl.fake, ctl.registry, "rec-old-df")
+    before = registry_files(ctl)
+    res = ctl.run("resume", "rec-old-df", "--no-workspace", "--default-image")
+    assert res.returncode == 2, res.stderr
+    assert "--default-image" in res.stderr and "--image REF" in res.stderr
+    assert str(spec) in res.stderr
+    assert ctl.of("rm") == [] and ctl.of("run") == [] and ctl.of("build") == []
+    assert registry_files(ctl) == before
+
+
+def test_a_run_dir_with_no_launch_record_is_refused_without_a_launch_choice(ctl):
+    """PRD v0.44 H.3: nothing names an image that the job could not have written."""
+    seed(ctl, "rec-unchosen", launch_record=False,
+         host_extra={"image": "forged:1", "imageId": RECORDED_ID})
+    res = ctl.run("resume", "rec-unchosen")
+    assert res.returncode == 2, res.stderr
+    assert "no intact launch record" in res.stderr and "--default-image" in res.stderr
+    assert ctl.of("run") == [] and ctl.of("build") == []
+
+
+def test_a_run_dir_with_no_record_and_no_recipe_resumes_on_the_chosen_default_image(ctl):
     """A pre-v0.6 run dir: nothing recorded, nothing to replay. The pre-035
     default, under a word of its own so no surface reads it as a pin."""
-    seed(ctl, "rec-nothing")
-    res = ctl.run("resume", "rec-nothing")
+    seed(ctl, "rec-nothing", launch_record=False)
+    res = ctl.run("resume", "rec-nothing", "--no-workspace", "--default-image")
     assert res.returncode == 0, res.stderr
     assert ctl.of("run")[0][-1] == main.DEFAULT_IMAGE
     assert ctl.of("build") == []

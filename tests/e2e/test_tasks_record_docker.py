@@ -96,6 +96,7 @@ import urllib.request
 import pytest
 
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     Ctl,
@@ -327,7 +328,7 @@ def _start_idle_job(ctl_, prefix: str, **kwargs) -> tuple[str, str]:
                      extra=("--on-complete", "idle"), **kwargs)
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
     _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                  ("succeeded", "failed", "aborted"))
     assert _container_running(container) is True
@@ -684,7 +685,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
         extra=("--on-complete", "idle"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     # planning (unheld) writes the record deterministically fast; poll the
     # run-root agent-readable VIEW copy (`tasks.json`, host-readable,
@@ -736,7 +737,7 @@ def test_a_resumed_container_still_reads_the_protected_record(ctl, work_root):
     res = ctl.resume(run_id, extra=("--iterations", "+10"))
     assert res.returncode == 0, res.stderr
     meta2 = json.loads(res.stdout)
-    container2 = f"ralphd-{run_id}"
+    container2 = nested_name(run_id)
     assert meta2["container"] != meta["container"]
 
     final = _wait_status(meta2["apiUrl"], lambda s: s.get("state") in
@@ -852,7 +853,7 @@ def test_resume_reprotects_the_record_before_plan_review_child_runs(ctl, work_ro
         state = _wait_status(meta2["apiUrl"], lambda s: s.get("phase") == "plan_review")
         driver = "CHILD = " + repr(_RESUME_BOUNDARY_CHILD) + "\n" + _RESUME_BOUNDARY_DRIVER
         probe = subprocess.run(
-            [REAL_DOCKER, "exec", f"ralphd-{rid}", "python3", "-c", driver],
+            [REAL_DOCKER, "exec", nested_name(rid), "python3", "-c", driver],
             capture_output=True, text=True, timeout=scaled(30))
         assert probe.returncode == 0, probe.stderr
         doc = json.loads(probe.stdout)

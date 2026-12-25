@@ -440,18 +440,17 @@ def test_an_image_flag_on_resume_still_pins(ctl, recipe):
     assert len(ctl.of("build")) == 2          # nothing rebuilt for the pin
 
 
-def test_a_changed_recipe_is_replayed_only_once_the_recorded_image_is_gone(ctl, recipe):
-    """Task 036 (H4) narrowed this: while the image the run started on is still
-    on the daemon, an edited Dockerfile changes nothing -- a resume must not
-    swap the engine mid-run. The recipe replay is the *fallback*, and once that
-    image is gone it is of the recipe (not of a tag), so the resume runs the
-    image the edited recipe now means."""
+def test_a_changed_recipe_is_never_replayed_by_resume_and_a_gone_image_is_refused(ctl, recipe):
+    """While the image the run started on is still on the daemon, an edited
+    Dockerfile changes nothing -- a resume must not swap the engine mid-run.
+    Once that image is gone, `resume` still does not build the recipe: the
+    Dockerfile and its context may lie where a job could write (PRD v0.44
+    H.3). The operator builds the image and gives it with `--image`."""
     started = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
     assert ctl.start("df-resume-edit", "--dockerfile", str(recipe)).returncode == 0
     assert ctl.of("run")[0][-1] == started
     recipe.write_text(RECIPE + "RUN apt-get install -y maven\n")
-    edited = derived_from_recipe(PRODUCT_CHECKOUT, recipe)
-    assert edited != started
+    assert derived_from_recipe(PRODUCT_CHECKOUT, recipe) != started
 
     assert ctl.run("resume", "df-resume-edit").returncode == 0
     assert ctl.of("run")[1][-1] == started
@@ -459,10 +458,11 @@ def test_a_changed_recipe_is_replayed_only_once_the_recorded_image_is_gone(ctl, 
 
     ctl.fake.images.clear()                  # the recorded image is pruned
     res = ctl.run("resume", "df-resume-edit")
-    assert res.returncode == 0, res.stderr
-    assert "no longer on this daemon" in res.stderr
-    assert ctl.of("run")[2][-1] == edited
-    assert len(ctl.of("build")) == 4
+    assert res.returncode == 2, res.stderr
+    assert f"{started}, is gone from this daemon" in res.stderr
+    assert "resume never rebuilds a `dockerfile` recipe" in res.stderr
+    assert "ralphctl resume df-resume-edit --image REF" in res.stderr
+    assert len(ctl.of("run")) == 2 and len(ctl.of("build")) == 2
 
 
 # --- the surfaces that have to say so ----------------------------------

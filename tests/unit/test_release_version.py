@@ -1,4 +1,4 @@
-"""v0.39 G, v0.40 G, v0.41 G: the package version is the one this wave ships, in both places a
+"""v0.39 G, v0.40 G, v0.41 G, v0.44 G: the package version is the one this wave ships, in both places a
 build reads it (`pyproject.toml` and `ralphd.__version__`), and the version
 `docs/api.md` shows for `GET /version` is the same one."""
 
@@ -13,7 +13,7 @@ import pytest
 import ralphd
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.43.0"
+RELEASE = "0.44.0"
 
 
 def test_pyproject_and_the_package_name_the_same_release(capsys):

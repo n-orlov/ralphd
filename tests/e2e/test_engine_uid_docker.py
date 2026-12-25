@@ -66,6 +66,7 @@ import time
 import pytest
 
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures are used by name)
     REAL_DOCKER,
     Ctl,
@@ -142,7 +143,7 @@ def test_a_worker_iteration_cannot_kill_the_engine(ctl):
                     extra=("--on-complete", "idle"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     # 1. the run survived every attempt and reached its normal verdict
     status = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
@@ -403,7 +404,7 @@ def test_the_shipped_image_starts_as_root_and_the_iteration_does_not(ctl, test_i
     assert env_marker.is_file()
     assert env_marker.stat().st_uid == 1000
     assert json.loads(env_marker.read_text())["HOME"] == "/home/agent"
-    creds = _engine_creds(f"ralphd-{run_id}")
+    creds = _engine_creds(nested_name(run_id))
     assert creds["uid"] == [0, 1000, 0, 1000], creds
 
     # `--on-complete idle` kept this container up for the credential read

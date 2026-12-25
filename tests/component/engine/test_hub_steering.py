@@ -493,9 +493,15 @@ def test_real_engine_live_then_container_gone_agree(tmp_path, live, ui):
                          {"message": ONE, "name": "from-hub"})
     assert posted[0] == 202, posted
 
-    pending = _wait_for(lambda: entries() if entries()["entries"] else None,
+    def live_entries_of(state):
+        # only a LIVE answer counts: the hub gives the API 5 s and then answers off disk,
+        # which a busy engine on a loaded host can miss once
+        body = entries()
+        listed = body["entries"]
+        return body if body["live"] and listed and listed[0]["state"] in state else None
+
+    pending = _wait_for(lambda: live_entries_of((STEERING_PENDING, STEERING_APPLIED)),
                         what="the queued entry appearing")
-    assert pending["live"] is True
     (entry,) = pending["entries"]
     assert entry["name"] == "from-hub"
     assert entry["body"].strip() == ONE.strip()
@@ -504,11 +510,8 @@ def test_real_engine_live_then_container_gone_agree(tmp_path, live, ui):
     hold_file.touch()  # release: let the held worker iteration proceed and
                        # consume the now-confirmed-pending steering entry
 
-    def applied_yet():
-        body = entries()
-        return body if body["entries"][0]["state"] == STEERING_APPLIED else None
-
-    applied = _wait_for(applied_yet, what="the loop consuming the entry")
+    applied = _wait_for(lambda: live_entries_of((STEERING_APPLIED,)),
+                        what="the loop consuming the entry")
     assert applied["entries"][0]["file"] == entry["file"]
 
     live_entries = applied["entries"]

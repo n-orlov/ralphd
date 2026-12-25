@@ -81,6 +81,13 @@ DEAD_END_KIND_NEIGHBOURS = re.compile(
 DEAD_END_PARK_KIND = re.compile(r'inputQuestion\.kind:\s*"dead_end"')
 
 
+# v0.44 C reuses `timed_out` as a live thing: the `stage` of a timeout's
+# `notification.escalation`. That use is exempt, and only that use: the token is
+# backticked and sits within 60 characters of the sibling stage `reminder`.
+# Every other occurrence stays a finding.
+SIBLING_STAGE = re.compile(r"`reminder`")
+
+
 def _name(n: str) -> str:
     """The bare token, any case: `input.timed_out` and
     `rate_limit_ceiling_reached` are other identifiers (an event name each)
@@ -106,12 +113,22 @@ def _is_the_dead_end_park_key(m: re.Match) -> bool:
         text[max(0, m.start() - 120):m.end() + 120]))
 
 
+def _is_the_escalation_stage(m: re.Match) -> bool:
+    text = m.string
+    if m.group(0) != "timed_out":
+        return False
+    if text[max(0, m.start() - 1):m.start()] != "`" or text[m.end():m.end() + 1] != "`":
+        return False
+    return bool(SIBLING_STAGE.search(text[max(0, m.start() - 60):m.end() + 60]))
+
+
 def retired_wording(text: str) -> list[str]:
     """Every occurrence of a retired name in `text`, as "<name>: <context>"."""
     found = []
     for name in RETIRED:
         for m in re.finditer(_name(name), text):
-            if _is_the_dead_end_kind(m) or _is_the_dead_end_park_key(m):
+            if (_is_the_dead_end_kind(m) or _is_the_dead_end_park_key(m)
+                    or _is_the_escalation_stage(m)):
                 continue
             ctx = " ".join(text[max(0, m.start() - 60):m.end() + 40].split())
             found.append(f"{name}: ...{ctx}...")
@@ -293,6 +310,10 @@ CHECKER_CASES = [
     ("The wait does not start; `rate_limit_ceiling_reached` is emitted.", False),
     ("`input.timed_out` is emitted when the input timeout fires.", False),
     ("The no-progress guard archives the approach and replans.", False),
+    # `timed_out` as an escalation event's `stage` is exempt, and only that use
+    ("`stage` is `raised`, `reminder` or `timed_out`.", False),
+    ("The `stage` of the event is `timed_out`.", True),
+    ("After the `reminder` the run is held timed_out.", True),
     ("Review is retried (`review.retry`, its `reason` naming the guard).", False),
     ("`--no-operator-input-needed-pause` resolves the park at once.", False),
     # `stagnation` as the dead-end kind vocabulary is exempt, and only that use

@@ -19,6 +19,7 @@ import pytest
 from tests.component.cli.test_cli_docker import Ctl  # reuse the recording-stub-docker harness
 
 from tests.event_wait import wait_for_event
+from tests.held_port import held_port, kernel_range
 
 REPO = Path(__file__).parent.parent.parent.parent
 STUB_PI = REPO / "tests" / "stub-pi"
@@ -163,6 +164,16 @@ def test_no_detach_exits_nonzero_naming_the_run_dir_when_api_and_status_are_gone
     assert "Traceback" not in res.stderr, res.stderr
 
 
+def test_held_ports_are_free_distinct_and_outside_the_kernels_range():
+    import socket
+
+    ports = [held_port(), held_port()]
+    assert len(set(ports)) == 2 and not set(ports) & set(kernel_range()), ports
+    for port in ports:
+        with socket.socket() as engine:
+            engine.bind(("0.0.0.0", port))
+
+
 def test_no_detach_exits_nonzero_when_stub_never_verifies(ctl):
     run_id = "nodetach-notverified"
     res = ctl.run("start", "--prd", str(ctl.prd), "--run-id", run_id,
@@ -190,6 +201,9 @@ def test_no_detach_exits_nonzero_when_stub_never_verifies(ctl):
     # budget exhausted: a held, resumable run (`exhausted`), no final verdict
     assert status["state"] == "exhausted" and not status.get("verdict"), status
     assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+    # Nobody else could have been given the engine's port before it was bound.
+    api_url = json.loads((run_dir / "host.json").read_text())["apiUrl"]
+    assert int(api_url.rpartition(":")[2]) not in kernel_range(), api_url
 
 
 # -- a slow engine bind must not end the --no-detach wait (E.3) ---------------

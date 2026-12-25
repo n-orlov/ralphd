@@ -7,7 +7,6 @@ import pytest
 from tests.conftest import LiveRun
 from ralphd.engine.state import format_cost
 from tests.flowlib import wait_engine_exit
-from tests.event_wait import scaled
 from tests.component.spend.test_price_strategy_derive import GATEWAY_MODEL
 
 # the gate runs these nodes, as it ran them below e2e
@@ -44,7 +43,7 @@ def test_a_zero_quoting_run_over_a_gateway_id_reports_derived_money(price_engine
     tokens -- exactly the v0.6 self-development run's own route."""
     e = price_engine({"price_strategy": "aws"},
                      stub_env={"STUB_ZERO_COST_COUNT": "99"})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
+    assert wait_engine_exit(e, timeout=60) == 0
 
     metas = [json.loads(p.read_text())
              for p in sorted(e.run_dir.glob("iterations/*/meta.json"))]

@@ -38,9 +38,15 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from ..engine.state import OPERATOR_TERMINATION_FILE, is_operator_termination
+from .. import siblings
+from ..engine.state import (
+    OPERATOR_TERMINATION_FILE,
+    is_operator_termination,
+    read_run_namespace,
+)
 from .callbacks_reader import (
     last_line_start,
     read_document,
@@ -182,14 +188,30 @@ def take_back(store: Store, reg: Registry, run: Run, added: Added) -> None:
         reg.drop_run(run)
 
 
+def _name_of(run: Run) -> str | None:
+    """The job container's name under the prefix that the run's config dir
+    records, or the default one for a run that records none. None when the
+    record is lost or unusable. No setting of this process or of a
+    registration counts."""
+    namespace = read_run_namespace(Path(run.state_dir) / "configs" / run.run_id,
+                                   siblings.DEFAULT_LABEL_PREFIX)
+    if namespace.prefix is None:
+        return None
+    return siblings.container_name(run.run_id, namespace.prefix)
+
+
 def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float,
                started: Callable[[], None] | None = None) -> str:
     """The liveness of the launch's container, asked with a registration's
     docker settings. A launch whose container id is not known is asked about by
-    the container's name. `started` is called once the docker command runs."""
+    the name under the run's own label prefix (`_name_of`); where that is not
+    known docker is not asked. `started` is called once the docker command
+    runs."""
     from . import main as cli  # which imports this module
 
-    name = container_id(launch.get("container")) or cli.job_container_name(run.run_id)
+    name = container_id(launch.get("container")) or _name_of(run)
+    if name is None:
+        return cli.CONTAINER_LIVENESS_UNKNOWN
     try:
         return cli._container_liveness(
             name, strict=True, docker=env.get("RALPHD_DOCKER") or "docker",

@@ -14,7 +14,9 @@ since the pause is raised directly through `LoopSupervisor.pause()`,
 exactly the method the engine's own `operator_input_needed` escalation
 edges call) and the hub's own server served in process (`hub_in_process`,
 tests/conftest.py) proxying to it. Neither waits on a clock: the
-engine's start is an event its server sets when its startup is done.
+engine's start is an event its server sets when its startup is done, and
+the hub's own 5 s give-up on an engine is held at the event wait's bound
+(`tests/hub_inprocess.py::wait_for_the_engine`).
 """
 
 from __future__ import annotations
@@ -25,13 +27,14 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from ralphd.cli import ui_server
+import pytest
+
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api
-from tests.event_wait import scaled
+from tests.event_wait import wait_bound
 
 
 def _start_signalling_server():
@@ -97,17 +100,16 @@ class _RealEngine:
 
     def status(self) -> dict:
         with urllib.request.urlopen(
-                f"http://127.0.0.1:{self.port}/status",
-                timeout=scaled(5)) as resp:
+                f"http://127.0.0.1:{self.port}/status", timeout=wait_bound()) as resp:
             return json.loads(resp.read())
 
     def stop(self) -> None:
         self.server.should_exit = True
-        self._thread.join(timeout=5)
+        self._thread.join()
         self._sock.close()
 
 
-def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process, monkeypatch):
+def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
     """The genuine article: a real run's engine holds `state: "paused"` with
     `pausedBy: "operator"` on `status.json` (`LoopSupervisor.pause`, the
     method `POST /pause` calls -- `paused` is the operator's alone).
@@ -115,12 +117,6 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process, 
     unpause mechanism -- reaches the SAME `POST /resume` route
     `ralphctl unpause` calls, and the pause is released on the real engine's
     own `/status`, not merely echoed back by the hub."""
-    # The hub's proxy gives a run 5 s to answer. A real engine on a slow agent
-    # can take longer, so here alone that bound follows the agent's wait scale.
-    proxy_json = ui_server._proxy_json
-    monkeypatch.setattr(
-        ui_server, "_proxy_json",
-        lambda *args, **kwargs: proxy_json(*args, **kwargs, timeout=scaled(5)))
     run_id = "hub-unpause-live"
     engine = _RealEngine(tmp_path, run_id)
     try:
@@ -150,6 +146,34 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process, 
         assert released.get("pausedBy") is None
     finally:
         engine.stop()
+
+
+@pytest.mark.parametrize("hub", ["hub_in_process", "hub_ui"])
+def test_an_in_process_hub_waits_for_a_runs_engine_as_long_as_a_test_waits_for_an_event(
+        tmp_path, request, monkeypatch, hub):
+    """The hub gives up on an engine after a fixed 5 s, less than a loaded agent can need to write the run
+    directory of an engine in the test's process: each of its live requests gets the event wait's bound."""
+    registry = tmp_path / "registry"
+    engine = StubEngineApi()
+    engine.prd_body = "the PRD"
+    bounds: dict[str, float] = {}
+    urlopen = urllib.request.urlopen
+
+    def recorded(req, *args, timeout=None, **kw):
+        if isinstance(req, urllib.request.Request) and f":{engine.port}/" in req.full_url:
+            bounds[f"{req.get_method()} {req.selector}"] = timeout
+        return urlopen(req, *args, timeout=timeout, **kw)
+
+    try:
+        _write_run_with_api(registry, "run-slow", engine, state="paused")
+        server = request.getfixturevalue(hub)(registry)
+        monkeypatch.setattr(urllib.request, "urlopen", recorded)
+        assert server.post("/api/runs/run-slow/unpause", {}) == (200, {"resumed": True})
+        code, _body = server.get("/api/runs/run-slow/prd")
+        assert code == 200
+        assert bounds == dict.fromkeys(("POST /resume", "GET /prd", "GET /status"), wait_bound())
+    finally:
+        engine.close()
 
 
 def test_unpause_proxy_posts_to_the_runs_resume_and_forwards_the_token(

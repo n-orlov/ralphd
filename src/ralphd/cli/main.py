@@ -20,6 +20,7 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -38,7 +39,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import Self
+from typing import NoReturn, Self
 
 import yaml
 
@@ -66,6 +67,7 @@ from ..engine.config import (
 from ..engine import findings
 from ..engine import petitions
 from ..engine import dead_end as dead_end_mod
+from ..engine import docker_access
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
 from ..engine import providers as providers_mod
@@ -82,6 +84,9 @@ from ..engine.transitions import (
     reopen_refusal,
 )
 from ..engine.state import (
+    PRINCIPAL_HEADER,
+    valid_correlation_id,
+    valid_principal,
     DEFAULT_INPUT_TIMEOUT_MIN,
     format_money,
     status_spend as state_status_spend,
@@ -103,6 +108,7 @@ from ..engine.state import (
     TASK_STATUS_LABELS,
     TERMINAL_STATES,
     TERMINATION_CLASS_SELF,
+    names_another_run,
     EXHAUSTED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
@@ -153,7 +159,30 @@ from ..engine.state import (
     read_docker_access,
     docker_access_unreadable,
     DOCKER_ACCESS_FILE,
+    DEFAULT_DOCKER_REAP,
+    DOCKER_REAP_FILE,
+    DOCKER_REAP_VALUES,
+    NAMESPACE_FILE,
+    LAUNCH_FILE,
+    LaunchRecordError,
+    LAUNCH_SCHEMA,
+    LaunchLock,
+    LaunchLockHeld,
+    check_launch_record,
+    read_launch_record,
+    take_launch_lock,
+    WORKSPACE_NAME_RE,
+    mount_host_source,
+    mount_source_is_path,
+    write_launch_record,
+    RunNamespace,
+    docker_reap_unreadable,
+    read_docker_reap,
+    read_run_namespace,
+    write_docker_reap,
+    write_run_namespace,
     atomic_write_json,
+    write_in_run_dir,
     iteration_detail,
     iteration_detail_text,
     parse_utc,
@@ -377,6 +406,41 @@ def control_creds_dir(run_id: str) -> Path:
     return registry() / "control" / run_id
 
 
+def proxy_socket_dir(run_id: str) -> Path:
+    """PRD A.3: the run's own directory for the labelling proxy's socket, mounted
+    into a job container with docker access whose image runs the proxy."""
+    return registry() / "sockets" / run_id
+
+
+def _give_owner_rights(directory: Path) -> None:
+    """Let the owner list and empty `directory`. Another user's cannot be
+    changed, which does not say that it cannot be removed."""
+    if not directory.is_symlink():
+        with contextlib.suppress(OSError):
+            directory.chmod(0o700)
+
+
+def remove_proxy_socket_dir(run_id: str) -> str | None:
+    """Remove the run's proxy socket directory, if there is one; why it is
+    still there otherwise. The job could write to it, and change its mode or
+    that of a directory it made in it, so each gets its owner's rights back
+    first."""
+    path = proxy_socket_dir(run_id)
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            _give_owner_rights(path)
+            for parent, names, _ in os.walk(path):
+                for name in names:
+                    _give_owner_rights(Path(parent, name))
+            shutil.rmtree(path)
+    except OSError as exc:
+        return (f"the docker proxy's socket directory {path} could not be "
+                f"removed ({exc.filename or path}: {exc.strerror or exc})")
+    return None
+
+
 def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
     """Task 003 (requirement A.5, #201): self-heal a run directory a
     pre-change build created. Before this task, `start`/`resume` wrote
@@ -390,19 +454,56 @@ def _migrate_legacy_control_creds(run_id: str, rdir: Path) -> None:
     already on the new layout (no legacy file present) is untouched; a run
     dir with neither file (no `--api-token`, or -- impossible after task
     004 -- no control token at all) is also untouched.
+
+    The job can write these names, so only a regular file of at most
+    `LEGACY_TOKEN_LIMIT` bytes is read, never through a symlink (H.1);
+    anything else is deleted unread. A file that is read and is not UTF-8
+    text is deleted too, and not moved.
     """
     dest = control_creds_dir(run_id)
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o700)
     for name in (".api-token", ".control-token"):
         legacy = rdir / name
-        if not legacy.exists():
+        if not os.path.lexists(legacy):
             continue
         new = dest / name
         if not new.exists():
-            new.write_text(legacy.read_text())
-            os.chmod(new, 0o600)
-        legacy.unlink()
+            token = _read_legacy_token(legacy)
+            if token is not None:
+                new.write_bytes(token)
+                os.chmod(new, 0o600)
+        if stat_mod.S_ISDIR(os.lstat(legacy).st_mode):
+            shutil.rmtree(legacy)
+        else:
+            legacy.unlink()
+
+
+LEGACY_TOKEN_LIMIT = 4096
+
+
+def _read_legacy_token(path: Path) -> bytes | None:
+    """The bytes of a regular file of at most `LEGACY_TOKEN_LIMIT` bytes,
+    opened without following a symlink or waiting on a pipe. None for
+    anything else, of which nothing is read, and for a file that was read
+    and is not UTF-8 text. No more is read than the size that was checked,
+    so a file that grows meanwhile stays within the limit."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        found = os.fstat(fd)
+        if not stat_mod.S_ISREG(found.st_mode) or found.st_size > LEGACY_TOKEN_LIMIT:
+            return None
+        data = os.read(fd, found.st_size)
+    finally:
+        os.close(fd)
+    try:
+        data.decode()
+    except UnicodeDecodeError:
+        return None
+    return data
 
 
 # The container path every `docker run` in this module binds the run dir at
@@ -464,7 +565,15 @@ PORT_TAKEN_MARKERS = ("port is already allocated", "address already in use")
 PORT_PUBLISH_ATTEMPTS = 5
 
 
-def docker_run_publishing(cmd: list[str], name: str, port: int,
+def _cidfile_id(cidfile: Path) -> str | None:
+    """The container id the docker client wrote to `--cidfile`, if it did."""
+    try:
+        return cidfile.read_text().strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def docker_run_publishing(cmd: list[str], port: int,
                           api_bind: str, explicit_port: bool
                           ) -> tuple[subprocess.CompletedProcess, int]:
     """Run `docker run` and return `(result, port actually published)`.
@@ -473,7 +582,9 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
     a sibling container on the same host can take that address's port
     between the probe and the publish. When the engine port was chosen by
     ralphctl (not `--port`), a refusal that names the port as taken is
-    retried on a fresh port; the half-created container is removed first.
+    retried on a fresh port. The half-created container is removed first, by
+    the id in the failed attempt's own `--cidfile`; without one nothing is
+    removed, since whatever holds the name by now is not known to be ours.
     An explicit `--port` is never replaced.
     """
     res = sh(cmd)
@@ -483,13 +594,59 @@ def docker_run_publishing(cmd: list[str], name: str, port: int,
            and attempt < PORT_PUBLISH_ATTEMPTS
            and published in cmd
            and any(m in (res.stderr or "").lower() for m in PORT_TAKEN_MARKERS)):
-        sh([DOCKER, "rm", "-f", name])
+        if "--cidfile" in cmd:
+            cidfile = Path(cmd[cmd.index("--cidfile") + 1])
+            failed = _cidfile_id(cidfile)
+            if failed:
+                sh([DOCKER, "rm", "-f", failed])
+            # the next attempt writes its own; docker refuses one that is there
+            cidfile.unlink(missing_ok=True)
         port = free_port()
         cmd = [f"{api_bind}:{port}:7777" if a == published else a for a in cmd]
         published = f"{api_bind}:{port}:7777"
         res = sh(cmd)
         attempt += 1
     return res, port
+
+
+def _run_job_container(cmd: list[str], port: int, api_bind: str,
+                       explicit_port: bool,
+                       created: Callable[[str], None] = lambda cid: None
+                       ) -> tuple[subprocess.CompletedProcess, int, str | None]:
+    """`docker_run_publishing` of a job container, with the container id the
+    docker client wrote to `--cidfile` (None when it wrote none). The file is
+    outside the run directory, which the job can write.
+
+    A client that cannot be executed at all (no permission, an argument list
+    too long, a NUL in an argument) is a failed `docker run` like any other.
+    `created` gets the id the client wrote, however this ends: a failed or
+    interrupted `docker run` can leave its container behind."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="ralphd-cid-",
+                                         ignore_cleanup_errors=True) as tmp:
+            cidfile = Path(tmp) / "cid"
+            try:
+                res, port = docker_run_publishing(
+                    [*cmd[:3], "--cidfile", str(cidfile), *cmd[3:]],
+                    port, api_bind, explicit_port)
+            finally:
+                if cid := _cidfile_id(cidfile):
+                    created(cid)
+            return res, port, cid
+    except (OSError, ValueError) as exc:
+        return subprocess.CompletedProcess(cmd, 126, stdout="",
+                                           stderr=str(exc)), port, None
+
+
+def _job_identity_args(run_id: str, prefix: str, docker_args: list[str],
+                       env_args: list[str]) -> None:
+    """The job container's labels, and the variables that tell it its own name
+    and, when it is not the default, its run's label prefix."""
+    docker_args += siblings_mod.job_label_args(run_id, prefix)
+    env_args += ["-e", "RALPHD_SELF_CONTAINER_ID="
+                       f"{siblings_mod.container_name(run_id, prefix)}"]
+    if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
+        env_args += ["-e", f"RALPHD_RUN_LABEL_PREFIX={prefix}"]
 
 
 def _network_args(network: str | None, api_bind: str, port: int,
@@ -540,6 +697,37 @@ def _read_json(path: Path, default=None):
         return default
 
 
+def _engine_request(url: str, method: str | None = None) -> urllib.request.Request:
+    """A request to a run's engine, with the correlation id (PRD v0.44 E)
+    when there is one. Every request this module sends an engine starts here."""
+    req = urllib.request.Request(url, method=method)
+    ui_server.add_correlation_header(req)
+    return req
+
+
+def _check_correlation_env() -> None:
+    value = os.environ.get(ui_server.CORRELATION_ENV)
+    if value is not None and not valid_correlation_id(value):
+        die(2, f"invalid {ui_server.CORRELATION_ENV}: {value!r} (1 to 128 characters "
+               "from A-Z a-z 0-9 . _ : -)")
+
+
+PRINCIPAL_ENV = "RALPHD_PRINCIPAL"
+
+
+def _principal() -> str | None:
+    """Who runs this command (PRD v0.44 D), or None: it goes on the mutating
+    requests and on the records `ralphctl` writes itself."""
+    return os.environ.get(PRINCIPAL_ENV)
+
+
+def _check_principal_env() -> None:
+    value = _principal()
+    if value is not None and not valid_principal(value):
+        die(2, f"invalid {PRINCIPAL_ENV}: {value!r} (1 to 128 characters of "
+               "printable ASCII, no leading or trailing space)")
+
+
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
@@ -547,7 +735,7 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {run_id}")
-    req = urllib.request.Request(meta["apiUrl"] + path, method=method)
+    req = _engine_request(meta["apiUrl"] + path, method=method)
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -564,6 +752,8 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
         if control_file.exists():
             req.add_header("X-Ralphd-Control-Token",
                           control_file.read_text().strip())
+        if (principal := _principal()) is not None:
+            req.add_header(PRINCIPAL_HEADER, principal)
     if data is not None:
         req.add_header("Content-Type", content_type or "application/octet-stream")
         req.data = data
@@ -721,19 +911,51 @@ def docker_sock() -> str:
     return os.environ.get("RALPHD_DOCKER_SOCK", "/var/run/docker.sock")
 
 
+def label_prefix() -> str:
+    """This installation's label prefix: `RALPHD_LABEL_PREFIX`, else
+    `label_prefix` in `<registry>/config.yaml`, else `ralphd`. A value that is
+    not a valid prefix, or a file that cannot be read, ends the command with
+    exit 2."""
+    setting = "RALPHD_LABEL_PREFIX"
+    value: object = os.environ.get(setting)
+    if value is None:
+        path = registry() / "config.yaml"
+        setting = f"label_prefix in {path}"
+        try:
+            cfg = _registry_config(registry())
+        except (OSError, UnicodeDecodeError) as exc:
+            die(2, f"cannot read {setting}: {exc}")
+        value = cfg.get("label_prefix") if isinstance(cfg, dict) else None
+        if value is None:
+            return siblings_mod.DEFAULT_LABEL_PREFIX
+    if not siblings_mod.valid_label_prefix(value):
+        die(2, f"invalid {setting}: {value!r} (1 to 32 characters: a lower-case "
+               "letter first, then lower-case letters, digits, '_' or '.', "
+               "ending in a letter or digit)")
+    return str(value)
+
+
 def job_container_name(run_id: str) -> str:
-    """The one place the job container's docker name is spelled.
+    """The job container's docker name under this installation's prefix, for a
+    launch. A later command on the run asks `run_container_name`.
 
     Also the value exported as RALPHD_SELF_CONTAINER_ID: the real 64-hex id
     is not known until `docker run` has already returned, and docker accepts
     a name anywhere an id is accepted, so the name we chose ourselves is the
     identifier we can hand to the agent *before* the container exists.
     """
-    return f"ralphd-{run_id}"
+    return siblings_mod.container_name(run_id, label_prefix())
 
 
-def _reap_siblings(run_id: str) -> None:
-    """Best-effort removal of containers labeled ralphd.run=<run_id>.
+class ReapRefused(RuntimeError):
+    """A reap by label removed nothing: it found a container with the role
+    `job` that does not pass F.3's check."""
+
+
+def _reap_siblings(run_id: str, prefix: str
+                   ) -> tuple[str | None, list[siblings_mod.Candidate]]:
+    """Best-effort removal of containers labeled <prefix>.run=<run_id>, the
+    run's own prefix.
 
     Deliberately filters on the run label ALONE -- ralphctl reaps the job
     container together with its siblings (both carry ralphd.run=<run_id>;
@@ -743,11 +965,75 @@ def _reap_siblings(run_id: str) -> None:
     --filter label=ralphd.role=sibling, since the same query run from there
     would destroy the container it is running in (task 035, #7).
 
+    Containers labelled <prefix>.reap=no are left. Every other one with the
+    role `job` must pass F.3's check, those that appeared since `check_reap`
+    included: else `ReapRefused` is raised before anything is removed.
+
     The logic lives in `ralphd.siblings`, which the engine imports too (it
-    reaps with `sibling_only=True` when its run ends). Never fails the caller.
+    reaps with `sibling_only=True` when its run ends). Returns what it could
+    not do (or None), and the containers it left because of their label.
     """
-    siblings_mod.reap_siblings(run_id, lambda argv: sh([DOCKER, *argv]),
-                               sibling_only=False)
+    result = siblings_mod.reap_siblings(
+        run_id, lambda argv: sh([DOCKER, *argv]), sibling_only=False,
+        prefix=prefix,
+        job_problem=lambda cid: _job_role_problem(
+            run_id, prefix, cid,
+            outcome="none of the run's other containers is removed"))
+    if result.refused:
+        raise ReapRefused(result.refused)
+    if result.listing_error:
+        return f"cannot list the run's containers: {result.listing_error}", []
+    left = [f"could not remove container {cid[:12]}: {message}"
+            for cid, message in result.errors.items()
+            if not _is_missing_container_answer(message, cid)]
+    return "; ".join(left) or None, result.kept
+
+
+def _job_role_problem(run_id: str, prefix: str, cid: str, *,
+                      outcome: str = "nothing is removed or changed"
+                      ) -> str | None:
+    """F.3 for one container with the role `job` that a reap by label found:
+    why it may not be removed, or None when it passes the check or is gone.
+    `outcome` is what the message says of the refusal."""
+    res = sh([DOCKER, "inspect", "--type", "container", cid])
+    found = (siblings_mod.parse_inspection(res.stdout)
+             if res.returncode == 0 else None)
+    if found is None:
+        if res.returncode != 0 and _is_missing_container_answer(res.stderr, cid):
+            return None
+        return (f"cannot tell whose container {cid[:12]} with the role job is "
+                f"(docker did not answer) — {outcome}; fix docker access and "
+                "retry")
+    problem = siblings_mod.owner_problem(
+        found, run_id, str(run_root(run_id)), prefix,
+        _run_namespace(run_id).container_id)
+    if problem is None:
+        return None
+    return (f"container {cid[:12]} has the role job and the label of run "
+            f"{run_id}, but is not the container of that run in this "
+            f"installation: {problem} — {outcome}. If it is this run's, remove "
+            f"it by hand: docker rm -f {cid[:12]}")
+
+
+def check_reap(run_id: str, job: JobContainer) -> str | None:
+    """F.3, before a reap by label: why the command may not go ahead, or None.
+    Containers labelled <prefix>.reap=no are left out; every other one with
+    the role `job` must pass the owner check."""
+    found, error = siblings_mod.list_candidates(
+        run_id, lambda argv: sh([DOCKER, *argv]), job.prefix)
+    if error:
+        return (f"cannot list the containers of run {run_id} ({error}) — "
+                "nothing is removed or changed; fix docker access and retry")
+    for candidate in found:
+        if (candidate.kept or candidate.role != siblings_mod.JOB_ROLE
+                or candidate.id == job.id):  # inspected already
+            continue
+        problem = _job_role_problem(run_id, job.prefix, candidate.id)
+        if problem:
+            return problem
+    return None
+
+
 
 
 def _resolve_pi_apikeys(models_json: Path) -> None:
@@ -959,6 +1245,168 @@ def _write_docker_access_setting(cdir: Path, enabled: bool, set_by: str) -> None
                        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
+def _start_docker_reap(flag: str | None) -> str:
+    """A new run's `docker_reap`: `--docker-reap`, else `docker_reap` in
+    `<registry>/config.yaml`, else `caller`."""
+    if flag is not None:
+        return flag
+    path = registry() / "config.yaml"
+    try:
+        cfg = _registry_config(registry())
+    except (OSError, UnicodeDecodeError) as exc:
+        die(2, f"cannot read docker_reap in {path}: {exc}")
+    value = cfg.get("docker_reap") if isinstance(cfg, dict) else None
+    if value is None:
+        return DEFAULT_DOCKER_REAP
+    if value not in DOCKER_REAP_VALUES:
+        die(2, f"invalid docker_reap in {path}: {value!r} (one of "
+               f"{', '.join(DOCKER_REAP_VALUES)})")
+    return value
+
+
+def _resume_docker_reap(flag: str | None, cdir: Path) -> str:
+    """`--docker-reap`, else what the run recorded, else (a run from before the
+    record) `caller`. The registry's config is not read: the run keeps its own."""
+    if flag is not None:
+        return flag
+    if docker_reap_unreadable(cdir):
+        die(2, f"ralphctl resume: this run's docker_reap record "
+               f"{cdir / DOCKER_REAP_FILE} exists but cannot be used -- pass "
+               f"--docker-reap to decide (recorded, so later resumes follow it)")
+    return read_docker_reap(cdir) or DEFAULT_DOCKER_REAP
+
+
+def _run_namespace(run_id: str) -> RunNamespace:
+    return read_run_namespace(config_root(run_id), label_prefix())
+
+
+def _unknown_prefix_refusal(run_id: str, namespace: RunNamespace) -> str:
+    """F.2: why the run's prefix is not known, with the record's path and what
+    to write there."""
+    why = {"lost": "its record is missing",
+           "older": "it has no record, which reads as ralphd only while the "
+                    "installation's prefix is ralphd"}.get(
+        namespace.status, f"its record {namespace.problem}")
+    prefix = ("ralphd" if namespace.status == "older"
+              else "<the prefix the run was started with>")
+    return (f"the label prefix of run {run_id} is not known: {why}. Write "
+            f"{config_root(run_id) / NAMESPACE_FILE} with "
+            f'{{"labelPrefix": "{prefix}", "containerId": null}} and try again')
+
+
+def run_container_name(run_id: str) -> str | None:
+    """The job container's docker name under the run's recorded prefix (F.4),
+    whatever the setting is by now. None when the prefix is not known (F.2):
+    a command that only reads then asks docker nothing about the run."""
+    prefix = _run_namespace(run_id).prefix
+    return None if prefix is None else siblings_mod.container_name(run_id, prefix)
+
+
+def _prefix_problem(run_id: str) -> str | None:
+    """F.2: that the run's record is missing (or unusable) and where it
+    belongs, for a command that only reads; None when the prefix is known."""
+    if not run_root(run_id).is_dir():
+        return None
+    namespace = _run_namespace(run_id)
+    return (None if namespace.prefix
+            else _unknown_prefix_refusal(run_id, namespace))
+
+
+def _say_prefix_problem(run_id: str) -> None:
+    problem = _prefix_problem(run_id)
+    if problem:
+        print(f"ralphctl: {problem}", file=sys.stderr)
+
+
+@dataclasses.dataclass(frozen=True)
+class JobContainer:
+    """A run's job container as one inspection found it, and F.3's verdict on
+    it. A command that stops, removes or replaces it acts on `id`."""
+    name: str
+    prefix: str
+    state: str                  # CONTAINER_ABSENT/_RUNNING/_EXITED/_LIVENESS_UNKNOWN
+    id: str | None = None
+    refusal: str | None = None  # why nothing may be stopped, removed or replaced
+    adopt: bool = False         # the run's record is missing and this container settles it
+    unanswered: bool = False    # refused only because docker did not answer
+
+    @property
+    def running(self) -> bool:
+        return self.state == CONTAINER_RUNNING
+
+    @property
+    def exists(self) -> bool:
+        return self.state in (CONTAINER_RUNNING, CONTAINER_EXITED)
+
+
+def inspect_job_container(run_id: str, *, half_made: bool = False) -> JobContainer:
+    """F.3's check, with F.2's rule for a run whose prefix is not recorded:
+    one `docker inspect` of the run's container name.
+
+    A container passes with the run's id in its run label and either the
+    recorded id or this registry's run directory bound at /run/ralphd. A run
+    whose prefix is not known (its record lost, or older under another prefix)
+    is looked for as `ralphd-<run-id>`, and goes ahead only if that exists and
+    passes. An id the registry does not hold has no record to miss: it is
+    looked for under the installation's prefix, and no container is no run.
+    With `half_made`, a `start` that has only made the run's directories, the
+    same holds: it has no record yet."""
+    namespace = _run_namespace(run_id)
+    known = run_root(run_id).exists() and not half_made
+    prefix = namespace.prefix
+    unknown_prefix = None
+    if not known:
+        if namespace.status != "recorded":
+            prefix = label_prefix()
+    elif namespace.status == "invalid":
+        # an unreadable or invalid record says nothing to ask docker about
+        return JobContainer(
+            siblings_mod.container_name(run_id, label_prefix()), label_prefix(),
+            CONTAINER_LIVENESS_UNKNOWN,
+            refusal=_unknown_prefix_refusal(run_id, namespace))
+    elif prefix is None:
+        unknown_prefix = _unknown_prefix_refusal(run_id, namespace)
+        prefix = siblings_mod.DEFAULT_LABEL_PREFIX
+    name = siblings_mod.container_name(run_id, prefix)
+
+    res = sh([DOCKER, "inspect", "--type", "container", name])
+    found = (siblings_mod.parse_inspection(res.stdout)
+             if res.returncode == 0 else None)
+    if found is None:
+        if res.returncode != 0 and _is_missing_container_answer(res.stderr, name):
+            return JobContainer(name, prefix, CONTAINER_ABSENT,
+                                refusal=unknown_prefix)
+        refusal = ("cannot tell whether the job container exists (docker did "
+                   f"not answer for {name} with the container or a "
+                   "missing-container response) — nothing is removed or "
+                   "changed; fix docker access and retry")
+        if unknown_prefix:
+            refusal = f"{refusal}. Also, {unknown_prefix}"
+        return JobContainer(name, prefix, CONTAINER_LIVENESS_UNKNOWN,
+                            refusal=refusal, unanswered=unknown_prefix is None)
+
+    state = CONTAINER_RUNNING if found.running else CONTAINER_EXITED
+    problem = siblings_mod.owner_problem(
+        found, run_id, str(run_root(run_id)), prefix, namespace.container_id)
+    refusal = None
+    if problem:
+        refusal = unknown_prefix or (
+            f"container {name} ({found.id[:12]}) is not the container of run "
+            f"{run_id} in this installation: {problem} — nothing is removed or "
+            "changed. If it is this run's, from before the state directory "
+            f"was moved, remove it by hand: docker rm -f {found.id[:12]}")
+    return JobContainer(name, prefix, state, found.id, refusal,
+                        adopt=unknown_prefix is not None and not problem)
+
+
+def record_adopted_container(run_id: str, job: JobContainer) -> None:
+    """F.2: a run with no record that passed the check gets it, before the
+    command goes ahead."""
+    if job.adopt:
+        config_root(run_id).mkdir(parents=True, exist_ok=True)
+        write_run_namespace(config_root(run_id), job.prefix, job.id)
+
+
 def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, int]:
     """Stat the host docker socket, returning `(path, gid)`, or die 2.
 
@@ -987,14 +1435,23 @@ def _validated_docker_sock(source: str, cdir: Path | None = None) -> tuple[str, 
 
 
 def _docker_access_args(rdir: Path, run_id: str, ws, ws_named, *,
-                        source: str, cdir: Path | None = None
+                        source: str, cdir: Path | None = None,
+                        proxy: bool = False, docker_reap: str | None = None
                         ) -> tuple[list[str], list[str]]:
     """The `docker run` args (socket mount + group) and env
-    (`RALPHD_HOST_*`, `RALPHD_RUN_ID`) that give a job container docker
-    access -- the single copy `start` and `resume` share, re-validating the
-    socket and printing the ROOT-EQUIVALENT warning every time."""
+    (`RALPHD_HOST_*`, `RALPHD_RUN_ID`, `RALPHD_DOCKER_REAP`) that give a job
+    container docker access -- the single copy `start` and `resume` share,
+    re-validating the socket and printing the ROOT-EQUIVALENT warning every
+    time. With `proxy` (PRD A.3) the host's socket is mounted where only the
+    engine looks, with the run's proxy socket directory beside it."""
     sock, gid = _validated_docker_sock(source, cdir)
-    docker_args = ["-v", f"{sock}:/var/run/docker.sock", "--group-add", str(gid)]
+    sockets = proxy_socket_dir(run_id)
+    if proxy:
+        docker_args = ["-v", f"{sock}:{docker_access.RAW_SOCKET_DIR / docker_access.RAW_SOCKET_NAME}",
+                       "-v", f"{sockets}:{docker_access.PROXY_DIR}"]
+    else:
+        docker_args = ["-v", f"{sock}:/var/run/docker.sock"]
+    docker_args += ["--group-add", str(gid)]
     env_args: list[str] = []
     if ws:
         env_args += ["-e", f"RALPHD_HOST_WORKSPACE={ws}"]
@@ -1003,6 +1460,11 @@ def _docker_access_args(rdir: Path, run_id: str, ws, ws_named, *,
         env_args += ["-e", f"RALPHD_HOST_WORKSPACES={hostwss}"]
     env_args += ["-e", f"RALPHD_HOST_RUN_DIR={rdir}",
                  "-e", f"RALPHD_RUN_ID={run_id}"]
+    if docker_reap:
+        env_args += ["-e", f"RALPHD_DOCKER_REAP={docker_reap}"]
+    if proxy:
+        env_args += ["-e", f"RALPHD_HOST_DOCKER_SOCK={sock}",
+                     "-e", f"RALPHD_HOST_DOCKER_PROXY_DIR={sockets}"]
     print(_DOCKER_SOCK_WARNING, file=sys.stderr)
     return docker_args, env_args
 
@@ -1115,7 +1577,8 @@ def _write_auto_resume_state(run_id: str, state: dict) -> None:
     path = _auto_resume_state_path(run_id)
     if not path.parent.is_dir():
         return
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    write_in_run_dir(path.parent, path.name,
+                     json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def _auto_resume_backoff_s(attempts: int) -> int:
@@ -1198,6 +1661,28 @@ def _write_extra_env_wiring(cdir: Path, pairs: list[str]) -> None:
         return
     path.write_text(json.dumps({"extra_env": pairs}, indent=2))
     os.chmod(path, 0o600)
+
+
+#: PRD A.4: the variables of the launch contract for docker access. Only a
+#: launcher sets them, so no setting of a run passes one on.
+RESERVED_LAUNCH_ENV = frozenset({
+    "RALPHD_HOST_WORKSPACE", "RALPHD_HOST_WORKSPACES", "RALPHD_HOST_RUN_DIR",
+    "RALPHD_RUN_ID", "RALPHD_RUN_LABEL_PREFIX", "RALPHD_DOCKER_REAP",
+    "RALPHD_HOST_DOCKER_SOCK", "RALPHD_HOST_DOCKER_PROXY_DIR",
+    "RALPHD_PRINCIPAL"})
+
+
+def _without_reserved_env(pairs: list[str]) -> list[str]:
+    """`pairs` (`NAME=value`, or `NAME` for docker to forward) without the
+    reserved names, each of which is told on stderr."""
+    kept, dropped = [], []
+    for pair in pairs:
+        name = pair.partition("=")[0]
+        (dropped if name in RESERVED_LAUNCH_ENV else kept).append(pair)
+    for name in dict.fromkeys(pair.partition("=")[0] for pair in dropped):
+        print(f"ralphctl: warning: {name} is reserved for the launcher and is not passed on",
+              file=sys.stderr)
+    return kept
 
 
 def _read_extra_env_wiring(cdir: Path) -> list[str]:
@@ -1323,9 +1808,6 @@ def _copy_skills(sdir: str, cdir: Path) -> None:
            f"of skills (not every immediate child has a SKILL.md)")
 
 
-_WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-
-
 def _parse_workspace_specs(specs: list[str]) -> list[tuple[str | None, Path]]:
     """Parse repeatable `--workspace DIR[:NAME]` values into (name-or-None,
     resolved host path) pairs, validating each dir exists. A bare `DIR` (no
@@ -1338,13 +1820,23 @@ def _parse_workspace_specs(specs: list[str]) -> list[tuple[str | None, Path]]:
         raw, name = spec, None
         if ":" in spec:
             head, _, tail = spec.rpartition(":")
-            if head and _WORKSPACE_NAME_RE.match(tail):
+            if head and WORKSPACE_NAME_RE.match(tail):
                 raw, name = head, tail
         ws = Path(raw).expanduser().resolve()
         if not ws.is_dir():
             die(2, f"workspace {ws} is not a directory")
         out.append((name, ws))
     return out
+
+
+def _workspace_layout(specs: list[str]) -> list[tuple[str | None, Path]]:
+    """`_parse_workspace_specs` plus the layout rule `start` and `resume` share:
+    one directory may go without a name, two or more each need one."""
+    parsed = _parse_workspace_specs(specs)
+    if len(parsed) > 1 and any(name is None for name, _ in parsed):
+        die(2, "when more than one --workspace is given, every one "
+               "needs a name: --workspace DIR:NAME")
+    return parsed
 
 
 # ------------------------------------------------------- job image (#20 H1)
@@ -1410,7 +1902,7 @@ IMAGE_RECORDED_ID_GONE_NOTICE = (
     "than the run started with.")
 IMAGE_RECORDED_GONE_NOTICE = (
     "the image this run started on ({ref}) is no longer on this daemon -- "
-    "resolving one again from this run's own configuration instead. This "
+    "rebuilding one from this run's own base_image recipe instead. This "
     "resume may run a different engine than the run started with.")
 
 # The three keys that decide which image `start` runs, resolved as ONE unit
@@ -1467,7 +1959,19 @@ def image_exists(ref: str) -> bool:
     return sh([DOCKER, "image", "inspect", ref]).returncode == 0
 
 
-def inspect_image(ref: str) -> tuple[bool, str | None]:
+#: What `docker image inspect` says, in full, of an image the daemon has not.
+#: The reference is not compared: docker names it in its own spelling.
+_MISSING_IMAGE_ANSWER = re.compile(
+    r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
+    re.IGNORECASE)
+
+#: What `docker image inspect --format '{{.Id}}'` answers: `sha256:` and the
+#: digest's 64 hexadecimal digits. Podman leaves the algorithm out.
+_IMAGE_ID_ANSWER = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+
+
+def inspect_image(ref: str, undecided: list[str] | None = None
+                  ) -> tuple[bool, str | None]:
     """`(present, image id)` for a reference on the local daemon (task 036).
 
     Two questions in one call because they must be answered about the same
@@ -1476,11 +1980,112 @@ def inspect_image(ref: str) -> tuple[bool, str | None]:
     like `ralphd:dev` moves under a run). `(False, None)` for an absent
     reference; `(True, None)` when the daemon has it but would not say which id
     (never inferred as absence -- unknown is not gone).
+
+    An inspection that fails without docker saying that it has no such image
+    also answers `(False, None)`, and is described in `undecided` when given.
+    One that succeeds with an answer that is not an image id is described there
+    too; the image is still present.
     """
     res = sh([DOCKER, "image", "inspect", "--format", "{{.Id}}", ref])
     if res.returncode != 0:
+        said = res.stderr.strip()
+        if undecided is not None and not _MISSING_IMAGE_ANSWER.fullmatch(said):
+            undecided.append(f"docker image inspect {ref} failed: "
+                             f"{said or f'exit {res.returncode}'}")
         return False, None
-    return True, res.stdout.strip() or None
+    answer = res.stdout.strip()
+    if undecided is not None and not _IMAGE_ID_ANSWER.fullmatch(answer):
+        undecided.append(f"docker image inspect {ref} failed: its answer is not an "
+                         f"image id: {answer[:200]!r}")
+    return True, answer or None
+
+
+def _is_label_set(answer: object) -> bool:
+    """Whether a decoded `{{json .Config.Labels}}` answer is an image's labels:
+    an object whose values are strings, or null for an image without any."""
+    return answer is None or (isinstance(answer, dict)
+                              and all(isinstance(value, str) for value in answer.values()))
+
+
+#: PRD A.4: the image label of a job image that runs the labelling proxy. It
+#: describes the image, so its name does not follow the label prefix.
+DOCKER_PROXY_LABEL = "ralphd.docker-proxy"
+
+
+def _image_runs_proxy(ref: str, resuming: bool = False) -> bool:
+    """Whether the image carries `ralphd.docker-proxy=1`. One that is not on
+    this daemon is pulled first. A pull or an inspection that fails, or one
+    whose answer is not a set of labels, ends the command: `start` with exit 1,
+    a `resume`, whose step 1 this is (H.2), with exit 2 and nothing changed."""
+    code, unchanged = (2, " -- nothing was changed") if resuming else (1, "")
+    argv = [DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", ref]
+    res = sh(argv)
+    if res.returncode != 0:
+        print(f"ralphctl: pulling job image {ref} to check it", file=sys.stderr)
+        pulled = sh([DOCKER, "pull", ref])
+        if pulled.returncode != 0:
+            die(code, f"docker pull {ref} failed: {pulled.stderr.strip()}{unchanged}")
+        res = sh(argv)
+        if res.returncode != 0:
+            die(code, f"docker image inspect {ref} failed: {res.stderr.strip()}{unchanged}")
+    try:
+        labels = json.loads(res.stdout)
+        readable = _is_label_set(labels)
+    except (ValueError, RecursionError):
+        readable = False
+    if not readable:
+        die(code, f"docker image inspect {ref} failed: its answer is not the image's "
+                  f"labels: {res.stdout.strip()[:200]!r}{unchanged}")
+    return (labels or {}).get(DOCKER_PROXY_LABEL) == "1"
+
+
+def _check_proxy_image(run_id: str, ref: str, prefix: str, docker_reap: str,
+                       resuming: argparse.Namespace | None = None) -> bool:
+    """PRD A.4, for a launch with docker access, before it changes anything:
+    True for an image that runs the labelling proxy. One that does not gets the
+    host's socket as it is, with one warning line, and is refused with exit 2
+    where that would break a promise: under another prefix than the default,
+    under another `docker_reap` than `caller`, and while a container of this
+    prefix and run id carries `<prefix>.reap=no`, which the older engine in
+    such an image could remove. `resuming` is `resume`'s arguments: a refusal
+    there names its own ways on."""
+    if _image_runs_proxy(ref, resuming=resuming is not None):
+        return True
+    missing = f"the image {ref} lacks the label {DOCKER_PROXY_LABEL}=1"
+    if resuming is None:
+        who, unchanged = "--allow-docker", "nothing was started"
+        image_option, another = "", "another --run-id"
+    else:
+        who, unchanged = "ralphctl resume", "nothing was changed"
+        image_option, another = " (--image REF)", "pass --no-allow-docker"
+
+    def refuse(why: str) -> NoReturn:
+        if resuming is not None and not resuming.image:
+            resuming.resume_options = "--image REF"
+        die(2, f"{who}: {missing}{why}")
+
+    if prefix != siblings_mod.DEFAULT_LABEL_PREFIX or docker_reap != DEFAULT_DOCKER_REAP:
+        setting = (f"the label prefix {prefix!r}" if prefix != siblings_mod.DEFAULT_LABEL_PREFIX
+                   else f"docker_reap {docker_reap!r}")
+        otherwise = (f" -- {unchanged}. Use a job image built by this version{image_option}, "
+                     f"or {another}" if resuming is not None
+                     else ". Use a job image built by this version")
+        refuse(f", so nothing would label what the job creates: it is refused under "
+               f"{setting}{otherwise}")
+    found, error = siblings_mod.list_candidates(
+        run_id, lambda argv: sh([DOCKER, *argv]), prefix)
+    if error:
+        refuse(f", and the containers of run {run_id} cannot be listed ({error}), so none of "
+               f"them may be labelled {prefix}.reap=no -- {unchanged}; fix docker access and "
+               "retry")
+    kept = [f"{c.name} ({c.id[:12]})" for c in found if c.kept]
+    if kept:
+        refuse(f", and the engine in it could remove the containers of run {run_id} labelled "
+               f"{prefix}.reap=no: {', '.join(kept)} -- {unchanged}. Use a job image built by "
+               f"this version{image_option}, {another}, or remove them by hand")
+    print(f"ralphctl: warning: {missing}: labels are not enforced for this run, and the job "
+          "gets the host docker socket as it is", file=sys.stderr)
+    return False
 
 
 def container_image_id(container: str) -> str | None:
@@ -2631,6 +3236,15 @@ def _launches(run_id: str):
         lambda message: print(f"ralphctl: {message}", file=sys.stderr))
 
 
+def _take_launch_lock(run_id: str) -> LaunchLock:
+    """The run's launch lock (H.2), taken before the callbacks' one."""
+    try:
+        return take_launch_lock(config_root(run_id))
+    except LaunchLockHeld:
+        die(5, f"another launch of run {run_id} holds its launch lock -- try "
+               "again when that ends")
+
+
 def _say_callbacks_down(state) -> None:
     """A process that cannot be started is told and changes no exit code."""
     if state is not None:
@@ -2638,6 +3252,11 @@ def _say_callbacks_down(state) -> None:
 
 
 def cmd_start(args):
+    with contextlib.ExitStack() as held:  # the launch lock, however it ends
+        _start(args, held)
+
+
+def _start(args, held: contextlib.ExitStack):
     _apply_template(args)
     # Task 006 (#60 pillar 4 cleanup): `--fast-model`/`--model-strategy` are
     # retired -- refuse explicitly, naming the replacement, rather than
@@ -2655,6 +3274,8 @@ def cmd_start(args):
                 "-- an unnamed hat falls back to `model`.")
     if args.prd is None:
         die(2, "--prd is required (or use --template with a prd.md skeleton)")
+    # refused here, before anything is created
+    docker_reap = _start_docker_reap(getattr(args, "docker_reap", None))
     # Run callbacks (PRD C.1): refused here, before anything is created.
     on_event = getattr(args, "on_event", None) or []
     for command in on_event:
@@ -2690,11 +3311,20 @@ def cmd_start(args):
     rdir = run_root(run_id)
     if rdir.exists() and any(rdir.iterdir()):
         die(2, f"run {run_id} already exists")
-    # First the leftovers of a deleted run of this id: a start they refuse
+    cdir = config_root(run_id)
+    # H.2: a deleted run of this id may have left its launch record; a start
+    # that fails from here on must not leave it as this run's. With a run
+    # directory it can be the record of a start under way.
+    if not rdir.exists():
+        _drop_launch_record(cdir)
+    # Then the callbacks a deleted run of this id left: a start they refuse
     # builds no image. While the id has no directory, nothing can be registered
     # for the new run.
     _forget_previous_callbacks(run_id)
-    cdir = config_root(run_id)
+    # A.4: a docker socket that cannot be had is refused before the image is
+    # resolved, and so before anything of the new run is made
+    if args.allow_docker:
+        _validated_docker_sock("flag")
     # Requirement H1/H4 (#20): resolve -- and, on a cache miss, BUILD -- the
     # job image *before* any run state exists, so a failed build aborts here
     # instead of leaving a half-registered run dir behind. An explicit
@@ -2703,6 +3333,11 @@ def cmd_start(args):
     resolved_image = resolve_job_image(args.image, base=args.base_image,
                                        dockerfile=args.dockerfile)
     args.image = resolved_image["image"]
+    # A.4: what docker access may do with this image, decided before anything
+    # of the new run is made
+    proxied = bool(args.allow_docker) and _check_proxy_image(
+        run_id, args.image, label_prefix(), docker_reap)
+    _drop_deleted_runs_records(run_id)
     rdir.mkdir(parents=True, exist_ok=True)
     _ensure_run_dir_agent_owned(rdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -2722,6 +3357,18 @@ def cmd_start(args):
     # reach a file to fail ON), which is exactly the empty-stdout/stderr,
     # exit-1 shape `test_control_plane_auth_docker.py`'s script_c hit.
     _ensure_run_dir_agent_owned(cdir)
+    launch_lock = held.enter_context(_take_launch_lock(run_id))
+    # Another launch of the id may have held the lock until now: what it left,
+    # or a removal it is in the middle of, is not this start's.
+    if not launch_lock.held or not rdir.is_dir() or any(rdir.iterdir()):
+        die(2, f"run {run_id} already exists: another launch of it came first")
+    _drop_launch_record(cdir)
+    # What names the run's containers is on disk before anything else is: a
+    # start that ends early leaves no run whose prefix is not known. The prefix
+    # first: a `docker_reap` record without it reads as a lost prefix.
+    prefix = label_prefix()
+    write_run_namespace(cdir, prefix, None)
+    write_docker_reap(cdir, docker_reap, "start")
 
     prd = sys.stdin.read() if args.prd == "-" else Path(args.prd).read_text()
     (cdir / "prd.md").write_text(prd)
@@ -2949,8 +3596,9 @@ def cmd_start(args):
         # protocol for every run that does not declare one.
         "review_clone_protocol": args.review_clone_protocol,
         # Task 035 (#20 H3): the *recipe* this run's image was derived from,
-        # persisted so `ralphctl resume` replays it instead of falling back to
-        # some default image (see `_resume_job_image`). Only the ingredients an
+        # persisted so `ralphctl resume` can rebuild a `base_image` one and
+        # knows of a `dockerfile` one, which it refuses to rebuild (see
+        # `_resume_job_image` and `_image_refusal`). Only the ingredients an
         # operator supplied are recorded -- the resolved tag itself is run
         # state, not job config, and lives in host.json.
         "base_image": args.base_image,
@@ -2980,15 +3628,12 @@ def cmd_start(args):
     _bind_task_record_mount(run_id, mounts)
     ws: Path | None = None          # single-unnamed workspace (legacy path)
     ws_named: dict[str, Path] = {}  # name -> host path (multi-workspace)
-    ws_specs = _parse_workspace_specs(args.workspace or [])
+    ws_specs = _workspace_layout(args.workspace or [])
     if len(ws_specs) == 1 and ws_specs[0][0] is None:
         ws = ws_specs[0][1]
         mounts += ["-v", f"{ws}:/workspace"]
     else:
         for name, path in ws_specs:
-            if name is None:
-                die(2, "when more than one --workspace is given, every one "
-                       "needs a name: --workspace DIR:NAME")
             mounts += ["-v", f"{path}:/workspace/{name}"]
             ws_named[name] = path
         if ws_named:
@@ -3002,16 +3647,16 @@ def cmd_start(args):
     _print_rubric_status(prd, ws if ws is not None else
                           (next(iter(ws_named.values())) if ws_named else Path.cwd()))
 
-    # ralphd.run reaps the whole run; ralphd.role distinguishes THIS
+    # The run label reaps the whole run; the role label distinguishes THIS
     # container from siblings the job starts, so cleanup guidance handed to
     # the agent can exclude it (task 034, #7).
-    docker_args: list[str] = ["--label", f"ralphd.run={run_id}",
-                              "--label", "ralphd.role=job"]
-    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={job_container_name(run_id)}"]
+    docker_args: list[str] = []
+    _job_identity_args(run_id, prefix, docker_args, env_args)
     port_args = _network_args(args.network, args.api_bind, port,
                               docker_args, env_args)
     if args.allow_docker:
-        _d, _e = _docker_access_args(rdir, run_id, ws, ws_named, source="flag")
+        _d, _e = _docker_access_args(rdir, run_id, ws, ws_named, source="flag",
+                                     proxy=proxied, docker_reap=docker_reap)
         docker_args += _d
         env_args += _e
     for sdir in args.skills or []:
@@ -3084,15 +3729,11 @@ def cmd_start(args):
                 print(f"ralphctl: warning: --forward-env {pattern} not set on host",
                       file=sys.stderr)
         for name in names:
-            entry = f"{name}={os.environ[name]}"
-            env_args += ["-e", entry]
-            extra_env.append(entry)
-    for kv in args.llm_env or []:
-        env_args += ["-e", kv]
-        extra_env.append(kv)
-    for kv in args.env or []:
-        env_args += ["-e", kv]
-        extra_env.append(kv)
+            extra_env.append(f"{name}={os.environ[name]}")
+    extra_env += [*(args.llm_env or []), *(args.env or [])]
+    extra_env = _without_reserved_env(extra_env)
+    for entry in extra_env:
+        env_args += ["-e", entry]
     _write_extra_env_wiring(cdir, extra_env)
     # Host-side setting: the engine never resumes itself, so this is only
     # ever read back by `ralphctl` (task 027's `doctor --fix`); it is
@@ -3101,6 +3742,12 @@ def cmd_start(args):
     # Issue #297: docker access is a property of the run, recorded on/off so
     # every later container (bare resume, auto-resume) re-applies it.
     _write_docker_access_setting(cdir, bool(args.allow_docker), "start")
+    # H.2: what this launch puts on the host, resolved now, before the job can
+    # run: a resume takes it from here.
+    launch = _launch_record(
+        run_id, workspace=ws, workspaces=ws_named,
+        image={**resolved_image, "imageId": None}, network=args.network,
+        mount_sources=_resolved_mount_sources(_read_llm_wiring(cdir)["mounts"]))
     if token:
         env_args += ["-e", f"RALPHD_API_TOKEN={token}"]
     env_args += ["-e", f"RALPHD_CONTROL_TOKEN={control_token}"]
@@ -3108,51 +3755,77 @@ def cmd_start(args):
     cmd = [DOCKER, "run", "-d", "--name", job_container_name(run_id),
            "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    _warn_of_reachable_records(run_id, [str(path) for _, path in ws_specs],
+                               _read_llm_wiring(cdir)["mounts"])
     record_offset = callbacks_reader.record_size(rdir)
     launches = _launches(run_id)
     callbacks: list[str] = []
-    if on_event:
-        # On disk before the container exists (PRD C.2), so that no event of
-        # a run that ends at once is missed.
-        try:
-            callbacks = launches.register(on_event, os.environ, record_offset)
-        except (OSError, callbacks_store.StoreError) as exc:
-            for created in (rdir, cdir, ccdir):
-                shutil.rmtree(created, ignore_errors=True)
-            _forget_callbacks(run_id)
-            die(1, "the callback cannot be stored: "
-                   f"{getattr(exc, 'strerror', None) or exc}")
+    created: list[str] = []  # the id of this launch's container
     with launches:
-        res, port = docker_run_publishing(cmd, job_container_name(run_id), port,
-                                          args.api_bind, bool(args.port))
-        if res.returncode != 0:
-            shutil.rmtree(rdir, ignore_errors=True)
-            shutil.rmtree(cdir, ignore_errors=True)
-            if callbacks:
-                shutil.rmtree(ccdir, ignore_errors=True)
-                launches.remove()
-                _forget_callbacks(run_id)  # again, if that failed
-            die(1, f"docker run failed: {res.stderr.strip()}")
-        container = res.stdout.strip()
-        launches.container(container)
-    meta = {"runId": run_id, "container": container, "port": port,
-            "apiUrl": f"http://{args.api_bind}:{port}",
-            "image": args.image,
-            **_image_record_fields(resolved_image, container),
-            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                       time.gmtime())}
-    if args.network:
-        meta["network"] = args.network
-    if ws is not None:
-        # host path only -- never mounted into the container -- so `resume`
-        # can remount the same workspace over a fresh container later.
-        meta["workspace"] = str(ws)
-    elif ws_named:
-        meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
-    # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+        try:
+            _replace_proxy_socket_dir(run_id, proxied)
+            try:
+                write_launch_record(cdir, run_id, launch)
+            except (LaunchRecordError, OSError) as exc:
+                die(2, f"the launch record cannot be written: {exc}")
+            if on_event:
+                # On disk before the container exists (PRD C.2), so that no
+                # event of a run that ends at once is missed.
+                try:
+                    callbacks = launches.register(on_event, os.environ,
+                                                  record_offset)
+                except (OSError, callbacks_store.StoreError) as exc:
+                    die(1, "the callback cannot be stored: "
+                           f"{getattr(exc, 'strerror', None) or exc}")
+            res, port, cid = _run_job_container(
+                cmd, port, args.api_bind, bool(args.port), created.append)
+            if res.returncode != 0:
+                die(1, f"docker run failed: {res.stderr.strip()}")
+            container = res.stdout.strip()
+            write_run_namespace(cdir, prefix, cid)
+            launches.container(container)
+            launches.release()
+            meta = {"runId": run_id, "container": container, "port": port,
+                    "apiUrl": f"http://{args.api_bind}:{port}",
+                    "image": args.image,
+                    **_image_record_fields(resolved_image, container),
+                    "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                               time.gmtime())}
+            if args.network:
+                meta["network"] = args.network
+            if ws is not None:
+                # host path only -- never mounted into the container -- so
+                # `resume` can remount the same workspace over a fresh
+                # container later.
+                meta["workspace"] = str(ws)
+            elif ws_named:
+                meta["workspaces"] = {n: str(p) for n, p in ws_named.items()}
+            launch["image"]["imageId"] = meta.get("imageId")
+            _write_observed_launch_record(
+                cdir, run_id, launch,
+                "the image id was not added to the launch record")
+            # not part of what the command prints
+            write_in_run_dir(rdir, "host.json",
+                             json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+        except BaseException:
+            # H.2: a start that fails, however it does, leaves no launch
+            # record. First, so that nothing below can keep it.
+            _drop_launch_record(cdir)
+            if _removed_failed_container(run_id, created):
+                left = remove_proxy_socket_dir(run_id)
+                if left:
+                    print(f"ralphctl: warning: {left}", file=sys.stderr)
+                for made in (rdir, ccdir):
+                    shutil.rmtree(made, ignore_errors=True)
+                _remove_locked_config_dir(cdir, launch_lock)
+                if callbacks:
+                    launches.remove()
+                launches.release()
+                if on_event:
+                    _forget_callbacks(run_id)  # again, if that failed
+            raise
     _say_callbacks_down(launches.ensure_process())
+    launch_lock.release()  # before the run is followed
     out(args, {**meta, "authenticated": bool(token),
                **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
@@ -3165,6 +3838,174 @@ def cmd_start(args):
         # fallback below instead of a hard failure.
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
+
+
+def _resolved_mount_sources(mounts: list[str]) -> dict[str, str]:
+    """Each LLM wiring mount's host source to the path it resolves to now; a
+    volume's name stays as it is."""
+    sources = filter(None, map(mount_host_source, mounts))
+    return {source: os.path.realpath(source) if mount_source_is_path(source)
+            else source for source in sources}
+
+
+def _path_problem(run_id: str, sources: list[tuple[str, str]],
+                  also_mounted: list[Path] | None = None) -> str | None:
+    """H.4: why a host path that a relaunch mounts may not be mounted: a symlink
+    below the state directory (which may be one itself) on the way to the run
+    directory, the config directory or its mounted subdirectories, or a source
+    of `sources`, (path, recorded resolved path) pairs, that is missing or
+    resolves elsewhere. A missing directory is none: `resume` creates it.
+    `also_mounted`: further directories of ralphd's own that are mounted."""
+    state = registry()
+    for mounted in (run_root(run_id), run_secrets_dir(run_id),
+                    task_record_dir(run_id), *(also_mounted or ())):
+        for path in (mounted, *mounted.parents):
+            if path == state:
+                break
+            if path.is_symlink():
+                return (f"{path} is a symlink; below the state directory {state} "
+                        "there may be none on the way to what is mounted")
+    for source, recorded in sources:
+        if not os.path.exists(source):
+            return f"the mount source {source} does not exist"
+        if os.path.realpath(source) != recorded:
+            return (f"the mount source {source} resolves to "
+                    f"{os.path.realpath(source)}, not to the recorded {recorded}")
+    return None
+
+
+def _warn_of_reachable_records(run_id: str, workspaces: list[str],
+                               wiring_mounts: list[str]) -> None:
+    """H.4: a writable mount that reaches ralphd's records is told, in one line,
+    not refused."""
+    state = Path(os.path.realpath(registry()))
+    config = Path(os.path.realpath(config_root(run_id)))
+    writable = [*workspaces]
+    for spec in wiring_mounts:
+        source = mount_host_source(spec)
+        options = spec.split(":")[2:3]
+        if (source and mount_source_is_path(source)
+                and not (options and "ro" in options[0].split(","))):
+            writable.append(source)
+    for source in writable:
+        path = Path(os.path.realpath(source))
+        if (state.is_relative_to(path) or config.is_relative_to(path)
+                or path.is_relative_to(config)):
+            print(f"ralphctl: warning: the job can change ralphd's own records: "
+                  f"its writable mount {source} reaches the state directory {state}",
+                  file=sys.stderr)
+            return
+
+
+def _replace_proxy_socket_dir(run_id: str, proxied: bool) -> None:
+    """A.3: the socket directory of a launch, before its container. One that is
+    there was left under the id by an earlier launch or run, so a `start` that
+    cannot remove it ends, whether it needs one or not, and so does a `resume`
+    that needs one."""
+    left = remove_proxy_socket_dir(run_id)
+    if left:
+        die(1, f"{left}. An earlier launch left it: remove it by hand and try "
+               "again; no container was started")
+    if not proxied:
+        return
+    path = proxy_socket_dir(run_id)
+    try:
+        path.mkdir(parents=True)
+    except OSError as exc:
+        die(1, f"the docker proxy's socket directory {path} cannot be made: "
+               f"{exc.strerror or exc}")
+    _ensure_run_dir_agent_owned(path)
+
+
+def _removed_failed_container(run_id: str, created: list[str]) -> bool:
+    """Remove, by the id docker gave it, the container of a `start` that
+    failed. False, and said, when it may still be there: it holds the run's
+    directories, so they stay."""
+    for cid in created:
+        try:
+            res = sh([DOCKER, "rm", "-f", cid])
+        except OSError as exc:
+            problem = str(exc)
+        else:
+            if res.returncode == 0 or _is_missing_container_answer(res.stderr, cid):
+                continue
+            problem = res.stderr.strip()
+        print(f"ralphctl: warning: the container of the failed start, "
+              f"{cid[:12]}, could not be removed: {problem}\n"
+              f"  remove both by hand: docker rm -f {cid[:12]}; "
+              f"ralphctl rm {run_id} --force",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _remove_locked_config_dir(cdir: Path, launch_lock: LaunchLock) -> None:
+    """Remove the config directory of a `start` that failed, and give up the
+    launch lock in it. The directory leaves its name in one step: a `resume`
+    then either waits for the lock or finds no directory, and never puts a lock
+    file of its own into one that is being emptied."""
+    going = cdir.with_name(f".{cdir.name}.{secrets.token_hex(8)}")
+    try:
+        cdir.rename(going)
+    except OSError:
+        shutil.rmtree(cdir, ignore_errors=True)
+        return
+    launch_lock.release()
+    shutil.rmtree(going, ignore_errors=True)
+
+
+def _write_observed_launch_record(cdir: Path, run_id: str, launch: dict,
+                                  lost: str) -> None:
+    """Write the record of a launch whose container is up, so a failure is only
+    told, as `lost`: what the run's config dir held before stands."""
+    try:
+        write_launch_record(cdir, run_id, launch)
+    except (LaunchRecordError, OSError) as exc:
+        print(f"ralphctl: warning: {lost}: {exc}", file=sys.stderr)
+
+
+def _drop_launch_record(cdir: Path) -> None:
+    with contextlib.suppress(OSError):
+        (cdir / LAUNCH_FILE).unlink()
+
+
+# What a launch leaves in the config directory, one of them at least, whatever
+# the job does to its run directory.
+_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE)
+
+
+def _drop_deleted_runs_records(run_id: str) -> None:
+    """Remove the records a deleted run of the id left, before `start` makes
+    the run directory: an empty one beside them is an established run's, which
+    its job emptied. Under the launch lock, so that they are not those of
+    another `start`, which has files in the run directory by then or has
+    written nothing."""
+    rdir = run_root(run_id)
+    with _take_launch_lock(run_id) as lock:
+        if not lock.held or (rdir.exists() and any(rdir.iterdir())):
+            return
+        for name in _RUN_RECORDS:
+            with contextlib.suppress(OSError):
+                (config_root(run_id) / name).unlink()
+
+
+def _only_made(run_id: str) -> bool:
+    """Whether a `start` has done no more for the run than make directories."""
+    return (not any(run_root(run_id).iterdir())
+            and not any(os.path.lexists(config_root(run_id) / name)
+                        for name in _RUN_RECORDS))
+
+
+def _launch_record(run_id: str, *, workspace, workspaces: dict, image: dict,
+                   network: str | None, mount_sources: dict[str, str]) -> dict:
+    """The document `write_launch_record` takes (H.2): paths already resolved,
+    `image` a `resolve_job_image`-shaped record with the observed `imageId`."""
+    return {"schema": LAUNCH_SCHEMA, "runId": run_id,
+            "workspace": str(workspace) if workspace else None,
+            "workspaces": {name: str(path) for name, path in workspaces.items()},
+            "image": {key: image.get(key) for key in IMAGE_RECORD_KEYS},
+            "network": network or None,
+            "mountSources": mount_sources}
 
 
 def _final_verdict(status) -> str | None:
@@ -3274,7 +4115,7 @@ def _engine_is_live(run_id: str) -> bool:
     url = host_meta(run_id).get("apiUrl")
     if not url:
         return False
-    req = urllib.request.Request(url + "/status")
+    req = _engine_request(url + "/status")
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -3317,7 +4158,7 @@ def _terminal_event_ends_stream(run_id: str, ev: dict) -> bool:
 def _follow_events(args, run_id: str, fatal: bool = True):
     meta = host_meta(run_id)
     url = meta["apiUrl"] + "/events?since=0"
-    req = urllib.request.Request(url)
+    req = _engine_request(url)
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -3381,7 +4222,7 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                 time.sleep(1 + attempt * 0.5)
             elif attempt + 1 < short_attempts:
                 time.sleep(0.3)
-            elif (meta.get("container")
+            elif (meta.get("container") and run_container_name(run_id)
                   and _container_liveness(meta["container"]) == CONTAINER_RUNNING):
                 time.sleep(1 + (attempt + 1 - short_attempts) * 0.5)
             else:
@@ -3406,6 +4247,16 @@ def _read_job_yaml(path: Path) -> dict:
 def _write_job_yaml(path: Path, job: dict) -> None:
     path.write_text(
         "".join(f"{k}: {json.dumps(v)}\n" for k, v in job.items() if v is not None))
+
+
+def _record_budget_change(job: dict, via: str, keys: list[str]) -> None:
+    """PRD v0.44 D: the entry that says who wrote the budget `keys` of
+    `job.yaml`, one per command; without a principal there is none."""
+    principal = _principal()
+    if principal is not None and keys:
+        job["budget_changes"] = [
+            *(job.get("budget_changes") or []),
+            {"at": utcnow(), "principal": principal, "via": via, "keys": keys}]
 
 
 def _effective_budget_base(job: dict, rdir: Path) -> int:
@@ -3493,52 +4344,80 @@ def _apply_iteration_timeout_topup(job: dict, spec: str) -> None:
 
 
 def _resume_job_image(job: dict) -> dict:
-    """The image recipe a `resume` replays when run state records none (task
-    035, H3) -- one `resolve_job_image` record, same shape as `start`'s.
+    """What a `resume` runs when no recorded image is on this daemon: the
+    `base_image` recipe in job.yaml rebuilt, else DEFAULT_IMAGE -- one
+    `resolve_job_image` record, same shape as `start`'s.
 
-    A run started from a `--base-image` or a `--dockerfile` recorded those
-    ingredients in its own `job.yaml` (see cmd_start), so a resume replays the
-    *recipe* the run started with rather than dropping back to `ralphd:dev` --
-    which is a different engine, and (for a job whose repo needs a JDK) an
-    image without the toolchain the PRD was written against. On unchanged
-    sources the replay is a pure tag lookup: same base, same source, same tag.
-
-    This is the *fallback*, not the first answer: task 036 records the resolved
-    image itself in run state and `_resume_image` prefers it, because replaying
-    a recipe over changed sources produces a different image, and requirement
-    H4 asks for the same one. A run with no recipe and no record keeps the
-    pre-035 behaviour exactly (DEFAULT_IMAGE).
+    A `base_image` recipe may be rebuilt: its inputs are job.yaml, which the
+    job cannot write, and ralphd's own image source. A `dockerfile` recipe is
+    never rebuilt by `resume` (PRD v0.44 H.3), since its Dockerfile and build
+    context may lie where a job could write: `_image_refusal` refused it
+    before anything was changed. On unchanged sources the rebuild is a pure
+    tag lookup: same base, same source, same tag. A run with no recipe and no
+    record keeps the pre-035 behaviour exactly (DEFAULT_IMAGE).
     """
     base = job.get("base_image") or None
-    dockerfile = job.get("dockerfile") or None
-    if not (base or dockerfile):
+    if not base:
         return {"image": DEFAULT_IMAGE, "imageSource": IMAGE_SOURCE_DEFAULT,
                 "imageHash": None, "imageBase": None, "imageDockerfile": None}
-    return resolve_job_image(job.get("image") or None, base=base,
-                            dockerfile=dockerfile)
+    return resolve_job_image(None, base=base)
 
 
-def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
-    """Which image a `resume` runs -- requirement H4's core promise (task 036).
+def _resume_image_to_check(found: dict | None, job: dict) -> str | None:
+    """PRD A.4: the image of a `resume` to check for the proxy's label, `found`
+    being `_resume_image`'s answer. None for a `base_image` derivative that is
+    not built yet: it counts as one that runs the proxy, as the generated
+    Dockerfile carries the label, and nothing is pulled for it. Asks only."""
+    if found is not None:
+        return found["image"]
+    base = job.get("base_image") or None
+    if not base:
+        return DEFAULT_IMAGE
+    supply = image.find_inputs(None)
+    if not supply.buildable:
+        die(2, f"{IMAGE_NO_SOURCE_TO_DERIVE.format(base=base)} -- nothing was changed")
+    try:
+        with _image_inputs_tree(supply) as src:
+            tag = image.derive(src, base).tag
+    except (image.ImageInputError, OSError) as e:
+        die(2, f"cannot derive a job image from base {base}: {e} -- nothing was changed")
+    undecided: list[str] = []
+    present, _ = inspect_image(tag, undecided)
+    if undecided:
+        die(2, f"{undecided[0]} -- nothing was changed")
+    return tag if present else None
+
+
+def _resume_image(pinned: str | None, prev_meta: dict,
+                  undecided: list[str] | None = None) -> dict | None:
+    """The image a `resume` finds on this daemon -- requirement H4's core
+    promise (task 036). Asks only; nothing is built.
 
     Ranked, most-specific-first:
 
     1. `--image` pins, as everywhere else.
-    2. **the image this run started on**, as recorded in its own run state
-       (`host.json`: the reference plus the daemon-observed content id). It is
+    2. **the image this run started on**, `prev_meta`: the image record of its
+       launch record, empty for a run without an intact one, whose choice is
+       `--image` or `--default-image` (the reference plus the daemon-observed
+       content id). It is
        reproduced exactly -- by reference while that reference still names the
        recorded image, by the recorded *id* once the reference has moved -- and
        on this path **no hash is computed and no build runs**: a resume after
        the sources changed continues on the same engine instead of hashing the
        checkout again and swapping the engine mid-run.
-    3. the *recipe* the run started with (task 035), when the recorded image is
-       no longer on this daemon at all (pruned, or a different machine).
-    4. DEFAULT_IMAGE, for a pre-v0.6 run dir that records neither.
+
+    None when the recorded image is gone from this daemon (pruned, or a
+    different machine), or none is recorded: `_image_refusal` says whether the
+    resume then goes on, and `_resume_job_image` what it runs.
 
     Returns a `resolve_job_image`-shaped record (so `cmd_resume` writes the
     same host.json fields `cmd_start` does); provenance recorded at `start`
     (hash/base/dockerfile) is carried forward on path 2, because it is
     literally the same image. Every degradation is announced on stderr.
+
+    An image whose inspection fails is taken as gone. When that, or an answer
+    that is not an image id, decided the outcome, `undecided`, when given,
+    holds what docker said.
     """
     if pinned:
         return {"image": pinned, "imageSource": IMAGE_SOURCE_PINNED,
@@ -3555,20 +4434,50 @@ def _resume_image(pinned: str | None, job: dict, prev_meta: dict) -> dict:
         print(f"ralphctl: warning: {notice}", file=sys.stderr)
 
     if ref:
-        present, current_id = inspect_image(ref)
+        present, current_id = inspect_image(ref, undecided)
         if present and (not rec_id or not current_id or current_id == rec_id):
             # the recorded reference still names the recorded image (or nobody
             # can say otherwise) -- the whole promise, for one docker call.
             return recorded(ref)
         short = format_image_id(rec_id)
-        if rec_id and inspect_image(rec_id)[0]:
+        of_id: list[str] = []
+        id_present = bool(rec_id) and inspect_image(rec_id, of_id)[0]
+        if undecided is not None:
+            # with the recorded id here, a failed inspection of its reference is
+            # no matter; an answer about it that is no image id still is one
+            failed_only = id_present and not present
+            undecided[:] = of_id if failed_only else [*undecided, *of_id]
+        if id_present:
             warn(IMAGE_RECORDED_MOVED_NOTICE.format(ref=ref, short=short))
             return recorded(rec_id)
         if present:
             warn(IMAGE_RECORDED_ID_GONE_NOTICE.format(ref=ref, short=short))
             return recorded(ref)
-        warn(IMAGE_RECORDED_GONE_NOTICE.format(ref=ref))
-    return _resume_job_image(job)
+    return None
+
+
+def _image_refusal(run_id: str, record: dict | None, job: dict) -> str | None:
+    """H.3: why a `resume` that found no image to run cannot rebuild one.
+    `record` is the intact launch record, whose image is gone, or None for the
+    choice `--default-image`."""
+    dockerfile = job.get("dockerfile") or None
+    never = ("resume never rebuilds a `dockerfile` recipe: its Dockerfile and "
+             "build context may lie where a job could write")
+    if record is None:
+        if not dockerfile:
+            return None
+        return (f"ralphctl resume: --default-image cannot be used: job.yaml "
+                f"holds the recipe `dockerfile: {dockerfile}`, and {never} -- "
+                "nothing was changed. Build the image yourself, then give it "
+                "with --image REF in place of --default-image")
+    if job.get("base_image") and not dockerfile:
+        return None
+    why = never if dockerfile else ("job.yaml holds no `base_image` recipe to "
+                                    "rebuild it from")
+    return (f"ralphctl resume: the image this run's launch record names, "
+            f"{record['image']['image']}, is gone from this daemon, and {why} "
+            "-- nothing was changed. Build the image yourself, then give it "
+            f"with --image: ralphctl resume {run_id} --image REF")
 
 
 # Task 021 (#31): liveness has THREE states, not two. `docker inspect` can
@@ -4062,6 +4971,12 @@ def cmd_resume(args):
     optional `--iterations +N` budget top-up written into the existing
     job.yaml before the container starts.
 
+    PRD v0.44 H: the workspaces, the image and the network come from the run's
+    launch record in its config dir. A run without an intact one (a run from
+    before 0.44.0, say) is refused unless the options give the whole launch
+    choice: `--workspace` or `--no-workspace`, and `--image` or
+    `--default-image`. `host.json`, which the job can write, is not read.
+
     Task 004 (#94 (c)+(d)): `--approaches`/`--timeout`/`--iteration-timeout`
     take the same `+N|N` spec and land in job.yaml's `max_approaches`/
     `job_timeout_s`/`iteration_timeout_s`, right next to `--iterations`'s
@@ -4088,40 +5003,251 @@ def cmd_resume(args):
     never silently dropped. The record lives in the config dir, not host.json,
     because the run dir is agent-writable."""
     run_id = args.run_id
-    _require_run(run_id)
     rdir = run_root(run_id)
-    # Run callbacks (PRD C.2): for a run that has some, its launch lock is held
-    # from before the running check until the new container's id is stored --
-    # a second `resume` waits here and checks after it has it -- and never
-    # while the run is followed.
-    with _launches(run_id) as launches:
-        launches.lock_if_registered()
-        container = _resume_container(args, launches)
+    cdir = config_root(run_id)
+    # H.2: one launch of a run at a time. A second `resume` waits here and
+    # makes every check after it has the lock, "run not found" included: a
+    # `start` that fails removes the run directory while it still holds it.
+    # Neither lock is held while the run is followed. The callbacks' launch
+    # lock (PRD C.2), for a run that has registrations, is taken after this one.
+    had_config = cdir.is_dir()
+    with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
+        plan = _check_resume(args, launches, launch_lock.held, had_config)
+        container = _resume_container(args, launches, plan)
     if not args.detach:
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
 
-def _resume_container(args, launches) -> str:
-    """`cmd_resume` from the running check to its output: the new container's id."""
+_CONFIG_DIR_GONE = "the run's config directory is gone"
+
+
+def _die_not_launched(args, run_id: str, why: str) -> NoReturn:
+    """Exit 2 for a run whose `start` is not complete, for the reason `why`: no
+    launch choice helps before it is, and the message still names the options."""
+    cdir = config_root(run_id)
+    record, not_intact = read_launch_record(cdir, run_id)
+    if record is None:
+        die(2, _launch_refusal(args, run_id, record, not_intact, why))
+    die(2, f"ralphctl resume: found no intact launch record at "
+           f"{cdir / LAUNCH_FILE} before now (it was only just written): {why} "
+           f"-- nothing was changed. Try again: ralphctl resume {run_id}")
+
+
+_NOT_COMPLETE = "a `ralphctl start` of the run is not complete, or never was"
+
+
+def _never_launched(run_id: str) -> str | None:
+    """Why there is nothing that a launch choice could resume: a run without an
+    intact launch record still has its `job.yaml`."""
+    if not config_root(run_id).is_dir():
+        return _CONFIG_DIR_GONE
+    if not (config_root(run_id) / "job.yaml").exists():
+        return _NOT_COMPLETE
+    return None
+
+
+def _launch_refusal(args, run_id: str, record: dict | None,
+                    not_intact: str | None,
+                    not_launched: str | None = None) -> str | None:
+    """H.3: why the launch record, with the options given, refuses this resume.
+    An intact one fixes the workspaces; without one the options must be the
+    whole launch choice, and there must be a run to resume: `not_launched`, or
+    `_never_launched`, says why there is none. Nothing is taken from
+    `host.json`."""
+    path = config_root(run_id) / LAUNCH_FILE
+    if record is not None:
+        given = [flag for flag, on in (("--workspace", args.workspace),
+                                       ("--no-workspace", args.no_workspace),
+                                       ("--default-image", args.default_image))
+                 if on]
+        if not given:
+            return None
+        return (f"ralphctl resume: {', '.join(given)} cannot be used: this run "
+                f"has a launch record at {path}, which keeps the workspaces of "
+                "`start` and names the image (--image and --network still "
+                "change theirs)")
+    missing = []
+    if not (args.workspace or args.no_workspace):
+        missing.append(("the workspaces",
+                        "(--workspace DIR[:NAME] ... | --no-workspace)"))
+    if not (args.image or args.default_image):
+        missing.append(("the image", "(--image REF | --default-image)"))
+    not_launched = not_launched or _never_launched(run_id)
+    if not missing and not not_launched:
+        return None
+    why = not_intact
+    if not_launched:
+        why = f"{why}; {not_launched}"
+    elif not any(run_root(run_id).iterdir()):
+        why = (f"{why}; the run directory {run_root(run_id)} is empty: a "
+               "`ralphctl start` of the run is not complete, or its files were "
+               "removed")
+    said = f"ralphctl resume: there is no intact launch record at {path} ({why})"
+    if missing:
+        what, options = zip(*missing)
+        args.resume_options = " ".join(options)
+        said += f", and the launch choice lacks {' and '.join(what)}"
+        then = f"Add the options: ralphctl resume {run_id} {' '.join(options)}"
+    else:
+        then = "The options given are the whole launch choice"
+    if not_launched:
+        then += (". First, whatever the options, the run needs its job.yaml: let "
+                 "its `ralphctl start` end, or start the run again if that was "
+                 "cut short")
+    return (f"{said} -- nothing was changed, and nothing is taken from "
+            f"host.json. {then}")
+
+
+@dataclasses.dataclass(frozen=True)
+class ResumePlan:
+    """What H.2's step 1 found for a resume that may go ahead."""
+    job_container: JobContainer
+    record: dict | None            # the intact launch record, else the options choose
+    job: dict                      # job.yaml as it is, before any top-up
+    image: dict | None             # None: gone or unnamed, rebuilt in step 2
+    ws: str | None
+    ws_named: dict[str, str]
+    wiring: dict
+    mount_sources: dict[str, str]
+    checked: list[tuple[str, str]]  # what `_path_problem` checks again in step 3
+    allow_docker: bool
+    docker_src: str
+    docker_reap: str
+    proxied: bool                  # the image runs the labelling proxy (A.4)
+
+
+def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
+    """H.2's step 1, run by `resume` and by automatic resume under the launch
+    lock (`locked`; `had_config`: there was a config directory to take it in).
+    It changes nothing of the run. A refusal dies with its message and exit
+    code, and leaves in `args.resume_options` what the command needs to have
+    added."""
+    run_id = args.run_id
+    cdir = config_root(run_id)
+    if had_config and not cdir.is_dir():
+        _die_not_launched(args, run_id, _CONFIG_DIR_GONE)
+    _require_run(run_id)
+    launches.lock_if_registered()
+    # One inspection, under the prefix the run keeps: the running container,
+    # then F.2's record and F.3's check, before the launch record is read and
+    # before anything is changed.
+    job_container = inspect_job_container(run_id)
+    half_made = _only_made(run_id)
+    if (half_made and job_container.prefix != label_prefix()
+            and not (job_container.running and job_container.refusal is None)):
+        # Such a run keeps no prefix yet, and the container that an earlier
+        # launch of a reused id left running has the installation's.
+        job_container = inspect_job_container(run_id, half_made=True)
+    prefix, name = job_container.prefix, job_container.name
+    if job_container.running and job_container.refusal is None:
+        die(5, f"container {name} is still running -- a live engine already "
+               f"holds this run dir's lock; `abort` or `stop` it first")
+    # F.2 and F.3 refuse an established run, also one whose job emptied its run
+    # directory. A `start` that has only made its directories, or was killed
+    # there, has no prefix record to miss yet.
+    if half_made:
+        _die_not_launched(args, run_id, _NOT_COMPLETE)
+    if job_container.refusal:
+        refusal = job_container.refusal
+        # H.3: when F.2's record refuses, the launch record is checked too,
+        # and one message names both.
+        if _run_namespace(run_id).prefix is None:
+            also = _launch_refusal(args, run_id,
+                                   *read_launch_record(cdir, run_id))
+            if also:
+                refusal = f"{refusal}\n{also}"
+        die(5, refusal)
+    # H.1/H.2: what this resume puts on the host comes from the intact launch
+    # record, or from the options, never from `host.json`, which the job can
+    # write.
+    record, not_intact = read_launch_record(cdir, run_id)
+    # Without the lock there was no config directory to take it in: one that is
+    # there by now is a `start`'s that is under way.
+    if not locked:
+        _die_not_launched(args, run_id,
+                          (record is None and _never_launched(run_id))
+                          or "a `ralphctl start` of the run is under way")
+    refusal = _launch_refusal(args, run_id, record, not_intact)
+    if refusal:
+        die(2, refusal)
+    # H.2/H.3: the image is found, and one that cannot be had is refused, here,
+    # before anything is changed. None: it is rebuilt once the old container is
+    # removed.
+    job_path = cdir / "job.yaml"
+    job = _read_job_yaml(job_path)
+    undecided: list[str] = []
+    found_image = _resume_image(args.image,
+                                record["image"] if record else {}, undecided)
+    if found_image is None:
+        refusal = _image_refusal(run_id, record, job)
+        if refusal:
+            args.resume_options = "--image REF"
+            die(2, "\n".join([refusal, *undecided]))
+    # H.3: the chosen workspaces are checked as `start` checks its own, here,
+    # before anything is changed.
+    ws: str | None = None
+    ws_named: dict[str, str] = {}
+    if record is not None:
+        ws, ws_named = record["workspace"], record["workspaces"]
+    elif args.workspace:
+        chosen = _workspace_layout(args.workspace)
+        if len(chosen) == 1 and chosen[0][0] is None:
+            ws = str(chosen[0][1])
+        else:
+            ws_named = {name: str(path) for name, path in chosen}
+            if len(ws_named) != len(chosen):
+                die(2, "every --workspace needs a name of its own")
+    # H.4: every host path to be mounted is what was recorded, or, for a launch
+    # choice, what it resolves to now; checked here and again before the launch.
+    workspaces = [ws] if ws else list(ws_named.values())
+    wiring = _read_llm_wiring(cdir)
+    mount_sources = (record["mountSources"] if record
+                     else _resolved_mount_sources(wiring["mounts"]))
+    checked = [(path, path) for path in workspaces]
+    checked += [(source, mount_sources[source])
+                for source in map(mount_host_source, wiring["mounts"])
+                if source and mount_source_is_path(source)]
+    wanted = (args.allow_docker if args.allow_docker is not None
+              else (read_docker_access(cdir) or {}).get("allow_docker"))
+    problem = _path_problem(run_id, checked,
+                            [proxy_socket_dir(run_id)] if wanted else [])
+    if problem:
+        die(2, f"ralphctl resume: {problem} -- nothing was changed")
+    docker_reap = _resume_docker_reap(getattr(args, "docker_reap", None), cdir)
+    # A.4, last in step 1: with docker access (issue #297: the recorded one
+    # unless a flag says otherwise), the socket, then the image
+    allow_docker, docker_src = _resolve_resume_docker_access(args, cdir)
+    proxied = False
+    if allow_docker:
+        _validated_docker_sock(docker_src, cdir)
+        if undecided:  # whether the recorded image is gone is not known
+            die(2, f"{undecided[0]} -- nothing was changed")
+        ref = _resume_image_to_check(found_image, job)
+        proxied = ref is None or _check_proxy_image(
+            run_id, ref, prefix, docker_reap, resuming=args)
+    return ResumePlan(
+        job_container=job_container, record=record, job=job,
+        image=found_image, ws=ws, ws_named=ws_named, wiring=wiring,
+        mount_sources=mount_sources, checked=checked,
+        allow_docker=allow_docker, docker_src=docker_src,
+        docker_reap=docker_reap, proxied=proxied)
+
+
+def _resume_container(args, launches, plan: ResumePlan) -> str:
+    """H.2's steps 2 to 4 of a resume that step 1 let through, to its output:
+    the new container's id."""
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
-    name = job_container_name(run_id)
+    job_container, record, wiring = plan.job_container, plan.record, plan.wiring
+    ws, ws_named, mount_sources = plan.ws, plan.ws_named, plan.mount_sources
+    allow_docker, docker_src = plan.allow_docker, plan.docker_src
+    prefix, name = job_container.prefix, job_container.name
+    workspaces = [ws] if ws else list(ws_named.values())
+    job_path, job = cdir / "job.yaml", dict(plan.job)
+    docker_reap = plan.docker_reap
 
-    running = _container_running(name)
-    if running:
-        die(5, f"container {name} is still running -- a live engine already "
-               f"holds this run dir's lock; `abort` or `stop` it first")
-    # Issue #297: resolve the run's docker access and, when it is on,
-    # validate the socket BEFORE anything below mutates the run (the
-    # container rm, the job.yaml top-up) -- a refused resume changes nothing.
-    allow_docker, docker_src = _resolve_resume_docker_access(args, cdir)
-    if allow_docker:
-        _validated_docker_sock(docker_src, cdir)
-
-    job_path = cdir / "job.yaml"
-    job = _read_job_yaml(job_path)
     if args.iterations:
         _apply_iterations_topup(job, args.iterations,
                                  _effective_budget_base(job, rdir))
@@ -4136,9 +5262,14 @@ def _resume_container(args, launches) -> str:
     if getattr(args, "dead_end", None) is not None:
         job["dead_end"] = _dead_end_value(args.dead_end, "--dead-end")
         job["dead_end_source"] = "resume"
-    if (args.iterations or args.approaches or args.timeout
-            or args.iteration_timeout or getattr(args, "rate_limit_wait", None)
-            or getattr(args, "dead_end", None) is not None):
+    budget_keys = [key for given, key in (
+        (args.iterations, "iterations"), (args.approaches, "max_approaches"),
+        (args.timeout, "job_timeout_s"),
+        (args.iteration_timeout, "iteration_timeout_s"),
+        (getattr(args, "rate_limit_wait", None), "rate_limit_max_wait_s"))
+        if given]
+    _record_budget_change(job, "resume", budget_keys)
+    if budget_keys or getattr(args, "dead_end", None) is not None:
         _write_job_yaml(job_path, job)
     # v0.36 requirement G.2: an `exhausted` run resumes only with a top-up
     # of the budget it ran out of. Checked AFTER the write above, so any
@@ -4148,19 +5279,27 @@ def _resume_container(args, launches) -> str:
         run_id, _read_json(rdir / "status.json", {}) or {}, args)
     if refusal:
         die(2, f"resume refused -- {refusal}")
-    if running is False:
+    record_adopted_container(run_id, job_container)
+    if job_container.id is not None:
         # exited/stopped container occupying the name -- `docker run --name`
         # refuses to reuse a name already in use by any container.
-        sh([DOCKER, "rm", "-f", name])
-    prev_meta = host_meta(run_id)
+        removal = sh([DOCKER, "rm", "-f", job_container.id])
+        if removal.returncode != 0 and not _is_missing_container_answer(
+                removal.stderr, job_container.id):
+            die(1, f"could not remove the old container {name}: "
+                   f"{removal.stderr.strip()} -- no container was started")
     # `--image` on resume pins as always; with no flag, reproduce the image this
-    # run started on from its own run state (task 036, H4), falling back to the
-    # recipe it started with (task 035) only when that image is gone.
-    resolved_image = _resume_image(args.image, job, prev_meta)
+    # run started on (task 036, H4). Only when that image is gone, or, without
+    # an intact record, when the choice is `--default-image`, is the
+    # `base_image` recipe it started with (task 035) rebuilt (H.3).
+    resolved_image = plan.image
+    if resolved_image is None:
+        if record is not None:
+            print("ralphctl: warning: " + IMAGE_RECORDED_GONE_NOTICE.format(
+                ref=record["image"]["image"]), file=sys.stderr)
+        resolved_image = _resume_job_image(job)
     args.image = resolved_image["image"]
 
-    ws = prev_meta.get("workspace")
-    ws_named: dict[str, str] = prev_meta.get("workspaces") or {}
     port = args.port or free_port()
     mounts = ["-v", f"{rdir}:/run/ralphd", "-v", f"{cdir}:/config:ro"]
     # Task 020 (E.4): reproduce the same bind on every `resume` -- a run dir
@@ -4185,8 +5324,10 @@ def _resume_container(args, launches) -> str:
     # `.api-token`/`.control-token` straight into `rdir`, agent-readable)
     # before reading either value back -- so the values below always come
     # from `control_creds_dir`, and the exposed originals never survive a
-    # resume onto this build.
-    _migrate_legacy_control_creds(run_id, rdir)
+    # resume onto this build. A run with a launch record never had such files
+    # (H.1): what the run directory holds under their names is the job's.
+    if record is None:
+        _migrate_legacy_control_creds(run_id, rdir)
     ccdir = control_creds_dir(run_id)
     token_file = ccdir / ".api-token"
     if token_file.exists():
@@ -4202,7 +5343,6 @@ def _resume_container(args, launches) -> str:
     # Reproduce the exact `--llm` wiring (env vars + extra mounts) resolved
     # at `start` time (task 058, operator steering 018) -- never re-derived
     # from the resuming shell's own (possibly absent/different) environment.
-    wiring = _read_llm_wiring(cdir)
     for k, v in wiring["env"].items():
         env_args += ["-e", f"{k}={v}"]
     for m in wiring["mounts"]:
@@ -4249,20 +5389,20 @@ def _resume_container(args, launches) -> str:
     # Reproduce the resolved --forward-env/--llm-env/--env pairs from
     # `start` time (task 001) in the same order/precedence, never re-read
     # from this resuming shell's own (possibly absent/different) env.
-    for entry in _read_extra_env_wiring(cdir):
+    for entry in _without_reserved_env(_read_extra_env_wiring(cdir)):
         env_args += ["-e", entry]
 
-    docker_args = ["--label", f"ralphd.run={run_id}",
-                   "--label", "ralphd.role=job"]
-    env_args += ["-e", f"RALPHD_SELF_CONTAINER_ID={name}"]
+    docker_args: list[str] = []
+    _job_identity_args(run_id, prefix, docker_args, env_args)
     # --network on resume overrides; otherwise reuse what start recorded so a
     # resumed job keeps the same connectivity its PRD was written against.
-    network = args.network or prev_meta.get("network")
+    network = args.network or (record["network"] if record else None)
     port_args = _network_args(network, args.api_bind, port,
                               docker_args, env_args)
     if allow_docker:
         _d, _e = _docker_access_args(rdir, run_id, ws, ws_named,
-                                     source=docker_src, cdir=cdir)
+                                     source=docker_src, cdir=cdir,
+                                     proxy=plan.proxied, docker_reap=docker_reap)
         docker_args += _d
         env_args += _e
         if docker_src == "recorded":
@@ -4277,17 +5417,42 @@ def _resume_container(args, launches) -> str:
 
     cmd = [DOCKER, "run", "-d", "--name", name, "--init", "--ulimit", "core=0", *port_args,
            *docker_args, *mounts, *env_args, args.image]
+    # H.2: what this resume runs, written once the container is up. A record
+    # that could not be read back is refused before `docker run`. Without one
+    # before (H.4), the wiring's sources are recorded anew, as step 1 resolved
+    # them.
+    launch = _launch_record(
+        run_id, workspace=ws, workspaces=ws_named,
+        image={**resolved_image, "imageId": None}, network=network,
+        mount_sources=mount_sources)
+    try:
+        check_launch_record(cdir, run_id, launch)
+    except LaunchRecordError as exc:
+        die(2, f"the launch record cannot be written: {exc}")
+    if plan.proxied:
+        _replace_proxy_socket_dir(run_id, True)
+    # H.2 step 3: the paths once more. What step 2 did stays.
+    problem = _path_problem(run_id, plan.checked,
+                            [proxy_socket_dir(run_id)] if plan.proxied else [])
+    if problem:
+        die(2, f"ralphctl resume: {problem} -- no container was started and the "
+               "launch record was not written")
+    _warn_of_reachable_records(run_id, workspaces, wiring["mounts"])
     # read before the engine starts and writes: where this launch's part of
     # the record begins, kept for a callback registered later
     record_offset = callbacks_reader.record_size(rdir)
     launches.add(record_offset)
-    res, port = docker_run_publishing(cmd, name, port, args.api_bind,
-                                      bool(args.port))
+    res, port, cid = _run_job_container(cmd, port, args.api_bind,
+                                        bool(args.port))
     if res.returncode != 0:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    # H.2 step 4: the callbacks' container and release before the id goes into
+    # `namespace.json`; then the prefix before `docker_reap`, as at `start`.
     launches.container(res.stdout.strip())
     launches.release()
+    write_run_namespace(cdir, prefix, cid)
+    write_docker_reap(cdir, docker_reap, "resume")
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
     # or a legacy run's absence of one -- exactly as it was.
@@ -4305,9 +5470,12 @@ def _resume_container(args, launches) -> str:
         meta["workspace"] = ws
     elif ws_named:
         meta["workspaces"] = ws_named
+    launch["image"]["imageId"] = meta.get("imageId")
+    _write_observed_launch_record(cdir, run_id, launch,
+                                  "the launch record was not updated")
     # not part of what the command prints
-    (rdir / "host.json").write_text(
-        json.dumps({**meta, "recordOffset": record_offset}, indent=2))
+    write_in_run_dir(rdir, "host.json",
+                     json.dumps({**meta, "recordOffset": record_offset}, indent=2))
     _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
@@ -4506,6 +5674,8 @@ def cmd_runs(args):
     # same sequence, so a script and a reader never disagree about "first".
     rows = sort_run_rows(rows, getattr(args, "sort", None),
                          bool(getattr(args, "reverse", False)))
+    for row in rows:
+        _say_prefix_problem(row["runId"])
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
@@ -5054,16 +6224,14 @@ def _startup_status(run_id: str) -> dict:
         status["state"] = "startup_failed"
         if recorded is None and liveness == CONTAINER_EXITED:
             exit_code, tail = _dead_container_facts(
-                job_container_name(run_id), _STARTUP_LOG_LINES,
+                run_container_name(run_id), _STARTUP_LOG_LINES,
                 scrub=_startup_log_scrubber(run_id))
             recorded = {
                 "exitCode": exit_code,
                 "logTail": tail,
                 "recordedAt": utcnow(),
             }
-            tmp = rdir / (STARTUP_FAILURE_FILE + ".tmp")
-            tmp.write_text(json.dumps(recorded, indent=2))
-            tmp.replace(rdir / STARTUP_FAILURE_FILE)
+            write_in_run_dir(rdir, STARTUP_FAILURE_FILE, json.dumps(recorded, indent=2))
         status["startupFailure"] = recorded or {"exitCode": None,
                                                 "logTail": []}
     return status
@@ -5306,9 +6474,13 @@ def _status_callbacks_line(said: dict) -> str:
 
 
 def cmd_status(args):
+    _say_prefix_problem(args.run_id)
     live = True
     try:
         status = api(args.run_id, "GET", "/status")
+        if names_another_run(status, args.run_id):
+            # F.5: a dead run's port can be reused; as when nothing answers.
+            die(4, "API unreachable: the recorded port answers for another run")
     except SystemExit:
         live = False
         kind, status = _status_json_kind(run_root(args.run_id))
@@ -5498,13 +6670,19 @@ def cmd_status(args):
 
     # v0.38 E.2 (#319 item 3): a run that is not running should have no
     # containers left. Ask docker only then (a running run's own siblings are
-    # expected), and say so on the status itself: the count of RUNNING
-    # `ralphd.run=<run>` containers, `null` while the run is still going or
-    # docker could not answer.
-    status["liveSiblings"] = (
-        siblings_mod.live_container_count(
-            args.run_id, lambda argv: sh([DOCKER, *argv]))
-        if status.get("state") in _SIBLING_WARNING_STATES else None)
+    # expected), and say so on the status itself: of the RUNNING
+    # `<prefix>.run=<run>` containers under the run's prefix, `liveSiblings`
+    # counts those a reap would take (`null` while the run is still going,
+    # docker could not answer or the prefix is not known) and `liveKept`, there
+    # only when not zero, those `<prefix>.reap=no` keeps.
+    prefix = _run_namespace(args.run_id).prefix
+    live_counts = (
+        siblings_mod.live_containers(
+            args.run_id, lambda argv: sh([DOCKER, *argv]), prefix)
+        if prefix and status.get("state") in _SIBLING_WARNING_STATES else None)
+    status["liveSiblings"] = live_counts[0] if live_counts else None
+    if live_counts and live_counts[1]:
+        status["liveKept"] = live_counts[1]
 
     # Duration fields (PRD steering 051): a single `durationSeconds` covers
     # both "elapsed so far" (state still running, no endedAt yet) and "total
@@ -5667,8 +6845,14 @@ def cmd_status(args):
     if status.get("liveSiblings"):
         lines.append(
             f"warning:   {status['liveSiblings']} container(s) labelled "
-            f"ralphd.run={args.run_id} still running although the run is "
+            f"{siblings_mod.label_key('run', prefix)}={args.run_id} "
+            "still running although the run is "
             f"{state_display}; `ralphctl stop {args.run_id}` removes them")
+    if status.get("liveKept"):
+        lines.append(
+            f"kept:      {status['liveKept']} running container(s) labelled "
+            f"{siblings_mod.label_key('run', prefix)}={args.run_id} and "
+            f"{siblings_mod.label_key('reap', prefix)}=no; no reap removes them")
     # Task 010 (#79, PRD requirement O): the resolved hat -> model mapping
     # (`provisioningLines`, computed above from job.yaml through the ONE
     # shared `state.format_provisioning_lines` formatter) -- printed
@@ -6158,7 +7342,7 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
     meta = host_meta(run_id)
     if not meta.get("apiUrl"):
         return False
-    req = urllib.request.Request(meta["apiUrl"] + "/status")
+    req = _engine_request(meta["apiUrl"] + "/status")
     token_file = control_creds_dir(run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -6195,6 +7379,7 @@ def _print_log_snapshot(args, tail: int, tty: bool, following: bool) -> None:
 def cmd_logs(args):
     tty = sys.stdout.isatty()
     _require_run(args.run_id)
+    _say_prefix_problem(args.run_id)
     # `--tail` has no default: bare `logs <id>` (no --follow) falls back to
     # tail 50; bare `-f`/`--follow` with no explicit count follows the
     # unbounded log from now on (no fixed snapshot size).
@@ -6644,7 +7829,7 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     meta = host_meta(args.run_id)
     if not meta.get("apiUrl"):
         die(4, f"no API endpoint recorded for run {args.run_id}")
-    req = urllib.request.Request(meta["apiUrl"] + path)
+    req = _engine_request(meta["apiUrl"] + path)
     token_file = control_creds_dir(args.run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -6736,6 +7921,7 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
 
 
 def cmd_watch(args):
+    _say_prefix_problem(args.run_id)
     _follow_events(args, args.run_id)
 
 
@@ -7392,7 +8578,8 @@ def _cmd_llm_test(args):
         for harness, model in pairs:
             cmd = [DOCKER, "run", "--rm", "-i",
                    "--user", str(privsep.DEFAULT_AGENT_UID),
-                   "--label", f"ralphd.llm-test={args.name}",
+                   "--label",
+                   f"{siblings_mod.label_key('llm-test', label_prefix())}={args.name}",
                    *(["--network", network] if network else []),
                    *env_args, *mount_args,
                    image_ref, "--llm-ping", "--harness", harness]
@@ -7486,7 +8673,8 @@ def cmd_steer_list(args) -> None:
     path, flagged on stderr.
     """
     _require_run(args.run_id)
-    live, entries = ui_server.steering_list(registry(), args.run_id)
+    # F.5 compares the run id in `status` and the hub's reads only.
+    live, entries = ui_server.steering_list(registry(), args.run_id, check_run=False)
     if not live:
         print(_STEER_SNAPSHOT_NOTICE, file=sys.stderr)
     if args.json:
@@ -7930,7 +9118,7 @@ def _amend_reopen(args) -> None:
     cdir.mkdir(parents=True, exist_ok=True)
     approach = _amend_resolve_approach(args)
     fname = write_amendment(cdir, args.task_id, text, reopen=True,
-                            approach=approach)
+                            approach=approach, principal=_principal())
     woke = None
     try:
         woke = api(args.run_id, "POST", "/reopen", timeout=10)
@@ -8247,8 +9435,8 @@ def cmd_amend(args):
                    f"{', '.join(OPERATOR_RULEABLE_TASK_STATUSES)}{extra}")
         reason = args.text or (Path(args.file).read_text() if args.file else "")
         _amend_status_door_check(args, reason)
-        fname = write_amendment(cdir, target, reason,
-                                status=args.status, approach=approach)
+        fname = write_amendment(cdir, target, reason, status=args.status,
+                                approach=approach, principal=_principal())
         out(args, {"file": fname, "taskId": target,
                    "status": args.status},
             f"operator status ruling recorded: {fname} (task {target} "
@@ -8262,7 +9450,7 @@ def cmd_amend(args):
     if not text.strip():
         die(2, "empty ruling text")
     fname = write_amendment(cdir, target, text, waive=args.waive,
-                            approach=approach)
+                            approach=approach, principal=_principal())
     kind = "waiver" if args.waive else "replacement"
     scope_desc = "the wave" if args.wave else f"task {target}"
     out(args, {"file": fname, "taskId": target, "waive": args.waive,
@@ -8413,31 +9601,34 @@ def cmd_budget(args):
                "--approaches, --timeout, --iteration-timeout, --cure-passes "
                "--rate-limit-wait, --input-timeout, --spend or "
                "--spend-approach")
-    if (spend_specs is not None and list(body) == ["spendCaps"]
-            and _container_running(job_container_name(args.run_id)) is not True):
+    offline = False
+    if spend_specs is not None and list(body) == ["spendCaps"]:
+        # a run whose prefix is not known may have a live engine: ask it
+        _say_prefix_problem(args.run_id)
+        name = run_container_name(args.run_id)
+        offline = name is not None and _container_running(name) is not True
+    if offline:
         # No live engine to tell: the caps are recorded in job.yaml, which is
         # what the next `resume` reads (an exhausted run has no container).
         res = {"spendCaps": caps_after, "previousSpendCaps": caps_before}
     else:
         res = api(args.run_id, "PATCH", "/config/budget", body)
+    written: dict = {}
     if "spendCaps" in res:
         # #321 D: written to the run's job.yaml (host side; the engine's
         # /config mount is read-only) with source `budget` on every entry
         # the change touched, so a resume keeps it. The engine's answer is
         # what it applied to its live caps.
-        job_path = config_root(args.run_id) / "job.yaml"
-        if job_path.is_file():
-            job = _read_job_yaml(job_path)
-            job["spend_caps"] = res["spendCaps"] or None
-            _write_job_yaml(job_path, job)
+        written["spend_caps"] = res["spendCaps"] or None
     if "inputTimeoutMin" in res:
-        # v0.36 E.1: persisted to the run's job.yaml (host side; the engine's
-        # /config mount is read-only), so a resume keeps the new timeout.
-        job_path = config_root(args.run_id) / "job.yaml"
-        if job_path.is_file():
-            job = _read_job_yaml(job_path)
-            job["input_timeout_min"] = res["inputTimeoutMin"]
-            _write_job_yaml(job_path, job)
+        # v0.36 E.1: persisted the same way, so a resume keeps the new timeout.
+        written["input_timeout_min"] = res["inputTimeoutMin"]
+    job_path = config_root(args.run_id) / "job.yaml"
+    if written and job_path.is_file():
+        job = _read_job_yaml(job_path)
+        job.update(written)
+        _record_budget_change(job, "budget", list(written))
+        _write_job_yaml(job_path, job)
     lines = []
     if "iterations" in res:
         lines.append(f"iteration budget: {res.get('previous')} -> "
@@ -8486,8 +9677,9 @@ def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
                                source="cli")
 
 
-def _teardown_container(run_id: str, reason: str, *,
-                        stop_on_failed_removal: bool = False) -> bool:
+def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
+                        stop_on_failed_removal: bool = False
+                        ) -> tuple[str | None, list[siblings_mod.Candidate]]:
     """Take a run's containers down: ask the engine to shut down, remove the
     job container, reap the run's siblings, record the operator termination.
 
@@ -8500,27 +9692,33 @@ def _teardown_container(run_id: str, reason: str, *,
     `running`, which is exactly the shape of a crashed run, and without the
     marker `doctor --fix` would restart it.
 
-    Returns whether the job container is gone (E.2). `stop` ignores it, as it
-    always did; the removal sequence passes `stop_on_failed_removal` so that
-    a container docker would not remove ends the sequence before anything
-    else is touched.
+    Returns what could not be removed (or None), and the containers the reap
+    left because of their label. `stop` ignores both, as it
+    always ignored the first; the removal sequence keeps the run's state then, and passes
+    `stop_on_failed_removal` so that a job container docker would not remove
+    ends the sequence before the reap (E.2, F.3). A `ReapRefused` goes to the
+    caller, after the marker: the job container is gone by then.
     """
     try:
         api(run_id, "POST", "/shutdown")
     except SystemExit:
         pass
     time.sleep(1)
-    removal = sh([DOCKER, "rm", "-f", job_container_name(run_id)])
-    removed = (removal.returncode == 0
-               or _is_missing_container_answer(removal.stderr,
-                                               job_container_name(run_id)))
-    if not removed and stop_on_failed_removal:
+    removed = True
+    if job.id is not None:  # only the container that was inspected
+        removal = sh([DOCKER, "rm", "-f", job.id])
+        removed = (removal.returncode == 0
+                   or _is_missing_container_answer(removal.stderr, job.id))
+    problem = None if removed else f"could not remove container {job.name}"
+    if problem and stop_on_failed_removal:
         # E.2: a container that is still there keeps the run's state; the
         # caller reports the refusal and deletes nothing.
-        return False
-    _reap_siblings(run_id)
-    _record_operator_termination(run_id, "stop", reason)
-    return removed
+        return problem, []
+    try:
+        left, kept = _reap_siblings(run_id, job.prefix)
+    finally:
+        _record_operator_termination(run_id, "stop", reason)
+    return problem or left, kept
 
 
 def cmd_stop(args):
@@ -8537,16 +9735,32 @@ def cmd_stop(args):
     # reading it as still-holding) -- this gate is the one place the hold and
     # a stopped run are deliberately treated alike, which is what B.1 asks
     # for. `rm`'s own guard (cmd_rm) carries the same carve-out.
+    # F.3: the check comes before any engine call or write.
+    job = inspect_job_container(args.run_id)
+    if job.state == CONTAINER_ABSENT and not run_root(args.run_id).exists():
+        die(3, f"run {args.run_id} not found")
+    if job.refusal:
+        die(5, job.refusal)
     if (state not in TERMINAL_STATES
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         if not args.force:
             die(5, "job still running — use `abort` first or `stop --force`")
+    refusal = check_reap(args.run_id, job)
+    if refusal:
+        die(5, refusal)
+    record_adopted_container(args.run_id, job)
+    if (state not in TERMINAL_STATES
+            and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         try:
             api(args.run_id, "POST", "/abort", {"reason": "stop --force"})
             time.sleep(2)
         except SystemExit:
             pass
-    _teardown_container(args.run_id, "stopped by operator (`ralphctl stop`)")
+    try:
+        _teardown_container(args.run_id,
+                            "stopped by operator (`ralphctl stop`)", job)
+    except ReapRefused as exc:
+        die(5, str(exc))
     out(args, {"stopped": args.run_id}, f"stopped {args.run_id} (run dir kept)")
 
 
@@ -8559,8 +9773,13 @@ def container_state(run_id: str) -> str:
 
     Asked through `_container_liveness` in its strict reading, so `rm`, the
     hub's delete endpoint and `status` share one inspect path and one
-    meaning of "absent"."""
-    return _container_liveness(job_container_name(run_id), strict=True)
+    meaning of "absent".
+
+    A run whose prefix is not known is not asked about: unknown."""
+    name = run_container_name(run_id)
+    if name is None:
+        return CONTAINER_LIVENESS_UNKNOWN
+    return _container_liveness(name, strict=True)
 
 
 def container_record_exists(run_id: str) -> bool:
@@ -8573,11 +9792,17 @@ def container_record_exists(run_id: str) -> bool:
 
 
 class RunRemovalError(RuntimeError):
-    """The run was not deleted: its job container could not be removed."""
+    """The run was not deleted: a container or the docker proxy's socket
+    directory could not be removed."""
 
 
-def remove_run_state(run_id: str, *, container_exists: bool,
-                     reason: str) -> None:
+class RunRemovalRefused(RunRemovalError):
+    """The run was not deleted: the reap found a container with the role
+    `job` that is not this run's."""
+
+
+def remove_run_state(run_id: str, *, job: JobContainer, reason: str
+                     ) -> list[dict]:
     """Take a run's containers and both of its directories away.
 
     The ONE removal sequence (task 030, #19), shared by `ralphctl rm` and the
@@ -8587,34 +9812,51 @@ def remove_run_state(run_id: str, *, container_exists: bool,
     job config dir.
 
     Deliberately gate-free: whether this run MAY be deleted is the caller's
-    question, and the two callers ask it differently on purpose -- `rm`
+    question (F.3's checks included: `job` is the inspection that passed one,
+    `check_reap` the other), and the two callers ask it differently on purpose -- `rm`
     accepts a zombie dir whose container is already gone, the hub insists on
     a recorded terminal state (see `ui_server.deletion_refusal`). Mixing the
     gate in here would force one policy on both.
 
-    E.2: a job container docker would not remove raises `RunRemovalError`
-    before any directory is touched -- a run whose container is still there
-    keeps its state.
+    F.3's order: the teardown or the reap, the proxy's socket directory (A.3),
+    the run and config directories, the run callbacks last. A teardown or reap that fails part way (a job
+    container or a sibling docker would not remove, a listing it refused), or a
+    socket directory that cannot be removed,
+    raises `RunRemovalError` before the run's directories are touched: what was removed
+    stays removed, the run's state and callbacks stay. `RunRemovalRefused` is
+    the one for a `job`-role container that turned up after `check_reap` and
+    does not pass; the reap then removes nothing.
 
     PRD C.2: the run's callback registrations and run file go once the run dir
     is gone. Deletion is one-way: callbacks that cannot be removed then are
     told on stderr and left to the callback process.
+
+    Returns `{id, name}` of each container the reap left because of its
+    `<prefix>.reap=no`, for the caller to name.
     """
-    if container_exists:
-        # Exactly `stop`'s path (shutdown, job container, siblings, marker),
-        # so a forced removal cannot drift from `stop` -- see
-        # _teardown_container.
-        if not _teardown_container(run_id, reason,
-                                   stop_on_failed_removal=True):
-            raise RunRemovalError(
-                f"could not remove container {job_container_name(run_id)} "
-                f"— {run_id} was not deleted")
-    else:
-        # No container record: nothing to stop, but siblings can outlive it.
-        _reap_siblings(run_id)
+    record_adopted_container(run_id, job)
+    try:
+        if job.exists:
+            # Exactly `stop`'s path (shutdown, job container, siblings,
+            # marker), so a forced removal cannot drift from `stop` -- see
+            # _teardown_container.
+            problem, kept = _teardown_container(run_id, reason, job,
+                                                stop_on_failed_removal=True)
+        else:
+            # No container record: nothing to stop, but siblings can outlive it.
+            problem, kept = _reap_siblings(run_id, job.prefix)
+    except ReapRefused as exc:
+        raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
+    if problem:
+        raise RunRemovalError(f"{problem} — {run_id} was not deleted")
+    problem = remove_proxy_socket_dir(run_id)
+    if problem:
+        raise RunRemovalError(f"{problem} — {run_id} was not deleted; remove "
+                              "that directory by hand and try again")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
     _forget_callbacks(run_id)
+    return [{"id": c.id, "name": c.name} for c in kept]
 
 
 def _forget_callbacks(run_id: str) -> None:
@@ -8735,12 +9977,10 @@ def cmd_rm(args):
         die(5, f"status.json of {run_id} is unreadable or malformed — "
                "refusing to delete a run whose state cannot be read "
                "(`repair` can rebuild it)")
-    container = container_state(run_id)
-    if container == CONTAINER_LIVENESS_UNKNOWN:
-        die(5, "cannot tell whether the job container exists (docker did not "
-               "answer with the container or a missing-container response) "
-               "— refusing to delete; fix docker access and retry")
-    container_exists = container != CONTAINER_ABSENT
+    job = inspect_job_container(run_id)
+    if job.refusal:
+        die(5, job.refusal)
+    container, container_exists = job.state, job.exists
     if container_exists and not args.force:
         die(5, "container still exists — `stop` first (or `rm --force`)")
     # A container that has exited under a run that never wrote status.json is
@@ -8764,14 +10004,22 @@ def cmd_rm(args):
         reply = input(f"delete all state for {run_id}? [y/N] ")
         if reply.lower() != "y":
             sys.exit(1)
+    refusal = check_reap(run_id, job)  # after the question, which can wait long
+    if refusal:
+        die(5, refusal)
     try:
-        remove_run_state(run_id, container_exists=container_exists,
-                         reason="stopped by operator (`ralphctl rm --force`)")
+        kept = remove_run_state(
+            run_id, job=job,
+            reason="stopped by operator (`ralphctl rm --force`)")
     except RunRemovalError as exc:
         die(5, str(exc))
-    out(args, {"removed": run_id, "stoppedContainer": container_exists},
-        f"stopped and removed {run_id}" if container_exists
-        else f"removed {run_id}")
+    text = (f"stopped and removed {run_id}" if container_exists
+            else f"removed {run_id}")
+    for left in kept:
+        text += (f"\nleft container {left['id'][:12]} ({left['name']}): "
+                 f"labelled {siblings_mod.label_key('reap', job.prefix)}=no")
+    out(args, {"removed": run_id, "stoppedContainer": container_exists,
+               **({"keptContainers": kept} if kept else {})}, text)
 
 
 def _append_run_event(rdir: Path, type_: str, **data) -> dict:
@@ -8997,13 +10245,23 @@ def cmd_repair(args):
     run_id = args.run_id
     _require_run(run_id)
     rdir = run_root(run_id)
-    name = job_container_name(run_id)
-    running = _container_running(name)
-    if running:
-        die(5, f"container {name} is running -- repair refuses to touch a "
-               f"live run; `abort` or `stop` it first")
-
     set_state = getattr(args, "set_state", None)
+    env_updates = getattr(args, "env", None)
+    unknown_prefix = _prefix_problem(run_id)
+    if unknown_prefix:
+        # docker is not asked about such a run, so whether it is live is not
+        # known and nothing of it is changed
+        if set_state is not None or env_updates:
+            die(5, unknown_prefix)
+    else:
+        job = inspect_job_container(run_id)
+        if job.exists and job.refusal:
+            # another installation holds the name
+            die(5, job.refusal)
+        if job.running:
+            die(5, f"container {job.name} is running -- repair refuses to touch "
+                   "a live run; `abort` or `stop` it first")
+
     # the zombie condition, computed once for both the --set-state reason
     # and diagnosis (doctor's check, one implementation).
     dangling = _dangling_run_entry(run_id)
@@ -9035,11 +10293,7 @@ def cmd_repair(args):
                       f"{old_state!r} -> {set_state!r} by `ralphctl repair "
                       f"--set-state`")
             doc["reason"] = reason
-        status_path.write_text(json.dumps(doc, indent=2))
-        try:
-            status_path.chmod(0o600)
-        except OSError:
-            pass
+        write_in_run_dir(rdir, status_path.name, json.dumps(doc, indent=2), mode=0o600)
         _append_run_event(rdir, "repair", action="set-state",
                           old=old_state, new=set_state, reason=reason)
         result = {"runId": run_id, "action": "set-state", "old": old_state,
@@ -9050,7 +10304,6 @@ def cmd_repair(args):
         out(args, result, human)
         sys.exit(0)
 
-    env_updates = getattr(args, "env", None)
     if env_updates:
         cdir = config_root(run_id)
         pairs = _read_extra_env_wiring(cdir)
@@ -9073,7 +10326,8 @@ def cmd_repair(args):
                 order.append(k)
             by_name[k] = v
             updated_keys.append(k)
-        new_pairs = [f"{k}={by_name[k]}" for k in order]
+        new_pairs = _without_reserved_env([f"{k}={by_name[k]}" for k in order])
+        updated_keys = [k for k in updated_keys if k not in RESERVED_LAUNCH_ENV]
         _write_extra_env_wiring(cdir, new_pairs)
         _append_run_event(rdir, "repair", action="env", keys=updated_keys)
         result = {"runId": run_id, "action": "env", "keys": updated_keys}
@@ -9084,6 +10338,8 @@ def cmd_repair(args):
     checked = ["status.json", "tasks.json", "host.json", "container"]
     issues = (_diagnose_status_json(rdir) + _diagnose_tasks_json(rdir)
               + _diagnose_host_json(rdir) + _diagnose_dangling_container(run_id))
+    if unknown_prefix:
+        issues.append(f"container: not checked -- {unknown_prefix}")
     _append_run_event(rdir, "repair", action="diagnose", checked=checked,
                       issueCount=len(issues), issues=issues)
     result = {"runId": run_id, "checked": checked, "issues": issues,
@@ -9402,7 +10658,11 @@ def _suggestions_midflight(root: Path, source_hash: str) -> list[dict]:
         reasons = _suggestions_tree_ties(d, root, source_hash)
         if not reasons:
             continue
-        if _container_liveness(job_container_name(d.name)) != CONTAINER_RUNNING:
+        name = run_container_name(d.name)
+        if name is None:
+            _say_prefix_problem(d.name)
+            continue
+        if _container_liveness(name) != CONTAINER_RUNNING:
             continue
         live.append({"runId": d.name, "state": status.get("state"),
                      "reasons": reasons})
@@ -9679,6 +10939,8 @@ def cmd_ui(args):
                 f"{', '.join(_HUB_MUTATING_ROUTES)} to whoever can reach "
                 f"{args.bind}. Pass {_HUB_NON_LOOPBACK_BIND_FLAG} to bind it "
                 f"anyway.")
+    # PRD v0.44 D: the hub acts for its callers, not for whoever started it
+    os.environ.pop(PRINCIPAL_ENV, None)
     reg = registry()
     port = args.port or free_port()
     server = ui_server.make_server(reg, args.bind, port)
@@ -9764,6 +11026,22 @@ def cmd_config(args):
         f"{args.key}: {value}")
 
 
+def _refused_entry(args, code: int, said: str) -> dict:
+    """The per-run result of a run that step 1 refused: the exit code, `die`'s
+    message (from the last line that `die` started) and the command to run."""
+    lines = said.strip().splitlines()
+    first = next((i for i in reversed(range(len(lines)))
+                  if lines[i].startswith("ralphctl: ")
+                  and not lines[i].startswith("ralphctl: warning:")), 0)
+    message = "\n".join(lines[first:]).removeprefix("ralphctl: ")
+    command = " ".join(filter(None, [
+        "ralphctl resume", args.run_id,
+        args.image and f"--image {shlex.quote(args.image)}",
+        args.resume_options]))
+    return {"runId": args.run_id, "exitCode": code, "command": command,
+            "error": f"resume exited {code}: {message}"}
+
+
 def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     """`doctor --fix`'s self-recovery sweep (task 027, issue #8, PRD req F):
     resume every dangling run (recorded non-terminal, container gone) that
@@ -9775,7 +11053,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     idempotent, so running it every minute costs one registry scan plus one
     `docker inspect` per run.
 
-    The actual restart goes through `cmd_resume` -- the very code path an
+    The actual restart goes through `cmd_resume`'s own two halves,
+    `_check_resume` and `_resume_container` -- the very code path an
     operator-typed `ralphctl resume` takes -- so an auto-resumed container
     reproduces the run's original wiring (run-dir/config-dir/workspace
     mounts, recorded --llm + --env wiring, `ralphd.run` label) by
@@ -9783,6 +11062,11 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     contained here: stdout is swallowed (doctor prints its own report) and
     SystemExit from a failed `docker run` is turned into a per-run failure
     entry, so one broken run can't abort the sweep.
+
+    PRD v0.44 H.3: step 1 of `resume` (`_check_resume`) runs for each opted-in
+    run under its launch lock, before the guard is asked: a run it refuses is
+    in `failed` with `exitCode` and `command`, and counts as no attempt. A run
+    whose launch lock is held is `busy`, and is not waited for.
 
     Task 028 (#8) adds the crash-loop guard: every attempt is recorded in the
     run dir's `autoResume` record *before* the resume is issued (so a sweep
@@ -9819,8 +11103,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     waiting: [{runId, attempts, nextAttemptAt}],
     gaveUp: [{runId, attempts, reason}],
     operatorTerminated: [{runId, action, at, reason}],
-    recovered: [...]}` -- `skipped` means "not eligible to auto-resume right
-    now": opted out of `auto_resume` (task 026), same as always, or (task 018,
+    recovered: [...], busy: [...]}` (`busy` only when a run was) --
+    `skipped` means "not eligible to auto-resume right now": opted out of `auto_resume` (task 026), same as always, or (task 018,
     v0.24 requirement F.2) currently held `timed_out` -- both read the same
     single `_read_auto_resume_setting` bool, so both land here rather than
     forcing a bucket per reason; the guard's two refusals and task 029's two
@@ -9834,6 +11118,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     gave_up: list[dict] = []
     operator_terminated: list[dict] = []
     recovered: list[str] = []
+    busy: list[str] = []
     for entry in dangling:
         run_id = entry["runId"]
         term = read_operator_termination(run_root(run_id))
@@ -9845,68 +11130,103 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
         if not _read_auto_resume_setting(run_id):
             skipped.append(run_id)
             continue
-        verdict, state = _auto_resume_decision(run_id)
-        if verdict == "gave-up":
-            if not state["gaveUp"] or not state["reason"]:
-                state = {**state, "gaveUp": True,
-                         "reason": _auto_resume_give_up_reason(state)}
-                _write_auto_resume_state(run_id, state)
-            gave_up.append({"runId": run_id, "attempts": state["attempts"],
-                            "reason": state["reason"]})
-            continue
-        if verdict == "waiting":
-            waiting.append({"runId": run_id, "attempts": state["attempts"],
-                            "nextAttemptAt": _auto_resume_next_attempt_at(state)})
-            continue
-        if _dangling_run_entry(run_id) is None:
-            # no longer a zombie: it finished on its own, or a container is
-            # running for it again (a slow `resume`, an operator who got there
-            # first). THE condition, re-asked -- never a second
-            # implementation of it.
-            recovered.append(run_id)
-            continue
-        status = _read_json(run_root(run_id) / "status.json", {}) or {}
-        used = status.get("iterationsUsed")
-        state = {**state, "attempts": state["attempts"] + 1,
-                 "lastAt": utcnow(),
-                 "iterationsUsed": used if isinstance(used, int) else None,
-                 "gaveUp": False, "reason": None}
-        _write_auto_resume_state(run_id, state)
-        rargs = argparse.Namespace(
-            run_id=run_id, iterations=None, approaches=None, timeout=None,
-            iteration_timeout=None, image=args.image, port=None,
-            api_bind="127.0.0.1", network=None,
-            # Issue #297: None = replay the docker access the run recorded
-            # (never grant one it did not have, never silently drop one).
-            allow_docker=None,
-            llm_header=None, detach=True, json=False)
-        buf = io.StringIO()
-        errbuf = io.StringIO()
+        cdir = config_root(run_id)
+        had_config = cdir.is_dir()
         try:
-            try:
-                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(errbuf):
-                    cmd_resume(rargs)
-            finally:
-                # Still show the operator what resume said (the
-                # ROOT-EQUIVALENT warning above all), just captured first so
-                # a refusal's reason can be reported below.
-                sys.stderr.write(errbuf.getvalue())
-        except SystemExit as e:
-            if e.code:
-                _err_lines = [ln.strip() for ln in errbuf.getvalue().splitlines()
-                              if ln.strip()]
-                failed.append({"runId": run_id,
-                               "error": f"resume exited {e.code}"
-                                        + (f": {_err_lines[-1]}" if _err_lines else "")})
-                continue
-        except (OSError, ValueError) as e:
+            lock = take_launch_lock(cdir, wait=False)
+        except LaunchLockHeld:
+            busy.append(run_id)
+            continue
+        except OSError as e:
             failed.append({"runId": run_id, "error": str(e)})
             continue
-        resumed.append(run_id)
+        with lock as launch_lock, _launches(run_id) as launches:
+            # finished since the scan: nothing to check, and nothing to ask docker
+            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            if status.get("state") not in _NONTERMINAL_STATUS_STATES:
+                recovered.append(run_id)
+                continue
+            rargs = argparse.Namespace(
+                run_id=run_id, iterations=None, approaches=None, timeout=None,
+                iteration_timeout=None, image=args.image, port=None,
+                api_bind="127.0.0.1", network=None,
+                # H.3: no launch choice is ever made for the operator
+                workspace=None, no_workspace=False, default_image=False,
+                resume_options="",
+                # Issue #297: None = replay the docker access the run recorded
+                # (never grant one it did not have, never silently drop one).
+                allow_docker=None,
+                llm_header=None, detach=True, json=False)
+            # what resume says is captured, so that a refusal's reason can be
+            # reported, and then shown to the operator (the ROOT-EQUIVALENT
+            # warning above all)
+            errbuf = io.StringIO()
+            # H.3: step 1 comes before the crash-loop guard. What it refuses is
+            # no attempt, and the guard's bookkeeping is left as it is.
+            try:
+                with contextlib.redirect_stderr(errbuf):
+                    plan = _check_resume(rargs, launches, launch_lock.held,
+                                         had_config)
+            except SystemExit as e:
+                sys.stderr.write(errbuf.getvalue())
+                failed.append(_refused_entry(rargs, e.code, errbuf.getvalue()))
+                continue
+            except (OSError, ValueError) as e:
+                failed.append({"runId": run_id, "error": str(e)})
+                continue
+
+            verdict, state = _auto_resume_decision(run_id)
+            if verdict == "gave-up":
+                if not state["gaveUp"] or not state["reason"]:
+                    state = {**state, "gaveUp": True,
+                             "reason": _auto_resume_give_up_reason(state)}
+                    _write_auto_resume_state(run_id, state)
+                gave_up.append({"runId": run_id, "attempts": state["attempts"],
+                                "reason": state["reason"]})
+                continue
+            if verdict == "waiting":
+                waiting.append({
+                    "runId": run_id, "attempts": state["attempts"],
+                    "nextAttemptAt": _auto_resume_next_attempt_at(state)})
+                continue
+            if _dangling_run_entry(run_id, adopt=True) is None:
+                # no longer a zombie: it finished on its own, or a container is
+                # running for it again. THE condition, re-asked -- never a
+                # second implementation of it.
+                recovered.append(run_id)
+                continue
+            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            used = status.get("iterationsUsed")
+            state = {**state, "attempts": state["attempts"] + 1,
+                     "lastAt": utcnow(),
+                     "iterationsUsed": used if isinstance(used, int) else None,
+                     "gaveUp": False, "reason": None}
+            _write_auto_resume_state(run_id, state)
+            try:
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()), \
+                            contextlib.redirect_stderr(errbuf):
+                        _resume_container(rargs, launches, plan)
+                finally:
+                    sys.stderr.write(errbuf.getvalue())
+            except SystemExit as e:
+                if e.code:
+                    lines = [ln.strip() for ln in errbuf.getvalue().splitlines()
+                             if ln.strip()]
+                    failed.append({
+                        "runId": run_id,
+                        "error": f"resume exited {e.code}"
+                                 + (f": {lines[-1]}" if lines else "")})
+                    continue
+            except (OSError, ValueError) as e:
+                failed.append({"runId": run_id, "error": str(e)})
+                continue
+            resumed.append(run_id)
     return {"resumed": resumed, "skipped": skipped, "failed": failed,
             "waiting": waiting, "gaveUp": gave_up,
             "operatorTerminated": operator_terminated,
-            "recovered": recovered}
+            "recovered": recovered,
+            **({"busy": busy} if busy else {})}
 
 
 # Where the reference `doctor` reports on came from -- the same ranking `start`
@@ -10321,8 +11641,10 @@ def cmd_doctor(args):
     # news, not a broken install.
     creds_skipped = _doctor_creds_skipped(reg)
 
-    strays = _stray_sibling_containers()
-    dangling = _dangling_registry_entries()
+    strays, kept_strays = _stray_sibling_containers()
+    # --fix replaces containers, so it may look for a run without a record (F.2)
+    dangling = _dangling_registry_entries(adopt=getattr(args, "fix", False))
+    unknown_prefixes = _unknown_prefix_runs(reg)
     image_verdict["sourceRoot"] = str(src_root) if src_root else None
     # Task 038: *where* those inputs came from -- a checkout, this install's own
     # package data (a wheel/pipx install), or nowhere. Reported as a field, and
@@ -10393,10 +11715,25 @@ def cmd_doctor(args):
             report += (f"\n    {c['source']}: "
                        f"{_creds_skipped_line(c['name'], c['directory'])}")
     if strays:
-        report += "\n! stray ralphd.run containers (no matching run dir):"
+        prefix = label_prefix()
+        key = siblings_mod.label_key("run", prefix)
+        report += f"\n! stray {key} containers (no matching run dir):"
         for s in strays:
-            report += f"\n    {s['id'][:12]}  ralphd.run={s['runId']}"
+            report += f"\n    {s['id'][:12]}  {key}={s['runId']}"
         report += "\n  clean up with: docker rm -f <id>"
+        if prefix != siblings_mod.DEFAULT_LABEL_PREFIX:
+            report += f"\n  list them with: docker ps -a --filter label={key}"
+    if kept_strays:  # information: no problem, and nothing to remove
+        prefix = label_prefix()
+        key = siblings_mod.label_key("run", prefix)
+        report += (f"\n  {key} containers of removed runs that no reap removes "
+                   f"(labelled {siblings_mod.label_key('reap', prefix)}=no):")
+        for s in kept_strays:
+            report += f"\n    {s['id'][:12]}  {key}={s['runId']}"
+    if unknown_prefixes:
+        report += "\n! runs whose label prefix is not known:"
+        for u in unknown_prefixes:
+            report += f"\n    {u['problem']}"
     if dangling:
         report += "\n! registry entries recorded running with no live container:"
         for d in dangling:
@@ -10437,10 +11774,17 @@ def cmd_doctor(args):
                                  if g["runId"] == d["runId"]), None)
                     if gave:
                         report += f"\n      {gave['reason']}"
-                    err = next((f["error"] for f in auto_resume["failed"]
+                    bad = next((f for f in auto_resume["failed"]
                                 if f["runId"] == d["runId"]), None)
-                    if err:
-                        report += f"\n      auto-resume FAILED: {err}"
+                    if bad and "command" in bad:
+                        report += (f"\n      not auto-resumed, no attempt "
+                                   f"counted: {bad['error']}\n      run: "
+                                   f"{bad['command']}")
+                    elif bad:
+                        report += f"\n      auto-resume FAILED: {bad['error']}"
+                    if d["runId"] in auto_resume.get("busy", ()):
+                        report += ("\n      not auto-resumed: busy, another "
+                                   "launch of the run holds its launch lock")
                 # same remedy text `repair` prints for this run (task 025):
                 # one story, never two commands pointing different ways.
                 # #31: and the same per-liveness explanation of what happened
@@ -10449,13 +11793,18 @@ def cmd_doctor(args):
                 report += (f"\n      {_dangling_phrase(d, 'why')}; "
                            f"{_dangling_remedy(d['runId'])}")
     if auto_resume is not None:
+        refused = [f for f in auto_resume["failed"] if "command" in f]
         report += (f"\n! --fix: auto-resumed {len(auto_resume['resumed'])}, "
                    f"left {len(auto_resume['skipped'])} opted out, "
                    f"{len(auto_resume['operatorTerminated'])} operator-"
                    f"terminated, "
                    f"{len(auto_resume['waiting'])} in crash-loop backoff, "
                    f"{len(auto_resume['gaveUp'])} given up on, "
-                   f"{len(auto_resume['failed'])} failed")
+                   f"{len(auto_resume['failed']) - len(refused)} failed")
+        if refused:
+            report += f", {len(refused)} refused"
+        if auto_resume.get("busy"):
+            report += f", {len(auto_resume['busy'])} busy"
     # Task 020 (E.4): named unconditionally (registry-wide, not tied to any
     # one run) so an operator reading `doctor` alone still learns the
     # mount and its fallback -- `status` (per run) is where whether a
@@ -10469,6 +11818,7 @@ def cmd_doctor(args):
         f"`events.jsonl` `petition_adjudications_recorded` MAC witness is "
         f"the documented fallback authentication check.")
     out(args, {"ok": ok, "checks": checks, "strayContainers": strays,
+               **({"keptContainers": kept_strays} if kept_strays else {}),
                "imageStaleness": image_verdict, "runImageStaleness": run_images,
                "danglingRegistryEntries": dangling, "registryIssues": registry_issues,
                "credsSkipped": creds_skipped,
@@ -10478,6 +11828,8 @@ def cmd_doctor(args):
                "operatorSkill": operator_skill,
                "runSecretsMountTarget": str(petitions.DEFAULT_RUN_SECRETS_DIR),
                "unconfiguredNotifierRuns": unconfigured_notifier_runs,
+               **({"unknownPrefixRuns": unknown_prefixes}
+                  if unknown_prefixes else {}),
                "autoResume": auto_resume}, report)
     sys.exit(0 if ok else 1)
 
@@ -10526,24 +11878,41 @@ def _registry_schema_issues(reg: Path) -> list[str]:
     return issues
 
 
-def _stray_sibling_containers() -> list[dict]:
-    """Containers labeled ralphd.run=<id> whose run id has no registry dir."""
-    res = sh([DOCKER, "ps", "-aq", "--filter", "label=ralphd.run"])
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-    strays = []
-    for cid in res.stdout.split():
-        insp = sh([DOCKER, "inspect", "--format",
-                   '{{index .Config.Labels "ralphd.run"}}', cid])
-        if insp.returncode != 0:
-            continue
-        rid = insp.stdout.strip()
+def _stray_sibling_containers() -> tuple[list[dict], list[dict]]:
+    """Containers labeled <prefix>.run=<id>, this installation's prefix, whose
+    run id has no registry dir: those a reap would take, and those labelled
+    <prefix>.reap=no. The one listing carries both labels, so no container is
+    asked about by itself: it may be one of a run whose label prefix is not
+    known (F.2)."""
+    prefix = label_prefix()
+    key = siblings_mod.label_key("run", prefix)
+    reap = siblings_mod.label_key("reap", prefix)
+    res = sh([DOCKER, "ps", "-a", "--filter", f"label={key}", "--format",
+              f'{{{{.ID}}}}\t{{{{.Label "{key}"}}}}\t{{{{.Label "{reap}"}}}}'])
+    strays: list[dict] = []
+    kept: list[dict] = []
+    if res.returncode != 0:
+        return strays, kept
+    for line in res.stdout.splitlines():
+        cid, rid, value = [*line.split("\t"), "", ""][:3]
+        cid, rid = cid.strip(), rid.strip()
         if rid and not run_root(rid).exists():
-            strays.append({"id": cid, "runId": rid})
-    return strays
+            (kept if value == "no" else strays).append(
+                {"id": cid, "runId": rid})
+    return strays, kept
 
 
-def _dangling_run_entry(run_id: str) -> dict | None:
+def _unknown_prefix_runs(reg: Path) -> list[dict]:
+    """Every run of the registry whose label prefix is not known (F.2)."""
+    runs_dir = reg / "runs"
+    if not runs_dir.is_dir():
+        return []
+    found = ({"runId": d.name, "problem": _prefix_problem(d.name)}
+             for d in sorted(runs_dir.iterdir()))
+    return [entry for entry in found if entry["problem"]]
+
+
+def _dangling_run_entry(run_id: str, *, adopt: bool = False) -> dict | None:
     """THE dangling-container condition, in its single-run form: a run dir
     whose status.json records a non-terminal state while **no container is
     running** for it -- either none exists at all (crashed/removed outside
@@ -10572,11 +11941,20 @@ def _dangling_run_entry(run_id: str) -> dict | None:
     engine keeps drawing the operator's attention on every surface instead
     of silently reading as healthy; what changed is only that each surface
     now words it as undecided rather than as a vanished container, and
-    status's `containerGone` (the narrower field) stays False for it."""
+    status's `containerGone` (the narrower field) stays False for it.
+
+    A run whose label prefix is not known (F.2) is not asked about. `adopt` is
+    for automatic resume, which replaces the container: it matches such a run
+    when its container `ralphd-<run-id>` exists, has exited and passes F.3."""
     status = _read_json(run_root(run_id) / "status.json", {})
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
-    name = job_container_name(run_id)
+    name = run_container_name(run_id)
+    if name is None:
+        job = inspect_job_container(run_id) if adopt else None
+        if job is None or not job.adopt or job.running:
+            return None
+        return {"runId": run_id, "container": job.name, "liveness": job.state}
     # E.2: the strict reading -- only Docker's own missing-container answer
     # makes this ABSENT (and `status`'s `containerGone` true); a refusing or
     # unreachable daemon is UNKNOWN, worded as undecided on every surface.
@@ -10585,14 +11963,14 @@ def _dangling_run_entry(run_id: str) -> dict | None:
         return None
     return {"runId": run_id, "container": name, "liveness": liveness}
 
-def _dangling_registry_entries() -> list[dict]:
+def _dangling_registry_entries(*, adopt: bool = False) -> list[dict]:
     """Every run in the registry matching `_dangling_run_entry`."""
     runs_dir = registry() / "runs"
     if not runs_dir.is_dir():
         return []
     dangling = []
     for d in sorted(runs_dir.iterdir()):
-        entry = _dangling_run_entry(d.name)
+        entry = _dangling_run_entry(d.name, adopt=adopt)
         if entry is not None:
             dangling.append(entry)
     return dangling
@@ -11043,6 +12421,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-docker", action="store_true",
                    help="mount the host docker socket into the job container "
                         "(ROOT-EQUIVALENT host access — trusted PRDs only)")
+    s.add_argument("--docker-reap", default=None, choices=DOCKER_REAP_VALUES,
+                   help="which of the containers this run's job creates the "
+                        "reaps are to take; recorded with the run (default: "
+                        "docker_reap in the registry's config.yaml, else caller)")
     s.add_argument("--image", default=None)
     s.add_argument("--base-image", default=None, metavar="REF",
                    help="build the job image ON TOP of this image (#20 H2): it "
@@ -11186,11 +12568,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="change what the run does at a dead end (v0.41 A); "
                         "written to job.yaml's `dead_end` with source "
                         "`resume`")
-    s.add_argument("--image", default=None,
-                   help="pin the image this resume runs; defaults to replaying "
-                        "the image recipe the run started with (its "
-                        "base_image/dockerfile), or "
-                        f"{DEFAULT_IMAGE} for a run that recorded none")
+    _ws = s.add_mutually_exclusive_group()
+    _ws.add_argument("--workspace", action="append", metavar="DIR[:NAME]",
+                     help="only for a run without an intact launch record, "
+                          "which needs it or --no-workspace: host dir to mount "
+                          "at /workspace (repeatable, spelled as at `start`)")
+    _ws.add_argument("--no-workspace", action="store_true",
+                     help="only for a run without an intact launch record: "
+                          "resume it with no workspace")
+    _img = s.add_mutually_exclusive_group()
+    _img.add_argument("--image", default=None,
+                      help="pin the image this resume runs; defaults to the "
+                           "image in the run's launch record (a run without an "
+                           "intact one needs this or --default-image)")
+    _img.add_argument("--default-image", action="store_true",
+                      help="only for a run without an intact launch record: "
+                           "rebuild the base_image recipe in job.yaml, or run "
+                           f"{DEFAULT_IMAGE} for a run that has no recipe (a "
+                           "dockerfile recipe is never rebuilt: use --image)")
     s.add_argument("--llm-header", action="append", metavar="NAME:VALUE|NAME=VALUE",
                    help="override the header(s) persisted at `start` time "
                         "(task 045, #177; repeatable, `Name=value` also "
@@ -11202,8 +12597,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int)
     s.add_argument("--api-bind", default="127.0.0.1")
     s.add_argument("--network", default=None, metavar="NET",
-                   help="docker network override; defaults to the network "
-                        "recorded at start time")
+                   help="docker network override; defaults to the network in "
+                        "the run's launch record, and to docker's default for "
+                        "a run without an intact one")
     # Issue #297: tri-state -- None (neither flag) replays the run's record.
     _dg = s.add_mutually_exclusive_group()
     _dg.add_argument("--allow-docker", dest="allow_docker", action="store_const",
@@ -11217,6 +12613,10 @@ def build_parser() -> argparse.ArgumentParser:
                      const=False,
                      help="drop recorded docker access for this and every later "
                           "resume (recorded)")
+    s.add_argument("--docker-reap", default=None, choices=DOCKER_REAP_VALUES,
+                   help="change the run's docker_reap setting (recorded); "
+                        "without it the recorded one is kept, and a run without "
+                        "one resumes as caller")
     s.add_argument("--no-detach", dest="detach", action="store_false")
     s.set_defaults(func=cmd_resume, detach=True, allow_docker=None)
 
@@ -11717,6 +13117,9 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    label_prefix()  # an invalid setting ends every command, before it does anything
+    _check_correlation_env()  # so does an invalid correlation id
+    _check_principal_env()  # and an invalid principal
     _start_callbacks_process(args)
     args.func(args)
 

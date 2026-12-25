@@ -1,0 +1,27 @@
+{
+  "001-settled.md": {
+    "consumedAt": "2026-12-24T05:45:01Z",
+    "consumedIteration": 4,
+    "settled": true,
+    "application": "applied",
+    "settledAt": "2026-12-24T05:45:01Z",
+    "notes": "done"
+  },
+  "002-redelivered.md": {
+    "settled": false,
+    "application": "partially-applied",
+    "settledAt": "2026-12-24T05:45:01Z",
+    "notes": "half"
+  },
+  "003-exhausted.md": {
+    "consumedAt": "2026-12-24T05:45:01Z",
+    "consumedIteration": 4,
+    "settled": false,
+    "application": "applied",
+    "settledAt": "2026-12-24T05:45:01Z",
+    "notes": "half",
+    "settledByExhaustion": true,
+    "exhaustionReason": "redelivery cap reached",
+    "exhaustionAt": "2026-12-24T05:45:01Z"
+  }
+}

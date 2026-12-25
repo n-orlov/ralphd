@@ -11,6 +11,7 @@ import asyncio
 import importlib
 import importlib.util
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +19,7 @@ from tests import event_wait
 from tests.event_wait import (
     BASE_BOUND_S,
     SCALE_ENV,
+    HeldCap,
     StatusWatch,
     scaled,
     wait_bound,
@@ -136,6 +138,35 @@ def test_the_last_check_runs_at_the_deadline():
     got = wait_for_event(lambda: "late" if clock.now >= started + 2.0 else None,
                          what="event", bound=2.0, clock=clock, sleep=clock.sleep)
     assert got == "late"
+
+
+def _under_a_held_cap(monkeypatch, check, agent):
+    """What a runner's cap wait of 0.01 s returns for `agent`, with the cap held until `check`."""
+    cap = HeldCap(monkeypatch, SimpleNamespace(asyncio=asyncio), 0.01, check, what="the agent's start")
+
+    async def go():
+        task = asyncio.ensure_future(agent())
+        done, _ = await asyncio.wait({task}, timeout=0.01)
+        task.cancel()
+        return bool(done)
+
+    return cap, asyncio.run(go())
+
+
+def test_a_held_cap_starts_only_once_its_event_has_happened(monkeypatch):
+    answers = [None, None, True]
+    left = list(answers)
+    cap, finished = _under_a_held_cap(monkeypatch, lambda: left.pop(0), asyncio.Event().wait)
+    assert left == [], "the cap fired before the event it counts from"
+    assert not finished and cap.since_armed() >= 0.01
+
+
+def test_a_held_cap_does_not_wait_for_the_event_of_an_agent_that_has_ended(monkeypatch):
+    async def dead_agent():
+        return None
+
+    _, finished = _under_a_held_cap(monkeypatch, lambda: None, dead_agent)
+    assert finished
 
 
 def test_the_default_bound_is_at_most_sixty_seconds_on_a_fast_agent():

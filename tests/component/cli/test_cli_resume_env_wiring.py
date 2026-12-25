@@ -14,6 +14,7 @@ import os
 
 from tests.component.cli.test_cli_docker import ctl, unix_sock
 from tests.component.cli.test_cli_resume_llm_wiring import _stop_container, docker_run_argv, env_vars
+from tests.launch_record_seed import seed_launch_record
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -109,6 +110,7 @@ def test_resume_of_prewiring_run_with_neither_file_is_unaffected(ctl):
     (rdir / "status.json").write_text(json.dumps({"state": "failed"}))
     assert not (cdir / "llm-wiring.json").exists()
     assert not (cdir / "env-wiring.json").exists()
+    seed_launch_record(ctl.registry, "tst-prenone")
 
     res = ctl.run("resume", "tst-prenone")
     assert res.returncode == 0, res.stderr

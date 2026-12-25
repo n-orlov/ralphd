@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import stat
 
@@ -41,6 +42,7 @@ import pytest
 
 from ralphd.engine import runner as runner_mod
 from ralphd.engine.runner import PiRunner
+from tests.event_wait import HeldCap, scaled
 from tests.flowlib import wait_engine_exit
 
 
@@ -99,6 +101,12 @@ def test_runner_returns_a_timed_out_result_instead_of_raising(
     monkeypatch.setattr(runner_mod, "SHUTDOWN_GRACE_S", 0.2)
     pi = _fake_pi(tmp_path, obey_sigint=obey_sigint)
     r = PiRunner(tmp_path, pi_bin=str(pi))
+    transcript = tmp_path / "output.jsonl"
+    # The cap counts from the agent's one event, not from the spawn: a stalled
+    # agent class can take longer than 0.2 s to start even a shell script.
+    HeldCap(monkeypatch, runner_mod, 0.2,
+            lambda: True if transcript.exists() and "message_end" in transcript.read_text()
+            else None, what="the agent's one event in the transcript")
 
     async def go():
         return await r.run("prompt", tmp_path / "output.jsonl", timeout_s=0.2)
@@ -145,10 +153,11 @@ def _metas(run_dir):
 @pytest.fixture
 def timed_out_run(engine_factory):
     """One worker iteration (invocation 2, after planning) hangs past a
-    3-second iteration timeout; everything else is healthy."""
+    3-second iteration timeout (at the agent class's scale: every healthy
+    iteration has to finish inside it too); everything else is healthy."""
     e = engine_factory(
         job={"on_complete": "exit", "iterations": 6, "max_approaches": 1,
-             "iteration_timeout_s": 3},
+             "iteration_timeout_s": math.ceil(scaled(3))},
         stub_env={"STUB_TASKS": "1",
                   "STUB_TIMEOUT_HANG_SKIP": "1",
                   "STUB_TIMEOUT_HANG_COUNT": "1"})

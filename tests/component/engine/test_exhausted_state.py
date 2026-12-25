@@ -28,6 +28,7 @@ from ralphd.engine import transitions as tr
 from tests.component.cli.test_cli_docker import Ctl, ctl  # noqa: F401 (fixture re-export)
 from tests.component.cli.test_cli_resume import _seed_run
 from tests.component.cli.test_cli_rm_force import rm_targets
+from tests.docker_boundary import job_container_id
 from tests.component.cli.test_cli_rm_force import ctl as rm_ctl  # noqa: F401 (fixture re-export)
 
 __all__ = ["ctl", "rm_ctl"]
@@ -105,12 +106,13 @@ def test_plain_stop_accepts_a_exhausted_run_with_no_force(rm_ctl):
     for `running` (the control node below)."""
     rm_ctl.seed("tst-stop-exhausted", state="exhausted")
     rm_ctl.fake.listed = ["sibS"]
+    rm_ctl.container("tst-stop-exhausted", "exited")
     res = rm_ctl.run("stop", "tst-stop-exhausted")
 
     assert res.returncode == 0, res.stderr
     assert "job still running" not in res.stderr
     rec = rm_ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-stop-exhausted"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-stop-exhausted")] in rec
     assert ["rm", "-f", "sibS"] in rec
     # `stop` never deletes the run dir, held or not.
     assert rm_ctl.run_dir("tst-stop-exhausted").exists()
@@ -131,10 +133,11 @@ def test_plain_stop_still_refuses_a_running_run_without_force(rm_ctl):
 def test_stop_force_tears_down_a_exhausted_run_too(rm_ctl):
     rm_ctl.seed("tst-stop-exhausted-force", state="exhausted")
     rm_ctl.fake.listed = ["sib1"]
+    rm_ctl.container("tst-stop-exhausted-force", "exited")
     res = rm_ctl.run("stop", "tst-stop-exhausted-force", "--force")
     assert res.returncode == 0, res.stderr
     rec = rm_ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-stop-exhausted-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-stop-exhausted-force")] in rec
     assert ["rm", "-f", "sib1"] in rec
 
 
@@ -149,7 +152,7 @@ def test_rm_force_deletes_a_exhausted_run_like_a_stopped_one(rm_ctl):
 
     assert res.returncode == 0, res.stderr
     rec = rm_ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-rm-exhausted-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-rm-exhausted-force")] in rec
     assert ["rm", "-f", "sibT"] in rec
     assert not rm_ctl.run_dir("tst-rm-exhausted-force").exists()
     assert not rm_ctl.config_dir("tst-rm-exhausted-force").exists()

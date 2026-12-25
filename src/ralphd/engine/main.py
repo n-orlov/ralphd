@@ -14,7 +14,7 @@ from pathlib import Path
 import uvicorn
 
 from .. import __version__
-from . import privsep
+from . import docker_access, privsep
 from .api import create_app
 from .config import CONFIG_DIR, RUN_DIR, WORKSPACE_DIR, JobConfig
 from .creds import place_creds
@@ -53,6 +53,10 @@ EXIT_SCHEMA_TOO_NEW = 4
 # in this profile" (task 009, PRD requirement D, #60 pillar 4) -- fails at
 # start, before iteration 1, never at dispatch.
 EXIT_UNROUTABLE_HAT_MODEL = 5
+
+# PRD A.3: the docker proxy could not start. The engine ends before the first
+# iteration and never falls back to the raw docker socket.
+EXIT_DOCKER_PROXY = 6
 
 
 def _version() -> str:
@@ -229,7 +233,35 @@ def _end_startup_on_record_write_fault(cfg: JobConfig, run: RunDir,
     privsep.release_unseeded_record_mount(run)
 
 
+def _end_startup_without_docker_proxy(
+        run: RunDir, lock_fh, fault: docker_access.ProxyStartError) -> int:
+    """End a start whose docker proxy could not come up: the reason on stderr
+    and in a `log` event, and no status write, so there is no `createdAt` and
+    no ending that never happened."""
+    reason = f"the docker proxy could not start: {fault}"
+    print(f"ralphd-engine: {reason}", file=sys.stderr)
+    log.error("%s", reason)
+    run.emit("log", level="error", message=reason)
+    # As at any other end: hand the protected mounts back to the host user.
+    privsep.release_protected_tasks_dir(run)
+    privsep.release_run_secrets_dir()
+    lock_fh.close()
+    return EXIT_DOCKER_PROXY
+
+
 async def amain() -> int:
+    started: list[docker_access.DockerProxy] = []
+    try:
+        return await _amain(started)
+    finally:
+        # The proxy serves through the reap, the completion command and
+        # idling, and stops with the engine, also on a way out that never
+        # reached the shutdown funnel.
+        for proxy in started:
+            proxy.stop()
+
+
+async def _amain(started: list) -> int:
     _configure_logging()
     cfg = JobConfig.load()
     run = RunDir(Path(os.environ.get("RALPHD_RUN_DIR", str(RUN_DIR))))
@@ -295,6 +327,13 @@ async def amain() -> int:
 
     workspace = Path(os.environ.get("RALPHD_WORKSPACE_DIR", str(WORKSPACE_DIR)))
     workspace.mkdir(parents=True, exist_ok=True)
+    # PRD A.3: before anything runs as the agent (the credentials' setup
+    # script is the first), shut it out of the raw docker socket.
+    if docker_access.wanted():
+        try:
+            docker_access.shut_raw_socket_dir()
+        except docker_access.ProxyStartError as fault:
+            return _end_startup_without_docker_proxy(run, lock_fh, fault)
     # Task 006 (#83 class): resolve the engine's own ambient home ONCE,
     # explicitly, and thread it through every startup call that used to
     # default it internally (place_creds, refresh_redaction_map) -- the
@@ -344,6 +383,18 @@ async def amain() -> int:
         run.emit("log", level="error", message=str(exc))
         lock_fh.close()
         return EXIT_UNROUTABLE_HAT_MODEL
+
+    # PRD A.3: the docker proxy comes up after every other startup check and
+    # before the write that sets `createdAt`, so an engine refused above has
+    # not touched the socket directory, and a proxy that cannot start leaves no
+    # run that looks started.
+    if docker_access.wanted():
+        try:
+            started.append(docker_access.start(cfg.run_id))
+        except docker_access.ProxyStartError as fault:
+            return _end_startup_without_docker_proxy(run, lock_fh, fault)
+        run.emit("docker_access.labels", **started[0].labels)
+        started[0].supervise(run.emit)
 
     # Task 017 (requirement... reconstruct FSM position from disk on
     # resume): every process start used to write `state="starting"`
@@ -473,6 +524,10 @@ async def amain() -> int:
     await api_task
     for _sock in sockets or ():
         _sock.close()
+    # PRD A.3: the job is over, so is its proxy -- here, while this engine
+    # still holds the run directory, so its last reports are written under it.
+    for proxy in started:
+        proxy.stop()
     # Task 004 (requirement B, #202): the single shutdown funnel, whether
     # this run finished outright or idled until a signal/`/shutdown` woke
     # `stop` above -- release the protected task-record directory back to

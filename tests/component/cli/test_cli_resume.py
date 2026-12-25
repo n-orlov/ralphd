@@ -18,12 +18,14 @@ import os
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 
 from tests.conftest import call_ralphctl_in_process
+from tests.launch_record_seed import seed_launch_record
 
 __all__ = ["ctl", "unix_sock"]
 
 
 def _seed_run(c: Ctl, run_id: str, *, iterations: int = 5, workspace=None,
-              token: str | None = None, legacy_token_layout: bool = False) -> tuple:
+              token: str | None = None, legacy_token_layout: bool = False,
+              launch_record: bool = True) -> tuple:
     rdir = c.registry / "runs" / run_id
     cdir = c.registry / "configs" / run_id
     rdir.mkdir(parents=True)
@@ -52,6 +54,8 @@ def _seed_run(c: Ctl, run_id: str, *, iterations: int = 5, workspace=None,
             ccdir = c.registry / "control" / run_id
             ccdir.mkdir(parents=True, exist_ok=True)
             (ccdir / ".api-token").write_text(token)
+    if launch_record:
+        seed_launch_record(c.registry, run_id)
     return rdir, cdir
 
 
@@ -102,19 +106,19 @@ def test_resume_removes_stopped_container_and_reuses_mounts(ctl, tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     rdir, cdir = _seed_run(ctl, "tst-dead", workspace=ws, token="secret-tok",
-                           legacy_token_layout=True)
+                           legacy_token_layout=True, launch_record=False)
     (rdir / ".control-token").write_text("legacy-ctl-tok")
     assert (rdir / ".api-token").exists()
     assert (rdir / ".control-token").exists()
 
-    res = ctl.run("resume", "tst-dead", env={
+    res = ctl.run("resume", "tst-dead", "--workspace", str(ws), "--image", "ralphd:dev", env={
         "STUB_DOCKER_CONTAINERS": "ralphd-tst-dead",
         "STUB_DOCKER_RUNNING": "",  # exists but stopped
     })
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
     # the stale (stopped) container is removed before the new one starts
-    rm_idx = rec.index(["rm", "-f", "ralphd-tst-dead"])
+    rm_idx = rec.index(["rm", "-f", "f" * 64])
     run_idx = next(i for i, a in enumerate(rec) if a[:2] == ["run", "-d"])
     assert rm_idx < run_idx
 

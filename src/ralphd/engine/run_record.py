@@ -266,6 +266,10 @@ def build_operator_rulings_section(config_root: Path) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 NOTIFICATION_SENT_EVENT = "notification.sent"
+# One per escalation message, written before any send and with or without a
+# notifier (`LoopSupervisor._escalation_message`). Not a send, so the
+# notifications section does not count it.
+NOTIFICATION_ESCALATION_EVENT = "notification.escalation"
 NOTIFICATION_FAILED_EVENT = "notification.failed"
 
 # Task 011 (PRD requirement B.3, #197): emitted at most once, at engine

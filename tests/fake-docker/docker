@@ -1,0 +1,13 @@
+#!/bin/sh
+# The docker client a test below e2e gets when it sets none of its own (tests/docker_default.py):
+# a daemon that holds no container and no image, and starts, builds and changes nothing.
+# With FAKE_DOCKER_LOG set, each call is appended there, one line of arguments.
+if [ -n "${FAKE_DOCKER_LOG:-}" ]; then printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"; fi
+for last; do :; done
+case "${1:-}" in
+  ps | rm) ;;
+  version) echo "0.0.0-fake" ;;
+  inspect) echo "Error response from daemon: No such object: $last" >&2; exit 1 ;;
+  image) echo "Error response from daemon: No such image: $last" >&2; exit 1 ;;
+  *) echo "fake docker: it has no container and starts none: $*" >&2; exit 1 ;;
+esac

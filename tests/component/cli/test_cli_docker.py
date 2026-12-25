@@ -20,6 +20,7 @@ import pytest
 
 from tests.conftest import call_ralphctl_in_process, with_ralphd_importable
 from tests.covers import covers
+from tests.docker_boundary import reap_listing
 
 REPO = Path(__file__).parent.parent.parent.parent
 # v0.43 E.2: the pinned stub behind a wrapper that answers a missing container as a daemon does.
@@ -221,31 +222,33 @@ def test_stop_reaps_labeled_siblings(ctl):
     (run_dir / "status.json").write_text(json.dumps({"state": "succeeded"}))
 
     res = ctl.run("stop", "tst-stop",
-                  env={"STUB_DOCKER_PS_IDS": "sib1,sib2"})
+                  env={"STUB_DOCKER_PS_IDS": "sib1,sib2",
+                       "STUB_DOCKER_CONTAINERS": "ralphd-tst-stop"})
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-stop"] in rec
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-stop"] in rec
+    assert ["rm", "-f", "f" * 64] in rec
+    assert reap_listing("tst-stop") in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
     # task 034: _reap_siblings() keeps its run-id-ONLY filter -- host-side
     # `stop` takes the whole run down, job container included; the
     # role=sibling narrowing is only for cleanup run from inside the job.
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
 
 
 def test_stop_reap_failure_is_non_fatal(ctl):
-    """If `docker ps` finds nothing (or fails), stop still succeeds."""
+    """If `docker ps` finds nothing, stop succeeds and removes the job container alone."""
     run_dir = ctl.registry / "runs" / "tst-quiet"
     run_dir.mkdir(parents=True)
     (run_dir / "status.json").write_text(json.dumps({"state": "failed"}))
-    res = ctl.run("stop", "tst-quiet")  # STUB_DOCKER_PS_IDS unset -> no ids
+    res = ctl.run("stop", "tst-quiet",  # STUB_DOCKER_PS_IDS unset -> no ids
+                  env={"STUB_DOCKER_CONTAINERS": "ralphd-tst-quiet"})
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-quiet"] in rec
+    assert reap_listing("tst-quiet") in rec
     # only the job container itself was rm'd
     rms = [a for a in rec if a[0] == "rm"]
-    assert rms == [["rm", "-f", "ralphd-tst-quiet"]]
+    assert rms == [["rm", "-f", "f" * 64]]
 
 
 def test_doctor_reports_stray_containers(ctl):
