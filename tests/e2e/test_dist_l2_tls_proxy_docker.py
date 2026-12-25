@@ -15,12 +15,17 @@ Each cycle also loses a command's reply. A ``note`` is sent while the route pass
 at its response barrier with the note applied. The route is faulted, then the barrier released, so the
 reply goes into the fault. The admin client gives up by its own timeout, and after the reconnect the same
 id is asked again.
+
+On a slow or loaded agent one end can stand still for seconds. Were that longer than the heartbeat
+deadline before the route is faulted, the link the note was sent on would be given up by no doing of
+the fault's. So the deadline, and the scenario's own with it, follows the wait scale.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import math
 from collections.abc import Iterator
 from datetime import datetime
 
@@ -29,7 +34,7 @@ import pytest
 from ralphd.dist.protocol import engine_records
 from ralphd.testing import l2
 from ralphd.testing.l2.images import ImageSet, build_wheel
-from ralphd.testing.l2.stack import PROXY_CONTROL_PORT, ProxyControl
+from ralphd.testing.l2.stack import PROXY_CONTROL_PORT, SCENARIO_DEADLINE_S, ProxyControl
 from tests.e2e.test_dist_l2_docker import (
     ADMIN,
     CATALOGUE,
@@ -45,6 +50,7 @@ from tests.e2e.test_dist_l2_docker import (
     _docker_up,
     timeline,
 )
+from tests.event_wait import scaled
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
@@ -56,13 +62,17 @@ URL = f"wss://{TLSPROXY}:8443"
 ROOT_CERTIFICATE = "/data/caddy/pki/authorities/local/root.crt"
 CA_FILE = "/state/proxy-root.crt"
 HEARTBEAT = 2
-DEADLINE = 6  # the heartbeat deadline and the handshake timeout, seconds
+# the heartbeat deadline and the handshake timeout, whole seconds: 6 on a fast agent
+DEADLINE = math.ceil(scaled(6))
 DETECTION = DEADLINE + HEARTBEAT  # a fault is found within this of its activation
 EVENTS = 40  # more than the worker's window of unacknowledged frames
 NOTE = "lost-reply"  # the command whose reply each fault swallows
 # seconds the first request's client waits: long enough to apply the note and fault the route, and
-# shorter than the controller's request timeout, so that the client is what ends the request
-CLIENT_TIMEOUT = 15
+# at every scale shorter than the controller's request timeout (30), so that the client is what ends
+# the request
+CLIENT_TIMEOUT = min(math.ceil(scaled(15)), 25)
+# the stack's bound on the whole scenario, whose waits for detection and handshake grow with the scale
+SCENARIO_DEADLINE = scaled(SCENARIO_DEADLINE_S)
 
 ROLES = {CONTROLLER: "dist-controller", WORKER: "dist-worker", CLI: "cli", TLSPROXY: "tlsproxy"}
 CONTROLLER_CONFIG = {
@@ -225,7 +235,7 @@ class Proxied(Dist):
 def proxied(built: tuple[l2.Placement, ImageSet]) -> Iterator[Proxied]:
     """The stack with its worker linked through both proxies."""
     placement, images = built
-    with l2.DistStack.up(placement, images, roles=ROLES) as stack:
+    with l2.DistStack.up(placement, images, roles=ROLES, deadline=SCENARIO_DEADLINE) as stack:
         one = Proxied(stack)
         try:
             one.start_controller()
