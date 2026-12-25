@@ -145,14 +145,18 @@ class Noting(Node):
     async def reply(self, reader: asyncio.StreamReader) -> dict:
         return codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))
 
-    async def retry(self) -> dict:
+    async def retry(self, sent: asyncio.StreamReader | None = None) -> dict:
         """The reply to the client's request under the same id, asked again while the node, welcomed
-        as the relay saw, is not yet eligible at the controller (which binds nothing)."""
+        as the relay saw, is not yet eligible at the controller (which binds nothing), and while the
+        reply is ``pending``, the controller's request timeout having passed with no answer yet.
+        `sent` is a request already made, whose reply is read first."""
 
         async def asked() -> dict:
+            reader = sent
             while True:
-                reply = await self.reply(await self.request("command", **REQUEST))
-                if reply.get("reason") != "node_unreachable":
+                reply = await self.reply(reader or await self.request("command", **REQUEST))
+                reader = None
+                if reply.get("reason") != "node_unreachable" and reply.get("state") != "pending":
                     return reply
 
         return await asyncio.wait_for(asked(), wait_bound())
@@ -223,7 +227,7 @@ async def test_kill_immediately_after_binding_commit() -> None:
         assert one.logged() is None and one.sends() == []
         one.restore()
 
-        assert await one.reply(retry) == ANSWERED
+        assert await one.retry(retry) == ANSWERED
         assert one.sends() == [committed[:7]]
         assert one.logged()["state"] == "done"
         await one.assert_applied_once()
