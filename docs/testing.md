@@ -1192,7 +1192,7 @@ resume and LLM-header modules) goes through it.
 A test waits for a real engine to exit with `wait_engine_exit` in `tests/flowlib.py`, which
 waits exactly the `timeout` it is given on every agent class. A scenario that outruns it (several
 hung attempts, each waiting out a startup window) is not given a longer bound: it runs the job in
-process with scripted hats and a controlled clock
+process with scripted hats and a controlled clock, under the same unscaled bound
 (`tests/component/engine/test_flow_infra_ladder.py`).
 
 A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that cap with

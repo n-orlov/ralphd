@@ -46,6 +46,7 @@ budget exhaustion is exact, not a race against process-spawn jitter.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -53,10 +54,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import ScriptedRunner, supervisor_factory
-from tests.event_wait import scaled
+from tests.event_wait import SCALE_ENV
 from tests.flowlib import assert_step_sequence, events_of, flow_steps, status, wait_engine_exit
 
 # -- recovered: two hangs, then a healthy attempt ---------------------------
@@ -139,6 +141,11 @@ def test_two_infra_faults_are_retried_then_recovered(engine_factory):
 
 STARTUP_WINDOW_S = 1.0
 
+# How long a whole job of this module may take before the node calls it hung: the plain 60 s of
+# the `wait_engine_exit(run, timeout=60)` over a real engine, and like it the same on every agent
+# class. Never `scaled()`: `test_every_ladder_node_keeps_the_exit_bound_on_every_agent_class`.
+JOB_EXIT_BOUND_S = 60
+
 
 def _reply(payload: dict) -> IterationResult:
     result = IterationResult(exit_code=0)
@@ -191,9 +198,7 @@ _ladder_supervisor = supervisor_factory(
 def _run_ladder(root, *, worker: list, **cfg):
     sup = _ladder_supervisor(root, {"planning": [_planning], "worker": worker,
                                     "review": [_review]}, **cfg)
-    # A hang guard no longer than the 60 s engine-exit wait it replaces, on
-    # both CI agent classes (wait scales 1 and 3).
-    final_state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(20)))
+    final_state = asyncio.run(asyncio.wait_for(sup.run_job(), JOB_EXIT_BOUND_S))
     # Every dispatch is under the startup watchdog's window: without it a hung
     # attempt would not end.
     assert {window for _, window in sup.runner.windows} == {STARTUP_WINDOW_S}
@@ -429,3 +434,47 @@ def test_the_startup_watchdog_kills_a_hang_within_its_own_window(engine_factory)
         "flow infra ladder (watchdog): the wall-clock bound must stay an "
         "order of magnitude below the iteration timeout, or passing it says "
         "nothing about which timer fired")
+
+
+# -- the exit bound of every node above --------------------------------------
+
+
+class _BoundRecorded(Exception):
+    """Ends a real-process node at its first engine-exit wait."""
+
+
+@pytest.mark.parametrize("agent_scale", ["1", "3", "4", "0.5"])
+@pytest.mark.parametrize("node", [
+    test_two_infra_faults_are_retried_then_recovered,
+    test_outage_budget_exhaustion_aborts_naming_the_duration,
+    test_five_consecutive_infra_faults_are_ridden_out_free,
+    test_outage_budget_exhaustion_ends_terminal_naming_the_duration,
+    test_the_startup_watchdog_kills_a_hang_within_its_own_window,
+], ids=lambda node: node.__name__)
+def test_every_ladder_node_keeps_the_exit_bound_on_every_agent_class(
+        monkeypatch, tmp_path, node, agent_scale):
+    """Runs the node itself at the wait scale of each agent class (1 and 3 in the gate, 4 in every
+    mutation lane, and one below 1) and records how long it would wait for its job to end: 60 s,
+    whether the job runs in this process or in an engine process of its own."""
+    monkeypatch.setenv(SCALE_ENV, agent_scale)
+    bounds = []
+    real_wait_for = asyncio.wait_for
+
+    def wait_for(awaitable, timeout):
+        # The engine has waits of its own; only the wait for the whole job is this module's.
+        if getattr(awaitable, "cr_code", None) is LoopSupervisor.run_job.__code__:
+            bounds.append(timeout)
+        return real_wait_for(awaitable, timeout)
+
+    class RecordedProcess:
+        def wait(self, *, timeout):
+            bounds.append(timeout)
+            raise _BoundRecorded
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    if "engine_factory" in inspect.signature(node).parameters:
+        with pytest.raises(_BoundRecorded):
+            node(lambda **kw: SimpleNamespace(proc=RecordedProcess(), run_dir=tmp_path))
+    else:
+        node(tmp_path)
+    assert bounds == [60]
