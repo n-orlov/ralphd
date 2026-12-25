@@ -1,0 +1,210 @@
+"""Durable records (PRD P.2): atomic replacement, and a torn record is unreadable.
+
+A record is one JSON object in canonical form. `write_record` replaces it whole: a temporary file in
+the same directory is written and fsync'd, renamed over the old one, and then the directory is
+fsync'd. It returns only after all of that, so the caller's next step never runs ahead of the record.
+A crash leaves the old record or the new one, and possibly a temporary file (`is_temporary`) that no
+reader takes for a record.
+
+A record nests at most `MAX_NESTING` deep. `write_record` refuses a deeper value and `read_record`
+finds one unreadable. The bound is a record's alone: a frame carries any nesting the codec decodes.
+
+`read_record` returns the record, ``None`` when nothing is at the path, or raises
+`UnreadableRecord`. It never fills in a default: what an unreadable record means is its caller's rule
+(P.2: a held run, or a failed scan).
+
+Every file operation goes through a `Filesystem`, the seam that lets a test record the order of the
+steps, stop between two of them or make one fail.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import stat
+import tempfile
+from collections.abc import Mapping
+from typing import Any
+
+from ralphd.dist.lock import RunLock, try_lock
+from ralphd.dist.protocol import codec
+
+MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
+
+_TEMP_SUFFIX = ".tmp"
+_READ_SIZE = 1 << 20  # the most bytes `read_range` asks for at once
+
+
+class UnreadableRecord(Exception):
+    """Something is at a record's path and it cannot be read as that record."""
+
+    def __init__(self, path: str, reason: str, detail: str = "") -> None:
+        super().__init__(f"{path}: {reason}" + (f": {detail}" if detail else ""))
+        self.path = path
+        self.reason = reason
+        self.detail = detail
+
+
+class Filesystem:
+    """The real file operations of a durable write, one method per step.
+
+    With them the steps an ordered sequence of writes is checked against: taking and releasing a
+    run's lock, making a directory and creating a file that must be new.
+    """
+
+    def lock(self, run_dir: str) -> RunLock | None:
+        return try_lock(run_dir)
+
+    def unlock(self, lock: RunLock) -> None:
+        lock.release()
+
+    def make_dir(self, path: str) -> None:
+        """Make the directory, its parents included; one already there is fine."""
+        os.makedirs(path, exist_ok=True)
+
+    def create(self, path: str) -> int:
+        """A new owner-only file at `path`, open for appending; `FileExistsError` otherwise."""
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+
+    def open_append(self, path: str) -> int:
+        """The file already at `path`, open for appending; a symlink is refused."""
+        return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+
+    def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+        """A new owner-only temporary file beside the record `name`: its descriptor and path."""
+        return tempfile.mkstemp(prefix=f".{name}.", suffix=_TEMP_SUFFIX, dir=directory)
+
+    def write(self, fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def fsync(self, fd: int) -> None:
+        os.fsync(fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def rename(self, source: str, target: str) -> None:
+        os.rename(source, target)
+
+    def fsync_dir(self, directory: str) -> None:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def unlink(self, path: str) -> None:
+        os.unlink(path)
+
+    def read(self, path: str) -> bytes:
+        """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
+        fd, _ = self.open_read(path)
+        with os.fdopen(fd, "rb", closefd=True) as handle:
+            return handle.read()
+
+    def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        """The regular file at `path`, open for reading, and its status; `OSError` or
+        `UnreadableRecord` otherwise."""
+        # O_NONBLOCK: a FIFO at the path is refused, not waited on
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
+                raise UnreadableRecord(path, "not_a_file")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, status
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        """The file's bytes from `start` up to `stop`, fewer where it ends before; none at or past
+        `stop` is read."""
+        pieces = []
+        while start < stop and (piece := os.pread(fd, min(stop - start, _READ_SIZE), start)):
+            pieces.append(piece)
+            start += len(piece)
+        return b"".join(pieces)
+
+
+REAL = Filesystem()
+
+
+def is_temporary(name: str) -> bool:
+    """Whether a directory entry is a temporary file a crashed replacement left behind."""
+    return name.startswith(".") and name.endswith(_TEMP_SUFFIX)
+
+
+def replace(path: str | os.PathLike[str], data: bytes, fs: Filesystem = REAL) -> None:
+    """Replace the file at `path` with `data`, durably and atomically."""
+    target = os.fspath(path)
+    directory = os.path.dirname(target) or "."
+    fd, temp = fs.create_temp(directory, os.path.basename(target))
+    try:
+        try:
+            fs.write(fd, data)
+            fs.fsync(fd)
+        finally:
+            fs.close(fd)
+        fs.rename(temp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            fs.unlink(temp)
+        raise
+    fs.fsync_dir(directory)
+
+
+def _check_nesting(record: Any) -> None:
+    # level by level, never recursively
+    level = [record]
+    for _ in range(MAX_NESTING + 1):
+        containers = [item for item in level if isinstance(item, (Mapping, list, tuple))]
+        if not containers:
+            return
+        level = [
+            child
+            for item in containers
+            for child in (item.values() if isinstance(item, Mapping) else item)
+        ]
+    raise codec.CodecError("nested_too_deep", f"a record nests at most {MAX_NESTING} deep")
+
+
+def write_record(path: str | os.PathLike[str], record: Mapping[str, Any], fs: Filesystem = REAL) -> None:
+    """Replace the record at `path`.
+
+    A value the codec refuses, or one nested too deep for a record, raises `CodecError` before any
+    file is touched.
+    """
+    data = codec.canonical_dumps(dict(record))
+    _check_nesting(record)
+    replace(path, data, fs)
+
+
+def read_record(
+    path: str | os.PathLike[str],
+    fields: Mapping[str, codec.Field] | None = None,
+    fs: Filesystem = REAL,
+) -> dict[str, Any] | None:
+    """The record at `path`, or ``None`` when there is none. `UnreadableRecord` otherwise.
+
+    With `fields` the record is also typed, and an unknown, missing or mistyped field makes it
+    unreadable.
+    """
+    name = os.fspath(path)
+    try:
+        data = fs.read(name)
+    except FileNotFoundError as exc:
+        if os.path.islink(name):  # something is there, pointing nowhere
+            raise UnreadableRecord(name, "io_error", str(exc)) from None
+        return None
+    except OSError as exc:
+        raise UnreadableRecord(name, "io_error", str(exc)) from None
+    try:
+        record = codec.decode_canonical(data)
+        if not isinstance(record, dict):
+            raise codec.CodecError("not_object", type(record).__name__)
+        _check_nesting(record)
+        return codec.decode_object(record, fields) if fields is not None else record
+    except codec.CodecError as exc:
+        raise UnreadableRecord(name, exc.reason, exc.detail) from None

@@ -1,0 +1,929 @@
+"""What a worker keeps in its state directory about its work (PRD P.1 worker, P.2 lines 2 and 5-9).
+
+`WorkerRecords` is the only writer. Every write is one `async` method that takes the serializer's
+turn, so none runs while a scan is open; `WorkerRecords.scan` is that scan's own turn. A write is
+durable when its method returns, and one that finds its record already there makes it durable again
+before it says so. No record is deleted.
+
+| Under the state directory | Holds |
+|---|---|
+| ``binding.json`` | the bound catalogue id and the highest generation seen |
+| ``attempt.json`` | the connection attempt number |
+| ``assignments/<h>.json`` | one assignment record; `<h>` is the SHA-256 of the assignment id |
+| ``commands/<h>.key`` | a command id with its run and assignment; `<h>` is the SHA-256 of the id |
+| ``commands/<h>.json`` | its log: ``begin``, ``done`` or ``unfinished``, the binding and the reply |
+| ``evidence/<id>.json`` | one observation, ``acked`` once its ``evidence_ack`` came |
+| ``events/<r>.<epoch>.jsonl`` | the event buffer of one run and epoch; `<r>` is the SHA-256 of the run id |
+| ``watermarks/<r>.<epoch>.json`` | the position the controller committed for that run and epoch |
+| ``sources/<r>.<epoch>.json`` | that run and epoch's event source (device and inode) as first read |
+
+A record that cannot be read is never defaulted. A command's log that cannot be read is an
+``unreadable`` command entry (the controller holds its run ``command_unproven``); any other
+unreadable record, and a directory that cannot be listed, fails the scan (`ScanFailed`). The event
+buffer alone is appended to: a torn last record was never sent, so reads drop it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+from ralphd.dist.protocol import codec, equality, frames, manifest, seam
+from ralphd.dist.protocol.durable import (
+    REAL,
+    Filesystem,
+    UnreadableRecord,
+    is_temporary,
+    read_record,
+    replace,
+    write_record,
+)
+from ralphd.dist.protocol.frames import object_of, one_of
+from ralphd.dist.worker.serializer import ScanTurn, Serializer
+
+T = TypeVar("T")
+
+BINDING_FILE = "binding.json"
+ATTEMPT_FILE = "attempt.json"
+ASSIGNMENTS_DIR = "assignments"
+COMMANDS_DIR = "commands"
+EVIDENCE_DIR = "evidence"
+EVENTS_DIR = "events"
+WATERMARKS_DIR = "watermarks"
+SOURCES_DIR = "sources"
+# the records and logs: while no catalogue is bound, none of them holds anything
+ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR, SOURCES_DIR)
+
+# the states an assignment record may move to; a state never moves back
+MOVES: Mapping[str, tuple[str, ...]] = {
+    "pending": ("live", "finished", "never_started"),
+    "live": ("finished",),
+    "finished": (),
+    "never_started": (),
+}
+
+BINDING_FIELDS: dict[str, codec.Field] = {
+    "catalogue": codec.nullable(codec.STR),
+    "generation": codec.nullable(codec.UINT),
+}
+ATTEMPT_FIELDS: dict[str, codec.Field] = {"attempt": codec.POS}
+# what a record takes from its `assignment` frame, and never changes
+ASSIGNED_FIELDS: dict[str, codec.Field] = {
+    "run": codec.STR,
+    "assignment": codec.STR,
+    "job": codec.STR,
+    "epoch": codec.POS,
+    "node": codec.STR,
+    "installation": codec.STR,
+    "catalogue": codec.STR,
+    "generation": codec.POS,
+    "payload": codec.STR,
+    "sha256": codec.STR,
+}
+ASSIGNMENT_FIELDS: dict[str, codec.Field] = {
+    **ASSIGNED_FIELDS,
+    "state": one_of(manifest.RECORD_STATES),
+    "completion": codec.nullable(object_of(frames.TUPLE_FIELDS)),
+    "reason": codec.nullable(codec.STR),  # of `never_started`: why the launcher never started it
+}
+BOUND_FIELDS: dict[str, codec.Field] = {
+    "run": codec.STR,
+    "epoch": codec.POS,
+    "assignment": codec.STR,
+    "kind": codec.STR,
+    "arguments": frames.ARGUMENTS,
+}
+REPLY_FIELDS: dict[str, codec.Field] = {"answer": codec.STR, "result": codec.STR, "source": codec.STR}
+KEY_FIELDS: dict[str, codec.Field] = {"command": codec.STR, "run": codec.STR, "assignment": codec.STR}
+COMMAND_FIELDS: dict[str, codec.Field] = {
+    "command": codec.STR,
+    "state": one_of(("begin", "done", "unfinished")),
+    "binding": object_of(BOUND_FIELDS),
+    "reply": codec.nullable(object_of(REPLY_FIELDS)),  # its `result` is canonical JSON text
+}
+
+
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_allowed_value", type(value).__name__)
+    return value
+
+
+EVIDENCE_FIELDS: dict[str, codec.Field] = {
+    "id": codec.POS,
+    "kind": codec.STR,
+    "body": codec.STR,  # canonical JSON
+    "acked": codec.Field("bool", _bool),
+}
+WATERMARK_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS, "position": codec.UINT}
+SOURCE_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS, "device": codec.STR, "inode": codec.STR}
+# one buffered event: its source's identity, its line's offsets and hash, and the verified chain up to it
+BUFFER_FIELDS: dict[str, codec.Field] = {
+    "run": codec.STR,
+    "epoch": codec.POS,
+    "seq": codec.POS,
+    "device": codec.STR,
+    "inode": codec.STR,
+    "start": codec.UINT,
+    "end": codec.UINT,
+    "sha256": codec.STR,
+    "chain": codec.STR,
+}
+
+_HASHED = re.compile(r"([0-9a-f]{64})\.json\Z")
+_KEYED = re.compile(r"([0-9a-f]{64})\.(json|key)\Z")
+_NUMBERED = re.compile(r"([1-9][0-9]*)\.json\Z")
+_BUFFER = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.jsonl\Z")
+_WATERMARK = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.json\Z")
+
+
+class RecordConflict(Exception):
+    """A write that would change what is recorded, or move a state back. The record stands as it was."""
+
+
+class ScanFailed(Exception):
+    """The durable state cannot all be read: no manifest entry can be built from it (P.6)."""
+
+
+@dataclass(frozen=True)
+class LoggedCommand:
+    """One command-log entry as a manifest carries it, with the run and assignment it belongs to."""
+
+    run: str
+    assignment: str
+    entry: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Header:
+    """The worker's own part of a `hello`'s header."""
+
+    binding: Mapping[str, Any]
+    watermarks: list[Mapping[str, Any]]
+    evidence: list[Mapping[str, Any]]  # unacked, oldest first
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything a manifest is built from that is the worker's own."""
+
+    binding: Mapping[str, Any]
+    watermarks: list[Mapping[str, Any]]
+    evidence: list[Mapping[str, Any]]  # unacked, oldest first
+    assignments: list[Mapping[str, Any]]
+    commands: list[LoggedCommand]
+    buffered: Mapping[tuple[str, int], list[Mapping[str, Any]]]  # by (run, epoch), in seq order
+
+
+def superseded(record: Mapping[str, Any], records: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether `records` hold a later epoch of `record`'s run, which ends its authority
+    [``epoch_check``]."""
+    later = any(one["run"] == record["run"] and one["epoch"] > record["epoch"] for one in records)
+    return later and seam.enabled("epoch_check")
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _unreadable_entry(command: str) -> dict[str, Any]:
+    return {"command": command, "state": "unreadable", "binding": None, "reply": None}
+
+
+class WorkerRecords:
+    def __init__(
+        self, state_dir: str | os.PathLike[str], *, serializer: Serializer | None = None, fs: Filesystem = REAL
+    ) -> None:
+        """Make durable what a process before this one left, creating nothing."""
+        self.state_dir = os.path.abspath(state_dir)
+        self.serializer = serializer or Serializer()
+        self.fs = fs
+        self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
+        self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
+        self._completed: set[str] = set()  # those whose completion tuple this process made durable
+        self._evidence_synced = False  # whether this process made every logged entry durable
+        self._settle()
+
+    def _settle(self) -> None:
+        # a record renamed or a line appended but not yet synced when its writer died
+        for name in ENTRY_DIRS:
+            directory = self._path(name)
+            if not os.path.isdir(directory):
+                continue
+            if name == EVENTS_DIR:
+                for entry in os.listdir(directory):
+                    path = os.path.join(directory, entry)
+                    if _BUFFER.match(entry) and os.path.isfile(path):
+                        self._sync_file(path)
+            self.fs.fsync_dir(directory)
+        self.fs.fsync_dir(self.state_dir)
+
+    # ---- paths ----------------------------------------------------------------------------------
+
+    def _path(self, *parts: str) -> str:
+        return os.path.join(self.state_dir, *parts)
+
+    def _assignment_path(self, assignment: str) -> str:
+        return self._path(ASSIGNMENTS_DIR, _digest(assignment) + ".json")
+
+    def _command_path(self, command: str, suffix: str = "json") -> str:
+        return self._path(COMMANDS_DIR, f"{_digest(command)}.{suffix}")
+
+    def _evidence_path(self, identity: int) -> str:
+        return self._path(EVIDENCE_DIR, f"{identity}.json")
+
+    def _buffer_path(self, run: str, epoch: int) -> str:
+        return self._path(EVENTS_DIR, f"{_digest(run)}.{epoch}.jsonl")
+
+    def _watermark_path(self, run: str, epoch: int) -> str:
+        return self._path(WATERMARKS_DIR, f"{_digest(run)}.{epoch}.json")
+
+    def _source_path(self, run: str, epoch: int) -> str:
+        return self._path(SOURCES_DIR, f"{_digest(run)}.{epoch}.json")
+
+    def _directory(self, name: str) -> str:
+        """The directory `name`, durably there."""
+        directory = self._path(name)
+        if not os.path.isdir(directory):
+            self.fs.make_dir(directory)
+            self.fs.fsync_dir(self.state_dir)
+        return directory
+
+    def _replace(self, path: str, record: Mapping[str, Any]) -> None:
+        self._directory(os.path.relpath(os.path.dirname(path), self.state_dir))
+        write_record(path, record, self.fs)
+
+    def _confirm(self, path: str) -> None:
+        """A record that is there already may be one whose directory sync failed."""
+        self.fs.fsync_dir(os.path.dirname(path))
+        self.fs.fsync_dir(self.state_dir)
+
+    def _sync_file(self, path: str) -> None:
+        fd = self.fs.open_append(path)
+        try:
+            self.fs.fsync(fd)
+        finally:
+            self.fs.close(fd)
+
+    def _listing(self, name: str, pattern: re.Pattern[str]) -> list[re.Match[str]]:
+        """The record names of one directory. One that is no such name fails the scan."""
+        directory = self._path(name)
+        try:
+            entries = os.listdir(directory)
+        except FileNotFoundError:
+            if os.path.islink(directory):
+                raise ScanFailed(f"{directory} points nowhere") from None
+            return []
+        except OSError as exc:
+            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
+        found = []
+        for entry in sorted(entries):
+            if is_temporary(entry):
+                continue
+            match = pattern.match(entry)
+            if match is None:
+                raise ScanFailed(f"{os.path.join(directory, entry)} is no record")
+            found.append(match)
+        return found
+
+    # ---- the binding and the attempt number -----------------------------------------------------
+
+    def binding(self) -> dict[str, Any]:
+        """`catalogue` (``None`` while unbound) and `generation`, the highest seen."""
+        found = read_record(self._path(BINDING_FILE), BINDING_FIELDS, self.fs)
+        return {"catalogue": None, "generation": None} if found is None else found
+
+    def _see_generation(self, generation: int | None, catalogue: str | None = None) -> None:
+        held = self.binding()
+        if catalogue is not None and held["catalogue"] not in (None, catalogue):
+            raise RecordConflict(f"bound to catalogue {held['catalogue']}, not {catalogue}")
+        seen = held["generation"]
+        if generation is not None and (seen is None or generation > seen):
+            seen = generation
+        record = {"catalogue": held["catalogue"] if catalogue is None else catalogue, "generation": seen}
+        path = self._path(BINDING_FILE)
+        if record != held:
+            write_record(path, record, self.fs)
+        elif os.path.lexists(path):
+            self.fs.fsync_dir(self.state_dir)
+
+    async def bind(self, catalogue: str, generation: int) -> None:
+        """Bind the installation to `catalogue`. It never binds to another."""
+        await self.serializer.write(lambda: self._see_generation(generation, catalogue))
+
+    async def see_generation(self, generation: int) -> None:
+        await self.serializer.write(lambda: self._see_generation(generation))
+
+    def attempt(self) -> int:
+        """The attempt number of the last dial, 0 before the first."""
+        found = read_record(self._path(ATTEMPT_FILE), ATTEMPT_FIELDS, self.fs)
+        return 0 if found is None else found["attempt"]
+
+    def _next_attempt(self) -> int:
+        attempt = self.attempt() + 1
+        write_record(self._path(ATTEMPT_FILE), {"attempt": attempt}, self.fs)
+        return attempt
+
+    async def next_attempt(self) -> int:
+        return await self.serializer.write(self._next_attempt)
+
+    async def dial(self, connect: Callable[[int], Awaitable[T]]) -> T:
+        """Every dial: the attempt number is incremented, durably, before `connect` is called with it."""
+        return await connect(await self.next_attempt())
+
+    # ---- assignment records ---------------------------------------------------------------------
+
+    def assignment(self, assignment: str) -> dict[str, Any] | None:
+        return self._assignment_at(self._assignment_path(assignment))
+
+    def _assignment_at(self, path: str) -> dict[str, Any] | None:
+        record = read_record(path, ASSIGNMENT_FIELDS, self.fs)
+        if record is None:
+            return None
+        if path != self._assignment_path(record["assignment"]):
+            raise UnreadableRecord(path, "misnamed")
+        if (record["completion"] is not None) != (record["state"] in manifest.COMPLETE_STATES):
+            raise UnreadableRecord(path, "completion", f"a {record['state']!r} record and its tuple do not fit")
+        return record
+
+    def assignments(self) -> list[dict[str, Any]]:
+        records = []
+        for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
+            record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string))
+            if record is None:
+                raise ScanFailed(f"{match.string} went while it was read")
+            records.append(record)
+        return records
+
+    def _accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
+        assigned = codec.decode_object({name: frame[name] for name in ASSIGNED_FIELDS}, ASSIGNED_FIELDS)
+        if superseded(assigned, self.assignments()):
+            raise RecordConflict(f"assignment {assigned['assignment']} is of an older epoch of its run")
+        self._see_generation(assigned["generation"])
+        path = self._assignment_path(assigned["assignment"])
+        held = self._assignment_at(path)
+        if held is None:
+            held = {**assigned, "state": "pending", "completion": None, "reason": None}
+            self._replace(path, held)
+            return held
+        if not equality.same_assignment(_compared(held), _compared(assigned)):
+            raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
+        self._confirm(path)
+        return held
+
+    async def accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
+        """The ``pending`` record of an `assignment` or `resend` frame, durable before ``accepted``.
+
+        The same assignment again returns the record as it stands. One of an older epoch than a
+        recorded one of its run is a `RecordConflict` [``epoch_check``].
+        """
+        return await self.serializer.write(lambda: self._accept(frame))
+
+    def _move(self, assignment: str, state: str, **changes: Any) -> dict[str, Any]:
+        path = self._assignment_path(assignment)
+        held = self._assignment_at(path)
+        if held is None:
+            raise RecordConflict(f"no record of assignment {assignment}")
+        if held["state"] == state:
+            if "completion" in changes and not equality.same_tuple(held["completion"], changes["completion"]):
+                raise RecordConflict(f"the tuple of assignment {assignment} never changes")
+            self._confirm(path)
+            return held
+        if state not in MOVES[held["state"]]:
+            raise RecordConflict(f"assignment {assignment} cannot move from {held['state']} to {state}")
+        record = {**held, **changes, "state": state}
+        self._replace(path, record)
+        return record
+
+    def _mark_live(self, assignment: str) -> dict[str, Any]:
+        self._marking.add(assignment)
+        record = self._move(assignment, "live")
+        self._marking.discard(assignment)
+        return record
+
+    async def mark_live(self, assignment: str) -> dict[str, Any]:
+        return await self.serializer.write(lambda: self._mark_live(assignment))
+
+    def live_owed(self, assignment: str) -> bool:
+        """Whether a `mark_live` of it failed and none has succeeded since. Its record may read
+        ``live`` already and not be durable."""
+        return assignment in self._marking
+
+    def completion_owed(self, assignment: str) -> bool:
+        """Whether this process has yet to make its completion tuple durable. Its record may hold the
+        tuple already: from a write whose directory sync failed, here or in a process before this one."""
+        return assignment not in self._completed
+
+    def _settle_moves(self, records: Iterable[Mapping[str, Any]]) -> None:
+        """Make durable, for a `hello` to carry, every record that reads ``live`` after a failed
+        `mark_live` and every completion tuple this process has not made durable yet."""
+        live, complete = set(), set()
+        for record in records:
+            assignment = record["assignment"]
+            if record["state"] == "live" and self.live_owed(assignment):
+                live.add(assignment)
+            elif record["state"] in manifest.COMPLETE_STATES and self.completion_owed(assignment):
+                complete.add(assignment)
+        if live or complete:
+            directory = self._path(ASSIGNMENTS_DIR)
+            try:
+                self.fs.fsync_dir(directory)
+                self.fs.fsync_dir(self.state_dir)
+            except OSError as exc:
+                raise ScanFailed(f"{directory} cannot be made durable: {exc}") from None
+            self._marking -= live
+            self._completed |= complete
+
+    def _complete(
+        self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
+    ) -> dict[str, Any]:
+        completion = codec.decode_object(dict(completion), frames.TUPLE_FIELDS)
+        held = self._assignment_at(self._assignment_path(assignment))
+        if held is None or (completion["assignment"], completion["epoch"]) != (assignment, held["epoch"]):
+            raise RecordConflict(f"the tuple is not of a recorded assignment {assignment}")
+        forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
+        if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:
+            raise RecordConflict(f"no tuple of a {state} record: {completion['evidence']!r}")
+        record = self._move(assignment, state, completion=completion, reason=reason)
+        self._completed.add(assignment)
+        return record
+
+    async def finish(self, assignment: str, completion: Mapping[str, Any]) -> dict[str, Any]:
+        """``finished``, holding the complete tuple of an exit, durably before it is reported."""
+        return await self.serializer.write(lambda: self._complete(assignment, "finished", completion, None))
+
+    async def never_start(
+        self, assignment: str, completion: Mapping[str, Any], reason: str | None = None
+    ) -> dict[str, Any]:
+        """``never_started``, holding its tuple (``cancelled`` or ``refused``) and the reason."""
+        return await self.serializer.write(
+            lambda: self._complete(assignment, "never_started", completion, reason)
+        )
+
+    # ---- the command log ------------------------------------------------------------------------
+
+    def _log_at(self, command: str) -> dict[str, Any] | None:
+        """The log of `command`, ``None`` when it has none; `UnreadableRecord` when torn or wrong."""
+        path = self._command_path(command)
+        record = read_record(path, COMMAND_FIELDS, self.fs)
+        if record is None:
+            return None
+        if record["command"] != command or (record["reply"] is not None) != (record["state"] == "done"):
+            raise UnreadableRecord(path, "command", "the log does not fit its command")
+        key = read_record(self._command_path(command, "key"), KEY_FIELDS, self.fs)
+        if key is not None and any(record["binding"][name] != key[name] for name in ("run", "assignment")):
+            raise UnreadableRecord(path, "command", "the log does not fit its key")
+        reply = record["reply"]
+        if reply is not None:
+            try:
+                result = codec.decode_canonical(reply["result"].encode("utf-8"))
+            except codec.CodecError as exc:
+                raise UnreadableRecord(path, exc.reason, exc.detail) from None
+            record["reply"] = {**reply, "result": result}
+        return record
+
+    def command(self, command: str) -> dict[str, Any] | None:
+        """The command entry of `command` as a manifest carries it, ``None`` when it has no log."""
+        try:
+            return self._log_at(command)
+        except UnreadableRecord:
+            return _unreadable_entry(command)
+
+    def commands(self) -> list[LoggedCommand]:
+        """Every logged command. A key without a log never began."""
+        names: dict[str, set[str]] = {}
+        for match in self._listing(COMMANDS_DIR, _KEYED):
+            names.setdefault(match[1], set()).add(match[2])
+        found = []
+        for name, suffixes in names.items():
+            if "json" in suffixes:
+                found.append(self._logged(name))
+        return found
+
+    def _logged(self, name: str) -> LoggedCommand:
+        """The entry filed as `name`: its key says whose it is even when its log cannot be read."""
+        key_path = self._path(COMMANDS_DIR, name + ".key")
+        log_path = self._path(COMMANDS_DIR, name + ".json")
+        try:
+            key = read_record(key_path, KEY_FIELDS, self.fs)
+            if key is None:  # the log's own binding names it
+                key = read_record(log_path, COMMAND_FIELDS, self.fs)
+                if key is None:
+                    raise ScanFailed(f"{log_path} went while it was read")
+                key = {**key["binding"], "command": key["command"]}
+        except UnreadableRecord as exc:
+            raise ScanFailed(f"a command cannot be named: {exc}") from None
+        if _digest(key["command"]) != name:
+            raise ScanFailed(f"{key_path} is misnamed")
+        entry = self.command(key["command"])
+        assert entry is not None
+        return LoggedCommand(key["run"], key["assignment"], entry)
+
+    def _log(
+        self,
+        command: str,
+        binding: Mapping[str, Any],
+        state: str,
+        reply: Mapping[str, Any] | None,
+        generation: int | None,
+    ) -> dict[str, Any]:
+        binding = codec.decode_object(dict(binding), BOUND_FIELDS)
+        if reply is not None:
+            reply = {**reply, "result": codec.canonical_dumps(reply["result"]).decode("utf-8")}
+            reply = codec.decode_object(reply, REPLY_FIELDS)
+        self._see_generation(generation)
+        path = self._command_path(command)
+        held = self._log_at(command)
+        if held is not None:
+            if not equality.same_binding(held["binding"], binding):
+                raise RecordConflict(f"command {command} is logged with another binding")
+            if held["state"] == state or (state == "begin" and held["state"] != "begin"):
+                if state == "done" and equality.answer_record(held["reply"]) != equality.answer_record(
+                    {**reply, "result": codec.decode(reply["result"])}
+                ):
+                    raise RecordConflict(f"command {command} is answered already")
+                self._confirm(path)
+                return held
+            if held["state"] != "begin":
+                raise RecordConflict(f"command {command} is {held['state']}, which is final")
+        else:
+            key = {"command": command, "run": binding["run"], "assignment": binding["assignment"]}
+            self._replace(self._command_path(command, "key"), key)
+        self._replace(path, {"command": command, "state": state, "binding": binding, "reply": reply})
+        logged = self._log_at(command)
+        assert logged is not None
+        return logged
+
+    async def begin_command(
+        self, command: str, binding: Mapping[str, Any], generation: int | None = None
+    ) -> dict[str, Any]:
+        """``begin``, durable before the command is forwarded. A logged command stays as it is."""
+        return await self.serializer.write(lambda: self._log(command, binding, "begin", None, generation))
+
+    async def answer_command(
+        self,
+        command: str,
+        binding: Mapping[str, Any],
+        reply: Mapping[str, Any],
+        generation: int | None = None,
+    ) -> dict[str, Any]:
+        """``done`` with its `answer`, `result` and evidence `source`, after ``begin`` or without one
+        (a negative answer). Durable before the answer is sent."""
+        return await self.serializer.write(lambda: self._log(command, binding, "done", reply, generation))
+
+    def _unfinish(self, command: str) -> dict[str, Any]:
+        held = self._log_at(command)
+        if held is None:
+            raise RecordConflict(f"command {command} never began")
+        return self._log(command, held["binding"], "unfinished", None, None)
+
+    async def mark_unfinished(self, command: str) -> dict[str, Any]:
+        """A ``begin`` whose process is gone: ``unfinished`` for good."""
+        return await self.serializer.write(lambda: self._unfinish(command))
+
+    def _command_logs(self) -> Iterator[dict[str, Any]]:
+        """Each command log that can be read and is filed under its command. `ScanFailed` when the
+        log cannot be listed. An unreadable log stays as it is: the manifest says `unreadable`."""
+        directory = self._path(COMMANDS_DIR)
+        try:
+            entries = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            if os.path.islink(directory):
+                raise ScanFailed(f"{directory} points nowhere") from None
+            return
+        except OSError as exc:
+            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
+        for entry in entries:
+            match = _HASHED.match(entry)
+            if match is None:
+                continue
+            record = None
+            with contextlib.suppress(UnreadableRecord):
+                record = read_record(self._path(COMMANDS_DIR, entry), COMMAND_FIELDS, self.fs)
+            if record is not None and _digest(record["command"]) == match[1]:
+                yield record
+
+    def _unfinish_begun(self) -> set[str]:
+        marked = set()
+        for record in self._command_logs():
+            if record["state"] != "begin":
+                continue
+            with contextlib.suppress(UnreadableRecord):
+                if seam.enabled("unfinished_is_final"):
+                    self._unfinish(record["command"])
+                    marked.add(record["command"])
+        return marked
+
+    async def unfinish_begun(self) -> set[str]:
+        """At a worker's start, before its first hello: every ``begin`` without a ``done`` is
+        ``unfinished`` [``unfinished_is_final``], and the ids marked so are returned. `ScanFailed`
+        when the log cannot be listed."""
+        return await self.serializer.write(self._unfinish_begun)
+
+    def unfinished_commands(self) -> list[tuple[str, Mapping[str, Any]]]:
+        """The id and binding of every ``unfinished`` command whose log can be read."""
+        found = []
+        for record in self._command_logs():
+            entry = self.command(record["command"])
+            if entry is not None and entry["state"] == "unfinished":
+                found.append((record["command"], entry["binding"]))
+        return found
+
+    # ---- the evidence log -----------------------------------------------------------------------
+
+    def _evidence_ids(self) -> list[int]:
+        return sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
+
+    def _evidence_at(self, identity: int) -> dict[str, Any]:
+        path = self._evidence_path(identity)
+        record = read_record(path, EVIDENCE_FIELDS, self.fs)
+        if record is None or record["id"] != identity:
+            raise UnreadableRecord(path, "misnamed")
+        return record
+
+    def evidence(self) -> list[dict[str, Any]]:
+        """Every unacked entry, oldest first, as a manifest carries it."""
+        found = []
+        for identity in self._evidence_ids():
+            record = self._evidence_at(identity)
+            if not record["acked"]:
+                try:
+                    body = codec.decode_canonical(record["body"].encode("utf-8"))
+                except codec.CodecError as exc:
+                    raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
+                found.append({"id": identity, "kind": record["kind"], "body": body})
+        return found
+
+    def _log_evidence(self, kind: str, body: Any) -> int:
+        # an id is never used again, whether or not its record can be read
+        identity = max(self._evidence_ids(), default=0) + 1
+        record = {
+            "id": identity,
+            "kind": kind,
+            "body": codec.canonical_dumps(body).decode("utf-8"),
+            "acked": False,
+        }
+        synced, self._evidence_synced = self._evidence_synced, False
+        self._replace(self._evidence_path(identity), record)
+        self._evidence_synced = synced
+        return identity
+
+    def evidence_acknowledged(self, kind: str, body: Any) -> bool:
+        """Whether an entry of this kind and body was logged and has had its ``evidence_ack``."""
+        text = codec.canonical_dumps(body).decode("utf-8")
+        records = (self._evidence_at(identity) for identity in self._evidence_ids())
+        return any(one["acked"] and (one["kind"], one["body"]) == (kind, text) for one in records)
+
+    async def log_evidence(self, kind: str, body: Any) -> int:
+        """Append an observation, durably before it is sent, and return its id."""
+        return await self.serializer.write(lambda: self._log_evidence(kind, body))
+
+    def evidence_owed(self) -> bool:
+        """Whether an entry may be logged and not durable: from a write whose directory sync failed,
+        here or in a process before this one. `settle_evidence` comes before any entry is sent."""
+        return not self._evidence_synced
+
+    def _settle_evidence(self) -> None:
+        if not self._evidence_synced:
+            if os.path.isdir(self._path(EVIDENCE_DIR)):
+                self.fs.fsync_dir(self._path(EVIDENCE_DIR))
+                self.fs.fsync_dir(self.state_dir)
+            self._evidence_synced = True
+
+    async def settle_evidence(self) -> None:
+        """Make every logged entry durable."""
+        await self.serializer.write(self._settle_evidence)
+
+    def _ack_evidence(self, identity: int, generation: int | None) -> None:
+        self._see_generation(generation)
+        if identity not in self._evidence_ids():
+            raise RecordConflict(f"no evidence {identity} is logged")
+        record = self._evidence_at(identity)
+        if record["acked"]:
+            self._confirm(self._evidence_path(identity))
+        else:
+            self._replace(self._evidence_path(identity), {**record, "acked": True})
+
+    async def ack_evidence(self, identity: int, generation: int | None = None) -> None:
+        await self.serializer.write(lambda: self._ack_evidence(identity, generation))
+
+    # ---- the event buffer and the watermarks ----------------------------------------------------
+
+    def watermark(self, run: str, epoch: int) -> int:
+        record = read_record(self._watermark_path(run, epoch), WATERMARK_FIELDS, self.fs)
+        return 0 if record is None else record["position"]
+
+    def watermarks(self) -> list[dict[str, Any]]:
+        found = []
+        for match in self._listing(WATERMARKS_DIR, _WATERMARK):
+            path = self._path(WATERMARKS_DIR, match.string)
+            record = read_record(path, WATERMARK_FIELDS, self.fs)
+            if record is None or path != self._watermark_path(record["run"], record["epoch"]):
+                raise UnreadableRecord(path, "misnamed")
+            found.append(record)
+        return found
+
+    def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
+        """A buffer's records, its bytes up to the last of them and all its bytes."""
+        try:
+            data = self.fs.read(path)
+        except FileNotFoundError:
+            if os.path.islink(path):
+                raise UnreadableRecord(path, "io_error", "points nowhere") from None
+            return [], b"", b""
+        except OSError as exc:
+            raise UnreadableRecord(path, "io_error", str(exc)) from None
+        *lines, rest = data.split(b"\n")
+        records: list[dict[str, Any]] = []
+        clean = 0
+        for index, line in enumerate(lines):
+            try:
+                record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
+            except codec.CodecError as exc:
+                if index == len(lines) - 1 and not rest:
+                    break  # a torn last record
+                raise UnreadableRecord(path, exc.reason, exc.detail) from None
+            if path != self._buffer_path(record["run"], record["epoch"]) or (
+                records and record["seq"] != records[-1]["seq"] + 1
+            ):
+                raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+            records.append(record)
+            clean += len(line) + 1
+        return records, data[:clean], data
+
+    def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
+        """The buffered events of one run and epoch in seq order, a torn last one dropped.
+
+        Reading of the source resumes at the last record's `end`.
+        """
+        return self._read_buffer(self._buffer_path(run, epoch))[0]
+
+    def _buffer_event(self, event: Mapping[str, Any]) -> None:
+        record = codec.decode_object(dict(event), BUFFER_FIELDS)
+        path = self._buffer_path(record["run"], record["epoch"])
+        last = self._tails.pop(path, None)  # back only once this write is whole
+        if last is None:
+            records, clean, data = self._read_buffer(path)
+            last = records[-1] if records else None
+            if data != clean:
+                replace(path, clean, self.fs)
+        if record == last:
+            self._sync_file(path)
+            self.fs.fsync_dir(os.path.dirname(path))
+            self._tails[path] = record
+            return
+        if last is not None and record["seq"] != last["seq"] + 1:
+            raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
+        self._directory(EVENTS_DIR)
+        fd = self.fs.open_append(path) if os.path.lexists(path) else self.fs.create(path)
+        try:
+            self.fs.write(fd, codec.canonical_dumps(record) + b"\n")
+            self.fs.fsync(fd)
+        finally:
+            self.fs.close(fd)
+        if last is None:
+            self.fs.fsync_dir(os.path.dirname(path))
+        self._tails[path] = record
+
+    async def buffer_event(self, event: Mapping[str, Any]) -> None:
+        """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent."""
+        await self.serializer.write(lambda: self._buffer_event(event))
+
+    def _move_watermark(self, run: str, epoch: int, position: int, generation: int | None) -> None:
+        self._see_generation(generation)
+        path = self._watermark_path(run, epoch)
+        record = codec.decode_object({"run": run, "epoch": epoch, "position": position}, WATERMARK_FIELDS)
+        held = self.watermark(run, epoch)
+        if position > held or not os.path.lexists(path):
+            self._replace(path, record)
+        else:
+            self._confirm(path)
+        self._trim(run, epoch, max(position, held))
+
+    def _trim(self, run: str, epoch: int, watermark: int) -> None:
+        path = self._buffer_path(run, epoch)
+        records, _, data = self._read_buffer(path)
+        if not records:
+            return
+        # the event at the watermark stays: only those below it go, and never the last
+        kept = [record for record in records if record["seq"] >= watermark] or records[-1:]
+        lines = b"".join(codec.canonical_dumps(record) + b"\n" for record in kept)
+        if lines != data:
+            self._tails.pop(path, None)
+            replace(path, lines, self.fs)
+
+    async def move_watermark(self, run: str, epoch: int, position: int, generation: int | None = None) -> None:
+        """Take a position the controller committed (an event ack or `welcome`): the watermark never
+        moves down. Buffered events strictly below it are trimmed, never the last record."""
+        await self.serializer.write(lambda: self._move_watermark(run, epoch, position, generation))
+
+    # ---- the event sources ------------------------------------------------------------------------
+
+    def _source_at(self, path: str) -> dict[str, Any] | None:
+        record = read_record(path, SOURCE_FIELDS, self.fs)
+        if record is not None and path != self._source_path(record["run"], record["epoch"]):
+            raise UnreadableRecord(path, "misnamed")
+        return record
+
+    def source(self, run: str, epoch: int) -> tuple[str, str] | None:
+        """The device and inode of the event source as first read, ``None`` before that."""
+        record = self._source_at(self._source_path(run, epoch))
+        return None if record is None else (record["device"], record["inode"])
+
+    def _record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
+        path = self._source_path(run, epoch)
+        record = codec.decode_object(
+            {"run": run, "epoch": epoch, "device": device, "inode": inode}, SOURCE_FIELDS
+        )
+        held = self._source_at(path)
+        if held is None:
+            self._replace(path, record)
+        elif held != record:
+            raise RecordConflict(f"the source of run {run} at epoch {epoch} was another file")
+        else:
+            self._confirm(path)
+
+    async def record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
+        """Keep which file the event source was at its first read. It never changes."""
+        await self.serializer.write(lambda: self._record_source(run, epoch, device, inode))
+
+    # ---- the scan -------------------------------------------------------------------------------
+
+    def _header(self) -> Header:
+        """A watermark or evidence list that cannot all be read, or evidence that cannot be made
+        durable, is left empty: the snapshot that meets it fails its scan, and a failed scan's header
+        applies nothing."""
+        watermarks: list[Mapping[str, Any]] = []
+        evidence: list[Mapping[str, Any]] = []
+        with contextlib.suppress(ScanFailed, UnreadableRecord):
+            watermarks = self.watermarks()
+        with contextlib.suppress(ScanFailed, UnreadableRecord, OSError):
+            self._settle_evidence()
+            evidence = self.evidence()
+        return Header(self.binding(), watermarks, evidence)
+
+    def _snapshot(self) -> Snapshot:
+        try:
+            buffered = {}
+            for match in self._listing(EVENTS_DIR, _BUFFER):
+                records = self._read_buffer(self._path(EVENTS_DIR, match.string))[0]
+                if records:
+                    buffered[records[0]["run"], records[0]["epoch"]] = records
+            for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read
+                self._source_at(self._path(SOURCES_DIR, match.string))
+            assignments = self.assignments()
+            self._settle_moves(assignments)
+            try:
+                self._settle_evidence()
+            except OSError as exc:
+                raise ScanFailed(f"the evidence log cannot be made durable: {exc}") from None
+            return Snapshot(
+                binding=self.binding(),
+                watermarks=self.watermarks(),
+                evidence=self.evidence(),
+                assignments=assignments,
+                commands=self.commands(),
+                buffered=buffered,
+            )
+        except UnreadableRecord as exc:
+            raise ScanFailed(str(exc)) from None
+
+    @contextlib.asynccontextmanager
+    async def scan(self) -> AsyncIterator[Scan]:
+        """Hold the serializer for one scan and its hello: no other write runs until this closes."""
+        async with self.serializer.scan() as turn:
+            yield Scan(self, turn)
+
+
+def _compared(assigned: Mapping[str, Any]) -> dict[str, Any]:
+    """An assignment's tuple and the digest of the payload it holds now (P.1)."""
+    digest = manifest.record_digest(assigned["payload"].encode("utf-8"), assigned["sha256"])
+    return {**assigned, "sha256": digest}
+
+
+class Scan:
+    """What an open scan may do: read the durable state and append what it observes."""
+
+    def __init__(self, records: WorkerRecords, turn: ScanTurn) -> None:
+        self._records = records
+        self._turn = turn
+
+    def snapshot(self) -> Snapshot:
+        """`ScanFailed` when any of it cannot be read, a command's log excepted."""
+        return self._records._snapshot()
+
+    def header(self) -> Header:
+        """What a `hello`'s header takes from the state directory, a failed scan's too."""
+        return self._records._header()
+
+    def log_evidence(self, kind: str, body: Any) -> int:
+        return self._turn.write(lambda: self._records._log_evidence(kind, body))
+
+    def next_evidence_id(self) -> int:
+        """The id the next `log_evidence` gives."""
+        return max(self._records._evidence_ids(), default=0) + 1

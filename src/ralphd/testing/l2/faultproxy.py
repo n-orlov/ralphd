@@ -9,9 +9,15 @@ set on a scenario's route reaches only the traffic that scenario sends through i
              delivered when the mode returns to ``pass``
   blackhole  keep connections open, swallow every byte in both directions, never send FIN or RST
 
-The control port takes one line per command and answers one line (loopback only)::
+A route added with ``hold-ends`` also holds an EOF or connection error from either side while the
+mode is ``stall`` or ``blackhole``: it is neither forwarded nor acted on until the mode changes to
+one of the other two.
 
-    route NAME HOST:PORT      add a route, answer ``ok <listen port>``
+Route ports listen on loopback unless ``serve --route-listen ADDRESS`` names another address. The
+control port takes one line per command and answers one line (loopback only)::
+
+    route NAME HOST:PORT [hold-ends]
+                              add a route, answer ``ok <listen port>``
     mode NAME MODE            set a route's mode, answer ``ok <mode>``
     routes                    answer the routes as JSON ({name: {port, mode, target}})
 
@@ -28,6 +34,7 @@ import sys
 from dataclasses import dataclass, field
 
 MODES = ("pass", "drop", "stall", "blackhole")
+HELD_MODES = ("stall", "blackhole")
 LOOPBACK = "127.0.0.1"
 
 
@@ -37,6 +44,7 @@ class Route:
     target_host: str
     target_port: int
     mode: str = "pass"
+    hold_ends: bool = False
     port: int = 0
     conns: set = field(default_factory=set)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -55,19 +63,26 @@ class Route:
         self.changed.set()
         self.changed = asyncio.Event()
 
+    async def _hold_end(self) -> None:
+        """Returns once an EOF or error just met may be acted on: at once without ``hold_ends``."""
+        while self.hold_ends and self.mode in HELD_MODES:
+            await self.changed.wait()
+
     async def _pipe(self, reader, writer) -> None:
         try:
-            while data := await reader.read(65536):
-                while self.mode == "stall":
-                    await self.changed.wait()
-                if self.mode == "drop":
-                    break
-                if self.mode == "blackhole":
-                    continue
-                writer.write(data)
-                await writer.drain()
-        except (ConnectionError, OSError):
-            pass
+            try:
+                while data := await reader.read(65536):
+                    while self.mode == "stall":
+                        await self.changed.wait()
+                    if self.mode == "drop":
+                        break
+                    if self.mode == "blackhole":
+                        continue
+                    writer.write(data)
+                    await writer.drain()
+            except (ConnectionError, OSError):
+                pass
+            await self._hold_end()
         finally:
             if self.mode != "blackhole":
                 writer.close()
@@ -80,10 +95,19 @@ class Route:
         uwriter = None
         try:
             if self.mode == "blackhole":
-                while await creader.read(65536):
+                try:
+                    while await creader.read(65536):
+                        pass
+                except (ConnectionError, OSError):
                     pass
+                await self._hold_end()
                 return
-            ureader, uwriter = await asyncio.open_connection(self.target_host, self.target_port)
+            try:
+                ureader, uwriter = await asyncio.open_connection(self.target_host,
+                                                                 self.target_port)
+            except (ConnectionError, OSError):
+                await self._hold_end()
+                raise
             self.conns.add(uwriter)
             await asyncio.gather(self._pipe(creader, uwriter), self._pipe(ureader, cwriter))
         except (ConnectionError, OSError):
@@ -102,10 +126,11 @@ class Router:
         self.host = host
         self.routes: dict[str, Route] = {}
 
-    async def add(self, name: str, target_host: str, target_port: int) -> Route:
+    async def add(self, name: str, target_host: str, target_port: int,
+                  hold_ends: bool = False) -> Route:
         if name in self.routes:
             raise ValueError(f"route {name!r} exists")
-        route = Route(name, target_host, target_port)
+        route = Route(name, target_host, target_port, hold_ends=hold_ends)
         route.server = await asyncio.start_server(route.handle, self.host, 0)
         route.port = route.server.sockets[0].getsockname()[1]
         self.routes[name] = route
@@ -125,9 +150,10 @@ class Router:
     async def command(self, line: str) -> str:
         words = line.split()
         try:
-            if words[:1] == ["route"] and len(words) == 3:
+            if words[:1] == ["route"] and len(words) >= 3 and words[3:] in ([], ["hold-ends"]):
                 host, _, port = words[2].rpartition(":")
-                return f"ok {(await self.add(words[1], host, int(port))).port}"
+                route = await self.add(words[1], host, int(port), hold_ends=bool(words[3:]))
+                return f"ok {route.port}"
             if words[:1] == ["mode"] and len(words) == 3:
                 return f"ok {self.set_mode(words[1], words[2]).mode}"
             if words[:1] == ["routes"] and len(words) == 1:
@@ -148,15 +174,15 @@ class Router:
 
     async def close(self) -> None:
         for route in self.routes.values():
-            for w in list(route.conns):
-                w.close()
+            route.set_mode("drop")          # also wakes whatever a stall or a held end has waiting
             if route.server:
                 route.server.close()
         self.routes.clear()
 
 
-async def serve(control_port: int, ready_file: str | None = None) -> None:
-    router = Router()
+async def serve(control_port: int, ready_file: str | None = None,
+                route_listen: str = LOOPBACK) -> None:
+    router = Router(route_listen)
     ctl = await asyncio.start_server(router.control, LOOPBACK, control_port)
     if ready_file:
         with open(ready_file, "w") as fh:
@@ -182,12 +208,14 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("serve")
     s.add_argument("--control-port", type=int, required=True)
     s.add_argument("--ready-file")
+    s.add_argument("--route-listen", default=LOOPBACK, metavar="ADDRESS",
+                   help="the address route ports listen on; the control port stays on loopback")
     c = sub.add_parser("ctl")
     c.add_argument("port", type=int)
     c.add_argument("words", nargs="+")
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        asyncio.run(serve(a.control_port, a.ready_file))
+        asyncio.run(serve(a.control_port, a.ready_file, a.route_listen))
         return 0
     out = ctl(a.port, *a.words)
     print(out)

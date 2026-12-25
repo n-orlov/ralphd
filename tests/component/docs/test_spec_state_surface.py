@@ -300,7 +300,10 @@ def _shipped_modules() -> set[str]:
             continue
         if path.suffix not in (".py", ".js", ".css", ".html", ".md"):
             continue
-        names.add(str(path.relative_to(SRC)))
+        rel = str(path.relative_to(SRC))
+        if rel.startswith(("dist/", "testing/distfake/")):
+            continue  # v1.0's isolated packages are mapped in docs/distributed.md, not SPEC.md
+        names.add(rel)
     return names
 
 

@@ -7,6 +7,7 @@ from .records import Records
 from .scenario import Run, RouteFault, Scenario
 from .stack import (
     CleanupError,
+    DistStack,
     Stack,
     StackTimeout,
     attempt_id,
@@ -16,6 +17,6 @@ from .stack import (
     reap_stale,
 )
 
-__all__ = ["LABEL", "CleanupError", "Docker", "DockerError", "ImageSet", "Placement", "Records",
-           "RouteFault", "Run", "Scenario", "Stack", "StackTimeout", "attempt_id",
+__all__ = ["LABEL", "CleanupError", "DistStack", "Docker", "DockerError", "ImageSet", "Placement",
+           "Records", "RouteFault", "Run", "Scenario", "Stack", "StackTimeout", "attempt_id",
            "concurrency_from_env", "cpusets_from_env", "reap", "reap_stale"]

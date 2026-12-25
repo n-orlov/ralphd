@@ -814,6 +814,7 @@ It calls `python -m ralphd.testing.l2 images`, which plans these images through 
 - the L2 stack roles (`controller`, `worker`, `cli`, `git`) and the six install-variant workers
   (`worker-pipx`, `-pipuser`, `-uvtool`, `-venv`, `-jobimage`, `-selfdev`), each built from the
   tree's wheel;
+- `tlsproxy`, the TLS-ending proxy of the distributed TLS scenario (no wheel);
 - the two lane images, `lane-browser` (`ci/browser/Dockerfile`) and `lane-docker-tier`
   (`ci/docker-tier/Dockerfile`: Python 3.12 plus the Docker CLI), the directory being the build context;
 - the job base, `job-base`: `container/Dockerfile`'s head, its `runtime` stage (system packages, node, the
@@ -857,8 +858,10 @@ by editing the digest. `container/Dockerfile` names its `FROM` by tag, so `JOB_B
 `job-base` its digest (the `jobimage` variant's): the images job's halves and its merge run on different
 nodes, and a tag each daemon resolved for itself would hash to different `job-base` tags. A build with a
 registry refuses an unpinned `FROM`; change the Dockerfile's `FROM` and that pin together. A top is built on the node that needs it, from the pulled base, in seconds (it is never
-pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, the two lane images
-and `job-base` (the heavy part of `container/Dockerfile`).
+pushed). The heavy images, which only the images job publishes: every `base-*` role, `git`, `tlsproxy`, the two lane
+images and `job-base` (the heavy part of `container/Dockerfile`). `tlsproxy` is Caddy's official image with one
+config (`images/tlsproxy.Caddyfile`): it serves `wss://tlsproxy:8443` with a certificate of its own local CA,
+made in the container, and passes upgrades to the upstream `TLSPROXY_UPSTREAM` names.
 
 `ci/images.Jenkinsfile` is the site's images job (`RALPHD_CI_IMAGES_JOB`, in a folder of its own so only it reads the push credential): Check (which heavy images the registry lacks
 for `PLATFORMS`), then a Build stage with two PARALLEL stages, amd64 and arm64, each on any node matching its

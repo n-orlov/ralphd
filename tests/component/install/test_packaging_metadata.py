@@ -299,6 +299,8 @@ DEPENDENCY_EVIDENCE = {
     "claude-agent-sdk": _Import("claude_agent_sdk", ("src", "tests")),
     # E.5: the stateful and property tests (tests/component/judges/test_petition_lifecycle_machine.py).
     "hypothesis": _Import("hypothesis", ("tests",)),
+    # v1.0: the distributed-run transport (the `dist` extra); `dev` pins the same library for the tests.
+    "websockets": _Import("websockets", ("src",)),
 }
 
 
@@ -343,10 +345,19 @@ def test_a_runtime_extra_must_be_imported_by_src():
 
 def test_the_dropped_cli_extra_stays_dropped():
     extras = set(_requirements()) - {"dependencies"}
-    assert extras == {"dev"}, (
+    assert extras == {"dev", "dist"}, (
         f"unexpected extras {sorted(extras)}: #22 dropped `cli` (nothing under "
         "src/ralphd/cli/ imports httpx or rich)"
     )
+
+
+def test_the_dist_package_imports_websockets():
+    """The `dist` extra is real: the distributed-run adapter under `src/ralphd/dist/` imports it."""
+    importers = [
+        path for path in (REPO_ROOT / "src" / "ralphd" / "dist").rglob("*.py")
+        if re.search(r"^\s*(?:import websockets\b|from websockets[. ])", path.read_text(), re.MULTILINE)
+    ]
+    assert importers, "nothing under src/ralphd/dist/ imports websockets"
 
 
 def test_dev_sdk_pin_equals_image_pin():

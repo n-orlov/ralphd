@@ -10,19 +10,28 @@ A session that is SIGKILLed runs no teardown, so ``Stack.up`` starts every sessi
 ``reap_stale``, which removes what an earlier attempt left: an attempt whose creating process is
 gone (same machine), or one older than ``MAX_AGE_S`` (created elsewhere). A live sibling
 session's objects are left alone.
+
+``DistStack``, at the end of this module, is the stack of one distributed scenario.
 """
 from __future__ import annotations
 
 import contextlib
+import errno
+import functools
 import json
 import os
+import posixpath
+import re
+import signal
 import socket
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from types import FrameType
+from urllib.parse import urlencode
 
 from .docker import (
     CREATED_LABEL,
@@ -33,6 +42,7 @@ from .docker import (
     DockerError,
     DockerFactory,
     DockerTimeout,
+    Result,
     label_args,
     lines,
 )
@@ -142,11 +152,12 @@ class Found:
     created: float
 
 
-def list_labelled(d: Docker, attempt: str | None = None) -> list[Found]:
+def list_labelled(d: Docker, attempt: str | None = None, kinds: Sequence[str] = KINDS
+                  ) -> list[Found]:
     """Everything on the endpoint carrying ``ralphd.ci`` (this attempt's only, when named)."""
     flt = f"label={LABEL}={attempt}" if attempt else f"label={LABEL}"
     out = []
-    for kind in KINDS:
+    for kind in kinds:
         fmt = _FMT_VOLUME if kind == "volumes" else _FMT
         for row in lines(d.out(*_LS[kind], "--filter", flt, "--format", fmt)):
             oid, att, owner, created = (row.split("\t") + ["", "", "", ""])[:4]
@@ -217,12 +228,13 @@ class ProxyControl:
         self._lock = threading.Lock()
         self._up = False
 
-    def start(self) -> ProxyControl:
+    def start(self, route_listen: str | None = None) -> ProxyControl:
         with self._lock:
             if not self._up:
                 s = self.stack
+                listen = [] if route_listen is None else ["--route-listen", route_listen]
                 s.dr("cli").run("exec", "-d", s.name("cli"), "python", "/app/faultproxy.py",
-                                "serve", "--control-port", str(PROXY_CONTROL_PORT))
+                                "serve", "--control-port", str(PROXY_CONTROL_PORT), *listen)
                 deadline = time.monotonic() + 30
                 while True:
                     r = self.ctl("routes", check=False)
@@ -238,10 +250,11 @@ class ProxyControl:
         return self.stack.exec("cli", "python", "/app/faultproxy.py", "ctl",
                                str(PROXY_CONTROL_PORT), *words, check=check, timeout=30)
 
-    def route(self, name: str) -> dict:
-        """A route named ``name`` to the controller, through which that scenario's client goes."""
-        target = self.stack._url("cli", "controller", "http").partition("://")[2]
-        out = self.ctl("route", name, target).stdout.strip()
+    def route(self, name: str, target: str | None = None, hold_ends: bool = False) -> dict:
+        """A route named ``name`` to the controller, or to ``target`` (host:port), through which that
+        scenario's client goes."""
+        target = target or self.stack._url("cli", "controller", "http").partition("://")[2]
+        out = self.ctl("route", name, target, *(["hold-ends"] if hold_ends else [])).stdout.strip()
         return {"name": name, "port": int(out.split()[1]), "mode": "pass"}
 
     def mode(self, name: str, mode: str) -> None:
@@ -575,4 +588,486 @@ class Stack:
             left[f"endpoint:{ep}"] = {k: [f.id for f in found if f.kind == k] for k in KINDS}
         rec = {"teardown_s": round(time.monotonic() - t0, 3), "left": left}
         self.records.emit("stack.down", attempt=self.attempt, **rec)
+        return rec
+
+
+# ---- one stack per distributed scenario -------------------------------------------------------
+# container name -> image role: the controller and two workers, each a container of its own
+DIST_ROLES = {"controller": "dist-controller", "worker-a": "dist-worker", "worker-b": "dist-worker"}
+# image role -> where its state volume is mounted (the controller's holds the catalogue)
+STATE_DIRS = {"dist-controller": "/state", "dist-worker": "/state"}
+DIST_MEM = {"dist-controller": "1g", "dist-worker": "1g", "cli": "512m"}
+DEFAULT_MEM = "512m"
+SCENARIO_DEADLINE_S = 100.0      # inside the suite's per-test timeout
+TEARDOWN_RESERVE_S = 30.0
+INTERRUPT_AGAIN_S = 0.5          # until a body that caught the interrupt has ended
+SWEEP_AGAIN_S = 1.0              # between two tries of teardown to remove or list what it could not
+LATE_CREATE_S = 5.0              # how long an object whose create was never answered may still appear
+# What a role's image does once before the scenario's time starts: the first start of an image on a
+# node reads its layers from disk, which a slow node has taken half a scenario's body over.
+WARM_IMAGE = """
+if command -v python >/dev/null; then
+  python -c '
+import importlib
+for name in ("ralphd.dist.controller.start", "ralphd.dist.worker.start",
+             "ralphd.dist.launcher.launcher", "ralphd.testing.distfake.engine"):
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        pass
+'
+else
+  caddy version
+fi
+"""
+
+
+def _mount_value(*fields: str, dst: str) -> str:
+    """``--mount``'s value for a mount at ``dst``, a cleaned path, which the daemon cleans back to
+    ``dst`` from what it is sent. The command line reads the value as one line of CSV: it drops the
+    CR of a CRLF, so each CR before an LF is written twice, and it refuses a value that ends in
+    whitespace, so the destination ends in ``/.``, which the daemon's cleaning takes off again."""
+    fields = (*fields, f"dst={dst.removesuffix('/')}/.")
+    line = ",".join('"' + x.replace('"', '""') + '"' if set(x) & set(',"\r\n') else x
+                    for x in fields)
+    return line.replace("\r\n", "\r\r\n")
+
+
+def _create_request(name: str, config: Mapping) -> str:
+    """What ``docker system dial-stdio`` is to write to the daemon to create the container ``name``.
+
+    ``dial-stdio`` ends the connection's sending half with its input, and the daemon gives up a create
+    whose connection has ended. It looks for that by reading on while it answers, so a second request
+    follows, of more than the 4 KiB it may have read already; the answer to it closes the
+    connection."""
+    body = json.dumps(config)                            # ASCII: as many bytes as characters
+    return (f"POST /containers/create?{urlencode({'name': name})} HTTP/1.1\r\nHost: docker\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+            f"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nX-Fill: {'x' * 8192}"
+            "\r\n\r\n")
+
+
+def _created_id(d: Docker, answer: str) -> str:
+    """The container's id in the answer of ``d``'s daemon to ``_create_request``."""
+    status, _, rest = answer.partition("\n")
+    try:
+        said = json.JSONDecoder().raw_decode(rest, rest.index("{"))[0]
+    except ValueError:                                   # no body, or one cut short
+        said = {}
+    if status.split()[1:2] != ["201"] or not said.get("Id"):
+        raise DockerError(d._redact(f"create on endpoint:{d.key} was not answered with a container: "
+                                    f"{status[:80]!r} {str(said.get('message', ''))[-2000:]}"))
+    return said["Id"]
+
+
+class _Bounded(Docker):
+    """``inner`` with every command's timeout cut by ``cap``, and its record written by ``emit``."""
+
+    def __init__(self, inner: Docker, cap: Callable[[float], float],
+                 emit: Callable[..., None] | None):
+        super().__init__(inner.endpoint, key=inner.key, runner=inner._runner,
+                         redact=inner._redact, emit=emit)
+        self._cap = cap
+
+    def run(self, *args: str, input: str | None = None, check: bool = True,
+            timeout: float = 900) -> Result:
+        return super().run(*args, input=input, check=check, timeout=self._cap(timeout))
+
+
+@dataclass
+class DistStack(Stack):
+    """A sibling of ``Stack.up``, one per distributed scenario and never shared between tests.
+
+    ``roles`` maps each container's name (its network alias) to the image role it runs, all on the
+    endpoint the placement gives the controller. ``DistStack.up`` reaps what dead sessions left,
+    ensures each image role (with a registry, pull only: a miss fails and nothing is built into it or
+    pushed) and starts each once (``WARM_IMAGE``) before the scenario's time starts, and makes the
+    stack's network and volumes. The
+    scenario then starts its containers in the order it needs (``run``), runs one-off helpers on their
+    volumes (``helper``) and restarts, stops or cuts them off by their recorded ids.
+
+    Every container, network and volume carries ``Stack.labels``' full set and is recorded. No mount
+    is a volume the daemon makes by itself, for a path an image declares as one: on each such path a
+    container of the scenario mounts a volume made here, and a warm-up container, which keeps
+    nothing, a tmpfs that ends with it. ``deadline`` bounds the whole
+    scenario, the images' pull, build and first start not included, and its last ``reserve`` seconds
+    are kept for teardown: each docker command in the body is cut to what is left before the
+    reserve, and when the reserve begins an interval timer raises ``StackTimeout`` in the body,
+    whatever it is doing (a wait or a loop without docker included). Teardown runs however far
+    ``up`` got: when it ends before the scenario's time has started, whatever ended it, teardown has
+    the reserve from that moment. Teardown as a whole ends by the deadline, however slow the daemon
+    is: each of its commands may use at most half of the time teardown has left, so a hung one
+    leaves the later ones theirs. Teardown removes by recorded id, then by label, and goes on until
+    a listing of each kind has come back empty: a removal or a listing that fails is tried again
+    while there is time, the last try beginning within ``reserve`` seconds. After a create that was
+    never answered an empty listing counts only if it began ``LATE_CREATE_S`` or more into
+    teardown: the daemon may still be making the object, and a reply that arrives later than that
+    shows no more than the daemon held when it was asked. What teardown cannot remove (or cannot
+    prove gone) in that time raises ``CleanupError``, chained onto the failure that was already under way. A record that
+    cannot be written keeps no removal from running: teardown goes on, and the error is raised after
+    it unless there is a failure to report already.
+
+    The timer is ``SIGALRM``'s, so ``up`` runs on the main thread, as a ``with`` statement of the
+    test itself, and refuses when something else already uses that timer.
+    """
+
+    roles: dict[str, str] = field(default_factory=lambda: dict(DIST_ROLES))
+    deadline: float = SCENARIO_DEADLINE_S
+    reserve: float = TEARDOWN_RESERVE_S
+    clock: Callable[[], float] = time.monotonic
+    pause: Callable[[float], None] = time.sleep                        # between teardown's tries
+    ids: dict[str, str] = field(default_factory=dict)                  # container name -> id
+    mounts: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # name -> (volume, dir)
+    network_id: str = ""
+
+    def __post_init__(self):
+        super().__post_init__()
+        if not 0 < self.reserve < self.deadline:
+            raise ValueError(f"the teardown reserve ({self.reserve:g}s) must be above 0 and below "
+                             f"the scenario deadline ({self.deadline:g}s)")
+        self.endpoint = self.placement.endpoint_name("controller")
+        self._ends: float | None = None                # None until the scenario's time starts
+        self._teardown_ends: float | None = None       # set once teardown begins
+        self._unwritten: list[Exception] = []          # what kept teardown's records from being made
+        self._unanswered = 0                           # creates of which no id came back
+        self._helpers = 0
+        self._handler_before: object = None            # SIGALRM's, while the timer is ours
+        self._armed = False
+
+    # ---- the deadline -------------------------------------------------------------------
+    def remaining(self) -> float:
+        """Seconds the scenario's body still has: what bounds its own waits."""
+        if self._ends is None:
+            return self.deadline - self.reserve
+        return max(0.0, self._ends - self.reserve - self.clock())
+
+    def _begin_teardown(self) -> None:
+        """From here on no interrupt is raised, and teardown ends by the scenario's deadline. A
+        scenario whose time never started has none, so teardown gets the whole reserve from now."""
+        if self._teardown_ends is None:
+            self._teardown_ends = (self.clock() + self.reserve if self._ends is None
+                                   else self._ends)
+
+    def _cap(self, timeout: float) -> float:
+        if self._teardown_ends is not None:
+            left = self._teardown_ends - self.clock()
+            if left <= 0:
+                raise DockerTimeout("not run: the time for teardown has passed")
+            return min(timeout, left / 2)
+        left = self.remaining()
+        if left <= 0:
+            raise self._body_is_over()
+        return min(timeout, left)
+
+    def _body_is_over(self) -> StackTimeout:
+        return StackTimeout(f"the scenario deadline ({self.deadline:g}s, {self.reserve:g}s of it "
+                            f"reserved for teardown) has passed")
+
+    def _arm(self) -> None:
+        """Have the body interrupted when the reserve begins, and again until it has ended."""
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("a distributed scenario's stack runs on the main thread: its deadline "
+                               "interrupts the body by a signal")
+        if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+            raise RuntimeError("SIGALRM's timer is already in use: the scenario deadline needs it")
+        self._handler_before = signal.signal(signal.SIGALRM, self._interrupt)
+        self._armed = True
+        signal.setitimer(signal.ITIMER_REAL, max(self.remaining(), 0.001), INTERRUPT_AGAIN_S)
+
+    def _disarm(self) -> None:
+        if self._armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self._handler_before)
+            self._armed = False
+
+    def _interrupt(self, _signum: int, frame: FrameType) -> None:
+        # An exception raised in contextlib's own frames, or in ``up``'s, could leave the ``with``
+        # statement without its teardown. Control is there only in passing: the next tick raises.
+        passing = (frame.f_globals.get("__name__") == contextlib.__name__
+                   or frame.f_code is DistStack.up.__wrapped__.__code__)
+        if self._teardown_ends is None and not passing:
+            raise self._body_is_over()
+
+    # ---- docker -------------------------------------------------------------------------
+    def d(self, endpoint: str) -> Docker:
+        inner = super().d(endpoint)
+        return _Bounded(inner, self._cap, inner._emit and functools.partial(
+            self._note, inner._emit))
+
+    def _note(self, emit: Callable, event: str, **fields) -> None:
+        """Write a record; once teardown has begun, one that cannot be written stops nothing."""
+        try:
+            emit(event, **fields)
+        except Exception as exc:
+            if self._teardown_ends is None:
+                raise
+            self._unwritten.append(exc)
+
+    def dr(self, role: str) -> Docker:
+        return self.d(self.endpoint)
+
+    def log_tail(self, role: str, n: int = 40) -> str:
+        try:
+            return super().log_tail(role, n)
+        except StackTimeout as exc:
+            return f"{role} logs: unavailable ({exc})"
+
+    # ---- bring-up -----------------------------------------------------------------------
+    def _make(self, d: Docker, kind: str, *args: str, input: str | None = None,
+              read: Callable[[str], str] = str) -> str:
+        """Create one object and record its id, which ``read`` finds in the command's output. Until
+        it is recorded it counts as unanswered: the daemon may have made it, or be making it still,
+        and only its label can find it. A command this host refuses to execute for its size asked
+        nothing of the daemon."""
+        self._cap(0)                     # past the body's time nothing is asked of the daemon
+        with self._lock:
+            self._unanswered += 1
+        try:
+            out = d.out(*args, input=input)
+        except OSError as exc:
+            if exc.errno == errno.E2BIG:             # refused by exec: no process ran
+                with self._lock:
+                    self._unanswered -= 1
+            raise
+        oid = read(out)
+        self._record(self.endpoint, kind, oid)
+        with self._lock:
+            self._unanswered -= 1
+        return oid
+
+    def ensure_images(self, d: Docker) -> None:
+        """Each role's image on the endpoint; with a registry by pull only."""
+        for role in sorted(set(self.roles.values())):
+            self.images.plan_role(role)
+            self.images.ensure_role(d, role, no_build=bool(self.placement.registry))
+
+    def _declared_volumes(self, d: Docker, role: str) -> list[str]:
+        """The paths ``role``'s image declares as volumes, each once and as the daemon reads it: an
+        image may spell one path twice, and the daemon refuses two mounts on it. On a path where a
+        container mounts nothing of its own the daemon mounts a new volume, with no label of ours and
+        no record."""
+        declared = json.loads(d.out("image", "inspect", "--format", "{{json .Config.Volumes}}",
+                                    self.images.ref(role))) or {}
+        return sorted({posixpath.normpath(re.sub("^/+", "/", path)) for path in declared})
+
+    def warm_images(self, d: Docker) -> None:
+        """Start each role's image once and let it end (``WARM_IMAGE``), with a tmpfs on every path
+        it declares as a volume. The container is made and recorded before it is started, so
+        teardown removes it with the rest; one whose ``create`` reply never came is found there by
+        its label. A create that no process can be given is sent to the daemon as a request: the
+        daemon accepts a NUL in a path, and more paths than this host's exec takes. That limit
+        moves with the stack limit and the environment, so the command is tried, not measured."""
+        for role in sorted(set(self.roles.values())):
+            targets, image = self._declared_volumes(d, role), self.images.ref(role)
+            name, labels = self.name(f"warm-{role}"), self.labels(**{ROLE_LABEL: "warm"})
+            create = ["create", "--name", name, "--network", "none",
+                      *[x for target in targets
+                        for x in ("--mount", _mount_value("type=tmpfs", dst=target))],
+                      *label_args("--label", labels), "--entrypoint", "sh", image, "-c", WARM_IMAGE]
+            cid = None
+            if "\0" not in "".join(create):
+                try:
+                    cid = self._make(d, "container", *create)
+                except OSError as exc:
+                    if exc.errno != errno.E2BIG:
+                        raise
+            if cid is None:
+                cid = self._make(d, "container", "system", "dial-stdio",
+                                 read=functools.partial(_created_id, d),
+                                 input=_create_request(name, {
+                                     "Image": image, "Entrypoint": ["sh"], "Cmd": ["-c", WARM_IMAGE],
+                                     "Labels": labels, "HostConfig": {
+                                         "NetworkMode": "none",
+                                         "Mounts": [{"Type": "tmpfs", "Target": target}
+                                                    for target in targets]}}))
+            d.run("start", "-a", cid)
+
+    def prepare(self) -> None:
+        """The images and their first start, then the scenario's time: what an endpoint that does
+        not hold them yet needs to pull or build them, and what a node needs to start one it has
+        not read for a while, is no part of the scenario. ``start`` then finds each one there.
+
+        The scenario's time starts with the last statement: whatever fails before it, teardown
+        finds no deadline that preparing could have used up (``_begin_teardown``)."""
+        t0 = self.clock()
+        d = super().d(self.endpoint)                     # not cut to the scenario's deadline
+        self.ensure_images(d)
+        self.warm_images(d)
+        self.timings["prepare_s"] = round(self.clock() - t0, 3)
+        print(f"l2 {self.attempt}: images ready after {self.timings['prepare_s']:g}s")
+        self._ends = self.clock() + self.deadline
+
+    def start(self) -> dict:
+        """The images, the network and the volumes. No container: ``run`` starts those."""
+        t0 = self.clock()
+        if self._ends is None:                           # brought up without ``prepare``
+            self._ends = t0 + self.deadline
+        d = self.d(self.endpoint)
+        self.ensure_images(d)
+        declared: dict[str, list[str]] = {}
+        for role in sorted(set(self.roles.values())):
+            declared[role] = self._declared_volumes(d, role)
+        self.timings["images_s"] = round(self.clock() - t0, 3)
+        self.network_id = self._make(d, "network", "network", "create", *label_args(
+            "--label", self.labels()), self.net(self.endpoint))
+        for name, role in self.roles.items():
+            state = [STATE_DIRS[role]] if role in STATE_DIRS else []
+            dirs = state + [x for x in declared[role] if x not in state]
+            self.mounts[name] = []
+            for i, target in enumerate(dirs):
+                volume = f"l2-{self.attempt}-{name}" + (f"-{i}" if i else "")
+                self._make(d, "volume", "volume", "create", *label_args("--label", self.labels(
+                    **{ROLE_LABEL: name})), volume)
+                self.mounts[name].append((volume, target))
+        self.timings["ready_s"] = round(self.clock() - t0, 3)
+        self.records.emit("stack.up", attempt=self.attempt, timings=self.timings)
+        return self.timings
+
+    def _container_args(self, name: str, container: str, part: str) -> list[str]:
+        """The flags of ``docker run``/``create`` for a container on ``name``'s image and volumes."""
+        cpus = self.cpusets.get(self.endpoint)
+        return ["--name", container, "--network", self.net(self.endpoint),
+                "--memory", DIST_MEM.get(self.roles[name], DEFAULT_MEM), "--init",
+                *label_args("--label", self.labels(**{ROLE_LABEL: part})),
+                *(["--cpuset-cpus", cpus] if cpus else []),
+                *[x for volume, target in self.mounts[name]
+                  for x in ("--mount", _mount_value("type=volume", f"src={volume}",
+                                                    dst=target))]]
+
+    def run(self, name: str, *command: str, env: Mapping[str, str] | None = None) -> str:
+        """Start the container ``name`` (a key of ``roles``), reachable by that name."""
+        cid = self._make(
+            self.d(self.endpoint), "container", "run", "-d",
+            *self._container_args(name, self.name(name), name),
+            "--network-alias", name,
+            *[x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")],
+            self.images.ref(self.roles[name]), *command)
+        self.ids[name] = cid
+        return cid
+
+    def helper(self, name: str, *command: str, input: str | None = None) -> Result:
+        """Run ``command`` to its end in a throwaway container with ``name``'s image and volumes
+        (``name``'s own container may be stopped, or not started yet)."""
+        d = self.d(self.endpoint)
+        with self._lock:
+            self._helpers += 1
+            part = f"helper-{self._helpers}"
+        stdin = ["-i"] if input is not None else []
+        cid = self._make(d, "container", "create", *stdin,          # teardown removes it
+                         *self._container_args(name, self.name(part), "helper"),
+                         self.images.ref(self.roles[name]), *command)
+        return d.run("start", "-a", *stdin, cid, input=input)
+
+    # ---- restarts and faults, each by recorded id ---------------------------------------
+    def restart(self, name: str) -> None:
+        self.d(self.endpoint).run("restart", self.ids[name])
+
+    def stop(self, name: str) -> None:
+        self.d(self.endpoint).run("stop", self.ids[name])
+
+    def resume(self, name: str) -> None:
+        """``docker start`` of a stopped container."""
+        self.d(self.endpoint).run("start", self.ids[name])
+
+    def disconnect(self, name: str) -> None:
+        self.d(self.endpoint).run("network", "disconnect", self.network_id, self.ids[name])
+
+    def connect(self, name: str) -> None:
+        self.d(self.endpoint).run("network", "connect", "--alias", name, self.network_id,
+                                  self.ids[name])
+
+    # ---- the whole life -----------------------------------------------------------------
+    @classmethod
+    @contextlib.contextmanager
+    def up(cls, placement: Placement, images: ImageSet, attempt: str | None = None, *,
+           roles: Mapping[str, str] | None = None, deadline: float = SCENARIO_DEADLINE_S,
+           reserve: float = TEARDOWN_RESERVE_S, cpusets: dict[str, str] | None = None,
+           docker: DockerFactory | None = None, records: Records | None = None,
+           clock: Callable[[], float] = time.monotonic,
+           pause: Callable[[float], None] = time.sleep) -> Iterator[DistStack]:
+        """``Stack.up`` for one scenario: images, reap, bring up, hand over, tear down by the
+        deadline, which starts once the images are there."""
+        stack = cls(placement, images, attempt or attempt_id(),
+                    roles=dict(DIST_ROLES if roles is None else roles), deadline=deadline,
+                    reserve=reserve, clock=clock, pause=pause, docker=docker,
+                    records=records or images.records,
+                    cpusets=cpusets if cpusets is not None else cpusets_from_env())
+        failure: BaseException | None = None
+        try:
+            stack.prepare()
+            stack.reaped = reap_stale(placement, docker=lambda _url, key: stack.d(key),
+                                      records=stack.records)
+            stack._arm()
+            stack.start()
+            yield stack
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            stack._begin_teardown()
+            stack._disarm()
+            down = stack.down()
+            if down["unverified"] or any(ids for kinds in down["left"].values()
+                                         for ids in kinds.values()):
+                raise CleanupError(
+                    f"attempt {stack.attempt} left objects behind: {down['left']}; could not "
+                    f"verify: {down['unverified']}; errors: {down['errors']}") from failure
+            if stack._unwritten and failure is None:
+                raise stack._unwritten[0]
+
+    def down(self) -> dict:
+        """Remove by recorded id, then by label, one command per kind (docker goes on past an id it
+        cannot remove), until every kind's listing is empty. A command that fails or times out keeps
+        no other one from running and is tried again (see the class). ``left`` is what was last
+        known of each kind not proven gone, ``unverified`` the endpoints whose last answer about a
+        kind was none, or came from a listing begun before an unanswered create could no longer
+        appear."""
+        t0 = self.clock()
+        self._begin_teardown()
+        until = min(self._teardown_ends, t0 + self.reserve)       # no try begins after that
+        errors: list[str] = []
+
+        def attempted(call: Callable, *args):
+            try:
+                return call(*args)
+            except Exception as exc:    # docker's answer, or docker could not be run at all
+                errors.append(str(exc) or repr(exc))
+                return None
+
+        # containers first: what they use cannot go before them
+        everything = [(kind, ep) for kind in KINDS for ep in self.placement.endpoints]
+        known = {(kind, ep): [oid for at, made, oid in self.objects
+                              if (at, f"{made}s") == (ep, kind)]
+                 for kind, ep in everything}
+        for (kind, ep), ids in known.items():
+            attempted(remove_ids, self.d(ep), kind, ids)
+        unproven, unlisted = everything, set(everything)
+        settled = t0 + LATE_CREATE_S if self._unanswered else t0
+        early: set = set()              # its last listing began before ``settled``
+        for sweep in range(int(self.reserve / SWEEP_AGAIN_S) + 2):    # time ends it, not the count
+            if sweep > 1:               # the second only looks whether the first one's removals held
+                if until - self.clock() <= SWEEP_AGAIN_S:
+                    break
+                self.pause(SWEEP_AGAIN_S)
+            for kind, ep in unproven:
+                began = self.clock()
+                found = attempted(list_labelled, self.d(ep), self.attempt, [kind])
+                if found is None:       # not listed: what is known to have been there is tried again
+                    unlisted.add((kind, ep))
+                else:
+                    unlisted.discard((kind, ep))
+                    known[kind, ep] = [f.id for f in found]
+                    (early.add if began < settled else early.discard)((kind, ep))
+                attempted(remove_ids, self.d(ep), kind, known[kind, ep])
+            unproven = [at for at in everything if at in unlisted or at in early or known[at]]
+            if not unproven:
+                break
+        self.objects.clear()
+        left = {f"endpoint:{ep}": {kind: known[kind, ep] for kind in KINDS}
+                for ep in self.placement.endpoints}
+        unverified = [f"endpoint:{ep}" for ep in self.placement.endpoints
+                      if any((kind, ep) in unlisted | early for kind in KINDS)]
+        rec = {"teardown_s": round(self.clock() - t0, 3), "left": left, "unverified": unverified,
+               "errors": list(dict.fromkeys(errors))}
+        self._note(self.records.emit, "stack.down", attempt=self.attempt, **rec)
         return rec

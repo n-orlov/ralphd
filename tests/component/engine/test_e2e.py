@@ -2,7 +2,9 @@
 
 Each test launches the real `ralphd-engine` process (the same entrypoint the
 container runs) with a stub `pi` on PATH, then observes it strictly from the
-outside: the HTTP API and the run-dir files. No engine internals are imported.
+outside: the HTTP API and the run-dir files. No engine internals are imported
+(the two verify-error retry tests start theirs through a launcher of their own,
+which sets one engine limit first).
 
 The launcher itself is `tests/conftest.py::LiveRun` and its `engine_factory`
 fixture (task 021, requirement G.1): this module used to carry its own
@@ -14,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -796,13 +799,42 @@ def test_criteria_edited_via_the_agent_readable_view_never_reaches_the_record(en
         assert t.get("criteriaEditedAfterValidationFailure") is not True, (doc_path, t)
 
 
-def test_vigilant_verify_transient_error_retries(engine_factory):
+# The engine calls a failed attempt "instant" from its measured wall time (under
+# INSTANT_FAILURE_MAX_DURATION_S, 5 s). The stub's verify error reports billed
+# tokens and reads as an infra fault: under that time the verify phase's own
+# bounded retry counts it, at or over it the infra wrapper refunds it and runs
+# one verify more, which a slow agent's start of the stub was enough for.
+UNTIMED_ENGINE = """#!{python}
+import sys
+
+from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.main import main
+
+LoopSupervisor.INSTANT_FAILURE_MAX_DURATION_S = float("inf")
+sys.exit(main())
+"""
+
+
+@pytest.fixture
+def untimed_engine_factory(engine_factory, tmp_path, monkeypatch):
+    """`engine_factory`, starting the same engine but one on which no attempt's
+    real duration can reach the instant-failure limit."""
+    launcher = tmp_path / "untimed" / "ralphd-engine"
+    launcher.parent.mkdir()
+    launcher.write_text(UNTIMED_ENGINE.format(python=sys.executable))
+    launcher.chmod(0o755)
+    # the name the factory's own `LiveRun` spawns: pytest's copy of conftest
+    monkeypatch.setitem(engine_factory.__globals__, "RALPHD_ENGINE", launcher)
+    return engine_factory
+
+
+def test_vigilant_verify_transient_error_retries(untimed_engine_factory):
     """Regression (task 050): a verify iteration that errors out mid-stream
     (agent/provider failure, e.g. a Bedrock 502) before ever emitting a
     verdict sentinel must NOT be scored as a validation failure -- the
     engine retries verification instead, leaving the task's status and
     validationAttempts completely untouched, and the retry succeeds."""
-    e = engine_factory(
+    e = untimed_engine_factory(
         job={"on_complete": "idle", "vigilant": True},
         stub_env={"STUB_TASKS": "1", "STUB_VERIFY_ERRORS": "1"},
     )
@@ -854,13 +886,14 @@ def test_vigilant_verify_transient_error_retries(engine_factory):
     assert "without consuming a validation attempt" in warn_logs[0]["message"]
 
 
-def test_vigilant_verify_error_exhausts_retries_without_failing_task(engine_factory):
+def test_vigilant_verify_error_exhausts_retries_without_failing_task(
+        untimed_engine_factory):
     """Regression (task 050): if a verify iteration keeps erroring out past
     the bounded retry budget, the engine still must not mark the task
     validation-failed or touch validationAttempts -- it just gives up on
     verifying (for now) and surfaces an error log, leaving the task's status
     exactly as the worker left it."""
-    e = engine_factory(
+    e = untimed_engine_factory(
         job={"on_complete": "idle", "vigilant": True},
         stub_env={"STUB_TASKS": "1", "STUB_VERIFY_ERRORS": "999"},
     )

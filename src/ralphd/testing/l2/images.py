@@ -73,6 +73,7 @@ JOB_DOCKERFILE = "container/Dockerfile"
 # that moves upstream changes no tag until someone moves the pin on purpose (nothing here follows a tag).
 PY_BASE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 ALPINE_BASE = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+CADDY_BASE = "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
 # variant -> the base image its worker is built on. Together they cover Python 3.11 (the floor,
 # ``pipuser``) up to 3.14 (the newest supported, ``uvtool``).
 VARIANT_BASES = {
@@ -96,7 +97,7 @@ JOB_BASE_FROM_PINS = {
 # tagged by a hash of its Dockerfile, requirements and pinned base alone (never the wheel or a
 # source), and published to the registry. The role itself is the thin top, ``FROM`` that base: the
 # wheel installed without dependencies and a copy, built locally in seconds on whichever node needs
-# it and never pushed. A role without a wheel (git, the lane images) is its own heavy image.
+# it and never pushed. A role without a wheel (git, tlsproxy, the lane images) is its own heavy image.
 _PROTO, _RALPHD = "requirements-proto.txt", "requirements-ralphd.txt"
 _WORKER_TOP = ["l2control", "wheels"]
 ROLES: dict[str, dict] = {
@@ -112,6 +113,12 @@ for _v, _base in VARIANT_BASES.items():
 for _r in [r for r, spec in ROLES.items() if "base_copy" in spec]:
     ROLES[f"base-{_r}"] = {"base": ROLES[_r]["base"], "copy": ROLES[_r].pop("base_copy")}
     ROLES[_r]["onbase"] = f"base-{_r}"
+# the ralphd.dist tops: no base of their own, each reuses a stack role's base for its dependencies.
+# Not part of the stack's roles.
+for _r, _on in (("dist-controller", "base-controller"), ("dist-worker", "base-worker")):
+    ROLES[_r] = {"base": PY_BASE, "copy": ["wheels"], "onbase": _on}
+# the TLS-ending proxy of the distributed TLS scenario: heavy, like git. Not part of the stack's roles.
+ROLES["tlsproxy"] = {"base": CADDY_BASE, "copy": ["tlsproxy.Caddyfile"]}
 # the roles of the stack itself: planned and ensured with it. A variant is planned when asked for.
 STACK_ROLES = ("controller", "worker", "cli", "git")
 # the image each placement role runs
@@ -567,8 +574,9 @@ class ImageSet:
                 out.append(self.ensure_role(d, role))
         return out
 
-    def ensure_role(self, d: Docker, role: str, *, builder: Callable[[], Docker] | None = None
-                    ) -> dict:
+    def ensure_role(self, d: Docker, role: str, *, builder: Callable[[], Docker] | None = None,
+                    no_build: bool = False) -> dict:
+        """``no_build`` is what ``RALPHD_L2_NO_BUILD=1`` does, for this call (and its base's)."""
         item, ref = self.planned[role], self.ref(role)
         t0 = time.monotonic()
         rec = {"role": role, "endpoint": f"endpoint:{d.key}", "tag": self.tag(role)}
@@ -579,8 +587,8 @@ class ImageSet:
             return r
 
         if not is_heavy(role):
-            return self._ensure_top(d, role, done, builder)
-        no_build = bool(os.environ.get(NO_BUILD_ENV))
+            return self._ensure_top(d, role, done, builder, no_build)
+        no_build = no_build or bool(os.environ.get(NO_BUILD_ENV))
         publish = set() if no_build else set(self.platforms)
         local = d.ok("image", "inspect", ref)
         if local and not publish:
@@ -628,13 +636,13 @@ class ImageSet:
         return done("built", platforms=platforms, **more)
 
     def _ensure_top(self, d: Docker, role: str, done: Callable[..., dict],
-                    builder: Callable[[], Docker] | None) -> dict:
+                    builder: Callable[[], Docker] | None, no_build: bool) -> dict:
         """A thin top: built on this daemon from its heavy base (pulled from the registry, or built
         and kept here without one), natively, in seconds. Never pushed."""
         item, ref = self.planned[role], self.ref(role)
         if d.ok("image", "inspect", ref):
             return done("local")
-        self.ensure_role(d, ROLES[role]["onbase"], builder=builder)
+        self.ensure_role(d, ROLES[role]["onbase"], builder=builder, no_build=no_build)
         want = endpoint_platform(d)
         d.run("build", "-q", "--platform", want, "--build-arg", f"BASE={item.base}",
               *deps_build_args(item.ctx), "-t", ref, str(item.ctx), timeout=3600)
