@@ -4180,11 +4180,16 @@ image builds):
   — and the engine appends a "Docker siblings" section to every phase prompt
   telling the agent to use them. (`docker build` contexts are exempt: the
   CLI streams the context itself.)
-- **Label + reap lifecycle.** The job container always carries
-  `--label ralphd.run=<run-id>` *and* `--label ralphd.role=job` (with or
-  without `--allow-docker`), and is told its own identifier via
-  `RALPHD_SELF_CONTAINER_ID` (the `ralphd-<run-id>` name `ralphctl` chose for
-  it — docker accepts a name anywhere it accepts an id, and unlike the 64-hex
+- **Label + reap lifecycle.** Container names and labels start with the run's
+  [label prefix](cli.md#installations-and-the-label-prefix), `ralphd` by
+  default; this section writes the default. The job container always carries a
+  run label and a role label (with or without `--allow-docker`): `--label
+  ralphd.run=<run-id>` *and* `--label ralphd.role=job` under the default
+  prefix, `<prefix>.run=<run-id>` and `<prefix>.role=job` under another, where
+  its `ralphd.run` and `ralphd.role` labels are set empty. It is told its own
+  identifier via `RALPHD_SELF_CONTAINER_ID` (the name `ralphctl` chose for it,
+  `ralphd-<run-id>` under the default prefix and `<prefix>-<run-id>` under
+  another — docker accepts a name anywhere it accepts an id, and unlike the 64-hex
   id it is known *before* `docker run` returns). Prompts instruct the agent to
   label every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling` and
   prefer `--rm`; the `role` label is what lets sibling cleanup run from inside
@@ -4230,12 +4235,15 @@ Shape (both files live in the *target* repo, not in ralphd, so the setup is
 reproducible without the agent):
 
 - `ci/Dockerfile` — a base image plus just that toolchain, built by the job
-  itself (`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`;
+  itself (`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`,
+  the label only under the default prefix, because every container made from
+  the image inherits it;
   build contexts are exempt from the path-translation gotcha above because the
   CLI streams the context).
 - `ci/run.sh` — a thin wrapper that runs an arbitrary command in a `--rm`
   sibling with the mounts/user/caches below, labeled
-  `ralphd.run=$RALPHD_RUN_ID` **and** `ralphd.role=sibling`.
+  `ralphd.run=$RALPHD_RUN_ID` **and** `ralphd.role=sibling` (with the run's
+  prefix, `${RALPHD_RUN_LABEL_PREFIX:-ralphd}`).
   `examples/skills/toolchain-sibling/`
   ships a generic one as a mountable skill (`--skills`).
 
@@ -4266,8 +4274,8 @@ Load-bearing details, each of them a failure mode when omitted:
    container, and leaves `reap=no`: `docker ps -a --filter
    label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
    '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
-   docker rm -f`.
-   Filtering on `ralphd.run` alone matches the job container itself and kills
+   docker rm -f` (under the default prefix).
+   Filtering on the run label alone matches the job container itself and kills
    the run mid-iteration (§6 above, issue #7); `$RALPHD_SELF_CONTAINER_ID` is
    the id never to touch, and end-of-run reaping is `ralphctl`'s job.
 
@@ -5147,7 +5155,7 @@ stuck with a path forward:
   schema is unchanged.
 
 The C-series fixes four independent defects. `cmd_resume` iterates named workspaces without
-shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` and the matching
+shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` (`<prefix>-<run>` under another label prefix) and the matching
 `RALPHD_SELF_CONTAINER_ID`. The retry-now test asserts the wake branch `_wait_out_backoff` returned on (woken, with the long backoff
 not slept, the neighbouring rate-limit wait included) instead of a five-second wall-clock bound (§10.4). The mutation runner scores a real
 `ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths

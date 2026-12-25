@@ -127,7 +127,7 @@ SonarQube — arrive as operator-prepared env files that the agent sources on de
 | **R5** | **"Done" is a claim; only verification is a verdict.** The worker's whole-plan `"plan_complete"` verdict (retiring the `<promise>COMPLETE</promise>` marker, v0.14 requirement O) gates entry to review and nothing else; the job succeeds only on the reviewer's own `{"verdict": "verified"}` contract report, and only when no steering is left unconsumed. A budget exhausted before review ever renders a judgement now **holds** — the run enters the non-terminal `exhausted` state with `verdict: null` (v0.24 requirements A–D, #169; named `exhausted` since v0.36) rather than being granted an extra off-budget review or ending terminal `failed`/`unverified` with the work done and nobody having looked at it — and a plan whose only unresolved tasks are `failed` ones is routed to review by the engine rather than left to stagnate (§5.3). | Otherwise a confident agent ends the job, and the two shapes that actually cost operators time recur: a "successful" run nobody re-checked, and a `failed/unverified` run whose work was in fact complete but whose last budgeted iteration went to finishing it instead of reviewing it. |
 | **R6** | **Secrets never reach disk or a transcript.** Credentials arrive as `<name>.env` files, are placed at `~/.creds/*.env` (mode `0600`) by the engine itself, and are never auto-exported into the agent's environment; only file *names* ever reach the run dir, the persisted job config, or a log line. On top of the prompt rule, redaction is **mechanical**: known secret values are scrubbed from `output.jsonl` at write time, from `events.jsonl` at emit time, and again as `GET /logs` serves. The redaction set is memory-only and no route returns it. | Otherwise one `cat` of a cred file, or one `docker inspect` of the engine container, writes a live token into host-visible history permanently — which prompt guidance alone demonstrably does not prevent. Persisting the redaction map to enable a second pass would put every secret on disk next to the transcript it protects, so that is forbidden too. |
 | **R7** | **Unknown cost reads as unknown, never as `$0.0000`.** An iteration with tokens but no provider-quoted price is marked `costPriced: false`; a run total mixing priced and unpriced iterations reads *partial*; an optional host-side pricing map may supply a *derived* cost, which lives in its own `costDerivedUSD` field with its own marker and is never merged into provider-reported `costUSD`. | Otherwise a 102M-token run reads as free, a cheap per-hat models table optimises against zeros, and no surface can distinguish "free" from "unmeasured". |
-| **R8** | **The engine cannot be killed by the agent it supervises.** The job container carries `ralphd.role=job` alongside `ralphd.run=<run-id>`, siblings carry `ralphd.role=sibling`, and the container is told its own name via `RALPHD_SELF_CONTAINER_ID`. Every documented cleanup command — prompt, skill example, docs — is the two-filter, sibling-only form. | Otherwise the idiom ralphd itself teaches deletes the job container mid-iteration: that iteration's work and transcript are lost and the run dir is left non-terminal, which is exactly how a run becomes a zombie that `status` reports as healthy and still-running. |
+| **R8** | **The engine cannot be killed by the agent it supervises.** The job container carries `ralphd.role=job` alongside `ralphd.run=<run-id>`, siblings carry `ralphd.role=sibling` (labels under the default prefix; another one takes the place of `ralphd`, §3.2), and the container is told its own name via `RALPHD_SELF_CONTAINER_ID`. Every documented cleanup command — prompt, skill example, docs — is the two-filter, sibling-only form. | Otherwise the idiom ralphd itself teaches deletes the job container mid-iteration: that iteration's work and transcript are lost and the run dir is left non-terminal, which is exactly how a run becomes a zombie that `status` reports as healthy and still-running. |
 | **R9** | **A job is resumable from its own run directory.** A fresh `ralphd-engine` over an existing run dir seeds `iterations_used` from the highest *completed* iteration, resumes the recorded approach, skips planning, and treats a topped-up `iterations` as remaining budget. `resume` reproduces the original `docker run` wiring from files (`launch.json`, `llm-wiring.json`, `env-wiring.json`), not from the resuming shell; a run without an intact launch record is resumed only with an explicit launch choice, never from `host.json`. Concurrency is bounded by an exclusive `flock` on `<run-dir>/.lock`; an on-disk `schemaVersion` newer than the build refuses to run. | Otherwise recovery re-plans from scratch, or — worse — resumes into a credential-less container and fails instantly on every iteration because the `-e` flags only ever existed in the shell that typed `start`. Two engines over one run dir would interleave writes into `status.json` and `events.jsonl`. |
 | **R10** | **The CLI's `--json` output is a stable machine interface.** Every command supports it, the schema is stable, human text goes to stderr on that path, and exit codes are documented (`0` success · `1` error · `2` usage · `3` unknown run · `4` API unreachable · `5` invalid in current state · `130` follow interrupted). Followers reconcile against live state: a terminal-state event ends a stream only when it is the log's last event *and* the engine is not live. | Otherwise the documented agent completion-wait (`ralphctl watch <id> --json \| jq …`) returns a *historical* `aborted` from before a resume and exits `0` while the job is still running — failing silently, successfully, and precisely after a crash recovery, which is when supervision matters most. |
 | **R11** | **Steering is never silently discarded.** A steering file is only marked consumed by a phase whose prompt tells the agent to act on it (`planning`, `worker`, `steer`); a `VERIFIED` verdict is refused while anything the exit gate names is outstanding — an **unsettled** steering file (deferred once through `steering_pending_at_verified`, so the ordinary dispatch loop routes it to the `steer` hat at absolute top priority) or a **non-terminal steering-origin task** (`settled` is not `done`, task 013/requirement I, #98); and every terminal `status.json` carries `unconsumedSteering`. | Otherwise a note accepted with `202` while the worker was in flight is recorded as consumed by a review iteration that was never going to act on it, or is stranded forever by a run that went terminal — and a terminal run never reads pending steering again. Gating on the *file* alone was not enough either: a message can be `consumed` with three quarters of the work it asked for undone. |
@@ -289,7 +289,8 @@ auth**; `--api-token` makes `Authorization: Bearer` mandatory on every route (§
 ### 3.2 The container model
 
 `ralphctl start` assembles one `docker run` invocation and records enough to
-reproduce it:
+reproduce it (shown under the default label prefix, `ralphd`; see "The label
+prefix" below):
 
 ```
 docker run -d --name ralphd-<run-id> --init \
@@ -303,7 +304,8 @@ docker run -d --name ralphd-<run-id> --init \
 ```
 
 - **The container name is chosen by the CLI**, in one place
-  (`job_container_name()` → `ralphd-<run-id>`), and doubles as
+  (`job_container_name()` → `ralphd-<run-id>` under the default prefix,
+  `<prefix>-<run-id>` in general), and doubles as
   `RALPHD_SELF_CONTAINER_ID`: docker accepts a name anywhere it accepts an id, and
   unlike the 64-hex id the name is known *before* `docker run` returns, so the agent
   can be told which container never to touch.
@@ -335,8 +337,9 @@ docker run -d --name ralphd-<run-id> --init \
   the *only* boundary between the job's API and the network; `doctor` flags the
   caveat rather than making the operator reconstruct it.
 - **Labels.** Both labels are always applied, with or without `--allow-docker`:
-  `ralphd.run=<run-id>` identifies the run, and `ralphd.role=job` distinguishes *this*
-  container from the siblings a job may start (§3.4).
+  the run label (`ralphd.run=<run-id>` under the default prefix) identifies the run,
+  and the role label (`ralphd.role=job`) distinguishes *this* container from the
+  siblings a job may start (§3.4).
 - **The label prefix.** The `ralphd` of the container name and of the labels is
   `<prefix>`, `ralphd` by default: `RALPHD_LABEL_PREFIX`, else `label_prefix` in
   `<registry>/config.yaml` (1 to 32 characters, a lower-case letter first, then
@@ -346,7 +349,10 @@ docker run -d --name ralphd-<run-id> --init \
   reapers. Under another prefix the job container gets
   `RALPHD_RUN_LABEL_PREFIX`, which the engine's reap reads and which is not the
   setting of a `ralphctl` inside the job, and empty `ralphd.run` and
-  `ralphd.role` labels over any its image carries.
+  `ralphd.role` labels over any its image carries. Elsewhere in this document a
+  job container's name, or a container's run, role or reap label, written with
+  `ralphd` is the default one; a sentence that means the literal name under any
+  prefix says so. The image label `ralphd.docker-proxy` has no prefix.
 - **What a run records.** `<config-dir>/namespace.json`
   (`{labelPrefix, containerId}`) holds the run's prefix and the id of its newest
   job container. `start` writes it, with `containerId: null`, before it registers
@@ -438,7 +444,7 @@ docker run -d --name ralphd-<run-id> --init \
   the id left in the config directory does not change that: `start` removes
   those four files, holding the lock for it, before it makes the run directory.
   A container that run left running does: `resume` looks for it, for such a run,
-  under the installation's prefix and as `ralphd-<run-id>`, and exits `5` when
+  under the installation's prefix and under the literal name `ralphd-<run-id>`, and exits `5` when
   it passes the owner check of §3.2. It searches no other prefix: a container
   under one that the installation no longer has and no record names is not found,
   and the exit is `2`. With one of
@@ -496,7 +502,8 @@ docker run -d --name ralphd-<run-id> --init \
   or malformed inspection (only docker's missing-container answer means
   absent) and an `invalid` record exit `5` (`409` from the hub) with nothing
   changed. A run whose prefix is not known (`lost`, or `older` under another
-  prefix) goes ahead only if `ralphd-<run-id>` exists and passes, which then
+  prefix) goes ahead only if a container with the literal name `ralphd-<run-id>`
+  exists and passes, which then
   writes its record; otherwise the refusal names the record and its content.
   An id the registry does not hold is looked for under the installation's
   prefix, and `stop` of one with no container exits `3`. `repair` refuses a
@@ -509,7 +516,7 @@ docker run -d --name ralphd-<run-id> --init \
   belongs and its content, and asks docker nothing about the run: `repair
   --set-state` and `--env` exit `5`, `budget` asks the engine, the midflight
   look does not count the run. Only `doctor --fix`, which replaces a
-  container, looks for `ralphd-<run-id>` (`_dangling_run_entry(adopt=True)`)
+  container, looks for the literal name `ralphd-<run-id>` (`_dangling_run_entry(adopt=True)`)
   and resumes a run whose one has exited and passes the owner check.
   `doctor`'s stray search is one `docker ps` of the installation's own
   `<prefix>.run` label, which prints each container's run id; it inspects none.
@@ -882,7 +889,7 @@ The question is the strict liveness reading of §10.4 (four states, unknown amon
 asked with the docker settings and environment of a registration, about the container id.
 When the id is not known it is asked about the name under the prefix that
 `namespace.json` in the run's config directory records (in the registration's state
-directory), or about `ralphd-<run>` for a run with neither that record nor
+directory), or about the literal name `ralphd-<run>` for a run with neither that record nor
 `docker-reap.json`; no `RALPHD_LABEL_PREFIX` or `config.yaml` setting counts. For a run
 whose record is lost or unusable docker is not asked: the answer is unknown, and only the
 record ends such a launch. A look begins only with the launch lock,
@@ -1089,7 +1096,8 @@ failure mode when omitted:
    `--network` (which may be `host`). They neither need nor should be given the job's
    LLM gateway access.
 5. **Sibling-only cleanup.** Every sibling carries `ralphd.role=sibling` in addition
-   to the run label, which is the entire point of the `role` label:
+   to the run label, which is the entire point of the `role` label. Under the default
+   prefix:
 
 ```bash
 # the only in-container cleanup form, ever:
@@ -1139,7 +1147,8 @@ the engine, so the two cannot drift. When a run reaches `succeeded`, `failed`,
 `aborted`, `exhausted` or `timed_out` and the job has docker access (the
 `RALPHD_HOST_*` coordinates `start --allow-docker` exports are present), the
 engine removes every container labelled **both** `ralphd.run=<run>` **and**
-`ralphd.role=sibling`, except those labelled `ralphd.reap=no` (read from the same
+`ralphd.role=sibling` (here and below under the run's label prefix, `ralphd` by
+default), except those labelled `ralphd.reap=no` (read from the same
 `docker ps` listing, so a listing that fails removes nothing), best effort, and emits one `siblings.reaped` event with the
 `count` removed and an `errors` map of container id → message for any it could not
 remove (a failed listing adds `error`). Unlike the host-side reaper it MUST add the
@@ -4559,7 +4568,7 @@ nothing recording that they had been references), so every value of such a
 file is masked wholesale rather than guessed literal — the names still
 show. Empty for a run with no `--llm-header` wiring at all.
 
-`liveSiblings` (v0.38 E.2, #319) is host-merged the same way: the number of running `ralphd.run=<run>` containers a reap would take when the run is not running (terminal or `exhausted`), else `null` (running, or docker could not answer). `liveKept` is beside it only when not zero: the number of those labelled `ralphd.reap=no`, which no reap removes.
+`liveSiblings` (v0.38 E.2, #319) is host-merged the same way: the number of running `ralphd.run=<run>` containers (under the run's label prefix, `ralphd` by default) a reap would take when the run is not running (terminal or `exhausted`), else `null` (running, or docker could not answer). `liveKept` is beside it only when not zero: the number of those labelled `ralphd.reap=no`, which no reap removes.
 
 `dockerAccess` (#297, v0.32.2) is host-merged the same way, by `ralphctl
 status` and the hub (`ui_server._with_docker_access`, which also adds the
@@ -5342,7 +5351,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 |---|---|---|
 | `state` | `state`, `resumed` | the loop enters `running` (with `resumed`), and once with the terminal state |
 | `run.fault` | `faultClass`, `reason`, `path` | v0.41 requirement H.3: the protected task record could not be written even after one repair and retry; `faultClass` is `"record_write"`. The `state` event that follows is `aborted`, and `status.json` carries the same `faultClass` and `reason`; `ralphctl resume` continues the run |
-| `siblings.reaped` | `state`, `count`, `errors` (and `error` when the listing failed) | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access and the engine removed the containers labelled `ralphd.run=<run>` and `ralphd.role=sibling`; `count` is how many were removed, `errors` maps each container id it could not remove to the reason. Never emitted by a run without docker access |
+| `siblings.reaped` | `state`, `count`, `errors` (and `error` when the listing failed) | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access and the engine removed the containers labelled `ralphd.run=<run>` and `ralphd.role=sibling` (under the run's label prefix, `ralphd` by default), except those labelled `ralphd.reap=no`; `count` is how many were removed, `errors` maps each container id it could not remove to the reason. Never emitted by a run without docker access |
 | `phase` | `phase`, `approach` | a `planning`/`worker`/`review` phase starts; `reflect` carries no approach |
 | `planning.warning` | `approach`, `warning` | v0.23 requirement F.1 (#222, task 022): the accepted-proposal path (`_step_planning`) surfaces one entry of `plan_ingestion.PlanIngestionResult.warnings` -- until this task accumulated but never read by anything at runtime, so `normalize_task_tiers`' degenerate-all-`hard`-tier warning and `normalize_task_estimated_iterations`' defaulted-estimate warning were invisible outside a unit test. One `log` event (`level: "warning"`) plus one of this event per warning string; a proposal that produces no warning emits neither |
 | `iteration.start` | `number`, `phase`, `model` | an iteration's agent process is about to start |
@@ -8266,8 +8275,8 @@ budget — `--iterations +10` tops it up in `job.yaml` before the container
 starts, a bare `--iterations 30` sets it absolutely, omitting it continues
 with whatever remains. It refuses a run whose container is currently running
 (exit `5`), because a live engine already holds that run dir's lock; a
-container that merely *exited* is `docker rm -f`'d first to free the
-`ralphd-<run-id>` name.
+container that merely *exited* is `docker rm -f`'d first to free the run's
+container name (`ralphd-<run-id>` under the default prefix).
 
 **The launch record decides what goes on the host.** The job can write the run
 directory, so with an intact record `resume` takes the workspaces, the image
@@ -10681,14 +10690,16 @@ is not a defect:
 - a container that the daemon or a person relabels, or recreates, outside the job.
 
 Since the escalation is all-or-nothing, the mitigations are about the job not
-destroying *itself*:
+destroying *itself*. The labels and the name below start with the run's label prefix
+(§3.2) and are written with the default, `ralphd`; under another one the job
+container's own `ralphd.run` and `ralphd.role` labels are empty:
 
 | mitigation | mechanism |
 | --- | --- |
-| the job container is identifiable | always labelled `ralphd.run=<run-id>` **and** `ralphd.role=job`, with or without `--allow-docker` |
-| siblings are identifiable | prompts instruct labelling every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling`, and preferring `--rm` |
-| the job knows its own id | `RALPHD_SELF_CONTAINER_ID` carries the `ralphd-<run-id>` name the CLI chose — known before `docker run` returns, and accepted anywhere docker accepts an id |
-| cleanup cannot self-destruct | the documented idiom is two-filter, always, and skips `reap=no`: `docker ps -a --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format '{{.ID}} {{.Label "ralphd.reap"}}' \| awk '$2 != "no" {print $1}' \| xargs -r docker rm -f` |
+| the job container is identifiable | always carries the run label and the role label `job`, with or without `--allow-docker`: `ralphd.run=<run-id>` **and** `ralphd.role=job` under the default prefix, `<prefix>.run=<run-id>` **and** `<prefix>.role=job` under another |
+| siblings are identifiable | prompts instruct labelling every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling`, written with the run's prefix, and preferring `--rm` |
+| the job knows its own id | `RALPHD_SELF_CONTAINER_ID` carries the name the CLI chose, `ralphd-<run-id>` under the default prefix and `<prefix>-<run-id>` under another — known before `docker run` returns, and accepted anywhere docker accepts an id |
+| cleanup cannot self-destruct | the documented idiom is two-filter, always, and skips `reap=no`, under the default prefix: `docker ps -a --filter label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format '{{.ID}} {{.Label "ralphd.reap"}}' \| awk '$2 != "no" {print $1}' \| xargs -r docker rm -f` |
 
 **Never clean up by the run label alone.** The one-filter form matches the job
 container too, so `docker rm -f` over it kills the run mid-iteration, loses that

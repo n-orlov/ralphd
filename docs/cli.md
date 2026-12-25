@@ -111,8 +111,9 @@ with exit `2`, naming the setting.
 
 The prefix names the job container `<prefix>-<run-id>` and its labels
 `<prefix>.run` and `<prefix>.role`, and it labels `llm test`'s container
-`<prefix>.llm-test`. Where this document writes `ralphd-<run-id>`, `ralphd.run`
-or `ralphd.role`, it writes the default. Under another prefix the job container
+`<prefix>.llm-test`. Where this document writes `ralphd-<run-id>`, `ralphd.run`,
+`ralphd.role` or `ralphd.reap`, it writes the default; a sentence that means the
+literal name `ralphd-<run-id>` under any prefix says so. Under another prefix the job container
 also gets `RALPHD_RUN_LABEL_PREFIX`, which the engine's end-of-run reap reads,
 and empty `ralphd.run` and `ralphd.role` labels, so that labels its image may
 carry do not make it the default installation's. That variable is not the
@@ -131,7 +132,7 @@ started by an older version has neither file and is read as `ralphd` while the
 installation's prefix is `ralphd`; its `resume` then writes both. A run with a
 `docker-reap.json` and no `namespace.json` has lost its prefix. For such a run,
 and for an older run under another prefix, `stop`, `rm`, `resume` and the hub's
-delete go ahead only if the container `ralphd-<run-id>` exists and passes the
+delete go ahead only if a container with the literal name `ralphd-<run-id>` exists and passes the
 [owner check](#owner-check), and then write the record. Otherwise they exit `5`
 before they change anything, also when the container is gone, and name the
 record to write and its content. A `namespace.json` that cannot be read or
@@ -149,7 +150,7 @@ issues), and ask docker nothing about that run. `status` then reports no
 instead of recording offline, `suggestions apply` does not count the run as
 live, and `repair --set-state` and `--env` exit `5`, since the run may be live.
 Automatic resume (`doctor --fix`) replaces a container, so it takes such a run
-up when `ralphd-<run-id>` exists, has exited and passes the owner check.
+up when a container with the literal name `ralphd-<run-id>` exists, has exited and passes the owner check.
 
 <a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
 `all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in
@@ -271,7 +272,7 @@ What this changes for a user who sets nothing:
   end of a run.
 - `rm` and `doctor` name the containers that are kept for that label.
 - A run of this version whose `namespace.json` was lost is refused as above
-  unless its own container `ralphd-<run-id>` still exists.
+  unless its own container, under the literal name `ralphd-<run-id>`, still exists.
 
 Two installations that do not differ in both the state directory and the
 prefix are not supported. With one prefix and two state directories, the check
@@ -655,7 +656,9 @@ Sibling rules the agent is told (and you should know):
 - Siblings must carry **both** `--label ralphd.run=<run-id>` and
   `--label ralphd.role=sibling` (the job container always carries the run
   label plus `--label ralphd.role=job` so the two can be told apart; the job
-  also gets `RALPHD_SELF_CONTAINER_ID` naming its own container) —
+  also gets `RALPHD_SELF_CONTAINER_ID` naming its own container), both with
+  the run's [label prefix](#installations-and-the-label-prefix) in place of
+  `ralphd` when it has another —
   `ralphctl stop`/`rm` reap everything with the run label,
   best-effort, and (v0.38) the engine itself removes the containers carrying
   both `ralphd.run=<run>` and `ralphd.role=sibling` once the run reaches a
@@ -1007,7 +1010,7 @@ line as its `docker` row.
 
 A `warning:` line (v0.38 E.2, #319) appears when the run is not running
 (terminal, or `exhausted`) but docker still lists running containers labelled
-`ralphd.run=<run>` that a reap would take: it names their count, and `ralphctl
+`ralphd.run=<run>` (under the run's recorded prefix) that a reap would take: it names their count, and `ralphctl
 stop <run>` removes them. `--json` carries that count as `liveSiblings` (`0` when
 none remain, `null` while the run is running or docker could not answer). Running
 containers labelled `ralphd.reap=no`, which no reap removes, are counted on a
@@ -3216,7 +3219,8 @@ container; neither removes anything.
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
-persisted config dir, and [reap the containers](#reap-check) still labeled `ralphd.run=<run-id>`.
+persisted config dir, and [reap the containers](#reap-check) still labeled `ralphd.run=<run-id>`
+(under the run's recorded prefix).
 Asks confirmation unless `--yes`. A job container under the run's name must
 pass the [owner check](#owner-check) first (exit `5`, nothing removed).
 
@@ -4273,7 +4277,7 @@ failed (`3`, "run not found", when it comes after that `start` has cleaned up)
 or has only just made the run's directories with no container of the run
 running, under any label prefix. A running container gives `5` before the launch
 record is read, whatever state that is in, also when an earlier launch of a
-reused id left it, under this installation's prefix or as `ralphd-<run-id>` (one
+reused id left it, under this installation's prefix or under the literal name `ralphd-<run-id>` (one
 under a prefix that the installation no longer has, and no record names, is not
 looked for: exit `2`). The container's name comes from `namespace.json`: when that
 file cannot be read or is invalid, docker is not asked, and the `5` names the
