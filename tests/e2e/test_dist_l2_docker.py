@@ -327,50 +327,82 @@ AS_DECLARED = [
     "/a\r\nb", "/a\r\r\nb", "/a\r\n\r\nb",
     "/sp ", "/tab\t", "/lf\n", "/cr\r", "/crlf\r\n", "/nbsp\u00a0", "/vt\x0b", "/ff\x0c", "/nel\u0085",
     "/ls\u2028", "/wide\u3000",
-    "/c,d", '/say"so', "/it's", "/l\nf", "/c\rr", "/e=f", "/g:h", "/g:ro", "/bs\\x", "/in space",
+    "/c,d", '/say"so', "/it's", "/l\nf", "/c\rr", "/e=f", "/g:h", "/g:ro", "/bs\\x", "/bs\\", "\\bs",
+    "/in space",
     "/\u00e9", "/fx-data", "/fx-data/in",
 ]
 SPELLED_OTHERWISE = {"/fx-data/": "/fx-data", "/x/.": "/x", "//y//z/": "/y/z"}  # -> cleaned
-# Left out, the daemon refusing each at create however the request puts it: a relative path ("invalid
-# mount path: ... mount path must be absolute"; with no mount asked it makes a volume of its own
-# there), "/" ("destination can't be '/'") and a path holding a NUL ("invalid argument").
+# Left out, the daemon refusing a mount there at create however the request puts it: a relative
+# path ("invalid mount path: ... mount path must be absolute") and "/" ("destination can't be '/'"),
+# also where it is one only with its backslashes read as slashes ("/\\", "/a\\..").
+
+# Paths no command line can carry. The daemon makes a container with a mount on a path that holds a
+# NUL; only the runtime refuses it, at the start ("mount field contains null byte").
+WITH_A_NUL = ["/nul\0x", "/nul\0", "/nul\0,\r\n:y", "/a\r\nb", "/sp ", "/c,d"]
+TOO_MANY = [f"/m{i}{'y' * 200}/{'z' * 240}\r\n:w" for i in range(330)]
 
 
-def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
-    """The real daemon, on an image that declares volumes under names a parser can alter: the warm-up
-    container holds a tmpfs at each declared path and no volume, a scenario's container a labelled and
-    recorded volume at each, and all of them are removed."""
+@contextlib.contextmanager
+def declaring(built, declared: list[str]) -> Iterator[tuple]:
+    """A stack, not up, whose one role's image declares ``declared``; docker, its deadline not begun,
+    as `prepare` has it; and `docker inspect`. Then everything of the stack is gone, the volumes the
+    daemon made for the image's own making included."""
     placement, images = built
-    declared = [*AS_DECLARED, *SPELLED_OTHERWISE]
-    cleaned = {SPELLED_OTHERWISE.get(path, path) for path in declared}
-    by_bind_flag = [path for path in declared if ":" not in path]  # -v reads a colon as a bind
-    by_change = [path for path in declared if ":" in path]
+    # -v keeps a path as it is but reads a colon as a bind and takes no path that begins otherwise
+    # than with a slash; VOLUME trims the whitespace around it and takes a backslash as an escape
+    by_change = [path for path in declared if set(path) & set(":\0") or path[0] != "/"]
+    by_flag = [path for path in declared if path not in by_change]
+    escaped = [path.replace("\\", "\\\\") for path in by_change]
+    changes = [f"VOLUME {json.dumps(escaped[i:i + 100])}" for i in range(0, len(escaped), 100)]
     stack = l2.DistStack(placement, images, l2.attempt_id(), roles={"probe": "dist-worker"},
                          records=images.records)
-    d = l2.Stack.d(stack, stack.endpoint)  # as `prepare` does: not cut to a scenario's deadline
+    d = l2.Stack.d(stack, stack.endpoint)
     stack.ensure_images(d)
     tag = f"ralphd-l2-fixture-volumes:{stack.attempt}"
 
     def inspect(what: str, oid: str, *kind: str):
         return json.loads(d.out(*kind, "inspect", "--format", f"{{{{json {what}}}}}", oid))
 
+    seeded = []
     try:
-        # `create -v` keeps a path as it is; a VOLUME instruction trims the whitespace around it
         seed = d.out("create", *label_args("--label", stack.labels()),
-                     *[x for path in by_bind_flag for x in ("-v", path)], images.ref("dist-worker"))
-        d.run("commit", "--change", f"VOLUME {json.dumps(by_change)}", seed, tag)
+                     *[x for path in by_flag for x in ("-v", path)], images.ref("dist-worker"))
+        seeded += [m["Name"] for m in inspect(".Mounts", seed)]
+        d.run("commit", *[x for change in changes for x in ("--change", change)], seed, tag)
         assert set(inspect(".Config.Volumes", tag, "image")) == set(declared)
         stack.images = SimpleNamespace(ref=lambda _role: tag, plan_role=lambda _role: None,
                                        ensure_role=lambda *_args, **_kw: None)
+        yield stack, d, inspect
+    finally:
+        down = stack.down()  # the seed too, by its label, and with it the volumes `-v` made
+        d.run("rmi", tag, check=False)
+    assert down["unverified"] == []
+    assert not any(ids for kinds in down["left"].values() for ids in kinds.values())
+    assert [v for v in seeded if d.run("volume", "inspect", v, check=False).returncode == 0] == []
+
+
+def assert_warm_up_mounts(stack: l2.DistStack, inspect, expected: set[str]) -> list[str]:
+    """The one object recorded is a warm-up container with our labels, a tmpfs at each expected
+    destination and nothing else mounted; its destinations."""
+    [(_, kind, warm)] = stack.objects
+    assert kind == "container"
+    mounts = inspect(".Mounts", warm)
+    destinations = sorted(m["Destination"] for m in mounts)
+    assert set(destinations) == expected
+    assert (len(mounts), {m["Type"] for m in mounts}) == (len(expected), {"tmpfs"})
+    assert stack.labels(**{ROLE_LABEL: "warm"}).items() <= inspect(".Config.Labels", warm).items()
+    return destinations
+
+
+def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
+    """The real daemon, on an image that declares volumes under names a parser can alter: the warm-up
+    container holds a tmpfs at each declared path and no volume, a scenario's container a labelled and
+    recorded volume at each, and all of them are removed."""
+    declared = [*AS_DECLARED, *SPELLED_OTHERWISE]
+    cleaned = {SPELLED_OTHERWISE.get(path, path) for path in declared}
+    with declaring(built, declared) as (stack, d, inspect):
         stack.warm_images(d)
-        [(_, kind, warm)] = stack.objects
-        assert kind == "container"
-        mounts = inspect(".Mounts", warm)
-        print("warm-up:", ascii(sorted(m["Destination"] for m in mounts)))
-        assert {m["Destination"] for m in mounts} == cleaned
-        assert (len(mounts), {m["Type"] for m in mounts}) == (len(cleaned), {"tmpfs"})
-        assert stack.labels(**{ROLE_LABEL: "warm"}).items() <= inspect(
-            ".Config.Labels", warm).items()
+        print("warm-up:", ascii(assert_warm_up_mounts(stack, inspect, cleaned)))
 
         stack.start()
         mounts = inspect(".Mounts", stack.run("probe", "true"))
@@ -381,13 +413,21 @@ def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
         for name in recorded:
             assert stack.labels().keys() <= inspect(".Labels", name, "volume").keys()
             assert inspect(".Labels", name, "volume")["ralphd.ci"] == stack.attempt
-        seeded = [m["Name"] for m in inspect(".Mounts", seed)]
-    finally:
-        down = stack.down()  # the seed too, by its label, and with it the volumes `-v` made
-        d.run("rmi", tag, check=False)
-    assert down["unverified"] == []
-    assert not any(ids for kinds in down["left"].values() for ids in kinds.values())
-    assert [v for v in seeded if d.run("volume", "inspect", v, check=False).returncode == 0] == []
+
+
+@pytest.mark.parametrize(("declared", "starts"), [
+    pytest.param(WITH_A_NUL, False, id="a-nul-in-a-path"),
+    pytest.param(TOO_MANY, True, id="too-many-paths"),
+])
+def test_a_warm_up_mounts_a_tmpfs_on_declared_paths_no_command_line_carries(
+        built, declared, starts) -> None:
+    """The real daemon takes the create as a request: each path is mounted as it is declared, and the
+    container is recorded, whether or not the runtime then starts it."""
+    with declaring(built, declared) as (stack, d, inspect):
+        with contextlib.nullcontext() if starts else pytest.raises(l2.DockerError, match="docker start"):
+            stack.warm_images(d)
+        destinations = assert_warm_up_mounts(stack, inspect, set(declared))
+        print("warm-up:", ascii([path[:12] for path in destinations[:6]]), "of", len(destinations))
 
 
 def test_restarts_during_a_live_run_keep_the_engine_and_a_queued_job_waits(built) -> None:

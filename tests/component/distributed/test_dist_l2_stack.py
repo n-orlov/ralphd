@@ -149,6 +149,8 @@ ENDING_IN_WHITESPACE = ["/sp ", "/tab\t", "/lf\n", "/cr\r", "/crlf\r\n", "/nbsp\
                  id="paths-that-need-quoting-or-cleaning"),
     pytest.param({"dist-worker": ["/cache", "/cache/", "/state/"]},
                  {"dist-worker": ["/cache", "/state"]}, id="one-path-spelled-twice"),
+    pytest.param({"dist-worker": ["\\x", "./\\y", "/z\\"]}, {"dist-worker": ["\\x", "\\y", "/z\\"]},
+                 id="backslashes"),
     pytest.param({"dist-worker": CRLF_PATHS}, {"dist-worker": CRLF_PATHS}, id="a-crlf-in-a-path"),
     pytest.param({"dist-worker": ENDING_IN_WHITESPACE}, {"dist-worker": ENDING_IN_WHITESPACE},
                  id="paths-ending-in-whitespace"),
@@ -191,6 +193,8 @@ def test_the_scenarios_own_volumes_are_mounted_where_the_image_declares_them(rig
     pytest.param("relative", "must be absolute", id="relative"),
     pytest.param("relative ", "must be absolute", id="relative-before-a-space"),
     pytest.param("/x/..", "can't be '/'", id="the-root"),
+    pytest.param("/x\\..", "can't be '/'", id="the-root-by-a-backslash"),
+    pytest.param("relative\0", "must be absolute", id="relative-in-a-request"),
 ])
 def test_a_declared_path_no_mount_may_take_ends_the_warm_up_with_nothing_made(rig, path, refusal):
     rig.daemon.image_volumes["dist-worker"] = [path]
@@ -199,6 +203,72 @@ def test_a_declared_path_no_mount_may_take_ends_the_warm_up_with_nothing_made(ri
     assert rig.daemon.objects() == []
 
 
+# Paths the daemon accepts and no argument list holds.
+NUL_PATHS = ["/a\0b", "/end\0", "/a\0\r\nb ", "/plain"]
+
+
+@pytest.mark.parametrize("declared", [
+    pytest.param(NUL_PATHS, id="a-nul-in-a-path"),
+    pytest.param(["/" + "/".join(["x" * 200] * 700), "/a\r\nb"], id="one-path-too-long"),
+    pytest.param([f"/{i}/" + "x" * 250 + "\r\n" for i in range(600)], id="too-many-paths"),
+])
+def test_declared_paths_no_command_line_carries_reach_the_daemon_as_they_are(rig, declared):
+    rig.daemon.image_volumes["dist-worker"] = declared
+    seen, started = [], []
+
+    def refuse_the_last(host, args):
+        made = rig.daemon.commands("create")
+        if args[:2] == ["start", "-a"] and len(made) == 2:
+            seen.extend(dict(box) for box in rig.daemon.state[""]["containers"].values())
+            started.append(args[2])
+            return Result(1, "", "planted: such a path cannot be mounted")
+
+    rig.daemon.fail.append(refuse_the_last)
+    with pytest.raises(l2.DockerError, match="planted"), rig.up():
+        pytest.fail("never up")
+    plain, asked = seen                             # the controller's warm-up and the worker's
+    assert sorted((m["Destination"], m["Type"]) for m in asked["mounts"]) == sorted(
+        (path, "tmpfs") for path in declared)
+    assert asked["labels"] == plain["labels"] and asked["args"] == plain["args"]
+    assert (asked["name"], asked["ref"]) == ("l2-att-1-warm-dist-worker",
+                                             rig.images.ref("dist-worker"))
+    assert {k: v for k, v in asked["flags"].items() if k not in ("--name", "--label")} == {
+        k: v for k, v in plain["flags"].items() if k not in ("--name", "--label")}
+    sent = [args for args, _ in rig.daemon.timeouts]
+    assert sent.count(["system", "dial-stdio"]) == 1
+    assert started[0] in rig.daemon.commands("rm")[0][1], "not removed by its recorded id"
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize(("answer", "error"), [
+    pytest.param("", "was not answered with a container", id="none"),
+    pytest.param('HTTP/1.1 201 Created\n\n{"Id": "00', "201 Created", id="cut-short"),
+    pytest.param("HTTP/1.1 499 status code 499\nContent-Length: 0\n\n", "499", id="given-up"),
+    pytest.param('HTTP/1.1 500 Internal Server Error\n\n{"message": "disk full"}\nHTTP/1.1 200 OK'
+                 "\n\nOK", "500 Internal.*disk full", id="an-error"),
+])
+def test_a_request_not_answered_with_an_id_leaves_no_container(rig, monkeypatch, answer, error):
+    """The daemon made the container all the same: only its label can find it."""
+    rig.daemon.image_volumes["dist-worker"] = NUL_PATHS
+    inner = rig.daemon.runner
+
+    def runner(argv, stdin, timeout):
+        res = inner(argv, stdin, timeout)
+        if argv[1:] == ["system", "dial-stdio"]:
+            assert len(rig.daemon.objects()) == 2
+            return Result(0, answer)
+        return res
+
+    monkeypatch.setattr(rig.daemon, "runner", runner)
+    began = rig.clock.now
+    with pytest.raises(l2.DockerError, match=error), \
+            rig.up(docker=rig.daemon.docker_for(rig.placement)):
+        pytest.fail("never up")
+    assert rig.daemon.objects() == []
+    assert rig.clock.now >= began + 5, "no listing late enough to prove that nothing appears"
+
+
+@pytest.mark.parametrize("declared", [["/data"], NUL_PATHS], ids=["plain", "nul"])
 @pytest.mark.parametrize("fault", [
     pytest.param(lambda rig: _reply_lost(rig, 1, DockerTimeout("planted")), id="reply-lost"),
     pytest.param(lambda rig: _start_fails(rig, DockerTimeout("planted")), id="start-times-out"),
@@ -206,8 +276,8 @@ def test_a_declared_path_no_mount_may_take_ends_the_warm_up_with_nothing_made(ri
         "image", "inspect"] and "Config.Volumes" in " ".join(a) and rig.daemon.commands("create")
         else None, id="the-second-image-will-not-be-inspected"),
 ])
-def test_a_warm_up_that_fails_on_an_image_with_volumes_leaves_no_volume(rig, fault):
-    rig.daemon.image_volumes.update({"dist-controller": ["/data"], "dist-worker": ["/data"]})
+def test_a_warm_up_that_fails_on_an_image_with_volumes_leaves_no_volume(rig, fault, declared):
+    rig.daemon.image_volumes.update({"dist-controller": declared, "dist-worker": declared})
     rig.daemon.fail.append(fault(rig))
     with pytest.raises(l2.DockerError, match="planted"), rig.up():
         pytest.fail("never up")
@@ -881,8 +951,9 @@ PREPARING = {f.__code__: f.__name__ for f in (
     l2.DistStack.prepare, l2.DistStack.warm_images, l2.DistStack._make, l2.DistStack._record)}
 
 
+@pytest.mark.parametrize("declared", [[], NUL_PATHS], ids=["plain", "nul"])
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
-def test_teardown_has_its_whole_reserve_wherever_preparing_ends(tmp_path, failure):
+def test_teardown_has_its_whole_reserve_wherever_preparing_ends(tmp_path, failure, declared):
     """A failure planted at each call ``prepare`` makes from the first warm-up container on, before
     the call and after it, one run each: none of them leaves the container behind."""
     points = []
@@ -891,6 +962,7 @@ def test_teardown_has_its_whole_reserve_wherever_preparing_ends(tmp_path, failur
         """One bring-up that fails at the nth point; False when there are fewer."""
         (tmp_path / f"{nth}").mkdir()
         rig = Rig(tmp_path / f"{nth}")
+        rig.daemon.image_volumes["dist-worker"] = declared
         _preparing_outlasts_the_deadline(rig)
         planted, seen = failure("planted"), []
 
@@ -1072,3 +1144,24 @@ def test_the_next_session_reaps_the_stack_a_killed_one_left(rig):
         assert stack.reaped["endpoint:local"] == {"containers": 3, "networks": 1, "volumes": 3}
         assert {labels["ralphd.ci"] for *_, labels in rig.daemon.objects()} == {"att-1"}
     assert rig.daemon.objects() == []
+
+
+def test_the_distributed_support_takes_no_argument_a_process_cannot_be_given():
+    d = DistFakeDaemon().factory("local", "key")
+    with pytest.raises(ValueError, match="null byte"):
+        d.run("create", "--name", "a\0b", "image")
+    with pytest.raises(OSError, match="Argument list too long"):
+        d.run("create", "--name", "x" * 128 * 1024, "image")
+
+
+@pytest.mark.parametrize(("more", "status"), [(0, "499"), (4096, "499"), (4097, "201")])
+def test_the_distributed_support_gives_up_a_request_whose_input_ends_with_it(more, status):
+    """As the daemon does, which reads on while it answers."""
+    daemon = DistFakeDaemon()
+    body = ('{"Image": "ralphd-l2-dist-worker:t", "Entrypoint": ["sh"], "Cmd": [], "Labels": {}, '
+            '"HostConfig": {"NetworkMode": "none", "Mounts": []}}')
+    answer = daemon.factory("local", "key").out(
+        "system", "dial-stdio", input="POST /containers/create?name=box HTTP/1.1\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n{body}" + "x" * more)
+    assert answer.split()[1] == status
+    assert len(daemon.objects()) == (status == "201")

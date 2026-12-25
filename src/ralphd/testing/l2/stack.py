@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import FrameType
+from urllib.parse import urlencode
 
 from .docker import (
     CREATED_LABEL,
@@ -631,6 +632,39 @@ def _mount_value(*fields: str, dst: str) -> str:
     return line.replace("\r\n", "\r\r\n")
 
 
+def _fits_a_command_line(args: Sequence[str]) -> bool:
+    """Whether a process can be given ``args``: no argument may hold a NUL or be longer than 128 KiB,
+    the bound kept here for all of them together."""
+    return not any("\0" in x for x in args) and sum(len(x.encode()) + 1 for x in args) < 128 * 1024
+
+
+def _create_request(name: str, config: Mapping) -> str:
+    """What ``docker system dial-stdio`` is to write to the daemon to create the container ``name``.
+
+    ``dial-stdio`` ends the connection's sending half with its input, and the daemon gives up a create
+    whose connection has ended. It looks for that by reading on while it answers, so a second request
+    follows, of more than the 4 KiB it may have read already; the answer to it closes the
+    connection."""
+    body = json.dumps(config)                            # ASCII: as many bytes as characters
+    return (f"POST /containers/create?{urlencode({'name': name})} HTTP/1.1\r\nHost: docker\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+            f"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nX-Fill: {'x' * 8192}"
+            "\r\n\r\n")
+
+
+def _created_id(d: Docker, answer: str) -> str:
+    """The container's id in the answer of ``d``'s daemon to ``_create_request``."""
+    status, _, rest = answer.partition("\n")
+    try:
+        said = json.JSONDecoder().raw_decode(rest, rest.index("{"))[0]
+    except ValueError:                                   # no body, or one cut short
+        said = {}
+    if status.split()[1:2] != ["201"] or not said.get("Id"):
+        raise DockerError(d._redact(f"create on endpoint:{d.key} was not answered with a container: "
+                                    f"{status[:80]!r} {str(said.get('message', ''))[-2000:]}"))
+    return said["Id"]
+
+
 class _Bounded(Docker):
     """``inner`` with every command's timeout cut by ``cap``, and its record written by ``emit``."""
 
@@ -784,13 +818,15 @@ class DistStack(Stack):
             return f"{role} logs: unavailable ({exc})"
 
     # ---- bring-up -----------------------------------------------------------------------
-    def _make(self, d: Docker, kind: str, *args: str) -> str:
-        """Create one object and record it. Until its id is recorded it counts as unanswered: the
-        daemon may have made it, or be making it still, and only its label can find it."""
+    def _make(self, d: Docker, kind: str, *args: str, input: str | None = None,
+              read: Callable[[str], str] = str) -> str:
+        """Create one object and record its id, which ``read`` finds in the command's output. Until
+        it is recorded it counts as unanswered: the daemon may have made it, or be making it still,
+        and only its label can find it."""
         self._cap(0)                     # past the body's time nothing is asked of the daemon
         with self._lock:
             self._unanswered += 1
-        oid = d.out(*args)
+        oid = read(d.out(*args, input=input))
         self._record(self.endpoint, kind, oid)
         with self._lock:
             self._unanswered -= 1
@@ -815,14 +851,26 @@ class DistStack(Stack):
         """Start each role's image once and let it end (``WARM_IMAGE``), with a tmpfs on every path
         it declares as a volume. The container is made and recorded before it is started, so
         teardown removes it with the rest; one whose ``create`` reply never came is found there by
-        its label."""
+        its label. Paths that no command line can carry (the daemon accepts a NUL in one, or more of
+        them than an argument list holds) are sent to the daemon as they are."""
         for role in sorted(set(self.roles.values())):
-            over = [x for target in self._declared_volumes(d, role)
-                    for x in ("--mount", _mount_value("type=tmpfs", dst=target))]
-            cid = self._make(d, "container", "create", "--name", self.name(f"warm-{role}"),
-                             "--network", "none", *over,
-                             *label_args("--label", self.labels(**{ROLE_LABEL: "warm"})),
-                             "--entrypoint", "sh", self.images.ref(role), "-c", WARM_IMAGE)
+            targets, image = self._declared_volumes(d, role), self.images.ref(role)
+            name, labels = self.name(f"warm-{role}"), self.labels(**{ROLE_LABEL: "warm"})
+            create = ["create", "--name", name, "--network", "none",
+                      *[x for target in targets
+                        for x in ("--mount", _mount_value("type=tmpfs", dst=target))],
+                      *label_args("--label", labels), "--entrypoint", "sh", image, "-c", WARM_IMAGE]
+            if _fits_a_command_line(create):
+                cid = self._make(d, "container", *create)
+            else:
+                cid = self._make(d, "container", "system", "dial-stdio",
+                                 read=functools.partial(_created_id, d),
+                                 input=_create_request(name, {
+                                     "Image": image, "Entrypoint": ["sh"], "Cmd": ["-c", WARM_IMAGE],
+                                     "Labels": labels, "HostConfig": {
+                                         "NetworkMode": "none",
+                                         "Mounts": [{"Type": "tmpfs", "Target": target}
+                                                    for target in targets]}}))
             d.run("start", "-a", cid)
 
     def prepare(self) -> None:

@@ -1,6 +1,8 @@
 """What only the distributed L2 stack asks of a fake docker daemon: ``create`` with an entrypoint,
-a ``start -a`` that runs what was created to its end, an image's declared volumes, the volume the
-daemon makes for each of those a container mounts nothing on, and each command's subprocess bound.
+the same create as a request over ``docker system dial-stdio``, a ``start -a`` that runs what was
+created to its end, an image's declared volumes, the volume the daemon makes for each of those a
+container mounts nothing on, what no process can be given as an argument, and each command's
+subprocess bound.
 
 ``DistStackDaemon`` extends a fake that dispatches the docker argv and runs containers; the class
 that combines the two names it: ``class Daemon(DistStackDaemon, TheFake)``."""
@@ -8,15 +10,20 @@ that combines the two names it: ``class Daemon(DistStackDaemon, TheFake)``."""
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import json
 import posixpath
 import re
+from urllib.parse import parse_qs, urlsplit
 
-from ralphd.testing.l2.docker import Result
+from ralphd.testing.l2.docker import Result, label_args
 
 # An image ref's role: what follows the registry path or the local prefix, without the tag.
 LOCAL_PREFIX = "ralphd-l2-"
+ARGUMENT_LIMIT = 128 * 1024     # bytes, the NUL at its end included: Linux's bound for one argument
+READ_AHEAD = 4096               # how far past a request's body the daemon may have read already
+API_MOUNT = "--api-mount"       # one entry of a request's Mounts, as a fake `create` lists it
 
 
 def _role(ref: str) -> str:
@@ -29,20 +36,53 @@ def _clean(path: str) -> str:
 
 
 def _mount(value: str) -> dict:
-    """One ``--mount`` value as ``docker inspect`` lists it under ``Mounts``, read as the command
-    line reads it (one line of CSV that drops the CR of a CRLF, no value with whitespace around it)
-    and then as the daemon does (an absolute destination other than ``/``, cleaned). Raises
-    ``ValueError`` with the refusal."""
+    """One ``--mount`` value as the command line reads it: one line of CSV that drops the CR of a
+    CRLF, no value with whitespace around it. Raises ``ValueError`` with the refusal."""
     line = io.StringIO(value.replace("\r\n", "\n"), newline="")
     keys = dict(field.partition("=")[::2] for field in next(csv.reader(line, strict=True)))
     if any(x != x.strip() for x in keys.values()):
         raise ValueError("value should not have whitespace")
-    if not keys["dst"].startswith("/"):
-        raise ValueError(f"invalid mount path: {keys['dst']!r} mount path must be absolute")
-    destination = _clean(keys["dst"])
-    if destination == "/":
+    return {"Type": keys["type"], "Source": keys.get("src", ""), "Target": keys["dst"]}
+
+
+def _placed(mount: dict) -> dict:
+    """A mount asked of the daemon as ``docker inspect`` lists it under ``Mounts``, its destination
+    cleaned. One that is not absolute or is ``/``, a backslash read as a slash for both, raises
+    ``ValueError`` with the refusal."""
+    read = mount["Target"].replace("\\", "/")
+    if not read.startswith("/"):
+        raise ValueError(f"invalid mount path: {mount['Target']!r} mount path must be absolute")
+    if _clean(read) == "/":
         raise ValueError("invalid specification: destination can't be '/'")
-    return {"Type": keys["type"], "Name": keys.get("src", ""), "Destination": destination}
+    return {"Type": mount["Type"], "Name": mount.get("Source", ""),
+            "Destination": _clean(mount["Target"])}
+
+
+def _requested(sent: str) -> list[str] | None:
+    """The ``create`` that a request sent over ``dial-stdio`` stands for, or None when the input ends
+    where the daemon sees it end while it answers, and gives the request up."""
+    head, _, rest = sent.partition("\r\n\r\n")
+    first, *headers = head.split("\r\n")
+    method, target, _version = first.split(" ")
+    url = urlsplit(target)
+    if (method, url.path) != ("POST", "/containers/create"):
+        raise AssertionError(f"fake daemon: unsupported request {first!r}")
+    length = int(dict(line.split(": ", 1) for line in headers)["Content-Length"])
+    if len(rest) - length <= READ_AHEAD:
+        return None
+    asked = json.loads(rest[:length])
+    [name], [entrypoint] = parse_qs(url.query)["name"], asked["Entrypoint"]
+    host = asked["HostConfig"]
+    return ["create", "--name", name, "--network", host["NetworkMode"],
+            *[x for mount in host["Mounts"] for x in (API_MOUNT, json.dumps(mount))],
+            *label_args("--label", asked["Labels"]), "--entrypoint", entrypoint, asked["Image"],
+            *asked["Cmd"]]
+
+
+def _answer(status: str, body: dict | None) -> Result:
+    """The daemon's answer to a request, as the command's output reads in text mode."""
+    text = json.dumps(body) if body is not None else ""
+    return Result(0, f"HTTP/1.1 {status}\nContent-Length: {len(text)}\n\n{text}")
 
 
 class DistStackDaemon:
@@ -54,7 +94,18 @@ class DistStackDaemon:
     def runner(self, argv: list[str], stdin: str | None, timeout: float) -> Result:
         args = argv[3:] if argv[1:2] == ["--host"] else argv[1:]
         self.timeouts.append((args, timeout))
-        return super().runner(argv, stdin, timeout)
+        if any("\0" in x for x in argv):
+            raise ValueError("embedded null byte")
+        if any(len(x.encode()) >= ARGUMENT_LIMIT for x in argv):
+            raise OSError(errno.E2BIG, "Argument list too long", "docker")
+        if args != ["system", "dial-stdio"]:
+            return super().runner(argv, stdin, timeout)
+        create = _requested(stdin or "")                # logged, and failed by a test, as a create
+        if create is None:
+            return _answer("499 status code 499", None)
+        res = super().runner([*argv[:len(argv) - len(args)], *create], None, timeout)
+        return (_answer("201 Created", {"Id": res.stdout.strip(), "Warnings": []})
+                if res.returncode == 0 else _answer("400 Bad Request", {"message": res.stderr}))
 
     def _dispatch(self, host: str, st: dict, a: list[str]) -> Result:
         if a[:2] == ["image", "inspect"] and "--format" in a \
@@ -91,9 +142,13 @@ class DistStackDaemon:
 
     def _run(self, st: dict, a: list[str]) -> Result:
         try:
-            mounts = [_mount(a[i + 1]) for i, flag in enumerate(a) if flag == "--mount"]
+            mounts = [_placed(_mount(a[i + 1]) if flag == "--mount" else json.loads(a[i + 1]))
+                      for i, flag in enumerate(a) if flag in ("--mount", API_MOUNT)]
         except ValueError as exc:                       # refused before anything is made
             return Result(1, "", str(exc))
+        while API_MOUNT in a:                           # no flag of the fake this extends
+            i = a.index(API_MOUNT)
+            a = a[:i] + a[i + 2:]
         covered = {mount["Destination"] for mount in mounts}
         if len(covered) < len(mounts):
             return Result(1, "", "Duplicate mount point")
