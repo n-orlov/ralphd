@@ -148,19 +148,16 @@ def find_unguarded_child_engine_spawns(root: Path) -> list[tuple[str, int, str]]
     violations: list[tuple[str, int, str]] = []
     for path in sorted(root.rglob("*.py")):
         text = path.read_text()
-        rel = path.relative_to(root).as_posix()
-        if "RALPHD_ENGINE" not in text:
-            # Every finding needs the name in the file, so there is nothing to parse for. Python
-            # also takes other forms of its letters (NFKC) for the name: reported without parsing.
-            folded = unicodedata.normalize("NFKC", text)
-            if "RALPHD_ENGINE" in folded:
-                line = folded.count("\n", 0, folded.index("RALPHD_ENGINE")) + 1
-                violations.append((rel, line, f"RALPHD_ENGINE in disguise at {rel}:{line}"))
+        # Every finding needs the name in the file, so without it there is nothing to parse for.
+        # Python also reads other forms of its letters as the name (it folds names with NFKC).
+        if ("RALPHD_ENGINE" not in text
+                and "RALPHD_ENGINE" not in unicodedata.normalize("NFKC", text)):
             continue
         try:
             tree = ast.parse(text, filename=str(path))
         except SyntaxError:
             continue
+        rel = path.relative_to(root).as_posix()
         violations.extend(_scan_module(tree, text, rel))
     return violations
 
@@ -263,8 +260,9 @@ def test_mutation_b_a_compliant_spawn_is_not_flagged(tmp_path):
 
 
 def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
-    """The text filter: only a file that names `RALPHD_ENGINE` is parsed, and
-    a planted spawn in such a file is still reported."""
+    """The text filter: only a file that names `RALPHD_ENGINE`, in whatever
+    letters Python reads as that name, is parsed, and the scan rules alone
+    decide what is reported in it."""
     (tmp_path / "test_planted_named.py").write_text(
         "import subprocess\n"
         "\n"
@@ -279,6 +277,11 @@ def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
         "import subprocess\n"
         "subprocess.run([\uff32ALPHD_ENGINE, \"start\"])\n"
     )
+    (tmp_path / "test_planted_wide_letter_compliant.py").write_text(
+        "import subprocess\n"
+        "def test_good_spawn():\n"
+        "    subprocess.run([\uff32ALPHD_ENGINE, \"start\"], env={\"HOME\": \"/tmp/x\"})\n"
+    )
     parsed: list[str] = []
     real_parse = ast.parse
 
@@ -289,7 +292,11 @@ def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
     monkeypatch.setattr(ast, "parse", recording_parse)
     violations = find_unguarded_child_engine_spawns(tmp_path)
     monkeypatch.undo()
-    assert parsed == ["test_planted_named.py"]
+    assert parsed == [
+        "test_planted_named.py",
+        "test_planted_wide_letter.py",
+        "test_planted_wide_letter_compliant.py",
+    ]
     assert [v[:2] for v in violations] == [
         ("test_planted_named.py", 4),
         ("test_planted_wide_letter.py", 2),
