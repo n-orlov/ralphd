@@ -1,0 +1,382 @@
+"""The worker's ingestion of an engine's events into its buffer (PRD P.10).
+
+For each ``pending`` or ``live`` record whose engine the launcher identifies (``live``, or ``exited``
+even where the worker never read ``live``; a ``starting`` one is waited for), `read_history` takes the
+source's new complete lines up to the engine's durable mark [``ingest_within_mark``] and recomputes
+the chained hash from the last buffered event to that mark, which it must equal
+[``prefix_verified_before_send``]. Only then is each line buffered, one record per event, so a
+restart or a trim resumes from verified state. Bytes past the mark, a partial last line among them,
+are never read, but left for a later look; after the engine's exit nothing more can cover them
+[``final_mark_equals_source``].
+
+A ``pending`` record whose engine the launcher reads ``live`` is first written ``live``, durably, and
+`Ingestor` tells `live` of it before it buffers anything of that engine: the link's `live` frame goes
+before its events. A write that failed, even one that left the record reading ``live``, is made again
+first, and nothing of that engine is buffered until it succeeds. An engine first seen ``exited`` leaves
+its record ``pending``.
+
+A launcher state that only a manifest can tell the controller of has no frame of its own:
+``ambiguous`` or ``unreadable``, or, beside a ``live`` record, one that says the engine never started.
+`Ingestor` then asks for a new `hello` (`unproven`), which carries it, at each look until one is due,
+and never again for that assignment.
+
+`Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
+or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
+start, or by a frame of a link. An exited engine's source is read once.
+
+After each look `Ingestor` asks for the completion tuple (``ralphd.dist.worker.completion``), of an
+exited engine and of an assignment the launcher never started, and writes it into the record before
+`buffered` is told, so a link sends no tuple its record does not hold. A write that failed, even one
+that left the record reading as complete, is made again first.
+
+A history that is **unavailable** is never taken short: nothing more of it is buffered, and the
+report, one of `CASES`, goes to the evidence log and from there to the controller, on the live link
+at once and in every `hello` until it is acknowledged. The controller holds the run
+``history_unavailable``.
+
+`read_event` reads one buffered event back to send it (``ralphd.dist.worker.session``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import sys
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
+
+from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, seam
+from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
+from ralphd.dist.protocol.manifest import COMPLETE_STATES, HISTORY_KIND
+from ralphd.dist.worker import completion
+from ralphd.dist.worker.launcher_client import LauncherMismatch
+from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
+
+# the seconds between two looks at the sources, while one may have more to give
+INGEST_PAUSE = 1
+# why a history is unavailable
+CASES: tuple[str, ...] = (
+    "source_missing",
+    "source_replaced",
+    "shorter_than_offset",
+    "shorter_than_mark",
+    "hash_differs",
+    "unreadable",
+    "longer_after_exit",
+    "mark_missing",
+    "mark_other_source",
+    "final_mark_differs",
+)
+
+# `query(run, assignment)`: the launcher's reply to that request (``launcher_wire``)
+Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
+# `report(entry)`: send one logged evidence entry on the live link, if there is one
+Report = Callable[[Mapping[str, Any]], Awaitable[None]]
+# the launcher states that prove nothing of an assignment (P.8 row 1)
+UNPROVEN: tuple[str, ...] = ("ambiguous", "unreadable")
+
+
+class HistoryUnavailable(Exception):
+    """The source cannot give the events that follow the verified ones; `case` is one of `CASES`."""
+
+    def __init__(self, case: str) -> None:
+        super().__init__(case)
+        self.case = case
+
+
+def read_history(
+    run_dir: str,
+    run: str,
+    epoch: int,
+    *,
+    last: Mapping[str, Any] | None,
+    identity: tuple[str, str] | None = None,
+    exited: bool = False,
+    final: Any = None,
+    fs: Filesystem = REAL,
+) -> tuple[list[dict[str, Any]], tuple[str, str]]:
+    """The buffer records of the events verified after `last`, the last buffered one, and the
+    source's identity (device and inode).
+
+    `identity` is the source's as first read; `last` says it too. `exited` says the
+    engine was seen to have exited before this read, and `final` is then its exit record's final
+    mark, when it has one. `HistoryUnavailable` otherwise.
+    """
+    if last is not None:
+        identity = (last["device"], last["inode"])
+        start, offset, count, chain = last["start"], last["end"], last["seq"], last["chain"]
+    else:
+        start, offset, count, chain = 0, 0, 0, engine_records.EMPTY_CHAIN
+    # the mark first: the source only grows, so it holds at least what the mark read before says
+    mark, mark_case = None, "mark_missing"
+    try:
+        mark = read_record(engine_records.mark_path(run_dir, epoch), engine_records.MARK_FIELDS, fs)
+    except UnreadableRecord:
+        mark_case = "unreadable"
+    try:
+        fd, status = fs.open_read(engine_records.source_path(run_dir, epoch))
+    except FileNotFoundError:
+        raise HistoryUnavailable("source_missing") from None
+    except (OSError, UnreadableRecord):
+        raise HistoryUnavailable("unreadable") from None
+    try:
+        found = (str(status.st_dev), str(status.st_ino))
+        if identity is not None and found != identity:
+            raise HistoryUnavailable("source_replaced")
+        if mark is None:
+            # a missing mark says nothing of how far the source is durable: never that it is 0 bytes
+            if mark_case != "mark_missing" or seam.enabled("mark_required"):
+                raise HistoryUnavailable(mark_case)
+            empty = {"length": 0, "count": 0, "chain": engine_records.EMPTY_CHAIN}
+            mark = {"device": found[0], "inode": found[1], **empty}
+        if (mark["device"], mark["inode"]) != found:
+            raise HistoryUnavailable("mark_other_source")
+        if status.st_size < offset:
+            raise HistoryUnavailable("shorter_than_offset")
+        if status.st_size < mark["length"]:
+            raise HistoryUnavailable("shorter_than_mark")
+        # a partial last line, or a whole one no mark says is durable
+        if exited and status.st_size > mark["length"] and seam.enabled("final_mark_equals_source"):
+            raise HistoryUnavailable("longer_after_exit")
+        stop = mark["length"] if seam.enabled("ingest_within_mark") else status.st_size
+        try:
+            data = fs.read_range(fd, start, stop)
+        except OSError:
+            raise HistoryUnavailable("unreadable") from None
+    finally:
+        os.close(fd)
+    if last is not None and hashlib.sha256(data[: offset - start]).hexdigest() != last["sha256"]:
+        raise HistoryUnavailable("hash_differs")
+
+    reached = (count, chain) if offset == mark["length"] else None
+    records: list[dict[str, Any]] = []
+    end = offset
+    # the last piece has no newline: a partial line, left until it is complete
+    for piece in data[offset - start :].split(b"\n")[:-1]:
+        line = piece + b"\n"
+        count += 1
+        chain = engine_records.chain_hash(chain, line)
+        records.append(
+            {
+                "run": run,
+                "epoch": epoch,
+                "seq": count,
+                "device": found[0],
+                "inode": found[1],
+                "start": end,
+                "end": end + len(line),
+                "sha256": hashlib.sha256(line).hexdigest(),
+                "chain": chain,
+            }
+        )
+        end += len(line)
+        if end == mark["length"]:
+            reached = (count, chain)
+    if reached != (mark["count"], mark["chain"]) and seam.enabled("prefix_verified_before_send"):
+        raise HistoryUnavailable("hash_differs")
+    if exited and final is not None:
+        verified = {"device": found[0], "inode": found[1], "length": end, "count": count, "chain": chain}
+        # `final` is what the launcher said, judged as its bytes: never compared as a value
+        if codec.canonical_dumps(final) != codec.canonical_dumps(verified):
+            raise HistoryUnavailable("final_mark_differs")
+    return records, found
+
+
+def read_event(run_dir: str, event: Mapping[str, Any], fs: Filesystem = REAL) -> Any:
+    """The content of one buffered event, read back from its source at the offsets its record keeps.
+
+    `HistoryUnavailable` when the source no longer gives that line.
+    """
+    try:
+        fd, status = fs.open_read(engine_records.source_path(run_dir, event["epoch"]))
+    except FileNotFoundError:
+        raise HistoryUnavailable("source_missing") from None
+    except (OSError, UnreadableRecord):
+        raise HistoryUnavailable("unreadable") from None
+    try:
+        if (str(status.st_dev), str(status.st_ino)) != (event["device"], event["inode"]):
+            raise HistoryUnavailable("source_replaced")
+        if status.st_size < event["end"]:
+            raise HistoryUnavailable("shorter_than_offset")
+        try:
+            line = fs.read_range(fd, event["start"], event["end"])
+        except OSError:
+            raise HistoryUnavailable("unreadable") from None
+    finally:
+        os.close(fd)
+    if hashlib.sha256(line).hexdigest() != event["sha256"]:
+        raise HistoryUnavailable("hash_differs")
+    try:
+        return codec.decode(line)
+    except codec.CodecError:
+        raise HistoryUnavailable("unreadable") from None
+
+
+class Ingestor:
+    def __init__(
+        self,
+        *,
+        store: WorkerRecords,
+        query: Query,
+        report: Report,
+        run_root: str | os.PathLike[str],
+        clock: Clock,
+        buffered: Callable[[], Awaitable[None]] | None = None,
+        live: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        unproven: Callable[[str], bool] | None = None,
+        fs: Filesystem = REAL,
+    ) -> None:
+        """`fs` reads the engines' files. `buffered` is told after each look, for the link to send
+        what there now is. `live` is told of each record once it is written ``live``. `unproven` is
+        asked for a new `hello` on behalf of an assignment, and is false while it cannot give one."""
+        self.store = store
+        self.query = query
+        self.report = report
+        self.buffered = buffered
+        self.live = live
+        self.unproven = unproven
+        self._told: set[str] = set()  # assignments a new `hello` was given for
+        self._due: set[str] = set()  # and those it is still to be given for
+        self.run_root = os.fspath(run_root)
+        self.clock = clock
+        self.fs = fs
+        self._done: set[str] = set()  # assignments with nothing more to take: ended, or reported lost
+        self._wake = asyncio.Event()
+
+    def wake(self) -> None:
+        """Look again now."""
+        self._wake.set()
+
+    async def run(self) -> None:
+        """Ingest at once, at each `wake` and, while `ingest` asks for it, after every
+        `INGEST_PAUSE` seconds, until cancelled."""
+        while True:
+            self._wake.clear()
+            timer = self.clock.call_later(INGEST_PAUSE, self._wake.set) if await self.ingest() else None
+            try:
+                await self._wake.wait()
+            finally:
+                if timer is not None:
+                    timer.cancel()
+
+    async def ingest(self) -> bool:
+        """One look at every record that may have events to take, then every unacknowledged report
+        handed to `report`. Whether to look again without being woken: what cannot be read or written
+        now is tried again, and a starting or live engine may have more."""
+        try:
+            records = self.store.assignments()
+            self._done.update(entry["body"]["assignment"] for entry in self._reports())
+        except (ScanFailed, UnreadableRecord) as exc:
+            print(f"worker: nothing is ingested: {exc}", file=sys.stderr, flush=True)
+            return True
+        again = False
+        for record in records:
+            owed = self.store.completion_owed(record["assignment"]) and record["state"] in COMPLETE_STATES
+            if owed or (record["state"] in ("pending", "live") and record["assignment"] not in self._done):
+                try:
+                    if owed:
+                        await self._write_completion(record, record["state"], record["completion"], record["reason"])
+                    else:
+                        again = await self._take(record) or again
+                except (OSError, UnreadableRecord, ScanFailed, RecordConflict) as exc:
+                    print(f"worker: {record['assignment']} is not ingested: {exc}", file=sys.stderr, flush=True)
+                    again = True
+        try:
+            if self.store.evidence_owed():
+                await self.store.settle_evidence()
+            reports = self._reports()
+        except (OSError, ScanFailed, UnreadableRecord) as exc:
+            print(f"worker: no evidence is sent: {exc}", file=sys.stderr, flush=True)
+            return True
+        for entry in reports:
+            await self.report(entry)
+        if self.buffered is not None:
+            await self.buffered()
+        for assignment in sorted(self._due):
+            if self.unproven(assignment):
+                self._due.remove(assignment)
+                self._told.add(assignment)
+        return again or bool(self._due)
+
+    def _reports(self) -> list[dict[str, Any]]:
+        return [entry for entry in self.store.evidence() if entry["kind"] == HISTORY_KIND]
+
+    async def _take(self, record: Mapping[str, Any]) -> bool:
+        """Buffer what one record's source newly gives; whether it may give more later."""
+        run, assignment, epoch = record["run"], record["assignment"], record["epoch"]
+        try:
+            reply = launcher_wire.decode_query_reply(await self.query(run, assignment))
+        except (EOFError, codec.CodecError, LauncherMismatch) as exc:
+            print(f"worker: the launcher's state of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
+            return True
+        self._tell(record, reply["state"])
+        if reply["state"] in frames.NEVER_STARTED_OUTCOME:
+            await self._complete(record, reply)
+            return False
+        if reply["state"] not in ("live", "exited"):
+            return reply["state"] == "starting"
+        if self.store.live_owed(assignment) or (reply["state"] == "live" and record["state"] == "pending"):
+            # no await between the write and `live`: a write that waited for a scan's turn then
+            # finds the session of that scan's link
+            written = await self.store.mark_live(assignment)
+            if self.live is not None:
+                await self.live(written)
+        buffered = self.store.buffer(run, epoch)
+        try:
+            events, identity = read_history(
+                os.path.join(self.run_root, run),
+                run,
+                epoch,
+                last=buffered[-1] if buffered else None,
+                identity=self.store.source(run, epoch),
+                exited=reply["state"] == "exited",
+                final=reply["mark"],
+                fs=self.fs,
+            )
+        except HistoryUnavailable as lost:
+            body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
+            await self.store.log_evidence(HISTORY_KIND, body)
+            self._done.add(assignment)
+            return False
+        await self.store.record_source(run, epoch, *identity)
+        for event in events:
+            await self.store.buffer_event(event)
+        await self._complete(record, reply)
+        if reply["state"] == "live":
+            return True
+        self._done.add(assignment)
+        return False
+
+    def _tell(self, record: Mapping[str, Any], state: str) -> None:
+        """Note that a new `hello` is due when the controller can learn of `state` from a manifest
+        alone."""
+        assignment = record["assignment"]
+        lost = record["state"] == "live" and (state == "none" or state in frames.NEVER_STARTED_OUTCOME)
+        if self.unproven is None or assignment in self._told | self._due or not (state in UNPROVEN or lost):
+            return
+        self._due.add(assignment)
+        print(f"worker: a new hello is due: the launcher reads {assignment} {state}", file=sys.stderr, flush=True)
+
+    async def _complete(self, record: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
+        """Write the completion tuple of `record` into it, when `reply` and what was ingested give
+        one."""
+        run, epoch = record["run"], record["epoch"]
+        built = completion.construct(
+            record,
+            reply,
+            run_dir=os.path.join(self.run_root, run),
+            buffered=self.store.buffer(run, epoch),
+            source=self.store.source(run, epoch),
+        )
+        if built is not None:
+            await self._write_completion(record, *built, reply["reason"])
+
+    async def _write_completion(
+        self, record: Mapping[str, Any], state: str, held: Mapping[str, Any], reason: str | None
+    ) -> None:
+        if state == "finished":
+            await self.store.finish(record["assignment"], held)
+        else:
+            await self.store.never_start(record["assignment"], held, reason)

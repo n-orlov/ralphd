@@ -118,6 +118,10 @@ class FakeDaemon:
             return Result(0, a[-1] + "\n") if res.returncode == 0 else res
         if a[0] == "run":
             return self._run(st, a)
+        if a[0] in ("start", "stop", "restart"):
+            return self._lifecycle(st, a)
+        if a[:2] in (["network", "connect"], ["network", "disconnect"]):
+            return self._network(st, a)
         if a[0] == "port":
             return Result(0, "0.0.0.0:49153\n")
         if a[0] == "exec":
@@ -238,6 +242,33 @@ class FakeDaemon:
         st["containers"][oid] = {"labels": self._labels(a), "name": name, "ref": a[i],
                                  "flags": flags, "args": a[i + 1:]}
         return Result(0, oid + "\n")
+
+    def _lifecycle(self, st: dict, a: list[str]) -> Result:
+        """``docker start|stop|restart ID``. A container that ``run`` made has been started once."""
+        box = st["containers"].get(a[-1])
+        if box is None:
+            return Result(1, "", f"No such container: {a[-1]}")
+        if a[0] != "stop":
+            box["starts"] = box.get("starts", 1) + 1
+        box["state"] = "exited" if a[0] == "stop" else "running"
+        return Result(0, a[-1] + "\n")
+
+    def _network(self, st: dict, a: list[str]) -> Result:
+        """``docker network connect [--alias A] NET ID`` and ``network disconnect NET ID``."""
+        net, cid = a[-2], a[-1]
+        box = st["containers"].get(cid)
+        if box is None or net not in st["networks"]:
+            return Result(1, "", f"No such container or network: {cid} {net}")
+        name = st["networks"][net]["name"]
+        networks = box.setdefault("networks", {       # until first changed, those it was run with
+            n: set(box["flags"].get("--network-alias", [])) for n in box["flags"].get("--network", [])})
+        if (name in networks) == (a[1] == "connect"):
+            return Result(1, "", f"{cid}: cannot {a[1]} network {name}")
+        if a[1] == "disconnect":
+            del networks[name]
+        else:
+            networks[name] = {a[i + 1] for i, x in enumerate(a) if x == "--alias"}
+        return Result(0)
 
     def _ls(self, table: dict, a: list[str]) -> Result:
         want = [a[i + 1].removeprefix("label=") for i, x in enumerate(a) if x == "--filter"]

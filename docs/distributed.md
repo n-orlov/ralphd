@@ -1,0 +1,1916 @@
+# Distributed runs (v1.0): controller, workers, launcher and catalogue
+
+This page is the specification of the `ralphd.dist` package (`src/ralphd/dist/`), the v1.0
+distributed-run foundation: a controller that owns a durable SQLite catalogue, workers that connect
+outward to it, and a launcher that starts and watches one engine per run on a worker's node. Test
+support lives in `src/ralphd/testing/distfake/`. Nothing in 0.x imports the package and nothing in it
+imports the 0.x engine, CLI or harness; `websockets` is its only third-party dependency.
+
+The page is written in the present tense and describes what the code defines. A docs test
+(`tests/component/docs/test_dist_docs.py`) reads the code's registries and fails when a name the code
+defines is missing from the place on this page that owns it: a frame type from the table of "Frame
+types", an admin verb from the verb table of "The admin interface", a refusal reason from the tables of
+that section and of the D.3 matrix, a hold or stop cause from the tables of the D.3 matrix, and a
+catalogue table from "Tables".
+
+The guarantee in one paragraph: across disconnects, restarts and uncertain evidence the system keeps
+one event stream per run, applies each command once, and never lets a run execute in two places. When
+it cannot prove agreement it holds the run, or stops the controller, and records why; it never guesses,
+replaces an uncertain execution or changes a committed verdict.
+
+## Frames and versioning
+
+The worker connects to the controller over a websocket (`ws://` on loopback, `wss://` with a verified
+certificate otherwise). Every frame is one text message holding one canonical JSON object. The
+`hello` frame carries the protocol version; an unsupported version, a binary message and the reserved
+`log` and `service` frame types are refused. Frame types, their schemas and which of them are numbered
+on a link are listed here as the frames module defines them.
+
+### The codec
+
+`ralphd.dist.protocol.codec` decodes every frame and every command's canonical arguments before
+anything is compared. Canonical JSON has sorted keys, no whitespace and UTF-8 text, so equal values
+have equal bytes, and a stored binding must equal its own canonical form byte for byte. Every number is
+a JSON integer in [0, 2^53): a float form (`2.0`), a string, a boolean or `null` where a number is
+required, a negative value, 2^53 or more, `NaN` and the infinities are refused. So are duplicate object
+keys, invalid UTF-8 (a lone surrogate escape too), unknown fields and missing fields. Epoch, seq,
+generation, link number and attempt must be at least 1; positions, offsets and counts at least 0, with
+`0` meaning no event. A numeric `null` is allowed only where a schema declares the field nullable (an
+unbound worker's hello). Nesting is never a refusal: a value of any depth decodes and encodes, whatever
+the interpreter's recursion limit, so a judged field reaches its own rule however deep it is. The same
+refusals apply inside canonical command arguments.
+
+### Frame types
+
+`ralphd.dist.protocol.frames` defines every frame type, its schema and whether it is numbered, and
+decodes only through the codec. Every frame carries `type`. A `hello` carries no link id; every other
+frame carries the controller-chosen `link` id and the connection `attempt`, each at least 1. A
+**numbered** frame, one that changes durable state at its receiver, also carries `number`, the link
+number from 1 after `welcome`, in the order of the sender's durable changes.
+
+| Type | Sender | Numbered | Carries |
+|---|---|---|---|
+| `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest` |
+| `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
+| `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
+| `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the binding commit's `generation` |
+| `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
+| `accepted` | worker | yes | run, epoch, assignment |
+| `live` | worker | yes | run, epoch, assignment |
+| `events` | worker | yes | run, epoch, assignment, events as (`seq`, `content`) |
+| `finished` | worker | yes | run, the completion `tuple` (assignment, epoch, outcome, evidence, final) and the launcher's own state, outcome, evidence and final `mark` |
+| `result` | worker | yes | command id, run, epoch, assignment, `answer`, `result`, evidence `source` |
+| `evidence` | worker | yes | evidence entry `id`, `kind`, `body` |
+| `evidence_ack` | controller | yes | the acknowledged evidence `id`, the recording commit's `generation` |
+| `link_ack` | either | no | each acknowledged number's disposition, `applied` or `refused` |
+| `event_ack` | controller | no | run, epoch, the committed position and its commit's `generation` |
+| `nack` | either | no | the first `missing` number |
+| `position_query` | worker | no | run and epoch |
+| `heartbeat` | either | no | nothing |
+
+Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
+acknowledged. Every frame a commit causes carries that commit's `generation` (`welcome`,
+`assignment` and `resend` the issue generation, `command` and `lookup` the binding commit's, however
+late they are sent, `evidence_ack` and `event_ack` the recording commit's). A command's `arguments`
+are the binding's canonical bytes as text and pass the same codec in the frame as in the store: a float form, a duplicate key, a
+non-finite number or bytes that are not their own canonical form fail the codec. A field a schema
+types as nullable (a tuple's `evidence`, the launcher's outcome, evidence and mark) decodes whatever
+its value, present but `null`, a number or an unknown word, and is judged by its own rule, never as
+a codec failure; a missing one is a codec failure. A tuple's own rule (`tuple_form_cause`) holds
+`completion_unproven` unless it is an `exited` tuple (evidence `child` or `record`, outcome
+`succeeded`, `failed` or `aborted`) or a never-started one (`cancelled` with `aborted`, or `refused`
+with `failed`, final 0). The only numeric `null` is the catalogue id and generation of an unbound worker's `hello`,
+which are `null` together or not at all.
+
+### Versioning and reserved types
+
+`hello` carries the protocol version (1 today). A controller that cannot drive it refuses the hello with
+the reason `unsupported_version`, before judging any other field, and the worker retries at its backoff.
+The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
+`reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
+type sent by the wrong side as `wrong_sender`. A refusal of a connection's first message is the close
+reason of the websocket.
+
+After the welcome two things are called a refusal, and only the first ends the link:
+
+- **A protocol error.** A frame of the link that is binary, or that the codec, its schema or the rules
+  above refuse, is not applied or acknowledged, and its receiver ends the link. Two kinds are dropped
+  instead and the link goes on: a superseded link's frame, and, at the controller while the stop stands,
+  a frame whose link id and attempt can be read ("Frame classification").
+- **The disposition `refused`.** A numbered frame that decodes, but that the controller disposes under a
+  hold or the stop or that raises either, is acknowledged `refused` in a `link_ack`. The link goes on, and
+  the frames behind it are judged in their turn, so another run's still commit ("Links").
+
+### The transport
+
+The adapter `ralphd.dist.protocol.transport` is the only module that names the `websockets` library for
+the wire; the library comes with the `dist` extra (`pip install 'ralphd[dist]'`), and the core install
+does not carry it. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
+`bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
+never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
+application heartbeat, and a transport that must end is aborted without a close handshake. Environment
+proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. The
+controller receives frames of at most 1 MiB, and a longer one ends the link; a worker receives frames of
+any size, since an assignment carries its payload whole.
+
+A `wss://` link always verifies the certificate chain and the hostname. With the worker's `ca_file` set,
+the certificates in that file are the only ones trusted; without it the system store is used. No setting
+turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
+context only for `wss://` and only if it verifies both, refusing any other as `unverified_tls`. A link
+that fails verification, like any failed dial, is printed and redialled after the backoff; nothing is sent
+on it. The controller's own listener is `ws://`: TLS in front of it is a terminating proxy's.
+
+## The admin interface
+
+The controller serves a Unix socket, `admin_socket` in its configuration (put it beside the catalogue),
+mode `0600`, set before it listens. There is no TCP listener and no authentication: whoever can open the
+socket is the operator. A request is one line holding one JSON object, its `verb` beside the verb's
+arguments, decoded by the codec; each gets one line back, in order, and a connection takes any number of
+them. A line with no end is no request. A line longer than SQLite can store in one row (10^9 bytes, less
+1 MiB for the row's other columns) is refused `bad_request` and ends the connection.
+
+`python -m ralphd.dist.admin <socket> <verb> [json]` sends one request, `json` being the object of the
+verb's arguments, and prints the reply line. It exits 0 on an answer, 1 on a refusal and 2 when it could
+not ask (bad usage, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
+longer request is written to the socket.
+
+An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
+and changes nothing. A verb that mutates runs as one ledger transition and answers after its commit, so a
+lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to see which.
+
+| Verb | Arguments (`?` optional) | Answer |
+|---|---|---|
+| `register` | `node`, `identity` | `node` |
+| `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
+| `resume` | `run`, `payload?` (an object) | `run`, `assignment` (the new one's id), `epoch` |
+| `command` | `id`, `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
+| `abort` | `id`, `run` | as `command` |
+| `runs` | `limit?`, `cursor?` | `items`, `cursor` |
+| `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
+| `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
+| `events` | `run`, `limit?`, `cursor?` | `items`, `cursor` |
+| `nodes` | none | `items` |
+| `catalogue` | none | `id`, `generation`, `stop`, `holds`, `assignments`, `completion_pending` |
+| `backup` | `path` | `path` |
+
+`register` commits a node name's installation identity. A name that has one is refused
+`node_registered`, and an identity another name holds is `identity_registered`: one name per identity,
+and a registration is never replaced.
+
+`submit` commits a job and queues it, for any node or for the named one; a node that is not connected, or
+not yet registered, leaves it queued. The run id is one directory name under a run root (else `bad_run`).
+A payload is not judged by its size: it is queued and assigned whole, and one too long to start an engine
+with is refused by the launcher (`invalid_payload`), which settles the run as never started. A run
+belongs to the job that first named it: a second submission of a run, or one of a run a non-owner row
+names, is refused `run_owned` (`owner_check`). A held run takes no submission (`held`).
+
+`resume` assigns a run its next epoch, on the node and installation that have had it, to the job that owns
+it ("Resume" below). `payload` replaces the current epoch's; without it the same one is given again.
+
+`runs`, `jobs`, `assignments` and `events` are the paged listings below, `items` being rows by column name
+and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
+text. A submitted job has no run row until its first assignment.
+
+`nodes` lists each registered name, by name, with its `identity`, `eligible`, its current `link` (`null`
+when it has none) and `disconnects`, the last 64 links' `link`, `cause` (`heartbeat_timeout`, `closed`,
+`error` or `handshake_timeout`) and `at`, the controller's clock time, oldest first. A name that has only
+a disconnect history is listed with a `null` identity.
+
+`catalogue` is the catalogue as one read: its `id` and `generation`; `stop`, `null` or its `causes`,
+`evidence` and `generation`; `holds` (`run`, `cause`, `installation`, `evidence`, `generation`);
+`assignments` (`assignment`, `run`, `epoch`, `node`, `delivery`); and `completion_pending`
+(`assignment`, `run`, `epoch`, `tuple`), every tuple the catalogue committed, those whose verdict followed
+too.
+
+`backup` takes the online backup below to the new absolute path, while the controller goes on committing.
+A bad target is `backup_target`; a copy that fails is `backup_failed`.
+
+`command` sends a command to a run's engine under an id the client chooses ("Commands" below). An empty
+`id` or `kind`, the kind `abort`, arguments that are not an object, or an id, kind and canonical
+arguments of over 256 KiB together are `bad_request`. A new id of a run with no assignment is
+`not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
+anything else `command_id_reused`. The reply waits for the answer up to the controller's request timeout,
+30 seconds; other connections are served meanwhile.
+
+`abort` ends a run's current assignment, under an id of the same kind ("Commands" below), and answers as
+`command` does. An empty `id` is `bad_request`. A new id is refused `already_finished` when that
+assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
+assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
+
+While the stop stands the verbs that mutate, `register`, `submit`, `resume`, and a `command` or `abort`
+with a new id, are refused `stopped` (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
+
+| Status | Reasons |
+|---|---|
+| 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded` |
+| 500 | `backup_failed` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
+
+## The catalogue schema and migrations
+
+The catalogue is one SQLite file, created only by the controller's explicit `--init`. The controller's
+ledger is the only code that mutates it. `ralphd.dist.store.catalogue` owns the connection factory, the
+schema and the numbered migrations.
+
+### Connections
+
+Every connection the factory opens is in WAL mode, has `synchronous=FULL` set by the factory itself (never
+left to the build's default) and read back, and has foreign keys on. The factory opens the path read-write
+without creating it: a missing file is refused, never created. `catalogue_unsupported` refuses a file that is
+not in WAL mode, a `synchronous` that does not read back as FULL, a pragma that reads back no value, a
+handle that cannot write the file, and any error while opening or setting up the connection (a file that
+is not a database). SQLite opens a file this user cannot write read-only even when asked for read-write,
+and such a handle still reads back WAL and FULL, so the factory proves every connection writable with a
+write probe inside `BEGIN IMMEDIATE` that it always rolls back: nothing reaches the file, and the open
+waits out the busy timeout behind another writer. An ordinary open also refuses
+a database without the `catalogue_meta` row, so a WAL file holding only other tables is not taken for a
+catalogue. Only `--init` sets WAL, on the fresh empty file: an ordinary open reads the journal mode and
+never repairs it. The start path's classification (below) runs before the first ordinary open. Connections are in autocommit mode and the caller runs explicit transactions.
+
+### Tables
+
+One SQLite table per P.1 record: `catalogue_meta` (the one row holding the catalogue id chosen at
+`--init`, the schema version and the generation, +1 per commit), `runs`, `jobs`, `queue`, `nodes`,
+`assignments`, `command_bindings` (each with the generation of the commit that made it), `events`,
+`event_cursors` (each (run, epoch)'s committed position),
+`advertised_seqs` (the highest buffered seq a manifest listed per (run, epoch)), `completion_pending`,
+`verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
+installation), `run_summaries` and `node_disconnects` (the per-node disconnect history).
+
+### Migrations
+
+Migrations are numbered 1 to N and forward only. `--init` creates `catalogue_meta` at version 0 and runs
+every migration; an ordinary start runs the ones above the file's version, before the ledger exists. Each
+migration runs in its own `BEGIN IMMEDIATE` transaction together with its version bump: one that fails
+part-way is rolled back whole, the catalogue stays at the previous version with none of its changes, and
+the earlier migrations stay applied. A file at a version newer than the build knows is
+`catalogue_unsupported` and untouched.
+
+### Creating the catalogue and starting on it
+
+`python -m ralphd.dist.controller [--init] <config>` reads one JSON object: `listen_host` and `listen_port`
+(where workers connect), `catalogue` (the catalogue file), `admin_socket` (an absolute path) and
+`heartbeat_interval` and `heartbeat_deadline` (whole seconds, the deadline longer than the interval, here
+and in the worker's). A configuration that cannot be used exits 2.
+A refusal prints `controller: <reason>: <detail>` on standard error and exits 1.
+
+Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
+life; the kernel drops it when the process dies. A second controller, and an `--init` beside a running one,
+is refused `controller_locked` before it looks at the catalogue. The lock file is the one thing a refused
+command leaves behind. When it cannot be opened at all (no such directory), nothing starts and nothing is
+created: an ordinary start gives the file's own reason from the classification below, `--init`
+`catalogue_unreadable`.
+
+`--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
+(`catalogue_path_unsupported`) and an existing file or `-wal` (`already_initialised`), then creates the file
+with `O_EXCL`, mode `0600`, writes a fresh catalogue id and every migration, syncs the directory and
+prints the id. A creation cut short leaves what it wrote: no start repairs it (the classification refuses
+it) and a further `--init` is `already_initialised`.
+
+An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
+runs the consistency check on it; only a file that passes both is then opened and migrated, and only after
+that does the controller open its worker listener and its admin socket (above), and print the address it
+listens on. Nothing is sent to a worker before its `hello`.
+
+### Classifying a supplied file
+
+`ralphd.dist.store.classify` classifies the file an ordinary start was given, before any ordinary open,
+listener or admin socket exists. The caller holds the controller lock, so the file is quiescent. The
+classifier reads a **private copy** of the file and its `-wal` in an owner-only scratch directory it
+removes afterwards, opened read-only (`mode=ro`, `query_only`); it only reads the original. The
+catalogue, its `-wal` and its `-shm` stay byte for byte as they were (the `-shm` is never opened, the
+copy rebuilds its own wal-index from the copied `-wal`), and nothing is created beside them. The first
+matching reason wins:
+
+| Reason | Evidence |
+|---|---|
+| `catalogue_path_unsupported` | the path is relative, its final component is a symlink, the file has more than one hard link or is not a regular file, the path as supplied differs from its `realpath` (a symlinked, `.` or `..` directory, a doubled or trailing separator), or the `-wal` is a symlink or hard-linked |
+| `catalogue_missing` | nothing at the path (an orphan `-wal` alone is the same) |
+| `catalogue_unreadable` | an I/O error reading the file or its `-wal`, a `-wal` that is not a regular file, or an I/O-class error from the driver |
+| `catalogue_empty` | zero length, or SQLite without the `catalogue_meta` table or its row |
+| `catalogue_corrupt` | not SQLite or a truncated header, a file shorter than its header's page count, a 32-byte-or-longer `-wal` that is not a WAL, a driver corruption error, invalid `catalogue_meta` (an id that is empty or not text, a version or generation that is not a non-negative integer, other than one row), or a failing `integrity_check` |
+| `catalogue_too_new` | a schema version above this build's newest migration, whether written in the main file or only in the `-wal` |
+| `catalogue_unsupported` | a journal mode (read from the file header) that is not WAL, or a schema older than the oldest migration |
+
+The version is read before the journal mode and before `integrity_check`, so a newer catalogue is
+`catalogue_too_new` even when its header says a journal mode this build does not use. A `-wal` shorter
+than its 32-byte header is a torn first write, which committed nothing, and is not corruption. A
+catalogue that passes is returned with its id, schema version and generation; the migrations are a
+separate step.
+
+### The consistency check
+
+`ralphd.dist.store.consistency` runs after the classification, on the same private copy, and only ever
+reads it (`classify_with_consistency` is the one call a start makes; `inspect` also returns every
+finding). A catalogue that passes every earlier row but fails a relation below is refused
+`catalogue_inconsistent`, and the catalogue, its `-wal` and its `-shm` stay byte for byte as they were.
+The refusal's detail names the failing relations; the check finds every violation up to a bound, not
+only the first. A file that failed an earlier row keeps that row's reason.
+
+| Relation | Holds when |
+|---|---|
+| `schema_tables` | every table of the schema exists |
+| `types` | every table has its columns and every column its declared type and range, every stored text is valid UTF-8 (read as bytes and decoded by the check, so bad bytes are this finding and never `catalogue_corrupt`), and stored JSON (event content, a tuple, command arguments) decodes through the codec and is its own canonical form |
+| `references` | every foreign key resolves, and an event, cursor or advertised seq names the (run, epoch) of an assignment |
+| `generations` | no row carries a generation above the catalogue's; a run is created no earlier than its owner job was submitted, an assignment is issued no earlier than its run was created and its job submitted, and a hold is no older than its run |
+| `catalogue_id` | every assignment is stamped with this catalogue's id |
+| `event_seqs` | per (run, epoch) the committed seqs are exactly 1 to c, each once |
+| `event_cursors` | per (run, epoch) the cursor is c (a missing cursor row means 0) |
+| `assignment_ids` | assignment ids are unique, and so is each (run, epoch) |
+| `epoch_sequence` | a run's epochs are exactly 1 to k |
+| `epoch_after_verdict` | every epoch below the highest has a committed `failed` or `aborted` verdict, committed before the next epoch's assignment was issued; only the highest may be unsettled |
+| `payload_digests` | every job and assignment payload matches its SHA-256 |
+| `completion_pending_tuple` | a `completion_pending` row holds a valid tuple of its own assignment (the codec's form rule), its columns equal the tuple, its final is not below the committed position, and a never-started tuple has no events |
+| `verdict_tuple` | the same for a verdict, equal to the assignment's pending tuple when both exist, committed after the assignment was issued |
+| `verdict_history_final` | a verdict's committed events and cursor both equal its final |
+| `bindings` | a command binding is on an existing assignment of its own run and epoch, was made after that was issued, has a kind and canonical arguments, and its answer is none or non-empty |
+| `pins` | a run's node and installation are set together, registered together, and are those of every assignment of the run and of its job's requested node (a run never moves) |
+| `registrations` | one name per identity; each assignment's node is registered with its installation and before the assignment was issued; each connection attempt and hold installation is registered |
+| `owners` | a run's owner is the job of every assignment of the run, that job names the run, and no second job names it |
+| `stop_cause` | the stop, if any, has evidence and lists only distinct stop causes, comma separated |
+| `hold_cause` | every hold has evidence and a hold cause |
+| `held_run_frozen` | no assignment of a held run is issued, no command bound to it and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
+| `stopped_catalogue_frozen` | no job, run, node registration, assignment, command binding or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
+
+The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
+`catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
+`execution_mismatch`, `holder_record_missing`, `history_conflict`, `completion_conflict`,
+`completion_unproven`, `live_after_verdict`, `stale_epoch_live`, `launch_ambiguous`,
+`history_unavailable`, `command_unproven` and `command_conflict`; both lists are
+`ralphd.dist.protocol.causes`. Row 6 of the matrix below is this check.
+
+### The online backup
+
+`ralphd.dist.store.backup` takes an online backup: the SQLite backup API in one step (`pages=-1`) on its own
+connection, so the copy is that connection's single read snapshot while the controller keeps writing. The
+connection comes from the factory like every other. The target must be an absolute path that does not exist
+yet, in an existing directory, and must not be the catalogue, its `-wal`, its `-shm` or its lock
+(`<catalogue>.lock`), however it is spelled or linked: anything else is refused `backup_target` before a byte
+is written. The target is created exclusively (mode `0600`), fsynced after the copy and removed again if the
+copy fails. This module is what the admin `backup` verb runs. Restoring a backup is not supported (see the known
+limits).
+
+### Listings
+
+`ralphd.dist.store.listing` pages the read listings behind the admin verbs `runs`, `jobs`, `assignments`
+and `events`. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to
+100 is refused `bad_limit`. Each listing is ordered by a unique key that only grows as the ledger inserts:
+runs by creation generation and run id, jobs by submission generation and job id, assignments by issue
+generation and assignment id, and the events of one run by epoch and seq. `jobs` and `assignments` may be
+narrowed to one run. `events` is always one run's history and is refused `run_required` without one:
+across runs no key only grows, since an earlier run gains events after a later one.
+
+The cursor is an opaque token holding the last key returned, the listing it belongs to and its run. A row
+inserted after it never moves or hides a row already listed, and the same cursor names the same position
+however many rows arrive later, across a controller restart too. A token that does not decode, or that was
+made for another listing or run, is refused `bad_cursor`. The last page carries no cursor. A page is one
+read snapshot, and listing never writes.
+
+## The protocol P
+
+The sections of the protocol: records and fields, durable writes, the ledger and the codec,
+installations and ownership, the launcher, the scan and the hello, the manifest transition, the
+compatibility table, completion and the verdict, history and ingestion, links, commands, the stop and
+holds, and process start. Each is described here as the code implements it.
+
+### The ledger
+
+`ralphd.dist.controller.ledger` is the only path that mutates a catalogue table. A transition is a
+synchronous function of a read-only view of the live catalogue that returns the writes to make and the
+effects they cause. The ledger runs it and its writes in one SQLite transaction under one
+controller-wide lock (`ledger_atomic`), so no other transition or read through the ledger falls between
+a precondition and its commit. It raises the generation by one for each commit and hands the effects
+back only after that commit has returned. A transition with nothing to write commits nothing and keeps
+the generation, and one that refuses leaves the catalogue as it was.
+
+The ledger owns the catalogue's one writing connection. Outside a transition's writes SQLite refuses
+every statement on it but a read.
+
+A commit that fails, or a catalogue that cannot be read inside a transition, ends the controller at
+once with exit status 3 and `controller: commit_failed: <detail>` on standard error. Whether the commit
+reached the disk is then unknown, so nothing it would have caused is sent; the next start reads what is
+there.
+
+### Frame classification
+
+A `hello` is admitted by the manifest transition. Every other frame a worker sends is judged by one
+function, `ralphd.dist.controller.classification.classify`, inside a ledger transition and in one
+order; the first class that matches decides, and the decision is recorded once that transition has
+committed.
+
+| Class | Matches | What happens |
+|---|---|---|
+| `framing` | not a text frame, or no decodable link id and attempt | the link ends |
+| `stale` | a frame of a superseded link | dropped, contents unread |
+| `stop` | the stop stands | judged for evidence only, then disposed (`stop_admission`) |
+| `codec` | the codec or the frame's schema refuses it | the link ends |
+| `stop_evidence` | it proves a stop cause | the stop commits with every cause found, and nothing else |
+| `contradiction` | it proves a hold cause | the holds commit; nothing ordinary applies |
+| `duplicate` | an exact duplicate | acknowledged, nothing changes |
+| `held` | its run is held | disposed (`hold_admission`) |
+| `ordinary` | everything else | it applies, in the same transition |
+
+The first two classes read only the `link` and `attempt` members of the object, each whole and present
+once. Nothing else is read, so a frame of a superseded link, or one arriving under the stop, does not end
+the link for what the codec would refuse elsewhere in it: an invalid escape in another member, say, or
+text cut short after both. A frame's run is the one it names and the one its assignment belongs to. A held run's
+frames are still judged for stop and hold evidence, and what they prove is recorded
+(`held_evidence_still_judged`), before they are disposed. The link ack of a numbered frame says
+`applied` for an ordinary or duplicate frame and `refused` for one disposed under the stop or a hold or
+one that raised either.
+
+### Durable writes
+
+`ralphd.dist.protocol.durable` replaces a durable record whole: it writes a temporary file in the
+record's directory, fsyncs it, renames it over the old one and fsyncs the directory, and returns only
+after all four. A failure before the rename leaves the old record and removes the temporary file; a
+failed directory fsync is raised to the caller. A crash can leave a temporary file behind, named
+`.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object whose
+arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
+a deeper value is refused before any file is touched, and a deeper file is unreadable. A
+missing path reads as no record. Anything else that cannot be read as that record is unreadable and
+is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
+a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
+as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
+test can record the order of the steps or make one fail.
+
+### The clock
+
+The controller (`ralphd.dist.controller.controller.Controller`) and the worker
+(`ralphd.dist.worker.worker.Worker`) take their clock as a constructor argument, by name and with no
+default, so a composition that leaves it out fails instead of running on real time.
+`ralphd.dist.protocol.clock` defines it: monotonic seconds for every deadline and interval, wall-clock
+seconds for a time an operator reads, one-shot timers that can be cancelled and a sleep. `SystemClock`
+is the real one. The test support's `ralphd.testing.distfake.clock` stands still until a test moves it,
+by a number of seconds or to the next armed deadline, and runs timers in deadline order only then.
+
+### The run-dir lock
+
+`ralphd.dist.lock` is the run's lock: a kernel `flock` on `<run dir>/.lock`. The kernel drops it when
+its holder dies, so the file's existence means nothing. Taking it is exclusive and never waits; it
+creates the run directory and the file when absent. Reading whether it is free or held takes only a
+momentary shared lock, never the exclusive one a decision holds, so two readings never see each other
+as a holder and a reading creates nothing. An exclusive take that meets only readings tries again, so
+a reading does not turn an engine away from a free lock; it gives up only on a shared holder that
+stays. The launcher reads under the same per-run serialization as its decisions. An error other than
+"another holder has it" is raised: it reads as neither free nor held.
+
+Whose lock it is, `/proc` shows: a process holds it when one of its own descriptors carries the
+exclusive lock on that file. The launcher and its engines run as the same user. A process whose
+descriptors cannot be looked at is not shown to hold the lock, and an adopted engine is then
+`ambiguous`. The one exception is a process on its way out: it shows no descriptor any more before the
+kernel has released the lock, so the run's identified process, while it exits, is taken to hold a lock
+that reads held, and is looked at again.
+
+### The engine's records
+
+`ralphd.dist.protocol.engine_records` defines what an engine keeps in its run dir. The launcher starts
+an engine as its engine command with one argument appended: a canonical JSON object of the run dir,
+assignment id, epoch, run-root marker and payload.
+
+| File | Holds |
+|---|---|
+| `.lock` | the run-dir lock, held for the engine's life |
+| `identity.json` | the identity record: pid, `/proc` start time, argv, assignment id, epoch, run-root marker and `exit`, `null` until the engine exits and then its exit record (assignment id, outcome `succeeded`, `failed` or `aborted`, final mark) |
+| `events/<epoch>.jsonl` | the source: one canonical JSON value per line; an event's seq is its line number |
+| `events/<epoch>.mark` | the mark: the source's device and inode (decimal strings), byte length, event count and chained SHA-256 |
+| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind and arguments; `<name>` is the SHA-256 of the command id |
+| `replies/<epoch>/<name>.json` | the engine's reply to the command of that name: its id, the engine's assignment id and epoch, answer (`ok` or `refused`) and result |
+
+The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to
+the SHA-256 of the previous digest's bytes followed by the line. The engine takes the lock, creates the
+source and makes it durable, writes a zero mark and only then its identity record. The identity record
+is what makes the two readable, so they count together or not at all: an engine that dies between them
+leaves what one that died before both leaves, no history. For each event it makes the line durable
+before it replaces the mark. Its exit record, with the final mark, is durable before it releases the
+lock. An engine is never restarted: one that finds its epoch's source already there stops without
+writing a mark or an identity record.
+
+An engine takes commands only from its epoch's inbox and only until its exit record. It refuses one
+bound to another assignment or epoch (`epoch_check` for the epoch), and one of a kind it does not know. A command with no reply may
+or may not have been applied.
+
+The engine of this package is the test support's `ralphd.testing.distfake.engine`, driven by a JSON
+script in its payload: the number of events, an optional hold point with an optional number of events
+emitted while holding, an optional timeout on its clock that releases the hold, an optional response
+barrier and the outcome its exit record gives. A `release` command ends the hold. A `note` command
+adds one to a durable counter in the run dir and replies with the new count; one durable line holds the
+count and the command's id, so a kill never leaves one without the other. With the barrier set, the
+engine writes a durable reached marker once a `note` has taken effect, and does nothing further, the
+reply included, until the scenario releases it through a file in the run dir. It runs one step at a
+time in process or as a child process, and keeps a separate append-only record for test oracles: each
+event per epoch, each command it applied with its id, and its start, lock, exit and kill times.
+
+### The observation tap and the oracles
+
+The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:
+each start request, grant, command admission, spawn, send, retransmission, delivery, disposition, link
+acceptance and end, evidence-log write, launcher state write, run-lock take and release, and each process start
+and death, every one with the stop, the holds, the abort bindings, the generation and the number of ledger
+transactions committed as it was written. The
+package never imports it and never reads it.
+`ralphd.testing.distfake.observer` reads the catalogue over a read-only connection, reopened after each
+controller death, and gathers the engines' records, sources and marks and the launcher's state and effect
+records, those of an assignment only from the run root of its own installation.
+`ralphd.testing.distfake.oracles` and, for J5, `ralphd.testing.distfake.causes` judge those and the tap
+alone, never a worker's buffer or memory:
+
+- **J1, one launch.** No assignment is spawned twice and no two engines of a run are on its lock at once;
+  no worker asks for a start without authority delivered since it started; no new assignment or resend is
+  sent for a held run or under the stop. The spawn of an injected copy is counted apart.
+- **J2, one stream.** Each committed history is a prefix of the engine's events, in content and order,
+  within its mark, and all of them where there is a verdict. A mark covers a position only if its length,
+  count and chain are those of the events the engine wrote up to it and it names their source. No verdict
+  stands over an uncertain tail: a source that is missing, has no mark that verifies it, or is longer than
+  its mark. The look that first sees a position or a verdict committed judges it by the mark and source of
+  that moment: one changed later, or a source cut short, is a later fault.
+- **J3, commands once.** One binding, one answer and one effect per command id, begun and admitted once
+  and only while its assignment may run and its worker is bound to a catalogue, a non-abort applied at
+  most once, and each answer the one the evidence gives: of a refused id, that of its frame and record; of an abort, that of its own effect
+  record and the assignment's end, so `stopped` only where its own signal left the assignment `exited`
+  with outcome `aborted`. An application counts for its command only at the command's binding: in the
+  bound run, at the bound epoch, by the bound assignment's engine, under a run root of the installation
+  that assignment was issued to. One that differs in any of the four, a root with no installation
+  included, is a violation and no evidence for `ok`. The assignment's start and end count for an answer
+  only as its own engine's, at those four. The oracles are asked after every transition: an answer given
+  too early reads as right once its evidence is there.
+- **J4, epochs.** Epochs run 1, 2, …, each after a `failed` or `aborted` verdict of the one before, and
+  no issued assignment or command binding changes.
+- **J5, exact causes.** Each delivery to the controller commits every cause it requires and no cause it
+  does not permit, and none committed is lost. The prediction repeats the protocol's rules apart from the
+  controller's code, but for the frame and manifest schemas, which are the protocol's own; a numbered
+  frame is judged when its link reaches its number. What the controller reads nothing of requires and
+  permits nothing: a message the codec or its schema refuses, a frame of a link that is not its node's
+  now, a repeated number, a `hello` refused or dropped at admission. `launch_ambiguous` and
+  `execution_mismatch` of a run an admitted manifest lists are permitted once its node's launcher or the
+  listed engine has died, and the missing record of a running assignment and the hold of a position
+  given above the engine's events are owed by the drain's end. A delivery the controller dies in has each
+  of its commits whole or not at all, one for each frame it released. How many were made is read from the
+  number of transactions, never from the causes that are judged: a cause that a made commit lacks is a
+  violation, and nothing is owed of a commit that was not made. The controller's connection counts
+  each transaction as part of its commit (`observer.counted`), one that writes nothing included: the
+  schedule driver counts its own wherever it is composed, the distributed component tests every other
+  controller's in their own process, and a commit is counted once where both would. Of a tap without
+  that count the generation tells, and a commit that wrote nothing is not seen. J5 judges every
+  delivery the distributed component tests make to a controller in their own process. No `cancelled` or
+  `refused` is written while the run lock has another holder, no resumed grant is given while another
+  than its own engine holds it, and no accepted link's attempt is at or below an earlier accepted or
+  failed one.
+- **J6, verdicts.** Each verdict is what the engine did: an exit needs an engine that ran and its
+  outcome, after all the events it wrote, a never-started form the launcher's never-started state and no
+  engine. None stands while its engine lives, and a committed one never changes.
+- **J7, stop and holds.** Neither is lifted. A held or stopped run gains no assignment, tuple, verdict,
+  position, event, command, answer or acceptance, judged by the generation of each commit that has one
+  and by the run before and after each transition. A worker with no authority since it started asks for
+  no start of it.
+- **J8, the abort gate.** No assignment or resend of an assignment is sent or retransmitted once an abort
+  is bound to it.
+
+### The schedule driver
+
+`ralphd.testing.distfake.driver` runs fault schedules on the real parts, which the test that composes it
+hands over: the controller with its store and ledger, and two nodes, each the worker's own start and a
+launcher on its run root, in one process. Each process has a fake clock of its own, all reading the same
+time. The links are in memory, through the frame fault proxy, and each engine is a fake engine beside a
+stand-in process that shares its run lock, so a launcher sees a pid, a lock holder and a signal of its
+own. A process death discards that process's objects and opens new ones from what is on disk. A step
+with nothing to act on does nothing.
+
+A step is one of `ralphd.testing.distfake.schedule.STEPS`: cut, stall, black-hole, half-close or restore a
+link and reconnect the nodes in a chosen order; kill the controller between steps or around one of its
+commits (submission, assignment, acceptance, event, binding, completion, verdict, hold, stop); kill a
+worker or a launcher, between steps or at a named point; kill or detach an engine; take and release a run
+lock as an unrelated holder; truncate a source; duplicate, reorder, delay past a reconnect or drop a
+frame or an ack; submit (with or without its dispatch), dispatch, resume, abort, `note`, retry once or
+twice at once, finish an engine, advance the clock and inject a contradiction.
+
+`inject` takes one of 19 kinds, one for each row of the refusal and hold matrix from 11 to 30 but 16
+(`schedule.INJECTIONS`): the five that stop the controller and the fourteen that hold a run. The evidence
+is the real parts' own report where they can give one (an unrelated holder takes a run lock, an engine is
+detached, a source truncated, or a worker's record removed or its command log damaged before the worker
+starts again; a refused position, an unavailable history and a refused resume are logged in the worker's
+evidence log when planted beside another kind). Otherwise it is forged, as one frame on the node's current
+link or as a change to the manifest of its next `hello` (`ralphd.testing.distfake.injections`). A second
+kind goes into the same manifest, two that are both told by an entry in the order named. A kind the state
+does not allow injects nothing. When the controller dies before it commits the cause of what it was handed,
+the driver has the evidence told to the next controller in the same step: the node dials again, and what
+was forged is forged anew.
+
+**The mix is stratified.** A fixed table from the index gives max(⌈N/4⌉, 100) of N schedules as
+contradiction schedules, spread evenly over the indexes, the kinds going round-robin, so that each comes
+at least five times from N = 300 on. N is 300 (`schedule.SCHEDULE_COUNT`), so 100 of them are contradiction
+schedules, every third index. Two in every twenty of them plant a second kind in one manifest. The
+pair is of kinds whose evidence is a manifest entry (`schedule.ENTRY_KINDS`), stops beside holds among
+them, and is taken in one order and then in the other: the entries the controller receives carry the
+evidence of the first kind before that of the second. A contradiction schedule
+begins with a reachable prefix for its kinds, which leaves no launch authority for their runs
+outstanding, and the injection; its remaining steps are drawn as any schedule's.
+
+The quotas below are not met in every window by drawn steps alone, so a second part of the table
+(`schedule.coverage`) begins seven of the other schedules of each 20 consecutive indexes, every second one
+from the first, with a scenario, the four in turn: a long cut with two deaths of a worker and one of its
+launcher, and an engine that ends while its node is cut off; a controller's death, a duplicated command, two
+commands retried at once and reordered frames; a long cut, a lost last frame, an abort and a resume; and
+three runs at once with a worker's death between a command's `begin` and its engine, then the
+controller's. The rest of their steps are drawn too.
+
+After each step the driver delivers, steps engines and polls launchers one transition at a time until
+nothing is left to do, going on by itself to a timer due within a second, and asks J1 to J8 after every
+transition. It asks J7 after each of the controller's commits too: one delivery can release several
+frames, and the events one of them commits before the next holds the run are not committed under the
+hold. An unrelated holder's take and release are on the tap as every other process's are, and after every
+transition the run locks the tap has held must be those the kernel has held. The seed of a schedule is the first 8 bytes, big-endian, of the SHA-256 of `<base>:<index>`;
+the same seed gives the same ids, transitions and catalogue. A failed schedule prints its base seed, its
+index, the steps run and the command that replays it.
+
+Two forms of a rule are kept as controls, each rejected because a correct run breaks it
+(`test_dist_guards_oracle.py`): that no engine starts for a run once a contradiction about it is
+committed (authority already delivered is not recalled; J1 bars only a new one), and that the drain
+counts a dial the stop refuses as work (a stopped state would then never be quiescent).
+
+### The drain
+
+`ralphd.testing.distfake.drain` runs a reachable state of a schedule to quiescence. A state is what the
+driver stands at after one of its transitions; a copy of it is made by replaying the schedule up to that
+transition (`reach`). The drain lifts every fault (what a fault kept is delivered), starts a process that
+is down, never an engine, and takes no operator command and no injection. It moves in this order, a move
+only when none before it is left: the frames that wait at the controller, each `hello`, the frames that
+wait at a worker, each link in send order; the controller's sends (a welcome with the resends, commands
+and assignments that follow it at once, a retransmission, the dispatch of queued jobs); a worker's step on
+a command, which handles one that arrived or looks for the answer of one it carries out, when that is due
+or anything was written since its last look; a worker's other steps (an ingestion, the events a frame made
+room for, a retransmission) and its dial; a launcher's answer to a worker, or its look; an engine's step;
+the scan of a new link; and last the clocks, on to the next deadline that does anything. A delivered frame
+is judged, recorded and acknowledged with its delivery; what else follows from it, or from a deadline,
+waits for its place in the order. Every node the controller does not refuse is let through. Each move is a transition,
+and J1 to J8 are asked after it.
+
+A heartbeat is no transition, nor is a timer, a worker's step or an answer that changes nothing, a reconnect
+under the stop, or a reconnect of a refused installation whose run root holds what it did when it last
+said `hello`. A retry the protocol has enabled counts. An engine that holds ends its hold when the clocks
+reach the time its script gives. A state in which no such hold is left and a minute of the clocks does
+nothing is quiescent. Quiescence at transition 400 passes, and a 401st transition fails the drain.
+
+A quiescent state must be settled. Without a stop: every submitted run has a verdict of its latest epoch
+or a hold, every bound command of an unheld run has its answer, every history, predecessor, position or
+lock report a worker logged has its run held, no stop evidence was delivered and every node the
+controller does not refuse has a welcomed link. A refused installation is owed no link and no first
+assignment, and its worker's logged reports are not asked for; each assignment it has must have its
+verdict or its run a hold. Under the stop: every worker and launcher is up and no engine its launcher
+controls is alive; a detached one is not waited for, and commands may stay unanswered. Every cause J5
+holds due by the drain's end must be committed.
+
+### The schedule suite
+
+`tests/component/distributed/test_dist_schedules_00.py` to `_14.py` run 300 schedules of 30 steps over the
+two nodes and three runs, 20 schedules to a module (`ralphd.testing.distfake.batches`). Each drain of a schedule is
+its own test item, 900 in all, named `test_drain[sNNN-last]`, `test_drain[sNNN-drawn1]` and
+`test_drain[sNNN-drawn2]` for the schedule of index `NNN`. Each schedule asks J1 and J3 to J8 after every
+transition, and J2 of the history as far as it goes after every transition and in full at each verdict.
+An item records the CPU seconds of its run in the junit report (the property `cpu_seconds`), beside the
+report's wall time.
+
+It meets the drain contract three times: from its last state, and from two different earlier ones, drawn
+from its initial state on, the states inside a step included. The two are drawn by the first 8 bytes,
+big-endian, of the SHA-256 of `drains:<base>:<index>`, a stream apart from the one that draws the steps.
+
+The `last` item runs the schedule, asking the oracles after every transition, and drains it where it
+stands. A `drawn` item first runs the schedule without the oracles, to count its states (the `last` item
+judges that run), then reaches its drawn state by a replay that asks them after every transition, and drains
+it there. No drain stands for another.
+
+A failure prints the base seed, the index, the state it was drained from, the states drawn, the steps run
+and the command that replays it. The test id in that command names the schedule and the drain, and runs
+that one item; `RALPHD_DIST_SCHEDULE=<base>:<index>` in front of it gives the item the base seed it failed
+at. `RALPHD_DIST_SEED=<base>` runs the whole suite from another base seed.
+
+### The exhaustive drain set
+
+`tests/e2e/test_dist_drain_states_*.py`, which only the full matrix's extended shards run, drain 20 of the 300
+schedules from every state each visits: schedule 0 and the contradiction schedules of ordinals 0 to 18,
+which plant every one of the 19 injected kinds. A state is every transition from the initial one to the
+last. No drain stands for another: each is the drain contract above, made by the run that reached the state
+(the last one) or by a replay of its own.
+
+A schedule's states are shared among its items (`batches.EXHAUSTIVE`), three items to a module. An item runs
+its schedule, which counts the states, and takes every `K`-th one from its own place among the `K` items,
+so the items cover each state once whatever the count is. Each item carries a timeout of 600 s. A failure is
+reported as a gate item's is, with the item's test id in the replay command; `RALPHD_DIST_SEED=<base>` runs the
+items at another base seed.
+
+### The coverage quotas
+
+`tests/component/distributed/test_dist_schedules_windows_0.py` and `_1.py` replay the same 300 schedules
+without drains, in 15 windows of 20 consecutive indexes however the drains are cut into items, one test each, named
+`test_schedule_quotas[windowNN]` (`ralphd.testing.distfake.quotas`). What a schedule shows is read from
+what happened after each of its transitions (the tap, the frames the proxy lost, the catalogue), never from
+the steps it drew. A replay asks no oracle: the gate's items ask them of every one of these schedules. In each
+window:
+
+| Schedules | each of which shows |
+|---|---|
+| 4 | a cut that stands past a heartbeat deadline; a controller's death with an assignment that has no verdict; a worker's death while an engine of its node lives; a bound command asked again |
+| 2 | a launcher's death; a data frame delivered more often than sent; a numbered frame delivered after a later one of its link; a last frame lost on a link and recovered by the sender's timer; two commands asked again at once; a verdict committed over a link accepted after its engine ended; a resume; an abort |
+| 1 | a controller's death with a command unanswered whose worker logs it `unfinished`; a controller's death under a hold or the stop |
+| 1 | beyond the control-plane spikes' bounds: three runs with no verdict at once, two deaths of one process, five links to one node, three events in an epoch, two command ids retried at once |
+
+A window also fails when a planting of the fixed table does not take place in it, and when evidence a
+schedule planted has not raised a cause its kind requires by the end of its step
+(`injections.unraised`), a controller's death in the delivery included. Precedence is all that excuses one:
+a hold told in a manifest that proves a stop, of which the stop alone commits, and a `hello` sent under a
+stop that already stood, which the controller refuses unread. Evidence in a frame is judged under the stop
+too and owes its cause there. A replay makes the window that holds the index run that schedule alone and
+skips only its quota check.
+
+### Installations and provisioning
+
+A worker's installation is one random identity, written twice as `{"identity": ...}`: in
+`installation.json` in its state directory and in the run-root marker, `<run root>/.installation`.
+`python -m ralphd.dist.worker [--init] <config>` reads one JSON object: `node` (the node name),
+`controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
+`heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
+`retransmit_interval` (whole seconds) and, optionally, `ca_file` (a PEM file of certificates, for a
+`wss://` `controller_url` only). A configuration that cannot be used, including a `ca_file` that cannot be
+loaded at an ordinary start, exits 2. A refusal prints `worker: <reason>: <detail>` on standard error and exits 1.
+
+`--init` is the only path that creates an installation. If the state directory or the marker exists it
+is refused `already_initialised` and creates nothing. Otherwise it creates the state directory, mode
+`0700`, then the identity file and the marker, mode `0600`, each exclusively and synced with the
+directory that names it, making the run root when it is absent, and prints the identity. A creation cut
+short leaves what it wrote: a start refuses it `installation_missing` and `--init`
+`already_initialised`.
+
+An ordinary start only reads them. It refuses `installation_missing` when either identity is absent or
+cannot be read, `installation_mismatch` when the two differ, and `installation_inconsistent` when no
+catalogue is bound and any record, log or evidence entry exists. The binding is `binding.json` in the
+state directory, `catalogue` (`null` until the first welcome) and `generation`; with no file, or a `null`
+catalogue, nothing is bound, and a binding that cannot be read is `installation_inconsistent`. The
+entries are whatever the directories `assignments`, `commands`, `evidence`, `events`, `watermarks` and `sources` of
+the state directory hold, the temporary file of a cut-short write apart; one of those that cannot be
+listed counts as holding one. A refused start creates and sends nothing. A start that passes goes on
+as the worker's start below says.
+
+One worker runs per state directory (`worker_locked`): before it reads anything a start takes an
+exclusive `flock` on the state directory itself and holds it for the life of the process, so the kernel
+frees it when the process dies. A second start is refused `worker_locked`.
+
+**First binding.** An installation is bound by its first welcome. Until then its `hello` names no
+catalogue and is admitted only from a registered name and identity with an empty manifest. The binding is
+one atomic record replacement, so what a worker says after dying in the middle of it depends on how far
+that came:
+
+| The worker dies | Its next `hello` |
+|---|---|
+| before the record is renamed into place, or before the welcome reaches it | unbound, admitted as the first one was |
+| after the rename, before the directory is synced | bound: the next start finds the record and syncs the directory before it dials. Only a crash of the host can lose the rename, and the worker is then unbound, as in the first row |
+| after the directory is synced | bound |
+
+In the first two rows it had applied and answered nothing, and what was handed to it is resent once its
+next `hello` is admitted. A write that fails without the worker dying ends the link and leaves the same
+two states: the next dial syncs the state directory before it connects, so no `hello` names a binding
+that is not durable.
+
+**Another identity under a name.** A registered name keeps its identity. A `hello` that names it with
+another one is refused `identity_mismatch` whatever its attempt, its manifest is not read as evidence
+and the node's live link stays (`impostor_refused`). So a replacement provisioned by `--init` under an
+old name is refused both at `register` (`node_registered`) and at its hello, and takes over none of the
+old installation's assignments, positions, bindings or evidence.
+
+### The worker's records
+
+`ralphd.dist.worker.records.WorkerRecords` is the only writer of what a worker records about work. A
+write is durable when it returns, and one that finds its record already there syncs its directory again
+before it says so. A restarted worker syncs what it finds before it relies on it. No record is deleted.
+
+| Under the state directory | Holds |
+|---|---|
+| `binding.json` | the bound catalogue id and the highest generation seen; a binding never changes to another catalogue, and the generation a frame carries is kept with the write the frame causes |
+| `attempt.json` | the connection attempt number, incremented durably before each dial |
+| `assignments/<h>.json` | one assignment record (`<h>`: SHA-256 of the assignment id): the frame's tuple and payload, the state, its completion tuple and the reason of a never-started one |
+| `commands/<h>.key`, `commands/<h>.json` | (`<h>`: SHA-256 of the command id) the id with its run and assignment, written first; then its log, `begin`, `done` or `unfinished`, with the full binding and, for `done`, the answer, result and evidence source |
+| `evidence/<id>.json` | one observation, ids from 1 and never reused, marked acknowledged by its `evidence_ack` |
+| `events/<r>.<epoch>.jsonl` | (`<r>`: SHA-256 of the run id) the event buffer: one line per event with its seq, source device and inode, start and end offsets, line hash and verified chain |
+| `watermarks/<r>.<epoch>.json` | the position the controller committed for that run and epoch |
+| `sources/<r>.<epoch>.json` | the device and inode of that run and epoch's event source as first read; it never changes |
+
+An assignment record moves `pending` → `live` → `finished`, `pending` → `finished` (an exit seen before
+`live`) or `pending` → `never_started`, and never back: `finished` and `never_started` hold their tuple
+for good, and the same frame again returns the record as it stands. A command log moves `begin` → `done`
+or `unfinished`; a negative answer is written `done` without a `begin`. A write that would change a
+record otherwise is refused and leaves it as it stands.
+
+Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event. A torn
+last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
+offset. A position the controller committed moves the watermark, never down, and trims the buffered
+events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
+below the watermark.
+
+One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
+query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
+write waits, then runs in the order it was asked.
+
+A record that cannot be read is never defaulted. A command whose log is torn, or does not fit its key,
+is an `unreadable` entry, which the controller holds `command_unproven`. An unreadable assignment
+record, evidence entry, watermark or event source, a command that cannot be named, a buffer line before the last that
+cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
+
+### The launcher
+
+`ralphd.dist.launcher` is the one process on a node that starts engines; an engine is never the
+worker's child. `python -m ralphd.dist.launcher <config>` reads one JSON object: `socket` and
+`run_root` (absolute paths), `engine_command` (the argument list an engine is started with) and
+`launch_timeout` (whole seconds).
+
+The launcher holds a `flock` on `<run root>/.launcher.lock` for its life; a second launcher of the
+run root exits `launcher_locked`. It keeps one durable record per assignment id under
+`<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed and, once `exited`,
+outcome, evidence and mark), and the run dir of a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,
+`<run root>/.installation`, and hands it to each engine it starts.
+
+The first request on a connection is `root`: the worker names its run root's device, inode and marker.
+The launcher answers with its own three, or refuses `launcher_mismatch` when they differ and
+`marker_missing` when its run root has no marker. The worker compares the answer with its own, and on
+any difference closes the connection having sent nothing else (`run_root_binding`).
+
+The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
+`start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
+assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
+`ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
+about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
+record's final mark, `null` when there is none. A `cancel` or `stop` reply also carries `effect` and
+`acting` (both `null` for an `unreadable` state). The launcher handles one request at a time, each to
+its end, the spawn included.
+
+A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
+`free` or `held`, and `holder`, the assignment id, epoch and run-root marker of the run dir's identity
+record when that record's process (pid and start time) holds the lock itself, else `null`. A process
+that runs on after it gave the lock up is not its holder.
+The lock is read inside the same one-at-a-time order as every decision, so a reading never shows the
+launcher's own lock of a decision. This is how the worker reads locks.
+
+Before it answers anything, a starting launcher raises its generation by one
+(`<run root>/.launcher/generation.json`), begins with an empty request queue (the queue is in memory
+only) and reconciles what the launchers before it left:
+
+| Found | The run's lock and records | Settled as |
+|---|---|---|
+| `starting` or `live` | the process of the assignment's own identity record holds the lock | `live` |
+| `starting` or `live` | the launcher takes the lock and the id's exit record is there | `exited` (`record`) |
+| `starting` or `live` | anything else | `ambiguous` |
+| `none`, with a `begin` effect alone | the launcher takes the lock | `cancelled` (effect `cancelled`) |
+| `none`, with a `begin` effect alone | another holds it | `ambiguous` (effect `uncertain`) |
+
+A record that cannot be read is left as it is, and nothing is decided beside it. An unreadable
+generation refuses the start (`generation_unreadable`), and a write or a lock that fails during it
+stops the launcher before it serves.
+
+A start settles only what is under its own run root (`launcher_scoped`). Each node's launcher keeps its
+records, engines and requests to itself, so one node's launcher dying or restarting changes nothing on
+another node: the other's engines keep their child status, its records and open requests stay as they
+were, and no run of it is held.
+
+A recorded state is not decided again, and nothing spawns twice. What a request does at each state:
+
+| State | `start` | `cancel` or `stop` |
+|---|---|---|
+| `none` | lock taken → `starting`, lock released, engine spawned; unusable payload → `refused` (`invalid_payload`); not taken → `ambiguous` (`lock_held`) | lock taken → `cancelled`; not taken → `ambiguous` (`lock_held`) |
+| `starting` | no second spawn | not acted on: `not_acted`, with no `begin` |
+| `live` | the state; nothing spawns | the engine is signalled |
+| `exited` | its outcome | its outcome |
+| `cancelled` | the state; nothing spawns | the state |
+| `refused` | the state; nothing spawns | the state |
+| `ambiguous` | the state; nothing spawns | the state |
+
+A never-started decision (`cancelled`, `refused`) holds the run's lock until its record is durable,
+so no engine can appear while it is being made. Its record is written twice under that lock: first
+unconfirmed, then, only once that write is durable, confirmed. An unconfirmed record is no state: it
+reads as `none`, also to a launcher that starts later and finds it, and the next request decides
+again, taking the lock first (`ambiguous`, `lock_held`, when another holds it). A payload is usable when it is one JSON object the
+codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
+`ambiguous` (`spawn_failed`).
+
+A `starting` assignment is `live` once the run dir's identity record matches the spawn: the child's
+pid and start time, the assignment id, epoch and run-root marker it was handed, and its launch
+argument. A child that ends before that is `ambiguous` (`identity_unmatched`), unless its `waitpid`
+status is a clean exit, the id's exit record is there and the launcher can take the run's lock: the
+run completed, and the assignment is `exited`. Without a match within `launch_timeout` it is
+`ambiguous` (`launch_timeout`). A match or an end that the launcher first sees once the timeout has
+passed is too late, a completed run's too: nothing shows it was there in time. The launcher kills
+nothing.
+
+An end is proven by one of two kinds of evidence, each with the run's lock taken by the launcher:
+
+| Evidence | The engine | Proven by | Outcome |
+|---|---|---|---|
+| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when an effect record shows this launcher `signalled` the assignment (`signal_proves_abort`) |
+| `record` | adopted: `live`, spawned by an earlier launcher | its exit record | the exit record's |
+
+Otherwise the assignment is `ambiguous`: `lock_held` (another holds the lock), `no_exit_record` (an
+adopted engine left none), `identity_replaced` (the identity record is no longer of this assignment,
+epoch and run root),
+`identity_unreadable` or `effect_unreadable`. An adopted engine that is running and holds its lock
+stays `live`.
+
+A `cancel` or `stop` has one effect per command id, kept in a record under
+`<run root>/.launcher/effects/` (assignment, run, epoch, command, effect, acting) and durable before
+the reply. An id that acts writes `begin` before it does, and its effect after; the first such id is
+the assignment's only acting id. Ids are handled one at a time.
+
+| Effect | When |
+|---|---|
+| `cancelled` | the id made the never-started decision |
+| `signalled` | the id sent the `live` engine `SIGTERM` |
+| `none` | another id acts (`acting` names it), or the assignment had already ended (`acting` is `null` when no id acted) |
+| `not_acted` | the request came at `starting`; written alone, with no `begin` |
+| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect; or the assignment's effect records cannot be read |
+
+The signal goes through a pidfd of the identity record's pid, after the process is seen to have the
+identity's start time, so a pid that another process now holds is never signalled. A child of this
+launcher must also be the pid it spawned. An id never acts twice: a retry reads its record and
+repeats the effect. A `begin` left with no effect (a crash or a failed write in between) reads as
+`uncertain` and sends no second signal; at `none`, where nothing was acted on, the retry finishes the
+never-started decision under the lock. An unreadable effect record is never written over, and while
+one stands no id acts on the assignment. An id stays with the run and epoch of its effect records:
+another is refused `assignment_mismatch`. An effect whose write failed is never answered with.
+
+The launcher looks at an engine when a request names its assignment, and its server also looks at
+every child it has not reaped a few times a second.
+
+A request that is refused changes no state: `bad_request` (not a request of the wire), `bad_run` (a
+run id that is not one directory name, or starts with a dot), `assignment_mismatch` (the id's record
+names another run or epoch), `marker_missing` (no readable run-root marker, so nothing can start) and
+`io_error` (the disk failed). A launcher never answers with a state whose write or sync it saw fail,
+even when its file can be read: the state before it stands, `query` reports that one, and a retry
+decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting` until
+the next launcher start settles it. A launcher that opens a run root syncs the records it finds,
+effect records included, before it answers with one. It can find a record whose write failed under an
+earlier launcher: `starting`, which it then settles, `ambiguous`, which does not say the run never
+starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
+lock was held.
+
+### The worker's start and its link
+
+An ordinary start of `python -m ralphd.dist.worker <config>` takes the state directory's lock
+(`worker_locked`), checks the identity, the run-root marker and the binding, and then, before it dials,
+writes every command log at `begin` as `unfinished` (`unfinished_is_final`) and sends the launcher each
+unfinished abort on an open record again ("Commands at the worker" below). A log that cannot be read
+stays as it is, and a command log that cannot be listed refuses the start
+`installation_inconsistent`. A start asks the launcher to start nothing: a `pending` record is only
+reported, until a frame of the controller's gives the authority to start it again.
+
+It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
+next attempt number, and each connection begins with a scan and its `hello`. A dial that fails and a
+link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
+`backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link has
+carried a frame. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
+handshake timeout" below.
+
+The controller's frames are handled one at a time (`ralphd.dist.worker.session`). A frame that names
+another connection attempt than that of the link's `hello`, or another link than the welcomed one, is
+a superseded link's and is dropped unread, a `welcome` too: it is not the welcome of the link it came
+over, and does not count as hearing the controller. On the `welcome` the
+worker writes the catalogue id and the generation to its binding, durably, before it applies or
+answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming another catalogue,
+`catalogue_mismatch`, and closes the link, changing no record (`welcome_catalogue_check`). An `assignment` or `resend` is handled in this order: the `pending` record,
+durable; `accepted`; launch authority, and with it `start` to the launcher. One for another node,
+installation or catalogue, with a payload that does not match its digest or that contradicts the record,
+changes no record and ends the link, as does a frame before the welcome. `command` and `lookup` frames
+are handled as "Commands at the worker" below says. An `evidence_ack` marks its evidence entry
+acknowledged, durably, before the link ack of the frame ("Acknowledged evidence" below). The welcome's committed positions
+move the watermarks, within the bounds under "Refused positions" below. How the frames are ordered, acknowledged and repeated, and how events are sent, is
+under Links below.
+
+**Launch authority** (`ralphd.dist.worker.launch`) comes from those two frames alone and is kept in
+memory: it is lost when the worker exits, and a restarted worker starts no `pending` record by itself
+(`no_start_without_frame`), whether it is not yet welcomed, its run is held, the catalogue is stopped or
+its scan failed. A `start` the launcher could not be asked for or refused is asked again after a backoff
+from `backoff_base` to `backoff_ceiling`; a start is idempotent. A cut link takes no authority away.
+
+### The scan and the hello
+
+Before each `hello` the worker scans (`ralphd.dist.worker.scan`). The scan holds the worker's serializer
+from its first query until the hello is sent. It first opens a new connection to the launcher and checks
+its run root. A launcher on another run root is asked nothing: the scan fails with the result
+`launcher_mismatch`, so the controller does not count the node eligible. It then reads the launcher's answer to `query` for every
+assignment record, and for every directory of the run root that it has no record of, so it reads locks
+only through the launcher. Then it reads again, until two successive reads agree. It also reads again,
+however well they agree, while a `live` state meets a free lock or a `starting` state a holder nothing
+identifies (`scan_until_stable`).
+
+A scan fails when ten reads have not settled, and when the launcher cannot be reached or is on another
+run root, a record of the worker or an answer of the launcher cannot be read, the run root cannot be
+listed or the launcher refuses the query. A failed scan's
+hello is its header only, with no entry (`failed_scan_header_only`): the controller holds nothing
+for it and does not count the node eligible. The worker closes that link and dials again, with the next
+attempt number, after a backoff.
+
+Every held lock that is not the worker's own identified engine (an engine of this installation and of
+an assignment it has a record of for that run) is appended to the evidence log as it is read, whatever
+the record's state (`log_every_foreign_lock`). The one exception is an unidentified holder of a run
+whose state is `starting`: that is a start in progress. It is in the log, durably, before any `hello` or
+frame carries it (`evidence_logged_before_send`), so a worker that dies before saying it says it after its
+restart. The log keeps an observation until its `evidence_ack`, across a worker's death and after the
+holder has gone, and only the installation that saw it reports it. The entries of a later scan say what
+that scan read.
+
+**Acknowledged evidence.** The controller sends an `evidence_ack` only after the commit that records what
+an entry proves, with that commit's generation: for an `evidence` frame once its transition has committed,
+whatever the frame was classed as (also under a hold or the stop), and for the entries of an admitted
+`hello` behind its `welcome`, ahead of the resends and commands. A withdrawn, refused or stopping `hello`
+is answered by none, so its evidence stays in the log. A controller killed before that commit is told the
+entry again by the next `hello`, and so is one killed after it and before the ack. The stop or hold it
+committed stands from its start, before any worker reaches it. An acknowledged entry is not sent again.
+
+The entries come from the records and the last read alone: one `assignment` entry per record with the
+commands logged for it, one `lock` entry per run directory with a held lock and no record, and one
+`orphan_command` entry per logged command whose assignment record is missing
+(`orphan_command_entries`).
+
+### Ingesting events
+
+The worker (`ralphd.dist.worker.ingest`) reads an engine's source for each `pending` or `live` record
+whose engine the launcher identifies: `live`, or `exited` even where the worker never read it `live`. A
+`starting` one is waited for. It reads only up to the engine's durable mark (`ingest_within_mark`), so
+bytes past it, a partial last line among them, stay unread until a later mark covers them. After the
+engine's exit no later mark comes, so a source longer than its mark is unavailable history, whatever the
+bytes past it are (`final_mark_equals_source`). It checks that the source is the
+file the mark names, and the one it read first, which it records, and recomputes the chained hash from the last buffered
+event up to the mark, which it must equal, before it buffers any of the new lines
+(`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
+restarted worker, or one that trimmed its buffer, goes on from verified state. It looks again every
+second while an engine is starting or live or something cannot be read, and reads an exited engine's
+source once.
+
+**The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
+first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then
+buffers anything of that engine, so the frame precedes every `events` frame of the assignment. A record
+written after a link's `hello` was sent has its frame sent after that link's `welcome`. With no link, the
+next `hello` carries the state `live`, and no later link sends the frame again. A `live` record is not
+redelivered: a resend is for a `pending` record, or for one still `sent` that the manifest lacks. An
+engine first seen `exited` leaves its record `pending`.
+
+**A state only a manifest tells.** No frame says that a launcher reads an assignment `ambiguous` or
+`unreadable`, or reads `none`, `cancelled` or `refused` beside a `live` record. A worker that reads one
+drops its link, once an assignment in the life of its process, and the `hello` of the next link carries
+the state, which holds the run ("The compatibility table"). The hold does not wait for a link to fail by
+itself. An answer of a held run is not applied, so the worker first lets the assignment's commands be
+answered and every answer sent have its link ack, looking again each second. A command whose frame is
+still on its way then stays unanswered, as under any hold. A link still being dialled is left to stand:
+its `hello` is not read yet.
+
+A write of `live` that failed is made again at the next look, even where the record already reads `live`
+and only its directory's sync failed. Until it succeeds no `live` frame is sent and nothing of that
+engine is buffered, and a scan that meets such a record makes it durable before its `hello` carries it,
+or fails.
+
+A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
+one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
+
+| Case | The worker finds |
+|---|---|
+| `source_missing` | no source |
+| `source_replaced` | a source that is another file than the one read before |
+| `shorter_than_offset` | a source shorter than what is already buffered |
+| `shorter_than_mark` | a source shorter than the mark |
+| `hash_differs` | the last buffered line changed, or lines that do not give the mark's count and chain |
+| `unreadable` | a source or a mark that cannot be read |
+| `longer_after_exit` | after the engine's exit, a source longer than the mark: a partial last line, or a whole one no mark covers |
+| `mark_missing` | no mark |
+| `mark_other_source` | a mark naming another source |
+| `final_mark_differs` | after the exit, verified lines that are not the exit record's final mark |
+
+The entry is durable before it is sent: one whose directory sync failed, or that a restarted worker finds,
+is synced first, and until that succeeds no `evidence` frame carries it and a scan fails with no evidence
+in its header. It is sent as an `evidence` frame on the welcomed link, once per link, and every `hello` carries
+it until it is acknowledged. The controller holds the run `history_unavailable`, from the frame or from
+the manifest. A report that names another installation's assignment holds that run `conflicting_copy`,
+one whose run or epoch is not the assignment's holds `execution_mismatch`, and one naming an assignment
+the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
+
+### Completion
+
+The worker builds an assignment's completion tuple (assignment, epoch, outcome, evidence, `final`) in one
+step (`ralphd.dist.worker.completion`), after each look at the launcher and the source. It has two forms,
+and a missing precondition builds nothing:
+
+| Record | Precondition | Tuple |
+|---|---|---|
+| `pending` or `live`, to `finished` | the launcher reads `exited` for the assignment, with an outcome and an evidence kind (`completion_built_from_evidence`) | the launcher's outcome and evidence; `final` is the count of the ingested history |
+| `pending`, to `never_started` | the launcher reads `cancelled` or `refused` (`never_started_tuple`), and there is no source, mark, buffered event or engine of the assignment on the lock | outcome `aborted` for `cancelled`, `failed` for `refused`; evidence is the launcher state; `final` 0. The record keeps the launcher's reason |
+
+An exited engine's history is complete only against its final mark, the exit record's or, with no exit
+record, the last mark written: ingestion reads to it and the count, byte length and chained hash there must
+be the same. A source longer than it is an uncertain tail, not history (`final_mark_equals_source`), and a
+missing mark is never read as 0 (`mark_required`). A proven empty source settles at 0 from its zero mark.
+A precondition that can no longer be met is a case of unavailable history ("Ingesting events"): no tuple
+is built, and the report goes out on the live link at once and in every later `hello`.
+
+The tuple is durably in the record before anything reports it, and never changes. A write that failed is
+made again, and until it succeeds no `finished` frame carries the tuple and a scan that meets the record
+makes it durable or fails. A restart changes none of this: a tuple a process finds in a record may be one
+whose directory sync failed before it started, so no `hello` or `finished` frame of that process carries it
+until that process has synced the record itself. It is reported two ways: in the record's entry of every `hello`, and in a
+`finished` frame once per welcomed link, each beside the launcher's state, outcome, evidence and mark as
+read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
+frame is sent.
+
+**The controller's checks** (`ralphd.dist.controller.completion`) are the same for a manifest entry and a
+`finished` frame, each against the tuple's own assignment:
+
+| The tuple | Hold |
+|---|---|
+| names another run, assignment or epoch than what carries it, has no valid form, evidence or outcome, or is never-started beside committed events (`tuple_validated`) | `completion_unproven` |
+| has a final below the committed position (`tuple_validated`) | `completion_conflict` |
+| has a final below the highest buffered seq a manifest has listed for its (run, epoch), this one or an earlier one (`final_not_below_buffered`) | `completion_conflict` |
+| differs from the tuple the catalogue committed for the assignment (`first_tuple_final`) | `completion_conflict` |
+
+A frame naming another installation's assignment also holds its run `conflicting_copy`.
+
+**Launcher agreement.** Every delivery carries the launcher's read beside the tuple, on a manifest entry
+(`entry_agrees_with_launcher`) and on a `finished` frame (`frame_agrees_with_launcher`). The tuple must say
+what that read says, else the run is held `completion_unproven`:
+
+| The launcher reads | The tuple |
+|---|---|
+| `exited` | evidence `child` or `record` as read, the read's outcome, and as `final` the count of the exit record's final mark when the read has one |
+| `cancelled` | evidence `cancelled`, outcome `aborted`, final 0 |
+| `refused` | evidence `refused`, outcome `failed`, final 0 |
+| any other state | none agrees |
+
+The comparison is made before duplicate handling, so an equal repeat of a committed tuple holds too when
+its read disagrees, and also when another cause already holds the entry or the run: the hold is recorded
+beside it.
+
+A tuple with no cause, of a run with no hold and under no stop, commits as the assignment's
+`completion_pending`, and that first one is fixed; an equal one later is a duplicate and changes nothing.
+**The verdict** (run, epoch, assignment, outcome, tuple, final) commits only once the committed history
+reaches `final`: with the tuple, when the history is already whole, else with the `events` frame that
+completes it. It never commits under a hold or the stop, and never changes. No event commits above the
+final (`nothing_above_final`, "Committing events").
+
+### Refused positions
+
+A position the controller gives the worker, in an `event_ack` or a `welcome`, is taken only when the
+worker has a record of that run and epoch and buffered an event that far; position 0 needs the record
+alone. Any other is refused at once (`ack_range_check`): no watermark moves and nothing is trimmed, and the
+link goes on. The worker logs an `ack_refusal` evidence entry, its body the run, epoch, position and case
+(`not_held` or `above_produced`), and sends it behind the frames already queued (`ack_refusal_reported`); a
+position given again is not logged again, whether or not the entry is acknowledged yet.
+
+When the entry is delivered, in an `evidence` frame or a manifest, the controller holds the run
+`history_conflict`. A verdict that committed first stands, its history having been complete; the hold
+still commits and bars a resume. If the run's assignment at that epoch is another installation's the hold
+is `conflicting_copy`, and an epoch the catalogue never issued for the run is `unknown_assignment` stop
+evidence.
+
+A position the worker did produce but the controller did not commit cannot be told apart at the worker.
+It moves the watermark, and the next `hello` stops the catalogue `watermark_ahead`.
+
+### The manifest
+
+The manifest is a `hello` frame but for its `type` and `digest`: a header (protocol version, attempt, node
+name, identity, bound catalogue id, highest generation, welcome watermarks, scan result `ok`, `failed` or
+`launcher_mismatch` (a failed scan too),
+and each unacked evidence entry as its id, kind and body) and the entries. `digest` is the SHA-256, in
+hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
+an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
+entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
+lock entry can have. One of kind `history_unavailable` is a report of unavailable history, one of kind
+`ack_refusal` a refused position, and one of kind `stale_epoch_live` a resumed assignment the worker
+refused ("Dispatch and launch resends").
+
+| `entry` | Fields beside it |
+|---|---|
+| `assignment` | run, assignment, job, epoch, node, installation, catalogue id, issue generation, `sha256` of the record's payload bytes, record state (`pending`, `live`, `finished`, `never_started`), the completion tuple (of the last two states alone), the launcher's state, outcome, evidence and mark as read, the lock, the buffered seq range or `null`, and the command entries |
+| `lock` | run and the lock, held, of a run dir with no record; it never reads `free` or `own` |
+| `orphan_command` | run, assignment and one command entry whose assignment record is missing |
+
+A lock is a `reading` (`free`, `own`, `other` for another identified engine of the run, `other_root`,
+`unidentified`) and a `holder`, the assignment id and epoch for the three identified readings and `null`
+otherwise. A command entry is its id, state (`begin`, `done`, `unfinished`, `unreadable`), binding (run,
+epoch, assignment, kind, canonical arguments; `null` only when unreadable) and reply (answer, result and
+evidence source; of `done` alone).
+
+An assignment entry's `sha256` is that of the payload bytes the record holds when the manifest is built,
+never the digest the record stores (`payload_digest_check`). A manifest says each thing once: an entry
+repeated byte for byte, or a command entry carried twice byte for byte, by one entry or by any two, is an
+envelope failure.
+
+### Record equality
+
+`ralphd.dist.protocol.equality` holds the one comparison of each record kind (`record_equality`), made on
+canonical bytes: an assignment on its id, run, job, epoch, node, installation, catalogue id, issue
+generation and payload digest; a command binding on run, epoch, assignment, kind and canonical arguments;
+an event on its canonical content; a completion tuple on every field. A command's committed answer is the canonical JSON of its answer and
+result, so where a worker read them does not make two answers differ.
+
+### The manifest transition
+
+`ralphd.dist.controller.manifest_transition` judges a `hello` in one ledger transition, against the
+catalogue as it stood before it, in these steps.
+
+1. **Admission**, in this order. A refusal changes nothing and keeps the node's live link.
+   - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
+     once. Otherwise the connection ends.
+   - A protocol version this build cannot drive, or a reserved or unknown type, is refused with the
+     frame's reason.
+   - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a trace, a
+     row of the disconnect history.
+   - A registered name with another identity is refused `identity_mismatch`, whatever its attempt
+     (`impostor_refused`).
+   - A hello with no bound catalogue and any entry is refused `unbound_manifest`
+     (`first_binding_needs_empty_manifest`).
+   - An attempt not above the installation's last accepted one is dropped (`drop_superseded_hello`).
+   - While the stop stands it is refused `stopped` (`stop_admission`).
+
+   Past these the hello supersedes the node's live link and its attempt becomes the last accepted,
+   whatever follows (`failed_scan_counts_attempt`). A digest that does not verify then withdraws the node:
+   the link ends and no cause is read from the manifest (`manifest_digest_check`).
+2. **Header stop evidence**: another catalogue id is `catalogue_mismatch`; a generation above the
+   catalogue's is `gen_ahead`; a watermark above the committed position (0 for a run and epoch with none)
+   is `watermark_ahead`; a watermark at 0 for an epoch past the latest the catalogue issued for that run
+   is `unknown_assignment`, from a worker bound to this catalogue; a logged evidence entry whose kind is a
+   stop cause is that cause, and a logged `binding_refusal` is `unknown_binding` unless both the bindings
+   it names are the one the catalogue has for its id.
+3. **A failed scan**, after step 2 (`header_before_withdrawal`): the link ends, no entry is read and the
+   node is not eligible (`withdraw_on_failed_scan`).
+4. **Entry stop evidence**. An assignment entry stamped with this catalogue's id that the catalogue lacks
+   or has differently, a future epoch included, is `unknown_assignment`, whichever catalogue the worker is
+   bound to, and so is one whose completion tuple names a future epoch. An entry stamped with another
+   catalogue's id never is. An orphan command entry has no stamp: from a worker bound to this catalogue, one whose assignment the catalogue lacks is
+   `unknown_assignment` too. A command binding, an orphan entry's included, that the catalogue lacks or has
+   differently is `unknown_binding`. Every cause of steps 2 and 4 commits in the one stop
+   (`stop_records_every_cause`), and nothing else of the manifest does.
+5. **The manifest against itself** (`manifest_self_consistent`), in any entry order. A conflict holds the
+   run, for the reporting installation:
+
+   | The manifest says | Hold |
+   |---|---|
+   | one assignment in entries with different tuples | `completion_conflict` |
+   | one assignment in entries that differ in anything else (a record both unfinished and finished) | `execution_mismatch` |
+   | one command id with two contents (two results) | `command_conflict` |
+   | an orphan command entry of an assignment that also has a record | `execution_mismatch` |
+   | two lock entries of one run dir | `execution_mismatch` |
+   | two unfinished records of a run, or one below the run's highest epoch in the manifest | `execution_mismatch` |
+   | buffered events of a (run, epoch) that leave a gap above the watermark | `execution_mismatch` |
+
+6. **Ownership, then the compatibility table.** Every assignment entry, command binding, watermark and
+   lock holder must be the reporting installation's (`owned_by_reporter`). Another installation's holds its
+   run `conflicting_copy`, and so does a holder that is another run's assignment, or an entry stamped with
+   another catalogue's id, known id or not. Each entry, held by this or not, then goes through the
+   compatibility table, by run and assignment. An entry stamped with another catalogue's id is compared
+   with this catalogue's assignment of the same id, run and epoch, if there is one.
+7. **Locks without a record, reports, and command entries.** Each logged `history_unavailable` report
+   holds as "Ingesting events" says, each logged `ack_refusal` as "Refused positions" says and each logged
+   `stale_epoch_live` as "Dispatch and launch resends" says, one naming
+   an unknown assignment or a future epoch having stopped the controller at step 4. Each lock-only entry and each logged lock observation
+   (an evidence entry of kind `lock_observation`, its body the run and the lock read) takes the first of
+   these that fits:
+
+   | The held lock | Hold |
+   |---|---|
+   | of a run with no assignment | `unknown_run` |
+   | of a run assigned to another installation, or held by another installation's or run's assignment | `conflicting_copy` |
+   | held from another run root (`other_root_is_copy`) | `conflicting_copy` |
+   | of a run the manifest has a record of, finished ones included (`observation_beside_any_record`) | `execution_mismatch` |
+   | otherwise, the run's latest assignment only `sent` | `unexplained_lock` |
+   | otherwise, the run's latest assignment `accepted` | `holder_record_missing` |
+
+   An orphan command entry of a known binding is `holder_record_missing`, a settled assignment's too
+   (`settled_orphan_record_missing`). An unreadable command entry is `command_unproven`.
+8. **Missing records.** An accepted, unsettled assignment of the reporting installation
+   (`missing_check_own_only`) with no entry is `holder_record_missing`, whether it is running
+   (`missing_record_holds`) or its completion is pending (`missing_record_after_tuple`).
+9. **Every entry's own causes**, also where an earlier step already held the run (`every_entry_cause`),
+   and whichever installation or catalogue the entry is of. A tuple is put to the controller's checks
+   ("Completion"). One the launcher's read beside it contradicts is `completion_unproven`
+   (`entry_agrees_with_launcher`). A command result unequal to the committed answer is `command_conflict`.
+10. **The holds** of steps 5 to 9 commit.
+11. **The ordinary entries** of runs without a hold apply: a `sent` assignment with a record is `accepted`,
+    its highest buffered seq is kept, a reported tuple is recorded as the pending completion (the first one
+    stands), with its verdict when the history is whole, and a reported result
+    becomes the binding's answer. No entry applies before every cause of every run is found
+    (`causes_before_apply`).
+12. **Commit, then the welcome**, which carries the catalogue id, the commit's generation and the committed
+    position of each of the installation's assignments the manifest listed (`welcome_names_own_only`).
+    An `evidence_ack` for each evidence entry of the manifest follows it.
+
+### Links
+
+Each link has an id the controller chooses. A hello that passes admission ends the transport of the
+node's earlier link and takes its place; it is not eligible for work until its welcome is sent. A withdrawn
+hello,
+and one that proves a stop, ends its own link too. A refusal closes the websocket with code 1008 and the
+refusal reason as the close reason (a dropped hello gives `dropped`); a peer that does not answer the
+close within the heartbeat deadline is cut off. Every link that ends is written to the node's disconnect
+history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
+frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
+`accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history, of a refused
+position or of a refused resumed assignment, `link_ack`, `nack`, `position_query` and `heartbeat` are handled; any other ends the link.
+
+**Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
+`heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
+`heartbeat_deadline` seconds to be heard from, by a frame of any type of the link itself (a superseded
+link's frame counts at neither end, and moves no deadline); a link that is not is aborted
+without a close handshake and ends `heartbeat_timeout`, so a half-open link is found by each end within
+one deadline plus one interval, whatever the other learns. The worker reads frames apart from handling
+them and never stops reading, however many wait for the handler: a slow handler is not the controller's
+silence, a controller that falls silent is found while the handler is behind, and a handler stuck sending
+to a dead peer is cut. Past 16 waiting frames it does not keep a byte-for-byte repeat of one that still
+waits; the first copy is handled, and answered, in its turn.
+
+One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
+link's own welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
+controller bounds its side in steps of the same length: its listener the upgrade, then the wait for the
+`hello`, then the welcome's sending and the first frame after it. A handshake that misses it is aborted
+and ends `handshake_timeout`; the controller records it in the history once it has admitted the `hello`,
+and has no node to record it for before that. Each end prints the cause with the link's id when it has one.
+A missed deadline ends a link and nothing else: no run is held, and no assignment, epoch or verdict
+changes.
+
+**Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
+that order. A frame's final check against the live catalogue (the assignment, its node's installation,
+its verdict, a hold, the stop and the link) and its hand-off to that queue happen under the ledger lock
+with no commit between (`send_revalidates`). The receiver (`ralphd.dist.protocol.ordering`) applies only
+the next number, *h*+1. It keeps a higher one until the gap fills and answers it with a `nack` naming the
+first missing number. A number that arrives again must be byte for byte what arrived first, else the link
+ends (`link_order`); a repeat of one already disposed is acknowledged again. Each frame taken in its turn
+is answered by a `link_ack` with its disposition, `applied` or `refused`. A frame disposed `refused`, of a
+held run or under the stop, does not end the link and advances the order like any other
+(`dispose_refused_frames`), so it never blocks another run's.
+
+**Retransmission.** A sender keeps each numbered frame until its `link_ack` and sends it again, byte for
+byte the same, on the same link each retransmit interval: the worker's is `retransmit_interval`, the
+controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. Before the controller
+repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one that would now not be sent, its
+assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
+repeated and the controller ends the link (`end_link_on_dead_frame`). The next `hello` shows whether it
+landed, and the frames behind it are sent again on the new link as far as they still may be.
+
+**Events** (`ralphd.dist.worker.session`). The worker sends the buffered events past the watermark, one to
+an `events` frame, reading each line back from the source at the offsets its record keeps and checking its
+hash; a line it cannot read back is reported as unavailable history. At most 32 event frames are
+unacknowledged at once (the window *W*). An event stays buffered until an `event_ack` covers it, and only
+an `event_ack` or a welcome position moves the watermark. An event whose frame was applied and is not yet
+covered has left the window, and the worker asks after it with a `position_query` each interval
+(`event_ack_recovery`); a refused one stays buffered, is not asked after, and is sent again only on a
+later link, from the welcome's position. The controller sends the committed position in an `event_ack`
+after applying events, and in answer to a `position_query` of the installation's own assignment. A query
+changes nothing, so it is answered under a hold and under the stop too.
+
+**Committing events** (`ralphd.dist.controller.events`). The committed history of a (run, epoch) is its
+events 1 to the cursor, with no gap, and an applied `events` frame adds the next ones and moves the cursor
+in one ledger transition; its `event_ack` follows that commit. An event equal to the committed one at its
+position is acknowledged and changes nothing. One with other content at a committed position, or one past
+the next position (a gap, `seq_gap_is_contradiction`), holds the run `history_conflict`: the hold records
+the event's seq and the SHA-256 of its content, nothing of its frame commits, the frame is acknowledged
+`refused` and no later retransmission changes that. A frame of an assignment another installation or
+another (run, epoch) owns is judged as that and not compared. An event at the next position, above the
+final of that (run, epoch)'s pending or settled completion, holds the run `history_conflict` too
+(`nothing_above_final`); one further on is a gap, judged first.
+
+### Dispatch and launch resends
+
+**Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
+submission and after each welcome, in one ledger transition that creates the run, the assignment (epoch
+1, delivery `sent`) and takes the job off the queue. That commit is the point of no return; the
+`assignment` frame follows it, never the other way round. A controller killed before that commit leaves
+the job queued and nothing else, and its next start dispatches it at a welcome. One killed after it, the
+acceptance recorded or not, leaves that one assignment: the next welcome resends it, same id and payload,
+while the worker reports it `pending` or, still `sent`, lacks it, and the launcher's idempotent start
+keeps it to one engine. A job goes to the node it named, or to the
+first eligible node by name. It stays queued while that node has no welcomed link, while its run is held
+(`hold_admission`) or belongs to another job (`owner_check`), and while the stop stands. A run is
+dispatched once: a later assignment is a resume. Its owner, node and installation never change.
+
+**Resume** is the admin verb `resume`, the only source of an epoch past the first. In one ledger
+transition it checks, in this order, and refuses with the first that fails: no stop (`stopped`); no hold
+of the run (`held`); the run's current assignment is its owner job's and no second job names the run
+(`run_owned`, `owner_check`); the current epoch has a committed verdict (`not_settled`) that is `failed`
+or `aborted` (`succeeded`), both by `resume_needs_verdict`; and the run's pinned node has a welcomed link
+and is registered with the pinned installation (`node_absent`). A run never assigned is `not_settled`.
+A lost link, however long it has been lost, is no verdict, so it never authorizes a new epoch. The
+assignment (the next epoch, delivery `sent`) is sent once the transition is committed, and is resent
+under the rules of "Resends" below.
+
+**Execution authority** belongs to the run's current epoch (`epoch_check`). The controller neither sends
+nor resends an assignment of an older one. The worker records no assignment older than one it holds for
+the run, the link ending as for any frame it cannot record, and starts no record a later epoch has
+superseded. The engine refuses a command bound to another epoch (`other_epoch`) and applies nothing. A
+frame or command with no epoch is refused by its schema.
+
+The worker's `accepted` is classified like any frame and moves the delivery to `accepted`; under a hold or
+the stop nothing moves. Its `live` frame is judged as an `accepted` one is and writes nothing: no
+catalogue field records that an engine runs. Its `finished` frame commits the completion ("Completion").
+
+**A settled epoch keeps its history.** A resume removes nothing of the epochs before it, and their
+evidence is never refused for its age: each item is compared with its own assignment's committed history.
+An equal event, tuple, result or acceptance is acknowledged and changes nothing. One that differs holds the
+run by its kind: another tuple `completion_conflict`, another event or one past the final
+`history_conflict`, another answer `command_conflict`, another epoch named for the assignment
+`execution_mismatch`. Nothing beyond a settled epoch's history commits, and a held run's later evidence is
+still judged (`held_evidence_still_judged`).
+
+**A settled epoch's commands execute nothing.** A `command` frame sent under an earlier epoch that the
+worker receives after the resume is answered from that assignment's `finished` record: `engine_gone`, an
+`abort` `already_exited`, the same answer from the log after a restart. The controller sends nothing but a
+`lookup` for an unanswered binding of an earlier epoch, so a retry is answered from the catalogue or by
+that lookup, and neither a command nor an abort of an earlier epoch reaches the new engine.
+
+**A future epoch stops the controller**, whatever type of worker frame names it. A frame that names an
+assignment the catalogue lacks, or an epoch past the latest it issued for the assignment's run or for the
+run the frame names, is stop evidence (`unknown_assignment`). This covers `accepted`, `live`, `events`,
+`result`, the tuple of `finished`, and `position_query`, which names only a run and an epoch. A lock
+holder names no catalogue, so one at an epoch the catalogue never issued is judged as a held lock.
+
+**Resends.** A frame is the only source of launch authority, and a welcome reissues what may have been
+lost: a `resend` for each of the installation's assignments that its manifest reports `pending`, and for
+each one still `sent` that the manifest lacks, provided it is assignable now: its run's latest epoch, not
+held, no stop and no verdict (`resend_only_if_assignable`), and no abort bound (`abort_bars_launch`).
+Authority already delivered is not recalled.
+
+**Renewal check.** The controller's proof that the earlier epoch ended is not enough for the next one:
+another process may take the run's lock after the send. So on the first delivery and on every resend of a
+resumed assignment (an epoch past the first) that the worker has not recorded, or has `pending`, and of
+which the launcher holds nothing (`none`), the worker checks the predecessor before it writes or keeps any
+authority (`worker_refuses_live_predecessor`). Authority it held for the assignment is dropped first. Then
+all of these must hold:
+
+| `case` when it does not | What must hold |
+|---|---|
+| `record` | the worker's record of the epoch before is `finished` or `never_started` |
+| `launcher` | the launcher reads that assignment `exited`, `cancelled` or `refused` |
+| `lock` | the run's lock is free |
+
+If one does not, nothing is written, no `accepted` is sent and nothing is started. The worker logs one
+`stale_epoch_live` evidence entry, its body the run, epoch, assignment and case, and sends it as an
+`evidence` frame; every `hello` carries it until it is acknowledged. The controller holds the run
+`stale_epoch_live`, from the frame or from the manifest; a report that does not fit its assignment holds or
+stops as a `history_unavailable` one does ("Ingesting events"). A launcher that cannot be read gives no
+authority either: the link ends, and the next welcome resends. The launcher is asked for the assignment
+itself first. One it already has is not checked and is granted nothing: nothing is asked about its
+predecessor, so a predecessor that cannot be read does not end the link. One the launcher took while the
+check was being made counts as one it already has.
+
+### Commands
+
+`ralphd.dist.controller.commands` holds the controller's side. A client's id is bound once, in one
+transition, to the run, the epoch and id of the run's current assignment, the kind and the canonical
+arguments (`id_bound_once`). A request with a bound id is checked before anything else: with the same run,
+kind and arguments it is a retry of that binding, whatever has happened since to the run or its node, and
+with anything else it is refused `command_id_reused`, no worker being contacted. A new id is refused under
+the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
+and welcomed (`command_refused_offline`): nothing is bound.
+
+An abort is a command of kind `abort` with no arguments, bound only to a current assignment that has no
+verdict, that its worker has accepted and whose node has a welcomed link (`abort_needs_live_link`): else
+`already_finished`, `abort_not_accepted` or `abort_unavailable_offline`, the first that applies, and a
+run with no assignment `abort_not_accepted`. Once it is bound it is delivered and answered like any
+command, and that assignment's launch authority is never sent again, whatever is restarted
+(`abort_bars_launch`).
+
+The frame is chosen as it is sent, under the ledger lock (`command_state_at_send`), and goes to the
+binding's installation alone. Either type carries the generation of the commit that made the binding,
+whatever has been committed since:
+
+| Binding | Run | Sent |
+|---|---|---|
+| answered | any | nothing |
+| unanswered, its assignment the run's latest and with no verdict | no hold, no stop | `command` |
+| unanswered, its assignment settled or resumed past | no hold, no stop | `lookup` |
+| unanswered | held, or the stop | nothing; it stays unanswered |
+
+A binding is sent when it is made, and every unanswered one of an installation again at each welcome of
+it, in the order they were bound and after that welcome's resends. An unacknowledged frame is repeated only
+while it would still be chosen; otherwise the link ends, and the next welcome chooses again.
+
+A `result` naming an id the catalogue does not bind, or binds to another run, epoch or assignment, stops
+the catalogue (`unknown_binding`) and answers nothing. One whose answer or result is unequal to the
+committed one holds the run (`command_conflict`), and the committed answer stands.
+
+The first `result` naming a binding's id, run, epoch and assignment, or the reply a manifest carries,
+becomes its answer, for good, and releases the requests waiting for it. A request that no answer reaches
+within the request timeout is told `pending`; the binding stands, and a later request with the id reads it.
+
+The controller logs to stderr how a command's answer travels. Each `command` or `lookup` queued on a link
+is `controller: command '<id>' is sent as <type> on link <n> of <node>`, a retransmission logging nothing,
+and each request that finds the answer already committed is
+`controller: command '<id>' is answered from the catalogue`.
+
+### Commands at the worker
+
+`ralphd.dist.worker.commands` handles a `command` or `lookup` frame. It takes one lock per command id
+across reading the log, registering the execution and writing `begin`, so two deliveries of one id make
+one execution. An execution belongs to the worker process, not to the link that brought the frame.
+
+A logged id answers from its log, whichever frame names it: `done` its answer, `unfinished`
+`indeterminate`, and `begin` of this process joins the execution in flight. A `begin` that no execution of
+the process holds is written `unfinished` (`unfinished_is_final`), at the worker's start and whenever one
+is met later: it answers `indeterminate` for good and is not forwarded again. A log that cannot be read
+answers nothing. A logged id with another binding is refused: nothing is answered or changed, and the
+refusal is logged once as evidence of kind `binding_refusal` (the id, the binding logged and the one
+received), which the next `hello` carries and which stops the catalogue there.
+
+An id with no log is executed only for a `command` whose binding's assignment has a `live` record of that
+run and epoch, or for an `abort` a `pending` one, with no record of a later epoch of the run
+(`command_admission`). Every other case is
+answered at once, `done` without a `begin`, durable before it is sent (`durable_negative_answer`):
+
+| Record | `command` | `lookup` | Evidence `source` |
+|---|---|---|---|
+| none | `superseded` | `superseded` | `log` |
+| `pending` | `superseded`; an `abort`, of the run's latest epoch, is executed: `cancel` | `superseded` | `record` |
+| `live`, of the run's latest epoch | executed; an `abort` as `stop` | `superseded` | `record` |
+| `finished` | `engine_gone`; an `abort` `already_exited` | `superseded` | `record` |
+| `never_started` | `superseded`; an `abort` `already_exited` | `superseded` | `record` |
+
+A `command` for a `finished` record is not answered `superseded`, since its engine ran
+(`finished_record_answer`). An abort's answer says what its own id did, not how the assignment ended: one
+that is first met at the `finished` record of an engine another abort stopped is `already_exited`, and
+only the abort whose signal ended the engine is `stopped`.
+
+The worker logs each `result` frame as it hands it to the link,
+`worker: result of command '<id>' sent on link <n> as frame <number>`, and its link ack,
+`worker: result of command '<id>' acknowledged on link <n>: <disposition>`. A `result` with no second line
+was never acknowledged.
+
+An execution writes `begin`, durably, before the engine is given anything or the launcher is sent an
+abort. For a command that is no abort it then asks the launcher: a
+`live` engine gets the command in its epoch's inbox, and a write that fails is made again; an engine read
+`exited`, `cancelled` or `refused` is `engine_gone`, and an `ambiguous` one `indeterminate`; any other
+reading is asked again. After the forward the engine's reply is looked for every 0.1 s: its `ok` or
+`refused`, with its result, is the answer. An engine read `exited` or `ambiguous` with no reply to read
+leaves the command `indeterminate`. `done` is written only from that evidence (`answer_from_evidence`),
+with its `source` `engine` or `launcher`, and the answer is then sent on the newest welcomed link. An
+answer that finds no link is not lost: the next welcome delivers the binding again, and the log answers.
+A negative answer or a `begin` that cannot be written ends the link, so the next welcome delivers it
+again. An id that got no log is then handled as new. A `begin` that reached the log but whose write failed
+has no execution: it is `unfinished` when it is met, though nothing was forwarded.
+
+An `abort` sends the launcher `cancel` while the record is `pending` and `stop` once it is `live`, under
+its own command id, and the same request again every 0.1 s until the reply answers it. A request or a
+reply that is lost, a launcher restarting with it unread included, is so sent again
+(`abort_request_retried`), and costs nothing, since an id acts once. A launcher that cannot be reached,
+refuses or reads `unreadable` answers nothing yet. The answer comes from the effect the launcher keeps for this id
+("The launcher" above), with `source` `effect`. The first row that matches decides:
+
+| The id's effect | The assignment at the launcher | Answer |
+|---|---|---|
+| `cancelled` | `cancelled` | `cancelled` |
+| `none`, and its acting id's effect is `uncertain` | any | `indeterminate` |
+| `uncertain` | any | `indeterminate` |
+| any | `ambiguous` | `indeterminate` |
+| any | not ended | none yet |
+| `signalled` | `exited` with outcome `aborted` | `stopped` |
+| any | `exited`, `cancelled`, `refused` | `already_exited` |
+
+A worker that dies with an abort begun leaves it `unfinished`, answering `indeterminate`, whether or not
+the launcher read it. So that it still acts, every worker start sends the launcher the `cancel` or `stop`
+of each `unfinished` abort whose assignment's record is `pending` or `live`, with the same command id
+(`abort_reissued_at_start`), one an earlier start marked and sent too (`reissue_every_start`). It is sent
+while the launcher reads the assignment neither ended nor `ambiguous`, again every 0.1 s until a reply
+names the id's effect, and holds up neither the start nor the link. It changes no answer: the run is
+settled from what the launcher then holds.
+
+### The compatibility table
+
+`ralphd.dist.controller.compat.judge` decides each assignment entry by its record, launcher state and
+lock, against what the catalogue and manifest hold beside it. The first row that matches decides.
+
+| # | Record | Launcher | Lock | Outcome |
+|---|---|---|---|---|
+| 1 | any | `ambiguous`, `unreadable` | any | hold `launch_ambiguous` |
+| 2 | running | any | any | hold `stale_epoch_live` when the manifest or the catalogue has a later epoch of the run |
+| 3 | running | any | any | hold `live_after_verdict` when the assignment has a verdict |
+| 4 | `pending`, `live` | any | any | hold `completion_conflict` when the catalogue has its `completion_pending` (`live_vs_completion_pending`) |
+| 5 | holds a tuple | any | any | hold `completion_conflict` when it differs from the catalogue's (`first_tuple_final`) |
+| 6 | `pending` | `none`, `starting` | free, own | ordinary |
+| 7 | `pending` | `live` | own | ordinary, the engine adopted again (`readopt_pending_live`) |
+| 8 | `pending` | `exited`, `cancelled`, `refused` | free | ordinary |
+| 9 | `live` | `live` | own | ordinary |
+| 10 | `live` | `exited` | free | ordinary |
+| 11 | `live` | `cancelled`, `refused` | free | hold `execution_mismatch` (`live_vs_never_started`) |
+| 12 | `finished` | `exited` | free | ordinary if the tuple agrees with the launcher, else `completion_unproven` |
+| 13 | `never_started` | `cancelled`, `refused` | free | ordinary if the pair agrees (`aborted` with `cancelled`, `failed` with `refused`), else `completion_unproven` |
+| 14 | any other combination | | | hold `execution_mismatch` (`unlisted_pair_holds`) |
+
+Running is a `pending` or `live` record, or a launcher `live` with the worker's own engine on the lock.
+Free also covers a lock held by an identified engine of a later epoch of the same run
+(`lock_read_by_holder`). A tuple agrees with an `exited` reading when its evidence and outcome are the
+reading's and, where the reading has a final mark, its final is the mark's count. A state behind one the
+catalogue committed falls to row 14: a `pending` record read with `none`, `starting`, `cancelled` or
+`refused` when the catalogue holds events of the assignment.
+
+### The stop and holds
+
+The stop is one row in the `stop` table, naming every stop cause found with each cause's first evidence.
+It is final for the catalogue (`stop_terminal`): later evidence adds causes to it and nothing removes
+it. Under it the ledger records evidence only: a frame that proves a further stop cause adds it, and one
+that proves a hold cause records the hold.
+
+A hold is one row in the `holds` table per run and cause, with its first evidence, and is never cleared
+(`holds_never_lift`). A hold of one run leaves every other run as it was. A hold of a run the catalogue
+has never seen also creates that run's row, with no owner and no node.
+
+Both rows keep the generation of the commit that first wrote them.
+
+### The guards
+
+A guard is one enforcement decision of P that the guard seam can switch off alone, for a test;
+production code only asks whether it is on. `ralphd.dist.controller.guards.GUARDS` lists every guard
+with the deterministic scenarios that reach it, and the category in which a kill of it shows: the
+invariant of F it breaks, the drain contract, or the refusal it gives. A guard with rows of two
+categories stands in both.
+
+| Category of the kill | Guards |
+|---|---|
+| (J1) one launch | [`no_start_without_frame`], [`resend_only_if_assignable`], [`send_revalidates`], [`starting_before_spawn`] |
+| (J2) one stream | [`ingest_within_mark`], [`link_order`], [`nothing_above_final`], [`prefix_verified_before_send`] |
+| (J3) commands once | [`abort_effect_per_id`], [`answer_from_evidence`], [`command_admission`], [`durable_negative_answer`], [`epoch_check`], [`finished_record_answer`], [`id_bound_once`], [`retry_keeps_command_id`], [`signal_proves_abort`], [`unfinished_is_final`], [`welcome_binding`] |
+| (J4) epochs | [`ledger_atomic`], [`resume_needs_verdict`] |
+| (J5) exact causes | [`ack_range_check`], [`ack_refusal_reported`], [`drop_superseded_hello`], [`entry_agrees_with_launcher`], [`every_entry_cause`], [`failed_scan_counts_attempt`], [`failed_scan_header_only`], [`final_mark_equals_source`], [`final_not_below_buffered`], [`first_binding_needs_empty_manifest`], [`first_tuple_final`], [`frame_agrees_with_launcher`], [`header_before_withdrawal`], [`held_evidence_still_judged`], [`impostor_refused`], [`launcher_probe_serialized`], [`launcher_scoped`], [`live_vs_completion_pending`], [`lock_held_across_decision`], [`lock_read_by_holder`], [`manifest_digest_check`], [`manifest_self_consistent`], [`missing_check_own_only`], [`missing_record_after_tuple`], [`observation_beside_any_record`], [`orphan_command_entries`], [`other_root_is_copy`], [`owned_by_reporter`], [`payload_digest_check`], [`probe_before_never_started`], [`readopt_pending_live`], [`record_equality`], [`scan_until_stable`], [`seq_gap_is_contradiction`], [`settled_orphan_record_missing`], [`source_before_identity`], [`stop_records_every_cause`], [`tuple_validated`], [`unlisted_pair_holds`], [`unmatched_exit_ambiguous`], [`welcome_names_own_only`], [`withdraw_on_failed_scan`], [`worker_refuses_live_predecessor`] |
+| (J6) verdicts | [`completion_built_from_evidence`], [`launcher_start_reconcile`], [`live_vs_never_started`], [`pidfd_signal`] |
+| (J7) stop and holds | [`causes_before_apply`], [`entry_agrees_with_launcher`], [`hold_admission`], [`holds_never_lift`], [`manifest_self_consistent`], [`no_start_without_frame`], [`stop_admission`], [`stop_terminal`] |
+| (J8) the abort gate | [`abort_bars_launch`] |
+| the drain contract | [`abort_reissued_at_start`], [`abort_request_retried`], [`command_state_at_send`], [`dispose_refused_frames`], [`end_link_on_dead_frame`], [`event_ack_recovery`], [`evidence_logged_before_send`], [`log_every_foreign_lock`], [`mark_required`], [`missing_record_holds`], [`never_started_tuple`], [`reissue_every_start`] |
+
+| Guard whose kill is a refusal | Refusals |
+|---|---|
+| [`abort_needs_live_link`] | `abort_unavailable_offline`, `abort_not_accepted`, `already_finished` |
+| [`codec_before_compare`] | `codec` |
+| [`command_refused_offline`] | `node_unreachable` |
+| [`owner_check`] | `run_owned` |
+| [`run_root_binding`] | `launcher_mismatch` |
+| [`welcome_catalogue_check`] | `catalogue_mismatch` |
+| [`worker_locked`] | `worker_locked` |
+
+A structural test reads the package's source and holds two things of it: each required entry point
+(a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
+guards along calls the test names, with every place a guard is asked about among them; and whatever
+writes a catalogue table is called only from a ledger transition. The ledger's own commit, which
+writes the generation, is called only by that transition and only under the ledger's lock; the
+statements that create and migrate the schema run only before there is a ledger. A function that is
+only named, or looked up in a table and not run, is not called. The test plants the removal of each
+named call in a copy, of the callee's name and of the call alone, and requires the check to report
+both. The fake engine holds `source_before_identity`, so no line of the package asks about that one.
+
+A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] off.
+`test_dist_guard_inventory.py` holds a map written apart from the registry. It fails when the two
+differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
+the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
+guard. The start refusals are not switchable.
+
+`test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 76 again, both of row 72's,
+with only the row's guard, or its two guards, switched off. A row is killed only when the scenario
+fails the one assertion nominated for it, which names the row's category, and every disabled decision
+was reached. A scenario that passes, another assertion, a crash, a timeout or a failed setup is no kill.
+
+Each other guard has its own such scenario, `test_guard_<guard>[<variant>]`, and
+[`record_equality`] one for each record kind its equality functions compare: an assignment, a command
+binding, the target a result names, an event and a completion tuple. The same test module runs each
+one clean and then with its guard switched off, and a kill also needs the guard to have been asked at
+the transition the scenario nominates.
+
+## The refusal and hold matrix (D.3)
+
+Each start refusal, wire refusal, hold cause and stop cause is named here with the evidence that
+raises it and what it leaves unchanged; the refusals of an admin verb are in the status table of "The
+admin interface". A stop is catalogue-wide and terminal; a hold is per-run and permanent; nothing in
+the package clears either. A stop takes precedence over holds. The row numbers are those of D.3.
+
+The tests of rows 11 to 38 name their evidence as delivered (`ralphd.testing.distfake.arrivals`: by
+link and number, or by correlation id, as text or binary, and how many times it arrived) before they
+assert what it refused, an exception included, and
+`tests/component/distributed/test_dist_refusal_matrix_fixtures.py` reads their source to hold them to
+it.
+
+### Start refusals
+
+Each leaves the catalogue, its `-wal` and its `-shm` byte for byte as they were, creates nothing but the
+controller's lock file, and opens no listener or socket.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 1 | `--init` with an existing file or only its `-wal` | `already_initialised` |
+| 2 | ordinary start, no file | `catalogue_missing` |
+| 3 | zero length, or SQLite without the schema or id | `catalogue_empty` |
+| 4 | not SQLite, truncated, failing `integrity_check`, or invalid metadata | `catalogue_corrupt` |
+| 5 | an I/O error on the file or its `-wal` | `catalogue_unreadable` |
+| 6 | a relation of the consistency check fails | `catalogue_inconsistent` |
+| 7 | a schema newer than this build | `catalogue_too_new` |
+| 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
+| 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
+| 10 | the controller lock is held | `controller_locked` |
+
+### Provisioning refusals
+
+Nothing is created or sent.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 39 | worker `--init` over an existing state directory or marker | `already_initialised` |
+| 39 | worker start with either identity missing or unreadable | `installation_missing` |
+| 39 | worker start with the two identities differing | `installation_mismatch` |
+| 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
+| 39 | `register` of a name that has an identity | `node_registered` |
+| 39 | `register` of an identity another name holds | `identity_registered` |
+| none | a second worker start on one state directory | `worker_locked` |
+
+### Launcher refusals
+
+A refused start serves nothing. A refused request changes no state.
+
+| Situation | Refusal |
+|---|---|
+| a second launcher of one run root | `launcher_locked` |
+| a start over a launcher generation record that cannot be read | `generation_unreadable` |
+| a request that is not one of the launcher's wire | `bad_request` |
+| a run id that is not one directory name, or starts with a dot | `bad_run` |
+| an id whose record or effect records name another run or epoch | `assignment_mismatch` |
+| no readable run-root marker | `marker_missing` |
+| the launcher's disk fails | `io_error` |
+| the worker's run root or marker differs from the launcher's | `launcher_mismatch` |
+
+### Wire refusals
+
+Nothing of a refused message is applied. After the welcome each refused frame here ends the link, as a
+protocol error ("Versioning and reserved types"); a numbered frame disposed `refused` does not.
+
+| Situation | Refusal |
+|---|---|
+| a `hello` of a protocol version this build cannot drive | `unsupported_version` |
+| a frame of type `log` or `service` | `reserved_frame_type` |
+| a frame of any other undefined type | `unknown_frame_type` |
+| a frame type sent by the side that does not send it | `wrong_sender` |
+| a binary message; the transport is aborted | `binary_frame` |
+| a worker's `controller_url` that is not `ws://` or `wss://` | `bad_url` |
+| a TLS context for `ws://`, or one that does not verify chain and hostname | `unverified_tls` |
+
+### Hello refusals
+
+Nothing is applied or superseded, and the live link is kept.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 33 | a registered name with another identity, also at a low attempt | `identity_mismatch` |
+| 33 | an unregistered name | `node_unknown`, in the disconnect history alone |
+| 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
+
+### Stop causes a hello raises
+
+Each ends the hello's link before any welcome.
+
+| Row | Evidence | Stop cause |
+|---|---|---|
+| 11 | a worker generation above the catalogue's | `gen_ahead` |
+| 12 | an assignment of this catalogue unknown, different or at a future epoch, or a tuple or watermark at one | `unknown_assignment` |
+| 13 | a watermark beyond what is committed | `watermark_ahead` |
+| 14 | a command binding, an orphan entry's or a logged `binding_refusal`'s included, unknown or different; a `result` frame naming one stops the catalogue too | `unknown_binding` |
+| 15 | another catalogue id | `catalogue_mismatch` |
+
+### The stop standing
+
+| Row | While the stop stands | Outcome |
+|---|---|---|
+| 16 | every `hello`, and every mutating admin verb (after a controller restart too) | the hello is refused and the verb answers 503, both `stopped`; a numbered frame on a link that outlived the stop is disposed `refused`, so no event is committed or acknowledged; the reading verbs answer |
+
+### Reports with no authority
+
+Nothing of the report is applied and no run changes. The link ends, and the node takes no work until a
+later hello is accepted.
+
+| Row | Report | Outcome |
+|---|---|---|
+| 34 | the registered installation's hello with a failed scan, a digest that does not verify or `launcher_mismatch` | it supersedes the node's link and its attempt counts; its own link is cut unwelcomed (a failed scan's header evidence still stops) |
+| 34 | a numbered frame with other bytes under a number already applied | the link ends |
+
+### Holds a worker's report raises
+
+Each holds its own run: it gains no assignment, acceptance, tuple, verdict or position, and other runs
+proceed.
+
+| Row | Evidence | Hold cause |
+|---|---|---|
+| 17 | a lock-only entry for a run the catalogue does not know; a later `submit` of it is refused `held` | `unknown_run` |
+| 18 | another installation's entry, event, tuple or result for a known run, or another installation's or run's holder of its lock; no stop | `conflicting_copy` |
+| 19 | an unrelated holder that keeps a run's lock, classified as step 7 of "The manifest transition" says | `unknown_run`, `conflicting_copy`, `unexplained_lock`, `execution_mismatch` or `holder_record_missing` |
+| 20 | an event at a committed position with other content, one above a pending or settled final, or one past the next position, once delivered; a frame lost with its link holds nothing | `history_conflict` |
+| 21 | a second, different tuple; a tuple below the committed position or the highest buffered seq | `completion_conflict`, with `completion_unproven` when the launcher contradicts it |
+| 22 | a tuple with `null` evidence, another id, an outcome its evidence does not give, or one the launcher's read contradicts, on a manifest entry or a `finished` frame; also beside a held lock, with that lock's own cause; nothing settles | `completion_unproven` |
+| 23 | an accepted assignment's record gone, or a known, identical orphan command entry | `holder_record_missing` |
+| 24 | a completed record reading live again: before its verdict, and after | `completion_conflict`, `live_after_verdict` |
+| 25 | a previous epoch's record reading `live`, or a worker refusing a resumed assignment whose predecessor it cannot show over | `stale_epoch_live` |
+| 26 | a launcher state that is `ambiguous` or unreadable; nothing is launched again and no verdict commits | `launch_ambiguous` |
+| 27 | a never-started launcher state for a `live` record, or any other combination the compatibility table does not list | `execution_mismatch` |
+| 28 | each case of unavailable history ("Ingesting events") | `history_unavailable` |
+| 29 | a torn or unreadable command-log entry; the id stays unanswered (`pending`) | `command_unproven` |
+| 30 | a logged result that differs from the committed one | `command_conflict` |
+
+### What a hold forbids
+
+| Row | Held run | Outcome |
+|---|---|---|
+| 31 | restarts, disconnects and later manifests, whatever they no longer show | the hold stays |
+| 31 | `submit`, `resume`, `command` and `abort` with a new id | refused 409 `held` |
+| 31 | dispatch and resend, acceptance, events, completion, verdict, forwarding a bound command and taking its answer | nothing of them commits or is sent; another run in the same state goes on |
+
+### Stale, historical and mixed frames
+
+| Row | Evidence | Outcome |
+|---|---|---|
+| 32 | a superseded link's frame, an older attempt's hello, an exact duplicate, or an equal tuple, event or result of a settled epoch, also after a resume | nothing changes; an unequal one of a settled epoch is its cause's hold |
+| 32 | an older epoch's execution frame | it executes nothing and the history is unchanged: a `command` gets its durable negative answer, and an `assignment` or `resend` ends the link |
+| 36 | a frame that fits two classes of "Frame classification" | the earlier class decides |
+| 37 | one manifest with ordinary entries, a hold cause and a stop cause, in either order | the stop alone |
+| 37 | one manifest with hold causes and ordinary entries, two tuples or two results of one assignment, or `pending` and `finished` for one, in either order | every hold; nothing ordinary for a held run, the others apply; a manifest that contradicts itself holds its run |
+| 37 | an orphan command entry of an assignment the catalogue lacks, or a failed scan whose header names another catalogue | the stop |
+| 38 | a restarted worker's `pending` record while its run is held, the catalogue is stopped, its node is withdrawn or it has not yet reconciled | nothing starts without fresh authority |
+
+### Resume refusals
+
+A refused `resume` creates nothing.
+
+| Row | Situation | Refusal |
+|---|---|---|
+| 35 | no verdict, after a long outage and a controller restart; the run goes on when its worker returns | `not_settled` |
+| none | a `succeeded` verdict | `succeeded` |
+| none | the pinned node has no welcomed link | `node_absent` |
+| none | the run is held | `held` |
+| none | the stop stands | `stopped` |
+| none | the run is another job's | `run_owned` |
+
+## Known limits (F.3)
+
+The limits of the guarantee, one sentence each.
+
+- Catalogue loss, emptying, restore or rollback is refused or stops the controller for good: the package
+  recovers none of them, and restoring a backup is not supported.
+- The only way on is an offline procedure that retires the whole old installation and never clears a stop
+  or a hold: keep the stop's evidence, prove that no engine, pending record or launcher state of the old
+  catalogue survives, replace every worker's state directory, run root and marker, start a fresh catalogue
+  with `--init` at a fresh path, and resubmit.
+- Rollback detection covers only evidence a worker still holds.
+- An abort needs a connected worker with an accepted assignment.
+- There is no node loss: nothing declares a node lost, so an absent node may leave a run waiting
+  indefinitely, and a held or ambiguous execution is never replaced.
+- Workers are trusted: nothing authenticates a worker or a client.
+- The run lock is proven on local filesystems only.
+- The package serves no HTTP API and runs no real engine.
+- An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
+  ends the node's link each time it is sent, so its run gets no verdict.
+
+### Outside the guarantee
+
+These conditions are not supported:
+
+- Launch authority once delivered is never recalled.
+- Nothing recovers from a hold or the stop.
+- Crashes alone can hold a healthy run, as the accepted cost of the launcher writing ahead: a launcher
+  dying between `starting` and the spawn, or an engine dying before its identity matched, can end in
+  `launch_ambiguous` or `execution_mismatch`.
+- Catalogue loss, corruption or rollback beyond the start refusals and stop causes above is not covered.
+- A torn catalogue commit is not covered.
+- Frames reordered within one websocket are not covered.
+- A second intruding holder of a run's lock is not covered.
+- A reused pid beyond what the pidfd check catches is not covered.
+- A foreign lock holder that is gone before its observation is logged is not covered.
+- Power loss is not covered.
+- Clock faults are not covered.
+- A full disk is not covered.
+- Cloned installation identities are not covered.
+- A scan that never stabilises is not covered.
+
+### Assumptions about processes and storage
+
+The protocol's model takes these as given, so only tests on real processes can check them:
+
+- A file is replaced atomically, and what was synced is durable in the order it was synced.
+- The kernel releases the lock of a holder that dies.
+- `waitpid` and pidfds behave as documented.
+- A detached engine reads as an unidentified holder of the lock.
+- One websocket keeps frame order, through a half-close and a late `hello`.
+- A launcher that restarts has lost its request queue.
+- The worker's serializer runs its writes one at a time.
+- The engine itself refuses a command bound to another epoch.
+- The drain bound holds against real timing.
+
+### Limits of the evidence
+
+These are limits of the evidence for the protocol only, from its model and from the tests: none of them is a
+limit of the package.
+
+- An executable model checked the core of the protocol P exhaustively per family at small bounds (one
+  controller, two installations, two runs, two epochs, two events, three links, and one controller, two
+  worker and one launcher crash), never as one combined search.
+- Only its completed families are claimed, within their limits: one owner per run, resume only after
+  `failed`, few command and retry combinations, incomplete mixed-evidence intersections, fixed fault
+  ceilings, and some families explored by random walks only.
+- It modelled two installations and the refusal of an impostor, but not real registration, more
+  installations, launcher isolation, that a command refused offline binds nothing, the codec, the rules
+  this package adds beyond it or the drain bound against real timing.
+- The package's tests go further than the model and are still not exhaustive.
+- The gate drains each of its 300 schedules from three states only, its last one and two drawn earlier ones,
+  and the full matrix drains just 20 fixed schedules from every state each visits, so a state of the other
+  280 from which the run would not settle can be missed.

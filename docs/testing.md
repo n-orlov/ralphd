@@ -894,6 +894,27 @@ slow, scarce layer. A behaviour proven below e2e stays proven on every task, and
 declared by the directory alone, so there is no marker to forget. A test never sleeps out a real timeout
 and never sets a `STUB_*` variable ([ratchets](#the-fake-clock-and-nested-pytest-ratchets)).
 
+The distributed package (`src/ralphd/dist/`, specified in [distributed.md](distributed.md)) follows the same order.
+Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that drive its controller, worker and
+launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`.
+The e2e dist modules, which run in the full matrix, are `tests/e2e/test_dist_l2_docker.py` (the L2 stack),
+`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy) and `tests/e2e/test_dist_drain_states_*.py`
+(the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy, the
+schedule driver and what only the distributed stack asks of the fake docker daemon) lives only in
+`src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
+read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
+a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
+exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only
+this package's own child processes (no docker, no CLI), so they stay in the component layer, as `tests/component/cli/`
+does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
+it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
+can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
+
+The 300 seeded schedules are drained in two sets. The gate, in `tests/component/distributed/test_dist_schedules_00.py` to `_14.py`,
+drains each of them from its last state and two drawn earlier ones. The full matrix, the exhaustive drain set,
+drains 20 fixed schedules from every state each visits: schedule 0 and the contradiction schedules of ordinals
+0 to 18.
+
 The per-task recipe:
 
 1. Write the test in its layer's directory, then run it alone: `pytest -q <module>`.
@@ -1387,7 +1408,10 @@ so a remote endpoint needs no checkout.
 Cleanup is by label. Every container, network and volume carries `ralphd.ci=<attempt id>`, a creator
 (`ralphd.ci.owner`) and a creation time, and its id is recorded as it is created. Teardown runs on
 success, failure and timeout alike: it removes by the recorded ids, then lists what still carries
-the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. The harness
+the attempt's label and removes that by exact id, and a leftover is a `CleanupError`. A distributed
+scenario's `DistStack` tries a removal or a listing that fails again while its teardown has time, until
+every kind's listing is empty; after a create that was never answered it keeps looking for a few
+seconds, because the daemon may still be making the object. The harness
 never runs a filtered `prune` or a wildcard remove; a guard over its source fails on both. A session
 that is SIGKILLed runs no teardown, so `Stack.up` starts every session with `reap_stale`, before it
 creates anything: it removes an attempt whose creating process is gone (same machine) or that is older than three hours (created
