@@ -1,18 +1,37 @@
 """What only the distributed L2 stack asks of a fake docker daemon: ``create`` with an entrypoint,
-a ``start -a`` that runs what was created to its end, an image's declared volumes and each command's
-subprocess bound.
+a ``start -a`` that runs what was created to its end, an image's declared volumes, the volume the
+daemon makes for each of those a container mounts nothing on, and each command's subprocess bound.
 
 ``DistStackDaemon`` extends a fake that dispatches the docker argv and runs containers; the class
 that combines the two names it: ``class Daemon(DistStackDaemon, TheFake)``."""
 
 from __future__ import annotations
 
+import csv
 import json
+import posixpath
+import re
 
 from ralphd.testing.l2.docker import Result
 
 # An image ref's role: what follows the registry path or the local prefix, without the tag.
 LOCAL_PREFIX = "ralphd-l2-"
+
+
+def _role(ref: str) -> str:
+    return ref.rpartition(":")[0].rpartition("/")[2].removeprefix(LOCAL_PREFIX)
+
+
+def _clean(path: str) -> str:
+    """A mount point as the daemon reads it."""
+    return posixpath.normpath(re.sub("^/+", "/", path))
+
+
+def _mount(value: str) -> dict:
+    """One ``--mount`` value as ``docker inspect`` lists it under ``Mounts``."""
+    keys = dict(field.partition("=")[::2] for field in next(csv.reader([value])))
+    return {"Type": keys["type"], "Name": keys.get("src", ""),
+            "Destination": _clean(keys["dst"])}
 
 
 class DistStackDaemon:
@@ -40,8 +59,7 @@ class DistStackDaemon:
     def _declared_volumes(self, st: dict, ref: str) -> Result:
         if ref not in st["images"]:
             return Result(1, "", "No such image")
-        role = ref.rpartition(":")[0].rpartition("/")[2].removeprefix(LOCAL_PREFIX)
-        declared = {path: {} for path in self.image_volumes.get(role, [])}
+        declared = {path: {} for path in self.image_volumes.get(_role(ref), [])}
         return Result(0, json.dumps(declared or None) + "\n")
 
     def create(self, st: dict, a: list[str]) -> Result:
@@ -52,6 +70,8 @@ class DistStackDaemon:
             entrypoint = argv[i + 1]
             del argv[i:i + 2]
         res = self._run(st, argv)
+        if res.returncode != 0:
+            return res
         box = st["containers"][res.stdout.strip()]
         box.update(state="created", starts=0)
         if entrypoint is not None:
@@ -59,9 +79,19 @@ class DistStackDaemon:
         return res
 
     def _run(self, st: dict, a: list[str]) -> Result:
+        mounts = [_mount(a[i + 1]) for i, flag in enumerate(a) if flag == "--mount"]
+        covered = {mount["Destination"] for mount in mounts}
+        if len(covered) < len(mounts):
+            return Result(1, "", "Duplicate mount point")
         res = super()._run(st, a)
         box = st["containers"][res.stdout.strip()]
         flags = box["flags"]
+        for path in sorted({_clean(x) for x in self.image_volumes.get(_role(box["ref"]), [])}):
+            if path not in covered:                     # the daemon's own volume: no label on it
+                name = self._id()
+                st["volumes"][name] = {"labels": {}, "name": name}
+                mounts.append({"Type": "volume", "Name": name, "Destination": path})
+        box["mounts"] = mounts
         box.update(state="running", starts=1, networks={
             net: set(flags.get("--network-alias", [])) for net in flags.get("--network", [])})
         return res

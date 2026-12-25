@@ -124,6 +124,59 @@ def test_a_volume_an_image_declares_is_mounted_from_a_labelled_volume(rig):
     assert rig.daemon.objects() == []
 
 
+def _assert_every_volume_is_ours(rig, stack) -> None:
+    """Whatever volume the daemon holds carries this attempt's label and is recorded."""
+    recorded = {e["id"] for e in stack.records.events
+                if e["event"] == "stack.created" and e["kind"] == "volume"}
+    volumes = rig.daemon.state[""]["volumes"]
+    assert set(volumes) <= recorded, "a volume the daemon made by itself"
+    assert all(one["labels"]["ralphd.ci"] == stack.attempt for one in volumes.values())
+
+
+@pytest.mark.parametrize(("declared", "mounted"), [
+    pytest.param({"dist-worker": ["/data"]}, {"dist-worker": ["/data"]}, id="one-path"),
+    pytest.param({"dist-controller": ["/state", "/var/log"], "dist-worker": ["/data", "/data/in"]},
+                 {"dist-controller": ["/state", "/var/log"], "dist-worker": ["/data", "/data/in"]},
+                 id="both-roles-the-state-dir-and-a-nested-path"),
+    pytest.param({"dist-worker": ["/a,b", '/say "so"', "/x//y/../z", "//srv"]},
+                 {"dist-worker": ["/a,b", '/say "so"', "/srv", "/x/z"]},
+                 id="paths-that-need-quoting-or-cleaning"),
+    pytest.param({"dist-worker": ["/cache", "/cache/", "/state/"]},
+                 {"dist-worker": ["/cache", "/state"]}, id="one-path-spelled-twice"),
+])
+def test_a_warm_up_mounts_a_tmpfs_on_every_path_its_image_declares(rig, declared, mounted):
+    rig.daemon.image_volumes.update(declared)
+    with rig.up() as stack:
+        warmed = {rig.daemon._labels(a)[ROLE_LABEL] + " " + box["ref"]: box
+                  for _, a in rig.daemon.log if is_warm(a)
+                  for box in rig.daemon.state[""]["containers"].values() if box["name"] in a}
+        assert sorted(warmed) == [f"warm {rig.images.ref(role)}"
+                                  for role in ("dist-controller", "dist-worker")]
+        for role in ("dist-controller", "dist-worker"):
+            mounts = warmed[f"warm {rig.images.ref(role)}"]["mounts"]
+            assert sorted((m["Destination"], m["Type"]) for m in mounts) == sorted(
+                (path, "tmpfs") for path in mounted.get(role, []))
+        run_all(stack)                          # the scenario's own containers mount our volumes
+        _assert_every_volume_is_ours(rig, stack)
+    assert rig.daemon.objects() == []
+
+
+@pytest.mark.parametrize("fault", [
+    pytest.param(lambda rig: _reply_lost(rig, 1, DockerTimeout("planted")), id="reply-lost"),
+    pytest.param(lambda rig: _start_fails(rig, DockerTimeout("planted")), id="start-times-out"),
+    pytest.param(lambda rig: lambda h, a: Result(1, "", "planted") if a[:2] == [
+        "image", "inspect"] and "Config.Volumes" in " ".join(a) and rig.daemon.commands("create")
+        else None, id="the-second-image-will-not-be-inspected"),
+])
+def test_a_warm_up_that_fails_on_an_image_with_volumes_leaves_no_volume(rig, fault):
+    rig.daemon.image_volumes.update({"dist-controller": ["/data"], "dist-worker": ["/data"]})
+    rig.daemon.fail.append(fault(rig))
+    with pytest.raises(l2.DockerError, match="planted"), rig.up():
+        pytest.fail("never up")
+    assert any(is_warm(a) for _, a in rig.daemon.log), "no warm-up container was ever asked for"
+    assert rig.daemon.objects() == []               # a volume of the daemon's own would be held
+
+
 def _ok(rig, stack):
     stack.helper("controller", "true")
 

@@ -18,11 +18,13 @@ import json
 import subprocess
 import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
 from ralphd.dist.protocol import engine_records
 from ralphd.testing import l2
+from ralphd.testing.l2.docker import ROLE_LABEL, label_args
 from ralphd.testing.l2.images import ImageSet, build_wheel
 from tests.event_wait import scaled, wait_for_event
 
@@ -317,6 +319,35 @@ def distributed(built: tuple[l2.Placement, ImageSet]) -> Iterator[Dist]:
             for name in stack.ids:
                 print(stack.log_tail(name, 60))
             raise
+
+
+def test_a_warm_up_of_an_image_with_volumes_makes_no_volume(built) -> None:
+    """The real daemon, on an image that declares volumes: the warm-up container holds a tmpfs on
+    each of them and no volume, and it is the stack's own, labelled, recorded and removed."""
+    placement, images = built
+    declared = ["/fx-data", "/fx-data/", "/fx-data/in", "/fx,comma"]  # one path spelled twice
+    stack = l2.DistStack(placement, images, l2.attempt_id(), roles={"probe": "dist-worker"},
+                         records=images.records)
+    d = l2.Stack.d(stack, stack.endpoint)  # as `prepare` does: not cut to a scenario's deadline
+    stack.ensure_images(d)
+    tag = f"ralphd-l2-fixture-volumes:{stack.attempt}"
+    try:
+        seed = d.out("create", *label_args("--label", stack.labels()), images.ref("dist-worker"))
+        d.run("commit", "--change", f"VOLUME {json.dumps(declared)}", seed, tag)
+        stack.images = SimpleNamespace(ref=lambda _role: tag)
+        stack.warm_images(d)
+        [(_, kind, warm)] = stack.objects
+        assert kind == "container"
+        mounts = json.loads(d.out("inspect", "--format", "{{json .Mounts}}", warm))
+        assert sorted((m["Destination"], m["Type"]) for m in mounts) == [
+            (path, "tmpfs") for path in ("/fx,comma", "/fx-data", "/fx-data/in")]
+        labels = json.loads(d.out("inspect", "--format", "{{json .Config.Labels}}", warm))
+        assert stack.labels(**{ROLE_LABEL: "warm"}).items() <= labels.items()
+    finally:
+        down = stack.down()  # the seed too, by its label
+        d.run("rmi", tag, check=False)
+    assert down["unverified"] == []
+    assert not any(ids for kinds in down["left"].values() for ids in kinds.values())
 
 
 def test_restarts_during_a_live_run_keep_the_engine_and_a_queued_job_waits(built) -> None:

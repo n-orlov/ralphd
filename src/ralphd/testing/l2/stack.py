@@ -16,9 +16,13 @@ session's objects are left alone.
 from __future__ import annotations
 
 import contextlib
+import csv
 import functools
+import io
 import json
 import os
+import posixpath
+import re
 import signal
 import socket
 import threading
@@ -618,6 +622,14 @@ fi
 """
 
 
+def _mount_value(*fields: str) -> str:
+    """``--mount``'s value. Docker reads it as one line of CSV, so a comma or a quote in a path has
+    to be quoted."""
+    out = io.StringIO()
+    csv.writer(out, lineterminator="").writerow(fields)
+    return out.getvalue()
+
+
 class _Bounded(Docker):
     """``inner`` with every command's timeout cut by ``cap``, and its record written by ``emit``."""
 
@@ -644,8 +656,10 @@ class DistStack(Stack):
     scenario then starts its containers in the order it needs (``run``), runs one-off helpers on their
     volumes (``helper``) and restarts, stops or cuts them off by their recorded ids.
 
-    Every container, network and volume carries ``Stack.labels``' full set and is recorded. Every
-    mount is a volume made here, the ones an image declares included. ``deadline`` bounds the whole
+    Every container, network and volume carries ``Stack.labels``' full set and is recorded. No mount
+    is a volume the daemon makes by itself, for a path an image declares as one: on each such path a
+    container of the scenario mounts a volume made here, and a warm-up container, which keeps
+    nothing, a tmpfs that ends with it. ``deadline`` bounds the whole
     scenario, the images' pull, build and first start not included, and its last ``reserve`` seconds
     are kept for teardown: each docker command in the body is cut to what is left before the
     reserve, and when the reserve begins an interval timer raises ``StackTimeout`` in the body,
@@ -787,13 +801,25 @@ class DistStack(Stack):
             self.images.plan_role(role)
             self.images.ensure_role(d, role, no_build=bool(self.placement.registry))
 
+    def _declared_volumes(self, d: Docker, role: str) -> list[str]:
+        """The paths ``role``'s image declares as volumes, each once and as the daemon reads it: an
+        image may spell one path twice, and the daemon refuses two mounts on it. On a path where a
+        container mounts nothing of its own the daemon mounts a new volume, with no label of ours and
+        no record."""
+        declared = json.loads(d.out("image", "inspect", "--format", "{{json .Config.Volumes}}",
+                                    self.images.ref(role))) or {}
+        return sorted({posixpath.normpath(re.sub("^/+", "/", path)) for path in declared})
+
     def warm_images(self, d: Docker) -> None:
-        """Start each role's image once and let it end (``WARM_IMAGE``). The container is made and
-        recorded before it is started, so teardown removes it with the rest; one whose ``create``
-        reply never came is found there by its label."""
+        """Start each role's image once and let it end (``WARM_IMAGE``), with a tmpfs on every path
+        it declares as a volume. The container is made and recorded before it is started, so
+        teardown removes it with the rest; one whose ``create`` reply never came is found there by
+        its label."""
         for role in sorted(set(self.roles.values())):
+            over = [x for target in self._declared_volumes(d, role)
+                    for x in ("--mount", _mount_value("type=tmpfs", f"dst={target}"))]
             cid = self._make(d, "container", "create", "--name", self.name(f"warm-{role}"),
-                             "--network", "none",
+                             "--network", "none", *over,
                              *label_args("--label", self.labels(**{ROLE_LABEL: "warm"})),
                              "--entrypoint", "sh", self.images.ref(role), "-c", WARM_IMAGE)
             d.run("start", "-a", cid)
@@ -822,9 +848,7 @@ class DistStack(Stack):
         self.ensure_images(d)
         declared: dict[str, list[str]] = {}
         for role in sorted(set(self.roles.values())):
-            declared[role] = sorted(json.loads(d.out(
-                "image", "inspect", "--format", "{{json .Config.Volumes}}",
-                self.images.ref(role))) or {})
+            declared[role] = self._declared_volumes(d, role)
         self.timings["images_s"] = round(self.clock() - t0, 3)
         self.network_id = self._make(d, "network", "network", "create", *label_args(
             "--label", self.labels()), self.net(self.endpoint))
@@ -849,7 +873,8 @@ class DistStack(Stack):
                 *label_args("--label", self.labels(**{ROLE_LABEL: part})),
                 *(["--cpuset-cpus", cpus] if cpus else []),
                 *[x for volume, target in self.mounts[name]
-                  for x in ("--mount", f"type=volume,src={volume},dst={target}")]]
+                  for x in ("--mount", _mount_value("type=volume", f"src={volume}",
+                                                    f"dst={target}"))]]
 
     def run(self, name: str, *command: str, env: Mapping[str, str] | None = None) -> str:
         """Start the container ``name`` (a key of ``roles``), reachable by that name."""
