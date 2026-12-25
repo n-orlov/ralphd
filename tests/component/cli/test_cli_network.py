@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 from tests.component.cli.test_cli_docker import Ctl, ctl
+from tests.launch_record_seed import seed_launch_record
 
 __all__ = ["ctl"]
 
@@ -85,6 +86,7 @@ def test_resume_reuses_recorded_network(ctl):
          "apiUrl": "http://127.0.0.1:1234", "image": "ralphd:dev",
          "network": "host", "startedAt": "2024-01-01T00:00:00Z"}))
     (rdir / "status.json").write_text(json.dumps({"state": "failed"}))
+    seed_launch_record(ctl.registry, "r5")
     res = ctl.run("resume", "r5", "--port", "38224")
     assert res.returncode == 0, res.stderr
     argv = _run_argv(ctl)

@@ -24,10 +24,26 @@ from pathlib import Path
 
 import pytest
 
+from tests.event_wait import scaled, wait_for_event
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "run_bounded.sh"
 
 MARKER = "RALPHD_TIMEOUT_KILL:"
+
+
+def _wait_until_dead(pid: int) -> None:
+    """Wait until `pid` has ended. The script's KILL closes the process's pipe before the process
+    is gone, and until init has reaped it a dead one still answers signal 0, as a zombie. The
+    bound is well under the grandchild's own `sleep 30`, so one that was never signalled fails."""
+    def dead() -> bool | None:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        return True if state == "Z" else None
+
+    wait_for_event(dead, what=f"process {pid} to end", bound=scaled(5))
 
 
 def _run(args: list[str], **env_overrides: str) -> subprocess.CompletedProcess:
@@ -287,8 +303,7 @@ def test_run_bounded_reaches_a_grandchild_with_pgrep_unreachable_through_path(
     assert expected in summary_path.read_text(encoding="utf-8")
 
     grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    _wait_until_dead(grandchild_pid)
     # 1s bound + up to 5s of TERM-ignoring grace, comfortably inside the 20s
     # harness timeout, and named in the commit message per task 009.
     assert 1 <= took < 20, took
@@ -359,8 +374,7 @@ def test_run_bounded_reaches_a_grandchild_through_a_term_obeying_parent(tmp_path
     assert len(written) == 1, [p.name for p in written]
 
     grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    _wait_until_dead(grandchild_pid)
     # The parent obeys TERM on the spot -- no KILL-after-grace escalation
     # needed -- so a correctly-reaped grandchild must return this well
     # inside the 30s its own unreaped sleep would otherwise still be

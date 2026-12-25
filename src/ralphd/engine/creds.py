@@ -16,7 +16,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import privsep
+from . import docker_access, privsep
 from .config import OVERLAY_DIR
 
 log = logging.getLogger("ralphd.creds")
@@ -236,9 +236,13 @@ def place_creds(config_dir: Path, *, home: Path) -> list[str]:
     with privsep.root_for_write():
         setup_runnable = setup.is_file() and os.access(setup, os.X_OK)
     if setup_runnable:
+        # PRD A.3: beside the docker proxy the script runs as the agent in
+        # full. With the engine's real uid 0 kept, a shell takes it back, and
+        # the script would open the raw docker socket.
+        drop = privsep.agent_child_kwargs() if docker_access.wanted() else {}
         subprocess.run(
             [str(setup)], check=False, cwd=str(home),
-            env={**os.environ, "HOME": str(home)},
+            env={**os.environ, "HOME": str(home)}, **drop,
         )
         placed.append("setup.sh")
 

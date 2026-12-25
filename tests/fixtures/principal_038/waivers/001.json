@@ -1,0 +1,7 @@
+{
+  "clause": "requirement A (#1)",
+  "finding": "A is not there\non the second line",
+  "judge": "review",
+  "ts": "2026-12-24T06:02:19Z",
+  "note": "accepted as is"
+}

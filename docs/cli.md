@@ -52,6 +52,236 @@ Global exit codes: `0` success · `1` generic error · `2` usage error ·
 `3` run not found · `4` container/API unreachable · `5` operation invalid in
 current job state · `130` follow interrupted by Ctrl+C (see `logs -f` below).
 
+## Correlation id
+
+Set `RALPHD_CORRELATION_ID` to trace what a command does in a run's events.
+`ralphctl` then sends it as
+[`X-Ralphd-Correlation-Id`](api.md#request-headers) with every request to a
+run's engine, event and log streams and liveness probes included. The value is
+1 to 128 characters from `A-Z a-z 0-9 . _ : -`; any other value, the empty one
+included, ends every command with exit `2` before it does anything. It is not
+passed into the job.
+
+The hub ([`ralphctl ui`](#ralphctl-ui---port-n---bind-addr)) does not send its own environment's
+value. Its requests to an engine carry the header its own caller sent, and
+none when the caller sent none.
+
+## Principal
+
+Set `RALPHD_PRINCIPAL` to name who runs a command. `ralphctl` then sends it as
+[`X-Ralphd-Principal`](api.md#request-headers) with every mutating request to a
+run's engine, and stamps the same name on the records it writes itself. It is a
+name, not a credential. The value is 1 to 128 characters of printable ASCII
+with no leading or trailing space; any other value, the empty one included,
+ends every command with exit `2` before it does anything. It is not passed into
+the job (`--env`, `--llm-env` and `--forward-env` do not pass it on either),
+and the hub started by [`ralphctl ui`](#ralphctl-ui---port-n---bind-addr)
+sends none.
+
+Two records are written on the host, and without the variable neither gets
+anything new:
+
+- **Budget.** A [`budget`](#ralphctl-budget-run-id-nn) that writes `job.yaml`
+  (spend caps, the input timeout) and a `resume` with a budget flag each add one
+  entry per command to the list `budget_changes` there:
+  `{at, principal, via, keys}`, where `via` is `budget` or `resume` and `keys`
+  are the `job.yaml` keys that command wrote (`iterations`, `max_approaches`,
+  `job_timeout_s`, `iteration_timeout_s`, `rate_limit_max_wait_s`,
+  `input_timeout_min`, `spend_caps`). A live change that writes no `job.yaml`
+  key is recorded by the engine's `budget_changed` events alone.
+- **Amendment.** Each ruling [`amend`](#ralphctl-amend-run-id-task-id-text)
+  records (a replacement, `--waive`, `--status`, `--wave`, `--reopen`) has a
+  `principal:` header line, which `--repoint` keeps.
+
+## Installations and the label prefix
+
+Two settings make an installation:
+
+| setting | environment | `<registry>/config.yaml` | default |
+|---|---|---|---|
+| state directory (the registry) | `RALPHD_REGISTRY` | none: this directory holds the file | `~/.ralphd` |
+| label prefix | `RALPHD_LABEL_PREFIX` | `label_prefix` | `ralphd` |
+
+The environment wins over the file. `label_prefix` is edited in `config.yaml`
+directly; `ralphctl config set` has no key for it. A prefix is 1 to 32
+characters: a lower-case letter first, then lower-case letters, digits, `_` or
+`.`, ending in a letter or digit. A hyphen is not allowed, so
+`<prefix>-<run-id>` reads only one way. An invalid value ends every command
+with exit `2`, naming the setting.
+
+The prefix names the job container `<prefix>-<run-id>` and its labels
+`<prefix>.run` and `<prefix>.role`, and it labels `llm test`'s container
+`<prefix>.llm-test`. Where this document writes `ralphd-<run-id>`, `ralphd.run`,
+`ralphd.role` or `ralphd.reap`, it writes the default; a sentence that means the
+literal name `ralphd-<run-id>` under any prefix says so. Under another prefix the job container
+also gets `RALPHD_RUN_LABEL_PREFIX`, which the engine's end-of-run reap reads,
+and empty `ralphd.run` and `ralphd.role` labels, so that labels its image may
+carry do not make it the default installation's. That variable is not the
+setting: a `ralphctl` running inside a job uses the default unless it is given
+its own.
+
+**A run keeps its prefix.** `start` records it for every run in the run's config
+directory, `<registry>/configs/<run>/namespace.json`, as
+`{"labelPrefix": …, "containerId": …}`. The job can read that directory and not
+write it. The record is written before the callbacks are registered and before
+`docker run`, with `containerId: null`, and then holds the id that
+`docker run --cidfile` wrote; `resume` records the new container's id and
+launches under the recorded prefix, whatever the setting is by then. Beside it,
+`docker-reap.json` holds the run's [`docker_reap`](#docker-reap) setting. A run
+started by an older version has neither file and is read as `ralphd` while the
+installation's prefix is `ralphd`; its `resume` then writes both. A run with a
+`docker-reap.json` and no `namespace.json` has lost its prefix. For such a run,
+and for an older run under another prefix, `stop`, `rm`, `resume` and the hub's
+delete go ahead only if a container with the literal name `ralphd-<run-id>` exists and passes the
+[owner check](#owner-check), and then write the record. Otherwise they exit `5`
+before they change anything, also when the container is gone, and name the
+record to write and its content. A `namespace.json` that cannot be read or
+holds an invalid prefix refuses the same way under any setting.
+
+<a id="recorded-prefix"></a>**The commands that look at a run** use its
+recorded prefix too: `runs`, `logs`, `watch`, `status` with its sibling count,
+`doctor`, `repair`, and the looks for a live engine of `suggestions apply` and
+`budget --spend`. `doctor` looks for stray containers under the installation's
+own prefix only. For a run whose prefix is not known, these commands name the
+missing record, where it belongs and what to write there (on stderr; `doctor`
+in its report, under `unknownPrefixRuns` in `--json`; `repair` among its
+issues), and ask docker nothing about that run. `status` then reports no
+`liveSiblings` and no dangling container, `budget` asks the run's engine
+instead of recording offline, `suggestions apply` does not count the run as
+live, and `repair --set-state` and `--env` exit `5`, since the run may be live.
+Automatic resume (`doctor --fix`) replaces a container, so it takes such a run
+up when a container with the literal name `ralphd-<run-id>` exists, has exited and passes the owner check.
+
+<a id="docker-reap"></a>**`docker_reap`** is one of `caller` (the default),
+`all` or `all-but-kept`. `start` takes `--docker-reap`, else `docker_reap` in
+`<registry>/config.yaml` (edited by hand, like `label_prefix`), else `caller`,
+and records it for every run, with docker access or without. `resume` keeps the
+recorded value unless it is given `--docker-reap`, never reads the registry's
+file for it, and resumes a run from before the record as `caller`. Another value
+exits `2` before anything is created. A `docker-reap.json` that cannot be used
+refuses a bare `resume` with exit `2`; `--docker-reap` settles it. With docker
+access, the labelling proxy of the job image marks each container the job
+creates `<prefix>.reap=yes` or `no` by this value, and no reap removes one marked
+`no`.
+
+<a id="changes-by-default"></a>By default a run reaps what it reaped before: for
+a user who sets nothing, no command and no end of a run removes a container that
+it left alone. What does change for that user:
+
+- containers show up to three more labels, and events of the docker proxy appear
+  in a run with docker access;
+- a container whose image the proxy could not inspect, and whose creator did not
+  send the labels itself, is kept even if the image carries them;
+- a `<prefix>.run` with another run's id is replaced by this run's. A
+  `ralphctl` running inside a job therefore needs its own label prefix to manage
+  runs of its own;
+- your own script that removes by the run label, or by both labels, now finds
+  more containers;
+- a container that an agent, or its image, labelled with the role `job` has an
+  empty role instead;
+- a container that already carried a label named `<prefix>.reap` with the value
+  `no` is no longer reaped;
+- `rm` and `doctor` name containers that are kept, and an image without the
+  proxy gives a warning;
+- new refusals. The proxy answers `400` to requests that no docker client sends
+  (a create body that is not a JSON object, `Labels` of another type, a field
+  given twice, a request target that is not a path, a create route spelled with
+  percent-encoding, contradictory framing headers), `413` to a create body over
+  16 MiB, and, under `all` and `all-but-kept` only, `403` to a create route that
+  it cannot label. `start` and `resume` with docker access exit `2` for an image
+  without the proxy where its labels are needed, and the engine exits `6` when
+  the proxy does not come up.
+
+**One state directory is one installation.** Two installations on one host need
+different state directories **and** different prefixes, for example a
+standalone ralphd with nothing set and a second one for a worker:
+
+```bash
+ralphctl start --prd task.md --run-id nightly        # container ralphd-nightly
+
+export RALPHD_REGISTRY=~/.ralphd-worker RALPHD_LABEL_PREFIX=worker
+ralphctl start --prd task.md --run-id nightly        # container worker-nightly
+```
+
+A prefix belongs to one installation until the last container that carries it
+is gone, siblings included. That holds for a prefix it used earlier, too.
+
+**Images are shared** between installations: their tags are derived from their
+content, and `ralphctl` never removes them. A container inherits its image's
+labels, so an image that installations share must not carry the run or role
+label (`<prefix>.run`, `<prefix>.role`) of a prefix other than `ralphd`.
+
+<a id="owner-check"></a>**The owner check.** No command acts on a job container
+that is provably another installation's. Before `stop`, `stop --force`, `rm`,
+`rm --force`, `resume` (automatic resume included) or the hub's delete stops,
+removes or replaces one, it inspects the container under the run's name once,
+before any call to the engine or any write, and then acts on the id it
+inspected. The container passes if its label `<prefix>.run` holds the run's id
+**and** either its id is the one recorded in `namespace.json`, or the source of
+its bind at `/run/ralphd` is this registry's directory for the run (the same
+string or the same directory, so a symlinked registry passes). Otherwise the
+command exits `5` (`409` from the hub) with a message naming the container and
+changes nothing. No container means there is nothing to check; if docker cannot
+answer, nothing is removed. `repair` removes no container, and refuses (exit
+`5`) a run whose container name another installation holds.
+
+`start` removes no container whose name it clashes with. When the port it chose
+is taken and it retries, it removes only the container the failed attempt
+created, by the id docker wrote to that attempt's own, fresh container id file;
+without an id it removes nothing.
+
+<a id="reap-check"></a>**The reap by label.** `stop`, `rm` and the hub's delete
+also remove every container that carries `<prefix>.run=<run-id>`. Those labelled
+`<prefix>.reap=no` are left out, as the engine's reap at the end of a run leaves
+them; `rm` names each one it leaves (`left container <id> (<name>)`, and
+`keptContainers` in `--json`). Each remaining one with the role `job` must pass
+the owner check too, or the whole command refuses (exit `5`, `409` from the hub)
+before it calls the engine, writes or removes anything. It refuses in the same
+way when docker cannot list the run's containers. The reap itself lists the
+containers again and checks them all before it removes the first: if a container
+with the role `job` that fails the check has turned up meanwhile, the command
+ends with the same exit code, none of the listed containers is removed, and `rm`
+and the hub's delete keep the run. Only the run's own job container, which
+passed its check, may be gone by then.
+
+<a id="removal-order"></a>**The order of a removal** (`rm`, `rm --force`, the
+hub's delete): the checks above; the job container's teardown, or the reap alone
+when there is no job container; the docker proxy's socket directory; the run
+directory and the config directory; the run callbacks last. A teardown or reap that fails part way (a container docker
+would not remove, a listing it refused) ends the command there with exit `5`
+(`500` from the hub): what was removed stays removed, and the socket directory,
+the run directory, the config directory and the callbacks stay. Run it again once docker is in order.
+A socket directory that cannot be removed, for example because it holds another
+user's files, ends the command in the same way, with the run and config
+directories and the callbacks kept: the message names what is in the way, so
+remove that by hand and run it again.
+
+What this changes for a user who sets nothing:
+
+- After a state directory was moved to another path, containers from before
+  0.44.0 no longer pass; the message says how to remove one by hand
+  (`docker rm -f <id>`). A run with a recorded container id still passes.
+- `stop` with an id the registry does not hold and no container exits `3`
+  ("run not found") and no longer reaps by label.
+- `stop` and `resume` no longer go on when docker cannot answer the
+  inspection, nor `stop` when docker cannot list the run's containers.
+- `rm` and the hub's delete keep the run when a container of it cannot be
+  removed, a sibling included.
+- A container that already carried a label named `<prefix>.reap` with the value
+  `no` is no longer reaped by `stop`, `rm`, the hub's delete or the engine at the
+  end of a run.
+- `rm` and `doctor` name the containers that are kept for that label.
+- A run of this version whose `namespace.json` was lost is refused as above
+  unless its own container, under the literal name `ralphd-<run-id>`, still exists.
+
+Two installations that do not differ in both the state directory and the
+prefix are not supported. With one prefix and two state directories, the check
+keeps each command off the other's job container, but nothing tells whose a
+sibling is, and a reap for the same run id can take the other's siblings. With
+one state directory and two prefixes, they are one installation that changed
+its setting: each run keeps its recorded prefix, and either can stop, resume or
+remove any run.
+
 ## Commands
 
 ### `ralphctl start`
@@ -108,6 +338,7 @@ ralphctl start --prd <file|-> [options]
 | `--skills <dir>` | — | mount a skills directory (repeatable) |
 | `--creds <dir>` | — | mount a credentials directory (see below) |
 | `--allow-docker` | off | mount the host docker socket into the job container — **root-equivalent host access**, see below. Recorded (on or off) for the run, so every later resume and auto-resume re-applies it (#297) |
+| `--docker-reap caller\|all\|all-but-kept` | registry's `docker_reap`, else `caller` | the run's [`docker_reap`](#docker-reap) setting, recorded with the run and kept by later resumes |
 | `--image <ref>` | built from source (`ralphd:<hash>`) | pin an exact engine image instead of building one — see "The job image" below; falls back to the registry's `image` (`ralphctl config`) if set |
 | `--base-image <ref>` | — | build the job image **on top of** this one — see "Bring your own base image" below. Mutually exclusive with `--image` |
 | `--dockerfile <path>` | — | build **this** Dockerfile (with its own directory as the build context) into that base image instead of naming one that already exists — see "Bring your own base image" below. Mutually exclusive with `--image` and `--base-image` |
@@ -119,11 +350,11 @@ ralphctl start --prd <file|-> [options]
 | `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
 | `--port <n>` | auto | host port for the API. When ralphctl picks the port and docker reports it already allocated (another container took it between the probe and the publish), `start`/`resume` retry on a fresh port, up to five tries; an explicit `--port` is never replaced. |
 | `--api-bind <addr>` | 127.0.0.1 | host interface to publish on |
-| `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json`; `resume` reuses it. Falls back to the registry's `network` (`ralphctl config`) if set. |
+| `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json` and the [launch record](#the-launch-record); `resume` reuses the latter's. Falls back to the registry's `network` (`ralphctl config`) if set. |
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
 | `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
-| `--on-event <cmd>` | none | register `CMD` as a [run callback](#run-callbacks-what-wakes-one-and-what-it-receives) of the new run; repeatable. The registration is stored before `docker run` and starts at the beginning of the record, so no event is missed, even when the run ends before `start` returns. With `--json`, `start` then also prints `"callbacks": ["cb-…"]`, one id per distinct command. The command is visible in the argument list of this `ralphctl` process and in the shell's history, so keep a secret in a file that the command reads; a usage error of `start` does not repeat its arguments when one of them begins with `--on-event` or an accepted abbreviation of it (see [the limit of this](#ralphctl-on-event-run-id---exec-cmd----remove-id)). An empty command or one longer than 8 KiB exits `2` before anything is created; a registration that cannot be stored exits `1` before `docker run`, after removing what `start` had created; a failed `docker run` removes the registration with the run's directories, its control directory included; a callback process that cannot be started changes no exit code and stderr says why. See [`ralphctl on-event`](#ralphctl-on-event-run-id---exec-cmd----remove-id) |
+| `--on-event <cmd>` | none | register `CMD` as a [run callback](#run-callbacks-what-wakes-one-and-what-it-receives) of the new run; repeatable. The registration is stored before `docker run` and starts at the beginning of the record, so no event is missed, even when the run ends before `start` returns. With `--json`, `start` then also prints `"callbacks": ["cb-…"]`, one id per distinct command. The command is visible in the argument list of this `ralphctl` process and in the shell's history, so keep a secret in a file that the command reads; a usage error of `start` does not repeat its arguments when one of them begins with `--on-event` or an accepted abbreviation of it (see [the limit of this](#ralphctl-on-event-run-id---exec-cmd----remove-id)). An empty command or one longer than 8 KiB exits `2` before anything is created; a registration that cannot be stored exits `1` before `docker run`, after removing what `start` had created; a start that fails later, up to its container being up, removes the registration with the run's directories, its control directory included, and the container it made; a callback process that cannot be started changes no exit code and stderr says why. See [`ralphctl on-event`](#ralphctl-on-event-run-id---exec-cmd----remove-id) |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
 set the job needs as a `<name>.env` file (`KEY=value` lines) in one directory:
@@ -249,10 +480,11 @@ the inputs, look the tag up, build only on a miss:
   is refused up front (exit `2`) naming the file — not thirty seconds into a
   build. Commit the recipe next to your repo (`ci/Dockerfile`) and the job image
   is reproducible without you;
-- the run's `job.yaml` records `dockerfile:` (or `base_image:`), so
-  `ralphctl resume` can replay the recipe the run started with rather than
-  falling back to `ralphd:dev` — a *fallback*, used only when the image the run
-  actually ran is gone (see "Resuming on the same image" below).
+- the run's `job.yaml` records `dockerfile:` (or `base_image:`). `ralphctl
+  resume` rebuilds only a `base_image:` recipe, and only when the image the run
+  actually ran is gone; it never rebuilds a `dockerfile:` one, so then you
+  build the image yourself and give it with `--image` (see "Resuming on the
+  same image" below).
 
 **Which image ran, and how it is recorded.** `start` writes the resolution into
 the run dir's `host.json` (and `GET /status` / `ralphctl status --json` report
@@ -275,21 +507,29 @@ one (task 030's `engineVersion`) — `image:     ralphd:9f2c1a4b7d80  (engine
 separate line, and never changing the tag's own spelling.
 
 **Resuming on the same image.** `ralphctl resume` must not swap the engine
-mid-run, so it prefers that record over re-resolving anything, ranked:
+mid-run, so it prefers the recorded image over re-resolving anything, ranked:
 
 1. `--image <ref>` pins, as everywhere else;
-2. **the image this run started on**, from its own run state — by reference
+2. **the image this run started on**, from its
+   [launch record](#the-launch-record) — by reference
    while the reference still names the recorded id, by the recorded **id** once
    a mutable tag (`ralphd:dev`) has moved. Nothing is hashed and nothing is
    built on this path, so a resume after you edited the sources (or the
    Dockerfile) continues on the same image it always ran;
-3. the recipe from `job.yaml` (`base_image:`/`dockerfile:`), replayed — and
-   rebuilt if it now means something else — but only once the recorded image is
-   genuinely gone from the daemon;
-4. `ralphd:dev`, for a pre-v0.6 run dir that recorded neither.
+3. a `base_image:` recipe from `job.yaml`, rebuilt, once the recorded image is
+   genuinely gone from the daemon, or when a run without an intact record is
+   resumed with `--default-image`;
+4. `ralphd:dev`, for a run without an intact record and without a recipe,
+   resumed with `--default-image`.
 
-Every step down from 2 is a warning on stderr naming what could not be
-reproduced; none of them refuses the resume.
+**A `dockerfile:` recipe is never rebuilt by `resume`**: its Dockerfile and build
+context may lie where the job, or an earlier job, could write. When the recorded
+image is gone and the recipe is a `dockerfile:` one, or there is none, `resume`
+(and `doctor --fix`'s automatic resume) exits `2` and changes nothing. The
+message names the image; build it yourself, then run `ralphctl resume <run-id>
+--image REF`, which keeps the recorded workspaces. `--default-image` on a run
+with a `dockerfile:` recipe is refused the same way. Every other step down from
+2 is a warning on stderr naming what could not be reproduced.
 
 **Which image runs, and who gets to say.** `image`, `base_image` and
 `dockerfile` are three answers to one question, so they are settled as a unit:
@@ -370,14 +610,32 @@ itself -- which is why `ralphctl docs <run> job.yaml` (redacted the same
 mechanical way as everything else in that file) is where an operator reads
 it, not `JobConfig`.
 
-Docker siblings (`--allow-docker`) — default **off**. Mounts the host docker
+Docker siblings (`--allow-docker`) — default **off**. Gives the job the host docker
 socket (default `/var/run/docker.sock`; override with `RALPHD_DOCKER_SOCK`)
 and adds the socket's group to the container so the agent can run
 `docker build` / `docker run`. **Warning: the docker socket is root-equivalent
 access to the host** — the job can mount any host path and start privileged
 containers; grant it only to PRDs you trust as much as your own shell. ralphctl
-prints this warning to stderr at launch. Sibling rules the agent is told (and
-you should know):
+prints this warning to stderr at launch.
+
+A job image with the label `ralphd.docker-proxy=1` (those `ralphctl` builds)
+gets the socket behind a proxy that labels what the job creates: `start`, and
+`resume` with docker access, mount
+it at `/run/ralphd-docker/host.sock`, with the run's socket directory
+`<registry>/sockets/<run>/` beside it, and `rm` and the hub's delete remove that
+directory. A `start` that finds one left under its id replaces it, and so does a
+`resume` that needs one; either ends with exit `1` if it cannot. An image without the label gets the socket at `/var/run/docker.sock`
+and a warning that labels are not enforced; it is pulled first if it is not on
+the daemon. Such an image is refused with exit `2` under a label prefix other
+than `ralphd`, under a `docker_reap` other than `caller`, and while a container
+of the same run id that is labelled `<prefix>.reap=no` exists, for example one
+that `rm` of an earlier run left. `resume` makes these checks last, after the
+socket's, and before it changes anything; a `base_image` derivative that it has
+yet to build counts as an image with the proxy and is not pulled. `SPEC.md` §13.2 lists everything that is
+passed. The variables in that list, and [`RALPHD_PRINCIPAL`](#principal), are
+reserved: `--env`, `--llm-env` and `--forward-env` do not pass them on.
+
+Sibling rules the agent is told (and you should know):
 
 - **Docker access belongs to the run, not to one container (#297).** `start`
   records it — on or off — in `<registry>/configs/<run>/docker-access.json`
@@ -398,23 +656,31 @@ you should know):
 - Siblings must carry **both** `--label ralphd.run=<run-id>` and
   `--label ralphd.role=sibling` (the job container always carries the run
   label plus `--label ralphd.role=job` so the two can be told apart; the job
-  also gets `RALPHD_SELF_CONTAINER_ID` naming its own container) —
+  also gets `RALPHD_SELF_CONTAINER_ID` naming its own container), both with
+  the run's [label prefix](#installations-and-the-label-prefix) in place of
+  `ralphd` when it has another —
   `ralphctl stop`/`rm` reap everything with the run label,
   best-effort, and (v0.38) the engine itself removes the containers carrying
   both `ralphd.run=<run>` and `ralphd.role=sibling` once the run reaches a
   terminal state (`succeeded`, `failed`, `aborted`, `exhausted`),
   when the job has docker access, emitting `siblings.reaped` with the count and
-  any per-container error. `ralphctl doctor` lists stray labeled containers whose run no
-  longer exists.
+  any per-container error. Every one of these reaps leaves a container labelled
+  `ralphd.reap=no`, and a listing that fails removes nothing. `ralphctl doctor`
+  lists stray labeled containers, under the installation's own prefix, whose run
+  no longer exists.
 - **Never clean up by the run label alone** — and the agent is told so in
   every prompt. From inside
   the job, `docker rm -f $(docker ps -aq --filter
   label=ralphd.run=$RALPHD_RUN_ID)` also matches the job container: the run
   dies mid-iteration, that iteration's work and transcript are lost and the run
   dir is left non-terminal (issue #7). The sanctioned form adds the role
-  filter — `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter
-  label=ralphd.role=sibling` — and end-of-run reaping is ralphctl's job, not
-  the agent's. Host-side, `stop`/`rm` filter on the run label alone on purpose
+  filter and leaves `reap=no` — `docker ps -a --filter
+  label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+  '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+  docker rm -f` — and end-of-run reaping is ralphctl's job, not
+  the agent's. The prompt writes these labels with the run's prefix, says which
+  containers will be reaped under the run's `docker_reap`, and labels an image
+  build only under the default prefix. Host-side, `stop`/`rm` filter on the run label alone on purpose
   (they *should* take the job container too).
 - Prefer `--rm` for short-lived siblings; detached unlabeled containers,
   built images, and volumes outlive the job (only *containers* are reaped).
@@ -567,6 +833,12 @@ An unrecognised `--sort` key is a usage error (exit `2`).
 
 Full status (mirrors `GET /status`; falls back to the run dir's `status.json` when
 the container is gone — indicated by `"live": false` in `--json` mode).
+
+A dead run's recorded port can be taken by another run's engine. When the `runId` of the answer on the port is not
+the run asked for, `status` discards it and goes on as when the API does not answer. An answer without a `runId` is
+used. The limit: an engine of another installation that runs the **same run id** cannot be told apart, and its
+answer is shown as this run's. The hub's live reads apply the same comparison ([`ralphctl ui`](#ralphctl-ui---port-n---bind-addr));
+other `ralphctl` reads do not compare run ids.
 
 For a run with [registered callbacks](#ralphctl-on-event-run-id---exec-cmd----remove-id), and
 only then, `status` adds a `callbacks` line and, with `--json`, a `callbacks` object:
@@ -738,9 +1010,11 @@ line as its `docker` row.
 
 A `warning:` line (v0.38 E.2, #319) appears when the run is not running
 (terminal, or `exhausted`) but docker still lists running containers labelled
-`ralphd.run=<run>`: it names the count, and `ralphctl stop <run>` removes them.
-`--json` carries the count as `liveSiblings` (`0` when none remain, `null` while
-the run is running or docker could not answer).
+`ralphd.run=<run>` (under the run's recorded prefix) that a reap would take: it names their count, and `ralphctl
+stop <run>` removes them. `--json` carries that count as `liveSiblings` (`0` when
+none remain, `null` while the run is running or docker could not answer). Running
+containers labelled `ralphd.reap=no`, which no reap removes, are counted on a
+`kept:` line instead, and as `liveKept` in `--json`, present only when not zero.
 
 Task 032 (F.6): the running engine's own version (task 030's `status.json`
 `engineVersion`) rides beside the content-hash tag on this same line, tag
@@ -920,7 +1194,8 @@ Human output also renders (task 003):
   says it, and the operator is the one who asked. So every run that is not a
   self-inflicted termination keeps byte-identical human output. A self-inflicted
   termination is also *eligible for auto-resume*, unlike an operator abort --
-  see `doctor --fix` below.
+  see `doctor --fix` below. A known limit: the engine keeps this class only when
+  it was killed before it shut down in order; see `doctor --fix` below.
 - `tasks:` -- a one-line summary of the `tasks` counts dict, e.g.
   `7/7 completed` when everything is done, or `5/7 completed (1
   in-progress, 1 pending)` when it is not, instead of a raw JSON dump of
@@ -2550,7 +2825,8 @@ On-disk shape: `config_root(run_id)/amendments/NNN-<task-id>.md`, `NNN`
 assigned monotonically by `ralphctl amend` itself (never supplied by the
 caller), each file a small `task:`/`mode:`/`ts:` header (since v0.42 also
 `tsEpoch:`, the same instant to the sub-second, which the dead-end resolver uses to
-order a ruling against a failure in the same second) followed by a blank
+order a ruling against a failure in the same second; a
+[`principal:`](#principal) line when `RALPHD_PRINCIPAL` named who recorded it) followed by a blank
 line and the ruling text verbatim (`engine.state.write_amendment`/
 `amendment_entries`, the ONE reader/writer pair, mirroring the `steering/`
 convention). `engine.loop`'s `_operator_amendment_review_context()` reads this
@@ -2935,13 +3211,21 @@ stopped run in a terminal state is: the hold means a budget ran out and the
 iteration in flight already finished, so there is nothing live to interrupt.
 Run dir is never deleted by `stop`.
 
+The job container must pass the [owner check](#owner-check) (exit `5`
+otherwise). For an id the registry does not hold, `stop` behaves the same if
+the container passes, exits `5` if it does not and `3` if there is no
+container; neither removes anything.
+
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
-persisted config dir, and reap any containers still labeled `ralphd.run=<run-id>`.
-Asks confirmation unless `--yes`.
+persisted config dir, and [reap the containers](#reap-check) still labeled `ralphd.run=<run-id>`
+(under the run's recorded prefix).
+Asks confirmation unless `--yes`. A job container under the run's name must
+pass the [owner check](#owner-check) first (exit `5`, nothing removed).
 
-The run directory is deleted first. Only once it is gone does `rm` remove the run's
+It goes in the [order of a removal](#removal-order): the containers go before any
+directory, and only once the run directory is gone does `rm` remove the run's
 [callback registrations](#ralphctl-on-event-run-id---exec-cmd----remove-id) and its run file;
 what they had not delivered is lost. The hub's delete does the same. A refused `rm`, or a run
 directory that could not be removed, keeps them, and `stop`, `abort`, `pause` and `repair`
@@ -3041,7 +3325,9 @@ what `--force` already costs for a terminal run (the container is stopped via
 A run with no container record is unaffected by `--force`: it takes the plain
 path (siblings reaped, both directories deleted), so a zombie run dir still
 recording `running` remains deletable as before. `--json` prints
-`{"removed": "<run-id>", "stoppedContainer": true|false}`.
+`{"removed": "<run-id>", "stoppedContainer": true|false}`, with
+`keptContainers` (`[{id, name}]`) when the [reap](#reap-check) left any for its
+`<prefix>.reap=no`.
 
 ### `ralphctl on-event [<run-id>] [--exec CMD | --remove [ID]]`
 
@@ -3134,7 +3420,11 @@ reports every issue found (malformed JSON, missing required fields,
 unrecognized `state`/task `status` values, a `schemaVersion` newer than
 this build knows, duplicate task ids) -- it never guesses at a fix on its
 own; that's what the (separate, guarded) `--set-state`/`--env` flags are
-for.
+for. It removes no container, and refuses (exit `5`) a run whose container
+name another installation holds (the [owner check](#owner-check)). Of a run
+whose [label prefix](#recorded-prefix) is not known it does not check the
+container: the diagnosis lists the missing record, and `--set-state` and
+`--env` exit `5`.
 
 It also checks the **dangling-container condition** (task 021): a run whose
 `status.json` records a non-terminal state (`starting`/`running`) while no
@@ -3172,7 +3462,8 @@ for the cause differs even though the remedy does not.
   issues were found, `1` otherwise (mirrors `doctor`'s `ok`-based exit
   code).
 
-Exit codes: `3` unknown run, `5` container still running.
+Exit codes: `3` unknown run, `5` container still running, or another
+installation's container under the run's name.
 
 **`--set-state <state>`** (task 009) is a guarded escape hatch for a run
 whose container died without the engine ever writing a terminal state to
@@ -3649,7 +3940,7 @@ pair the run would use, each through the runner an iteration uses, in a
 throwaway container from the run image, as the agent uid:
 
 ```
-docker run --rm -i --user 1000 --label ralphd.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
+docker run --rm -i --user 1000 --label <prefix>.llm-test=<name> <resolved env/mounts> [-v <staging>:/config:ro] <image> --llm-ping --harness <h> [--model <m>]
 ```
 
 The command goes through the image's entrypoint, which forwards its arguments to the engine.
@@ -3742,15 +4033,21 @@ continues the job instead of re-planning; `resume` just has to reproduce
 - `<run-dir>` and `<config-dir>` (creds/skills/pi config already staged
   there from the original `start` survive as-is — nothing to re-derive).
 - The workspace(s), if the original `start` used `--workspace` (the host
-  path(s) are recorded in `host.json` at `start` time — as `workspace` for a
-  single unnamed mount, `workspaces` (name→path) for the multi-repo case —
-  and reused verbatim; the positional resume command never needs
-  `--workspace` itself).
+  path(s) are recorded in the run's [launch record](#the-launch-record) — as
+  `workspace` for a single unnamed mount, `workspaces` (name→path) for the
+  multi-repo case — and reused verbatim; the positional resume command never
+  needs `--workspace` itself, and refuses it. A run without an intact record
+  needs [the explicit choice](#resume-without-a-record)).
 - The recorded `.api-token`, if any (`-e RALPHD_API_TOKEN=...`), so the
   same client-side token keeps working against the new container. Read from
   `<control-creds-dir>` (task 003, requirement A, #201 -- host-only, never
-  bind-mounted into any container; self-healed off `<run-dir>/.api-token`
-  on the first resume of a run a pre-task-003 build started).
+  bind-mounted into any container). Only a run without an [intact launch
+  record](#the-launch-record), which a pre-task-003 build may have started,
+  has its `<run-dir>/.api-token` and `.control-token` moved there, by its
+  first resume. The job can write the run directory, so only a regular file of
+  at most 4 KiB is read, never through a symlink; anything else under either
+  token name is deleted without being read. A file that was read and is not UTF-8 text is deleted
+  and not moved.
 - **The recorded `.control-token` (task 004, #62 candidate 1, requirement
   A), unconditionally** -- unlike `.api-token`, this one exists on every
   run `start` created after task 004 landed, whether or not `--api-token`
@@ -3892,21 +4189,121 @@ drops the socket. A record that exists but cannot be read (truncated, not
 JSON) is refused the same way, naming the file: it may have been a grant, so
 it is never read as off — pass `--allow-docker` or `--no-allow-docker` to
 decide, and that flag rewrites the record. A `doctor --fix` auto-resume replays the record the same way
-and reports such a refusal's reason in `autoResume.failed[].error`. The record
+and reports such a refusal as a [refused run](#refused-and-busy), with its reason in `autoResume.failed[].error`. The record
 lives in the config dir, never in the run dir's `host.json`: the run dir is
 writable from inside the container, so the agent cannot grant itself the
 socket for its next resume.
 
+With docker access on, `resume` passes the job container what `start` passes
+(`SPEC.md` §13.2 lists it), and refuses with exit `2`, before it changes
+anything, an image without the label `ralphd.docker-proxy=1` under a label
+prefix other than `ralphd`, under a `docker_reap` other than `caller`, or while a
+container of the run labelled `<prefix>.reap=no` exists. Elsewhere such an image
+gets the socket as it is, with a warning that labels are not enforced. Pass
+`--image` with an image built by this version, or `--no-allow-docker`. The image
+checked is the one the resume runs; a `base_image` derivative that is not built
+yet counts as one with the proxy and is not pulled. An image that cannot be
+pulled or inspected for this check, or whose labels docker does not answer
+readably, also exits `2`, before anything changes. So does a failed inspection
+of the recorded image, unless docker says that it has no such image, an answer
+for its id that is not an image id (`sha256:` and 64 hexadecimal digits, or the
+digits alone, as Podman answers), and a
+`base_image` derivative that this install has no source to build.
+
+If the old container cannot be removed, `resume` exits `1` and starts nothing;
+the docker access record and the launch record stay as they were.
+
+**`docker_reap`.** `resume --docker-reap caller|all|all-but-kept` changes the
+run's [recorded setting](#docker-reap); without the flag the recorded one is
+kept.
+
+<a id="the-launch-record"></a>**The launch record.** `start` writes what it puts
+on the host (workspaces, image, network) to
+`<registry>/configs/<run>/launch.json`, which the job cannot write. With an
+intact record `resume` takes those three from it, or `--image` and
+`--network`, never from the run directory's `host.json`, and it moves no legacy
+token file. Once the new container is up it writes what it ran there; a failed
+`docker run` leaves the record as it was, and a record it could not read back
+(larger than 64 KiB) exits `2` before `docker run`.
+
+<a id="mounted-paths"></a>**The mounted paths.** Before it changes anything,
+and again just before `docker run`, `resume` checks what it is about to mount:
+each workspace and each LLM wiring source that is a path must exist and resolve
+to the path recorded for it, and the run directory, the config directory and its
+`run-secrets` and `record` directories must have no symlink below the state
+directory (the state directory itself may be one). Otherwise `resume` exits `2`
+and names the path; put it back as it was and resume again. A refusal at the
+second check comes after the old container was removed, starts none and leaves
+the launch record as it was. A missing `run-secrets` or `record` directory is
+created again.
+
+This protects the records only while **no writable mount of the run** (a
+workspace, or an LLM profile mount without `:ro`) **contains the state directory,
+or contains, is or lies inside the run's config directory**. Such a mount is not
+refused: `start` and `resume` print one warning line on stderr that the job can
+change ralphd's own records, and exit as they would otherwise. The run is then
+outside that protection, as is a job with docker access, a config directory that
+someone edits by hand, and another process that writes the same folders and swaps
+a path between the check and the mount.
+
+<a id="resume-without-a-record"></a>**A run without an intact record** (one
+from before 0.44.0, or a record that is missing, damaged, cut short, a symlink,
+another run's or incomplete) is not resumed from `host.json`. `resume` exits
+`2`, changes nothing and names the record's path, why it is not intact and the
+options to add. Give the whole launch choice:
+
+| what | options |
+|---|---|
+| the workspaces | `--workspace DIR[:NAME]` (repeatable, spelled and checked as at `start`; two or more each need a name of their own) or `--no-workspace` |
+| the image | `--image REF`, or `--default-image` (`job.yaml`'s `base_image:` recipe rebuilt, else `ralphd:dev`; refused with exit `2` for a `dockerfile:` recipe) |
+
+```bash
+ralphctl resume <run-id> --workspace ~/src/project --image ralphd:dev
+```
+
+`--network` stays optional; without it the run gets docker's default network. A
+partial choice is refused, naming what is missing. A run whose `start` was cut
+short before it wrote `job.yaml` gets the same message, but no option is enough
+for it: start the run again. The resume then records what
+it ran, so the next one needs no options; with an intact record `--workspace`,
+`--no-workspace` and `--default-image` exit `2`. An old run's `host.json`, in
+its run directory, names the workspaces, image and network it used; check them
+before you copy them into the options, since the job could write that file.
+When the run's label prefix is not known either, one message names both and the exit code is `5`.
+`doctor --fix` chooses nothing, so it cannot resume such a run: it reports it as
+[refused](#refused-and-busy).
+
+**One launch at a time.** `start` and `resume` (`doctor --fix`'s automatic
+resume too, which [does not wait](#refused-and-busy)) hold the run's `launch.lock`, in
+the same directory, until `launch.json` and `host.json` are written; the file
+goes when they release it. A second
+`resume` waits for it and then makes its checks again: it exits `5` when it
+finds the first one's container running, and `2` when the `start` it waited for
+failed (`3`, "run not found", when it comes after that `start` has cleaned up)
+or has only just made the run's directories with no container of the run
+running, under any label prefix. A running container gives `5` before the launch
+record is read, whatever state that is in, also when an earlier launch of a
+reused id left it, under this installation's prefix or under the literal name `ralphd-<run-id>` (one
+under a prefix that the installation no longer has, and no record names, is not
+looked for: exit `2`). The container's name comes from `namespace.json`: when that
+file cannot be read or is invalid, docker is not asked, and the `5` names the
+file instead of the running container. An
+established run whose run directory was emptied keeps its checks: `5` when its
+label prefix is not known or the container is another installation's, and only
+then `2` when its launch record is not intact either. A lock still held after ten
+minutes exits `5`, with a message to try again when that launch ends.
+
 `--image`, `--port`, `--api-bind`, `--network` (defaults
-to the network recorded at start time), `--no-detach` mirror
+to the launch record's network), `--no-detach` mirror
 `start`'s flags of the same name. `--image` on `resume` pins as always; with no
 flag, `resume` **reproduces the image this run started on** — the reference and
-content id recorded in the run's `host.json` (`imageId`), reused without hashing
-or building anything, even after the sources or the Dockerfile changed. Only
-when that image is gone from the daemon does it fall back to replaying the
-`base_image:`/`dockerfile:` recipe recorded in `job.yaml`, and to `ralphd:dev`
-for a run that recorded neither; every step down is a warning on stderr. The
-full ranking is under "Resuming on the same image" in `start` above.
+content id in the run's launch record (`imageId`; a run without an intact
+record takes `--image` or `--default-image`), reused without hashing
+or building anything, even after the sources or the Dockerfile changed. When
+that image is gone from the daemon, only a `base_image:` recipe recorded in
+`job.yaml` is rebuilt, with a warning; with a `dockerfile:` recipe or none,
+`resume` exits `2`, names the image and needs `--image`. The full ranking is
+under "Resuming on the same image" in `start` above.
 The resolved `pi` config and creds/skills
 are restored too, since the container entrypoint re-copies `/config/pi`
 and the engine re-places `/config/creds` + `/config/skills` on every
@@ -3916,8 +4313,8 @@ has to be, since `resume` has no such flags of its own to pass those values
 again with.
 
 **A run with callbacks.** While `resume` replaces the container of a run that
-has a registration, it holds that run's **launch lock**, a `flock` in the
-callbacks directory: from before it checks whether the container is running,
+has a registration, it also holds that run's callbacks **launch lock**, a
+`flock` in the callbacks directory, taken after `launch.lock`: from before it checks whether the container is running,
 across the port retries of `docker run`, until the new container's id is stored,
 and never while it follows the run (`--no-detach`). A second `resume` waits for
 the lock and checks after it has it. While the lock is held, the [callback
@@ -4452,9 +4849,14 @@ of them, exit code `0`/`1` accordingly):
 Two dangling-container checks, in both directions — always **non-fatal**
 (report-only; never affect `ok`/the exit code):
 
-- `strayContainers` — containers labeled `ralphd.run=<id>` with no matching
+- `strayContainers` — containers labeled `<prefix>.run=<id>`, under the
+  installation's own [label prefix](#installations-and-the-label-prefix), with no matching
   run dir at all (leftovers from `--allow-docker` jobs that were never
   reaped, or a manually deleted run dir).
+- `keptContainers` — those of them labelled `<prefix>.reap=no`, as
+  `{id, runId}`, only when there is one. They are listed as information: they
+  are no stray, count as no problem, and no removal is suggested. A container
+  is never listed for lacking a label.
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`
   records a non-terminal state (`starting`/`running`) while no container is
   running for it — either none exists at all (killed or `docker rm`'d outside
@@ -4607,29 +5009,53 @@ auto_resume true`) is resumed through
 exactly the same code path as an operator-typed `ralphctl resume <id>` — so
 the fresh container reproduces the run's original wiring (run-dir/config-dir/
 workspace mounts, the `--llm`/`--env` wiring recorded at start time, the
-`ralphd.run` label) and cannot drift from it. Opted-out runs are still
+container name and labels under the run's recorded prefix) and cannot drift from it. Opted-out runs are still
 **reported** but never touched.
 
 `--json` adds `autoResume: {resumed: [...], skipped: [...], failed:
 [{runId, error}], waiting: [{runId, attempts, nextAttemptAt}], gaveUp:
 [{runId, attempts, reason}], operatorTerminated: [{runId, action, at,
-reason}], recovered: [...]}` (`null` without `--fix`); the human report
+reason}], recovered: [...]}` (`null` without `--fix`), plus `busy: [...]` when a
+run was [busy](#refused-and-busy); the human report
 annotates each dangling entry with `auto-resumed (auto_resume enabled)`, a
 `not auto-resumed: auto_resume is off for this run` note above the usual
 manual remedy line, the crash-loop guard's `not auto-resumed yet: crash-loop
-backoff …` / give-up reason (below), or `auto-resume FAILED: <error>`.
+backoff …` / give-up reason (below), `auto-resume FAILED: <error>`, or the
+refused and busy notes below.
 A run whose container is still alive is not dangling and is never touched.
 One broken run cannot abort the sweep. `--fix` never changes the exit code:
 it stays the AND of the preflight `checks` above.
+
+<a id="refused-and-busy"></a>**A run that `resume` would refuse.** Right after a
+run's opt-in, and before the crash-loop guard is asked, the sweep takes the
+run's `launch.lock` and makes every check that `resume` makes before it changes
+anything: the running container, the label prefix and the container's owner, the
+[launch record](#the-launch-record), the image, the [mounted
+paths](#mounted-paths) and docker access. A run that is refused there is not an
+attempt: its `auto-resume.json`, `job.yaml` and containers stay as they were, and
+it is never given up on for it. Its `failed` entry is `{runId, error, exitCode,
+command}`: `error` is `resume exited <code>: ` and `resume`'s whole message,
+`exitCode` is `2` or `5`, and `command` is the `ralphctl resume` to run once
+the message's cause is cured, with the options to add when the launch record or
+the image needs them. The human report says `not auto-resumed, no attempt
+counted:` with both, and its summary counts these runs as `refused`, not as
+`failed`. A failure after those checks, such as a failed `docker run`, is a
+failed attempt and has `{runId, error}` only.
+
+**A busy run.** A run whose `launch.lock` is held, by a `start` or a `resume`
+that is under way, is not waited for: it is listed in `autoResume.busy`, the
+report says `not auto-resumed: busy`, nothing of it is checked or changed, and
+the sweep goes on to the next run. The next sweep looks at it again.
 
 **Never resurrects a run you killed.** Self-recovery only ever restarts a run
 whose container *vanished on its own*. Two carve-outs make that true:
 
 * runs in a terminal state (`succeeded`/`failed`/`aborted`) are not dangling
   by definition and never enter the sweep — and the dangling condition is
-  re-checked immediately before each resume, so a run that finished (or whose
-  container came back) between the registry scan and the restart is reported
-  as `recovered` and left alone;
+  re-checked immediately before each resume, so a run that finished between the
+  registry scan and the restart is reported as `recovered` and left alone, and
+  one whose container came back is left alone as a refused run (exit `5`, it is
+  still running);
 * `ralphctl abort` and `ralphctl stop` record the operator's intent in the run
   dir as `operator-termination.json` (`{action, at, reason, source, class}`; the
   engine writes the same file the moment `POST /abort` arrives, so an abort
@@ -4653,8 +5079,10 @@ only ever be treated more conservatively, never less. Two consequences worth
 knowing: the crash-loop guard below is what stops a run that kills itself every
 time from looping, and **a raw `docker stop` of a job container** (bypassing
 `ralphctl stop`, which posts `/abort` first) is indistinguishable from a
-self-inflicted signal and will therefore be resumed -- use `ralphctl stop` if you
-mean it to stay stopped.
+self-inflicted signal -- use `ralphctl stop` if you mean it to stay stopped.
+A known limit: an engine that shuts down in order after such a signal receives it a
+second time from its API server and records `class: "operator"`, so that run is
+**not** resumed. Only an engine killed before the second delivery is.
 
 **Crash-loop guard.** A run whose container dies seconds after every resume
 (broken image, missing credential, corrupt run dir) must not be resurrected
@@ -4705,6 +5133,20 @@ this path, even though those are dependencies of the engine side of this
 same package) that reads `~/.ralphd/runs/*` and proxies each run's *live*
 container API when reachable. `--port` defaults to a free ephemeral port;
 `--bind` defaults to `127.0.0.1`. Ctrl-C to stop.
+
+Before the hub uses a live answer to a read (`/status`, `/tasks`, `/logs`, `/prd`, `/steering`), it compares the
+`runId` of the engine's `GET /status` with the run asked for. On a difference (a dead run's port taken by another
+run's engine) it serves the run directory, as when the API does not answer. An answer without a `runId`, a
+`/status` that fails while the read is answered, and an equal run id are used; so an engine of another installation
+that runs the **same run id** cannot be told apart. The run list only tests whether the port accepts a connection.
+
+**Correlation id.** Every request the hub makes to a run's engine for one of
+its callers, the `runId` comparison above and the teardown of a delete
+included, carries that caller's `X-Ralphd-Correlation-Id` header, and none
+when the caller sent none. The engine judges the value: a proxied request with
+a bad one is refused there as any request is
+([request headers](api.md#request-headers)). `DELETE /api/runs/<id>` refuses a
+bad one itself, with `400`, before any teardown.
 
 **The hub has no authentication of its own** (PRD requirement H, operator
 ruling 4 -- no hub-level auth token, no new secret) and it publishes seven
@@ -5398,10 +5840,12 @@ JSON endpoints served under `/api/`:
   `<registry>/runs/`, e.g. a percent-encoded `..` — answers `404`.
 
   Once the state gate passes, the job container is read the way `rm` reads it
-  (v0.43 E.2): a container docker neither shows nor reports missing (an
+  (v0.43 E.2, and it must pass the [owner check](#owner-check), else `409`
+  naming the container): a container docker neither shows nor reports missing (an
   unreachable or refusing daemon) answers `409` "cannot tell whether this run's
   container exists …" with nothing deleted, and a container docker will not
-  remove answers `500` with the run kept. Callback registrations that cannot be removed
+  remove, or a docker proxy's socket directory that cannot be removed, answers
+  `500` with the run kept. Callback registrations that cannot be removed
   change no answer: they are removed after the run, and what stays is said in the hub's log
   ([`rm`](#ralphctl-rm-run-id---force)).
 
@@ -5713,6 +6157,10 @@ nothing.
   notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
   exited or absent, at least 60 seconds apart, with nothing added to the record in between.
   A docker that does not answer decides nothing.
+  It is asked about the launch's container id, and while that is not known about the job
+  container's name under the run's own [recorded prefix](#recorded-prefix), whatever the
+  setting is. A run that has lost that record is not asked about by name: such a launch ends
+  through the run's record or a `resume`.
 - One situation can give two wake-ups, for example a rejection and the park that follows.
 
 A callback reads one line of UTF-8 JSON on stdin, then end of file:
@@ -5871,7 +6319,8 @@ or does not answer. A definition that `uninstall` could not disable then stays, 
 - A stop by the service manager may kill a call under way, which is then made again.
 - A workspace that contains your home shows the callbacks directory, the registered commands
   included, to the job, as it does every other file there. Which directories a run mounts is
-  not checked for this.
+  not checked for this. ralphd's own records have the same limit; there, `start` and
+  `resume` [warn of such a mount](#mounted-paths).
 
 ## Notes for AI agents driving ralphctl
 

@@ -108,6 +108,7 @@ import urllib.request
 import pytest
 
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     RALPHD_RUN_ID,
@@ -784,7 +785,7 @@ def test_mutating_ralphctl_commands_still_work_and_the_raw_control_gate_holds(
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
     api_url = meta["apiUrl"]
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     control_token = _read_control_token(ctl, run_id)
 
@@ -868,7 +869,7 @@ def test_dropped_agent_child_cannot_read_the_optional_api_token_either(ctl, work
                     extra=("--on-complete", "idle", "--api-token", "auto"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     control_token = _read_control_token(ctl, run_id)
     api_token_file = ctl.registry / "control" / run_id / ".api-token"
@@ -900,7 +901,7 @@ def test_dropped_agent_child_cannot_read_the_optional_api_token_either(ctl, work
     final = _wait_status(meta["apiUrl"], lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=60,
                          headers={"Authorization": f"Bearer {api_token}"})
-    assert_run_verified(final, ctl.registry / "runs" / run_id, container=f"ralphd-{run_id}",
+    assert_run_verified(final, ctl.registry / "runs" / run_id, container=nested_name(run_id),
                         require_succeeded=False, docker=REAL_DOCKER)
 
     # same litter hygiene as the test above -- see its own comment.
@@ -923,7 +924,7 @@ def test_dropped_agent_child_cannot_reach_the_control_credential_after_resume(ct
                     extra=("--on-complete", "idle"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     _wait_status(meta["apiUrl"], lambda s: s.get("state") == "running", timeout=30)
 

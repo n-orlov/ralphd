@@ -19,6 +19,12 @@ import pytest
 
 from tests.component.hub.test_cli_ui import ui  # noqa: F401 (fixture)
 from tests.conftest import RALPHCTL
+from tests.e2e.nested_prefix import (
+    NESTED_ENV,
+    NESTED_PREFIX,
+    nested_labels,
+    nested_name,
+)
 from tests.event_wait import scaled
 
 __all__ = ["ui"]
@@ -56,7 +62,8 @@ def test_real_hub_delete_leaves_no_container_run_dir_or_config_dir(ui, tmp_path)
     prd.write_text("# hub delete PRD\n\nDo the thing.\n")
     run_id = f"itg-hubdel-{uuid.uuid4().hex[:8]}"
     sib = f"sib-{run_id}"
-    env = {**os.environ, "RALPHD_REGISTRY": str(registry)}
+    env = {**os.environ, "RALPHD_REGISTRY": str(registry),
+           "RALPHD_LABEL_PREFIX": NESTED_PREFIX}
     env.pop("RALPHD_DOCKER", None)
     try:
         res = subprocess.run(
@@ -64,21 +71,20 @@ def test_real_hub_delete_leaves_no_container_run_dir_or_config_dir(ui, tmp_path)
              "--run-id", run_id, "--image", IMAGE],
             env=env, capture_output=True, text=True, timeout=scaled(180))
         assert res.returncode == 0, res.stderr
-        assert docker("run", "-d", "--name", sib, "--label",
-                      f"ralphd.run={run_id}", "--label", "ralphd.role=sibling",
+        assert docker("run", "-d", "--name", sib, *nested_labels(run_id, "sibling"),
                       "busybox:stable", "sleep", "300").returncode == 0
         (registry / "runs" / run_id / "status.json").write_text(
             json.dumps({"state": "succeeded", "schemaVersion": 1}))
 
-        server = ui(registry)
+        server = ui(registry, env=NESTED_ENV)
         code, body = server.delete(f"/api/runs/{run_id}")
 
         assert code == 200, body
         assert body == {"removed": run_id, "stoppedContainer": True}
-        assert docker("inspect", f"ralphd-{run_id}").returncode != 0
+        assert docker("inspect", nested_name(run_id)).returncode != 0
         assert docker("inspect", sib).returncode != 0
         assert not (registry / "runs" / run_id).exists()
         assert not (registry / "configs" / run_id).exists()
     finally:
-        docker("rm", "-f", f"ralphd-{run_id}")
+        docker("rm", "-f", nested_name(run_id))
         docker("rm", "-f", sib)

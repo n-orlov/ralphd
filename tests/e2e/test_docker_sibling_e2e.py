@@ -81,8 +81,9 @@ selfdev job's run id, not a fresh one). A label-filtered reap query
 (``docker ps --filter label=ralphd.run=<RALPHD_RUN_ID>``) would therefore be
 able to match -- and destroy -- this very container. Every container this
 file creates instead gets its own freshly generated, unique run id (used for
-``--run-id``/the resulting ``ralphd-<run_id>`` container name and, in turn,
-that job's own ``ralphd.run=<run_id>`` label), and cleanup always force-removes
+``--run-id``/the resulting ``<prefix>-<run_id>`` container name and, in turn,
+that job's own ``<prefix>.run=<run_id>`` label, under the nested prefix of
+``tests/e2e/nested_prefix.py``), and cleanup always force-removes
 by that exact tracked name, never by a label query. Only the *image* build
 uses ``ralphd.run=<RALPHD_RUN_ID>`` (per the PRD's literal instruction) --
 images aren't touched by ``docker ps``/container reaping at all, so this is
@@ -106,6 +107,7 @@ import pytest
 from tests import docker_image_share
 from tests.conftest import RALPHCTL
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import NESTED_PREFIX, nested_name
 from tests.event_wait import scaled
 
 REPO = Path(__file__).parent.parent.parent
@@ -374,6 +376,7 @@ class Ctl:
         self.env = {
             **os.environ,
             "RALPHD_REGISTRY": str(self.registry),
+            "RALPHD_LABEL_PREFIX": NESTED_PREFIX,
             "RALPHD_DOCKER": str(WRAPPER),
             "RALPHD_REAL_DOCKER": REAL_DOCKER,
             "RALPHD_HOSTPATH_MAP": json.dumps(
@@ -389,7 +392,7 @@ class Ctl:
 
     def start(self, run_id: str, *, extra_env: dict | None = None,
                extra: tuple = (), timeout: int = 90) -> subprocess.CompletedProcess:
-        self.cleanup.append(f"ralphd-{run_id}")
+        self.cleanup.append(nested_name(run_id))
         prd = self.registry / f"{run_id}-prd.md"
         prd.parent.mkdir(parents=True, exist_ok=True)
         prd.write_text("# Container e2e PRD\n\nDo the thing.\n")
@@ -418,7 +421,7 @@ class Ctl:
                                   capture_output=True, text=True)
             print(f"--- docker logs {name} (tail) ---\n{logs.stdout[-3000:]}{logs.stderr[-3000:]}")
             # What each hat iteration wrote, from the host-side run dir (same captured-output rule).
-            rdir = self.registry / "runs" / name.removeprefix("ralphd-")
+            rdir = self.registry / "runs" / name.removeprefix(f"{NESTED_PREFIX}-")
             for f in sorted(rdir.glob("iterations/*/*")) + [rdir / "tasks.json"]:
                 try:
                     body = f.read_text(errors="replace")[-1500:]
@@ -483,7 +486,7 @@ def test_creds_placed_skills_symlinked_api_reachable_rundir_files_appear(ctl, wo
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
     api_url = meta["apiUrl"]
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     status = _wait_status(api_url, lambda s: s.get("state") in
                           ("succeeded", "failed", "aborted"))
@@ -521,7 +524,7 @@ def test_stop_reaps_container_and_keeps_run_dir(ctl):
                     extra=("--on-complete", "idle"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
     assert _container_running(container) is True
 
     _wait_status(meta["apiUrl"], lambda s: s.get("state") in
@@ -563,7 +566,7 @@ def test_resume_continues_after_container_stop(ctl, work_root):
                     extra=("--on-complete", "idle"))
     assert res.returncode == 0, res.stderr
     meta = json.loads(res.stdout)
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
 
     status = _wait_status(meta["apiUrl"], lambda s: True, timeout=30)
     assert status.get("state") == "running", (
@@ -589,7 +592,7 @@ def test_resume_continues_after_container_stop(ctl, work_root):
 
     final = _wait_status(meta2["apiUrl"], lambda s: s.get("state") in
                          ("succeeded", "failed", "aborted"), timeout=90)
-    assert_run_verified(final, rdir, container=f"ralphd-{run_id}", require_succeeded=False,
+    assert_run_verified(final, rdir, container=nested_name(run_id), require_succeeded=False,
                         docker=REAL_DOCKER)
     tasks_doc = json.loads((rdir / "tasks.json").read_text())
     assert len(tasks_doc["tasks"]) == 2

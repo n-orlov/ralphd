@@ -1010,6 +1010,8 @@ TEACHING = ("docs/cli.md", "docs/architecture.md", "README.md", SKILL, RUN_SH)
 WARNING = ("docs/cli.md", "docs/architecture.md", SKILL)
 
 SIBLING_FILTER = "--filter label=ralphd.role=sibling"
+# the example skill and its wrapper write every label with the run's own prefix
+PREFIX_EXPRESSION = "${RALPHD_RUN_LABEL_PREFIX:-ralphd}"
 # Verbs that make an occurrence of the run label a *query over containers*
 # rather than a plain `--label` on something being created.
 CLEANUP_VERBS = ("docker rm", "docker ps", "docker stop", "docker kill", "xargs")
@@ -1045,16 +1047,26 @@ def _run_label_only_cleanups(lines: list[str]) -> list[str]:
     return bad
 
 
+def _run_label_only_cleanups_under_any_prefix(lines: list[str]) -> list[str]:
+    """The same, with the example skill's prefix expression read as the default."""
+    return _run_label_only_cleanups(
+        [line.replace(PREFIX_EXPRESSION, "ralphd") for line in lines])
+
+
 def _teaches_the_role_filter(corpus) -> list[str]:
     problems = []
     for rel in TEACHING:
         text = corpus.text(rel)
-        if "ralphd.run" in text and "ralphd.role=sibling" not in text:
+        run = "ralphd.run" in text or f"{PREFIX_EXPRESSION}.run" in text
+        role = ("ralphd.role=sibling" in text
+                or f"{PREFIX_EXPRESSION}.role=sibling" in text)
+        if run and not role:
             problems.append(f"{rel} labels siblings with the run label but never "
                             "mentions ralphd.role=sibling")
     for rel in WARNING:
         low = corpus.lower(rel)
-        if "ralphd.role=sibling" not in low:
+        if ("ralphd.role=sibling" not in low
+                and f"{PREFIX_EXPRESSION.lower()}.role=sibling" not in low):
             problems.append(f"{rel} never shows the role-filtered form")
         if not any(m in low for m in PROHIBITION_MARKERS[:2]):
             problems.append(f"{rel} must warn against the run-label-only cleanup "
@@ -1064,11 +1076,17 @@ def _teaches_the_role_filter(corpus) -> list[str]:
 
 def _no_one_filter_command(corpus) -> list[str]:
     return [f"{rel}: {line}" for rel in TEACHING
-            for line in corpus.parsed_lines(rel, _run_label_only_cleanups)]
+            for line in corpus.parsed_lines(rel, _run_label_only_cleanups_under_any_prefix)]
+
+
+def _example_skill_names_the_runs_prefix(corpus) -> list[str]:
+    return [f"{rel} names a label with the default prefix instead of {PREFIX_EXPRESSION}"
+            for rel in (SKILL, RUN_SH)
+            if any(f"ralphd.{name}" in corpus.text(rel) for name in ("run", "role", "reap"))]
 
 
 def _wrapper_labels_siblings(corpus) -> list[str]:
-    if "ralphd.role=sibling" in corpus.text(RUN_SH):
+    if f"{PREFIX_EXPRESSION}.role=sibling" in corpus.text(RUN_SH):
         return []
     return [f"{RUN_SH} must apply the role label, otherwise the documented "
             "cleanup filter matches nothing"]
@@ -1085,8 +1103,10 @@ CLEANUP_CLAUSES = [
                "label=ralphd.run=$ID)\n```\n"))),
     Clause("cleanup.example-wrapper-labels-siblings-with-the-role", (RUN_SH,),
            _wrapper_labels_siblings,
-           lambda c: c.drifted(RUN_SH, lambda t: t.replace("ralphd.role=sibling",
-                                                           "ralphd.role=other"))),
+           lambda c: c.drifted(RUN_SH, lambda t: t.replace(".role=sibling", ".role=other"))),
+    Clause("cleanup.example-skill-names-the-runs-prefix", (SKILL, RUN_SH),
+           _example_skill_names_the_runs_prefix,
+           lambda c: c.drifted(SKILL, lambda t: t.replace(PREFIX_EXPRESSION, "ralphd"))),
 ]
 
 

@@ -28,6 +28,8 @@
   "tests/e2e/test_cli_logs_signal.py": 30.0,
   "tests/e2e/test_commit_scan_hooks_docker.py": 300.0,
   "tests/e2e/test_control_plane_auth_docker.py": 300.0,
+  "tests/e2e/test_docker_proxy_images_docker.py": 950.0,
+  "tests/e2e/test_docker_proxy_labels_docker.py": 950.0,
   "tests/e2e/test_docker_sibling_e2e.py": 300.0,
   "tests/e2e/test_engine_uid_boundary_docker.py": 300.0,
   "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": 300.0,
@@ -37,6 +39,7 @@
   "tests/e2e/test_hub_rule_browser.py": 13.0,
   "tests/e2e/test_hub_run_page_version_035.py": 16.9,
   "tests/e2e/test_image_real_build.py": 560.0,
+  "tests/e2e/test_isolated_docker.py": 730.0,
   "tests/e2e/test_l2_arm64_worker_docker.py": 300.0,
   "tests/e2e/test_l2_cleanup_docker.py": 300.0,
   "tests/e2e/test_l2_concurrency_docker.py": 300.0,
@@ -51,7 +54,8 @@
   "tests/e2e/test_sibling_cleanup_job_safe.py": 30.0,
   "tests/e2e/test_steer_docker.py": 300.0,
   "tests/e2e/test_task_failure_kind_surfaces_browser.py": 13.0,
-  "tests/e2e/test_tasks_record_docker.py": 300.0
+  "tests/e2e/test_tasks_record_docker.py": 300.0,
+  "tests/e2e/test_two_installations_docker.py": 950.0
  },
  "placement": {
   "tests/e2e/test_cli_dead_container_report_docker.py": "gate",
@@ -161,14 +165,52 @@
      "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 950.0,
+     "recorded_seconds": 950.7,
      "modules": [
+      "tests/e2e/test_cli_docker_integration.py",
       "tests/e2e/test_cli_logs_pty_termios.py",
       "tests/e2e/test_cli_logs_signal.py",
+      "tests/e2e/test_cli_rm_force_docker.py",
       "tests/e2e/test_docker_sibling_e2e.py",
       "tests/e2e/test_llm_test_pi_docker.py",
       "tests/e2e/test_root_owned_record_operability_docker.py",
       "tests/e2e/test_sibling_cleanup_job_safe.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-09",
+     "class": "docker",
+     "l2": false,
+     "recorded_seconds": 730.0,
+     "modules": [
+      "tests/e2e/test_isolated_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-10",
+     "class": "docker",
+     "l2": false,
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_docker_proxy_images_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-11",
+     "class": "docker",
+     "l2": false,
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_docker_proxy_labels_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-12",
+     "class": "docker",
+     "l2": false,
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_two_installations_docker.py"
      ]
     }
    ]

@@ -87,6 +87,39 @@ is a run-dir file, not a `status.json` key.
   return `409` with an explanatory detail.
 - Timestamps are RFC 3339 UTC.
 
+## Request headers
+
+Two optional headers, both checked after the tokens (a refused token answers
+`401` whatever they hold). A bad value of either header that the route checks
+answers `400` (`{"title": "bad request", "status": 400, "detail": "invalid
+<header> header"}`); the request has no effect and writes no event.
+
+- **`X-Ralphd-Correlation-Id`** — every route. 1 to 128 characters from
+  `A-Z a-z 0-9 . _ : -`. Every response repeats a valid one, a refused token's
+  included. Each event the request's own handler writes carries it as
+  `correlationId`; events written by another request or by the loop never do,
+  so what the loop does later for this request (winding down after
+  `POST /abort`, say) is not marked. A mutating request that carries one and
+  passes the token and header checks also writes one
+  [`api.request`](#get-events) event when it is answered, errors of its
+  handler included. A read writes nothing: log correlated reads where you send
+  them. Without the header, events are unchanged and there is no
+  `api.request`.
+  [`ralphctl`](cli.md#correlation-id) sends it when `RALPHD_CORRELATION_ID`
+  is set. The hub's proxy passes on the header its own caller sent, and its
+  `DELETE /api/runs/<id>` does the same for the requests of its teardown;
+  neither adds one when the caller sent none. That delete answers a bad value
+  `400` before any teardown.
+- **`X-Ralphd-Principal`** — mutating routes (ignored on reads). 1 to 128
+  characters of printable ASCII, no leading or trailing space. It names who
+  sent the request and is recorded as `principal` on the request's
+  `api.request` event. A steer also keeps it on its
+  [record](#get-steering), a ruling in its [file](#post-rule), an
+  [answer](#post-answer) on its record and waivers, and a
+  [live budget change](#patch-configbudget) on its events. It is a name, not a
+  credential: whoever holds the control token can claim any name. Without the header no record gets the key,
+  and an absent key reads as "not attributed".
+
 ## Status & observation
 
 ### `GET /healthz`
@@ -178,7 +211,7 @@ keys with no section of their own below:
 | field | meaning |
 |-------|---------|
 | `schemaVersion` | the run-dir schema this state was written under; a run dir whose recorded version is newer than the engine build refuses to start (see `docs/architecture.md`) |
-| `createdAt` / `startedAt` | first status write (state `starting`) / when the loop entered `running` in the CURRENT episode |
+| `createdAt` / `startedAt` | the first status write of the latest engine start that passed every refusal / when the loop entered `running` in the CURRENT episode |
 | `firstStartedAt` | optional; when the run's first episode entered `running`. Written once and carried unchanged by every later episode, while `startedAt` is rewritten by each. A resume of a run lacking it writes the run's earliest recorded start (the first `events.jsonl` line or the earliest `previousEndings[].startedAt`/`startedAt`), or none when no start is on record, never its own or another later episode's start. Absent on a run recorded before the field existed and not yet resumed |
 | `updatedAt` | last write of any field — every `update_status` stamps it |
 | `endedAt` | this **episode**'s terminal write; `null` while the run is still going, and reset when a resumed episode starts (so it can never predate `startedAt`). Written the moment the outcome is settled, which with `reflect: true` is *before* `state` becomes terminal -- see `pendingTerminalState` |
@@ -193,7 +226,7 @@ keys with no section of their own below:
 | `deadEndResolutions` | present once the resolver was first dispatched (v0.41 B.6): `{run, tasks}` -- how many times it was dispatched in the run and, per task id, for each task a dead end named; read back on `resume` and counted against `dead_end_resolutions` (default 6) and `dead_end_resolutions_per_task` (default 2). Also in `ralphctl status --json` |
 | `planPhase` | object \| null | PRD v0.37 F.2/F.3 (#313): the active plan phase, `{id, title, index, count, gate}` -- the earliest phase whose gate is not `passed` (the last phase once every earlier gate has passed), `index` 1-based of `count` phases, `gate` that phase's gate state (`closed`, `reviewing` or `passed`) -- and `null` on a plan without `phases`. Every `status.json` the engine writes carries the key (derived from the persisted plan, an explicit `null` before any plan exists and on a plan without phases, never merely missing), and it is rewritten whenever the engine writes `tasks.json` (a new plan, every gate move); `GET /status` recomputes it from the same plan read as the task counts. The gate's moves are the `phase_gate.due`, `phase_gate.passed` and `phase_gate.rejected` events (see Events), each carrying `planPhase`, `approach` and `round` (`phase_gate.rejected` also `blockingFindings`) |
 | `spendCaps` | array | v0.39 (#321): present only on a run with spend caps -- one entry per capped hat, then one per capped provider (v0.40), then `total`: `{hat, kind, notional, label, overall, perApproach, line}`. `hat` is the cap's key and `kind` is `hat`, `provider` or `total`; a `kind: provider` entry also carries `hats` (the hats whose models run on that provider, in lineup order) and `inert` (`true` when no model of the lineup is on it: an unused cap accepted from the registry or a template). A provider entry is `notional` when any of its hats is; its `line` names the hats, e.g. `aigw-openai (worker, verify, review)  $21.40 / $100 overall`, and ends `(unused, inert cap)` when inert. `overall` and `perApproach` are each `{cap, spend, source}` (USD; `perApproach` is the current approach's counter) or `null` when that level has no cap. `notional` is `true` when the hat's route bills nothing per token (a subscription, or a route declared free): its `spend` is the list-equivalent price, not a bill (`total` is notional when any hat is). `line` is the one-line rendering `ralphctl status` prints, e.g. `review  $38.10 / $150 overall · $12.40 / $50 this approach  (notional, list-equivalent)`. Computed per request from the run's caps and `status.json`'s `spend`; the key is absent (not empty) on a run with no caps. `ralphctl status --json` carries the same entries; the hub's `GET /api/runs/<id>` carries them as `status.spendCaps` plus `status.spendBars` -- one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap (`kind` is `hat`, `provider` or `total`; `level` is `overall` or `per_approach`, `percent` is spend over cap clamped to 0..100), which the run detail draws as one bar each, notional spend marked. A capped provider gets its own bars beside the hat bars with `kind: provider`, `hat` the provider name, `label` the provider and its hats (`aigw-openai (worker, review) overall`), plus `hats` and `inert`; a run with no caps has neither key |
-| `liveSiblings` | integer \| null | v0.38 requirement E.2 (#319): NOT served by the engine -- `ralphctl status` (and its `--json`) host-merges it, like `dockerAccess`: for a run that is not running (terminal or `exhausted`), the number of running `ralphd.run=<run>` containers docker still lists (`0` when none remain), else `null` (the run is running, or docker could not answer). A non-zero count also prints a `warning:` line. The engine removes the run's labelled siblings itself when it ends -- see the `siblings.reaped` event |
+| `liveSiblings` | integer \| null | v0.38 requirement E.2 (#319): NOT served by the engine -- `ralphctl status` (and its `--json`) host-merges it, like `dockerAccess`: for a run that is not running (terminal or `exhausted`), the number of running `ralphd.run=<run>` containers (under the run's [label prefix](cli.md#installations-and-the-label-prefix)) that a reap would take (`0` when none remain), else `null` (the run is running, or docker could not answer). A non-zero count also prints a `warning:` line. Those labelled `ralphd.reap=no`, which no reap removes, are counted apart as `liveKept`, present only when not zero. The engine removes the run's labelled siblings itself when it ends -- see the `siblings.reaped` event |
 | `inputAnswer` | the answer `POST /answer` accepted (v0.36 requirement C.3): `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted`; written before the park is released and cleared by the parked step as it carries the outcome out; `null` otherwise |
 | `previousEndings` | earlier episodes' endings, oldest first — `{startedAt, endedAt, reason, verdict}` per superseded ending (`startedAt` is the start of the episode that ending closes; optional, absent on an entry recorded before the field existed), `[]` for a run still in its first episode, capped at the 50 most recent. Kept because the terminal `state` event in `events.jsonl` records the state but not the reason or verdict |
 | `termination` | present once the run was told to stop — see below |
@@ -462,10 +495,12 @@ back per request (a `resume` rewrites it, so it is never cached at startup).
 All six are explicit `null`s for a run dir whose `host.json` records nothing
 (pre-v0.6, or a `host.json` written before the container's id could be
 observed) — absence is never a third case. `ralphctl status` renders the pair as
-`image: ralphd:9f2c1a4b7d80  (id 0f1e2d3c4b5a)`, and `ralphctl resume` prefers
-this record over re-deriving a tag from possibly-changed sources, so a resume
-continues on the image the run started on instead of silently swapping the
-engine mid-run (see docs/cli.md).
+`image: ralphd:9f2c1a4b7d80  (id 0f1e2d3c4b5a)`. This record is for display:
+the job can write `host.json`, so `ralphctl resume` never takes the image from
+it. It takes the image from the run's launch record in the config directory
+(`launch.json`), which holds the same fields, so a resume continues on the image
+the run started on instead of silently swapping the engine mid-run (see
+docs/cli.md).
 
 #### `health` and `infraWait`
 
@@ -637,7 +672,10 @@ scrubbing as `events.jsonl`.
 The class is load-bearing rather than cosmetic: host-side auto-resume refuses to
 resurrect an **operator**-class termination (`ralphctl doctor --fix`, see
 [cli.md](cli.md)) and resumes a self-inflicted one like any other crashed
-container. The same record, with the same fields, is written into the run dir as
+container. A known limit: after an orderly shutdown the record of a signal nobody
+claimed says `"operator"`, because the API server raises the signal a second time;
+`reason` still begins `self-inflicted termination:`, and the run is not
+auto-resumed. The same record, with the same fields, is written into the run dir as
 `operator-termination.json` before the loop unwinds, so a container that dies
 mid-abort still leaves the class on disk; a marker with no `class` field (any
 run dir written before v0.7) reads as `operator`. `ralphctl status` prints a
@@ -903,14 +941,18 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 |------|--------------------|
 | `state` | lifecycle transition: `state` is `running` (emitted by every engine process as it starts the job loop, resume included -- except a process that resumes a run dir already recorded `finishing`, task 012/#56 below, which has no job loop left to start and promotes straight to the terminal event), `finishing` (task 012, #56: the verdict is settled but the post-terminal `reflect` iteration has not run yet -- see status.json's `pendingTerminalState`), the non-terminal `exhausted` hold (v0.36 requirement G: a spent budget froze the run on the spot, `verdict: null`, resume-eligible, skips the `finishing`/reflect dance entirely; the event carries `exhaustedBudget`) or the terminal `succeeded`/`failed`/`aborted`; the startup event also carries `resumed` (`true` when this process picked up a run dir that already held recorded work) |
 | `run.fault` | v0.41 requirement H.3: the protected task record could not be written even after the engine re-asserted the record directory's owner and mode and retried once, or engine startup could not migrate the authoritative record into an empty record mount, or could not re-assert (or even inspect) the record directory's owner and mode with or without a mount (startup then ends before any hat runs, with both copies left as they were): `faultClass` (`record_write`), `reason`, `path`. The run then ends `aborted` and `status.json` carries the same `faultClass` and `reason`; it is an infrastructure fault and `ralphctl resume` continues it |
-| `siblings.reaped` | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access, and the engine removed the containers labelled both `ralphd.run=<run>` and `ralphd.role=sibling`: `state`, `count` (removed), `errors` (container id -> reason for each one it could not remove; `error` too when the listing failed). Best effort; never emitted by a run without docker access |
+| `siblings.reaped` | v0.38 requirement E.1 (#319): the run reached a terminal state (`succeeded`, `failed`, `aborted`, `exhausted`) with docker access, and the engine removed the containers labelled both `ralphd.run=<run>` and `ralphd.role=sibling` (under the run's label prefix), except those labelled `ralphd.reap=no`: `state`, `count` (removed), `errors` (container id -> reason for each one it could not remove; `error` too when the listing failed). Best effort; never emitted by a run without docker access |
 | `phase` | phase entered (planning/worker/verify/review), approach number |
 | `iteration.start` / `iteration.end` | number, phase, model / exit, sentinel, error, `faultClass` (`null` \| `"infra"` \| `"work"` \| `"signal"` \| `"rate_limit"` \| `"refused"` \| `"output_truncated"`, identical to the iteration's `meta.json` — see `GET /iterations`) |
 | `iteration.attempt_archived` | a reused iteration number's earlier, crashed attempt was archived before the new one wrote: `number`, `attempt` (`1` for the oldest), `path` (`iterations/NNNN/attempts/NN`), `files` |
 | `task` | task id + old/new status (+ `approach`, the approach that recorded the move; absent in older run dirs) — emitted live while a worker iteration is still running (polled every ~0.25s against `tasks.json`), not only after the iteration ends, so `pending -> in-progress` is observable in real time |
-| `steering.received` / `steering.consumed` | steering file name; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
+| `steering.received` / `steering.consumed` | steering file name; `steering.received` also carries `principal` when the request named one; `steering.consumed` also carries the `iteration` and is emitted only after that iteration finished cleanly (never twice for the same file) |
 | `signal` | COMPLETE / VERIFIED / task-verified detected |
+| `api.request` | a mutating request with [`X-Ralphd-Correlation-Id`](#request-headers) was answered: `method`, `route` (the route's template, such as `/tasks/{task_id}/undefer`, never the path or a body), `status`, `correlationId`, and `principal` when that header was given. Any event a request's own handler writes carries the same `correlationId`; an event without one is uncorrelated |
 | `log` | engine-level notices (timeouts, retries, failures) |
+| `docker_access.labels` | written once at startup by an engine that runs the docker labelling proxy (SPEC.md §13.2): `mode` (`enforced` \| `unprotected`), `labelPrefix`, `reap` (`docker_reap`). A run with docker access and no such event has no proxy: its labels are only what the prompt asked for |
+| `docker_proxy.unlabelled` | the docker labelling proxy passed on a create it did not label, or a mount of the docker socket that it left as sent (`docker_reap` `caller`): `route` (without version, query or a service's id), and `reason: "socket_mount"` for the mount. Never a request's body or a label's value |
+| `docker_proxy.restarted` | the docker labelling proxy died and the engine started another on the same listening socket: `exitStatus` (negative: the signal). A running container's mount of the socket survives this. It does not survive a new engine (a `resume`): recreate such a container (SPEC.md §13.2) |
 | `infra_retry` | an infra-classified attempt is being retried: phase, attempt, error, `backoffS` (`null` when giving up), `waitedS`, `budgetS` |
 | `infra_wait` | a backoff wait started: the full `infraWait` payload (`since`, `attempt`, `error`, `phase`, `nextAttemptAt`, `waitedS`, `budgetS`, `remainingS`) plus `backoffS`; the run is now `health: "degraded"` |
 | `infra_recovered` | an iteration reached the model again: `health: "ok"`, `infraWaitTotalS` — the outage episode is over and `infraWait` is back to `null` |
@@ -932,7 +974,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `task.undeferred` | an operator's `POST /tasks/{task_id}/undefer` was applied on the loop: `taskId`, `until` and `reason` (the cleared deferral), `by: "operator"` |
 | `input.parked` | the run entered `awaiting_input` on a question (v0.36 requirement C.1/H.2). On a findings question: the `inputQuestion` fields `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, `onTimeout` (and `planPhase` on a park a plan phase's gate raised, PRD v0.37 D.3; `unruledPetitions` on a final review park that left a petition unruled, PRD v0.42 B.1), emitted once per park after `status.json` already reads `state: "awaiting_input"` and after the `operator_escalation` event carrying the full text; with `operator_input_needed_pause: false` the run never leaves `running`: the event carries `timeoutAtPark: true` and an `expiresAt` equal to the park time. On a `petition_hold` park (v0.38 A.5) and a `verified_unchanged` park (B.2/B.3) the payload is the whole `inputQuestion` except `parkedAt` (the event's own `ts`): the findings fields with `findings: []`, `judge` `null` (`petition_hold`) or `"review"`/`"verdict_gate"` (`verified_unchanged`), `expiresAt: null`, `onTimeout: "never"`, plus `heldTasks` and `text` (and `reviewStateKey` on `verified_unchanged`); never `planPhase` or `timeoutAtPark`. These two parks emit NO `operator_escalation` event: the order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then the park's one notification attempt (a `notification.sent`/`notification.failed` event when a notifier URL is configured) |
 | `input.timed_out` | the input timeout fired on a park, or `operator_input_needed_pause: false` made it fire at the moment of the park (v0.36 requirement E.3): `outcome` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`), `judge`, `trigger`, `approach`, `maxApproaches`, `expiresAt`, `timeoutMin` (and `planPhase` on a phase gate's park). The engine then acts as if the operator had answered, accepting every finding and waiving none. A `secret` park never emits it |
-| `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile` (and `planPhase` when the question was a phase gate's, `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8)), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else but `rulingFile` (v0.42 B.5, present only when the answer carried a note, which is then recorded as a ruling): they write no waiver and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` (and `rulingFile` the same way) |
+| `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile` (and `planPhase` when the question was a phase gate's, `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8)), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else but `rulingFile` (v0.42 B.5, present only when the answer carried a note, which is then recorded as a ruling): they write no waiver and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` (and `rulingFile` the same way). Each of these payloads also carries `principal` when the `POST /answer` named one |
 | `task.reopened` | an operator `amend --reopen` ruling took effect (v0.42 B.3): `taskId`, `previous` (`failed` or `petitioned`), `status: "pending"`, `source: "operator"`, `file` (the ruling), `approach`, `oldCriteria`, `newCriteria`. Emitted once per ruling. A reopen of a task in another status emits `amendment.refused` (`mode: "reopen"`) instead |
 | `plan.external_edit_refused` | the `tasks.json` view was edited out of band and a plan write restored it (v0.42 B.3.2): `message` (names `steer` and `amend --reopen`), `taskIds`, `viewReadable`. Nothing is emitted for an ordinary refresh |
 | `task.dependents_repointed` | a single steer `task-insert`, or a resolver `plan_edit` that inserts exactly one task, that `supersedes` exactly one `failed` or `petitioned` task took over that task's dependents (v0.43 A.6): `successor`, `superseded`, `taskIds` (the re-pointed dependents), `source` (`"steer-replacement"` or `"resolver-replacement"`). Emitted once the edit is accepted; never when nothing was re-pointed |
@@ -950,8 +992,9 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `spend.exhausted` | a hat was about to be dispatched past a spent spend cap (`spend_caps`, #321) and was not (any dispatch: an iteration, one of its internal retries, a router call or a contract re-ask; `refusedHat` names the hat, `router` for the router): `hat` (the capped key, a hat, a provider or `total`), `kind: provider` when the key is a provider, `level` (`overall`/`per_approach`), `cap`, `spend`, `action` (`replan` for a per-approach cap on a non-last approach, from whichever step was about to dispatch; `exhausted` otherwise, for the post-terminal `reflect` too: it is held to the same rules, so a refused or interrupted reflection replaces the outcome the job had settled), `refusedHat`, `source`. Only a run with caps emits it, and the engine POSTs it to the configured `notifier_url` like `spend.warning` |
 | `spend.unpriced` | an iteration on a capped hat, or on a model whose provider carries a cap, came back unpriced and was counted at the highest rate the pricing chain knows for the model's family: `hat`, `model`, `rate` (USD per million tokens), `counted`, `number`, and, when the provider carries a cap, `kind: provider` and `provider`; `counted` is the amount added to that provider's overall and per-approach counters |
 | `spend.interrupted` | a live iteration's running cost plus the capped key's own prior spend (the hat's counter for a hat cap, the provider's counter for a provider cap, the run total for `total`) reached a spend cap and the runner ended it through the `iteration_timeout_s` kill path (completion claim discarded, workspace edits kept): `hat` (the capped key, a hat, a provider or `total`), `kind: provider` when the key is a provider, `level` (`overall`/`per_approach`), `cap`, `spend`, `overshoot` (`spend - cap`), `source`, `iterationHat`. Only a run with caps emits it |
-| `budget_changed` | the iteration budget was changed in flight via `PATCH /config/budget`: `field: "iterations"` (also `"maxApproaches"`/`"iterationTimeoutS"`/`"jobDeadlineEpochS"`/`"curePassCeiling"`/`"inputTimeoutMin"`/`"rateLimitMaxWaitS"`/`"spendCaps"` — task 003/#94 (a) and task 010/v0.27 requirement C.3 widen the knob, never the event's own shape), `previous`, the new value under the field's own key (`iterations`/`maxApproaches`/`iterationTimeoutS`/`jobDeadlineEpochS`/`curePassCeiling`/`rateLimitMaxWaitS`), `delta`, `iterationsUsed` (`iterations` field only), `source: "api"` |
+| `budget_changed` | the iteration budget was changed in flight via `PATCH /config/budget`: `field: "iterations"` (also `"maxApproaches"`/`"iterationTimeoutS"`/`"jobDeadlineEpochS"`/`"curePassCeiling"`/`"inputTimeoutMin"`/`"rateLimitMaxWaitS"`/`"spendCaps"` — task 003/#94 (a) and task 010/v0.27 requirement C.3 widen the knob, never the event's own shape), `previous`, the new value under the field's own key (`iterations`/`maxApproaches`/`iterationTimeoutS`/`jobDeadlineEpochS`/`curePassCeiling`/`rateLimitMaxWaitS`), `delta`, `iterationsUsed` (`iterations` field only), `source: "api"`, and `principal` when the `PATCH` named one |
 | `notification.sent` / `notification.failed` | the engine-owned `notify` hat tool (or the engine's own operator-escalation notifier) POSTed to the configured notifier URL: `endpoint`, `textSha256`, `httpStatus`. A successful send (2xx) emits `notification.sent`; an unconfigured URL, a connection error, or a non-2xx status all emit the distinct `notification.failed` instead -- never `notification.sent` for a send that did not actually succeed (requirement B.1, #197). v0.23 requirement A.7 (#224, task 017): a failing POST is retried exactly ONCE, immediately, with no backoff, before either event is recorded -- `httpStatus` on the event is always the LAST attempt's own status, and exactly one of the two events is ever recorded per call (two failures in a row still record one `notification.failed`, not two). Task cure-01-01-3 (v0.26 requirement A.4's own DoD 1): this per-call retry-once is the default of every engine-side call that names no attempt count (a hat's `notify` tool, the engine's own non-park notices); an operator-escalation delivery attempt (below) disables it (`max_attempts=1`) so its own outer retries are the ONLY retrying that happens, and each escalation attempt still emits exactly one of these two events, one real POST per event. The single best-effort park notification (`_notify_input_event`: the plan-phase gate's park, the `petition_hold` and `verified_unchanged` parks, every park's reminder and timeout message) also passes `max_attempts=1` and has NO outer retry: one POST, one event, and a failure is final |
+| `notification.escalation` | v0.44 C: one per escalation message, written after the park or `operator_escalation` it reports and before any send, whether a notifier is configured, unreachable or absent; retries write no other one. The event's own `id` identifies the escalation. Fields: `runId`; `stage` (`raised`, `reminder` or `timed_out`); `reason` (for `raised`, the park key of review's or the peer gate's findings park, as SPEC.md §5.2's identifier table spells them, or `commit_secret`, `phase_gate_operator_input_needed`, `verified_unchanged`, `petition_held`, `petition_hold`, `dead_end`, `dead_end_budget` or `dead_end_contract`; for `reminder` and `timed_out`, the question's trigger); `approach`; `planPhase` (or `null`); `question` (`{kind, trigger, expiresAt}` of the question the message is about, or `null`); `taskIds` (the held tasks of `petition_held` and `petition_hold`, the tasks involved in a dead end, else `[]`); `hubPath` (`/#/run/<run-id>`, no origin); `text` (the message without its `hub:` line, scrubbed, cut at `MAX_NOTIFY_CHARS`). A resolver's escalation gives only its park's event; a timeout's `question` is the one that timed out, and with `operator_input_needed_pause: false` a timeout writes none. Not a send: the run record's notifications section does not count it. Older runs have none: fall back to `operator_escalation` and `inputQuestion` in `status.json` |
 | `notification.escalation_undelivered` | v0.26 requirement A.4 (task 004, #269), tightened by task cure-01-01-3 (the same requirement's DoD 1, "at most 3 escalation delivery attempts"): an operator-escalation notification (`_park_for_input`/`_park_for_commit_secret`) never reached the notifier after up to 3 delivery attempts with bounded backoff between them (60s, then 120s -- 180s total) -- and those 3 attempts are also the TOTAL count of real notifier HTTP POSTs made, never 3 attempts each silently paying for a second internal retry: `reason` (the escalating pause's own `operator_escalation.reason` string -- also its persisted `pauseReason`). Each of the up-to-3 attempts still records its own honest `notification.sent`/`notification.failed` event above, unchanged; this is the ADDITIONAL, distinct event marking that the escalation itself was never delivered at all -- never emitted when any attempt succeeds. The `petition_hold` and `verified_unchanged` parks are not escalations and never emit it: each makes one best-effort notification attempt, with no retry |
 | `task.criteria_repaired` | one of the two lexical plan-ingestion lints had already computed a lossless, lint-clean rewrite of a criteria and the engine applied it instead of refusing the whole proposal and re-asking the hat (#209): `taskId`, `oldCriteria`, `newCriteria`, `lints` (the lint names applied), `source` (`"plan-ingestion"`, which also carries `hat`/`attempt`, or `"cure-insertion"` when the text was a curable finding's `cured_when` becoming a cure task's criteria) |
 | `petition.remedy_task_inserted` | a REFUTED petition adjudication whose remedy is WORK rather than advice (`remedy_type` `substance`) became one cure task (a chain of them for a marked list longer than five items, PRD v0.43 A.6: one event per part, each `finding` carrying `chain_part`/`chain_parts`), on the same path a curable rejection's cure task takes (#209): `approach`, `obligation`, `taskId`, `finding` (the synthesized blocking-finding record). Emitted from both the mid-run adjudication episode AND an ordinary run-ending review pass alike (v0.23 requirement D.2, task 019, #220), and it spends no cure-pass budget |
@@ -1046,6 +1089,7 @@ Lists this run's steering messages, oldest first — one entry per
 | `consumed` | the same fact as a bool (the pre-v0.6 key, unchanged) |
 | `bytes` / `hasBody` | size, and whether there is any non-blank text |
 | `body` | the message text |
+| `principal` | who sent it: the [`X-Ralphd-Principal`](#request-headers) of the `POST /steering` or `POST /interrupt` that stored the message. A name, not a credential. Absent when the request named nobody. It is kept when the message is settled or redelivered, and it is not written into the message file or into a hat's prompt |
 
 A run nobody steered answers `[]`. The entries come from the single shared
 reader `ralphd.engine.state.steering_entries`, which the hub also uses to read
@@ -1070,6 +1114,12 @@ directory `amend` writes to (`<config-root>/amendments/`), since `POST
 /rule` is handled in-container and needs write access there. `202
 {"file": "003-optional-slug.md"}`; `422` when `text` is missing or blank;
 `409` once the job is finished.
+
+The file starts with header lines, then a blank line and the text: `signature:`
+(when one was recorded), `ts:`, and `principal:` when the request named one in
+[`X-Ralphd-Principal`](#request-headers). The same holds for the ruling a
+`note` sent with [`POST /answer`](#post-answer) records, with that request's
+header. No prompt includes the `principal:` line.
 
 The ruling's `signature` (rendered next to it in every subsequent prompt) is
 resolved from THIS RUN'S OWN `status.json` at write time —
@@ -1224,6 +1274,8 @@ park itself and needs no `answer`; a reopen of any other task leaves the park he
 `200` with the outcome record `{"outcome", "judge", "approach", "waived",
 "accepted", "cureRounds", "approachesGranted", "waiverFiles", "rulingFile"}`
 (plus `planPhase` on a phase gate's question, `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8));
+when the request named a [principal](#request-headers), the record and each
+waiver file it wrote also carry `principal`;
 it is also emitted as the `input.answered` event and persisted as
 `status.json`'s `inputAnswer` until the parked step carries it out. Refusals
 change nothing: `409` when the job is finished or the run is not
@@ -1803,7 +1855,8 @@ The new value is live at the next iteration boundary (the loop re-reads it on
 every turn — a job parked at `iterationsUsed == iterationsBudget` keeps going
 after a top-up) and is immediately visible in `GET /status`
 (`iterationsBudget`) and `GET /config` (`budgets.iterations`). Every accepted
-change emits a `budget_changed` audit event.
+change emits a `budget_changed` audit event, which carries `principal` when the
+request named one in [`X-Ralphd-Principal`](#request-headers).
 
 Rejections carry a problem detail and change nothing:
 
@@ -1936,7 +1989,7 @@ directly: there is no `ralphctl llm set` wrapper in v0.6 (docs/cli.md). `204`.
 
 ## Versioning
 
-`GET /version` → `{"ralphd": "0.43.0", "api": 1}` — the package version and the
+`GET /version` → `{"ralphd": "0.44.0", "api": 1}` — the package version and the
 API contract version (`ralphd.API_VERSION`), and nothing else: the engine does
 not report pi's version here (`GET /iterations` reports the model each iteration
 actually used, which is the version-shaped question operators ask). Breaking API

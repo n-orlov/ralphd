@@ -175,9 +175,12 @@ ralphctl start --prd PRD.md --workspace ~/Projects/thing \
   last_cure_pass`) before the last cure round of a phase or final review, so the
   operator answers with `ralphctl answer`. `--mid-plan-review` does nothing on a
   phased plan (`mid_plan_review.suppressed_phased` is logged once).
-- **`--allow-docker`** mounts the host docker socket: root-equivalent host
+- **`--allow-docker`** gives the job the host docker socket: root-equivalent host
   access. Only for a PRD you trust, and only when the work genuinely needs
-  sibling containers.
+  sibling containers. An image without the label `ralphd.docker-proxy=1` cannot
+  label what the job creates: `start` warns, or exits 2 under another label
+  prefix, another `--docker-reap` than `caller`, or a kept container of the same
+  run id.
 - **`--skills` / `--creds` are copied at start and are not recorded in
   `job.yaml`.** When relaunching or reproducing a run, diff against the previous
   run's config dir instead of trusting `job.yaml` to tell you what it had.
@@ -275,6 +278,21 @@ ralphctl resume <run> --iterations +500
   dropping it silently. `ralphctl status` shows it on the `docker:` line. A
   run with no recorded docker setting needs `--allow-docker` once; it is
   recorded from then on.
+- The workspaces, `--network` and the image come from the launch record
+  (`~/.ralphd/configs/<run>/launch.json`), never from `host.json`. A run
+  without an intact record (one from before 0.44.0) exits 2 until you give the
+  whole choice: `--workspace DIR[:NAME]` (repeatable) or `--no-workspace`, plus
+  `--image REF` or `--default-image`. Those workspace options and
+  `--default-image` are refused when the record is intact. Take the values from
+  what you know of the launch; the run directory's `host.json` names them too,
+  but the job can write it, so check them first. `doctor --fix` cannot resume
+  such a run.
+- If the run's image is gone from the daemon, `resume` rebuilds it only from a
+  `base_image` recipe. With a `dockerfile` recipe, or none, it exits 2 naming
+  the image: build it yourself, then `resume <run> --image REF`.
+  `--default-image` is refused for a `dockerfile` recipe too.
+- A second `resume` waits up to ten minutes for the first (`launch.lock`), then
+  exits 5.
 - `--network` and the image default to what the run recorded. **Do not pin
   `--image` without a reason** — the default already reproduces the recorded
   image and keeps its provenance, which pinning discards.

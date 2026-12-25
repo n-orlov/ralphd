@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
+import contextvars
+import errno
 import fcntl
 import hashlib
 import json
@@ -10,13 +13,17 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
+import signal
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
+from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
     ITERATION_ATTEMPTS_DIR,
     OUTPUT_FILENAME,
@@ -709,6 +716,47 @@ def atomic_write(path: Path, data: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(data)
     os.replace(tmp, path)
+
+
+def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = None) -> None:
+    """Replace `run_dir/name` with `data`, following no symlink below `run_dir` (H.4).
+
+    For a host write into a directory the job can write. `run_dir` itself is
+    ralphd's own and is opened as given. Every directory of `name` below it is
+    opened without following a link, `data` goes to a new file of an
+    unpredictable name created exclusively there, and that file is renamed over
+    the target: a link planted as the target is replaced, never followed. `mode`
+    sets the file's permissions exactly; without it the umask decides, as for
+    any new file."""
+    *parents, leaf = str(name).split("/")
+    if any(part in ("", ".", "..") for part in (*parents, leaf)):
+        raise ValueError(f"not a path below the run directory: {name!r}")
+    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parents:
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+            os.close(at)
+            at = below
+        tmp = f".{leaf}.{secrets.token_hex(16)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=at)
+        try:
+            with os.fdopen(fd, "w") as out:
+                if os.geteuid() == 0:
+                    # the engine's uid owns the run directory: a root launcher
+                    # must not leave it a file only root can read
+                    owner = os.fstat(at)
+                    with contextlib.suppress(OSError):
+                        os.fchown(out.fileno(), owner.st_uid, owner.st_gid)
+                if mode is not None:
+                    os.fchmod(out.fileno(), mode)
+                out.write(data)
+            os.rename(tmp, leaf, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=at)
+            raise
+    finally:
+        os.close(at)
 
 
 def atomic_write_json(path: Path, obj: Any, *, any_depth: bool = False) -> None:
@@ -2123,6 +2171,379 @@ def docker_access_unreadable(cdir: Path) -> bool:
     return (path.exists() or path.is_symlink()) and read_docker_access(cdir) is None
 
 
+# The launch record (PRD v0.44 H.2): what `ralphctl start` put on the host for a
+# run, so that a relaunch takes it from the config dir and never from a file the
+# job can write. One validator, used on read and on write.
+LAUNCH_FILE = "launch.json"
+LAUNCH_SCHEMA = 1
+LAUNCH_MAX_BYTES = 64 * 1024
+# `--workspace DIR[:NAME]`'s rule for NAME, shared with the CLI's parser.
+WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# The image id is null until the container is up: the size limit, on read and on
+# write, counts it at no less than its full length (`"sha256:<64 hex>"` as JSON).
+_LAUNCH_IMAGE_ID_JSON_BYTES = len('"sha256:' + "0" * 64 + '"')
+_LAUNCH_TOO_LARGE = "it is larger than 64 KiB"
+
+
+class LaunchRecordError(ValueError):
+    """`write_launch_record` refused a record it could not read back."""
+
+
+def mount_host_source(spec: str) -> str | None:
+    """The host source of a `source:target[:options]` mount spec: a path or a
+    volume's name. None for a spec that names no source."""
+    source, colon, _ = spec.partition(":")
+    return source if colon and source else None
+
+
+def mount_source_is_path(source: str) -> bool:
+    """Whether a mount's host source is a path, relative ones included, and
+    not a volume's name."""
+    return "/" in source or source.startswith(".")
+
+
+def _wiring_mount_sources(cdir: Path) -> list[str]:
+    """The host source of every mount the run's LLM wiring holds, read from
+    `llm-wiring.json` as `resume` reads it (absent or not JSON: no mounts)."""
+    try:
+        doc = json.loads((Path(cdir) / "llm-wiring.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LaunchRecordError(f"the LLM wiring cannot be read: {exc}") from exc
+    mounts = (doc.get("mounts") or []) if isinstance(doc, dict) else None
+    if not isinstance(mounts, list) or not all(isinstance(m, str) for m in mounts):
+        raise LaunchRecordError("the LLM wiring's mounts cannot be read")
+    return [source for m in mounts if (source := mount_host_source(m)) is not None]
+
+
+def _is_absolute(value: Any) -> bool:
+    return isinstance(value, str) and os.path.isabs(value)
+
+
+def _launch_field_problem(doc: Any, run_id: str) -> str | None:
+    if not isinstance(doc, dict):
+        return "it is not a JSON object"
+    if type(doc.get("schema")) is not int or doc["schema"] != LAUNCH_SCHEMA:
+        return f"its schema is not {LAUNCH_SCHEMA}"
+    if doc.get("runId") != run_id:
+        other = doc.get("runId")
+        return (f"it is the record of another run ({other!r})"
+                if isinstance(other, str) else "its runId is missing or not a string")
+    for key in ("workspace", "workspaces", "image", "network", "mountSources"):
+        if key not in doc:
+            return f"it has no {key}"
+    workspace, workspaces = doc["workspace"], doc["workspaces"]
+    if workspace is not None and not _is_absolute(workspace):
+        return "its workspace is neither null nor an absolute path"
+    if not isinstance(workspaces, dict) or not all(
+            isinstance(name, str) and WORKSPACE_NAME_RE.fullmatch(name)
+            and _is_absolute(path) for name, path in workspaces.items()):
+        return "its workspaces is not an object of names to absolute paths"
+    if workspace is not None and workspaces:
+        return "it sets both workspace and workspaces"
+    image = doc["image"]
+    if not isinstance(image, dict):
+        return "its image is not an object"
+    for key in IMAGE_RECORD_KEYS:
+        if key not in image:
+            return f"its image has no {key}"
+        if image[key] is not None and not isinstance(image[key], str):
+            return f"its image's {key} is neither null nor a string"
+    if not image["image"]:
+        return "its image has no reference"
+    network = doc["network"]
+    if network is not None and not (isinstance(network, str) and network):
+        return "its network is neither null nor a name"
+    sources = doc["mountSources"]
+    if not isinstance(sources, dict) or not all(
+            isinstance(source, str)
+            and (_is_absolute(resolved) if mount_source_is_path(source)
+                 else resolved == source)
+            for source, resolved in sources.items()):
+        return "its mountSources is not an object of mount sources to resolved paths"
+    return None
+
+
+def _launch_problem(cdir: Path, run_id: str, doc: Any) -> str | None:
+    """Why the parsed `doc` is not this run's intact record, or None."""
+    problem = _launch_field_problem(doc, run_id)
+    if problem:
+        return problem
+    try:
+        wired = _wiring_mount_sources(cdir)
+    except LaunchRecordError as exc:
+        return str(exc)
+    for source in wired:
+        if source not in doc["mountSources"]:
+            return f"it has no mountSources entry for the LLM wiring's mount of {source}"
+    return None
+
+
+def _json_member(text: str, start: int, key: str) -> tuple[int, int]:
+    """Where the value of member `key` stands in the JSON object that opens
+    at `text[start]`: the last one, which is the one `json.loads` keeps. The
+    text has been parsed, and the object has the key."""
+    skip, decode = json.decoder.WHITESPACE.match, json.JSONDecoder().raw_decode
+    span = (start, start)
+    while text[start] != "}":  # at the "{", then at each ","
+        name, colon = decode(text, skip(text, start + 1).end())
+        value = skip(text, skip(text, colon).end() + 1).end()
+        _, end = decode(text, value)
+        if name == key:
+            span = (value, end)
+        start = skip(text, end).end()
+    return span
+
+
+def _parse_launch_record(cdir: Path, run_id: str,
+                         data: bytes) -> tuple[dict | None, str | None]:
+    """The one check of a record, on the bytes a file holds or is about to
+    hold: `(record, None)`, or `(None, why it is not intact)`."""
+    if len(data) > LAUNCH_MAX_BYTES:  # a read stops there: do not parse it
+        return None, _LAUNCH_TOO_LARGE
+    try:
+        text = data.decode("utf-8")
+        doc = json.loads(text)
+        problem = _launch_problem(cdir, run_id, doc)
+        if problem:
+            return None, problem
+        # the id counts as it is stored: JSON has several spellings of a string
+        image, _ = _json_member(text, json.decoder.WHITESPACE.match(text).end(), "image")
+        start, end = _json_member(text, image, "imageId")
+    except (ValueError, RecursionError) as exc:
+        return None, f"it is not JSON: {exc}"
+    stored = len(text[start:end].encode("utf-8"))
+    if len(data) + max(0, _LAUNCH_IMAGE_ID_JSON_BYTES - stored) > LAUNCH_MAX_BYTES:
+        return None, _LAUNCH_TOO_LARGE
+    return doc, None
+
+
+def read_launch_record(cdir: Path, run_id: str) -> tuple[dict | None, str | None]:
+    """`(record, None)` for the intact launch record of run `run_id` in its
+    config dir `cdir`, else `(None, why it is not intact)`. A field this
+    version does not know is ignored."""
+    try:
+        # O_NONBLOCK: a FIFO in the file's place must not hang the caller
+        fd = os.open(Path(cdir) / LAUNCH_FILE,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "there is no record"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "it is a symbolic link"
+        return None, f"it cannot be read: {exc.strerror}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "it is not a regular file"
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(LAUNCH_MAX_BYTES + 1)
+    except OSError as exc:
+        return None, f"it cannot be read: {exc.strerror}"
+    finally:
+        os.close(fd)
+    return _parse_launch_record(cdir, run_id, data)
+
+
+def check_launch_record(cdir: Path, run_id: str, record: dict) -> str:
+    """The text `write_launch_record` would write. A record that
+    `read_launch_record` would not accept raises `LaunchRecordError`."""
+    text = json.dumps(record, indent=2) + "\n"
+    _, problem = _parse_launch_record(cdir, run_id, text.encode("utf-8"))
+    if problem:
+        raise LaunchRecordError(problem)
+    return text
+
+
+def write_launch_record(cdir: Path, run_id: str, record: dict) -> None:
+    """Write run `run_id`'s launch record, after `llm-wiring.json`. A record
+    that `read_launch_record` would not accept raises `LaunchRecordError` and
+    leaves what is there."""
+    atomic_write(Path(cdir) / LAUNCH_FILE,
+                 check_launch_record(cdir, run_id, record))
+
+
+# One launch of a run at a time (H.2): `start` and `resume` hold an exclusive
+# `flock` on this file of the run's config dir while they launch.
+LAUNCH_LOCK_FILE = "launch.lock"
+LAUNCH_LOCK_LIMIT_S = 600.0  # the longest a launch waits for it
+
+
+class LaunchLockHeld(RuntimeError):
+    """Another launch still held the run's launch lock at the limit."""
+
+
+class LaunchLock:
+    """A run's launch lock as `take_launch_lock` took it. Leaving the `with`
+    block, `release` or the end of the process gives it up. A release removes
+    the file, so that a refused launch leaves nothing behind."""
+
+    def __init__(self, fd: int | None, path: Path | None = None) -> None:
+        self._fd = fd
+        self._path = path
+
+    @property
+    def held(self) -> bool:
+        """False once released, and when there was no config dir to lock."""
+        return self._fd is not None
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            # while still locked, and only our own file: a waiter for this one
+            # finds it gone and asks the path again
+            if _names_file(self._path, fd):
+                with contextlib.suppress(OSError):
+                    os.unlink(self._path)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> "LaunchLock":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def take_launch_lock(cdir: Path, *, wait: bool = True) -> LaunchLock:
+    """Take the launch lock in config dir `cdir`, waiting at most
+    `LAUNCH_LOCK_LIMIT_S` for another holder, or not at all with `wait=False`
+    (`LaunchLockHeld`). Without a
+    config dir there is nothing to lock. A lock file that was removed while
+    this waited, by its holder's release or with its config dir, is not the
+    run's lock any more: the path is asked again.
+    Call it from the main thread: the limit is a `SIGALRM`."""
+    path = Path(cdir) / LAUNCH_LOCK_FILE
+    deadline = time.monotonic() + (LAUNCH_LOCK_LIMIT_S if wait else 0)
+    while True:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except FileNotFoundError:
+            return LaunchLock(None)
+        try:
+            _flock_within(fd, deadline - time.monotonic())
+            current = _names_file(path, fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if current:
+            return LaunchLock(fd, path)
+        os.close(fd)
+
+
+def _names_file(path: Path, fd: int) -> bool:
+    """Whether `path` still names the file `fd` has open."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+
+
+def _flock_within(fd: int, seconds: float) -> None:
+    """Lock `fd` exclusively, or raise `LaunchLockHeld` after `seconds`."""
+    with contextlib.suppress(BlockingIOError):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    if seconds <= 0:
+        raise LaunchLockHeld
+
+    def expired(signum, frame):
+        raise LaunchLockHeld
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    timer = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, *timer)
+        signal.signal(signal.SIGALRM, previous or signal.SIG_DFL)
+
+
+# A run's config dir also records its label prefix with the id of its newest job
+# container (`namespace.json`) and its `docker_reap` setting, for every run.
+NAMESPACE_FILE = "namespace.json"
+DOCKER_REAP_FILE = "docker-reap.json"
+DOCKER_REAP_VALUES = ("caller", "all", "all-but-kept")
+DEFAULT_DOCKER_REAP = "caller"
+
+
+def _record_there(path: Path) -> bool:
+    """True when something is at `path`, or when that cannot be told."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@dataclass(frozen=True)
+class RunNamespace:
+    """What a run's config dir says about its containers' names.
+
+    `status` is "recorded", "older" (a run from a version that recorded
+    neither file), "lost" (`docker_reap` is recorded and `namespace.json` is
+    not there) or "invalid" (`namespace.json` cannot be used, `problem` says
+    why). `prefix` is None when the run's prefix is not known."""
+
+    status: str
+    prefix: str | None = None
+    container_id: str | None = None
+    problem: str | None = None
+
+
+def read_run_namespace(cdir: Path, installation_prefix: str) -> RunNamespace:
+    """The label prefix of the run whose config dir is `cdir`. A recorded one
+    holds whatever the setting is by now; a run from an older version has the
+    default prefix, and only while the installation's prefix is the default."""
+    path = Path(cdir) / NAMESPACE_FILE
+    if not _record_there(path):
+        if _record_there(Path(cdir) / DOCKER_REAP_FILE):
+            return RunNamespace("lost")
+        older = installation_prefix == DEFAULT_LABEL_PREFIX
+        return RunNamespace("older", DEFAULT_LABEL_PREFIX if older else None)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        return RunNamespace("invalid", problem=f"cannot be read: {exc}")
+    if not isinstance(doc, dict) or not valid_label_prefix(doc.get("labelPrefix")):
+        return RunNamespace("invalid", problem="holds no valid labelPrefix")
+    cid = doc.get("containerId")
+    if cid is not None and not (isinstance(cid, str) and cid):
+        return RunNamespace("invalid", problem="holds an invalid containerId")
+    return RunNamespace("recorded", doc["labelPrefix"], cid)
+
+
+def write_run_namespace(cdir: Path, prefix: str, container_id: str | None) -> None:
+    atomic_write_json(Path(cdir) / NAMESPACE_FILE,
+                      {"labelPrefix": prefix, "containerId": container_id})
+
+
+def read_docker_reap(cdir: Path) -> str | None:
+    """The recorded `docker_reap` of a run; None when absent or unusable."""
+    try:
+        doc = json.loads((Path(cdir) / DOCKER_REAP_FILE).read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    value = doc.get("docker_reap") if isinstance(doc, dict) else None
+    return value if value in DOCKER_REAP_VALUES else None
+
+
+def docker_reap_unreadable(cdir: Path) -> bool:
+    """True when a `docker_reap` record is there but cannot be used."""
+    return (_record_there(Path(cdir) / DOCKER_REAP_FILE)
+            and read_docker_reap(cdir) is None)
+
+
+def write_docker_reap(cdir: Path, value: str, set_by: str) -> None:
+    atomic_write_json(Path(cdir) / DOCKER_REAP_FILE,
+                      {"docker_reap": value, "setBy": set_by,
+                       "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
 def docker_access_view(record, *, unreadable: bool = False) -> dict:
     """`{"enabled", "setBy", "at"}` for display: `enabled` is None when
     nothing is recorded (never omitted -- the same discipline as the image
@@ -2379,6 +2800,17 @@ def reinject_standing_rules(notes_text: str, pinned_block: str) -> str:
     return "\n\n".join(pieces) + ("\n" if pieces else "")
 
 
+def names_another_run(status, run_id: str) -> bool:
+    """F.5: whether a live `GET /status` answer is that of another run than
+    the one asked for (a dead run's recorded port can be reused). An answer
+    without a `runId` names none. An engine that runs the same run id cannot
+    be told apart."""
+    if not isinstance(status, dict):
+        return False
+    answered = status.get("runId")
+    return answered is not None and answered != run_id
+
+
 def prd_path(run_root: Path, original: bool = False) -> Path | None:
     """Which file *is* a run's PRD (task 056, #1) -- decided in ONE place.
 
@@ -2478,7 +2910,9 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
                for BOTH `pending` and `outstanding`, since neither is
                consumed on disk; only the ledger tells them apart,
       `body`   the message text (omit with `bodies=False` for list views
-               that only need the header line; `hasBody` is always there).
+               that only need the header line; `hasBody` is always there),
+      `principal` who sent it (PRD v0.44 D), from the ledger record; the
+               key is absent when the sender named nobody.
 
     Deliberately a plain function over a path, not a `RunDir` method, for the
     same reason as `prd_path`: the host side reads a registry run dir without
@@ -2530,6 +2964,8 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
             # yet, never invented.
             "notes": record.get("notes"),
         }
+        if record.get("principal") is not None:
+            entry["principal"] = record["principal"]
         if bodies:
             entry["body"] = text
         out.append(entry)
@@ -2592,6 +3028,17 @@ def _write_steering_ledger_records(run_root: Path, records: dict) -> None:
     path = steering_ledger_path(run_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, records)
+
+
+def record_steering_principal(run_root: Path, name: str,
+                              principal: str) -> None:
+    """Note on `name`'s record who sent it (PRD v0.44 D). Every other writer
+    of the ledger keeps the keys it does not own, so it stays through
+    settlement and redelivery. A record holding only this is a pending steer.
+    """
+    records = steering_ledger_records(run_root)
+    records[name] = {**(records.get(name) or {}), "principal": principal}
+    _write_steering_ledger_records(run_root, records)
 
 
 def record_steering_consumption(run_root: Path, names, iteration: int) -> dict:
@@ -2853,7 +3300,8 @@ def amendments_dir(config_root: Path) -> Path:
 
 def write_amendment(config_root: Path, task_id: str, text: str, *,
                     waive: bool = False, status: str | None = None,
-                    approach: int | None = None, reopen: bool = False) -> str:
+                    approach: int | None = None, reopen: bool = False,
+                    principal: str | None = None) -> str:
     """Record one operator ruling as the next numbered file under
     `<config_root>/amendments/`. HOST-SIDE ONLY -- `config_root` here is
     `cli.main.config_root(run_id)`, the directory bind-mounted `:ro` into
@@ -2887,6 +3335,10 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     collide with a real, zero-padded task id); the special handling lives
     entirely in `amendment_entries`'s `scope` field and in the CLI's own
     argument validation.
+
+    `principal` (who recorded it, PRD v0.44 D) is a header line, absent when
+    nobody was named. `amendment_entries` does not return it, so no prompt is
+    built from it; `repoint_amendment` keeps it with the other lines.
     """
     adir = amendments_dir(config_root)
     adir.mkdir(parents=True, exist_ok=True)
@@ -2904,8 +3356,10 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
         header += f"status: {status}\n"
     if approach is not None:
         header += f"approach: {approach}\n"
-    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n\n"
-    atomic_write(adir / fname, header + text.rstrip() + "\n")
+    header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n"
+    if principal is not None:
+        header += f"principal: {principal}\n"
+    atomic_write(adir / fname, header + "\n" + text.rstrip() + "\n")
     return fname
 
 
@@ -3625,7 +4079,8 @@ def rulings_dir(run_root: Path) -> Path:
 
 
 def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
-                 name: str | None = None) -> str:
+                 name: str | None = None,
+                 principal: str | None = None) -> str:
     """Record one operator ruling as the next numbered file under
     `<run_root>/rulings/`. The ONLY writer -- called from `RunDir.
     add_ruling`, itself called from `POST /rule` (the CLI goes through that
@@ -3642,8 +4097,10 @@ def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
     The fixed header is `signature:` (present only when `signature` is not
     `None` -- absent, never the literal string `"None"`, so `ruling_
     entries` can tell "unscoped" from "scoped to the empty string") then
-    `ts:`, a blank line, and the ruling text verbatim -- the same tiny,
-    YAML-free shape `write_amendment` uses.
+    `ts:`, then `principal:` (who sent it, PRD v0.44 D; absent when the
+    request named nobody), a blank line, and the ruling text verbatim -- the
+    same tiny, YAML-free shape `write_amendment` uses. `ruling_entries` does
+    not read `principal:`, so no prompt is built from it.
     """
     rdir = rulings_dir(run_root)
     rdir.mkdir(parents=True, exist_ok=True)
@@ -3657,8 +4114,10 @@ def write_ruling(run_root: Path, text: str, *, signature: str | None = None,
     header = ""
     if signature is not None:
         header += f"signature: {signature}\n"
-    header += f"ts: {utcnow()}\n\n"
-    atomic_write(rdir / fname, header + text.rstrip() + "\n")
+    header += f"ts: {utcnow()}\n"
+    if principal is not None:
+        header += f"principal: {principal}\n"
+    atomic_write(rdir / fname, header + "\n" + text.rstrip() + "\n")
     return fname
 
 
@@ -3723,12 +4182,15 @@ def waivers_dir(run_root: Path) -> Path:
 
 
 def write_waiver(run_root: Path, *, clause: str, finding: str, judge: str,
-                 note: str = "", ts: str | None = None) -> str:
+                 note: str = "", ts: str | None = None,
+                 principal: str | None = None) -> str:
     """Record one operator waiver as the next numbered file under
     `<run_root>/waivers/` and return the file name (`NNN.json`). `clause`
     and `finding` must be non-blank: a waiver with no clause could not be
     bound to anything, and one with no finding text would waive nothing
-    specific."""
+    specific. `principal` (who sent the answer, PRD v0.44 D) is a key of the
+    file only when given; `waiver_entries` does not read it, so no prompt is
+    built from it."""
     if not str(clause).strip():
         raise ValueError("a waiver needs the clause it is bound to")
     if not str(finding).strip():
@@ -3745,6 +4207,8 @@ def write_waiver(run_root: Path, *, clause: str, finding: str, judge: str,
     fname = f"{seq:03d}.json"
     record = {"clause": str(clause), "finding": str(finding),
               "judge": str(judge), "ts": ts or utcnow(), "note": str(note)}
+    if principal is not None:
+        record["principal"] = principal
     atomic_write(wdir / fname, json.dumps(record, indent=2) + "\n")
     return fname
 
@@ -12558,6 +13022,40 @@ def _external_edit_task_ids(previous: object, view: object) -> list[str]:
         return []
 
 
+# -- the two optional request headers (PRD v0.44 D and E) ----------------
+CORRELATION_HEADER = "X-Ralphd-Correlation-Id"
+PRINCIPAL_HEADER = "X-Ralphd-Principal"
+_CORRELATION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+# A holder, not the id: a task started while a request is handled copies the
+# context, and must not stamp once the request is over.
+_CORRELATION: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "ralphd_correlation", default=None)
+
+
+def valid_correlation_id(value: str) -> bool:
+    """1 to 128 characters from `A-Z a-z 0-9 . _ : -`."""
+    return _CORRELATION_ID_RE.fullmatch(value) is not None
+
+
+def valid_principal(value: str) -> bool:
+    """1 to 128 printable ASCII characters, no leading or trailing space."""
+    return (1 <= len(value) <= 128 and value == value.strip(" ")
+            and all(" " <= c <= "~" for c in value))
+
+
+@contextlib.contextmanager
+def correlated(correlation_id: str | None):
+    """Every event `RunDir.emit` writes from this context inside the block
+    carries `correlation_id` as `correlationId`; None adds nothing."""
+    holder = [correlation_id]
+    token = _CORRELATION.set(holder)
+    try:
+        yield
+    finally:
+        holder[0] = None
+        _CORRELATION.reset(token)
+
+
 @dataclass
 class RunDir:
     """Layout of /run and helpers over it. Engine-owned."""
@@ -13476,6 +13974,9 @@ class RunDir:
             event = {"id": self._event_id, "ts": utcnow(), "type": type_, **data}
             if type_ in PRECISE_TS_EVENT_TYPES and "tsEpoch" not in event:
                 event["tsEpoch"] = epoch_now()
+            holder = _CORRELATION.get()
+            if holder is not None and holder[0] is not None:
+                event["correlationId"] = holder[0]
             # Mechanical secret redaction (task 060): scrub the persisted
             # line -- never the in-memory dict returned to the caller, which
             # isn't written anywhere else.
@@ -13509,7 +14010,8 @@ class RunDir:
             f.write(line + "\n")
 
     # -- steering --------------------------------------------------------
-    def add_steering(self, message: str, name: str | None = None) -> str:
+    def add_steering(self, message: str, name: str | None = None, *,
+                     principal: str | None = None) -> str:
         existing = sorted(self.steering_dir.glob(STEERING_GLOB))
         seq = int(existing[-1].name[:3]) + 1 if existing else 1
         suffix = name or "steering"
@@ -13522,7 +14024,10 @@ class RunDir:
             suffix = m.group(1)
         fname = f"{seq:03d}-{suffix}.md"
         atomic_write(self.steering_dir / fname, message.rstrip() + "\n")
-        self.emit("steering.received", file=fname)
+        attributed = {} if principal is None else {"principal": principal}
+        if attributed:
+            record_steering_principal(self.root, fname, principal)
+        self.emit("steering.received", file=fname, **attributed)
         # v0.25 task 028a (PRD requirement K.1/K.2, #267): ring the loop's
         # own wake bell, if one is registered (`set_wake_event`, called by
         # `LoopSupervisor.__init__` in production; never in a bare
@@ -13569,7 +14074,8 @@ class RunDir:
         return steering_ledger(self.root)
 
     # -- operator rulings (task 013, v0.23 requirement A.2, #224) --------
-    def add_ruling(self, text: str, name: str | None = None) -> str:
+    def add_ruling(self, text: str, name: str | None = None, *,
+                   principal: str | None = None) -> str:
         """Record one operator ruling, resolving its `signature` key from
         THIS run's own `status.json` -- the entry for the approach that
         just rejected (`rejectionSignatures[str(approach)]`, the exact map
@@ -13587,7 +14093,8 @@ class RunDir:
         approach = status.get("approach")
         signatures = status.get("rejectionSignatures") or {}
         signature = signatures.get(str(approach)) if approach is not None else None
-        return write_ruling(self.root, text, signature=signature, name=name)
+        return write_ruling(self.root, text, signature=signature, name=name,
+                            principal=principal)
 
     def ruling_entries(self) -> list[dict]:
         """This run's recorded rulings, through the ONE shared reader
@@ -13596,11 +14103,11 @@ class RunDir:
 
     # -- clause-bound operator waivers (v0.36, #304) ---------------------
     def add_waiver(self, *, clause: str, finding: str, judge: str,
-                   note: str = "") -> str:
+                   note: str = "", principal: str | None = None) -> str:
         """Record one operator waiver through the ONE writer
         (`write_waiver`)."""
         return write_waiver(self.root, clause=clause, finding=finding,
-                            judge=judge, note=note)
+                            judge=judge, note=note, principal=principal)
 
     def waiver_entries(self) -> list[dict]:
         """Every stored waiver, through the ONE shared reader."""

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import pytest
 from tests.conftest import LiveRun
+from tests.docker_default import stub_client_calls, stub_client_env
 
 from ralphd.engine.loop import LoopSupervisor
 from tests.flowlib import wait_engine_exit
@@ -49,7 +50,7 @@ def engine(tmp_path):
     def make(stub_env: dict | None = None) -> LiveRun:
         e = LiveRun(tmp_path, {"run_id": "sib-clean", "iterations": 2,
                                   "max_approaches": 1, "on_complete": "exit"},
-                       stub_env)
+                    {**stub_client_env(tmp_path), **(stub_env or {})})
         procs.append(e)
         return e
 
@@ -63,9 +64,13 @@ def _prompts(e: LiveRun) -> list[str]:
     return [p for p in all_prompts.split("===PROMPT===") if p.strip()]
 
 
-def test_every_prompt_forbids_the_run_label_only_cleanup(engine):
+def test_every_prompt_forbids_the_run_label_only_cleanup(engine, tmp_path):
     e = engine(stub_env=HOST_ENV)
     wait_engine_exit(e, timeout=60)
+    # the terminal reap asked the stub client, never the host's
+    assert ("ps -a --no-trunc --filter label=ralphd.run=sib-clean "
+            "--filter label=ralphd.role=sibling --format "
+            '{{.ID}}\t{{.Label "ralphd.role"}}\t{{.Label "ralphd.reap"}}\t{{.Names}}') in stub_client_calls(tmp_path)
     prompts = _prompts(e)
     assert prompts
     for p in prompts:

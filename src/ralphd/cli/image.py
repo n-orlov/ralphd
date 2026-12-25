@@ -716,6 +716,13 @@ RUN set -eu; \\
     mkdir -p /workspace /run/ralphd /config "$home"; \\
     chown -R 1000 /workspace /run/ralphd "$home"
 
+# docker access (SPEC.md 13.2): the usual socket path leads to the labelling proxy's socket, and the
+# label tells `ralphctl` that this image can run it, as in container/Dockerfile
+RUN mkdir -p /var/run \\
+    && rm -f /var/run/docker.sock \\
+    && ln -s /run/ralphd-docker-proxy/docker.sock /var/run/docker.sock
+LABEL ralphd.docker-proxy=1
+
 USER 1000
 WORKDIR /workspace
 ENV RALPHD_RUN_DIR=/run/ralphd \\

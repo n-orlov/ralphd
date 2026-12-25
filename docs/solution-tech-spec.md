@@ -1,6 +1,6 @@
 # ralphd solution technical specification
 
-**Implementation snapshot:** `0.43.0`.
+**Implementation snapshot:** `0.44.0`.
 
 This document explains how the implemented harness turns a product requirement
 document (PRD) into a durable, supervised coding run. It is intended for engineers
@@ -224,7 +224,7 @@ The default registry is `~/.ralphd`, overridable with `RALPHD_REGISTRY`.
 | `llm-profiles/<name>.yaml` | Never mounted: named LLM profiles, resolved on the host at `start`. |
 | `config.yaml` | Never mounted: registry-wide defaults, per-hat tables, `pricing:` and `billing:`. |
 | Supplied workspace | `/workspace`, or `/workspace/<name>` for named workspaces. |
-| Host Docker socket, when enabled | Optional sibling-container toolchain access; not needed for ordinary agent execution. |
+| Host Docker socket, when enabled | Optional sibling-container toolchain access; not needed for ordinary agent execution. An image that runs the labelling proxy ([`docker_proxy.py`](../src/ralphd/docker_proxy.py)) puts it between the job and the socket. |
 
 Engine startup order is in [`engine/main.py`](../src/ralphd/engine/main.py):
 `main()` provisions the control credential copy and drops the effective uid
@@ -1972,7 +1972,7 @@ adjudication/evidence records. File names below are the constants in
 | Findings, petition adjudications, cure lineage and debt | `review-findings.*`, `verdict-gate-findings.*`, `review-verdict-early.json`, `petition-adjudications.json` (root-owned and MAC-keyed, [`petitions.py`](../src/ralphd/engine/petitions.py)), `cure-lineage.json`, `debt.*`. |
 | `run-record.json`, `run-record.md` | Engine-generated accounting written on every terminal or hold write: header, usage (with the payer table when stamped), approach history, petitions, consumed steers, operator amendments (the record's `operatorRulings` section), notifications sent and debt ([`run_record.py`](../src/ralphd/engine/run_record.py)). |
 | `artifacts/`, reflection output and suggestions | Deliverables, `artifacts/router/decisions.jsonl` and optional post-run analysis. |
-| Host `host.json`, config wiring and `control/<run-id>/` | Container/API location, selected image/network/recipe and launch inputs replayed by `resume`; `.api-token`/`.control-token` live in the host-only `control/<run-id>/` directory, which is never mounted into a container ([`cmd_start`](../src/ralphd/cli/main.py)). |
+| Host `host.json`, config wiring and `control/<run-id>/` | Container/API location and the selected image/network/workspaces for display (`resume` replays the config directory's `launch.json`, not these); `.api-token`/`.control-token` live in the host-only `control/<run-id>/` directory, which is never mounted into a container ([`cmd_start`](../src/ralphd/cli/main.py)). |
 
 Task reads distinguish fresh, stale fallback, and unreadable state. A parse failure
 must not silently become an empty plan or a claim that zero tasks remain. Atomic
@@ -2006,7 +2006,9 @@ Notifications POST a JSON text payload to the configured endpoint, capped at
 `MAX_NOTIFY_CHARS` (3,500) with oversized operator escalations digested
 ([`config.py`](../src/ralphd/engine/config.py)). `notification.sent` denotes a
 successful HTTP status; missing configuration, connection failures, and non-2xx
-statuses produce `notification.failed`. An operator escalation is attempted up to
+statuses produce `notification.failed`. Each escalation message also writes one
+`notification.escalation` event before any send, whether or not a notifier is
+configured. An operator escalation is attempted up to
 three times, and one that never succeeds emits
 `notification.escalation_undelivered`, which status, the runs list and the run
 page surface as an undelivered-escalation marker. Startup emits
@@ -2017,10 +2019,16 @@ acknowledgment, not proof that the operator read the notification.
 ## 12. Restart and resume
 
 `ralphctl resume` starts a new container over existing state and replays the
-recorded image, network, workspace mounts, LLM wiring and extra environment. It
-re-binds the protected task-record and run-secrets mounts, moves any legacy
-in-run-dir `.api-token`/`.control-token` into the host-only control directory,
-and accepts `+N|N` top-ups for iterations, approaches, job timeout and iteration
+image, network and workspace mounts of the config directory's launch record
+(`launch.json`), and the recorded LLM wiring and extra environment. A run
+without an intact record needs the whole choice on the command line; nothing of
+it is taken from `host.json`. It re-binds the protected task-record and
+run-secrets mounts. Only for a run without an intact record, it moves any legacy
+in-run-dir `.api-token`/`.control-token` into the host-only control directory
+(it reads only a regular file of at most 4 KiB, never through a symlink, and
+deletes anything else unread; a file that was read and is not UTF-8 text is
+deleted and not moved). It
+accepts `+N|N` top-ups for iterations, approaches, job timeout and iteration
 timeout ([`cmd_resume`](../src/ralphd/cli/main.py)). Docker access is replayed
 too (#297, 0.32.2): `start` records it on or off in the config dir's
 `docker-access.json` (not the agent-writable run dir), and a bare resume or a
@@ -2122,9 +2130,10 @@ After the tail, the engine emits the terminal `state` event and then publishes t
 final lifecycle state. When the run ends
 in a terminal state or the `exhausted` hold and the job has
 docker access, the engine also removes the containers labelled both
-`ralphd.run=<run>` and `ralphd.role=sibling` (best effort, never changing the
-outcome) and emits `siblings.reaped`; `ralphctl status` of a run that is not
-running warns about any labelled container still running
+`ralphd.run=<run>` and `ralphd.role=sibling` (under the run's label prefix; best
+effort, never changing the outcome) except those labelled `ralphd.reap=no`, and
+emits `siblings.reaped`; `ralphctl status` of a run that is not running warns
+about any labelled container still running that a reap would take
 ([`siblings.py`](../src/ralphd/siblings.py)). An optional `on_complete_cmd` hook runs at the agent UID
 with `RALPHD_RUN_ID`, `RALPHD_STATE` and `RALPHD_VERDICT` in its environment; hook
 failure is recorded without replacing the job outcome
@@ -2216,7 +2225,7 @@ The two gaps this section recorded at `0.20.2` are closed in the current source:
 
 | Gap at 0.20.2 | Current enforcement | Evidence |
 |---|---|---|
-| Agent-readable control credential (`.control-token` in the agent-mounted run directory) | `ralphctl start` writes both tokens to the host-only control directory; `resume` migrates and deletes any legacy copy in the run dir. A container-internal copy lives in root-owned `0700` `/var/lib/ralphd/control`. A run directory that predates control-token provisioning has none and resumes with the mutating gate open. | [`control_creds_dir`, `_migrate_legacy_control_creds`](../src/ralphd/cli/main.py); [`provision_control_credentials`](../src/ralphd/engine/privsep.py); `tests/e2e/test_control_plane_auth_docker.py` |
+| Agent-readable control credential (`.control-token` in the agent-mounted run directory) | `ralphctl start` writes both tokens to the host-only control directory; a `resume` of a run without an intact launch record moves a legacy copy out of the run dir and deletes it there. With an intact record `resume` reads, moves and deletes no token file in the run dir: such a run never had one there, and the job can write those names. A container-internal copy lives in root-owned `0700` `/var/lib/ralphd/control`. A run directory that predates control-token provisioning has none and resumes with the mutating gate open. | [`control_creds_dir`, `_migrate_legacy_control_creds`](../src/ralphd/cli/main.py); [`provision_control_credentials`](../src/ralphd/engine/privsep.py); `tests/e2e/test_control_plane_auth_docker.py` |
 | Replaceable authoritative `tasks.json` | The authoritative copy lives in `/var/lib/ralphd/record/`, a host bind mount the engine chowns root `0700` under root-owned ancestors. The run-dir copy is a view only. With no mount (an older `ralphctl`, or an unprivileged engine), the record falls back to the run dir. | [`task_record_dir`, `protected_tasks_dir`](../src/ralphd/engine/privsep.py); `tests/e2e/test_engine_uid_docker.py` (replacing the protected copy is refused, while replacing the view still succeeds) |
 
 The petition MAC key store (`/var/lib/ralphd/run-secrets`) and the git-sink hook

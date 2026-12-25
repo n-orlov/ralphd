@@ -10,7 +10,6 @@ from ralphd.engine.state import (
     format_cost,
 )
 from tests.flowlib import wait_engine_exit
-from tests.event_wait import scaled
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate
@@ -19,7 +18,7 @@ pytestmark = pytest.mark.gate
 def test_a_zero_quoting_run_records_unknown_cost_end_to_end(engine_factory):
     e = engine_factory(job={"on_complete": "exit", "iterations": 6},
                        stub_env={"STUB_ZERO_COST_COUNT": "99"})
-    assert wait_engine_exit(e, timeout=scaled(60)) == 0
+    assert wait_engine_exit(e, timeout=60) == 0
 
     metas = [json.loads(p.read_text())
              for p in sorted(e.run_dir.glob("iterations/*/meta.json"))]

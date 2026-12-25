@@ -45,6 +45,7 @@ import time
 import pytest
 
 from tests.docker_run_report import assert_run_verified
+from tests.e2e.nested_prefix import NESTED_ENV, nested_name
 from tests.e2e.test_docker_sibling_e2e import (  # noqa: F401  (fixtures used by name)
     REAL_DOCKER,
     Ctl,
@@ -83,9 +84,9 @@ def _run_to_terminal_with_container_exited(ctl_: Ctl, prefix: str) -> tuple[str,
 
     rdir = ctl_.registry / "runs" / run_id
     status = json.loads((rdir / "status.json").read_text())
-    assert_run_verified(status, rdir, container=f"ralphd-{run_id}", docker=REAL_DOCKER)
+    assert_run_verified(status, rdir, container=nested_name(run_id), docker=REAL_DOCKER)
 
-    container = f"ralphd-{run_id}"
+    container = nested_name(run_id)
     deadline = time.time() + scaled(30)
     while time.time() < deadline and _container_running(container) is not False:
         time.sleep(0.5)
@@ -188,7 +189,7 @@ def test_repair_tasks_and_rm_work_against_a_root_owned_record(ctl):
 def test_hub_reader_and_delete_endpoint_work_against_a_root_owned_record(ctl, ui):
     run_id, rdir = _run_to_terminal_with_container_exited(ctl, "e106-hub")
 
-    server = ui(ctl.registry)
+    server = ui(ctl.registry, env=NESTED_ENV)
 
     # The hub's own reader: `GET /api/runs` builds each row from
     # `read_tasks_doc(persist=False)` (`ui_server._row_tasks`) -- a pure

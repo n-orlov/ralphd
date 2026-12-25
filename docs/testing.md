@@ -368,7 +368,13 @@ exits 1 when there is one:
 A drained area's tests reach docker and "today" through fixtures, not the host. The hub's delete tests
 serve the hub's own server from a thread (`tests/hub_inprocess.py`, fixture `make_hub`) over the same
 `FakeDocker`, which answers `docker inspect <name>` and `docker ps -aq` from the records and ids a test
-states, so the hub's removal sequence is asserted on the fake's recorded argv. A hub test whose
+states, so the hub's removal sequence is asserted on the fake's recorded argv. The fake holds
+containers (id, name, state, labels, image, binds): `docker run` creates one and writes `--cidfile`,
+`docker rm -f` forgets it, `docker ps` answers label filters and `--format`, and `docker inspect`
+answers by id or name. A test seeds containers with `add_container` or through the name sets `live`,
+`exited` and `records` (`listed`, when set, is what every `ps` prints), and makes a listing, an
+inspection or a removal fail with `ps_error`, `inspect_error` or `rm_error`. `InProcessCtl` drops the
+containers a command launched once it returns, unless the test sets `keep_containers`. A hub test whose
 subject is a payload or a proxied route serves the hub's server from a thread with
 `tests/conftest.py`'s `hub_in_process`; `test_cli_ui.py`, whose subject is the `ralphctl ui` command
 itself, runs it in process (fixture `hub_ui`, `tests/hub_inprocess.py`): the command line goes through
@@ -1041,6 +1047,17 @@ below pytest's base temp and, for the whole test:
   the container is read), and the task-record directory is a path that does not exist
   (`$RALPHD_TASK_RECORD_DIR`, see the next section).
 
+**The docker client.** Below `tests/e2e/`, a test that names no docker client gets a fake one,
+`tests/fake-docker/docker`, never the host's (`tests/docker_default.py`): a daemon that holds no
+container and no image and starts nothing. `LiveRun.ralphctl` and `call_ralphctl_in_process` pass
+it as `RALPHD_DOCKER`, and for a direct call of the CLI (`cmd_status`) the fixture points
+`cli.main.DOCKER` at it. What a test sets itself is kept: a `RALPHD_DOCKER`, a patched
+`cli.main.DOCKER` for a direct call, a `docker` of its own on PATH, or a missing client. On a host
+with no docker client the fixture ends PATH with the fake one's directory, so that every host reads
+the same. An engine a test spawns with docker access (`RALPHD_HOST_*`) reaps through
+`RALPHD_DOCKER`: give it `stub_client_env(tmp_path)` and read `stub_client_calls(tmp_path)`.
+`tests/component/cli/test_cli_docker_default.py` holds these rules.
+
 The fixture returns a `HermeticEnv` (`root`, `home`, `registry`, `config`, `record`). It holds its
 own `MonkeyPatch`, so a test body's `monkeypatch.undo()` cannot hand the ambient values back, and
 a test that sets one of these names itself afterwards still wins. `tests.conftest.AMBIENT_ENVIRON`
@@ -1117,6 +1134,41 @@ an unusable ambient store is never consulted. Forcing an override there would
 instead *create* a store where a developer host has none, changing the
 memory-only-key degrade under test.
 
+## The isolated docker daemon
+
+A new or moved e2e test that starts, stops or reaps job containers runs on a docker daemon of its
+own, never on the host's. Older docker-sibling modules still use the host's daemon, under a label
+prefix of their own (below). `tests/e2e/isolated_docker.py` starts `dockerd` in one privileged
+container, from docker's daemon image pinned by digest, and offers three fixtures:
+
+| fixture | scope | what it gives |
+|---|---|---|
+| `isolated_daemon` | module | the daemon: `inner` (its docker client), `address` (the container's), `tmp`, `new_dir(prefix)` |
+| `isolated_env` | test | points `RALPHD_DOCKER_SOCK`, `DOCKER_HOST` and `RALPHD_REGISTRY` at it, for `ralphctl` and the test |
+| `isolated_job_image` | module | the job image built from the checkout inside it (on `RALPHD_TEST_JOB_BASE` when set), with the stub `pi` |
+
+On the host's daemon it only reads the daemon's id, pulls or exports the images it needs, creates
+that one container, reads its address, and removes it and its anonymous volume by exact name. One
+client records those calls, and `tests/component/engine/test_isolated_docker_fixture.py` holds the
+list. It compares the two daemons' ids and fails before anything uses the new one if one is empty or
+they are equal. So a test never shows isolation by listing or inspecting the host's containers:
+`assert_isolated(daemon, container_id)` checks that the two ids differ, that the inner daemon finds
+the container by its id and that the record holds no other call (`unlisted_host_calls`, which the
+`isolated_daemon` fixture checks again once the daemon is removed).
+
+One temporary directory inside the checkout (`.idd-*`, short because a socket's path is limited)
+holds the inner socket, the registries and the workspaces. It is mounted into the daemon's container
+at the path the test sees, so every path handed to the inner daemon must be under it (`new_dir`).
+Publish a run's API on the daemon container's address (`--api-bind`). Inside a ralphd job the fixture
+needs `RALPHD_HOST_WORKSPACE`, as the other docker-sibling modules do. It needs a host daemon that
+allows a privileged container; `tests/e2e/test_isolated_docker.py` is the module that shows it works.
+
+An older docker-sibling e2e module that runs `ralphctl` on the host's daemon does it under the label
+prefix of `tests/e2e/nested_prefix.py`, which is neither `ralphd` nor that of a job around the test:
+its job containers are `<prefix>-<run-id>`, and a container it labels by hand for that `ralphctl`
+carries `<prefix>.run` and `<prefix>.role`. `tests/component/docs/test_e2e_label_prefix.py` lists
+those modules and reads each one for it; a new module of that kind joins the list.
+
 ## Waiting for an event in a test
 
 A test that waits for something its subject produces (a marker file, a status
@@ -1136,6 +1188,25 @@ test (`tests/component/engine/test_event_wait.py`) drives it on a fake clock and
 fails if it waits out a fixed deadline. The stub-supervisor wait
 (`_wait_for_supervisor` in `tests/component/cli/test_cli_start_nodetach.py`, imported by the
 resume and LLM-header modules) goes through it.
+
+A test waits for a real engine to exit with `wait_engine_exit` in `tests/flowlib.py`, which
+scales its `timeout` itself: the startup window such a test shortens grows with the scale too.
+Pass it the plain number of seconds, not a `scaled()` one.
+
+A test that lets a runner's iteration cap (`timeout_s`) end an agent holds that cap with
+`HeldCap` from the same module: the cap counts from an event the test names (the agent's
+claim in the log, a stub that is up), not from the spawn, so an agent class that starts the
+agent slower than the cap still reaches the behaviour under test.
+
+The hub gives up on a run's engine after 5 s of real time. `hub_in_process`, `hub_ui` and
+`make_hub` hold that at `wait_bound()` (`wait_for_the_engine` in `tests/hub_inprocess.py`), so an
+engine in the test's process that a loaded agent slows down still gets to answer.
+
+A `ralphctl` call that starts a real engine through the stub docker
+(`STUB_DOCKER_LIVE_ENGINE`) gets its API port from `held_port` in
+`tests/held_port.py`: one outside the range the kernel picks ports from, held by
+a file lock against the other test processes. No parallel test can take it
+between the call that picks it and the engine that binds it.
 
 ## mockagent: a scripted agent for tests
 

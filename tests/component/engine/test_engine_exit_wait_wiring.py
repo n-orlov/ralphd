@@ -14,7 +14,7 @@ sites that are not engine-exit waits at all (a CLI subprocess wrapper, a
 teardown escalation that must keep swallowing its own timeout, a standalone
 supervisor script, the helper's own implementation and unit tests) plus ONE
 single deliberate exception: F.4/non-negotiable 2 forbids adding a barrier
-ahead of, or wiring the helper into, the one `proc.wait(timeout=60)` in
+ahead of, or wiring the helper into, the one `proc.wait(timeout=scaled(60))` in
 `tests/flows/test_flow_cure_pass.py::
 test_the_second_curable_rejection_finds_the_cure_pass_spent_and_replans` (the
 node task 002/A.2 measured). This module fails the moment the grep's output
@@ -138,9 +138,9 @@ EXEMPT: dict[str, list[tuple[re.Pattern, str]]] = {
          "fixtures repeatedly, none of which is a real engine-exit wait"),
     ],
     CURE_PASS_REL: [
-        (re.compile(r"^\s*#.*proc\.wait\(timeout=60\)"),
+        (re.compile(r"^\s*#.*proc\.wait\(timeout=scaled\(60\)\)"),
          "the comment documenting the exception directly below it"),
-        (re.compile(r"^\s*assert run\.proc\.wait\(timeout=60\) == 0, \($"),
+        (re.compile(r"^\s*assert run\.proc\.wait\(timeout=scaled\(60\)\) == 0, \($"),
          "F.4/non-negotiable 2's single named exception -- verified in "
          "shape by test_the_cure_pass_exemption_requires_the_diagnostic_now "
          "below, "
@@ -188,8 +188,9 @@ def test_the_cure_pass_exemption_requires_the_diagnostic_now():
     FORBIDDING the helper -- it now also REQUIRES the reusable four-section
     diagnostic be wired into the named node's own `except` clause. F.4/
     non-negotiable 2 still binds exactly as it did (task 017's own
-    requirement): the named cure-pass node's single `proc.wait(timeout=60)`
-    stays unrouted (never `wait_engine_exit(...)` itself), unraised, and has
+    requirement): the named cure-pass node's single `proc.wait(timeout=scaled(60))`
+    stays unrouted (never `wait_engine_exit(...)` itself), is 60 s at the agent
+    class's wait scale, and has
     no barrier freshly inserted ahead of it -- the statement immediately
     before the `try:` wrapping it, in the function body, is still the bare
     `run = engine_factory(...)` assignment task 002 measured against,
@@ -243,9 +244,9 @@ def test_the_cure_pass_exemption_requires_the_diagnostic_now():
     assert "wait_engine_exit" not in src, (
         f"{CURE_PASS_NODE}: F.4 forbids routing this exact node's wait "
         f"through the helper -- found it wired anyway:\n{src}")
-    assert re.search(r"\.proc\.wait\(timeout=60\)", src), (
-        f"{CURE_PASS_NODE}: the bound must stay exactly timeout=60 (no "
-        f"bound raised) -- got:\n{src}")
+    assert re.search(r"\.proc\.wait\(timeout=scaled\(60\)\)", src), (
+        f"{CURE_PASS_NODE}: the bound must stay exactly timeout=scaled(60) "
+        f"(no bound raised) -- got:\n{src}")
 
     assert wait_idx > 0, f"{CURE_PASS_NODE}: the wait is the function's first statement?"
     prev = body[wait_idx - 1]
@@ -296,7 +297,7 @@ def test_a_synthetic_timeout_through_the_named_node_proves_the_diagnostic():
     """Task cure-01-07 (F.3/F.5, DoD 6): calls the EXACT named node --
     imported straight from `test_flow_cure_pass.py`, never re-implemented --
     with a synthetic `engine_factory` stub whose fake run's `proc.wait(
-    timeout=60)` raises `TimeoutExpired`. No real `ralphd-engine`, no real
+    timeout=scaled(60))` raises `TimeoutExpired`. No real `ralphd-engine`, no real
     subprocess: this proves the node's own inline `try`/`except` actually
     builds and raises the reusable four-section diagnostic on a timeout,
     the way `test_a_hung_child_is_named_and_dumped_on_timeout` proves it for

@@ -1997,9 +1997,11 @@ side instead — one job container, several checked-out repos. The container
 gets `RALPHD_WORKSPACES=<comma-separated names>`, which every phase prompt's
 "Job context" section reads to list each mounted name/path explicitly, so
 the agent never has to guess what's under `/workspace` from a directory
-listing. `host.json` records the mapping as `workspaces` (name→host path)
-instead of the single-mode `workspace` key, and `ralphctl resume` remounts
-every named workspace the same way on the fresh container.
+listing. `host.json` shows the mapping as `workspaces` (name→host path)
+instead of the single-mode `workspace` key. The run's launch record
+(`launch.json` in the config directory, which the job cannot write) holds it in
+the same form, and from there `ralphctl resume` remounts every named workspace
+the same way on the fresh container.
 
 ### Run callbacks: the client's own directory
 
@@ -2943,11 +2945,13 @@ created ─ starting ─ running ─┬─ succeeded ─┐
 ```
 
 - `on_complete: exit` (default) — container exits with 0 (succeeded) / 1
-  (failed/aborted). Suits scripted/batch use; state remains in the run dir
-  either way.
+  (failed, aborted or exhausted). The verdict is read from `status.json`, never
+  from the exit code (`SPEC.md`, "The engine's exit codes"). Suits
+  scripted/batch use; state remains in the run dir either way.
 - `on_complete: idle` — engine stays up, API remains queryable, agent is
   never spawned again. An explicit debugging opt-in: the operator collects
-  outputs / post-mortems, then `ralphctl stop`.
+  outputs / post-mortems, then `ralphctl stop`. An abort by signal and an
+  exhausted run end without idling.
 
 ### Completion hook (PRD req 26)
 
@@ -3794,6 +3798,9 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
 Every operator-escalation pause holds the loop first (`self.pause()`) and only
 then notifies, through `LoopSupervisor._notify_escalation_delivery` (up to 3
 attempts with bounded backoff, then `notification.escalation_undelivered`).
+Every escalation message, a single best-effort one included, also writes one
+`notification.escalation` event before any send, with or without a notifier
+(`LoopSupervisor._escalation_message`; SPEC.md §4.6 lists the messages).
 The POSTed text is never the full diagnostic: two builders produce the same
 bounded header -- run id, `pauseReason`, `approach n of m`, blocking and
 residual counts, tasks reopened/inserted, spend this approach, the hub URL
@@ -3862,8 +3869,11 @@ Everything the job needs is mapped in by the CLI. Three mount points:
 └── pi/                 # pi settings fragments (models.json, provider config)
 ```
 
-Both `*-wiring.json` files are mode `0600` and never served by any HTTP route;
-the rest of `/config` is the operator's own input.
+Both `*-wiring.json` files are mode `0600` and never served by any HTTP route.
+`ralphctl` also keeps its own records of the run there, which the job can read
+and not write: `launch.json`, `namespace.json`, `docker-reap.json`,
+`docker-access.json` and `auto-resume.json` (`SPEC.md`, "The container model").
+The rest of `/config` is the operator's own input.
 
 - **Skills**: directories of instruction files (`SKILL.md` convention), forwarded
   **explicitly and scoped per job** — `ralphctl start --skills <dir>` (repeatable),
@@ -4136,9 +4146,14 @@ image builds):
   socket. There is no partial-trust variant (socket proxies that allow `run`
   at all still allow arbitrary mounts). ralphctl prints a loud warning at
   launch; use only with PRDs you trust as much as your own shell.
-- **Mechanics.** ralphctl mounts the socket (default `/var/run/docker.sock`,
-  overridable via `RALPHD_DOCKER_SOCK`) and adds the socket's group via
-  `--group-add <gid>` (computed at launch — the gid differs per host). The
+- **Mechanics.** ralphctl gives the job the socket (default
+  `/var/run/docker.sock`, overridable via `RALPHD_DOCKER_SOCK`) and adds the
+  socket's group via `--group-add <gid>` (computed at launch — the gid differs
+  per host). For an image labelled `ralphd.docker-proxy=1`, `start` mounts it
+  where only the engine looks, beside the run's own socket directory, and the
+  engine puts the labelling proxy between the two; an image without the label
+  gets the socket at `/var/run/docker.sock`, or is refused where its creates
+  would have to be labelled (SPEC §13.2 has the launch contract). The
   containers the job starts are **siblings** on the host daemon, not children.
 - **Recorded per run, replayed on every container (#297).** Docker access
   is a property of the run, not of one launch: `start` writes it, on or off,
@@ -4165,31 +4180,47 @@ image builds):
   — and the engine appends a "Docker siblings" section to every phase prompt
   telling the agent to use them. (`docker build` contexts are exempt: the
   CLI streams the context itself.)
-- **Label + reap lifecycle.** The job container always carries
-  `--label ralphd.run=<run-id>` *and* `--label ralphd.role=job` (with or
-  without `--allow-docker`), and is told its own identifier via
-  `RALPHD_SELF_CONTAINER_ID` (the `ralphd-<run-id>` name `ralphctl` chose for
-  it — docker accepts a name anywhere it accepts an id, and unlike the 64-hex
+- **Label + reap lifecycle.** Container names and labels start with the run's
+  [label prefix](cli.md#installations-and-the-label-prefix), `ralphd` by
+  default; this section writes the default. The job container always carries a
+  run label and a role label (with or without `--allow-docker`): `--label
+  ralphd.run=<run-id>` *and* `--label ralphd.role=job` under the default
+  prefix, `<prefix>.run=<run-id>` and `<prefix>.role=job` under another, where
+  its `ralphd.run` and `ralphd.role` labels are set empty. It is told its own
+  identifier via `RALPHD_SELF_CONTAINER_ID` (the name `ralphctl` chose for it,
+  `ralphd-<run-id>` under the default prefix and `<prefix>-<run-id>` under
+  another — docker accepts a name anywhere it accepts an id, and unlike the 64-hex
   id it is known *before* `docker run` returns). Prompts instruct the agent to
   label every sibling `ralphd.run=<run-id>` plus `ralphd.role=sibling` and
   prefer `--rm`; the `role` label is what lets sibling cleanup run from inside
   the job without deleting the job container itself. The idiom the prompt (and
-  every doc here) teaches is therefore two-filter, never run-label-only:
-  `docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID --filter
-  label=ralphd.role=sibling`. **Never clean up by the run label alone:** the
+  every doc here) teaches is therefore two-filter, never run-label-only, and
+  leaves `reap=no`, read from the same listing: `docker ps -a --filter
+  label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+  '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+  docker rm -f` (the prompt writes the labels with the run's prefix).
+  **Never clean up by the run label alone:** the
   one-filter form matches the job
   container too, so `docker rm -f` over it kills the run mid-iteration, loses
   that iteration's work and transcript, and leaves the run dir non-terminal
   (observed on run `deck-phase1`, issue #7). In-container cleanup is optional
   anyway: reaping is `ralphctl`'s job.
-  `ralphctl stop` and `ralphctl rm` best-effort `docker rm -f` everything
-  matching the label (idempotent, never fails the command) — host-side, run
-  label only, deliberately: there the job container *should* go too; `ralphctl doctor`
-  reports stray labeled containers whose run id no longer has a registry dir
-  (report-only). Anything unlabeled and detached outlives the job — the daemon
-  has no parentage notion between a job and its siblings. Reaping is
-  container-only: labeled *images* and *volumes* survive `stop`/`rm` and are
-  the operator's (or the job's own) cleanup.
+  `ralphctl stop`, `ralphctl rm` and the hub's delete `docker rm -f` everything
+  matching the run label — host-side, run label only, deliberately: there the
+  job container *should* go too. They leave containers labelled `ralphd.reap=no`,
+  and refuse before doing anything when one with the role `job` is not this run's
+  ([the reap by label](cli.md#reap-check)). `stop` goes on when a removal fails;
+  `rm` and the delete keep the run then. The engine's own reap at the end of a
+  run leaves `reap=no` too: every reap reads the label in the one listing that
+  finds its candidates, so a failed listing removes nothing. `rm` names the
+  containers it leaves and `status` counts them apart (`liveKept`). `ralphctl
+  doctor` reports stray containers, labeled under the installation's own
+  prefix, whose run id no longer has a registry
+  dir (report-only), and lists the kept ones of such runs as information.
+  Anything unlabeled and detached outlives the job — the daemon has no parentage
+  notion between a job and its siblings. Reaping is container-only: labeled
+  *images* and *volumes* survive `stop`/`rm` and are the operator's (or the
+  job's own) cleanup.
 
 ### Toolchain in a sibling
 
@@ -4205,12 +4236,15 @@ Shape (both files live in the *target* repo, not in ralphd, so the setup is
 reproducible without the agent):
 
 - `ci/Dockerfile` — a base image plus just that toolchain, built by the job
-  itself (`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`;
+  itself (`docker build -t <repo>-ci --label ralphd.run=$RALPHD_RUN_ID ci/`,
+  the label only under the default prefix, because every container made from
+  the image inherits it;
   build contexts are exempt from the path-translation gotcha above because the
   CLI streams the context).
 - `ci/run.sh` — a thin wrapper that runs an arbitrary command in a `--rm`
   sibling with the mounts/user/caches below, labeled
-  `ralphd.run=$RALPHD_RUN_ID` **and** `ralphd.role=sibling`.
+  `ralphd.run=$RALPHD_RUN_ID` **and** `ralphd.role=sibling` (with the run's
+  prefix, `${RALPHD_RUN_LABEL_PREFIX:-ralphd}`).
   `examples/skills/toolchain-sibling/`
   ships a generic one as a mountable skill (`--skills`).
 
@@ -4238,9 +4272,11 @@ Load-bearing details, each of them a failure mode when omitted:
    should be given the job's LLM gateway access.
 5. **Sibling-only cleanup.** Every sibling carries `ralphd.role=sibling` in
    addition to the run label so that mid-run cleanup can exclude the job
-   container: `docker rm -f $(docker ps -aq --filter
-   label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling)`.
-   Filtering on `ralphd.run` alone matches the job container itself and kills
+   container, and leaves `reap=no`: `docker ps -a --filter
+   label=ralphd.run=$RALPHD_RUN_ID --filter label=ralphd.role=sibling --format
+   '{{.ID}} {{.Label "ralphd.reap"}}' | awk '$2 != "no" {print $1}' | xargs -r
+   docker rm -f` (under the default prefix).
+   Filtering on the run label alone matches the job container itself and kills
    the run mid-iteration (§6 above, issue #7); `$RALPHD_SELF_CONTAINER_ID` is
    the id never to touch, and end-of-run reaping is `ralphctl`'s job.
 
@@ -4289,6 +4325,9 @@ state documents, the artifacts, the fault explanation and the cost breakdown —
 are on-disk by design (the files they read are the engine's own atomic writes,
 so there is nothing better a live container could say; the run list only ever
 *probes* liveness, with a loopback TCP connect, never an HTTP round trip).
+Before a live answer is used, the `runId` of the container's `GET /status` is
+compared with the run asked for, so that another run's engine on a dead run's
+recorded port counts as no answer (`SPEC.md`).
 The static bundle served at non-`/api` paths
 (`src/ralphd/cli/web/`: `index.html`, `app.js`, `style.css`, shipped in the
 wheel, no build step) landed in v0.3 task 034.
@@ -4480,8 +4519,9 @@ most specific level that answers at all: the command line, then the
 keys, so `--dockerfile ci/Dockerfile` replaces a registry-wide `image:` pin
 instead of colliding with it; two of the three within one level is a usage error,
 since there is nothing to rank them by. The ingredients an operator supplied are
-recorded in the run's `job.yaml`, so `resume` replays the recipe the run started
-with rather than dropping back to `ralphd:dev`. `cli/image.py` owns the
+recorded in the run's `job.yaml`. When a run's image is gone, `resume` rebuilds
+a `base_image` recipe and refuses a `dockerfile` one, which may lie where a job
+can write (`SPEC.md` §10.2). `cli/image.py` owns the
 declarative half (which files are inputs, what they hash to, the text of the
 generated recipe) and is **docker-free by construction**; running builds, cache
 lookups and precedence live in `cli/main.py`.
@@ -5116,7 +5156,7 @@ stuck with a path forward:
   schema is unchanged.
 
 The C-series fixes four independent defects. `cmd_resume` iterates named workspaces without
-shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` and the matching
+shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` (`<prefix>-<run>` under another label prefix) and the matching
 `RALPHD_SELF_CONTAINER_ID`. The retry-now test asserts the wake branch `_wait_out_backoff` returned on (woken, with the long backoff
 not slept, the neighbouring rate-limit wait included) instead of a five-second wall-clock bound (§10.4). The mutation runner scores a real
 `ENOSPC` from the typed exception chain and groups its pytest was handed, on both scoring paths

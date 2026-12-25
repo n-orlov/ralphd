@@ -40,8 +40,16 @@ ci/run.sh bash -c 'tmux -L t new-session -d -s s "./app"; sleep 1; tmux -L t cap
 
 ## 2. Build the image, once per iteration is fine (layers cache)
 
+Every label below starts with the run's label prefix,
+`${RALPHD_RUN_LABEL_PREFIX:-ralphd}`. An image's labels pass to every container
+made from it, so the build is labelled only under the default prefix:
+
 ```bash
-docker build -t "$CI_IMAGE" --label "ralphd.run=$RALPHD_RUN_ID" ci/
+if [ "${RALPHD_RUN_LABEL_PREFIX:-ralphd}" = ralphd ]; then
+  docker build -t "$CI_IMAGE" --label "${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID" ci/
+else
+  docker build -t "$CI_IMAGE" ci/
+fi
 ```
 
 ## 3. The six rules that make this work
@@ -60,25 +68,31 @@ docker build -t "$CI_IMAGE" --label "ralphd.run=$RALPHD_RUN_ID" ci/
    use on `$RALPHD_RUN_ID` — that would break the very next run of the same
    script. If you genuinely want a per-run volume, name it per run *and*
    `docker volume rm` it before the job finishes.
-4. **Label every sibling with BOTH labels** — `ralphd.run=$RALPHD_RUN_ID`
-   *and* `ralphd.role=sibling` — and prefer `--rm`, so `ralphctl stop`/`rm`
-   reap them (containers) and the operator can find the rest (images). Label
-   built images with the run label too.
+4. **Label every sibling with BOTH labels** —
+   `${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID` *and*
+   `${RALPHD_RUN_LABEL_PREFIX:-ralphd}.role=sibling` — and prefer `--rm`, so
+   `ralphctl stop`/`rm` reap them (containers) and the operator can find the
+   rest (images). The prompt's "Docker siblings" section says which containers
+   this run's reaps take.
 5. **Never clean up by the run label alone.** The job container the agent runs
-   inside carries `ralphd.run=$RALPHD_RUN_ID` as well (plus
-   `ralphd.role=job`), so
-   `docker rm -f $(docker ps -aq --filter label=ralphd.run=$RALPHD_RUN_ID)`
+   inside carries `${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID` as
+   well (plus `${RALPHD_RUN_LABEL_PREFIX:-ralphd}.role=job`), so
+   `docker rm -f $(docker ps -aq --filter label=${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID)`
    deletes the run itself: the agent dies mid-iteration, the iteration's work
    and transcript are lost, and the run dir is left non-terminal. Always add
-   the role filter so the query can only match siblings:
+   the role filter so the query can only match siblings, and leave the
+   containers labelled `${RALPHD_RUN_LABEL_PREFIX:-ralphd}.reap=no`, as every
+   reap of `ralphctl` and of the engine does:
 
    ```bash
    # list siblings
-   docker ps -aq --filter "label=ralphd.run=$RALPHD_RUN_ID" \
-                 --filter label=ralphd.role=sibling
-   # remove siblings only
-   docker rm -f $(docker ps -aq --filter "label=ralphd.run=$RALPHD_RUN_ID" \
-                                --filter label=ralphd.role=sibling)
+   docker ps -aq --filter "label=${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID" \
+                 --filter "label=${RALPHD_RUN_LABEL_PREFIX:-ralphd}.role=sibling"
+   # remove siblings only, leaving those labelled reap=no
+   docker ps -a --filter "label=${RALPHD_RUN_LABEL_PREFIX:-ralphd}.run=$RALPHD_RUN_ID" \
+                --filter "label=${RALPHD_RUN_LABEL_PREFIX:-ralphd}.role=sibling" \
+                --format "{{.ID}} {{.Label \"${RALPHD_RUN_LABEL_PREFIX:-ralphd}.reap\"}}" |
+     awk '$2 != "no" {print $1}' | xargs -r docker rm -f
    ```
 
    `$RALPHD_SELF_CONTAINER_ID` names this job's own container: never

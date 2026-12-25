@@ -54,9 +54,12 @@ See docs/cli.md's "ralphctl ui" section for the exact endpoint shapes.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
+import http.client
 import json
 import mimetypes
+import os
 import socket
 import time
 import urllib.error
@@ -70,6 +73,9 @@ from .. import __version__, collapse_index, render_index
 from ..engine.config import MUTATING_METHODS, JobConfig
 from ..engine import spend_caps as spend_caps_mod
 from ..engine.state import (
+    CORRELATION_HEADER,
+    valid_correlation_id,
+    names_another_run,
     unpause_refusal,
     docker_access_view,
     format_docker_access,
@@ -498,6 +504,26 @@ def undefer_route_missing_message(engine_version: object) -> str:
             "resume it on a newer image to use it")
 
 
+CORRELATION_ENV = "RALPHD_CORRELATION_ID"
+# (the caller's header or None,) in a thread answering a hub request, set as
+# the request is read; None anywhere else, which is `ralphctl` itself.
+_CALLER_CORRELATION: contextvars.ContextVar[tuple[str | None] | None] = contextvars.ContextVar(
+    "ralphd_hub_caller_correlation", default=None)
+
+
+def _correlation_to_send() -> str | None:
+    """The correlation id (PRD v0.44 E) of a request to an engine: what the
+    hub's own caller sent, or for `ralphctl` the environment's value."""
+    held = _CALLER_CORRELATION.get()
+    return os.environ.get(CORRELATION_ENV) if held is None else held[0]
+
+
+def add_correlation_header(req: urllib.request.Request) -> None:
+    value = _correlation_to_send()
+    if value is not None:
+        req.add_header(CORRELATION_HEADER, value)
+
+
 def _proxy_json(reg: Path, run_id: str, method: str, path: str,
                  body: bytes | None = None, timeout: float = 5.0):
     """Forward a request to the run's live container API, expecting a JSON
@@ -509,6 +535,7 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
     if not api_url:
         return False, 0, None
     req = urllib.request.Request(api_url + path, method=method, data=body)
+    add_correlation_header(req)
     token_file = _control_creds_dir(reg, run_id) / ".api-token"
     if token_file.exists():
         req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
@@ -545,19 +572,42 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
 def _proxy_text(reg: Path, run_id: str, path: str, timeout: float = 5.0):
     """Same as `_proxy_json` but for the (text/plain NDJSON) `/logs`
     endpoint. Returns (ok, text)."""
-    meta = host_meta(reg, run_id)
-    api_url = meta.get("apiUrl")
-    if not api_url:
+    req = _get_request(reg, run_id, path)
+    if req is None:
         return False, ""
-    req = urllib.request.Request(api_url + path, method="GET")
-    token_file = _control_creds_dir(reg, run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return True, resp.read().decode(errors="replace")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
         return False, ""
+
+
+def _get_request(reg: Path, run_id: str, path: str) -> urllib.request.Request | None:
+    """A `GET` of the run's live API, or None for a run with no recorded one."""
+    api_url = host_meta(reg, run_id).get("apiUrl")
+    if not api_url:
+        return None
+    req = urllib.request.Request(api_url + path, method="GET")
+    add_correlation_header(req)
+    token_file = _control_creds_dir(reg, run_id) / ".api-token"
+    if token_file.exists():
+        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
+    return req
+
+
+def _other_run_on_port(reg: Path, run_id: str, timeout: float = 5.0) -> bool:
+    """F.5: whether the engine on the run's recorded port names another run,
+    asked after a read was answered. A probe, not a view: nothing of its
+    answer is served. A `/status` that fails says nothing."""
+    req = _get_request(reg, run_id, "/status")
+    if req is None:
+        return False
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = json.loads(resp.read())
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    return names_another_run(status, run_id)
 
 
 # Task 046 (PRD H.4): the same textual pre-filter `log_render._BOUNDARY_TOKEN`
@@ -699,8 +749,8 @@ def rendered_log_lines(reg: Path, run_id: str, tail: int | None) -> tuple[bool, 
 
     Task 046 (PRD H.4): when `tail` is given, the container is no longer
     asked for its ENTIRE backlog -- `_fetch_live_tail` (nested here, not a
-    top-level function, so `_proxy_text` is still only called from this
-    one live-answer view, for `test_docs_semantics.py`'s
+    top-level function (as is `_read_logs`), so `_proxy_text` is still only
+    called from this one live-answer view, for `test_docs_semantics.py`'s
     `_proxying_hub_views` count) asks `GET /logs?tail=N` for a bound
     derived from the requested rendered-line count, and RE-ASKS with a
     doubled bound whenever the render of what came back still falls short
@@ -738,10 +788,17 @@ def rendered_log_lines(reg: Path, run_id: str, tail: int | None) -> tuple[bool, 
     happens whenever the fast path answers, purely to learn the `live`
     flag this function still returns.
     """
+    def _read_logs(path: str) -> tuple[bool, str]:
+        """This run's live `/logs`; another run's answer is no answer (F.5)."""
+        ok, text = _proxy_text(reg, run_id, path)
+        if ok and _other_run_on_port(reg, run_id):
+            return False, ""
+        return ok, text
+
     def _fetch_live_tail(bound_tail: int) -> tuple[bool, str, bool]:
         bound = bound_tail
         rounds = 0
-        ok, raw_text = _proxy_text(reg, run_id, f"/logs?tail={bound}")
+        ok, raw_text = _read_logs(f"/logs?tail={bound}")
         while ok:
             content_lines = sum(1 for ln in raw_text.splitlines()
                                  if _ITERATION_BOUNDARY_TOKEN not in ln)
@@ -759,7 +816,7 @@ def rendered_log_lines(reg: Path, run_id: str, tail: int | None) -> tuple[bool, 
             bound = (_TAIL_FULL_ASK_BOUND
                      if rounds >= _TAIL_GROWTH_ROUNDS_BEFORE_FULL_ASK
                      else bound * 2)
-            ok, raw_text = _proxy_text(reg, run_id, f"/logs?tail={bound}")
+            ok, raw_text = _read_logs(f"/logs?tail={bound}")
         return ok, raw_text, rounds >= _TAIL_GROWTH_ROUNDS_BEFORE_FULL_ASK
 
     def _fetch_dead_tail(bound_tail: int) -> tuple[str, bool]:
@@ -818,7 +875,7 @@ def rendered_log_lines(reg: Path, run_id: str, tail: int | None) -> tuple[bool, 
             run_root, tail,
             on_missing=_absent_index_cache_lookup_or_rebuild_refused(run_root, run_id))
         if bounded is not None:
-            ok, _ = _proxy_text(reg, run_id, "/logs?tail=1")
+            ok, _ = _read_logs("/logs?tail=1")
             lines = bounded
         else:
             # The attempt above -- reusing a previous scan's own cache, or
@@ -840,7 +897,7 @@ def rendered_log_lines(reg: Path, run_id: str, tail: int | None) -> tuple[bool, 
             lines = render_tail_lines(raw_text, tty=False, n=tail)
             _absent_index_cache_fill(run_root, run_id, tail, force=grew)
     else:
-        ok, raw_text = _proxy_text(reg, run_id, "/logs")
+        ok, raw_text = _read_logs("/logs")
         if not ok:
             raw_text = "".join(merged_lines(reg / "runs" / run_id))
         lines = render_to_lines(raw_text, tty=False, state=new_render_state())
@@ -1258,6 +1315,8 @@ def prd_text(reg: Path, run_id: str) -> tuple[bool, str]:
     -- see docs/architecture.md's redaction section.
     """
     ok, text = _proxy_text(reg, run_id, "/prd")
+    if ok and _other_run_on_port(reg, run_id):
+        ok = False
     if not ok:
         f = prd_path(reg / "runs" / run_id)
         try:
@@ -1267,7 +1326,8 @@ def prd_text(reg: Path, run_id: str) -> tuple[bool, str]:
     return ok, text if text.strip() else NO_PRD
 
 
-def steering_list(reg: Path, run_id: str, *, bodies: bool = True) -> tuple[bool, list[dict]]:
+def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
+                  check_run: bool = True) -> tuple[bool, list[dict]]:
     """A run's steering messages for the hub (task 016, #17).
 
     The shape the log tail (tasks 038/039) and the PRD dialog (task 056)
@@ -1297,6 +1357,8 @@ def steering_list(reg: Path, run_id: str, *, bodies: bool = True) -> tuple[bool,
     run_dir = reg / "runs" / run_id
     disk = {e["file"]: e for e in steering_entries(run_dir, bodies=bodies)}
     ok, _, resp = _proxy_json(reg, run_id, "GET", "/steering")
+    if ok and check_run and _other_run_on_port(reg, run_id):
+        ok = False
     if not (ok and isinstance(resp, list)):
         return False, [_with_steering_display(e) for e in disk.values()]
     entries = []
@@ -2561,6 +2623,10 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # decide from this SAME on-disk read, never from a live proxied answer
     # (which task 004's cache below shapes separately, into `shaped_status`).
     ok_s, _, live_status = _proxy_json(reg, run_id, "GET", "/status")
+    # F.5: another run's engine on the recorded port is not this run's.
+    other_run = ok_s and names_another_run(live_status, run_id)
+    if other_run:
+        ok_s, live_status = False, None
     if ok_s and live_status:
         # Task 004 (A.2): a live answer is somebody else's process replying
         # right now -- shaped fresh every time, never cached, since there is
@@ -2601,7 +2667,7 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # request for this run.
     tasks = _cached_disk_tasks_block(run_dir, run_id)
     ok_t, _, live_tasks = _proxy_json(reg, run_id, "GET", "/tasks")
-    if ok_t and isinstance(live_tasks, dict):
+    if ok_t and not other_run and isinstance(live_tasks, dict):
         # Task 025 (#33): the local read already carries the derived failure
         # kinds (`TasksRead.payload`); a LIVE answer gets them derived here, so
         # a pre-v0.7 engine's plan -- and a `taskFailureKinds` key an agent
@@ -2763,12 +2829,18 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     (http status, payload) -- never raises for an ordinary refusal.
 
     Success payload is `ralphctl rm --json`'s own shape
-    (`{"removed": <run id>, "stoppedContainer": <bool>}`) because it is the
+    (`{"removed": <run id>, "stoppedContainer": <bool>}`, with
+    `keptContainers` when the reap left any) because it is the
     same act: the container teardown, the sibling reaping and both
     directories come from `main.remove_run_state`, the ONE removal sequence.
     A refusal answers 409 with the reason `deletion_refusal` worded and the
     recorded state, and touches NOTHING -- not even a `docker inspect`.
+    A caller's bad correlation id is refused the same way, with 400; a good
+    one goes on the teardown's requests to the engine.
     """
+    correlation = _correlation_to_send()
+    if correlation is not None and not valid_correlation_id(correlation):
+        return 400, {"error": f"invalid {CORRELATION_HEADER} header"}
     runs_dir = reg / "runs"
     run_dir = runs_dir / run_id
     # A run id arrives as one URL segment and is about to be handed to
@@ -2793,24 +2865,30 @@ def delete_run(reg: Path, run_id: str) -> tuple[int, dict]:
     if cli.registry().resolve() != reg.resolve():
         return 500, {"error": "hub registry does not match RALPHD_REGISTRY — "
                               "refusing to delete", "runId": run_id}
-    container = cli.container_state(run_id)
-    if container == cli.CONTAINER_LIVENESS_UNKNOWN:
+    job = cli.inspect_job_container(run_id)
+    if job.refusal:
         # E.2: docker neither showed the container nor said it is missing, so
-        # nothing is deleted on a guess.
-        return 409, {"error": DELETE_REFUSED_CONTAINER_UNKNOWN,
+        # nothing is deleted on a guess. F.3: nor is another installation's.
+        return 409, {"error": (DELETE_REFUSED_CONTAINER_UNKNOWN
+                               if job.unanswered else job.refusal),
                      "runId": run_id, "state": status.get("state")}
-    container_exists = container != cli.CONTAINER_ABSENT
-    try:
-        cli.remove_run_state(run_id, container_exists=container_exists,
-                             reason=DELETE_TERMINATION_REASON)
-    except cli.RunRemovalError as exc:
-        return 500, {"error": str(exc), "runId": run_id,
+    refusal = cli.check_reap(run_id, job)
+    if refusal:
+        return 409, {"error": refusal, "runId": run_id,
                      "state": status.get("state")}
+    try:
+        kept = cli.remove_run_state(run_id, job=job,
+                                    reason=DELETE_TERMINATION_REASON)
+    except cli.RunRemovalError as exc:
+        code = 409 if isinstance(exc, cli.RunRemovalRefused) else 500
+        return code, {"error": str(exc), "runId": run_id,
+                      "state": status.get("state")}
     # Task 004 (A.2): a deleted run's directory is gone -- forget its
     # derivation-cache entries too, rather than leaking them for the life of
     # this hub process.
     _drop_run_detail_caches(run_id)
-    return 200, {"removed": run_id, "stoppedContainer": container_exists}
+    return 200, {"removed": run_id, "stoppedContainer": job.exists,
+                 **({"keptContainers": kept} if kept else {})}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2821,6 +2899,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # quiet by default -- no per-request spam
         pass
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        values = self.headers.get_all(CORRELATION_HEADER) if parsed else None
+        # repeats joined as the engine reads them
+        _CALLER_CORRELATION.set((", ".join(values) if values else None,))
+        return parsed
 
     # -- response helpers -------------------------------------------------
 

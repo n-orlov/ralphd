@@ -1,7 +1,8 @@
 """`ralphctl rm --force` -- stop then delete in one command (task 029, #19), and
 `rm` on a run whose engine died at startup (v0.43 E.2).
 
-Two tiers:
+The docker argv and exit codes here; the effect on real containers is in
+`tests/e2e/test_cli_rm_force_docker.py`.
 
 * an in-process fake docker (tests/docker_boundary.py's `FakeDocker`, which
   answers a missing container the way a daemon does, with a missing-container
@@ -9,11 +10,7 @@ Two tiers:
   get removed, in which order relative to `stop`'s own sequence, and what is
   left untouched on a refusal. The container is in one of four states -- absent,
   exited, running, unknown (a daemon that will not say) -- and each is driven
-  for `rm`;
-* the real docker daemon (same style as test_cli_docker_integration.py), for
-  the actual effect: a started run's job container, sibling, run dir and
-  config dir are all gone afterwards -- and none of them is touched when the
-  run's recorded state says the job is still working.
+  for `rm`.
 
 The invariant under test is deliberately narrow: `--force` is a shortcut past
 a *stale* container, never a way to kill live work (PRD G / issue #19).
@@ -26,18 +23,21 @@ import os
 import shutil
 import subprocess
 import types
-import uuid
 from pathlib import Path
 
 import pytest
 
 from ralphd.cli import main as cli_main
 from tests.conftest import call_ralphctl_in_process
-from tests.docker_boundary import DOCKER_NAME, fake_docker_installed
+from tests.docker_boundary import (
+    DOCKER_NAME,
+    add_job_container,
+    fake_docker_installed,
+    job_container_id,
+    reap_listing,
+)
 
 REPO = Path(__file__).parent.parent.parent.parent
-DOCKER_SOCK = "/var/run/docker.sock"
-IMAGE = "alpine:3"  # tiny stand-in for the job image
 
 
 class Ctl:
@@ -80,11 +80,8 @@ class FakeCtl(Ctl):
         self.fake = fake
 
     def container(self, run_id: str, state: str) -> None:
-        name = f"ralphd-{run_id}"
-        if state == "exited":
-            self.fake.exited.add(name)
-        elif state == "running":
-            self.fake.live.add(name)
+        if state in ("exited", "running"):
+            add_job_container(self.fake, self.registry, run_id, state=state)
         elif state == "unknown":
             self.fake.inspect_error = ("Cannot connect to the Docker daemon at "
                                        "unix:///var/run/docker.sock. Is the "
@@ -118,7 +115,7 @@ def rm_targets(rec: list[list[str]]) -> list[str]:
 
 
 def inspects(run_id: str) -> list[list[str]]:
-    return [["inspect", "--format", "{{.State.Running}}", f"ralphd-{run_id}"]]
+    return [["inspect", "--type", "container", f"ralphd-{run_id}"]]
 
 
 # --------------------------------------------------------------------------
@@ -158,12 +155,12 @@ def test_rm_force_stops_the_container_then_deletes_everything(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-force"] in rec
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-force")] in rec
+    assert reap_listing("tst-force") in rec
     assert ["rm", "-f", "sib1"] in rec
     assert ["rm", "-f", "sib2"] in rec
     # #7 discipline unchanged: host-side reaping filters on the run id ALONE
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
     assert not ctl.run_dir("tst-force").exists()
     assert not ctl.config_dir("tst-force").exists()
     assert "removed tst-force" in res.stdout
@@ -185,7 +182,8 @@ def test_rm_force_reuses_stops_container_teardown_sequence(ctl):
     rm_argv = [a for a in ctl.recorded() if a[0] != "inspect"]
 
     # identical modulo the run id the two commands were given
-    assert [[x.replace("tst-seq2", "tst-seq") for x in a] for a in rm_argv] \
+    ids = [job_container_id(f"ralphd-{run}") for run in ("tst-seq2", "tst-seq")]
+    assert [[x.replace("tst-seq2", "tst-seq").replace(*ids) for x in a] for a in rm_argv] \
         == stop_argv
 
 
@@ -275,7 +273,7 @@ def test_rm_force_on_a_run_with_no_container_is_plain_rm(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-nocont"] not in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-nocont")] not in rec
     assert ["rm", "-f", "sib7"] in rec          # siblings still reaped
     assert not ctl.run_dir("tst-nocont").exists()
     assert not ctl.config_dir("tst-nocont").exists()
@@ -311,7 +309,7 @@ def test_rm_force_removes_the_exited_container_then_the_run_when_no_status_json(
     res = ctl.run("rm", "tst-dead", "--yes", "--force")
 
     assert res.returncode == 0, res.stderr
-    assert seen["removed_before_the_run"] == ["ralphd-tst-dead", "sibD"]
+    assert seen["removed_before_the_run"] == [job_container_id("ralphd-tst-dead"), "sibD"]
     assert not ctl.run_dir("tst-dead").exists()
     assert not ctl.config_dir("tst-dead").exists()
     assert "stopped and removed tst-dead" in res.stdout
@@ -558,7 +556,7 @@ def test_rm_force_deletes_a_finishing_run_whose_container_has_exited(ctl):
 
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["rm", "-f", "ralphd-tst-finish-force"] in rec
+    assert ["rm", "-f", job_container_id("ralphd-tst-finish-force")] in rec
     assert ["rm", "-f", "sibF"] in rec
     assert not ctl.run_dir("tst-finish-force").exists()
     assert not ctl.config_dir("tst-finish-force").exists()
@@ -597,7 +595,7 @@ def test_rm_force_still_removes_a_terminal_run_whose_container_is_running(
     res = ctl.run("rm", "tst-idle-done", "--yes", "--force")
 
     assert res.returncode == 0, res.stderr
-    assert ["rm", "-f", "ralphd-tst-idle-done"] in ctl.recorded()
+    assert ["rm", "-f", job_container_id("ralphd-tst-idle-done")] in ctl.recorded()
     assert not ctl.run_dir("tst-idle-done").exists()
 
 
@@ -620,9 +618,9 @@ def test_rm_reaps_labeled_siblings(ctl):
     res = ctl.run("rm", "tst-rm", "--yes")
     assert res.returncode == 0, res.stderr
     rec = ctl.recorded()
-    assert ["ps", "-aq", "--filter", "label=ralphd.run=tst-rm"] in rec
+    assert reap_listing("tst-rm") in rec
     assert ["rm", "-f", "sib9"] in rec
-    assert not any("ralphd.role" in a for argv in rec for a in argv)
+    assert not any(a.startswith("label=ralphd.role") for argv in rec for a in argv)
     assert not ctl.run_dir("tst-rm").exists()
 
 
@@ -660,96 +658,3 @@ def test_rm_force_is_advertised_in_help(ctl):
     res = ctl.run("rm", "--help")
     assert "--force" in res.stdout
     assert res.returncode == 0
-
-
-# --------------------------------------------------------------------------
-# real-daemon tier: the actual effect on real containers
-# --------------------------------------------------------------------------
-def _docker_available() -> bool:
-    if not shutil.which("docker") or not Path(DOCKER_SOCK).is_socket():
-        return False
-    return subprocess.run(["docker", "version"], capture_output=True).returncode == 0
-
-
-def docker(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *argv], capture_output=True, text=True,
-                          timeout=120)
-
-
-class RealCtl(Ctl):
-    """Same runner, real docker daemon (RALPHD_DOCKER unset)."""
-
-    def __init__(self, tmp: Path, capsys):
-        super().__init__(tmp, capsys)
-        self.prd = tmp / "prd.md"
-        self.prd.write_text("# rm --force PRD\n\nDo the thing.\n")
-        self.cleanup: list[str] = []
-
-    def run(self, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess:
-        full_env = {**os.environ, "RALPHD_REGISTRY": str(self.registry),
-                    **(env or {})}
-        full_env.pop("RALPHD_DOCKER", None)
-        return call_ralphctl_in_process(list(argv), env=full_env, capsys=self.capsys)
-
-    def start(self, run_id: str, *extra: str) -> subprocess.CompletedProcess:
-        self.cleanup.append(f"ralphd-{run_id}")
-        return self.run("start", "--prd", str(self.prd), "--llm", "none",
-                        "--run-id", run_id, "--image", IMAGE, *extra)
-
-    def record_state(self, run_id: str, state: str) -> None:
-        (self.run_dir(run_id) / "status.json").write_text(
-            json.dumps({"state": state, "schemaVersion": 1}))
-
-
-@pytest.fixture
-def real_ctl(tmp_path, capsys):
-    c = RealCtl(tmp_path, capsys)
-    yield c
-    for name in c.cleanup:
-        docker("rm", "-f", name)
-
-
-real_docker = pytest.mark.skipif(not _docker_available(),
-                                 reason="real docker daemon not available")
-
-
-def rid(prefix: str) -> str:
-    return f"{prefix}-{uuid.uuid4().hex[:8]}"
-
-
-@real_docker
-def test_real_rm_force_leaves_no_container_run_dir_or_config_dir(real_ctl):
-    run_id = rid("itg-rmf")
-    assert real_ctl.start(run_id).returncode == 0
-    sib = f"sib-{run_id}"
-    real_ctl.cleanup.append(sib)
-    res = docker("run", "-d", "--name", sib, "--label", f"ralphd.run={run_id}",
-                 "busybox:stable", "sleep", "300")
-    assert res.returncode == 0, res.stderr
-    real_ctl.record_state(run_id, "succeeded")
-
-    # plain rm refuses while the container record is there
-    res = real_ctl.run("rm", run_id, "--yes")
-    assert res.returncode == 5, res.stdout
-    assert docker("inspect", f"ralphd-{run_id}").returncode == 0
-
-    res = real_ctl.run("rm", run_id, "--yes", "--force")
-    assert res.returncode == 0, res.stderr
-    assert docker("inspect", f"ralphd-{run_id}").returncode != 0
-    assert docker("inspect", sib).returncode != 0
-    assert not real_ctl.run_dir(run_id).exists()
-    assert not real_ctl.config_dir(run_id).exists()
-
-
-@real_docker
-def test_real_rm_force_on_a_working_job_touches_nothing(real_ctl):
-    run_id = rid("itg-rmlive")
-    assert real_ctl.start(run_id).returncode == 0
-    real_ctl.record_state(run_id, "running")
-
-    res = real_ctl.run("rm", run_id, "--yes", "--force")
-    assert res.returncode == 5, res.stdout
-    assert "job still running" in res.stderr
-    assert docker("inspect", f"ralphd-{run_id}").returncode == 0
-    assert real_ctl.run_dir(run_id).exists()
-    assert real_ctl.config_dir(run_id).exists()

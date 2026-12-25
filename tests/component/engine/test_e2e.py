@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
+from tests.docker_default import stub_client_calls, stub_client_env
 from tests.event_wait import scaled
 from tests.flowlib import answer_dead_end_parks, wait_engine_exit
 
@@ -996,14 +997,19 @@ def test_non_vigilant_no_verify_iterations(engine_factory):
     assert all(i["phase"] != "verify" for i in iterations)
 
 
-def test_docker_siblings_guidance_in_prompt(engine_factory):
+def test_docker_siblings_guidance_in_prompt(engine_factory, tmp_path):
     """With RALPHD_HOST_WORKSPACE set (ralphctl --allow-docker), every prompt
     carries a Docker siblings section pointing the agent at HOST paths."""
     e = engine_factory(job={"on_complete": "exit"},
-                       stub_env={"RALPHD_HOST_WORKSPACE": "/host/path/ws",
+                       stub_env={**stub_client_env(tmp_path),
+                                 "RALPHD_HOST_WORKSPACE": "/host/path/ws",
                                  "RALPHD_HOST_RUN_DIR": "/host/path/run",
                                  "RALPHD_RUN_ID": "e2e"})
     assert wait_engine_exit(e, timeout=60) == 0
+    # the terminal reap asked the stub client, never the host's
+    assert ("ps -a --no-trunc --filter label=ralphd.run=e2e "
+            "--filter label=ralphd.role=sibling --format "
+            '{{.ID}}\t{{.Label "ralphd.role"}}\t{{.Label "ralphd.reap"}}\t{{.Names}}') in stub_client_calls(tmp_path)
     prompt = (e.run_dir / "iterations" / "0001" / "prompt.md").read_text()
     assert "## Docker siblings" in prompt
     assert "/host/path/ws" in prompt
