@@ -332,14 +332,54 @@ def _id_answer(asked, answer: str):
 
 
 def _derivative_id_unreadable(ctl, monkeypatch) -> None:
-    _rebuildable(ctl)
-    _id_answer(lambda ref: ref.startswith("ralphd-derived:"), "<no value>\n")(ctl, monkeypatch)
+    _derivative_id_answering("<no value>")(ctl, monkeypatch)
+
+
+def _derivative_id_answering(answer: str):
+    def put_in(ctl, monkeypatch) -> None:
+        _rebuildable(ctl)
+        _id_answer(lambda ref: ref.startswith("ralphd-derived:"), answer + "\n")(ctl, monkeypatch)
+
+    return put_in
 
 
 def _recorded_id_unreadable(ctl, monkeypatch) -> None:
-    """The record's reference has moved, and docker's answer about the recorded id is no id."""
-    ctl.fake.image_ids[IMAGE] = "sha256:" + "9" * 64
-    _id_answer(lambda ref: ref.startswith("sha256:"), "\n")(ctl, monkeypatch)
+    _recorded_id_answering("")(ctl, monkeypatch)
+
+
+def _recorded_id_answering(answer: str):
+    """The record's reference has moved, and docker answers `answer` for the recorded id."""
+    def put_in(ctl, monkeypatch) -> None:
+        ctl.fake.image_ids[IMAGE] = "sha256:" + "9" * 64
+        _id_answer(lambda ref: ref.startswith("sha256:"), answer + "\n")(ctl, monkeypatch)
+
+    return put_in
+
+
+def _recorded_id(ctl) -> str:
+    return json.loads((ctl.config_dir(RUN) / "launch.json").read_text())["image"]["imageId"]
+
+
+def _moved_and_answering(answer: str):
+    """The record's id is here and fine, and docker answers `answer` for its reference's id."""
+    def put_in(ctl, monkeypatch) -> None:
+        recorded = _recorded_id(ctl)
+        ctl.fake.images.add(recorded)
+        ctl.fake.image_labels[recorded] = LABEL
+        _id_answer(lambda ref: ref == IMAGE, answer + "\n")(ctl, monkeypatch)
+
+    return put_in
+
+
+#: Answers that are neither docker's `sha256:<64 hex>` nor Podman's bare 64 hex.
+MALFORMED_IDS = {
+    "of 65 digits": "sha256:" + "2" * 65,
+    "of 63 digits": "sha256:" + "2" * 63,
+    "of 128 digits": "sha256:" + "2" * 128,
+    "bare, of 65 digits": "2" * 65,
+    "of another algorithm": "sha512:" + "2" * 64,
+    "with two algorithms": "sha256:sha256:" + "2" * 64,
+}
 
 
 NOT_AN_ID = "failed: its answer is not an image id"
@@ -375,6 +415,17 @@ UNAVAILABLE = {
         f"docker image inspect {IMAGE} {NOT_AN_ID}: ''"),
     "recorded id not an id": (_recorded_id_unreadable, f"{NOT_AN_ID}: ''"),
     "derivative's id not an id": (_derivative_id_unreadable, f"{NOT_AN_ID}: '<no value>'"),
+    **{f"reference's id {case}": (
+        _id_answer(lambda ref: ref == IMAGE, answer + "\n"),
+        f"docker image inspect {IMAGE} {NOT_AN_ID}: '{answer[:12]}")
+       for case, answer in MALFORMED_IDS.items()},
+    "moved reference's id of 65 digits, recorded id here": (
+        _moved_and_answering("sha256:" + "2" * 65),
+        f"docker image inspect {IMAGE} {NOT_AN_ID}: 'sha256:222"),
+    "recorded id of 65 digits": (
+        _recorded_id_answering("sha256:" + "2" * 65), f"{NOT_AN_ID}: 'sha256:222"),
+    "derivative's id of 65 digits": (
+        _derivative_id_answering("sha256:" + "2" * 65), f"{NOT_AN_ID}: 'sha256:222"),
 }
 
 
@@ -412,9 +463,21 @@ def test_a_readable_answer_without_the_label_still_runs_under_docker_reap_caller
     assert steps.count("docker run") == 1
 
 
+@pytest.mark.parametrize("command", COMMANDS)
+@pytest.mark.parametrize("algorithm", ["sha256:", ""], ids=["docker", "podman"])
+def test_an_image_id_of_64_digits_is_one(run, monkeypatch, command, algorithm):
+    run.fake.image_ids[IMAGE] = algorithm + "9" * 64
+    steps, _ = _recording(run, monkeypatch)
+
+    code, said = _relaunch(run, command)
+
+    assert code == 0, said
+    assert steps.count("docker run") == 1
+
+
 def test_a_moved_image_whose_recorded_id_is_here_needs_no_answer_for_its_reference(
         run, monkeypatch):
-    recorded = json.loads((run.config_dir(RUN) / "launch.json").read_text())["image"]["imageId"]
+    recorded = _recorded_id(run)
     run.fake.images.add(recorded)
     run.fake.image_labels[recorded] = LABEL
     _inspecting(run, monkeypatch, lambda argv: argv[-1] == IMAGE, ("", 1, "daemon is overloaded"))

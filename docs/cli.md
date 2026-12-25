@@ -4206,7 +4206,8 @@ yet counts as one with the proxy and is not pulled. An image that cannot be
 pulled or inspected for this check, or whose labels docker does not answer
 readably, also exits `2`, before anything changes. So does a failed inspection
 of the recorded image, unless docker says that it has no such image, an answer
-for its id that is not an image id, and a
+for its id that is not an image id (`sha256:` and 64 hexadecimal digits, or the
+digits alone, as Podman answers), and a
 `base_image` derivative that this install has no source to build.
 
 If the old container cannot be removed, `resume` exits `1` and starts nothing;

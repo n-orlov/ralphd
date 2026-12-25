@@ -10597,7 +10597,8 @@ recorded prefix and `docker_reap`. An image that cannot be had or inspected is
 refused the same way, with exit `2` rather than `start`'s `1`, and automatic
 resume reports that code without counting an attempt: a pull that fails, an
 inspection that fails or whose answer is not the image's labels, one of the
-recorded image or of the derivative whose answer is not an image id, a `base_image`
+recorded image or of the derivative whose answer is not an image id (`sha256:`
+and 64 hexadecimal digits, or the digits alone, as Podman answers), a `base_image`
 derivative whose tag cannot be worked out or that this install has no source to
 build, and an inspection of the recorded image or of the derivative that fails
 without docker saying that it has no such image, since then it is not known to be

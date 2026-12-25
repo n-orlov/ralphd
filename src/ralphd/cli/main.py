@@ -1965,9 +1965,9 @@ _MISSING_IMAGE_ANSWER = re.compile(
     r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
     re.IGNORECASE)
 
-#: What `docker image inspect --format '{{.Id}}'` answers: a digest. Podman
-#: leaves the algorithm out.
-_IMAGE_ID_ANSWER = re.compile(r"(?:[a-z0-9]+:)?[0-9a-f]{64,}")
+#: What `docker image inspect --format '{{.Id}}'` answers: `sha256:` and the
+#: digest's 64 hexadecimal digits. Podman leaves the algorithm out.
+_IMAGE_ID_ANSWER = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
 
 
 def inspect_image(ref: str, undecided: list[str] | None = None
@@ -4443,8 +4443,10 @@ def _resume_image(pinned: str | None, prev_meta: dict,
         of_id: list[str] = []
         id_present = bool(rec_id) and inspect_image(rec_id, of_id)[0]
         if undecided is not None:
-            # with the recorded id here, what its reference names is no matter
-            undecided[:] = of_id if id_present else [*undecided, *of_id]
+            # with the recorded id here, a failed inspection of its reference is
+            # no matter; an answer about it that is no image id still is one
+            failed_only = id_present and not present
+            undecided[:] = of_id if failed_only else [*undecided, *of_id]
         if id_present:
             warn(IMAGE_RECORDED_MOVED_NOTICE.format(ref=ref, short=short))
             return recorded(rec_id)
