@@ -34,8 +34,6 @@ import threading
 import time
 from pathlib import Path
 
-from tests.event_wait import scaled
-
 TERMINAL_STATES = ("succeeded", "failed", "aborted")
 
 # --- reading the run's own record -----------------------------------------
@@ -169,11 +167,8 @@ def wait_step_recorded(run, step: str, timeout: float = 30,
 
 def wait_engine_exit(run, timeout: float = 60, *, tail: int = 20) -> int:
     """The one barrier every flow uses to wait for the engine subprocess to
-    exit: `run.proc.wait` with `timeout` at the agent class's wait scale
-    (`scaled`, `tests/event_wait.py`; 1 on a fast agent). The engine's own
-    waits that a test provokes (the startup watchdog) grow with that scale, so
-    a caller passes the plain number of seconds and never scales it again.
-    The other thing this adds is what happens on a `TimeoutExpired` -- instead of that bare,
+    exit: `run.proc.wait(timeout=timeout)`, unchanged. The only thing this
+    adds is what happens on a `TimeoutExpired` -- instead of that bare,
     diagnosis-free exception, the failure carries the engine's own process
     tree (state + wchan for the engine pid and every live descendant),
     whatever bytes are sitting unread in its stdout pipe, `status.json`, and
@@ -192,9 +187,10 @@ def wait_engine_exit(run, timeout: float = 60, *, tail: int = 20) -> int:
     it; that is not grounds to reject this requirement, and closing #216 for
     good plausibly needs a soak in the reviewer's own environment (memory
     pressure was the only lever that ever moved it) that no test in this
-    repo can manufacture. F.4 (also restated): no barrier sits ahead of the
-    caller's own `timeout` -- this function is a thin wrapper around a single
-    `proc.wait`, and the dump is built only in the `except` branch, strictly after that one
+    repo can manufacture. F.4 (also restated): no bound is raised and no
+    barrier sits ahead of the caller's own `timeout` -- this function is a
+    thin wrapper around the SAME single `proc.wait(timeout=timeout)`, and
+    the dump is built only in the `except` branch, strictly after that one
     wait already expired.
 
     `engine_exit_timeout_diagnostic` (below) is the reusable half of this --
@@ -206,12 +202,11 @@ def wait_engine_exit(run, timeout: float = 60, *, tail: int = 20) -> int:
     routing its wait through this wrapper, which F.4 forbids for that one
     node.
     """
-    bound = scaled(timeout)
     try:
-        return run.proc.wait(timeout=bound)
+        return run.proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         raise AssertionError(
-            engine_exit_timeout_diagnostic(run, bound, tail=tail)) from None
+            engine_exit_timeout_diagnostic(run, timeout, tail=tail)) from None
 
 
 def _engine_exit_shape(run) -> str:
@@ -348,7 +343,7 @@ def engine_exit_timeout_diagnostic(run, timeout: float, *, tail: int = 20) -> st
     DoD 6): `wait_engine_exit` above calls this in its own `except` branch,
     and so does `test_flow_cure_pass.py`'s own
     `test_the_second_curable_rejection_finds_the_cure_pass_spent_and_replans`
-    -- inline, around its bare `run.proc.wait(timeout=scaled(60))` -- because F.4/
+    -- inline, around its bare `run.proc.wait(timeout=60)` -- because F.4/
     non-negotiable 2 forbids routing THAT one wait through `wait_engine_exit`
     itself (a second wrapper call would be a barrier ahead of the wait).
     Reusing this exact builder is what makes the diagnostic "the reusable

@@ -199,7 +199,7 @@
      "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 898.4,
+     "recorded_seconds": 898.3,
      "modules": [
       "tests/e2e/test_dist_drain_states_00.py",
       "tests/e2e/test_dist_drain_states_03.py",
@@ -305,7 +305,7 @@
      "id": "e2e-ext-17",
      "class": "docker",
      "l2": false,
-     "recorded_seconds": 779.3,
+     "recorded_seconds": 779.2,
      "modules": [
       "tests/e2e/test_cli_logs_pty_termios.py",
       "tests/e2e/test_cli_logs_signal.py",

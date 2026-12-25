@@ -33,19 +33,27 @@ that limit and keep their spawned engine.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from pathlib import Path
+
+import pytest
 
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.component.engine.test_instant_infra_retry import _instant_crash, _ok_result
 from tests.conftest import LiveRun, ScriptedRunner, make_supervisor
-from tests.event_wait import scaled
+from tests.event_wait import SCALE_ENV
 
 __all__ = ["engine_factory"]
 
 NO_CREDENTIALS = "stub: simulated instant startup failure (no LLM credentials)"
+
+# How long a whole job of this module may take before the node calls it hung: the plain 60 s of
+# the `wait_engine_exit(e, timeout=60)` over a real engine, and like it the same on every agent
+# class. Never `scaled()`: `test_every_in_process_job_keeps_the_exit_bound_on_every_agent_class`.
+JOB_EXIT_BOUND_S = 60
 
 
 def _plan(sup: LoopSupervisor, _prompt: str) -> IterationResult:
@@ -71,7 +79,7 @@ def _run_to_the_end(root: Path, script: dict) -> tuple[str, LoopSupervisor]:
         root, ScriptedRunner(script), run_id="e2e", prd=True,
         status={"state": "starting"}, on_complete="exit", max_approaches=3,
         iterations=30)
-    state = asyncio.run(asyncio.wait_for(sup.run_job(), scaled(60.0)))
+    state = asyncio.run(asyncio.wait_for(sup.run_job(), JOB_EXIT_BOUND_S))
     return state, sup
 
 
@@ -191,3 +199,35 @@ def test_genuine_stagnation_guard_still_holds_exhausted(engine_factory):
     assert status.get("pauseReason") is None
     assert status["state"] != "failed"
     assert status.get("verdict") is None, status
+
+
+class _BoundRecorded(Exception):
+    """Ends a node at its first wait for a whole job."""
+
+
+@pytest.mark.parametrize("agent_scale", ["1", "3", "4"])
+@pytest.mark.parametrize("node", [
+    "test_instant_planning_failures_abort_fast_without_burning_approaches",
+    "test_instant_worker_failures_abort_fast_without_burning_approaches",
+    "test_claim_rollback_is_two_directional_by_fault_class",
+])
+def test_every_in_process_job_keeps_the_exit_bound_on_every_agent_class(
+        monkeypatch, tmp_path_factory, node, agent_scale):
+    """Loads this module afresh at the wait scale of an agent class (so a bound computed at import
+    is seen too), runs the node and records how long it would wait for its job to end: 60 s."""
+    monkeypatch.setenv(SCALE_ENV, agent_scale)
+    spec = importlib.util.spec_from_file_location("_no_progress_at_scale", __file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    bounds = []
+
+    def wait_for(awaitable, timeout):
+        bounds.append(timeout)
+        awaitable.close()
+        raise _BoundRecorded
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    with pytest.raises(_BoundRecorded):
+        getattr(module, node)(
+            tmp_path_factory if "claim_rollback" in node else tmp_path_factory.mktemp("job"))
+    assert bounds == [60]

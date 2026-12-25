@@ -34,7 +34,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.event_wait import SCALE_ENV
+from tests import event_wait, flowlib
 from tests.flowlib import _pid_children, wait_engine_exit
 
 
@@ -142,31 +142,6 @@ def test_wait_engine_exit_returns_the_real_exit_code_without_raising(tmp_path):
     assert wait_engine_exit(run, timeout=10) == 0
 
 
-def test_the_bound_follows_the_agent_class_wait_scale(tmp_path, monkeypatch):
-    """The engine under a scaled startup window takes longer on a slow agent,
-    so its exit is waited for at the same scale, and the dump names the bound
-    that was really waited."""
-    monkeypatch.setenv(SCALE_ENV, "3")
-    waited = []
-
-    class _Proc:
-        pid = 999999
-        stdout = None
-
-        def wait(self, timeout=None):
-            waited.append(timeout)
-            raise subprocess.TimeoutExpired(cmd="synthetic-engine", timeout=timeout)
-
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-
-    with pytest.raises(AssertionError) as excinfo:
-        wait_engine_exit(_FakeRun(_Proc(), run_dir), timeout=60)
-
-    assert waited == [180.0]
-    assert "within 180" in str(excinfo.value), str(excinfo.value)
-
-
 def test_the_process_tree_finds_children_without_the_children_files(monkeypatch):
     """A kernel without CONFIG_PROC_CHILDREN has no `children` file: the
     parent pid in every `/proc/<n>/stat` is read instead, after the last `)`
@@ -188,3 +163,53 @@ def test_the_process_tree_finds_children_without_the_children_files(monkeypatch)
         assert child.pid in _pid_children(os.getpid())
     finally:
         child.communicate(b"\n", timeout=10)
+
+
+# -- the bound is the caller's, on every agent class ----------------------
+
+
+class _RecordedProcess:
+    """A process that records the bound of every wait on it."""
+
+    pid = 0
+
+    def __init__(self, *, hangs: bool = False):
+        self.waits: list[float] = []
+        self.hangs = hangs
+
+    def wait(self, *, timeout):
+        self.waits.append(timeout)
+        if self.hangs:
+            raise subprocess.TimeoutExpired("engine", timeout)
+        return 0
+
+
+@pytest.mark.parametrize("agent_scale", ["1", "3"])
+def test_the_existing_infra_flow_exit_bound_is_not_raised(monkeypatch, tmp_path, agent_scale):
+    monkeypatch.setenv(event_wait.SCALE_ENV, agent_scale)
+    proc = _RecordedProcess()
+    assert wait_engine_exit(_FakeRun(proc, tmp_path), timeout=60) == 0
+    assert proc.waits == [60]
+
+
+@pytest.mark.parametrize("kwargs, bound", [({}, 60), ({"timeout": 10}, 10), ({"timeout": 90}, 90)])
+def test_no_caller_bound_grows_with_the_scale_the_process_started_with(
+        monkeypatch, tmp_path, kwargs, bound):
+    # How CI delivers the scale: read at import, hidden from the test's environment.
+    monkeypatch.delenv(event_wait.SCALE_ENV, raising=False)
+    monkeypatch.setattr(event_wait, "_PROCESS_SCALE", "3")
+    assert event_wait.wait_scale() == 3
+    proc = _RecordedProcess()
+    wait_engine_exit(_FakeRun(proc, tmp_path), **kwargs)
+    assert proc.waits == [bound]
+
+
+def test_a_timeout_reports_the_callers_bound_on_a_slow_agent_class(monkeypatch, tmp_path):
+    monkeypatch.setenv(event_wait.SCALE_ENV, "2.5")
+    reported = []
+    monkeypatch.setattr(flowlib, "engine_exit_timeout_diagnostic",
+                        lambda run, timeout, *, tail: reported.append(timeout) or "hung")
+    proc = _RecordedProcess(hangs=True)
+    with pytest.raises(AssertionError, match="hung"):
+        wait_engine_exit(_FakeRun(proc, tmp_path), timeout=60)
+    assert proc.waits == [60] and reported == [60]
