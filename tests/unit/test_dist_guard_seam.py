@@ -236,7 +236,12 @@ def restricted_uses(root: Path) -> list[str]:
         rel = path.relative_to(root)
         if rel == SEAM_FILE.relative_to(SRC) or rel.parts[:2] == ("testing", "distfake"):
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        # A file without the word is not parsed.  The only thing lost is a module name put together
+        # from adjacent string literals (or, the same trick, from escapes inside one): accepted.
+        if "seam" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         found += [f"{rel.as_posix()}: {p}" for p in _seam_uses(tree, _module_of(root, path), path)]
     return found
 
@@ -276,6 +281,11 @@ def test_the_scanner_reports_every_way_to_reach_past_the_production_api(
     module = "ralphd.dist.protocol.other"
     found = _seam_uses(tree, module, tmp_path / "other.py")
     assert found, source
+    # The same source in a planted tree: the text filter of `restricted_uses` does not drop it.
+    planted = tmp_path / "ralphd" / "dist" / "protocol" / "other.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text(source, encoding="utf-8")
+    assert restricted_uses(tmp_path / "ralphd"), source
 
 
 @pytest.mark.parametrize(
@@ -314,3 +324,17 @@ def test_a_planted_tree_reports_a_production_file_that_disables_and_spares_distf
         target.write_text(text, encoding="utf-8")
     problems = restricted_uses(root)
     assert len(problems) == 1 and "dist/controller/bad.py" in problems[0], problems
+
+
+def test_a_file_without_the_word_is_not_parsed_and_a_finding_is_still_reported(
+    tmp_path: Path,
+) -> None:
+    planted = tmp_path / "ralphd" / "dist" / "controller"
+    planted.mkdir(parents=True)
+    (planted / "bad.py").write_text(
+        "from ralphd.dist.protocol import seam\nseam.disabled('x')\n", encoding="utf-8"
+    )
+    (planted / "broken.py").write_text("def (:\n", encoding="utf-8")  # parsing it would raise
+    assert restricted_uses(tmp_path / "ralphd") == [
+        "dist/controller/bad.py: line 2: uses seam.disabled"
+    ]

@@ -147,6 +147,8 @@ def find_unguarded_child_engine_spawns(root: Path) -> list[tuple[str, int, str]]
     violations: list[tuple[str, int, str]] = []
     for path in sorted(root.rglob("*.py")):
         text = path.read_text()
+        if "RALPHD_ENGINE" not in text:
+            continue  # every finding needs the name in the file, so there is nothing to parse for
         try:
             tree = ast.parse(text, filename=str(path))
         except SyntaxError:
@@ -251,3 +253,30 @@ def test_mutation_b_a_compliant_spawn_is_not_flagged(tmp_path):
     )
     violations = find_unguarded_child_engine_spawns(tmp_path)
     assert violations == []
+
+
+def test_a_file_without_the_engine_name_is_not_parsed(tmp_path, monkeypatch):
+    """The text filter: only a file that names `RALPHD_ENGINE` is parsed, and
+    a planted spawn in such a file is still reported."""
+    (tmp_path / "test_planted_named.py").write_text(
+        "import subprocess\n"
+        "\n"
+        "def test_bad_spawn():\n"
+        "    subprocess.run([str(RALPHD_ENGINE), \"start\"])\n"
+    )
+    (tmp_path / "test_planted_unnamed.py").write_text(
+        "import subprocess\n"
+        "subprocess.run([\"true\"])\n"
+    )
+    parsed: list[str] = []
+    real_parse = ast.parse
+
+    def recording_parse(source, filename="<unknown>", *args, **kwargs):
+        parsed.append(Path(filename).name)
+        return real_parse(source, filename, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", recording_parse)
+    violations = find_unguarded_child_engine_spawns(tmp_path)
+    monkeypatch.undo()
+    assert parsed == ["test_planted_named.py"]
+    assert [v[:2] for v in violations] == [("test_planted_named.py", 4)]
