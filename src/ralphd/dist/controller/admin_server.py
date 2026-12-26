@@ -1,13 +1,15 @@
 """The controller's side of the admin interface (PRD Decision 9; the wire is ``ralphd.dist.admin``).
 
-`Admin.handle` answers one request line, by the principal `local`. It judges the line in the order of
-B.2: the credential, the policy on the line's action (``ralphd.dist.controller.policy``), the shape.
+`Admin.handle` answers one request line. It judges the line in the order of B.2: the credential
+(``ralphd.dist.controller.credentials``), which gives the principal, the policy on the line's action
+(``ralphd.dist.controller.policy``), the shape.
 A write then is one request (principal, action, target, canonical arguments, request id), which the
 ledger's transition takes whole, so what is performed is what was authorized
 [``authorized_is_performed``]. The transition commits the write's effect, its request binding and its
 audit row (``ralphd.dist.controller.writes``), and `backup` goes through two; what reads
-runs under the ledger lock, so an answer never shows half a transition. A refused read, and a line with
-a credential, are counted (``ralphd.dist.controller.refusals``). The stop refuses every verb
+runs under the ledger lock, so an answer never shows half a transition, and judges the credential again
+in that snapshot (``ralphd.dist.controller.authority``). A refused read, and a failure to authenticate,
+are counted (``ralphd.dist.controller.refusals``). The stop refuses every verb
 that mutates [``stop_admission``] and answers the rest; a run's hold refuses what would act on that
 run [``hold_admission``]. No verb clears a stop or a hold.
 """
@@ -24,7 +26,18 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, commands, delivery, enrolment, node_keys, policy, writes
+from ralphd.dist.controller import (
+    assignments,
+    audit,
+    authority,
+    commands,
+    credentials,
+    delivery,
+    enrolment,
+    node_keys,
+    policy,
+    writes,
+)
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -51,8 +64,8 @@ class Admin:
         self.controller = controller
         self.ledger = ledger
         self.catalogue = catalogue
-        # each takes the line; a write's makes the one request of it
-        self._verbs: dict[str, Callable[[wire.Line], Awaitable[Arguments]]] = {
+        # each takes the line and its principal; a write's makes the one request of them
+        self._verbs: dict[str, Callable[[wire.Line, audit.Principal], Awaitable[Arguments]]] = {
             "register": self._write,
             "submit": self._write,
             "resume": self._write,
@@ -78,18 +91,15 @@ class Admin:
         """The reply to one request line."""
         try:
             arguments = self._read(line)
-            # under ``auth: none`` no credential is accepted, and none is served as `local`
-            if arguments.token is not None:
-                self._tally(_unauthenticated(arguments), "bad_credential_shape")
-                raise admin.Refused("bad_credential_shape")
+            principal = self._authenticate(arguments)
             verb = arguments.verb
             if verb not in self._verbs:
                 raise admin.Refused("unknown_verb")
             try:
-                answer = await self._verbs[verb](arguments)
+                answer = await self._verbs[verb](arguments, principal)
             except (wire.LineRefused, admin.Refused, listing.ListingRefused) as refused:
                 if verb not in wire.WRITE_VERBS:  # a write's refusal has its own row
-                    self._tally(_refused_read(arguments), refused.reason)
+                    self._tally(_refused_read(arguments, principal), refused.reason)
                 raise
         except (wire.LineRefused, admin.Refused, listing.ListingRefused, backup.BackupRefused) as refused:
             return admin.refusal(refused.reason)
@@ -99,46 +109,74 @@ class Admin:
         self.controller.refusals.tally(self.ledger, request, reason)
 
     def _read(self, line: bytes | str) -> wire.Line:
-        """The line's envelope; the refusal of one that names a write has its row, and that of one
-        with a credential or that names a read is counted."""
+        """The line's envelope; the refusal of one that names a write by `local` has its row, and that of
+        any other that names a write or a read, or has a credential, is counted."""
         try:
             return wire.decode_envelope(line)
         except wire.LineRefused as refused:
+            # no credential of such a line is judged: under `auth: token` its sender is nobody
+            local = self.controller.auth == "none"
             asked = wire.refused_write(line)
-            if asked is not None:
-                request = _refused_request(asked, wire.refused_arguments(line))
+            if asked is not None and local:
+                request = _refused_request(asked, audit.LOCAL, wire.refused_arguments(line))
                 writes.refused(self.controller, self.ledger, request, refused.reason)
+            elif asked is not None:
+                self._tally(_unauthenticated(asked), refused.reason)
             elif wire.carries_token(line):
                 self._tally(audit.Request(None, "socket"), refused.reason)
             elif (verb := wire.refused_read(line)) is not None:
-                self._tally(audit.Request(audit.LOCAL, "socket", policy.VERB_ACTIONS.get(verb)), refused.reason)
+                who = audit.LOCAL if local else None
+                self._tally(audit.Request(who, "socket", policy.VERB_ACTIONS.get(verb)), refused.reason)
             raise
 
-    def _authorize(self, asked: wire.Line) -> None:
+    def _authenticate(self, asked: wire.Line) -> audit.Principal:
+        """The line's principal (B.2 step 1), before anything else of it is interpreted; a failure is
+        counted."""
+        presented = credentials.from_line(asked.token)
+
+        def judged(view: View) -> audit.Principal:
+            return credentials.judge(view, presented, auth=self.controller.auth, now=self.controller.clock.time())
+
+        try:
+            return self.ledger.read(judged)
+        except admin.Refused as refused:
+            self._tally(_unauthenticated(asked), refused.reason)
+            raise
+
+    def _snapshot(self, principal: audit.Principal, look: Callable[[View], Any]) -> Any:
+        """A read's catalogue snapshot, its credential judged again in it (B.2 step 4)."""
+
+        def judged(view: View) -> Any:
+            authority.still_holds(view, principal, now=self.controller.clock.time())
+            return look(view)
+
+        return self.ledger.read(judged)
+
+    def _authorize(self, asked: wire.Line, principal: audit.Principal) -> None:
         """The policy on the line's action (B.2 step 2), before its shape is judged."""
         run = asked.args.get("run")
         action = policy.action_of(asked)
-        if action is not None and not policy.allowed(audit.LOCAL, action, run if isinstance(run, str) else None):
+        if action is not None and not policy.allowed(principal, action, run if isinstance(run, str) else None):
             raise admin.Refused("not_allowed")
 
-    def _asked(self, asked: wire.Line) -> Arguments:
+    def _asked(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
         """A read's typed arguments, the policy judged first."""
-        self._authorize(asked)
+        self._authorize(asked, principal)
         return wire.decode_args(asked, policy.KINDS)
 
-    def _written(self, asked: wire.Line) -> audit.Request:
+    def _written(self, asked: wire.Line, principal: audit.Principal) -> audit.Request:
         """A write's request, the policy and then its shape judged; a refusal of either has its row."""
         try:
-            self._authorize(asked)
-            return _request(asked, wire.decode_args(asked, policy.KINDS))
+            self._authorize(asked, principal)
+            return _request(asked, principal, wire.decode_args(asked, policy.KINDS))
         except (wire.LineRefused, admin.Refused) as refused:
             given = codec.canonical_dumps(asked.args["arguments"]) if "arguments" in asked.args else b""
-            writes.refused(self.controller, self.ledger, _refused_request(asked, given), refused.reason)
+            writes.refused(self.controller, self.ledger, _refused_request(asked, principal, given), refused.reason)
             raise
 
-    async def _write(self, asked: wire.Line) -> Arguments:
+    async def _write(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
         """Perform the request of a write."""
-        request = self._written(asked)
+        request = self._written(asked, principal)
         action = request.action
         assert action is not None
         # what is done is what was authorized; disabled, it is what the verb is named for
@@ -264,17 +302,18 @@ class Admin:
         commands.bind(self.controller, self.ledger, request)
         return commands.reply(command, await commands.answered(self.controller, self.ledger, command))
 
-    async def _list(self, kind: str, asked: wire.Line) -> Arguments:
-        arguments = self._asked(asked)
-        page = self.ledger.read(
+    async def _list(self, kind: str, asked: wire.Line, principal: audit.Principal) -> Arguments:
+        arguments = self._asked(asked, principal)
+        page = self._snapshot(
+            principal,
             lambda view: listing.list_page(
                 view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run_id=arguments.get("run")
             )
         )
         return {"items": list(page.items), "cursor": page.next_cursor}
 
-    async def _nodes(self, asked: wire.Line) -> Arguments:
-        self._asked(asked)
+    async def _nodes(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
+        self._asked(asked, principal)
         def look(view: View) -> list[dict[str, Any]]:
             registered = dict(view.rows("SELECT name, installation FROM nodes"))
             revoked = {name for (name,) in view.rows("SELECT name FROM nodes WHERE revoked_generation IS NOT NULL")}
@@ -297,10 +336,10 @@ class Admin:
                 })
             return found
 
-        return {"items": self.ledger.read(look)}
+        return {"items": self._snapshot(principal, look)}
 
-    async def _catalogue(self, asked: wire.Line) -> Arguments:
-        self._asked(asked)
+    async def _catalogue(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
+        self._asked(asked, principal)
         def look(view: View) -> Arguments:
             stop = view.one("SELECT cause, evidence, generation FROM stop WHERE id = 1")
             return {
@@ -332,7 +371,7 @@ class Admin:
                 ],
             }
 
-        return self.ledger.read(look)
+        return self._snapshot(principal, look)
 
     async def _backup(self, request: audit.Request) -> Arguments:
         """The journalled write: ``started`` commits before the file is made, and its outcome after."""
@@ -400,14 +439,14 @@ def _unauthenticated(asked: wire.Line) -> audit.Request:
     return audit.Request(None, "socket", action)
 
 
-def _refused_read(asked: wire.Line) -> audit.Request:
-    """A refused read of `local`: its action, and the run it asked about when that is a run's id."""
+def _refused_read(asked: wire.Line, principal: audit.Principal) -> audit.Request:
+    """A refused read of `principal`: its action, and the run it asked about when that is a run's id."""
     run = asked.args.get("run")
     target = run if isinstance(run, str) and engine_records.is_run_id(run) else None
-    return audit.Request(audit.LOCAL, "socket", policy.VERB_ACTIONS[asked.verb], target)
+    return audit.Request(principal, "socket", policy.VERB_ACTIONS[asked.verb], target)
 
 
-def _refused_request(asked: wire.Line, given: bytes) -> audit.Request:
+def _refused_request(asked: wire.Line, principal: audit.Principal, given: bytes) -> audit.Request:
     """What the row of a write refused before its transition says of it. `given` is what a `command` has as
     its ``arguments``, whatever they are, and empty when it has none; an `abort` never has any."""
     action: str | None = asked.verb or None
@@ -417,10 +456,10 @@ def _refused_request(asked: wire.Line, given: bytes) -> audit.Request:
     named = asked.args.get("node" if asked.verb == "register" else "run")
     target = named if isinstance(named, str) and asked.verb != "backup" else None
     arguments = given if asked.verb == "command" else codec.canonical_arguments({})
-    return audit.Request(audit.LOCAL, "socket", action, target, arguments, asked.request_id)
+    return audit.Request(principal, "socket", action, target, arguments, asked.request_id)
 
 
-def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:
+def _request(asked: wire.Line, principal: audit.Principal, arguments: Arguments) -> audit.Request:
     """The request of a write whose arguments are typed, or the refusal of their shape."""
     verb = asked.verb
     action = policy.action_of(asked)
@@ -466,7 +505,7 @@ def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:
         length = len(data) + len((asked.request_id or "").encode()) + len(action.encode())
         if length > commands.MAX_COMMAND_BYTES:
             raise admin.Refused("bad_request", "id, kind and arguments are too long for a frame")
-    return audit.Request(audit.LOCAL, "socket", action, target, data, asked.request_id, given=given)
+    return audit.Request(principal, "socket", action, target, data, asked.request_id, given=given)
 
 
 async def _connection(served: Admin, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

@@ -660,7 +660,19 @@ CALLS: dict[str, str] = {
     # -- the controller: the admin verbs --
     "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
-    "controller.admin_server.Admin.handle": "Admin._verbs",
+    "controller.admin_server.Admin.handle": "Admin._authenticate Admin._verbs",
+    "controller.admin_server.Admin._authenticate": "&Admin._authenticate.judged controller.ledger.Ledger.read"
+    " Admin._tally",
+    "controller.admin_server.Admin._authenticate.judged": "controller.credentials.judge",
+    "controller.admin_server.Admin._snapshot": "&Admin._snapshot.judged controller.ledger.Ledger.read",
+    "controller.admin_server.Admin._snapshot.judged": "controller.authority.still_holds .look",
+    "controller.admin_server.Admin._list": "Admin._asked Admin._snapshot store.listing.list_page",
+    "controller.admin_server.Admin._nodes": "Admin._asked Admin._snapshot",
+    "controller.admin_server.Admin._catalogue": "Admin._asked Admin._snapshot",
+    "controller.admin_server.Admin._asked": "Admin._authorize",
+    "controller.credentials.judge": "_refused*5 controller.authority.standing controller.tokens.match",
+    "controller.credentials._refused": "!one_credential",
+    "controller.authority.still_holds": "standing !authority_at_commit",
     "controller.admin_server.Admin._authorize": "controller.policy.action_of controller.policy.allowed",
     "controller.admin_server.Admin._read": "controller.writes.refused Admin._tally",
     "controller.admin_server.Admin._tally": "controller.refusals.Refusals.tally",
@@ -687,7 +699,7 @@ CALLS: dict[str, str] = {
     " controller.audit.acceptance_rows",
     "controller.writes.commit": "&commit.decide commit.decide"
     " controller.ledger.Ledger.transition*3 !judged_in_one_step",
-    "controller.writes.commit.decide": ".judge controller.audit.refusal_rows",
+    "controller.writes.commit.decide": "controller.authority.still_holds .judge controller.audit.refusal_rows",
     "controller.writes.earlier": "!request_bound_once !retry_same_principal",
     "controller.audit.acceptance_rows": "_row",
     "controller.audit.replay_rows": "_row",
@@ -881,7 +893,7 @@ CALLS: dict[str, str] = {
 ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed causes_before_apply "
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed causes_before_apply "
         "codec_before_compare command_refused_offline "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
@@ -892,6 +904,7 @@ ENTRIES: dict[str, str] = {
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
+        "one_credential "
         "opening_always_fits other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
@@ -915,30 +928,34 @@ ENTRIES: dict[str, str] = {
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
     "controller.admin_server.Admin.handle":
-        "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed command_refused_offline "
-        "command_state_at_send judged_in_one_step "
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed "
+        "command_refused_offline command_state_at_send judged_in_one_step one_credential "
         "end_link_on_dead_frame key_change_closes_tokens key_change_ends_link "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
         "request_bound_once resend_only_if_assignable retry_same_principal "
         "resume_needs_verdict send_revalidates stop_admission",
+    # the reads, which the verb table holds as functions to run, one of them bound to its kind
+    "controller.admin_server.Admin._list": "authority_at_commit",
+    "controller.admin_server.Admin._nodes": "authority_at_commit",
+    "controller.admin_server.Admin._catalogue": "authority_at_commit",
     # an operator's line that is refused before it is a request; `handle` declares what a request comes to
     "controller.admin_server.Admin._read":
         "audit_with_write ledger_atomic",
     # the token writes, which the API alone offers
     "controller.tokens.create":
-        "audit_with_write judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
         " retry_same_principal",
     "controller.tokens.revoke":
-        "audit_with_write judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
     # the issue of an enrolment token, which the API alone offers, and its shape
     "controller.enrolment.issue":
-        "audit_with_write judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
         " stop_admission",
     "controller.enrolment.shape":
         "node_names_are_bounded",
     # a node's revocation, which the API alone offers
     "controller.enrolment.revoke":
-        "audit_with_write judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
+        "audit_with_write authority_at_commit judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
         " request_bound_once retry_same_principal",
     # the offline recovery of an admin token
     "controller.first_admin.recover":
@@ -1551,13 +1568,15 @@ def test_what_a_callback_is_handed_to_is_declared(package: Package) -> None:
 
 def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
     source = package.sources["controller.admin_server"]
-    ran = "await self._verbs[verb](arguments)"
+    ran = "await self._verbs[verb](arguments, principal)"
     assert source.count(ran) == 1
     entry = "controller.admin_server.Admin.handle"
     for left in ("self._verbs[verb]", "(self._verbs[verb], arguments)", "dict(self._verbs, verb=arguments)"):
         copy = package.changed("controller.admin_server", source.replace(ran, left))
         assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
-        lost = {f"{entry} no longer reaches {guard}" for guard in ENTRIES[entry].split()}
+        # the judgement of the credential, and the count of its refusal, come before any verb is looked up
+        before = {"audit_with_write", "ledger_atomic", "one_credential"}
+        lost = {f"{entry} no longer reaches {guard}" for guard in set(ENTRIES[entry].split()) - before}
         assert lost <= set(reach_problems(copy))
 
 

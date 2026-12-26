@@ -59,7 +59,7 @@ class Stored:
 
     @property
     def principal(self) -> audit.Principal:
-        return audit.Principal(self.token_id, self.name, self.role, self.actions)
+        return audit.Principal(self.token_id, self.name, self.role, self.actions, by_token=True)
 
 
 def mint(catalogue_id: str, prefix: str = PREFIX) -> Minted:

@@ -16,10 +16,35 @@ that address.
 
 ## Credentials
 
-No interface reads a credential or issues a token: whoever can open the admin socket is the principal
-`local`, whose role is `admin`, and can ask it anything the socket offers. The controller starts only with
-`auth` `none`, whose TCP listeners are all on loopback. `none` trusts every local process that can reach a
-listener.
+No interface issues a token. The controller starts only with `auth` `none`, whose TCP listeners are all on
+loopback: no credential is accepted, and whoever can open the admin socket is the principal `local`, whose
+role is `admin`, and can ask it anything the socket offers. `none` trusts every local process that can
+reach a listener.
+
+### The judgement of a credential
+
+One function judges what a request presented, for both interfaces
+(`ralphd.dist.controller.credentials`): the admin socket's line member `token`, or the values of the
+`Authorization` headers, of which there is one, `Bearer <token>`.
+
+| Presented | `auth` `token` | `auth` `none` |
+|---|---|---|
+| nothing | `401` `credential_required` | the principal `local` |
+| two `Authorization` headers, another scheme or no token | `400` `bad_credential_shape` | `400` `bad_credential_shape` |
+| a token that no digest of the catalogue matches, or no token's shape | `401` `invalid` | `400` `bad_credential_shape` |
+| a token of another controller | `401` `wrong_controller` | `400` `bad_credential_shape` |
+| a revoked token | `401` `revoked` | `400` `bad_credential_shape` |
+| an expired token | `401` `expired` | `400` `bad_credential_shape` |
+| a token that holds | the principal of its id, with its role and actions | `400` `bad_credential_shape` |
+
+`wrong_controller`, `revoked` and `expired` are told only once the secret matched. A refused credential
+never falls back to another principal (`one_credential`), and the refusal is counted for nobody.
+
+Authority holds at the commit. A token's expiry, by the controller's clock, and its revocation are judged
+again in the ledger transition that commits a write or answers its replay, and in the catalogue snapshot
+of a read (`authority_at_commit`): a write falls wholly before or wholly after a revocation. A write
+refused there commits its refusal row and nothing else. A command bound before a revocation is still
+delivered.
 
 ### API tokens
 
@@ -114,10 +139,10 @@ request binding and the audit row are one ledger transition, a replay included.
 
 | Step | What is judged | Refusals |
 |---|---|---|
-| 1 | the credential, the line's `token`, before anything but the line's members is read | `400` `bad_credential_shape` |
+| 1 | the credential, the line's `token`, before anything but the line's members is read | `400` `bad_credential_shape`, `401` `credential_required`, `401` `invalid`, `401` `expired`, `401` `revoked`, `401` `wrong_controller` |
 | 2 | the policy on the action; a verb or a command kind with no action | `403` `not_allowed`, `400` `unknown_verb`, `400` `unknown_command_kind`, `400` `bad_request` (an empty kind, or `abort` as a kind) |
 | 3 | the shape: the arguments, a command's size, the request id's presence, the run id | `400` `bad_request`, `400` `request_id_required`, `400` `bad_run` |
-| 4 | the credential again (`local` presents none) | none |
+| 4 | a token's expiry and revocation again (`local` has no token) | `401` `expired`, `401` `revoked` |
 | 5 | the request id of a write: a bound one answers its outcome or is refused, a new one goes on | `409` `command_id_reused` |
 | 6 | the target of an action on one run | `404` `run_not_found` |
 | 7 | the stop, then the run's hold | `503` `stopped`, `409` `held` |

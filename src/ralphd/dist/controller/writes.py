@@ -3,7 +3,8 @@ B.7).
 
 `commit` runs a write's decision as one ledger transition, which holds its judgement (B.2 steps 4 to
 8), its effect, its request binding and its audit row (``ralphd.dist.controller.audit``)
-[``judged_in_one_step``]. A refusal the decision raises is what the transition decides:
+[``judged_in_one_step``]. It begins with the credential again (step 4,
+``ralphd.dist.controller.authority``), for a new write and for a replay. A refusal the decision raises is what the transition decides:
 the refusal's own row and nothing else, raised again once that row is committed. A write refused before
 its transition, for its shape, has its row from `refused`.
 
@@ -22,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit
+from ralphd.dist.controller import audit, authority
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.protocol import codec, seam
@@ -62,6 +63,7 @@ def commit(controller: Controller, ledger: Ledger, request: audit.Request, *, ju
 
     def decide(view: View) -> Decision:
         try:
+            authority.still_holds(view, request.principal, now=controller.clock.time())
             return judge(view, at)
         except admin.Refused as refusal:
             return Decision(audit.refusal_rows(request, at=at, reason=refusal.reason), [refusal])

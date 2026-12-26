@@ -305,6 +305,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "no_token_per_restart": (_row("writes", "no_token_per_restart", "a_restart_after_the_mark", MINT),),
     "judged_in_one_step": (_row("writes", "judged_in_one_step", "a_stop_before_the_write", "J7"),),
+    "one_credential": (
+        _row("writes", "one_credential", "an_invalid_token", REFUSAL)._replace(codes=("invalid",)),
+    ),
+    "authority_at_commit": (
+        _row("writes", "authority_at_commit", "a_revocation_before_the_write", REFUSAL)._replace(codes=("revoked",)),
+    ),
     "refused_dials_are_bounded": (
         _row("writes", "refused_dials_are_bounded", "a_name_again_and_one_name_too_many", REFUSAL)._replace(
             codes=("node_unknown",)

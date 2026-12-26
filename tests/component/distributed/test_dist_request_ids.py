@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import json
 import threading
 from collections.abc import AsyncIterator
@@ -384,7 +383,7 @@ async def test_a_legacy_id_is_refused_for_a_command_and_for_every_other_action(s
 async def as_principal(one: Socketed, principal: audit.Principal, verb: str, request: dict) -> None:
     """The write of the line, asked of the ledger by `principal`: the socket knows `local` alone."""
     line = wire.decode_envelope(socket_line.line({"verb": verb, "id": ID, **request}))
-    asked = dataclasses.replace(admin_server._request(line, wire.decode_args(line, policy.KINDS)), principal=principal)
+    asked = admin_server._request(line, principal, wire.decode_args(line, policy.KINDS))
     await one.admin._effects.get(asked.action, one.admin._bound)(asked)
 
 

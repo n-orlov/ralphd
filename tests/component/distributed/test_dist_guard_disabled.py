@@ -230,6 +230,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a start with a verb that names no action was not refused unlisted_route",
     ("no_token_per_restart", "a_restart_after_the_mark"):
         "mint: a start after the first-admin mark made another token",
+    ("one_credential", "an_invalid_token"):
+        "refusal: an invalid credential was not refused invalid",
+    ("authority_at_commit", "a_revocation_before_the_write"):
+        "refusal: a write whose token was revoked after it authenticated was not refused revoked",
     ("judged_in_one_step", "a_stop_before_the_write"):
         "J7: a job was submitted under a stop that committed before its write",
     ("refused_dials_are_bounded", "a_name_again_and_one_name_too_many"):

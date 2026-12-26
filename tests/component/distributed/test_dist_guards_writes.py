@@ -19,8 +19,10 @@ from ralphd.dist.controller import admin_server, audit, delivery, first_admin, l
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import line as wire
 from ralphd.testing.distfake import manifests, nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
+from tests.component.distributed.test_dist_authority import between, token
 from tests.component.distributed.test_dist_manifest_admission import Connection
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
 
@@ -81,6 +83,31 @@ def test_guard_no_token_per_restart(state, served):
         first_admin.start_step(served.controller, served.ledger, str(path))
     assert (path.exists(), len(served.rows("SELECT token_id FROM api_tokens"))) == (False, 1), (
         "mint: a start after the first-admin mark made another token"
+    )
+
+
+@pytest.mark.parametrize("credential", ["an_invalid_token"])
+def test_guard_one_credential(credential, served):
+    served.controller.auth = "token"
+    unknown = f"rdc_t_{served.id}_{'0' * 32}_{'1' * 64}"
+    line = wire.encode_line("submit", {"run": "run-1", "payload": {}}, token=unknown, request_id="r-1")
+    with nominated.transition():
+        reply = served.raw(line)
+    assert (reply, served.rows("SELECT job_id FROM jobs")) == (refused("invalid", 401), []), (
+        "refusal: an invalid credential was not refused invalid"
+    )
+
+
+@pytest.mark.parametrize("moment", ["a_revocation_before_the_write"])
+def test_guard_authority_at_commit(moment, served, monkeypatch):
+    served.controller.auth = "token"
+    made = token(served)
+    line = wire.encode_line("submit", {"run": "run-1", "payload": {}}, token=made, request_id="r-1")
+    between(served, monkeypatch, made, "revoked")
+    with nominated.transition():
+        reply = served.raw(line)
+    assert (reply, served.rows("SELECT job_id FROM jobs")) == (refused("revoked", 401), []), (
+        "refusal: a write whose token was revoked after it authenticated was not refused revoked"
     )
 
 

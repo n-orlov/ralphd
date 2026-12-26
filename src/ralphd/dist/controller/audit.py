@@ -33,12 +33,14 @@ INDETERMINATE = "indeterminate"
 @dataclass(frozen=True)
 class Principal:
     """Who a request is by: a token's id, or one of B.7's fixed names. `actions`, when a token is
-    narrowed, is all it may do of its role's."""
+    narrowed, is all it may do of its role's. `by_token` says that a token made it, whose expiry and
+    revocation are judged again where the request takes effect (B.4)."""
 
     id: str
     name: str
     role: str | None
     actions: frozenset[str] | None = None
+    by_token: bool = field(default=False, compare=False)
 
 
 LOCAL = Principal("local", "local", "admin")

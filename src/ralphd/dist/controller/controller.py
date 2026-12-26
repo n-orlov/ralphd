@@ -62,6 +62,7 @@ class Controller:
         token_default_days: int = TOKEN_DEFAULT_DAYS,
         token_max_days: int = TOKEN_MAX_DAYS,
         node_auth: str = "key",
+        auth: str = "none",
         max_unwelcomed: int = MAX_UNWELCOMED,
     ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
@@ -70,6 +71,7 @@ class Controller:
         `request_timeout` how long a command request waits for its answer. `token_default_days` is the
         life of an API token created without one, `token_max_days` the longest it may be given. `node_auth`
         is the worker listener's mode: only under ``none`` does a node without a key open a link.
+        `auth` is the mode of a client's credential (B.3): the start gives it from the configuration.
         `max_unwelcomed` bounds the worker connections that have no welcome yet."""
         self.clock = clock
         self.retransmit_interval = retransmit_interval
@@ -77,6 +79,7 @@ class Controller:
         self.token_default_days = token_default_days
         self.token_max_days = token_max_days
         self.node_auth = node_auth
+        self.auth = auth
         self.max_unwelcomed = max_unwelcomed
         # each worker connection that has no welcome yet, with its deadline
         self.unwelcomed: dict[Any, Any] = {}

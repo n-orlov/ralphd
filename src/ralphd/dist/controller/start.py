@@ -302,6 +302,7 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 token_default_days=config["token_default_days"],
                 token_max_days=config["token_max_days"],
                 node_auth=config["node_auth"],
+                auth=config["auth"],
                 max_unwelcomed=config["max_unwelcomed_connections"],
             )
             ledger = Ledger(conn)

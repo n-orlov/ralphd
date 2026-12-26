@@ -256,8 +256,10 @@ def test_revoking_is_final_and_keeps_the_id(made):
     assert set(ended) == {"id", "revoked_at"} and ended["id"] == first["id"]
     assert made.match(first["token"]).revoked_at == at
     made.served.controller.clock.advance(60)
-    assert made.revoke(first["id"], by=by, ident="r-1") == ended
+    # the token that asked is gone, so its retry is not told the outcome (B.4)
+    assert refusal(lambda: made.revoke(first["id"], by=by, ident="r-1")) == "revoked"
     assert made.revoke(first["id"], ident="r-2") == ended  # a second revocation moves nothing
+    assert made.revoke(first["id"], ident="r-2") == ended  # and its retry answers the same
     assert made.served.rows("SELECT token_id, revoked_at FROM api_tokens") == [(first["id"], at)]
     assert made.create(role="admin")["id"] != first["id"]
     assert refusal(lambda: made.revoke("0" * 32)) == "token_not_found"

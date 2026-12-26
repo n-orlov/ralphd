@@ -305,7 +305,9 @@ front of it (see [The worker listener](#the-worker-listener)).
 
 The controller serves a Unix socket, `admin_socket` in its configuration (put it beside the catalogue),
 mode `0600`, set before it listens. There is no TCP listener and, with `auth: none`, no authentication:
-whoever can open the socket is the principal `local`, role admin. A request is one line holding one JSON
+whoever can open the socket is the principal `local`, role admin. With `auth: token` the line's token is
+the principal, judged as [a credential is](controller-api.md#the-judgement-of-a-credential) and again at
+the commit. A request is one line holding one JSON
 object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
 the object `args` of the verb's arguments are always there, `id` is the request id, which every write
 needs, and `token` is the line's one credential. With `auth: none` no credential is accepted: a line with a
@@ -434,6 +436,7 @@ under it, and nothing that the stop bars becomes possible through them.
 | Status | Reasons |
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target`, `node_key_missing` |
+| 401 | `credential_required`, `invalid`, `expired`, `revoked`, `wrong_controller` |
 | 403 | `not_allowed` |
 | 404 | `run_not_found`, `token_not_found`, `node_not_found` |
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
@@ -2242,6 +2245,8 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`no_plaintext_off_loopback`] | `plaintext_off_loopback` |
 | [`private_directories`] | `directory_not_private` |
 | [`node_names_are_bounded`] | `bad_request` |
+| [`one_credential`] | `invalid` |
+| [`authority_at_commit`] | `revoked` |
 | [`no_wider_delegation`] | `not_allowed` |
 | [`refused_dials_are_bounded`] | `node_unknown` |
 | [`opening_always_fits`] | `opening_too_long` |
