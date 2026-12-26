@@ -258,3 +258,21 @@ def test_a_root_search_is_a_flat_search_of_the_whole_tree():
     """, responses=[{"match": "/artifacts?", "body": _PAGE}])
     assert "q=zz" in out["last"] and "top=1" not in out["last"]
     assert "dir=" not in out["last"]
+
+
+def test_a_link_row_and_its_preview_offer_no_download():
+    page = {**_PAGE, "total": 1, "entries": [
+        {"path": "a.txt", "name": "a.txt", "kind": "link", "size": None, "mtime": None,
+         "sizeDisplay": "(link)", "key": None, "title": ""}]}
+    out = _run("""
+      const dlg = await api.openArtifactBrowser('r');
+      const row = byClass(dlg, 'artifact-row').map(text);
+      byClass(dlg, 'artifact-row-open')[0].click();
+      await new Promise((r) => setImmediate(r));
+      console.log(JSON.stringify({row, downloads: byClass(dlg, 'artifact-download').length,
+        pre: byClass(dlg, 'artifact-preview-text').map(text)}));
+    """, responses=[{"match": "/artifacts/a.txt", "body": {"kind": "link", "text": "a link: not followed"}},
+                    {"match": "/artifacts?", "body": page}])
+    assert out["row"] == ["a.txt (link)"]
+    assert out["downloads"] == 0
+    assert out["pre"] == ["a link: not followed"]

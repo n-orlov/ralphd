@@ -1177,6 +1177,9 @@ async function loadArtifacts(runId) {
 // `allow-same-origin` -- so the document runs nothing and has an opaque origin.
 const ARTIFACT_PAGE_LIMIT = 200;
 const ARTIFACT_KIND_DIR = "dir";
+// A link the job left in artifacts/: the server never follows it, so it has
+// nothing to download.
+const ARTIFACT_KIND_LINK = "link";
 const ARTIFACT_KIND_HTML = "html";
 const ARTIFACT_KIND_MARKDOWN = "markdown";
 const ARTIFACT_KIND_JSON = "json";
@@ -1901,7 +1904,7 @@ async function openArtifactBrowser(runId) {
         ]));
         continue;
       }
-      list.appendChild(h("div", { class: "artifact-row" }, [
+      const row = h("div", { class: "artifact-row" }, [
         h("button", {
           type: "button", class: "artifact-row-open", "data-file": path,
           title: String(e.title || ""),
@@ -1910,9 +1913,12 @@ async function openArtifactBrowser(runId) {
           h("span", { class: "artifact-path" }, [st.q || !st.dir ? path : String(e.name || path)]),
           h("span", { class: "muted artifact-size" }, [" " + String(e.sizeDisplay || "")]),
         ]),
-        h("a", { class: "artifact-download", href: artifactDownloadPath(runId, path),
-                 download: String(e.name || path) }, ["download"]),
-      ]));
+      ]);
+      if (e.kind !== ARTIFACT_KIND_LINK) {
+        row.appendChild(h("a", { class: "artifact-download", href: artifactDownloadPath(runId, path),
+                                 download: String(e.name || path) }, ["download"]));
+      }
+      list.appendChild(row);
     }
     const first = total === 0 ? 0 : body.offset + 1;
     const last = body.offset + entries.length;
@@ -1949,9 +1955,11 @@ async function openArtifactBrowser(runId) {
   const previewFile = async (entry) => {
     preview.innerHTML = "";
     preview.appendChild(h("h4", { class: "artifact-preview-title" }, [String(entry.path || "")]));
-    preview.appendChild(h("a", { class: "artifact-download",
-      href: artifactDownloadPath(runId, String(entry.path || "")),
-      download: String(entry.name || entry.path || "") }, ["download"]));
+    if (entry.kind !== ARTIFACT_KIND_LINK) {
+      preview.appendChild(h("a", { class: "artifact-download",
+        href: artifactDownloadPath(runId, String(entry.path || "")),
+        download: String(entry.name || entry.path || "") }, ["download"]));
+    }
     const { ok, body } = await getJSON(
       `/api/runs/${encodeURIComponent(runId)}/artifacts/` +
       encodeURIComponent(String(entry.path || "")));

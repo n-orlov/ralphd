@@ -551,8 +551,10 @@ docker run -d --name ralphd-<run-id> --init \
   a FIFO or device is refused without waiting. Size and content of an opened
   file are those of the same file. A name that is absolute or has a `..`
   component is refused. `list_run_dir` and `run_dir_kind` name a link as a
-  link. Not every read that the CLI, the hub and the callbacks make in a run
-  directory goes through these helpers.
+  link. `walk_run_dir` lists a whole tree that way and `stat_dir_in_run_dir`
+  gives the times of a directory. The artifact readers (§12.1) use them. Not
+  every read that the CLI, the hub and the callbacks make in a run directory
+  goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -9678,7 +9680,9 @@ panel's own name/text fields are cleared on a successful answer.
   `artifacts-raw`. `GET /api/runs/<id>/artifacts-download/<path...>` streams
   the whole file, of any size or kind, with `Content-Disposition: attachment`.
   A name containing `..` (also as `%2e%2e`), a leading `/` or a NUL is refused
-  with `404` by every route that takes a name.
+  with `404` by every route that takes a name. A link is listed as kind `link`
+  with `size` and `mtime` `null`; the file routes answer for it as for a file
+  that does not exist and say that it is a symbolic link (§12.1).
 - **Router calls panel** — behind a native `<details>`/`<summary>` disclosure
   (task 022, P, #80), this run's own router decisions: `GET /api/runs/<id>/
   router` → `{runId, routerCalls: [...]}`, the very entries `ralphctl router
@@ -10103,7 +10107,20 @@ file through the 1 MiB `ARTIFACT_PREVIEW_MAX_BYTES` cap (`artifact_entry`
 carries `truncated: true` and the full size when the file is larger), serves an
 image under `ARTIFACT_INLINE_MAX_BYTES` (5 MiB), and hands out any file whole
 as an attachment (`artifact_download`). Every one of those resolves its name
-through `artifact_relpath`, the one guard.
+through `artifact_relpath`, the one guard. A backslash is a character of a name
+like any other.
+
+**No link is followed (v0.45 requirements B.1, B.3).** The artifact readers reach
+a file only through the run directory helpers, checked from the run directory
+down, so a link in `artifacts/`, one of its subdirectories or `artifacts/` in
+place of the directory leads nowhere. `ls` and the hub's listing show a link by
+name, of kind `link` (`ARTIFACT_KIND_LINK`), with `(link)` for a size and no
+target; a linked directory is one such entry and is not entered. `show` and the
+hub's file routes answer for a link, or for a path behind one, as for a file
+that does not exist, and say that it is a symbolic link. `pull` copies the
+regular files, names each skipped link on stderr and exits 0. Where `artifacts/`
+itself is a link there is nothing to list, and `pull` names it as skipped. A
+FIFO or device is treated as absent.
 
 **Markdown previews (v0.43 requirement D.1).** The hub renders a `.md` preview
 (`kind: markdown`) as DOM instead of a `<pre>` text node. The renderer is
@@ -10212,7 +10229,9 @@ artifacts copied to ./out
 
 `ls` walks the tree recursively and prints size + path relative to
 `artifacts/`, sorted, or `(no artifacts)`. `pull <dest>` (default `./artifacts`)
-copies the tree with `copytree(..., dirs_exist_ok=True)`. **Both work on a dead
+copies its directories and regular files, with their mode and times, into a
+destination that may exist; a file that cannot be copied is exit 1. Links are
+handled as above. **Both work on a dead
 run**: nothing goes through the container's HTTP API, so artifacts survive the
 container exactly as long as the run dir does. `ralphctl rm` deletes the run dir
 and the config dir together, artifacts included — pull first.

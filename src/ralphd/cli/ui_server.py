@@ -149,6 +149,9 @@ from ..engine.state import (
     task_totals_zero,
     task_transition_history,
     tasks_read_notice,
+    ARTIFACT_LINK,
+    artifact_is_link,
+    open_in_run_dir,
 )
 from ..log_merge import (
     NO_TRANSCRIPT,
@@ -1164,7 +1167,8 @@ def _artifact_page_entry(entry: dict) -> dict:
         display = f"{n:,} file" + ("" if n == 1 else "s")
     else:
         display = format_artifact_size(
-            {"exists": True, "bytes": entry.get("size", 0)})
+            {"exists": True, "bytes": entry.get("size", 0),
+             "kind": entry.get("kind")})
     return {**entry, "key": artifact_key(entry.get("path")),
             "title": artifact_title(entry.get("path")),
             "sizeDisplay": display}
@@ -2993,18 +2997,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_attachment(self, file: Path, size: int, filename: str) -> None:
-        """Stream `file` (`size` bytes) as `Content-Disposition: attachment`.
-        The filename is ASCII-quoted with an RFC 5987 `filename*` for the
-        real name, so no run-written name can inject a header."""
+    def _send_attachment(self, run_dir: Path, name: str, filename: str) -> None:
+        """Stream the regular file `run_dir/name` as `Content-Disposition:
+        attachment`, following no link below `run_dir`. The filename is
+        ASCII-quoted with an RFC 5987 `filename*` for the real name, so no
+        run-written name can inject a header."""
         try:
-            fh = file.open("rb")
-        except OSError:
+            fh = open_in_run_dir(run_dir, name)
+        except (OSError, ValueError):
             self._send_bytes(b"not found\n", 404, "text/plain", nosniff=True)
             return
         ascii_name = "".join(c if c.isascii() and c.isprintable()
                              and c not in '"\\;' else "_" for c in filename)
         with fh:
+            size = os.fstat(fh.fileno()).st_size
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))
@@ -3159,7 +3165,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The name is resolved by the ONE resolver
                 # (`state.artifact_relpath`, via `artifact_download`); a name it
                 # refuses (traversal, absolute, NUL) and a file that is not
-                # there both answer 404. The bytes are streamed in chunks, never
+                # there both answer 404, and so does a link, saying so. The bytes are streamed in chunks, never
                 # read whole, and are never served inline (`attachment` +
                 # `nosniff` + an opaque content type).
                 run_id = segs[2]
@@ -3170,10 +3176,13 @@ class Handler(BaseHTTPRequestHandler):
                 name = "/".join(unquote(s) for s in segs[4:])
                 dl = artifact_download(reg / "runs" / run_id, name)
                 if dl is None:
-                    self._send_bytes(b"not found\n", 404, "text/plain",
-                                     nosniff=True)
+                    why = (f": {ARTIFACT_LINK}" if artifact_is_link(
+                        reg / "runs" / run_id, name) else "")
+                    self._send_bytes(f"not found{why}\n".encode(), 404,
+                                     "text/plain", nosniff=True)
                     return
-                self._send_attachment(dl["file"], dl["size"], dl["filename"])
+                self._send_attachment(reg / "runs" / run_id, dl["name"],
+                                      dl["filename"])
                 return
             if (len(segs) == 4 and segs[:2] == ["api", "runs"]
                     and segs[3] == "artifacts-summary"):

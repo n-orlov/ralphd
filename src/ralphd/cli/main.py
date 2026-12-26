@@ -10,6 +10,7 @@ import atexit
 import bisect
 import contextlib
 import dataclasses
+import errno
 import functools
 import hashlib
 import http.client
@@ -207,6 +208,12 @@ from ..engine.state import (
     utc_from_epoch,
     utcnow,
     write_amendment,
+    ARTIFACT_KIND_LINK,
+    ARTIFACT_LINK,
+    ARTIFACTS_DIR_NAME,
+    RUN_DIR_DIR,
+    RUN_DIR_LINK,
+    walk_run_dir,
 )
 from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
@@ -10585,6 +10592,62 @@ def cmd_docs(args):
 _DEFAULT_ARTIFACTS_DEST = "./artifacts"
 
 
+def _die_no_artifact(run_id: str, entry: dict) -> None:
+    """Exit 1 for an artifact that is not there to read: never written, or a
+    link, which is not followed."""
+    why = (ARTIFACT_LINK if entry["kind"] == ARTIFACT_KIND_LINK
+           else RUN_DOCUMENT_ABSENT)
+    present = [e["path"] for e in artifact_entries(run_root(run_id))
+               if e["kind"] != ARTIFACT_KIND_LINK]
+    die(1, f"run {run_id} has no artifacts/{entry['path']} ({why}; on disk: "
+           f"{', '.join(present) if present else 'nothing'})")
+
+
+def _pull_artifacts(root: Path, dest: Path) -> list[str]:
+    """Copy the regular files and the directories of the run's `artifacts/` into
+    `dest`, following no link below the run directory and naming each link on
+    stderr. Returns what could not be copied."""
+    failed: list[str] = []
+
+    def skipped(name: str) -> None:
+        print(f"ralphctl: skipped a link: {name}", file=sys.stderr)
+
+    def cannot(rel: str, exc: OSError) -> None:
+        failed.append(f"{ARTIFACTS_DIR_NAME}/{rel}: {exc.strerror}")
+
+    if run_dir_kind(root, ARTIFACTS_DIR_NAME) == RUN_DIR_LINK:
+        skipped(ARTIFACTS_DIR_NAME)
+        return failed
+    for rel, kind in walk_run_dir(root, ARTIFACTS_DIR_NAME, onerror=cannot):
+        name, target = f"{ARTIFACTS_DIR_NAME}/{rel}", dest / rel
+        try:
+            if kind == RUN_DIR_LINK:
+                skipped(name)
+            elif kind == RUN_DIR_DIR:
+                target.mkdir(exist_ok=True)
+            elif kind == RUN_DIR_FILE:
+                _copy_run_file(root, name, target)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                skipped(name)
+            else:
+                cannot(rel, exc)
+    return failed
+
+
+def _copy_run_file(root: Path, name: str, target: Path) -> None:
+    """Copy the regular file `root/name`, with its mode and times, to `target`."""
+    with open_in_run_dir(root, name) as source:
+        found = os.fstat(source.fileno())
+        # `dest` may be the run's own `artifacts/`: opening would empty the file
+        if target.exists() and os.path.samestat(found, target.stat()):
+            raise OSError(errno.EINVAL, "source and destination are the same file")
+        with target.open("wb") as copy:
+            shutil.copyfileobj(source, copy)
+    os.chmod(target, stat_mod.S_IMODE(found.st_mode))
+    os.utime(target, ns=(found.st_atime_ns, found.st_mtime_ns))
+
+
 def cmd_artifacts(args):
     """What the job left behind in `artifacts/` (task 023, #18.3).
 
@@ -10604,7 +10667,9 @@ def cmd_artifacts(args):
     if args.action == "pull":
         dest = Path(args.name or _DEFAULT_ARTIFACTS_DEST)
         dest.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(root / "artifacts", dest, dirs_exist_ok=True)
+        failed = _pull_artifacts(root, dest)
+        if failed:
+            die(1, f"could not copy every artifact to {dest}: {'; '.join(failed)}")
         out(args, {"pulled": str(dest)}, f"artifacts copied to {dest}")
         return
     if args.action == "show":
@@ -10618,10 +10683,7 @@ def cmd_artifacts(args):
                    f"{', '.join(artifact_names())}, or a path under "
                    "artifacts/)")
         if not entry["exists"]:
-            present = [e["path"] for e in artifact_entries(root)]
-            die(1, f"run {args.run_id} has no artifacts/{entry['path']} "
-                   f"({RUN_DOCUMENT_ABSENT}; on disk: "
-                   f"{', '.join(present) if present else 'nothing'})")
+            _die_no_artifact(args.run_id, entry)
         text = artifact_text(entry)
         if args.json:
             # `text` is the same complete rendering the human output prints
@@ -10898,11 +10960,8 @@ def _suggestions_target(args) -> Path:
 def _suggestions_diff(run_id: str) -> dict:
     """The run's `suggestions.diff` artifact entry, or exit 1 saying so."""
     entry = artifact(run_root(run_id), "suggestions")
-    if entry is None or not entry["exists"]:
-        present = [e["path"] for e in artifact_entries(run_root(run_id))]
-        die(1, f"run {run_id} has no artifacts/{artifact_relpath('suggestions')}"
-               f" ({RUN_DOCUMENT_ABSENT}; on disk: "
-               f"{', '.join(present) if present else 'nothing'})")
+    if not entry["exists"]:
+        _die_no_artifact(run_id, entry)
     return entry
 
 

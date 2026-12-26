@@ -3644,6 +3644,18 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
   containing `..` — is a usage error (`2`), decided once in
   `ralphd.engine.state.artifact_relpath` because the hub (task 024) puts that
   string in a URL.
+- **No link is followed**, in any component of the path below the run directory.
+  `ls` shows a link by name with `(link)` in the size column (`--json`: `kind`
+  `link`, `exists` `false`, `bytes` `null`) and never its target; a linked
+  directory is listed as one link and its content is not. `show` on a link, or
+  on a path behind one, exits `1` as for a file that is not there and says it is
+  a symbolic link. `pull` copies the regular files and directories, names each
+  link it skips on stderr and exits `0`. When `artifacts/` itself is a link,
+  `ls` lists nothing and `pull` names `artifacts` as skipped. A FIFO or device
+  is left out. `pull` exits `1` when a file cannot be copied, for example when
+  the destination is the run's own `artifacts/`.
+- **A name is used as it is**: a backslash is a character of a file name like
+  any other.
 - **A binary artifact is described, never printed**: `show` on a screenshot
   prints `(binary file -- copy it out with ralphctl artifacts <run> pull)`
   instead of spraying the terminal. A file that exists but is blank prints
@@ -3652,13 +3664,14 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
 - **Purely on-disk, no container needed and no snapshot notice**, like
   `ralphctl docs`/`iteration`: the agent writes these files into a directory the
   host holds, so a live run and one whose container is long gone read
-  identically. `pull` has always worked that way and still does.
+  identically. `pull` works that way too.
 - `--json` on the listing prints `{runId, artifacts: [...]}` with
   `path`/`key`/`title`/`file`/`available`/`exists`/`bytes`/`isText` and **no
   bodies** (a listing must not ship the artifacts themselves — the hub polls
   it); `--json show <artifact>` adds `body` and `text`, the complete rendering
   the human view prints; `--json pull` prints `{pulled}`.
-- Exit codes: `0` · `1` the named artifact is not there · `2` not an artifact
+- Exit codes: `0` · `1` the named artifact is not there, is a link, or a file
+  could not be pulled · `2` not an artifact
   name (the message lists the well-known ones) · `3` run not found. Pinned by
   `tests/component/cli/test_cli_artifacts.py`.
 - The listing and the header block are worded ONCE, by
@@ -5721,7 +5734,8 @@ JSON endpoints served under `/api/`:
   root). The listing stats files and never opens one, so a poll never ships or
   sniffs a body. `notice` is `(no artifacts)` —
   `state.NO_ARTIFACTS`, the line `ralphctl artifacts <run> ls` prints — for a
-  run that produced nothing, else `""`. `GET .../artifacts/<path>` is the text
+  run that produced nothing, else `""`. A link is an entry of kind `link` with
+  `size` and `mtime` `null`, `sizeDisplay` `(link)` and no target. `GET .../artifacts/<path>` is the text
   view: it reads at most `state.ARTIFACT_PREVIEW_MAX_BYTES` (1 MiB) and adds
   `content` (the text), `truncated` (`true` when the file is larger; `bytes` is
   always the full size), `summaryLines` and `text` — the dialog body, what
@@ -5736,14 +5750,17 @@ JSON endpoints served under `/api/`:
   never a file from elsewhere on the host. On-disk only, with no `live` flag
   (the agent writes these files into a directory this host holds); a binary
   artifact answers with the `(binary file …)` wording, and one that is no
-  longer there with `(not written)` rather than a `404`. `404` for an unknown
+  longer there with `(not written)` rather than a `404`. A link, or a path
+  behind one, answers like a file that is not there, with `kind` `link`,
+  `bytes` `null` and `(a symbolic link: not followed)` as its body. `404` for an unknown
   run id or a name that cannot address an artifact at all.
 - `GET /api/runs/<id>/artifacts-download/<path...>` — the whole file, of any
   size or kind, streamed as `Content-Disposition: attachment` with
   `Content-Type: application/octet-stream` and `X-Content-Type-Options:
   nosniff`. The name goes through `state.artifact_relpath` (via
   `state.artifact_download`), like every artifact route; a refused name, a
-  missing file or an unknown run id is a `404`.
+  missing file, a link or an unknown run id is a `404`, and for a link the
+  answer says that it is one.
 - `GET /api/runs/<id>/artifacts-raw/<path>` — the raw byte route (task 023,
   issue #54) an `<img src>` can point at directly, since a dialog cannot embed
   an image from a JSON endpoint. Same name shape as `artifacts` above (one
@@ -5759,8 +5776,8 @@ JSON endpoints served under `/api/`:
   `image/webp`); every answer carries `X-Content-Type-Options: nosniff`.
   Anything else — text, opaque binary, a name that was never written, or an
   image over the size cap — answers `200` with today's `pull` wording
-  (`state.ARTIFACT_BINARY`) as plain text instead of a stream of bytes a
-  browser cannot make sense of; only a name `state.artifact_relpath` refuses
+  (`state.ARTIFACT_BINARY`, or `state.ARTIFACT_LINK` for a link) as plain
+  text instead of a stream of bytes a browser cannot make sense of; only a name `state.artifact_relpath` refuses
   outright (traversal, an absolute path) or an unknown run id gets a `404`.
 - `GET /api/runs/<id>/approaches` and `GET /api/runs/<id>/approaches/<n>` —
   the run's **archived approach history** for the hub's approach-history panel

@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, NamedTuple, TextIO
+from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, TextIO
 
 from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
@@ -850,6 +850,46 @@ def stat_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
     if not stat.S_ISREG(found.st_mode):
         raise _not_regular(name)
     return found
+
+
+# `walk_run_dir` goes no deeper than a path of this length: each directory is
+# reached from the run directory down, so a tree of unbounded depth would cost
+# the square of its depth.
+RUN_DIR_WALK_PATH_MAX = 4096
+
+
+def walk_run_dir(run_dir: Path, name: str, *,
+                 onerror: Callable[[str, OSError], None] | None = None) -> Iterator[tuple[str, str]]:
+    """`(path below name, kind)` of everything below the directory `run_dir/name`,
+    a directory before what it holds. No link is followed: it is yielded as a
+    link. A directory that cannot be listed holds nothing, as does one whose path
+    is `RUN_DIR_WALK_PATH_MAX` long; `onerror` hears of one that is there."""
+    below = [""]
+    while below:
+        parent = below.pop()
+        try:
+            entries = list_run_dir(run_dir, f"{name}/{parent}" if parent else name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if onerror is not None:
+                onerror(parent, exc)
+            continue
+        for entry in entries:
+            path = f"{parent}/{entry.name}" if parent else entry.name
+            yield path, entry.kind
+            if entry.kind != RUN_DIR_DIR:
+                continue
+            if len(path) < RUN_DIR_WALK_PATH_MAX:
+                below.append(path)
+            elif onerror is not None:
+                onerror(path, OSError(errno.ENAMETOOLONG, "its path is too long"))
+
+
+def stat_dir_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
+    """The times of the directory `run_dir/name`."""
+    with _run_dir_fd(run_dir, _run_dir_parts(name)) as at:
+        return os.fstat(at)
 
 
 def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = None) -> None:
@@ -10497,6 +10537,10 @@ ARTIFACT_SNIFF_BYTES = 8192
 ARTIFACT_KIND_TEXT = "text"
 ARTIFACT_KIND_IMAGE = "image"
 ARTIFACT_KIND_BINARY = "binary"
+# A link the job left in `artifacts/` (B.3): listed by name, never followed.
+ARTIFACT_KIND_LINK = "link"
+ARTIFACT_LINK = "(a symbolic link: not followed)"
+ARTIFACT_LINK_SIZE = "(link)"
 
 # The four raster signatures ralphd is willing to call "previewable" -- the
 # same allow-list the raw byte route (task 023) will serve a `Content-Type`
@@ -10594,7 +10638,7 @@ def artifact_key(name) -> str | None:
     """The well-known key for a name -- the key itself or the path it stands
     for (`report`, `reflection/report.md`), case-insensitively -- or None for
     any other artifact (which is addressed by its path and has no key)."""
-    wanted = str(name or "").strip().replace("\\", "/").lower()
+    wanted = str(name or "").lower()
     wanted = wanted.removeprefix(f"{ARTIFACTS_DIR_NAME}/")
     for key, path, _ in ARTIFACT_ALIASES:
         if wanted in (key, path.lower()):
@@ -10621,13 +10665,15 @@ def artifact_relpath(name) -> str | None:
     (`artifacts/reflection/report.md`), so every spelling a listing shows also
     works as an argument.
 
+    A backslash is a character of a name like any other.
+
     None for anything that is not addressing an artifact: an empty name, an
     absolute path, or one containing `..`. That last one is the traversal
     guard, and it lives HERE rather than in each caller precisely because the
     hub (task 024) puts this string in a URL -- one resolver, one guard.
     """
-    raw = str(name or "").strip().replace("\\", "/")
-    if "\x00" in raw or raw.startswith("/"):
+    raw = str(name or "")
+    if not raw.strip() or "\x00" in raw or raw.startswith("/"):
         return None
     for key, path, _ in ARTIFACT_ALIASES:
         if raw.lower() == key:
@@ -10669,11 +10715,13 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                   `job.yaml` can be) -- kept so the shared size/absence
                   wordings apply unchanged,
       `exists`    whether the file is there,
-      `bytes`     its size on disk (0 when absent),
+      `bytes`     its size on disk (0 when absent, None for a link),
       `isText`    whether it can be printed at all (`ARTIFACT_BINARY` if not),
       `imageMime` the sniffed `Content-Type` (task 023's allow-list) when
                   `kind` is `ARTIFACT_KIND_IMAGE`, else None,
-      `kind`      `ARTIFACT_KIND_TEXT`/`_IMAGE`/`_BINARY` -- the ONE
+      `kind`      `ARTIFACT_KIND_LINK` for a link, or for a file behind one
+                  (B.3): `exists` is False then and nothing is read; else
+                  `ARTIFACT_KIND_TEXT`/`_IMAGE`/`_BINARY` -- the ONE
                   server-decided answer (task 022, #54) both `ralphctl
                   artifacts ls` and the hub's artifacts panel show, sniffed
                   from magic bytes and never from the extension,
@@ -10684,27 +10732,22 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                   string would read like an empty file (`artifact_body` turns
                   each of those into its own wording).
     """
-    rel = str(rel_path).replace("\\", "/")
+    rel = str(rel_path)
     path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    name = f"{ARTIFACTS_DIR_NAME}/{rel}"
     entry = {"path": rel, "key": artifact_key(rel), "title": artifact_title(rel),
              "file": str(path), "available": True, "exists": False,
              "bytes": 0, "isText": True, "imageMime": None,
              "kind": ARTIFACT_KIND_TEXT}
-    try:
-        entry["exists"] = path.is_file()
-        if entry["exists"]:
-            entry["bytes"] = path.stat().st_size
-    except OSError:
-        entry["exists"] = False
-        return entry
-    if not entry["exists"]:
-        return entry
     # ONE open, and at most `ARTIFACT_PREVIEW_MAX_BYTES` read in total: the
     # sniff head is the body's own first bytes, and the rest of the body
     # continues from where the sniff stopped. Truncation is decided from the
     # size on disk, never by reading a byte past the cap to see if one exists.
     try:
-        with path.open("rb") as fh:
+        entry["bytes"] = stat_in_run_dir(run_root, name).st_size
+        entry["exists"] = True
+        with open_in_run_dir(run_root, name) as fh:
+            entry["bytes"] = os.fstat(fh.fileno()).st_size
             head = fh.read(ARTIFACT_SNIFF_BYTES)
             entry["isText"] = _artifact_is_text(head)
             entry["imageMime"] = _sniff_image_mime(head)
@@ -10715,8 +10758,13 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                 data = head
                 if len(head) == ARTIFACT_SNIFF_BYTES:
                     data += fh.read(ARTIFACT_PREVIEW_MAX_BYTES - len(head))
-    except OSError:
-        entry["body"] = RUN_DOCUMENT_UNREADABLE
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            entry.update(exists=False, bytes=None, kind=ARTIFACT_KIND_LINK)
+        elif entry["exists"]:
+            entry["body"] = RUN_DOCUMENT_UNREADABLE
+        return entry
+    except ValueError:
         return entry
     if data is not None:
         if (len(data) >= ARTIFACT_PREVIEW_MAX_BYTES
@@ -10741,22 +10789,19 @@ def artifact_entries(run_root: Path, *, bodies: bool = False) -> list[dict]:
     dicts. Bodies are off by default: a listing of a run's artifacts must not
     ship the artifacts themselves (the hub polls it).
 
-    Only regular files: the directories are structure, not answers, and an
-    empty `artifacts/` (or none at all) is simply an empty list, which the
-    caller pairs with `NO_ARTIFACTS`.
+    Regular files and links, the latter of kind `ARTIFACT_KIND_LINK`: the
+    directories are structure, not answers, and an empty `artifacts/` (none at
+    all, or a link in its place) is simply an empty list, which the caller
+    pairs with `NO_ARTIFACTS`.
 
     A plain function over paths, like `run_documents`/`steering_entries`: a
     read-only viewer must never construct a `RunDir` (whose `__post_init__`
     creates directories in somebody else's run dir).
     """
-    root = Path(run_root) / ARTIFACTS_DIR_NAME
-    try:
-        found = sorted(p for p in root.rglob("*") if p.is_file())
-    except OSError:
-        return []
-    return [artifact_entry(run_root, p.relative_to(root).as_posix(),
-                           bodies=bodies)
-            for p in found]
+    found = [rel for rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME)
+             if kind in (RUN_DIR_FILE, RUN_DIR_LINK)]
+    return [artifact_entry(run_root, rel, bodies=bodies)
+            for rel in sorted(found, key=lambda rel: rel.split("/"))]
 
 
 def artifact_kind_for_name(name) -> str:
@@ -10781,8 +10826,8 @@ def _clamp_page(offset, limit) -> tuple[int, int]:
     return offset, max(1, min(limit, ARTIFACT_LIST_MAX_LIMIT))
 
 
-def _count_files(directory: str) -> int:
-    return sum(len(files) for _, _, files in os.walk(directory))
+def _count_files(run_root: Path, name: str) -> int:
+    return sum(kind == RUN_DIR_FILE for _, kind in walk_run_dir(run_root, name))
 
 
 def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
@@ -10795,7 +10840,8 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
     resolver, no second guard here). Each entry is `{path, name, size, mtime,
     kind}`: `path` is relative to `artifacts/` (what the view/download routes
     take back), `kind` comes from the extension alone, and the page's files
-    are `stat`ed, never read.
+    are `stat`ed, never read. A link has kind `ARTIFACT_KIND_LINK` and neither
+    `size` nor `mtime` (both None).
 
     Without `dir` the listing is every file under the tree, flat, in path
     order. With `dir` it is that directory's direct children only: its
@@ -10811,7 +10857,6 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
     tree costs a directory walk plus 200 stats.
     """
     offset, limit = _clamp_page(offset, limit)
-    base = Path(run_root) / ARTIFACTS_DIR_NAME
     rel_dir = ""
     if str(dir or "") != "":
         resolved = artifact_relpath(dir)
@@ -10819,42 +10864,42 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
             return None
         rel_dir = resolved
     needle = str(q or "").lower()
-    found: list[tuple[int, str, str]] = []  # (sort group, rel path, abs path)
-    try:
-        if rel_dir or top:
-            with os.scandir(base / rel_dir if rel_dir else base) as it:
-                children = list(it)
-            for child in children:
-                rel = f"{rel_dir}/{child.name}" if rel_dir else child.name
-                try:
-                    if child.is_dir(follow_symlinks=False):
-                        found.append((0, rel, child.path))
-                    elif child.is_file():
-                        found.append((1, rel, child.path))
-                except OSError:
-                    continue
-        else:
-            for root, dirs, files in os.walk(base):
-                prefix = os.path.relpath(root, base).replace(os.sep, "/")
-                prefix = "" if prefix == "." else prefix + "/"
-                for name in files:
-                    found.append((1, prefix + name, os.path.join(root, name)))
-    except OSError:
-        found = []
+    found: list[tuple[int, str, str]] = []  # (sort group, rel path, kind)
+    if rel_dir or top:
+        try:
+            children = list_run_dir(run_root, f"{ARTIFACTS_DIR_NAME}/{rel_dir}"
+                                    if rel_dir else ARTIFACTS_DIR_NAME)
+        except OSError:
+            children = []
+        for child in children:
+            rel = f"{rel_dir}/{child.name}" if rel_dir else child.name
+            if child.kind != RUN_DIR_OTHER:
+                found.append((0 if child.kind == RUN_DIR_DIR else 1, rel,
+                              child.kind))
+    else:
+        found = [(1, rel, kind)
+                 for rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME)
+                 if kind in (RUN_DIR_FILE, RUN_DIR_LINK)]
     if needle:
         found = [f for f in found if needle in f[1].lower()]
     found.sort(key=lambda f: (f[0], f[1]))
     entries = []
-    for group, rel, absolute in found[offset:offset + limit]:
+    for _group, rel, kind in found[offset:offset + limit]:
         name = rel.rsplit("/", 1)[-1]
+        below = f"{ARTIFACTS_DIR_NAME}/{rel}"
+        if kind == RUN_DIR_LINK:
+            entries.append({"path": rel, "name": name, "mtime": None,
+                            "size": None, "kind": ARTIFACT_KIND_LINK})
+            continue
         try:
-            st = os.stat(absolute)
+            st = (stat_dir_in_run_dir if kind == RUN_DIR_DIR
+                  else stat_in_run_dir)(run_root, below)
         except OSError:
             continue
         entry = {"path": rel, "name": name, "mtime": round(st.st_mtime, 3)}
-        if group == 0:
+        if kind == RUN_DIR_DIR:
             entry.update(size=0, kind=ARTIFACT_KIND_DIR,
-                         fileCount=_count_files(absolute))
+                         fileCount=_count_files(run_root, below))
         else:
             entry.update(size=st.st_size, kind=artifact_kind_for_name(name))
         entries.append(entry)
@@ -10879,24 +10924,21 @@ def artifact_summary(run_root: Path) -> dict:
     by `stat`ing those few paths, never by listing the tree. No file is read
     or sniffed.
     """
-    base = Path(run_root) / ARTIFACTS_DIR_NAME
     count = 0
     capped = False
-    try:
-        for _root, _dirs, files in os.walk(base):
-            count += len(files)
-            if count >= ARTIFACT_SUMMARY_COUNT_CAP:
-                count = ARTIFACT_SUMMARY_COUNT_CAP
-                capped = True
-                break
-    except OSError:
-        pass
+    for _rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME):
+        if kind != RUN_DIR_FILE:
+            continue
+        count += 1
+        if count >= ARTIFACT_SUMMARY_COUNT_CAP:
+            count = ARTIFACT_SUMMARY_COUNT_CAP
+            capped = True
+            break
     aliases = []
     for key, rel, title in ARTIFACT_ALIASES:
         try:
-            if not (base / rel).is_file():
-                continue
-            size = (base / rel).stat().st_size
+            size = stat_in_run_dir(run_root,
+                                   f"{ARTIFACTS_DIR_NAME}/{rel}").st_size
         except OSError:
             continue
         aliases.append({"key": key, "path": rel, "title": title,
@@ -10905,21 +10947,33 @@ def artifact_summary(run_root: Path) -> dict:
 
 
 def artifact_download(run_root: Path, name) -> dict | None:
-    """What the download route streams for `name`: `{file, size, filename}`
-    (`file` a Path to open, never read whole here), or None when `name` cannot
-    address an artifact (`artifact_relpath`'s guard -- the one resolver) or
-    names no regular file. Any kind, any size: the caller streams it."""
+    """What the download route streams for `name`: `{name, size, filename}`
+    (`name` the file's path below the run directory, to open with
+    `open_in_run_dir`), or None when `name` cannot address an artifact
+    (`artifact_relpath`'s guard -- the one resolver) or names no regular file
+    reached without a link. Any kind, any size: the caller streams it."""
     rel = artifact_relpath(name)
     if rel is None:
         return None
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    below = f"{ARTIFACTS_DIR_NAME}/{rel}"
     try:
-        if not path.is_file():
-            return None
-        size = path.stat().st_size
-    except OSError:
+        with open_in_run_dir(run_root, below) as opened:
+            size = os.fstat(opened.fileno()).st_size
+    except (OSError, ValueError):
         return None
-    return {"file": path, "size": size, "filename": path.name}
+    return {"name": below, "size": size, "filename": rel.rsplit("/", 1)[-1]}
+
+
+def artifact_is_link(run_root: Path, name) -> bool:
+    """Whether `name` addresses a link, or a path behind one (B.3)."""
+    rel = artifact_relpath(name)
+    if rel is None:
+        return False
+    try:
+        return run_dir_kind(run_root,
+                            f"{ARTIFACTS_DIR_NAME}/{rel}") == RUN_DIR_LINK
+    except OSError:
+        return False
 
 
 def artifact(run_root: Path, name, *, bodies: bool = True) -> dict | None:
@@ -10945,13 +10999,13 @@ def artifact_raw(run_root: Path, name) -> dict | None:
 
     For a name that DOES resolve, this never guesses a `Content-Type` from
     the URL or the extension -- only a file whose SNIFFED kind is
-    `ARTIFACT_KIND_IMAGE` (the same sniff `artifact_entry` already runs) and
+    `ARTIFACT_KIND_IMAGE` (the same magic-byte sniff `artifact_entry` runs) and
     whose size is at or under `ARTIFACT_INLINE_MAX_BYTES` is ever answered
     with its real bytes and a `Content-Type` drawn from
     `ARTIFACT_IMAGE_MIME_TYPES`. Everything else -- text, opaque binary, a
     file that was never written, or an image over the cap -- answers with
     `contentType=None` and today's `pull` wording (`ARTIFACT_BINARY`) as
-    `body`, so a browser is never handed a stream of bytes it cannot make
+    `body` (`ARTIFACT_LINK` for a link, which is not followed), so a browser is never handed a stream of bytes it cannot make
     sense of; it gets the exact sentence a terminal already prints instead.
 
     Returns a dict with:
@@ -10962,22 +11016,29 @@ def artifact_raw(run_root: Path, name) -> dict | None:
     rel = artifact_relpath(name)
     if rel is None:
         return None
-    entry = artifact_entry(run_root, rel, bodies=False)
-    if (not entry["exists"] or entry["kind"] != ARTIFACT_KIND_IMAGE
-            or entry["bytes"] > ARTIFACT_INLINE_MAX_BYTES):
-        return {"contentType": None, "body": ARTIFACT_BINARY.encode()}
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    wording = ARTIFACT_BINARY
     try:
-        data = path.read_bytes()
-    except OSError:
-        return {"contentType": None, "body": ARTIFACT_BINARY.encode()}
-    return {"contentType": entry["imageMime"], "body": data}
+        with open_in_run_dir(run_root,
+                             f"{ARTIFACTS_DIR_NAME}/{rel}") as opened:
+            if os.fstat(opened.fileno()).st_size <= ARTIFACT_INLINE_MAX_BYTES:
+                data = opened.read(ARTIFACT_INLINE_MAX_BYTES + 1)
+                mime = _sniff_image_mime(data)
+                if mime and len(data) <= ARTIFACT_INLINE_MAX_BYTES:
+                    return {"contentType": mime, "body": data}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            wording = ARTIFACT_LINK
+    except ValueError:
+        pass
+    return {"contentType": None, "body": wording.encode()}
 
 
 def format_artifact_size(entry: dict) -> str:
     """One artifact's size cell -- the document rule
     (`format_run_document_size`) applied to artifacts, so a file's size and its
     absence are worded identically wherever ralphd shows a file."""
+    if entry.get("kind") == ARTIFACT_KIND_LINK:
+        return ARTIFACT_LINK_SIZE
     return format_run_document_size(entry)
 
 
@@ -11015,7 +11076,9 @@ def artifact_summary_lines(entry: dict) -> list[str]:
 
 def artifact_body(entry: dict) -> str:
     """An artifact's body as something always printable: the text itself, or
-    the one wording for blank / never-written / unreadable / binary."""
+    the one wording for blank / never-written / unreadable / binary / link."""
+    if isinstance(entry, dict) and entry.get("kind") == ARTIFACT_KIND_LINK:
+        return ARTIFACT_LINK
     if not isinstance(entry, dict) or not entry.get("exists"):
         return RUN_DOCUMENT_ABSENT
     if entry.get("kind", ARTIFACT_KIND_TEXT) != ARTIFACT_KIND_TEXT:
