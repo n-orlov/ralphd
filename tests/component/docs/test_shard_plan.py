@@ -386,7 +386,8 @@ def test_emit_names_one_line_per_shard_with_its_label_parameter_and_docker_flag(
 def test_a_shard_spec_is_the_marker_the_docker_flag_and_its_modules():
     plan = checked_in_plan()
     shard = plan["selections"]["e2e-gate"]["shards"][0]
-    assert sp.shard_spec(plan, shard["id"]) == ["marker=e2e and gate", "docker=true", *shard["modules"]]
+    assert sp.shard_spec(plan, shard["id"]) == [
+        "marker=e2e and gate", "docker=true", *shard["modules"], *shard.get("nodes", [])]
     unit = plan["selections"]["unit"]["shards"][0]
     assert sp.shard_spec(plan, unit["id"])[:2] == ["marker=unit", "docker=false"]
     with pytest.raises(sp.PlanError, match="no shard"):
