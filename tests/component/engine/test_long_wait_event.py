@@ -162,6 +162,134 @@ def test_a_wait_that_ends_before_six_hours_is_silent(tmp_path, run, until,
     assert "operatorNeeded" not in sup.run.read_status()
 
 
+# -- D.1: six hours to the moment ----------------------------------------------
+
+
+def _note_times(sup) -> list[float]:
+    """The clock, counted from `NOW`, at each `long_wait` as it is written."""
+    seen: list[float] = []
+    emit = sup.run.emit
+
+    def noted(type_, **data):
+        if type_ == EVENT:
+            seen.append(sup._clock.now - NOW)
+        return emit(type_, **data)
+
+    sup.run.emit = noted
+    return seen
+
+
+@pytest.mark.parametrize("late", [0.25, 0.5, 0.999])
+@pytest.mark.parametrize("until, codes", [
+    pytest.param(_at(8 * H), (1,), id="one-sleep"),
+    pytest.param(_check_cmd("50m"), _green_after(9), id="many-checks"),
+])
+def test_the_six_hours_start_within_a_second(tmp_path, run, until, codes,
+                                             late):
+    sup = _waiting(tmp_path / "run", [_defer(until), _complete], codes=codes)
+    sup._clock.now += late
+    seen = _note_times(sup)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert seen == [pytest.approx(6 * H + late, abs=1e-5)]
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
+def test_half_a_second_short_of_six_hours_is_silent(tmp_path, run):
+    sup = _waiting(tmp_path / "run", [_defer(_at(6 * H)), _complete])
+    sup._clock.now += 0.5
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert sup._clock.now == NOW + 6 * H
+    assert _raised(sup) == []
+
+
+# A check every 3085 s: the 7th starts 5 s before the six hours are over.
+BEFORE = _check_cmd("3085s")
+
+
+class SlowCheck(Checks):
+    """Check number `slow` ends 40 s after it started. With `heard`, it runs
+    until that event is set."""
+
+    def __init__(self, clock, codes, slow, heard=None):
+        super().__init__(clock, codes)
+        self.slow, self.heard = slow, heard
+
+    async def __call__(self, cmd, **kwargs):
+        result = await super().__call__(cmd, **kwargs)
+        if len(self.at) == self.slow:
+            started = self.clock.now
+            if self.heard is not None:
+                await self.heard.wait()
+            self.clock.now = started + 40
+        return result
+
+
+@pytest.mark.parametrize("failing", [
+    pytest.param(6, id="that-check-ends-the-wait"),
+    pytest.param(7, id="that-check-fails"),
+])
+def test_six_hours_that_pass_during_a_check(tmp_path, run, failing):
+    sup = _waiting(tmp_path / "run", [_defer(BEFORE), _complete])
+    sup._poll_runner = checks = SlowCheck(sup._clock, _green_after(failing), 7)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert checks.at == [3085 * n for n in range(1, failing + 2)]
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+    # raised before the task's own iteration ran
+    kinds = [e["type"] for e in _events(sup, EVENT, "iteration.start")]
+    assert kinds[:3] == ["iteration.start", EVENT, "iteration.start"]
+
+
+def test_it_does_not_wait_for_a_running_check(tmp_path, run):
+    """The check ends only once the event is out."""
+    sup = _waiting(tmp_path / "run", [_defer(BEFORE), _complete])
+    heard = asyncio.Event()
+    sup._poll_runner = checks = SlowCheck(sup._clock, _green_after(6), 7,
+                                          heard)
+    seen = _note_times(sup)
+    emit = sup.run.emit
+
+    def told(type_, **data):
+        emit(type_, **data)
+        if type_ == EVENT:
+            heard.set()
+
+    sup.run.emit = told
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert seen == [6 * H]
+    assert checks.at == [3085 * n for n in range(1, 8)]
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
+def test_a_check_that_ends_before_six_hours_is_silent(tmp_path, run):
+    sup = _waiting(tmp_path / "run", [_defer(_check_cmd("3079s")), _complete])
+    # runs from 21,553 s to 21,593 s
+    sup._poll_runner = checks = SlowCheck(sup._clock, _green_after(6), 7)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert checks.at[-1] == 3079 * 7
+    assert _raised(sup) == []
+
+
+def test_six_hours_that_pass_during_the_first_check_after_a_resume(
+        tmp_path, run):
+    root = tmp_path / "run"
+    first, tasks = _stopped_after(root, 4)(run)
+    assert _raised(first) == []
+    second = _resumed(root, tasks, 6 * H - 5, ())
+    second._poll_runner = checks = SlowCheck(second._clock, (0,), 1)
+    assert run(second) == "succeeded", second.run.read_status()
+    assert checks.at == [6 * H - 5]
+    assert _raised(second) == [(M, "long_wait", _at(0))]
+
+
+def test_another_reason_silences_it_during_a_check(tmp_path, run):
+    sup = _waiting(tmp_path / "run",
+                   [_defer(BEFORE), _defer(_at(9 * H), needsOperator=True),
+                    _complete, _complete], ids=(M, OTHER))
+    sup._poll_runner = SlowCheck(sup._clock, _green_after(6), 7)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert {r[:2] for r in _raised(sup)} == {(OTHER, "declared")}
+
+
 @pytest.mark.parametrize("first", [
     pytest.param(_at(9 * H), id="times"),
     pytest.param(_check_cmd("1h"), id="the-other-is-checked-first"),

@@ -9257,7 +9257,10 @@ class LoopSupervisor:
         `stop` is set, then the ones running at that moment. A poll started
         while it waited and still running when it returns goes on and
         records itself. So no call is held longer than one poll bound, and
-        no slot or bound waits for it. Returns the ids released."""
+        no slot or bound waits for it. Returns the ids released.
+
+        v0.45 D.1: idle time goes on while an idle run waits here for a
+        poll, so a `long_wait` that falls due meanwhile is raised then."""
         released: list[str] = []
         owned: dict[asyncio.Future, str] = {}
         if own_in_flight:
@@ -9280,7 +9283,14 @@ class LoopSupervisor:
                 owned.update((f, t) for t, f in self._poll_futures.items())
             return draining and all(f.done() for f in owned)
 
+        long_wait_due = (self._long_wait_due()
+                         if stop is None and not finished() else None)
         while not finished():
+            now = self._now_epoch()
+            if long_wait_due is not None and self._at_or_before(
+                    long_wait_due, now):
+                self._raise_long_wait()
+                long_wait_due = None  # said, or left to the next wait
             self._poll_bell.clear()
             waiters: list[asyncio.Future] = [
                 asyncio.ensure_future(self._poll_bell.wait())]
@@ -9289,6 +9299,11 @@ class LoopSupervisor:
             if wake is not None:
                 waiters.append(asyncio.ensure_future(asyncio.sleep(
                     max(0.0, wake - self._now_epoch()))))
+            if (long_wait_due is not None and long_wait_due - now
+                    <= deferral_poll.POLL_BOUND_CAP_S):
+                # Later than that, every poll waited for here is in.
+                waiters.append(asyncio.ensure_future(asyncio.sleep(
+                    max(0.0, long_wait_due - now))))
             if not draining:
                 waiters.append(asyncio.ensure_future(stop.wait()))
             try:
@@ -9440,6 +9455,12 @@ class LoopSupervisor:
         # else runs (the tail, the poll event, the re-read of tasks.json),
         # so time spent recording the poll never counts against it.
         done = max(self._now_epoch(), at)
+        # v0.45 D.1: before this poll may release the last waiting task. No
+        # idle time is on record beside a hat.
+        long_wait_due = self._long_wait_due()
+        if long_wait_due is not None and self._at_or_before(
+                long_wait_due, done):
+            self._raise_long_wait()
         # Whichever iteration is running now sees this poll's bookkeeping
         # (the poll may have started before that iteration did).
         self._poll_touched.add(tid)
@@ -9780,19 +9801,34 @@ class LoopSupervisor:
             return idle
         first = min(timed, key=lambda t: self._parse_iso_epoch(
             t["deferredUntil"]))
-        if not self._say_operator_needed(first.get("id"), "long_wait",
-                                         idle["since"]):
+        since = utc_from_epoch(self._parse_iso_epoch(idle["since"]))
+        if not self._say_operator_needed(first.get("id"), "long_wait", since):
             return idle
         return {**idle, "taskId": str(first.get("id"))}
 
-    def _raise_long_wait(self, tasks_doc: dict) -> None:
-        """The idle time reached `LONG_WAIT_S` in the middle of a sleep."""
+    def _long_wait_due(self) -> float | None:
+        """The moment the present idle time reaches `LONG_WAIT_S`; `None`
+        when the run is not idle or `long_wait` has been raised for it."""
+        try:
+            _, idle = self._operator_record()
+            if idle is None or "taskId" in idle:
+                return None
+            return self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not read the idle time: %r", exc)
+            return None
+
+    def _raise_long_wait(self) -> None:
+        """The idle time reached `LONG_WAIT_S` in the middle of a sleep or
+        while a condition check was running."""
         try:
             waits, idle = self._operator_record()
             if idle is None or "taskId" in idle:
                 return
-            said = self._say_long_wait(
-                self._waiting_deferred_tasks(tasks_doc), idle)
+            deferred = self._waiting_deferred_tasks(self.run.read_tasks())
+            if any(self._operator_wait_reason(t) for t in deferred):
+                return
+            said = self._say_long_wait(deferred, idle)
             if said != idle:
                 self._write_operator_record(waits, said)
         except Exception as exc:  # noqa: BLE001 -- the wait goes on
@@ -9813,7 +9849,8 @@ class LoopSupervisor:
                    for t in deferred):
                 return None  # a release is due: nothing to wait for
             before, idle_before = self._operator_record()
-            idle = idle_before or {"since": utc_from_epoch(now)}
+            # To the microsecond: six hours are counted from this moment.
+            idle = idle_before or {"since": self._bound_iso(now)}
             inputs = self._operator_inputs()
             waits = [{**entry, "waiting": False} for entry in before
                      if entry.get("inputs") == inputs]
@@ -9840,7 +9877,7 @@ class LoopSupervisor:
             due = None
             if not needs_operator and "taskId" not in idle:
                 due = self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
-                if due <= now:
+                if self._at_or_before(due, now):
                     idle = self._say_long_wait(deferred, idle)
                     due = None
             if waits != before or idle != idle_before:
@@ -9962,11 +9999,12 @@ class LoopSupervisor:
         async def _timer() -> None:
             # v0.45 D.1: a `long_wait` that falls due inside this sleep wakes
             # the timer alone; the race, its bound and its accounting stay.
-            if long_wait_due is None or long_wait_due > bound_epoch:
+            if long_wait_due is None or not self._at_or_before(
+                    long_wait_due, bound_epoch):
                 await asyncio.sleep(wait_s)
                 return
             await asyncio.sleep(max(0.0, long_wait_due - self._now_epoch()))
-            self._raise_long_wait(tasks_doc)
+            self._raise_long_wait()
             await asyncio.sleep(max(0.0, bound_epoch - self._now_epoch()))
 
         timer_task = asyncio.ensure_future(_timer())

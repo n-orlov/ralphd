@@ -1047,7 +1047,10 @@ operator's directories (`deferral_poll.names_operator_files`). With neither, a
 run idle in the wait for 6 hours raises it with `long_wait`
 (`LONG_WAIT_S`): at the next wait, or from the middle of one sleep, where the
 wait's own timer stops at that moment and then sleeps the rest, so the race with
-the wake bell, its bound and its `deferred_wait` record are unchanged. The
+the wake bell, its bound and its `deferred_wait` record are unchanged. While the
+loop waits for a running condition poll instead, `_poll_deferral_conditions`
+wakes for that moment, and `_poll_one_condition` looks once more before the
+poll's result can release the task. The
 start of that idle time is kept in the same key and only an iteration ends it.
 The memory that keeps the first two reasons to once per task and condition is `status.json`'s `operatorNeeded`
 key, a list with an entry for each task and condition, so neither another

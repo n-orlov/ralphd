@@ -3501,9 +3501,11 @@ another wait.
 `long_wait` means idle for 6 hours, not that an operator is needed: nobody
 declared one, and a build that takes so long raises it too. The idle time runs
 from the first wait until any iteration runs, through every condition check in
-between and across a resume; `since` is its start. The loop wakes its own timer
-for it once, also in the middle of one long sleep, and goes back to sleep for
-the rest: no `deferred_wait` is added, and no check or bound moves. A wait that
+between and across a resume; `since` is its start. The 6 hours are counted to
+the microsecond, and the time a check itself takes is part of them. The loop
+wakes its own timer for it once, also in the middle of one long sleep or while a
+check is running, and goes back to waiting for the rest: no `deferred_wait` is
+added, and no check or bound moves. A wait that
 ends before 6 hours is silent. It comes once per idle time: a steer, ruling,
 amendment, undefer or resume does not clear it, only an iteration does (a
 steer's own iteration included, which starts the 6 hours over).
@@ -3514,8 +3516,9 @@ the task is deferred to. The engine keeps what it raised in the optional
 `status.json` key
 `operatorNeeded`: `{"waits": [{taskId, reason, since, condition, inputs,
 waiting}], "idle": {since, taskId}}`. `idle`, absent after an iteration, is the
-start of the present idle time, with `taskId` once `long_wait` has been raised
-for it. `waits` holds one entry per task and condition, so a task that waits for a second
+start of the present idle time (with a fraction when it is not a whole second;
+the event's `since` is in whole seconds), with `taskId` once `long_wait` has been
+raised for it. `waits` holds one entry per task and condition, so a task that waits for a second
 condition and then for the first one again is not reported again. `condition` and
 `inputs` are digests, and `waiting` is false from the start of any iteration
 until the loop waits for that task on that condition again. A restart or a
