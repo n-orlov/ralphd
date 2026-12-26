@@ -25,6 +25,7 @@ from tests.component.cli.test_cli_resume_launch_record import (  # noqa: F401
     _started,
     ctl,
 )
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import scaled
 
 VARIABLE = "RALPHD_PRINCIPAL"
@@ -76,6 +77,7 @@ def _engine(ctl, run_id: str = RUN, answers: dict | None = None):
     port = httpd.server_address[1]
     (ctl.registry / "runs" / run_id / "host.json").write_text(json.dumps(
         {"runId": run_id, "port": port, "apiUrl": f"http://127.0.0.1:{port}"}))
+    seed_endpoint(ctl.registry, run_id, port)
     try:
         yield heard
     finally:

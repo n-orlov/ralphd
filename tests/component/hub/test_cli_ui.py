@@ -29,6 +29,7 @@ from pathlib import Path
 
 from tests.conftest import call_ralphctl_in_process
 from tests.covers import covers
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import scaled
 from tests.hub_process import UiServer, ui  # noqa: F401  (re-exported for the modules that import them from here)
 
@@ -216,6 +217,7 @@ def _write_run_with_api(registry: Path, run_id: str, engine: StubEngineApi,
     (run_dir / "host.json").write_text(json.dumps(
         {"runId": run_id, "port": engine.port,
          "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+    seed_endpoint(registry, run_id, engine.port)
     if token or control_token:
         # Task 003 (requirement A, #201): current layout keeps both
         # tokens host-only, under `<registry>/control/<run-id>/`, never a

@@ -36,6 +36,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import call_ralphctl_in_process
+from tests.endpoint_seed import seed_endpoint
 
 SNAPSHOT_NOTICE = "on-disk snapshot"
 
@@ -70,9 +71,11 @@ def _dead_run(tmp_path: Path, run_id: str = "deadlogs") -> tuple[Path, Path]:
         {"runId": run_id, "state": "running", "verdict": None,
          "phase": "worker", "approach": 1, "iterationsUsed": 2,
          "iterationsBudget": 25, "startedAt": "2026-01-01T00:00:00Z"}))
+    port = _closed_port()
     (run_dir / "host.json").write_text(json.dumps(
-        {"runId": run_id, "container": "d" * 12, "port": _closed_port(),
-         "apiUrl": f"http://127.0.0.1:{_closed_port()}", "image": "n/a"}))
+        {"runId": run_id, "container": "d" * 12, "port": port,
+         "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a"}))
+    seed_endpoint(registry, run_id, port)
     _write_iteration(run_dir, 1, phase="planning", texts=["dead planning line"])
     _write_iteration(run_dir, 2, phase="worker", texts=["dead worker line"])
     return registry, run_dir
@@ -295,6 +298,7 @@ def _engine(run_dir: Path, *, stream_end: str = "normal", slow_status: bool = Fa
     thread.start()
     (run_dir / "host.json").write_text(json.dumps(
         {"apiUrl": f"http://127.0.0.1:{server.server_address[1]}"}))
+    seed_endpoint(run_dir.parents[1], run_dir.name, server.server_address[1])
     try:
         yield
     finally:

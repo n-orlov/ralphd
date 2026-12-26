@@ -34,6 +34,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import wait_bound
 
 
@@ -134,6 +135,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
         (run_dir / "host.json").write_text(json.dumps({
             "runId": run_id, "port": engine.port,
             "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+        seed_endpoint(registry, run_id, engine.port)
 
         server = hub_in_process(registry)
         code, body = server.post(f"/api/runs/{run_id}/unpause", {})

@@ -291,6 +291,7 @@ import pytest  # noqa: E402
 
 from tests.component.cli.test_cli_rm_force import FakeCtl  # noqa: E402
 from tests.component.cli.test_cli_rm_force import ctl as fake_ctl  # noqa: E402,F401
+from tests.endpoint_seed import seed_endpoint  # noqa: E402
 
 SECRET = "sk-startup-secret-0123456789"
 
@@ -1561,6 +1562,7 @@ def test_status_falls_back_to_the_run_dir_when_the_port_gives_no_http_answer(
         host = json.loads((rdir / "host.json").read_text())
         host["apiUrl"] = f"http://127.0.0.1:{server.getsockname()[1]}"
         (rdir / "host.json").write_text(json.dumps(host))
+        seed_endpoint(ctl.registry, "tst-foreign", server.getsockname()[1])
         thread = threading.Thread(target=serve_once, daemon=True)
         thread.start()
         res = ctl.run("--json", "status", "tst-foreign")

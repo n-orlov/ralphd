@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from tests.component.cli.test_cli_docker import Ctl  # reuse the recording-stub-docker harness
+from tests.endpoint_seed import seed_endpoint
 
 from tests.event_wait import wait_for_event
 from tests.held_port import held_port, kernel_range
@@ -262,6 +263,8 @@ def _follow_late(monkeypatch, tmp_path, liveness: str):
     from ralphd.cli import main as cli
 
     port, start_api, started = _events_server()
+    monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
+    seed_endpoint(tmp_path, "late-bind", port, container="c" * 64)
     monkeypatch.setattr(cli, "host_meta", lambda run_id: {
         "apiUrl": f"http://127.0.0.1:{port}", "container": "c" * 64})
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
@@ -322,8 +325,10 @@ def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     meta = {"apiUrl": f"http://127.0.0.1:{port}"}
-    if container:
+    monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
+    if container:  # an endpoint record needs a job container
         meta["container"] = container
+        seed_endpoint(tmp_path, "never-bound", port, container=container)
     monkeypatch.setattr(cli, "host_meta", lambda run_id: meta)
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
     slept = []

@@ -26,6 +26,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.state import RunDir
 from tests.conftest import make_supervisor, scripted_supervisor
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import scaled
 
 PRICED = "prov/priced-model"
@@ -241,6 +242,7 @@ def _seed_engine_run_port(ctl: Ctl, run_id: str, engine: _StubEngine) -> None:
     meta["port"] = engine.port
     meta["apiUrl"] = f"http://127.0.0.1:{engine.port}"
     (rdir / "host.json").write_text(json.dumps(meta))
+    seed_endpoint(rdir.parents[1], run_id, engine.port)
 
 
 def test_a_live_container_gets_the_spend_flags_alone_through_the_api(ctl):

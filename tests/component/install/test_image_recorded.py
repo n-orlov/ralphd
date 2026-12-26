@@ -37,6 +37,7 @@ import httpx
 import pytest
 from tests.component.install.test_image_build import repo_tag
 from tests.docker_boundary import InProcessCtl, add_job_container
+from tests.endpoint_seed import seed_endpoint
 from tests.launch_record_seed import seed_launch_record
 
 from ralphd.cli import image, main
@@ -539,6 +540,7 @@ def test_a_live_engine_serves_the_record_from_its_own_run_dir(live, monkeypatch,
         "apiUrl": f"http://127.0.0.1:{run.port}",
         "image": RECORDED_TAG, "imageId": RECORDED_ID,
         "imageSource": main.IMAGE_SOURCE_BUILT}))
+    seed_endpoint(run.registry, "rec-live", run.port)
     doc = json.loads(run.ralphctl("--json", "status", "rec-live").stdout)
     assert doc["live"] is True
     assert doc["image"] == RECORDED_TAG
