@@ -563,8 +563,14 @@ docker run -d --name ralphd-<run-id> --init \
   `tasks.json` that is a regular file; a directory with another spelling of the
   number is not listed. `log_merge`, `render_index` and `collapse_index`
   (§5.5) use them too, from the run directory down to each file of an
-  iteration. Not every read that the CLI, the hub and the callbacks make in a
-  run directory goes through these helpers.
+  iteration. `ralphctl`'s own reads use them as well: `status.json`,
+  `host.json`, `auto-resume.json`, `startup-failure.json`, the reflection diff
+  and the run directory's copy of the task record. Where a command tells an
+  unreadable file from an absent one, a link reads as unreadable: `status` and
+  `rm` on `status.json`, `repair`'s diagnosis, `amend --status`, and `doctor`'s
+  `registry_schema`. `repair --set-state` reads nothing through a link and writes
+  a new `status.json` in its place. Not every read that the hub and
+  the callbacks make in a run directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -1122,7 +1128,9 @@ registration of the user, in all state directories.
 [docs/cli.md](docs/cli.md#run-callbacks-what-wakes-one-and-what-it-receives).
 
 Run ids are `adjective-animal-HHMM` by default (`gen_run_id()`) or supplied with
-`--run-id`. `ralphctl runs` is a scan of `runs/*/status.json`, newest first, with live
+`--run-id`. A run id given on the command line that is absolute or has a `..`
+component is a usage error (exit `2`), refused before a path of a run is opened;
+`on-event` answers such a name as it answers any that is no run (exit `3`). `ralphctl runs` is a scan of `runs/*/status.json`, newest first, with live
 status merged in per run when a container answers. Nothing in the registry is a
 database: every file is independently readable, and a missing or malformed one
 degrades to a diagnostic rather than an error.

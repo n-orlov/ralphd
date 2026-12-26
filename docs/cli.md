@@ -48,6 +48,10 @@ There is no global `--registry`, `--quiet` or `--yes`: point ralphctl at another
 registry with the `RALPHD_REGISTRY` environment variable, and see `rm --yes`
 for the one confirmation prompt.
 
+A run id that is absolute or has a `..` component is a usage error, refused
+before a path of a run is opened (`on-event` exits `3`, as for any name that is
+no run).
+
 Global exit codes: `0` success · `1` generic error · `2` usage error ·
 `3` run not found · `4` container/API unreachable · `5` operation invalid in
 current job state · `130` follow interrupted by Ctrl+C (see `logs -f` below).
@@ -935,7 +939,9 @@ failure; an inspect answer that is not valid UTF-8 is malformed and reads as
 `startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
 `null` exit code when none exists). A `status.json` that exists but cannot be
 read, decoded as UTF-8 or parsed is a different error (exit `3`: "unreadable or malformed") from a
-run dir that does not exist ("not found").
+run dir that does not exist ("not found"). No link in the run directory is followed, so a link in
+place of `status.json` cannot be read: `status` answers from it that way, and `rm` refuses with
+exit `5`.
 
 The `state:` line names up to two markers, space-separated after the raw
 state word, whenever they apply (issue #269). The first is the pause
@@ -3520,6 +3526,11 @@ for the cause differs even though the remedy does not.
   issues were found, `1` otherwise (mirrors `doctor`'s `ok`-based exit
   code).
 
+No link in the run directory is followed: a link, or anything else that is not
+a regular file, in place of `status.json`, `tasks.json` or `host.json` is
+reported as unreadable, not as missing. `--set-state` reads nothing through a
+link: it writes a new `status.json` in the link's place.
+
 Exit codes: `3` unknown run, `5` container still running, or another
 installation's container under the run's name, and `2` when `events.jsonl`
 exists and is not a regular file (a symlink, say): the audit line would have
@@ -4941,7 +4952,8 @@ of them, exit code `0`/`1` accordingly):
 - `registry_schema` — no malformed registry entries: every
   `<registry>/llm-profiles/*.yaml` parses as YAML, and every run's
   `status.json` parses as JSON with a `schemaVersion` this build recognizes
-  (not newer than the engine's own, PRD req 18). Failures are listed in
+  (not newer than the engine's own, PRD req 18). A link in place of a
+  `status.json` is not followed and is listed as unreadable. Failures are listed in
   `--json`'s `registryIssues` (also the human report, under `! registry
   schema issues:`).
 

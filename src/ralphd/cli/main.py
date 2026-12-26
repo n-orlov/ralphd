@@ -189,6 +189,11 @@ from ..engine.state import (
     RUN_DIR_FILE,
     open_in_run_dir,
     run_dir_kind,
+    NOTHING_THERE,
+    read_in_run_dir,
+    read_run_json,
+    read_run_text,
+    stat_in_run_dir,
     iteration_detail,
     iteration_detail_text,
     parse_utc,
@@ -725,7 +730,8 @@ def _cannot_follow(run_id: str) -> NoReturn:
 
 def _read_json(path: Path, default=None):
     """Read one small JSON document off disk, defaulting when absent or
-    mid-write.
+    mid-write. Not for a file of a run directory: that one is read through
+    `read_run_json`, which follows no link there (`SPEC.md` §3.2).
 
     Deliberately NOT for `tasks.json` (task 004, #15): that file is rewritten
     non-atomically by the agent, so `JSONDecodeError -> default` silently
@@ -1582,7 +1588,7 @@ def _read_auto_resume_setting(run_id: str) -> bool:
     crash-loop counters are left untouched (neither advanced nor reset)
     while it stays held, matching the PRD's "only the hold is excluded".
     """
-    status = _read_json(run_root(run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(run_id), "status.json", {}) or {}
     if status.get("state") in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE):
         return False
     doc = _read_json(_auto_resume_path(config_root(run_id)), {}) or {}
@@ -1626,7 +1632,7 @@ def _read_auto_resume_state(run_id: str) -> dict:
     the counter, so a long-lived job is not eventually refused recovery
     because it was recovered four times over its lifetime.
     """
-    doc = _read_json(_auto_resume_state_path(run_id), {}) or {}
+    doc = read_run_json(run_root(run_id), _auto_resume_state_path(run_id).name, {}) or {}
     try:
         attempts = int(doc.get("attempts") or 0)
     except (TypeError, ValueError):
@@ -1683,7 +1689,7 @@ def _auto_resume_decision(run_id: str) -> tuple[str, dict]:
     caller can write it back as-is.
     """
     state = _read_auto_resume_state(run_id)
-    status = _read_json(run_root(run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(run_id), "status.json", {}) or {}
     used = status.get("iterationsUsed")
     if (state["attempts"] and isinstance(used, int)
             and state["iterationsUsed"] is not None
@@ -4112,7 +4118,7 @@ def _persisted_verdict(rdir: Path) -> str | None:
     permission), not UTF-8, not JSON, not an object, or no verdict in it. A
     file the CLI cannot read reports nothing; it never raises."""
     try:
-        return _final_verdict(json.loads((rdir / "status.json").read_bytes()
+        return _final_verdict(json.loads(read_in_run_dir(rdir, "status.json")
                                          .decode("utf-8")))
     except Exception:  # noqa: BLE001 -- any unreadable file is "no verdict"
         return None
@@ -4164,7 +4170,8 @@ def _has_later_state_event(run_id: str, ev_id) -> bool:
     if not isinstance(ev_id, int):
         return False
     try:
-        with open(run_root(run_id) / "events.jsonl") as f:
+        with io.TextIOWrapper(open_in_run_dir(run_root(run_id), _EVENTS_FILE),
+                              errors="replace") as f:
             for line in f:
                 try:
                     ev = json.loads(line)
@@ -4342,7 +4349,7 @@ def _effective_budget_base(job: dict, rdir: Path) -> int:
     "status.json always wins".
     """
     job_budget = int(job.get("iterations", 25))
-    status = _read_json(rdir / "status.json", {}) or {}
+    status = read_run_json(rdir, "status.json", {}) or {}
     status_budget = status.get("iterationsBudget")
     if isinstance(status_budget, int) and status_budget > job_budget:
         return status_budget
@@ -4692,7 +4699,7 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
     alone keeps this silent for the ordinary case -- no new liveness
     lookup is needed to distinguish the two.
     """
-    if (rdir / "status.json").exists():
+    if run_dir_kind(rdir, "status.json") == RUN_DIR_FILE:
         return
     if _container_liveness(container) != CONTAINER_EXITED:
         return
@@ -5345,7 +5352,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> tuple[str, bool]:
     # OTHER top-up passed alongside is still applied (the next resume then
     # needs only the named one).
     refusal = _exhausted_resume_refusal(
-        run_id, _read_json(rdir / "status.json", {}) or {}, args)
+        run_id, read_run_json(rdir, "status.json", {}) or {}, args)
     if refusal:
         die(2, f"resume refused -- {refusal}")
     # PRD A.1: the old endpoint record goes before the old container does, and
@@ -5684,7 +5691,7 @@ def cmd_runs(args):
     runs_dir = registry() / "runs"
     if runs_dir.is_dir():
         for d in sorted(runs_dir.iterdir()):
-            status = _read_json(d / "status.json", {})
+            status = read_run_json(d, "status.json", {})
             if args.state and status.get("state") != args.state:
                 continue
             used = status.get("iterationsUsed", 0)
@@ -6292,7 +6299,7 @@ def _startup_status(run_id: str) -> dict:
     liveness = container_state(run_id)
     status: dict = {"runId": run_id, "startupContainer": liveness,
                     "state": "unknown"}
-    recorded = _read_json(rdir / STARTUP_FAILURE_FILE)
+    recorded = read_run_json(rdir, STARTUP_FAILURE_FILE)
     if not isinstance(recorded, dict):
         recorded = None
     if liveness == CONTAINER_RUNNING:
@@ -6711,7 +6718,9 @@ def cmd_status(args):
     # run that never needed recovery.
     status["autoResume"] = (
         _read_auto_resume_state(args.run_id)
-        if _auto_resume_state_path(args.run_id).is_file() else None)
+        if run_dir_kind(run_root(args.run_id),
+                        _auto_resume_state_path(args.run_id).name) == RUN_DIR_FILE
+        else None)
 
     # Task 022 (#8): an unreachable run whose recorded state is non-terminal
     # is almost certainly a zombie -- container died/removed outside
@@ -7112,7 +7121,7 @@ def _progress_budget_doc(run_id: str) -> dict | None:
     except SystemExit as e:
         if e.code != 4:
             return None
-    status = _read_json(run_root(run_id) / "status.json") or {}
+    status = read_run_json(run_root(run_id), "status.json") or {}
     return status.get("progressBudget")
 
 
@@ -7383,7 +7392,7 @@ def _logs_text(args, path: str, tail: int) -> tuple[bool, str]:
 def _run_is_over(run_id: str) -> bool:
     """Whether the run's `status.json` has a terminal state."""
     try:
-        status = _read_json(run_root(run_id) / "status.json", {})
+        status = read_run_json(run_root(run_id), "status.json", {})
     except (OSError, ValueError):
         return False
     return isinstance(status, dict) and status.get("state") in TERMINAL_STATES
@@ -7626,7 +7635,7 @@ def _cost_spend_caps(job_path: Path, root: Path) -> list[dict]:
     caps or no job.yaml."""
     if not job_path.is_file():
         return []
-    status = _read_json(root / "status.json")
+    status = read_run_json(root, "status.json")
     return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True,
                                       run_root=root)
 
@@ -8998,36 +9007,42 @@ def _amend_authoritative_task(run_id: str, task_id: str) -> tuple[str, dict | No
     with EACCES (the file behind that 0700 directory) lands there too: it is
     called directly because `Path.exists()` swallows that error on 3.14.
     Only when no record mount exists is the record looked for where the
-    engine then keeps it (`privsep.protected_tasks_dir`'s degrade).
+    engine then keeps it (`privsep.protected_tasks_dir`'s degrade), in the
+    run dir: there no link is followed, and one counts as `"unreadable"`.
     """
     if task_record_dir(run_id).is_dir():
         # The mount exists, so the engine keeps the record there and nowhere
         # else (`privsep.protected_tasks_dir`).
-        candidates = [task_record_dir(run_id) / "tasks.json"]
+        record = task_record_dir(run_id) / "tasks.json"
+        candidates = [(functools.partial(os.stat, record), record.read_text)]
     else:
+        root = run_root(run_id)
+        legacy = privsep.legacy_protected_tasks_dir(root).relative_to(root)
         candidates = [
-            # No record mount (a run started before #202's mount, or the
-            # unprivileged degrade): the engine keeps it in the run dir.
-            privsep.legacy_protected_tasks_dir(run_root(run_id))
-            / privsep.TASK_RECORD_FILENAME,
-            # No protected record at all: the pre-#60 layout, whose run-dir
-            # `tasks.json` is itself the record.
-            run_root(run_id) / "tasks.json",
+            (functools.partial(stat_in_run_dir, root, name),
+             functools.partial(read_run_text, root, name))
+            for name in (
+                # No record mount (a run started before #202's mount, or the
+                # unprivileged degrade): the engine keeps it in the run dir.
+                (legacy / privsep.TASK_RECORD_FILENAME).as_posix(),
+                # No protected record at all: the pre-#60 layout, whose
+                # run-dir `tasks.json` is itself the record.
+                "tasks.json")
         ]
-    rec = None
-    for c in candidates:
+    read = None
+    for stat, reader in candidates:
         try:
-            os.stat(c)
+            stat()
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except OSError:   # EACCES: present behind a root-owned 0700 dir
+        except OSError:   # EACCES (a root-owned 0700 dir), or a link
             return "unreadable", None
-        rec = c
+        read = reader
         break
-    if rec is None:
+    if read is None:
         return "absent", None
     try:
-        doc = json.loads(rec.read_text())
+        doc = json.loads(read())
     except (OSError, ValueError):
         return "unreadable", None
     rows = doc.get("tasks") if isinstance(doc, dict) else None
@@ -9112,7 +9127,7 @@ def _amend_status_door_check(args, reason: str) -> None:
             cfg_path = config_root(args.run_id) / "job.yaml"
             vigilant = (JobConfig.load(cfg_path).vigilant
                         if cfg_path.is_file() else False)
-            status = _read_json(run_root(args.run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
             refusal = task_status_change_refusal(
                 current, args.status, vigilant, source="operator",
                 justification=reason,
@@ -9222,7 +9237,7 @@ def _amend_resolve_approach(args) -> int | None:
     """
     if args.approach is not None:
         return args.approach
-    status = _read_json(run_root(args.run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
     value = status.get("approach")
     return value if isinstance(value, int) else None
 
@@ -9558,7 +9573,7 @@ def cmd_unpause(args):
     exhausted run's engine is no longer running to answer."""
     _require_run(args.run_id)
     refusal = unpause_refusal(
-        args.run_id, _read_json(run_root(args.run_id) / "status.json", {}) or {})
+        args.run_id, read_run_json(run_root(args.run_id), "status.json", {}) or {})
     if refusal:
         die(5, f"unpause refused -- {refusal}")
     out(args, api(args.run_id, "POST", "/resume"), "unpaused")
@@ -9802,7 +9817,7 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
 
 
 def cmd_stop(args):
-    status = _read_json(run_root(args.run_id) / "status.json", {})
+    status = read_run_json(run_root(args.run_id), "status.json", {})
     state = status.get("state")
     # Task 008 (v0.24 requirement B.1, #169): an `exhausted` run is HELD, not
     # working -- its job deadline (or iteration budget) expired, the
@@ -10001,7 +10016,7 @@ def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
     a missing file is what a run that died before the engine wrote anything
     leaves, a corrupt one is a record nobody may guess about."""
     try:
-        raw = (rdir / "status.json").read_bytes()
+        raw = read_in_run_dir(rdir, "status.json")
     except FileNotFoundError:
         return "missing", None
     except OSError:
@@ -10168,18 +10183,28 @@ _STATUS_STATES = ("starting", "running", "paused", "finishing", "exhausted", "aw
 _NONTERMINAL_STATUS_STATES = LOADABLE_NONTERMINAL_STATES
 
 
+def _diagnosed_json(rdir: Path, name: str) -> tuple[object, str | None]:
+    """The JSON document in the run's file `name` for `repair`, as `(doc, None)`,
+    or `(None, issue)` when it is absent, unreadable or malformed. A link and
+    anything else that is not a regular file is unreadable, not absent."""
+    try:
+        return json.loads(read_run_text(rdir, name)), None
+    except FileNotFoundError:
+        return None, f"{name}: missing"
+    except OSError as exc:
+        return None, f"{name}: unreadable ({exc.strerror})"
+    except ValueError as exc:
+        return None, f"{name}: malformed JSON ({exc})"
+
+
 def _diagnose_status_json(rdir: Path) -> list[str]:
     """Schema issues in status.json (docs/architecture.md 'State model'):
     must parse as a JSON object, carry a recognized 'state', and a
     schemaVersion this build actually knows (mirrors the engine's own
     refusal / doctor's registry_schema check, task 027/020)."""
-    p = rdir / "status.json"
-    if not p.is_file():
-        return ["status.json: missing"]
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"status.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "status.json")
+    if issue:
+        return [issue]
     if not isinstance(doc, dict):
         return ["status.json: expected a JSON object"]
     issues = []
@@ -10201,13 +10226,9 @@ def _diagnose_tasks_json(rdir: Path) -> list[str]:
     """Schema issues in tasks.json (docs/architecture.md 'tasks.json schema
     (v1)'). Absent entirely is normal for a run that hasn't finished
     planning yet -- not an error."""
-    p = rdir / "tasks.json"
-    if not p.is_file():
-        return []
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"tasks.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "tasks.json")
+    if issue:
+        return [] if issue == "tasks.json: missing" else [issue]
     if not isinstance(doc, dict):
         return ["tasks.json: expected a JSON object"]
     tasks = doc.get("tasks")
@@ -10257,13 +10278,9 @@ def _diagnose_host_json(rdir: Path) -> list[str]:
     """Schema issues in host.json (cmd_start's/cmd_resume's meta dict).
     Absent entirely means the container was never successfully launched
     (or the file was deleted) -- worth reporting, not fatal to diagnose."""
-    p = rdir / "host.json"
-    if not p.is_file():
-        return ["host.json: missing"]
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"host.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "host.json")
+    if issue:
+        return [issue]
     if not isinstance(doc, dict):
         return ["host.json: expected a JSON object"]
     issues = []
@@ -10306,7 +10323,7 @@ def _diagnose_dangling_container(run_id: str) -> list[str]:
     entry = _dangling_run_entry(run_id)
     if entry is None:
         return []
-    state = _read_json(run_root(run_id) / "status.json", {}).get("state")
+    state = read_run_json(run_root(run_id), "status.json", {}).get("state")
     issue = (f"container: {entry['container']} "
              f"{_dangling_phrase(entry, 'state')}, but "
              f"status.json still records state {state!r} -- "
@@ -10433,10 +10450,15 @@ def cmd_repair(args):
         if set_state not in _STATUS_STATES:
             die(2, f"--set-state: invalid state {set_state!r} (expected "
                    f"one of {', '.join(_STATUS_STATES)})")
-        status_path = rdir / "status.json"
         try:
-            doc = json.loads(status_path.read_text()) if status_path.is_file() else {}
-        except json.JSONDecodeError as e:
+            doc = json.loads(read_run_text(rdir, "status.json"))
+        except OSError as e:
+            # nothing of status.json there, a link included: nothing is read,
+            # and the write below puts a new file in its place
+            if e.errno not in NOTHING_THERE:
+                die(1, f"status.json: unreadable ({e.strerror})")
+            doc = {}
+        except ValueError as e:
             die(1, f"status.json: malformed JSON ({e}) -- fix it by hand "
                    f"before --set-state")
         if not isinstance(doc, dict):
@@ -10457,7 +10479,10 @@ def cmd_repair(args):
                       f"{old_state!r} -> {set_state!r} by `ralphctl repair "
                       f"--set-state`")
             doc["reason"] = reason
-        write_in_run_dir(rdir, status_path.name, json.dumps(doc, indent=2), mode=0o600)
+        try:
+            write_in_run_dir(rdir, "status.json", json.dumps(doc, indent=2), mode=0o600)
+        except OSError as e:
+            die(1, f"status.json cannot be written ({e.strerror})")
         _append_run_event(rdir, "repair", action="set-state",
                           old=old_state, new=set_state, reason=reason)
         result = {"runId": run_id, "action": "set-state", "old": old_state,
@@ -10841,7 +10866,7 @@ def _suggestions_tree_ties(rdir: Path, root: Path, source_hash: str) -> list[str
     rec = image_record(rdir)
     if rec.get("imageHash") and rec["imageHash"] == source_hash:
         reasons.append(MIDFLIGHT_REASON_IMAGE.format(hash=source_hash))
-    meta = _read_json(rdir / "host.json", {}) or {}
+    meta = read_run_json(rdir, "host.json", {}) or {}
     spelled = [meta.get("workspace")]
     if isinstance(meta.get("workspaces"), dict):
         spelled += list(meta["workspaces"].values())
@@ -10870,7 +10895,7 @@ def _suggestions_midflight(root: Path, source_hash: str) -> list[dict]:
         return []
     live = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or \
                 status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
@@ -10906,9 +10931,8 @@ def _suggestions_conflicts(root: Path, run_id: str,
         if d.name == run_id:
             continue
         rel = artifact_relpath("suggestions")
-        diff = d / "artifacts" / rel
         try:
-            other = patch.plan_text(root, diff.read_text())
+            other = patch.plan_text(root, read_run_text(d, f"artifacts/{rel}"))
         except (OSError, UnicodeDecodeError, patch.PatchError):
             continue
         if not other.ok:
@@ -10982,8 +11006,11 @@ def cmd_suggestions(args):
     _require_run(args.run_id)
     entry = _suggestions_diff(args.run_id)
     root = _suggestions_target(args)
-    text = (run_root(args.run_id) / "artifacts"
-            / artifact_relpath("suggestions")).read_text()
+    try:
+        text = read_run_text(run_root(args.run_id),
+                             f"artifacts/{artifact_relpath('suggestions')}")
+    except OSError as e:
+        die(1, f"run {args.run_id}: cannot read its diff: {e.strerror}")
     try:
         patches = patch.parse_patch(text)
     except patch.PatchError as e:
@@ -11358,7 +11385,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
             continue
         with lock as launch_lock, _launches(run_id) as launches:
             # finished since the scan: nothing to check, and nothing to ask docker
-            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(run_id), "status.json", {}) or {}
             if status.get("state") not in _NONTERMINAL_STATUS_STATES:
                 recovered.append(run_id)
                 continue
@@ -11411,7 +11438,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
                 # second implementation of it.
                 recovered.append(run_id)
                 continue
-            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(run_id), "status.json", {}) or {}
             used = status.get("iterationsUsed")
             state = {**state, "attempts": state["attempts"] + 1,
                      "lastAt": utcnow(),
@@ -11634,7 +11661,7 @@ def _registry_uses_codex(reg: Path, reg_cfg: dict) -> bool:
     runs = reg / "runs"
     if runs.is_dir():
         for d in sorted(runs.iterdir()):
-            status = _read_json(d / "status.json", {})
+            status = read_run_json(d, "status.json", {})
             if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
                 continue
             if _harness_tables_name_codex(load(config_root(d.name) / "job.yaml")):
@@ -11720,7 +11747,7 @@ def _run_image_staleness(source_hash: str | None) -> list[dict]:
         return []
     entries = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
         rec = image_record(d)
@@ -11783,7 +11810,7 @@ def _run_notifier_configuration() -> list[str]:
         return []
     unconfigured = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
         if not _run_notifier_url_configured(d.name):
@@ -12079,12 +12106,14 @@ def _registry_schema_issues(reg: Path) -> list[str]:
     runs_dir = reg / "runs"
     if runs_dir.is_dir():
         for d in sorted(runs_dir.iterdir()):
-            sp = d / "status.json"
-            if not sp.is_file():
-                continue
             try:
-                doc = json.loads(sp.read_text())
-            except json.JSONDecodeError as e:
+                doc = json.loads(read_run_text(d, "status.json"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as e:
+                issues.append(f"unreadable status.json for run {d.name}: {e.strerror}")
+                continue
+            except ValueError as e:
                 issues.append(f"malformed status.json for run {d.name}: {e}")
                 continue
             sv = doc.get("schemaVersion", 0)
@@ -12162,7 +12191,7 @@ def _dangling_run_entry(run_id: str, *, adopt: bool = False) -> dict | None:
     A run whose label prefix is not known (F.2) is not asked about. `adopt` is
     for automatic resume, which replaces the container: it matches such a run
     when its container `ralphd-<run-id>` exists, has exited and passes F.3."""
-    status = _read_json(run_root(run_id) / "status.json", {})
+    status = read_run_json(run_root(run_id), "status.json", {})
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
     name = run_container_name(run_id)
@@ -13325,6 +13354,18 @@ def _start_callbacks_process(args) -> None:
             args.callbacks_process = callbacks_process.ensure_process(store)
 
 
+def _check_run_id(args) -> None:
+    """A run id names a directory below the registry's (`SPEC.md` §3.2): one that
+    is absolute or has a `..` component ends the command before a path is opened."""
+    run_id = getattr(args, "run_id", None)
+    # `on-event` refuses every such name itself (`_on_event_run`, exit 3), and
+    # names no argument: what it was given can be part of an unquoted command
+    if run_id is None or args.command in _UNSHOWN_LEFTOVERS:
+        return
+    if os.path.isabs(run_id) or ".." in run_id.split("/"):
+        die(2, f"run id {run_id!r} is refused: it is absolute or has a `..` component")
+
+
 def main() -> None:
     parser = build_parser()
     args, extras = parser.parse_known_args(_preprocess_logs_argv(sys.argv[1:]))
@@ -13337,6 +13378,7 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    _check_run_id(args)  # before anything of a run is looked at
     label_prefix()  # an invalid setting ends every command, before it does anything
     _check_correlation_env()  # so does an invalid correlation id
     _check_principal_env()  # and an invalid principal
