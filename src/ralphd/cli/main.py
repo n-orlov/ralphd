@@ -806,7 +806,7 @@ def _check_principal_env() -> None:
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
-        read=None):
+        read=None, say_no_endpoint: bool = True):
     if data is not None:
         content_type = content_type or "application/octet-stream"
     elif body is not None:
@@ -821,7 +821,8 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
                 return resp_data
             return resp_data.decode() if raw else (json.loads(resp_data) if resp_data else {})
     except _NoEndpoint as e:
-        print(f"ralphctl: {e}", file=sys.stderr)
+        if say_no_endpoint:
+            print(f"ralphctl: {e}", file=sys.stderr)
         raise _NoEndpointExit(4) from None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
@@ -9778,7 +9779,9 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     caller, after the marker: the job container is gone by then.
     """
     try:
-        api(run_id, "POST", "/shutdown")
+        # a run without an endpoint is not asked, and nothing is said: its
+        # container goes all the same
+        api(run_id, "POST", "/shutdown", say_no_endpoint=False)
     except SystemExit:
         pass
     time.sleep(1)
@@ -9830,7 +9833,8 @@ def cmd_stop(args):
     if (state not in TERMINAL_STATES
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         try:
-            api(args.run_id, "POST", "/abort", {"reason": "stop --force"})
+            api(args.run_id, "POST", "/abort", {"reason": "stop --force"},
+                say_no_endpoint=False)
             time.sleep(2)
         except SystemExit:
             pass

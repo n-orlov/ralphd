@@ -1432,6 +1432,10 @@ so watching a resumed run blocks until that run's real terminus instead of
 exiting on the historical marker (a finished run whose engine is gone or
 idling still ends immediately).
 
+For a run without a usable [endpoint record](#reaching-a-runs-engine), `watch`
+asks no engine and exits `4` at once: the message says that it could not connect
+to the event stream, and gives the reason.
+
 ### `ralphctl logs <run-id> [-N[f]]` / `ralphctl logsf <run-id>`
 
 The **whole-job console** (backed by `GET /logs`): all iterations merged in
@@ -1473,6 +1477,10 @@ real terminus — the same liveness contract `ralphctl watch` follows. Unlike
 `watch`, the logs path never inspected the event log for that decision, so it
 was never subject to the stale-terminal early close (#13); the behaviour is
 pinned by `tests/component/cli/test_cli_logs_resumed_run.py`.
+
+For a run without a usable [endpoint record](#reaching-a-runs-engine) there is
+no engine to follow: `logs -f` prints the on-disk snapshot, gives the reason on
+stderr and exits `0`, as it does when nothing listens.
 
 A follow also exits `0` when the engine ends the stream itself for another
 reason: an iteration's stream (`--iteration n`) ends with its iteration, and a
@@ -2593,6 +2601,12 @@ Text comes from the trailing positional argument, `--file <f>`, or stdin — the
 same three-way choice as `steer`. For a criteria ruling (the default, or
 `--waive`), that text is required and non-empty.
 
+A ruling is recorded on the host, so it needs no engine. For a run without a
+usable [endpoint record](#reaching-a-runs-engine) it is recorded and the command
+exits `0`; only the call that tells the engine at once (`--reopen`) is left out.
+A `--status` or `--reopen` check that has to ask the engine, because the host
+cannot read the task record, still records nothing and exits `4`.
+
 **Before writing anything** (task 036, #168, closing the mis-addressed-ruling
 gap #168 diagnosed), the command reads (never writes) `tasks.json` under the
 run's OWN run dir and echoes `task-id`'s current title and status to stderr —
@@ -3244,6 +3258,10 @@ otherwise). For an id the registry does not hold, `stop` behaves the same if
 the container passes, exits `5` if it does not and `3` if there is no
 container; neither removes anything.
 
+For a run without a usable [endpoint record](#reaching-a-runs-engine), `stop`
+keeps all of these checks, sends neither the `abort` nor the `/shutdown` request,
+and removes the container it inspected, by its id.
+
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
@@ -3251,6 +3269,9 @@ persisted config dir, and [reap the containers](#reap-check) still labeled `ralp
 (under the run's recorded prefix).
 Asks confirmation unless `--yes`. A job container under the run's name must
 pass the [owner check](#owner-check) first (exit `5`, nothing removed).
+For a run without a usable [endpoint record](#reaching-a-runs-engine),
+`rm --force` and the hub's delete keep every check, send no request to the
+engine, and remove the container they inspected, by its id.
 
 It goes in the [order of a removal](#removal-order): the containers go before any
 directory, and only once the run directory is gone does `rm` remove the run's

@@ -37,6 +37,7 @@ from tests.docker_boundary import (
     job_container_id,
     reap_listing,
 )
+from tests.engine_listener import listening
 from tests.hub_inprocess import seed_run as _seed
 
 
@@ -692,3 +693,58 @@ def test_delete_with_one_thing_missing_leaves_the_other_installation_alone(make_
     assert all(c in hub.fake.containers for c in kept)
     assert _held(kept) == held and _files(other) == files
     assert hub.run_dir(OTHER).exists() == (case in ("same-prefix", "record-deleted"))
+
+
+# --------------------------------------------------------------------------
+# a run without an endpoint: no request to any engine, the same gates
+# --------------------------------------------------------------------------
+@pytest.fixture
+def decoy_run(make_hub):
+    """Seed a run whose `host.json` names a listener and which has no endpoint record: the hub,
+    the listener and the run's job container."""
+    with listening("hub-lost") as decoy:
+        def make(state: str = "succeeded"):
+            hub = make_hub(container=True)
+            rdir = hub.seed("hub-lost", state=state)
+            (rdir / "host.json").write_text(json.dumps({"runId": "hub-lost", "apiUrl": decoy.url}))
+            control = hub.registry / "control" / "hub-lost"
+            control.mkdir(parents=True)
+            (control / ".control-token").write_text("dummy-token\n")
+            assert not (hub.config_dir("hub-lost") / "endpoint.json").exists()
+            return hub, decoy, hub.fake.named("ralphd-hub-lost")
+
+        yield make
+
+
+def test_delete_without_an_endpoint_asks_no_engine_and_removes_the_container(decoy_run, capsys):
+    hub, decoy, job = decoy_run()
+
+    code, body = hub.delete("hub-lost")
+
+    assert code == 200, body
+    assert ["rm", "-f", job.id] in hub.recorded()
+    assert decoy.heard == []
+    assert "endpoint" not in capsys.readouterr().err
+    assert not hub.run_dir("hub-lost").exists()
+
+
+@pytest.mark.parametrize("gate, said", [
+    ("at work", "still active"),
+    ("owner", "is not the container of run"),
+    ("reap", "has the role job"),
+])
+def test_delete_without_an_endpoint_keeps_its_gates(decoy_run, gate, said):
+    hub, decoy, job = decoy_run("running" if gate == "at work" else "succeeded")
+    if gate == "owner":
+        job.labels = {}
+    if gate == "reap":
+        _sibling(hub, "hub-lost", "nested", role="job")
+    held = [c.id for c in hub.fake.containers]
+
+    code, body = hub.delete("hub-lost")
+
+    assert code == 409, body
+    assert said in body["error"]
+    assert [c.id for c in hub.fake.containers] == held
+    assert hub.run_dir("hub-lost").exists()
+    assert decoy.heard == []
