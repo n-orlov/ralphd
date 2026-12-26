@@ -4403,9 +4403,11 @@ class LoopSupervisor:
         # ends the whole run, stays recorded in _abort_reason).
         self._operator_interrupted = False
         self.iterations_used = n
-        # v0.45 D.2: a task's iteration clears what was raised for the others.
+        # v0.45 D.2: a task's iteration clears what was raised for the others,
+        # and any iteration ends the idle time `long_wait` counts.
         self._forget_operator_waits(
-            lambda tid: task_id is not None and tid != str(task_id))
+            lambda tid: task_id is not None and tid != str(task_id),
+            iteration=True)
         # Task 019 (#44): NOT `iteration_dir(n)` -- a resumed engine reuses the
         # number of a slot whose engine was killed mid-iteration, so anything
         # that attempt left there is archived to `attempts/NN/` before this one
@@ -8839,9 +8841,13 @@ class LoopSupervisor:
     # `needsOperator: true`.
     DEFERRED_NEEDS_OPERATOR_FIELD = "deferredNeedsOperator"
     # v0.45 D.2: the optional `status.json` key holding what has been raised,
-    # `{"waits": [{taskId, reason, since, condition, inputs, waiting}]}`, one
-    # entry per task and condition.
+    # `{"waits": [{taskId, reason, since, condition, inputs, waiting}],
+    # "idle": {since, taskId?}}`: one `waits` entry per task and condition, and
+    # in `idle` the start of the present idle time, with the task once
+    # `long_wait` has been raised for it.
     OPERATOR_NEEDED_STATUS_KEY = "operatorNeeded"
+    # v0.45 D.1: how long the run is idle in a wait before `long_wait`.
+    LONG_WAIT_S = 6 * 3600
 
     def _record_needs_operator(self, task: dict, payload: dict) -> None:
         if payload.get("needsOperator") is True:
@@ -9708,76 +9714,141 @@ class LoopSupervisor:
             names.append(sorted(p.name for p in directory.glob(pattern)))
         return hashlib.sha256(json.dumps(names).encode()).hexdigest()
 
-    def _operator_waits(self) -> list[dict]:
+    def _operator_record(self) -> tuple[list[dict], dict | None]:
+        """D.2: the `waits` entries and the `idle` record kept in
+        `status.json`."""
         record = self.run.read_status().get(self.OPERATOR_NEEDED_STATUS_KEY)
-        waits = record.get("waits") if isinstance(record, dict) else None
-        return ([e for e in waits if isinstance(e, dict)]
-                if isinstance(waits, list) else [])
-
-    def _write_operator_waits(self, waits: list[dict]) -> None:
-        self.run.update_status(**{self.OPERATOR_NEEDED_STATUS_KEY: (
-            {"waits": waits} if waits else state.REMOVE_STATUS_KEY)})
-
-    def _forget_operator_waits(self, forget) -> None:
-        """D.2: drop every entry of a task id `forget` accepts, and mark
-        what stays as not waiting. Never changes what the run does."""
+        if not isinstance(record, dict):
+            return [], None
+        waits = record.get("waits")
+        idle = record.get("idle")
         try:
-            before = self._operator_waits()
+            self._parse_iso_epoch(idle["since"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            idle = None
+        return ([e for e in waits if isinstance(e, dict)]
+                if isinstance(waits, list) else []), idle
+
+    def _write_operator_record(self, waits: list[dict],
+                               idle: dict | None) -> None:
+        record: dict = {"waits": waits}
+        if idle:
+            record["idle"] = idle
+        self.run.update_status(**{self.OPERATOR_NEEDED_STATUS_KEY: (
+            record if waits or idle else state.REMOVE_STATUS_KEY)})
+
+    def _forget_operator_waits(self, forget, *,
+                               iteration: bool = False) -> None:
+        """D.2: drop every entry of a task id `forget` accepts, and mark
+        what stays as not waiting. Only an `iteration` ends the idle time.
+        Never changes what the run does."""
+        try:
+            before, idle = self._operator_record()
             after = [{**entry, "waiting": False} for entry in before
                      if not forget(str(entry.get("taskId")))]
-            if after != before:
-                self._write_operator_waits(after)
+            if after != before or (iteration and idle):
+                self._write_operator_record(after,
+                                            None if iteration else idle)
         except Exception as exc:  # noqa: BLE001 -- a note, never the run
             log.warning("could not update the operator wait record: %r", exc)
 
-    def _note_operator_needed(self, tasks_doc: dict) -> None:
-        """D.1/D.2: the loop is about to wait for a deferred task with
-        nothing else selectable. Emit `deferred_wait.operator_needed` once
-        per task and condition for a wait that needs an operator. The wait
-        itself is not touched, also when this fails."""
-        try:
-            deferred = [
-                t for t in tasks_doc.get("tasks", [])
+    def _waiting_deferred_tasks(self, tasks_doc: dict) -> list[dict]:
+        """D.1: every pending task with a deferral, also one that only waits
+        behind other tasks."""
+        return [t for t in tasks_doc.get("tasks", [])
                 if isinstance(t, dict)
                 and t.get("status", "pending") == "pending"
                 and (t.get("deferredUntil") or isinstance(
                     t.get(self.DEFERRED_BEHIND_FIELD), list))]
+
+    def _say_operator_needed(self, task_id, reason: str, since: str) -> bool:
+        """Write the event; `False` when it could not be written, and a later
+        wait then raises it."""
+        try:
+            self.run.emit("deferred_wait.operator_needed", taskId=task_id,
+                          reason=reason, since=since)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not write the operator wait event: %r", exc)
+            return False
+        return True
+
+    def _say_long_wait(self, deferred: list[dict], idle: dict) -> dict:
+        """D.1, row `long_wait`: raise it for the task whose wait ends first.
+        Returns `idle`, naming that task once the event is written."""
+        timed = [t for t in deferred if t.get("deferredUntil")]
+        if not timed:
+            return idle
+        first = min(timed, key=lambda t: self._parse_iso_epoch(
+            t["deferredUntil"]))
+        if not self._say_operator_needed(first.get("id"), "long_wait",
+                                         idle["since"]):
+            return idle
+        return {**idle, "taskId": str(first.get("id"))}
+
+    def _raise_long_wait(self, tasks_doc: dict) -> None:
+        """The idle time reached `LONG_WAIT_S` in the middle of a sleep."""
+        try:
+            waits, idle = self._operator_record()
+            if idle is None or "taskId" in idle:
+                return
+            said = self._say_long_wait(
+                self._waiting_deferred_tasks(tasks_doc), idle)
+            if said != idle:
+                self._write_operator_record(waits, said)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not note a long wait: %r", exc)
+
+    def _note_operator_needed(self, tasks_doc: dict) -> float | None:
+        """D.1/D.2: the loop is about to wait for a deferred task with
+        nothing else selectable. Emit `deferred_wait.operator_needed` once
+        per task and condition for a wait that needs an operator, and once
+        per idle time for a long wait. Returns the moment `long_wait` falls
+        due when this wait may still raise it, else `None`. The wait itself
+        is not touched, also when this fails."""
+        try:
+            deferred = self._waiting_deferred_tasks(tasks_doc)
             now = self._now_epoch()
             if any(t.get("deferredUntil")
                    and self._parse_iso_epoch(t["deferredUntil"]) <= now
                    for t in deferred):
-                return  # a release is due: nothing to wait for
-            before = self._operator_waits()
+                return None  # a release is due: nothing to wait for
+            before, idle_before = self._operator_record()
+            idle = idle_before or {"since": utc_from_epoch(now)}
             inputs = self._operator_inputs()
             waits = [{**entry, "waiting": False} for entry in before
                      if entry.get("inputs") == inputs]
             said = {(e.get("taskId"), e.get("condition")): e for e in waits}
+            needs_operator = False
             for task in deferred:
                 tid = str(task.get("id"))
                 reason = self._operator_wait_reason(task)
                 if reason is None:
                     continue
+                needs_operator = True
                 condition = self._operator_wait_condition(task)
                 entry = said.get((tid, condition))
                 if entry is not None:
                     entry["waiting"] = True
                     continue
                 since = utc_from_epoch(now)
-                try:
-                    self.run.emit("deferred_wait.operator_needed",
-                                  taskId=task.get("id"), reason=reason,
-                                  since=since)
-                except Exception as exc:  # noqa: BLE001 -- raised again later
-                    log.warning("could not write the operator wait event: %r",
-                                exc)
+                if not self._say_operator_needed(task.get("id"), reason,
+                                                 since):
                     continue
                 waits.append({"taskId": tid, "reason": reason,
                               "since": since, "condition": condition,
                               "inputs": inputs, "waiting": True})
-            if waits != before:
-                self._write_operator_waits(waits)
+            due = None
+            if not needs_operator and "taskId" not in idle:
+                due = self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
+                if due <= now:
+                    idle = self._say_long_wait(deferred, idle)
+                    due = None
+            if waits != before or idle != idle_before:
+                self._write_operator_record(waits, idle)
+            return due
         except Exception as exc:  # noqa: BLE001 -- the wait goes on
             log.warning("could not note a wait for the operator: %r", exc)
+            return None
 
     async def _sleep_until_earliest_deferred(self, tasks_doc: dict) -> bool:
         """v0.20 task 022 (PRD requirement C.1, #156), reworked by v0.25
@@ -9842,7 +9913,7 @@ class LoopSupervisor:
         exhaustion exactly as any other "nothing selectable" pass
         already does.
         """
-        self._note_operator_needed(tasks_doc)
+        long_wait_due = self._note_operator_needed(tasks_doc)
         if self._poll_futures:
             # E.2: a task's poll is still running (started beside the last
             # hat, or while an earlier call waited). Its slot is not a wake
@@ -9887,7 +9958,18 @@ class LoopSupervisor:
             # above must not be lost to the clear: ring the bell again.
             self._deferred_wake.set()
         started = time.time()
-        timer_task = asyncio.ensure_future(asyncio.sleep(wait_s))
+
+        async def _timer() -> None:
+            # v0.45 D.1: a `long_wait` that falls due inside this sleep wakes
+            # the timer alone; the race, its bound and its accounting stay.
+            if long_wait_due is None or long_wait_due > bound_epoch:
+                await asyncio.sleep(wait_s)
+                return
+            await asyncio.sleep(max(0.0, long_wait_due - self._now_epoch()))
+            self._raise_long_wait(tasks_doc)
+            await asyncio.sleep(max(0.0, bound_epoch - self._now_epoch()))
+
+        timer_task = asyncio.ensure_future(_timer())
         wake_task = asyncio.ensure_future(self._deferred_wake.wait())
         done, pending = await asyncio.wait(
             {timer_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
