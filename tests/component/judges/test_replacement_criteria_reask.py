@@ -739,6 +739,101 @@ def test_a_petition_that_names_its_own_task_by_any_id_is_applied(
     assert _events(sup, "task.criteria_amendment_refused") == []
 
 
+# A named task takes a text for itself alone: an id of the plan before a colon,
+# also of several words; one word before a colon; and, without a colon, an id of
+# the plan or a word with a digit in it.
+@pytest.mark.parametrize("name, target, applied", [
+    ("task old report:", "old report", True),
+    ("task old report:", "1", False),
+    ("**Task `old report`:**", "old report", True),
+    ("**Task `old report`:**", "1", False),
+    ("task retired:", "1", False),
+    ("task 2", "2", True),
+    ("task 2", "1", False),
+    ("Task `2`,", "1", False),
+], ids=["several-words-its-own", "several-words-another",
+        "marked-its-own", "marked-another", "an-absent-word",
+        "no-colon-its-own", "no-colon-another", "no-colon-marked"])
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_named_task_takes_a_replacement_for_itself_alone(
+        tmp_path, kind, asked, name, target, applied):
+    obligation = f"{name} {ANCHORED}"
+    ids = ("1", "2", "old report")
+    judge = _Judge(
+        [_confirmed(obligation, **({} if asked else _replacement(target)))],
+        answer=_answer(_replacement(target)))
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=ANCHORED)
+    _plan_ids(sup, *ids)
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == asked
+    assert {t["id"]: t["successCriteria"]
+            for t in sup.run.read_tasks()["tasks"]} == {
+        i: NEW_CRITERIA if applied and i == target else ANCHORED for i in ids}
+    assert [e["taskId"] for e in _events(sup, "task.criteria_amended")
+            ] == [target] * applied
+    assert [(e["target"], e["reason"]) for e in
+            _events(sup, "task.criteria_amendment_refused")
+            ] == [(target, OTHER)] * (not applied)
+
+
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_absent_word_with_a_digit_and_no_colon_is_a_name(
+        tmp_path, kind, asked):
+    """No question is asked about it, and a ruling's own text is refused."""
+    obligation = f"task wave2 {ANCHORED}"
+    judge = _Judge(
+        [_confirmed(obligation, **({} if asked else _replacement("1")))])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=ANCHORED)
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert judge.prompts and judge.questions == []
+    assert _task(sup)["successCriteria"] == ANCHORED
+    assert [(e["target"], e["reason"]) for e in
+            _events(sup, "task.criteria_amendment_refused")
+            ] == [("1", OTHER)] * (not asked)
+
+
+@pytest.mark.parametrize("clause", [
+    "Task list is printed in this order: name, then date",
+    "TASK output of the last run is kept: it is not replaced",
+    "Task list of 2 pages is printed: the second page is signed",
+], ids=["a-clause", "capitals", "a-plan-id-among-the-words"])
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_clause_that_opens_with_task_and_has_a_later_colon_is_applied(
+        tmp_path, kind, asked, clause):
+    """Several words before a colon that are no id of the plan name no task:
+    the clause is matched by its text."""
+    criteria = f"The report is written. {clause}."
+    judge = _Judge(
+        [_confirmed(clause, **({} if asked else _replacement("1")))])
+    sup = _setup(tmp_path, judge, obligation=clause, criteria=criteria)
+    _plan_ids(sup, "1", "2")
+    plan = sup.run.read_tasks()
+    plan["tasks"][1]["successCriteria"] = "The log is signed."
+    atomic_write_json(sup.run.tasks_file, plan)
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == asked
+    assert [t["successCriteria"] for t in sup.run.read_tasks()["tasks"]] == [
+        NEW_CRITERIA, "The log is signed."]
+    assert [e["taskId"] for e in _events(sup, "task.criteria_amended")
+            ] == ["1"]
+    assert _events(sup, "task.criteria_amendment_refused") == []
+
+
 @pytest.mark.parametrize("obligation, ptype, reason", [
     (f"{CRITERIA} The id is not known then.", "self-referential", None),
     (f"{CRITERIA} See requirement A.1.", "self-referential", None),

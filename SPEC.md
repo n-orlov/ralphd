@@ -2805,7 +2805,10 @@ is compared as it is written: `Publish` and `publish` are two tasks, and the
 name is read from the filed petition, not from the entry's copy of it. The
 form `task <id>:` names a task whatever the id looks like; without the
 colon only an id of the plan, or a name with a digit in it, does, so a clause
-that opens with "Task runner output ..." names none.
+that opens with "Task runner output ..." names none. Several words before a
+colon that are together no id of the plan are not that form: the first of them
+is read as one without a colon, so "Task list is printed in this order: ..."
+names no task and is matched by its text.
 One entry changes one task. No replacement is dropped in silence: each
 CONFIRMED entry with replacement text that is not applied, and as told above
 the answer to the further question, writes

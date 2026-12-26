@@ -221,10 +221,13 @@ is refused, whatever its text contains and whether or not the plan still holds
 that task. The id counts as it is written, capitals included: `Publish` and
 `publish` are two tasks. Any single word between `task` and a colon is read as
 an id: a clause that itself opens that way goes after the `task <id>:` of its
-own task. One that names none is matched by its text: it applies exactly when its normalised
-obligation contains the task's whole criteria or is contained in them. A
-reference to the PRD in either text changes nothing. The type comes from the filed petition, which counts whether or
-not review was shown it. A CONFIRMED entry with replacement text that is not
+own task. Several words before a colon that are together no id of the plan are
+not that form: the first of them is read as one without a colon, so "Task list
+is printed in this order: ..." names no task. One that names none is matched by
+its text: it applies exactly when its normalised obligation contains the task's
+whole criteria or is contained in them. A reference to the PRD in either text
+changes nothing. The type comes from the filed petition, which counts whether
+or not review was shown it. A CONFIRMED entry with replacement text that is not
 applied records `task.criteria_amendment_refused` with its reason:
 
 | reason | the entry |
