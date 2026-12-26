@@ -3195,84 +3195,19 @@ def _obligation_is_about(obligation: str, task: dict,
 # How a text refers to a part of the PRD: `requirement A.1`, `PRD A.1`,
 # `Definition of Done item 3`, `non-negotiable 2`, or the id alone (`A.1`,
 # `R-7`, `B:`). An id alone counts only when a line of the PRD opens with it
-# (`_is_prd_id`), and never when it reads as a version (`v0.45`).
+# (`_opens_on_the_prd`), and never when it reads as a version (`v0.45`).
 _PRD_ID = r"[a-z]{0,5}[-_.]?\d+(?:[._-]\w+)*"
-_PRD_NAME = (r"(?:prds?|product\s+(?:requirements?(?:\s+document)?"
-             r"|spec(?:ification)?)|requirements\s+document)")
-_PRD_PART = (
-    rf"(?:(?:(?:{_PRD_NAME}(?:'s)?\s+)?(?:requirements?|reqs?)"
-    rf"|{_PRD_NAME}(?:'s)?(?:,?\s+section)?)"
-    # "requirement a report must meet" names no requirement A.
-    rf"(?:\s+(?:#\s*|no\.?\s+|number\s+)?"
-    rf"(?:{_PRD_ID}|[b-z]|a(?=\s*(?:[^\w\s]|$)))"
-    rf"|[\s:#(\[-]+(?=[a-z]+[-_.]?\d|\d+\.\d){_PRD_ID})"
-    rf"|(?:{_PRD_NAME}(?:'s)?\s+)?(?:(?:definition\s+of\s+done|dod)"
-    r"(?:\s+(?:item\s+)?\d+)?|non-negotiables?(?:\s+\d+)?))")
 _PRD_REFERENCE_RE = re.compile(
-    rf"\W*(?:the\s+)?(?:{_PRD_PART}"
+    r"\W*(?:the\s+)?(?:"
+    r"(?:(?:prd(?:['\u2019]s)?\s+)?requirements?|prd(?:['\u2019]s)?(?:\s+section)?)"
+    # "requirement a report must meet" names no requirement A.
+    rf"\s+(?:{_PRD_ID}|[b-z]|a(?=\s*(?:[^\w\s]|$)))"
+    r"|(?:prd(?:['\u2019]s)?\s+)?(?:(?:definition\s+of\s+done|dod)"
+    r"(?:\s+(?:item\s+)?\d+)?|non-negotiable\s+\d+)"
     rf"|(?:section\s+)?(?!v\d)(?P<id>(?=[a-z]|\d+\.\d){_PRD_ID}"
     r"|[a-z](?=\s*[:.)\u2013\u2014]))"
     r")(?!\w)")
-# The same anywhere in a text, where a number or a letter alone is an id only
-# after a word that introduces one, and where the PRD, or the contract that it
-# is, may also be spoken of as a whole ("the PRD demands that ...").
-_PRD_MENTION_RE = re.compile(
-    rf"(?<![\w.-])(?:the\s+)?(?:{_PRD_PART}"
-    rf"|(?:section\s+)?(?!v\d)(?P<id>(?=[a-z]){_PRD_ID})"
-    r"|(?:under|per|as|to|section|clause|item|part)\s+"
-    r"(?P<introduced>\d+(?:\.\d+)+|(?<=section\s)\d+|[b-z]|a(?=\s*[,:]))"
-    rf"|(?P<whole>{_PRD_NAME})(?!\.\w)"
-    r"|(?:contract(?:'s\s+\w+)?|the\s+requirements?)"
-    r"\s+(?:require|demand|ask|say|state|want|specif(?:y|ie)|prescribe"
-    r"|mandate|call(?=s?\s+for\b))s?"
-    r"|(?:under|per|as|by|according\s+to)\s+the\s+contract"
-    r")(?!\w)"
-    # "requirements A.1, A.2 and B.3" is one reference.
-    rf"(?:(?:\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or|to)\s+)"
-    rf"(?:requirements?\s+)?(?=[a-z]|\d+\.\d){_PRD_ID}(?!\w))*")
 _TRAILING_PARENTHESIS_RE = re.compile(r"\s*[(\[](?:see\s+)?([^()\[\]]*)[)\]]\W*$")
-# What makes a reference a thing that a task's own clause deals with, and not
-# the source of what the text says: "the tests cover requirement A.1 and ...".
-_DEALS_WITH_RE = re.compile(
-    # "To meet requirement A.1, ..." gives the source of what follows.
-    r"(?<!^to )(?<!^by )(?<!in order to )"
-    r"(?:\b(?:cover|test|check|name|cite|quote|mention|list|index|link|hold"
-    r"|contain|include|show|read|cop)(?:s|es|ed|ing|y|ies|ied|ying)?"
-    r"(?:\s+to)?|\b(?:refer|point)(?:s|ring|ing)?\s+to)\s+$")
-_DEALT_WITH_RE = re.compile(
-    r"\s*(?:$|[.;]|,?\s+(?:and|or|but|beside)\b|\s+in\s+(?:full|the|its)\b)")
-# A clause that says no more than that the work meets a reference is about it.
-_MEETS_RE = re.compile(
-    r"(?<!\bto )(?<!^by )(?<!\bthereby )(?<!\bthus )(?<!\bso )(?<!\bwhich )"
-    r"\b(?:meet|serve|implement|fulfill?|satisf|address)(?:s|es|y|ies)?\s+$")
-_AND_MORE_RE = re.compile(r",?\s+(?:in\s+full,?\s+)?(?:and|or|but|beside)\b")
-_WORK_FOR_RE = re.compile(
-    r"\b(?:tests?|cases?|modules?|code|change|copy|copies|path)"
-    r"\s+(?:for|of|to|behind)\s+$")
-_IS_MET_RE = re.compile(
-    r"\s+(?:is|are|stays?|remains?)\s+(?!not\b|never\b|only\b)(?:\w+\s+)?"
-    r"(?:met|satisfied|covered|implemented|fulfilled|tested|checked|verified"
-    r"|kept)\b(?!\s*:|\s+(?:only|when|if|by|as|once|where|through|unless)\b)")
-# The PRD, or a part of it, as a text that the work leaves alone, links, copies
-# or shows.
-_IS_A_FILE_RE = re.compile(
-    r"(?:\s+file|'s\s+\w+)?\s+(?:is|are|stays?|remains?)\s+"
-    r"(?:not\s+|never\s+)?(?:committed|changed|unchanged|edited|touched"
-    r"|untouched|copied|linked|attached|published|read|shown|listed|quoted|cited|out\s+of|in\s+place)\b")
-_AT_ODDS_RE = re.compile(
-    r"\b(?:contradict(?:s|ing|ed)?|(?:conflict|clash)(?:s|es|ing)?\s+with"
-    r"|together\s+with|(?:at\s+odds|incompatible)\s+with)\s+$")
-
-
-def _is_prd_id(name: str, contract_text: str) -> bool:
-    """Whether a line of the PRD opens with the id `name`."""
-    # A line of prose may open with a one-letter word: a letter is an id only
-    # in a heading.
-    opening = r"\W*" if len(name) > 1 else r"#+\W*"
-    return re.search(
-        rf"^{opening}(?:(?:requirement|section|item|clause|part)\s+)?"
-        rf"{re.escape(name)}(?!\w|[.-]\w)",
-        contract_text, re.MULTILINE | re.IGNORECASE) is not None
 
 
 def _opens_on_the_prd(norm: str, contract_text: str) -> "re.Match | None":
@@ -3281,138 +3216,25 @@ def _opens_on_the_prd(norm: str, contract_text: str) -> "re.Match | None":
     match = _PRD_REFERENCE_RE.match(norm)
     if match is None or match.group("id") is None:
         return match
-    return match if _is_prd_id(match.group("id"), contract_text) else None
-
-
-_LIST_MARK_RE = re.compile(
-    r"(?:^|(?<=\s))(?:\((\d+|[a-z])\)|(?:(?<=[.;:]\s)|^)(\d+)[.)])\s+")
-
-
-def _list_items(norm: str) -> tuple[str, list[str]]:
-    """A normalised text's lead and the items of its numbered list (`(1) ...
-    (2) ...`, `(a) ... (b) ...`, `1. ... 2. ...`), or the text and no item
-    when it holds no such list."""
-    marks: list[re.Match] = []
-    for match in _LIST_MARK_RE.finditer(norm):
-        name = match.group(1) or match.group(2)
-        number = int(name) if name.isdigit() else ord(name) - ord("a") + 1
-        if number == len(marks) + 1:
-            marks.append(match)
-    if len(marks) < 2:
-        return norm, []
-    ends = [m.start() for m in marks[1:]] + [len(norm)]
-    return norm[:marks[0].start()], [
-        norm[m.end():end].strip() for m, end in zip(marks, ends)]
-
-
-def _holds_an_item_of_its_own(norm_criteria: str, contract_text: str) -> bool:
-    """Whether normalised criteria are a numbered list with an item that is
-    not about the PRD. The items are statements of their own, so a reference
-    in one says nothing about the next; but one in the lead, or one that the
-    first item opens with, speaks for them all."""
-    lead, items = _list_items(norm_criteria)
-    if not items or (lead.strip()
-                     and _speaks_for_the_prd(lead, lead, contract_text)):
-        return False
-    opening = _PRD_MENTION_RE.search(items[0])
-    if (_opens_on_the_prd(items[0], contract_text)
-            or (opening and len(items[0][:opening.start()].split()) < 3)
-            ) and _speaks_for_the_prd(items[0], items[0], contract_text):
-        return False
-    return any(not _is_about_the_prd(item, item, contract_text)
-               for item in items)
-
-
-def _speaks_for_the_prd(norm: str, norm_criteria: str, contract_text: str,
-                        quoted: bool = False) -> bool:
-    """Whether a normalised obligation refers to the PRD as the source of what
-    it says, wherever the reference stands ("Under requirement A.1, ...",
-    "..., as the PRD demands"). Every reference counts, except
-
-    - one that the clause deals with ("the tests cover requirement A.1 and
-      ...", "requirement A.1 is met, and ..."), and the PRD as a text that the
-      work leaves alone or shows;
-    - an id alone in parentheses at the end of a sentence, a mark that
-      criteria carry, unless they hold the text as a quotation (`quoted`);
-    - any, when the words shared with the criteria are a numbered list with
-      an item of the task's own (`_holds_an_item_of_its_own`);
-    - when the obligation holds the whole criteria (`norm_criteria`): one
-      inside them that is alone in parentheses before the end of its sentence,
-      and one beside them that they are said to contradict.
-
-    How many sentences the text has changes nothing: what follows the one that
-    refers to the PRD may go on saying what the PRD asks, and the criteria may
-    be a quotation as a whole. A petition about criteria that speak for the
-    PRD names its task."""
-    whole = norm_criteria.strip(" .;")
-    held = norm.find(whole)
-    own_item = _holds_an_item_of_its_own(
-        whole if held >= 0 else norm, contract_text)
-    tail = _TRAILING_PARENTHESIS_RE.search(norm)
-    if tail:
-        mark = _opens_on_the_prd(tail.group(1), contract_text)
-        if mark and quoted:
-            return True
-        if mark is None or not mark.group("id"):
-            tail = None
-    references = [(m.start(), m.end(), m.group("whole") is not None,
-                   m.group("id") is not None)
-                  for m in _PRD_MENTION_RE.finditer(norm)
-                  if all(_is_prd_id(name, contract_text)
-                         for name in (m.group("id"), m.group("introduced"))
-                         if name)]
-    first = _opens_on_the_prd(norm, contract_text)
-    if first and not any(start < first.end() for start, *_ in references):
-        references.append((0, first.end(), False, False))
-    for start, end, is_whole, is_id in references:
-        before, after = norm[:start], norm[end:]
-        inside = held >= 0 and held <= start and end <= held + len(whole)
-        if (tail and start >= tail.start()) or (
-                own_item and (inside or held < 0)):
-            continue
-        if (is_id and not quoted and before.strip(" (")
-                and before.endswith("(") and after.startswith(").")):
-            continue
-        if (inside and re.search(r"\S\s*\((?:see\s+)?$", before)
-                and re.match(r"\)(?:[,;]|\s+(?:and|or|but)\b)", after)):
-            continue
-        if _DEALS_WITH_RE.search(before) and _DEALT_WITH_RE.match(after):
-            continue
-        if _MEETS_RE.search(before) and (
-                _AND_MORE_RE.match(after) or _DEALT_WITH_RE.match(after)):
-            continue
-        if _WORK_FOR_RE.search(before) and not re.match(r"\s*[:,]", after):
-            continue
-        if is_whole and _IS_A_FILE_RE.match(after):
-            continue
-        if _IS_MET_RE.match(after):
-            continue
-        if held >= 0 and not inside and _AT_ODDS_RE.search(before):
-            continue
-        return True
-    return False
+    # A line of prose may open with a one-letter word: a letter is an id only
+    # in a heading.
+    opening = r"\W*" if len(match.group("id")) > 1 else r"#+\W*"
+    return (match if re.search(
+        rf"^{opening}{re.escape(match.group('id'))}(?!\w|[.-]\w)",
+        contract_text, re.MULTILINE | re.IGNORECASE) else None)
 
 
 def _is_about_the_prd(norm: str, norm_criteria: str,
                       contract_text: str) -> bool:
-    """Whether a normalised obligation that names no task is about the PRD
-    (`contract_text`), though its text and some task's criteria
+    """Whether a normalised obligation that names no task is about a part of
+    the PRD (`contract_text`), though its text and some task's criteria
     (`norm_criteria`) hold the same words: criteria often quote the
-    requirement they serve. It is when it speaks for the PRD
-    (`_speaks_for_the_prd`), or when the words the two share are the PRD's
-    own, sentence by sentence, with or without a reference around them.
-    Emphasis, code and quotation marks and the section sign are no part of a
-    reference."""
-    quoted = re.search(
-        rf"[\"'\u201c\u2018]{re.escape(norm)}[.,;]?[\"'\u201d\u2019]",
-        norm_criteria) is not None
-    norm, norm_criteria = (
-        " ".join(re.sub(
-            r"[`*\u00a7\"\u201c\u201d]+|(?<!\w)_+|_+(?!\w)"
-            r"|(?<=\breq)\.|(?<=\breqs)\.", "",
-            text.replace("\u2019", "'")).split())
-        for text in (norm, norm_criteria))
-    if _speaks_for_the_prd(norm, norm_criteria, contract_text, quoted):
+    requirement they serve. It is when it opens with a reference to that part
+    (unless the reference is only how the task's whole criteria open, which
+    the obligation then opens with), or when the words the two share are the
+    PRD's own, with or without such a reference around them."""
+    if (_opens_on_the_prd(norm, contract_text)
+            and not norm.startswith(norm_criteria)):
         return True
     shared = norm_criteria if norm_criteria in norm else norm
     tail = _TRAILING_PARENTHESIS_RE.search(shared)
@@ -3425,29 +3247,7 @@ def _is_about_the_prd(norm: str, norm_criteria: str,
     def words(text: str) -> str:
         return " ".join(["", *re.findall(r"\w+", text.lower()), ""])
 
-    contract = words(contract_text)
-    lead, items = _list_items(shared)
-    return words(shared) in contract or all(
-        words(sentence) in contract
-        for part in (lead, *items)
-        for sentence in re.split(r"[.;:!?]+(?:\s+|$)", part)
-        if words(sentence).strip())
-
-
-def _is_about_own_criteria(obligation: str, task: dict, task_ids: set[str],
-                           contract_text: str) -> bool:
-    """Whether a petition about `obligation` may re-scope `task`: it is about
-    that task's criteria (`_obligation_is_about`) and, when it names no task,
-    not about a part of the PRD that those criteria cite or quote
-    (`_is_about_the_prd`). The one rule for the further question and for the
-    replacement itself."""
-    if not _obligation_is_about(obligation, task, task_ids):
-        return False
-    norm = _normalize_obligation(obligation)
-    return (_plan_task_named_by(norm, task_ids) is not None
-            or not _is_about_the_prd(
-                norm, _normalize_obligation(task["successCriteria"]),
-                contract_text))
+    return words(shared) in words(contract_text)
 
 
 def replacement_criteria_questions(adjudications, open_petitions,
@@ -3493,10 +3293,13 @@ def replacement_criteria_questions(adjudications, open_petitions,
             continue
         about = [
             t for t in tasks
-            if _is_about_own_criteria(obligation, t, task_ids, contract_text)
+            if _obligation_is_about(obligation, t, task_ids)
             and (_task_named_by(norm) in task_ids
-                 or len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
-                 or _normalize_obligation(t["successCriteria"]) in norm)]
+                 or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
+                      or _normalize_obligation(t["successCriteria"]) in norm)
+                     and not _is_about_the_prd(
+                         norm, _normalize_obligation(t["successCriteria"]),
+                         contract_text)))]
         named_by_entry = [t for t in about
                           if t.get("id") == item.get("task_id")]
         about = [t for t in named_by_entry or about if not task_is_terminal(t)]
@@ -3596,8 +3399,7 @@ OTHER_TASK = "another task than the petition's"
 NO_TEXT_MATCH = "a petition that names no task and does not match"
 
 
-def _amendment_decisions(adjudications, open_petitions, tasks: list[dict],
-                         contract_text: str):
+def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
     """`(item, task, reason)` for every CONFIRMED entry of `adjudications`
     that carries replacement text, in order: `reason` is `None` when the
     replacement applies to `task`, and otherwise says why it does not. The one
@@ -3631,8 +3433,7 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict],
             reason = NO_SUCH_PETITION
         elif petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             reason = OTHER_PETITION_TYPE
-        elif _is_about_own_criteria(obligation, task, task_ids,
-                                    contract_text):
+        elif _obligation_is_about(obligation, task, task_ids):
             reason = None
         else:
             named = _plan_task_named_by(norm, task_ids)
@@ -3643,8 +3444,7 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict],
 
 
 def criteria_amendment_candidates(adjudications, open_petitions,
-                                   tasks: list[dict],
-                                   contract_text: str = "") -> list[dict]:
+                                   tasks: list[dict]) -> list[dict]:
     """Every entry in `adjudications` (a review/mid-run-adjudication
     verdict payload's own `petition_adjudications` field) that is a VALID
     judge-authored criteria amendment on a CONFIRMED petition (PRD
@@ -3682,15 +3482,13 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        filed fact, not the claim about it' discipline
        `duplicate_petition_obligations` already applies structurally.
     5. The petition's `obligation` is about the named task's OWN, CURRENT
-       `successCriteria` (`_obligation_is_about`: it opens by naming that
-       task, or names none and its text fuzzy-matches the criteria) -- the
-       'subject is the task's own successCriteria' gate the PRD's B.1
-       draws: a CONFIRMED, correctly-typed petition about something ELSE (a
-       PRD requirement letter, another task's criteria) is never eligible
-       here, however its `task_id`/`replacement_criteria` fields read. One
-       that names no task and is about a part of the PRD (`contract_text`)
-       is such a petition even when the criteria cite or quote that part
-       (`_is_about_own_criteria`).
+       `successCriteria` (`_obligation_is_about`, the 'subject is the task's
+       own successCriteria' gate the PRD's B.1 draws). One that opens with
+       `task <id>:` is eligible for that task only. One that names no task is
+       eligible exactly when its normalised text contains the task's whole
+       criteria or is contained in them; a reference to the PRD in either
+       text changes nothing. (`_is_about_the_prd` belongs to the further
+       question, `replacement_criteria_questions`, alone.)
 
     A CONFIRMED entry with replacement text that fails one of these is
     reported by `criteria_amendment_refusals`, from the same decision.
@@ -3706,7 +3504,7 @@ def criteria_amendment_candidates(adjudications, open_petitions,
     """
     out: list[dict] = []
     for item, task, reason in _amendment_decisions(
-            adjudications, open_petitions, tasks, contract_text):
+            adjudications, open_petitions, tasks):
         if reason is not None:
             continue
         out.append({
@@ -3720,8 +3518,7 @@ def criteria_amendment_candidates(adjudications, open_petitions,
 
 
 def criteria_amendment_refusals(adjudications, open_petitions,
-                                tasks: list[dict],
-                                contract_text: str = "") -> list[dict]:
+                                tasks: list[dict]) -> list[dict]:
     """PRD v0.45 E.2: no replacement is dropped in silence. Every CONFIRMED
     entry of `adjudications` that carries replacement text and is not a
     `criteria_amendment_candidates` amendment, with the reason why.
@@ -3736,7 +3533,7 @@ def criteria_amendment_refusals(adjudications, open_petitions,
         {"target": item.get("task_id"), "reason": reason,
          "obligation": item.get("obligation"), "adjudication": dict(item)}
         for item, _task, reason in _amendment_decisions(
-            adjudications, open_petitions, tasks, contract_text)
+            adjudications, open_petitions, tasks)
         if reason is not None]
 
 

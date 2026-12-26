@@ -25295,14 +25295,13 @@ class LoopSupervisor:
             return []
         tasks_doc = self.run.read_tasks()
         all_tasks = tasks_doc.get("tasks") or []
-        contract_text = self._contract_text()
         open_filed = petitions.open_petitions_in_workspace(
-            self.workspace, contract_text=contract_text,
+            self.workspace, contract_text=self._contract_text(),
             tasks=all_tasks, run=self.run)
         candidates = petitions.criteria_amendment_candidates(
-            adjudications, open_filed, all_tasks, contract_text)
+            adjudications, open_filed, all_tasks)
         for r in petitions.criteria_amendment_refusals(
-                adjudications, open_filed, all_tasks, contract_text):
+                adjudications, open_filed, all_tasks):
             self.run.emit(
                 "task.criteria_amendment_refused", target=r["target"],
                 reason=r["reason"], obligation=r.get("obligation"),

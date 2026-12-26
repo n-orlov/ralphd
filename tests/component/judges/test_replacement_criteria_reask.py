@@ -229,19 +229,7 @@ TITLED_PRD = (
     "## Definition of Done\n\n1. The report is on file.\n")
 
 
-PARAPHRASE = "the report must recount every unsettled decision"
-
-
-CATALOG = "a catalog of every open incident"
-REVIEWER = "each entry must name its assigned reviewer"
-
-
-def _quoted(obligation: str) -> str:
-    return (f'Include the product obligation "{obligation}" in the report. '
-            "Check that the archive holds one copy.")
-
-
-QUOTING = [
+@pytest.mark.parametrize("obligation, criteria", [
     (f"requirement A.1: {TITLE}",
      f"The work meets requirement A.1: {TITLE}."),
     (f"A.1 {TITLE}", f"The report is on file (PRD: A.1 {TITLE})."),
@@ -259,33 +247,10 @@ QUOTING = [
      "As A.1 asks: the report names every open point of the plan."),
     ("DoD item 1: the finished report is on file",
      "Serves DoD item 1: the finished report is on file."),
-    ("requirement A.1", "The report meets requirement A.1 in full."),
-    (f"requirement `A.1`: {TITLE}",
-     f"The work meets requirement `A.1`: {TITLE}."),
-    (f"PRD \u00a7A.1: {TITLE}", f"The work meets PRD \u00a7A.1: {TITLE}."),
-    (f"PRD, section A.1: {TITLE}",
-     f"The work meets the PRD, section A.1: {TITLE}."),
-    *((text, _quoted(text)) for text in (
-        f"Under the PRD requirement A.1, {PARAPHRASE}",
-        f"{PARAPHRASE}, as requirement A.1 demands",
-        f"The PRD demands that {PARAPHRASE}")),
-    *((text, text) for text in (
-        f"The PRD requires {CATALOG}. {REVIEWER.capitalize()}.",
-        f"The report holds {CATALOG}. {REVIEWER.capitalize()}, as "
-        "requirement A.1 demands.")),
-]
-QUOTING_IDS = [
-    "reference-and-title", "id-and-title", "title", "title-and-id",
-    "title-is-the-whole-criteria",
-    "whole-criteria-and-an-argument", "reference-and-paraphrase",
-    "id-and-paraphrase", "letter-and-paraphrase", "body-text",
-    "definition-of-done", "bare-reference", "id-in-code-marks",
-    "section-sign", "section-after-a-comma", "reference-after-an-introduction",
-    "reference-after-the-paraphrase", "the-prd-as-a-whole",
-    "sentences-after-the-reference", "sentences-before-the-reference"]
-
-
-@pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
+], ids=["reference-and-title", "id-and-title", "title", "title-and-id",
+        "title-is-the-whole-criteria",
+        "whole-criteria-and-an-argument", "reference-and-paraphrase",
+        "id-and-paraphrase", "letter-and-paraphrase", "body-text", "definition-of-done"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_no_question_when_the_criteria_only_quote_the_requirement(
         tmp_path, kind, obligation, criteria):
@@ -298,26 +263,7 @@ def test_no_question_when_the_criteria_only_quote_the_requirement(
     assert _events(sup, "task.criteria_amended") == []
 
 
-@pytest.mark.parametrize("ptype", AMENDABLE)
-@pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
-@pytest.mark.parametrize("kind", KINDS)
-def test_a_replacement_for_a_petition_about_the_prd_is_refused(
-        tmp_path, kind, obligation, criteria, ptype):
-    judge = _Judge([_confirmed(obligation, task_id="1",
-                               replacement_criteria=NEW_CRITERIA)])
-    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
-                 ptype=ptype, prd=TITLED_PRD)
-
-    _assert_no_question(sup, judge, kind, obligation)
-    assert _task(sup)["successCriteria"] == criteria
-    assert _task(sup)["validationAttempts"] == 2
-    assert _events(sup, "task.criteria_amended") == []
-    refused = _events(sup, "task.criteria_amendment_refused")
-    assert [(e["target"], e["reason"]) for e in refused] == [
-        ("1", petitions.NO_TEXT_MATCH)]
-
-
-OWN_CLAUSES = [
+@pytest.mark.parametrize("obligation, criteria", [
     (f"Requirement A.1 is met, and {CLAUSE}.",
      f"Requirement A.1 is met, and {CLAUSE}."),
     (CLAUSE, f"Requirement A.1, {TITLE}, is met, and {CLAUSE}."),
@@ -328,25 +274,46 @@ OWN_CLAUSES = [
      "Holds requirement a report must meet is that it names its own commit id"),
     (f"task 1: requirement A.1, {TITLE}",
      f"The work meets requirement A.1, {TITLE}."),
-    (f"the tests cover requirement A.1 and {CLAUSE}",
-     f"The report is on file, the tests cover requirement A.1 and {CLAUSE}."),
-    (f"the PRD is not committed, and {CLAUSE}",
-     f"The report is on file, the PRD is not committed, and {CLAUSE}."),
-    (f"The report is on file, and {CLAUSE}. This contradicts requirement B.",
-     f"The report is on file, and {CLAUSE}."),
-]
-OWN_CLAUSE_IDS = [
-    "whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
-    "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
-    "clause-with-the-word-requirement", "clause-naming-the-task",
-    "clause-that-deals-with-a-reference", "clause-on-the-prd-as-a-file",
-    "whole-criteria-at-odds-with-a-requirement"]
+], ids=["whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
+        "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
+        "clause-with-the-word-requirement", "clause-naming-the-task"])
+def test_criteria_that_mention_a_requirement_are_still_the_tasks_own(
+        tmp_path, obligation, criteria):
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
+                 prd=TITLED_PRD)
+
+    _review(sup, "midrun")
+
+    assert len(judge.questions) == 1
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
 
 
-@pytest.mark.parametrize("obligation, criteria", OWN_CLAUSES,
-                         ids=OWN_CLAUSE_IDS)
+QUOTED_TITLE = f"The work meets requirement A.1: {TITLE}."
+PRD_SENTENCE = "The report names every open point of the plan"
+
+
+@pytest.mark.parametrize("obligation, criteria", [
+    (CLAUSE, CRITERIA),
+    (f"requirement A.1: {CRITERIA} It cannot be done.", CRITERIA),
+    (f"requirement A.1: {TITLE}", QUOTED_TITLE),
+    (f"Under requirement A.1, {CRITERIA}", CRITERIA),
+    (PRD_SENTENCE, f"{PRD_SENTENCE}, as the PRD demands."),
+    (f"{PRD_SENTENCE}. A plan is kept.", f"{PRD_SENTENCE}. A plan is kept."),
+    ("The PRD is satisfied precisely when the report names each point",
+     "Done: the PRD is satisfied precisely when the report names each point."),
+    ("The report quotes requirement A.1 verbatim",
+     "The report quotes requirement A.1 verbatim, and it is on file."),
+    (f"task 1: {CLAUSE}", CRITERIA),
+    ("task 1: requirement A.1", CRITERIA),
+], ids=["unnamed-clause", "unnamed-more-than-the-criteria",
+        "petition-cites-a-requirement", "reference-before-the-criteria",
+        "criteria-cite-the-prd", "sentences-of-the-prd",
+        "prd-satisfied-precisely-when", "requirement-quoted-verbatim",
+        "names-the-task",
+        "names-the-task-and-a-requirement"])
 @pytest.mark.parametrize("kind", KINDS)
-def test_a_replacement_for_the_tasks_own_clause_is_applied(
+def test_a_replacement_for_a_petition_about_the_task_is_applied(
         tmp_path, kind, obligation, criteria):
     judge = _Judge([_confirmed(obligation, task_id="1",
                                replacement_criteria=NEW_CRITERIA)])
@@ -361,137 +328,33 @@ def test_a_replacement_for_the_tasks_own_clause_is_applied(
     assert _events(sup, "task.criteria_amendment_refused") == []
 
 
-@pytest.mark.parametrize("obligation, criteria", OWN_CLAUSES,
-                         ids=OWN_CLAUSE_IDS)
-def test_criteria_that_mention_a_requirement_are_still_the_tasks_own(
-        tmp_path, obligation, criteria):
-    judge = _Judge([_confirmed(obligation)])
-    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
-                 prd=TITLED_PRD)
+@pytest.mark.parametrize("obligation, reason", [
+    ("requirement A.1: the report must be printed on paper",
+     petitions.NO_TEXT_MATCH),
+    (f"requirement A.1: {TITLE}", petitions.NO_TEXT_MATCH),
+    (f"requirement A.1: {CLAUSE} and be signed", petitions.NO_TEXT_MATCH),
+    (f"task 2: {CRITERIA}", petitions.OTHER_TASK),
+    (f"Task 2: {CLAUSE}", petitions.OTHER_TASK),
+], ids=["unnamed-no-match", "requirement-no-match", "overlap-only",
+        "another-task-with-the-criteria", "another-task-with-a-clause"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_replacement_for_a_petition_about_something_else_is_refused(
+        tmp_path, kind, obligation, reason):
+    judge = _Judge([_confirmed(obligation, task_id="1",
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge, obligation=obligation, prd=TITLED_PRD)
+    plan = sup.run.read_tasks()
+    plan["tasks"].append(dict(plan["tasks"][0], id="2"))
+    atomic_write_json(sup.run.tasks_file, plan)
 
-    _review(sup, "midrun")
+    _review(sup, kind)
 
-    assert len(judge.questions) == 1
-    assert _task(sup)["successCriteria"] == NEW_CRITERIA
-
-
-REFERENCES_PRD = TITLED_PRD + "\n### 3.5 The exit\n\nIt ends.\n"
-
-
-def _decided(obligation: str, criteria: str) -> tuple[bool, bool, bool]:
-    """What the engine decides for one petition: whether a replacement in the
-    ruling applies, whether it is refused, and whether one is asked for."""
-    tasks = [{"id": "1", "status": "pending", "successCriteria": criteria}]
-    filed = [{"obligation": obligation, "type": "contradictory-clauses"}]
-    ruled = [_confirmed(obligation, task_id="1",
-                        replacement_criteria=NEW_CRITERIA)]
-    return tuple(bool(decide(entries, filed, tasks, REFERENCES_PRD))
-                 for decide, entries in (
-                     (petitions.criteria_amendment_candidates, ruled),
-                     (petitions.criteria_amendment_refusals, ruled),
-                     (petitions.replacement_criteria_questions,
-                      [_confirmed(obligation)])))
-
-
-@pytest.mark.parametrize("form", [
-    "According to A.1, {}", "As requirement A.1 demands, {}",
-    "For requirement A.1, {}", "To meet requirement A.1 in full, {}",
-    "By implementing requirement A.1 in full, {}",
-    "In section A.1 of the PRD, {}", "Section 3.5 of the PRD: {}",
-    "As 3.5 asks, {}", "Under B, {}", "Under \u201cA.1\u201d, {}",
-    "The PRD\u2019s requirement A.1 says that {}", "REQ-A.1: {}",
-    "Req. A.1: {}", "Requirement (A.1): {}", "(A.1) {}", "PRD: {}",
-    "PRD v0.45 A.1, {}", "The Definition of Done says {}",
-    "Under the non-negotiables, {}", "The contract requires that {}",
-    "Per the product requirements document, {}",
-    "It is requirement A.1 that {}", "requirement A.1 is met only when {}",
-    "The work meets requirement A.1: {}", "{}, per A.1", "{} under _A.1_",
-    "{} (PRD requirement A.1)", "{} (as A.1 asks)", "{}, says the PRD",
-    "{}. This is requirement A.1", "{} to satisfy requirement A.1",
-    "{}, meeting requirement A.1", "{}; see A.1",
-    "The decision log section (A.1) says {}",
-])
-def test_a_petition_that_speaks_for_the_prd_changes_no_criteria(form):
-    obligation = form.format(PARAPHRASE)
-    for criteria in (_quoted(obligation), f"It holds: {obligation}",
-                     PARAPHRASE):
-        assert _decided(obligation, criteria) == (False, True, False), criteria
-
-
-def test_an_id_at_the_end_of_a_quotation_is_a_reference():
-    for mark in ("A.1", "3.5"):
-        obligation = f"{PARAPHRASE} ({mark})"
-        assert _decided(obligation, _quoted(obligation)) == (
-            False, True, False)
-
-
-@pytest.mark.parametrize("clause", [
-    CLAUSE, f"the report cites requirements A.1, A.2 and B.3, and {CLAUSE}",
-    "the tests for requirement A.1 quote their own commit id",
-    f"the report is on file, requirement A.1 is met, and {CLAUSE}",
-    f"the work meets requirement A.1 and {CLAUSE}",
-    f"the report links to the PRD and {CLAUSE}",
-    f"the run's prd.md is unchanged and {CLAUSE}",
-    f"the contract tests pass and {CLAUSE}",
-    f"python 3.5 runs the report and {CLAUSE}",
-    f"(a) the report is on file; (b) {CLAUSE}",
-    f"requirement A.1 is implemented. {CLAUSE}",
-    f"{CLAUSE}. The report meets requirement A.1",
-    f"the PRD's list is shown, and {CLAUSE}",
-])
-def test_a_clause_that_only_mentions_the_prd_is_the_tasks_own(clause):
-    for criteria in (f"The work is done. It holds: {clause}", clause,
-                     f"{clause}."):
-        assert _decided(clause, criteria) == (True, False, True), criteria
-
-
-@pytest.mark.parametrize("text", [
-    f"Requirement A.1: {CATALOG} is kept. {REVIEWER}.",
-    f"A.1: the report is on file. Beside it, {REVIEWER}.",
-    f"The report holds {CATALOG}. The PRD also requires that {REVIEWER}.",
-    f"The report holds {CATALOG}. {REVIEWER}. This is what the PRD asks.",
-    f"The report holds {CATALOG} (PRD requirement A.1). {REVIEWER}.",
-    f"The report holds {CATALOG} (the PRD requires it), and {REVIEWER}.",
-    f"The PRD requires: (1) {CATALOG}; (2) that {REVIEWER}.",
-    f"Under requirement A.1: 1. {CATALOG} is kept. 2. {REVIEWER}.",
-    f"(1) The PRD requires {CATALOG}. (2) By requirement A.1, {REVIEWER}.",
-    f"(1) The PRD requires {CATALOG}. (2) {REVIEWER}.",
-    f"Done when: 1. as requirement A.1 asks, {CATALOG} is kept; 2. {REVIEWER}.",
-    f"Requirement A.1 is not met. {CATALOG} is asked for, and {REVIEWER}.",
-    f"Requirement A.1 is met: {CATALOG} is kept, and {REVIEWER}.",
-    f"The product specification asks for {CATALOG}. {REVIEWER}.",
-    f"The requirements call for {CATALOG}. {REVIEWER}.",
-    f"The contract calls for {CATALOG}. {REVIEWER}.",
-    # The PRD's own sentences, from two of its sections and with no reference.
-    "The report names every open point of the plan. A plan is kept.",
-])
-def test_several_sentences_that_speak_for_the_prd_change_no_criteria(text):
-    for criteria in (text, text.rstrip("."), _quoted(text),
-                     f"It holds: {text}",
-                     f"(1) {text} (2) The tests pass and {CLAUSE}."):
-        assert _decided(text, criteria) == (False, True, False), criteria
-    # Its author can still say that the petition is about the criteria.
-    assert _decided(f"task 1: {text}", text) == (True, False, True)
-
-
-def test_whole_criteria_that_cite_a_requirement_are_the_tasks_own():
-    for criteria in (
-            f"The report is on file (requirement A.1), and {CLAUSE}.",
-            f"The report is on file (A.1). Beside it, {CLAUSE}.",
-            f"The report cites requirement A.1. {CLAUSE}.",
-            f"Requirement A.1 is implemented. {CLAUSE}.",
-            f"The report is on file. {CLAUSE}. It meets requirement A.1."):
-        assert _decided(criteria, criteria) == (True, False, True), criteria
-
-
-@pytest.mark.parametrize("text", [
-    f"(1) The report lists its points as requirement A.1 asks. (2) {CLAUSE}.",
-    f"(a) {CLAUSE}; (b) the report has the form that the PRD demands.",
-    f"Done when: 1. the report has the PRD's list; 2. {CLAUSE}.",
-])
-def test_a_numbered_list_with_an_item_of_the_tasks_own_is_the_tasks(text):
-    for criteria in (text, f"The work is done. {text}"):
-        assert _decided(text, criteria) == (True, False, True), criteria
+    assert judge.questions == []
+    assert [t["successCriteria"] for t in sup.run.read_tasks()["tasks"]] == [
+        CRITERIA, CRITERIA]
+    assert _events(sup, "task.criteria_amended") == []
+    refused = _events(sup, "task.criteria_amendment_refused")
+    assert [(e["target"], e["reason"]) for e in refused] == [("1", reason)]
 
 
 @pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)
