@@ -530,15 +530,29 @@ docker run -d --name ralphd-<run-id> --init \
 - **Host writes into the run directory** (`write_in_run_dir`,
   `engine/state.py`). The job can write the run directory, so these writes
   follow no symlink in it: `host.json` from `start` and from `resume`,
-  `auto-resume.json`, `startup-failure.json` and the `status.json` of `repair
-  --set-state`. The helper opens the run directory and no link below it, writes
-  an exclusively created file of an unpredictable name and renames it over the
-  target, so a planted link is replaced and the file it names is unchanged.
-  Reads of these files, and other host writes into the run directory, are not
-  covered. The move of legacy `.api-token`/`.control-token` files out of the
+  `auto-resume.json`, `startup-failure.json`, the `status.json` of `repair
+  --set-state` and the `operator-termination.json` that `stop` and `abort`
+  write (the engine writes its own through the same function). The function
+  opens the run directory and no link below it, writes an exclusively created
+  file of an unpredictable name and renames it over the target, so a planted
+  link is replaced and the file it names is unchanged. `repair` appends its
+  audit entry to `events.jsonl` through no link and only to a regular file or a
+  new one. When `events.jsonl` is anything else, a diagnosis, `--set-state` and
+  `--env` exit `2` before they change the state or the wiring.
+  The move of legacy `.api-token`/`.control-token` files out of the
   run directory reads only a regular file of at most 4 KiB, never through a
   symlink; anything else under those names is deleted unread. A file that was
   read and is not UTF-8 text is deleted and not moved.
+- **The run directory helpers** stand beside `write_in_run_dir`:
+  `open_in_run_dir` (to read, or to append), `read_in_run_dir`, `list_run_dir`,
+  `run_dir_kind` (what a path is) and `stat_in_run_dir` (the size and times of
+  a file). The run directory is opened as given and no link is followed below
+  it, in any component of the path. Only a regular file is opened or sized, and
+  a FIFO or device is refused without waiting. Size and content of an opened
+  file are those of the same file. A name that is absolute or has a `..`
+  component is refused. `list_run_dir` and `run_dir_kind` name a link as a
+  link. Not every read that the CLI, the hub and the callbacks make in a run
+  directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

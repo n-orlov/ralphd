@@ -11,7 +11,11 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import main as cli
-from ralphd.engine.state import write_in_run_dir, write_launch_record
+from ralphd.engine.state import (
+    OPERATOR_TERMINATION_FILE,
+    write_in_run_dir,
+    write_launch_record,
+)
 from tests.component.cli.test_cli_resume import _seed_run
 from tests.docker_boundary import InProcessCtl, add_job_container, fake_docker_installed
 
@@ -125,6 +129,93 @@ def test_repair_set_state_replaces_a_link_planted_as_status_json(ctl, tmp_path):
     assert _assert_replaced(target, outside, before)["state"] == "failed"
     assert stat.S_IMODE(os.lstat(target).st_mode) == 0o600
     assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+
+
+# ------------------------------------------------------------------------- repair's audit entry
+def _linked(events: Path, outside: Path) -> None:
+    events.symlink_to(outside)
+
+
+def _dangling(events: Path, outside: Path) -> None:
+    events.symlink_to(outside.with_name("nowhere"))
+
+
+def _pipe(events: Path, outside: Path) -> None:
+    os.mkfifo(events)
+
+
+def _a_directory(events: Path, outside: Path) -> None:
+    events.mkdir()
+
+
+@pytest.mark.parametrize("mode", [[], ["--set-state", "failed"], ["--env", "A=b"]],
+                         ids=["diagnose", "set-state", "env"])
+@pytest.mark.parametrize("plant", [_linked, _dangling, _pipe, _a_directory],
+                         ids=["a link", "a dangling link", "a pipe", "a directory"])
+def test_repair_exits_2_and_changes_nothing_without_a_usable_event_log(
+        ctl, tmp_path, plant, mode):
+    rdir, cdir = _seed_run(ctl, RUN)
+    before = _state_and_wiring(rdir, cdir)
+    outside = _outside(tmp_path, "outside")
+    (rdir / "events.jsonl").unlink(missing_ok=True)
+    plant(rdir / "events.jsonl", outside)
+
+    result = ctl.run("repair", RUN, *mode)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "events.jsonl" in result.stderr
+    assert _state_and_wiring(rdir, cdir) == before
+    assert outside.read_text() == "outside"
+    assert not outside.with_name("nowhere").exists()
+
+
+def _state_and_wiring(rdir: Path, cdir: Path) -> list[str | None]:
+    paths = (rdir / "status.json", cdir / "env-wiring.json")
+    return [path.read_text() if path.exists() else None for path in paths]
+
+
+def test_the_audit_entry_itself_follows_no_link(rdir, tmp_path, capsys):
+    outside = _outside(tmp_path, "outside")
+    (rdir / "events.jsonl").symlink_to(outside)
+
+    with pytest.raises(SystemExit) as refused:
+        cli._append_run_event(rdir, "repair", action="diagnose")
+
+    assert refused.value.code == 2
+    assert "events.jsonl" in capsys.readouterr().err
+    assert outside.read_text() == "outside"
+
+
+@pytest.mark.parametrize("earlier", [None, '{"id": 4, "type": "state"}\n'],
+                         ids=["a new file", "a file with entries"])
+def test_the_audit_entry_goes_to_a_regular_or_new_event_log(rdir, earlier):
+    events = rdir / "events.jsonl"
+    if earlier is not None:
+        events.write_text(earlier)
+
+    cli._append_run_event(rdir, "repair", action="diagnose")
+
+    text = events.read_text()
+    assert text.startswith(earlier or "")
+    assert json.loads(text.splitlines()[-1])["id"] == (1 if earlier is None else 5)
+
+
+# ------------------------------------------------------------------------- the operator's marker
+def test_stop_records_the_termination_without_writing_through_a_link(
+        ctl, tmp_path, monkeypatch):
+    rdir, _cdir = _seed_run(ctl, RUN)
+    outside = _outside(tmp_path, "outside")
+    target = rdir / OPERATOR_TERMINATION_FILE
+    for name in (target, target.with_name(target.name + ".tmp")):
+        _plant(name, outside)
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+
+    _ok(ctl.run("stop", RUN, "--force"))
+
+    assert outside.read_text() == "outside"
+    assert stat.S_ISREG(os.lstat(target).st_mode)
+    recorded = json.loads(target.read_text())
+    assert (recorded["action"], recorded["source"]) == ("stop", "cli")
 
 
 # ------------------------------------------------------------------------- the helper alone

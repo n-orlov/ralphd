@@ -3520,7 +3520,10 @@ for the cause differs even though the remedy does not.
   code).
 
 Exit codes: `3` unknown run, `5` container still running, or another
-installation's container under the run's name. `--record-address` has
+installation's container under the run's name, and `2` when `events.jsonl`
+exists and is not a regular file (a symlink, say): the audit line would have
+nowhere to go, so a diagnosis, `--set-state` and `--env` stop before they
+change the state or the wiring. `--record-address` has
 [its own](#record-address).
 
 **`--set-state <state>`** (task 009) is a guarded escape hatch for a run

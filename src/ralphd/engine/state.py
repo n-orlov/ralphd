@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, TextIO
+from typing import Any, BinaryIO, NamedTuple, TextIO
 
 from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
@@ -718,6 +718,140 @@ def atomic_write(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
+# Host code opens, lists, tests and sizes a path below a run directory only
+# through `write_in_run_dir` and the helpers beside it (B.1): the job writes
+# that directory, so no link below it is followed. The run directory itself is
+# opened as given. A `name` is a relative path with `/` between its components;
+# one with an empty, `.` or `..` component is a `ValueError`. What cannot be had
+# that way is an `OSError`: `FileNotFoundError` for nothing there, `ELOOP` for a
+# link on the way or at the end.
+
+# The kinds `run_dir_kind` and `list_run_dir` answer with.
+RUN_DIR_FILE = "file"
+RUN_DIR_DIR = "dir"
+RUN_DIR_LINK = "link"
+RUN_DIR_OTHER = "other"
+
+
+class RunDirEntry(NamedTuple):
+    """One entry of a directory below a run directory."""
+
+    name: str
+    kind: str
+
+
+def _run_dir_parts(name: str) -> list[str]:
+    parts = str(name).split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"not a path below the run directory: {name!r}")
+    return parts
+
+
+def _link_refused(name: str) -> OSError:
+    return OSError(errno.ELOOP, "it is a symbolic link", str(name))
+
+
+def _not_regular(name: str) -> OSError:
+    return OSError(errno.EINVAL, "it is not a regular file", str(name))
+
+
+@contextlib.contextmanager
+def _run_dir_fd(run_dir: Path, parts: list[str]):
+    """A descriptor of the directory `parts` name below `run_dir`."""
+    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=at)
+            except NotADirectoryError:
+                # what Linux answers for a link here, too
+                if stat.S_ISLNK(os.stat(part, dir_fd=at, follow_symlinks=False).st_mode):
+                    raise _link_refused(part) from None
+                raise
+            os.close(at)
+            at = below
+        yield at
+    finally:
+        os.close(at)
+
+
+def _kind(mode: int) -> str:
+    if stat.S_ISREG(mode):
+        return RUN_DIR_FILE
+    if stat.S_ISDIR(mode):
+        return RUN_DIR_DIR
+    return RUN_DIR_LINK if stat.S_ISLNK(mode) else RUN_DIR_OTHER
+
+
+def open_in_run_dir(run_dir: Path, name: str, *, append: bool = False) -> BinaryIO:
+    """The regular file `run_dir/name`, open for reading; with `append` for
+    reading and appending, and made when it is not there. Anything but a regular
+    file is refused without waiting for it. Its size is `os.fstat` of the
+    returned file, so that size and content are of the same file."""
+    *parents, leaf = _run_dir_parts(name)
+    # O_NONBLOCK: a FIFO or device in the file's place must not hang the caller
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= os.O_RDWR | os.O_APPEND | os.O_CREAT if append else os.O_RDONLY
+    with _run_dir_fd(run_dir, parents) as at:
+        fd = os.open(leaf, flags, 0o666, dir_fd=at)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_regular(name)
+        return os.fdopen(fd, "a+b" if append else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_in_run_dir(run_dir: Path, name: str) -> bytes:
+    """The content of the regular file `run_dir/name`."""
+    with open_in_run_dir(run_dir, name) as opened:
+        return opened.read()
+
+
+def list_run_dir(run_dir: Path, name: str = "") -> list[RunDirEntry]:
+    """The entries of the directory `run_dir/name` (of `run_dir` itself without
+    a name), sorted by name. A link is listed as a link."""
+    parts = _run_dir_parts(name) if name else []
+    with _run_dir_fd(run_dir, parts) as at, os.scandir(at) as entries:
+        return sorted(
+            RunDirEntry(entry.name,
+                        RUN_DIR_LINK if entry.is_symlink()
+                        else RUN_DIR_DIR if entry.is_dir(follow_symlinks=False)
+                        else RUN_DIR_FILE if entry.is_file(follow_symlinks=False)
+                        else RUN_DIR_OTHER)
+            for entry in entries)
+
+
+def run_dir_kind(run_dir: Path, name: str) -> str | None:
+    """What `run_dir/name` is: one of the `RUN_DIR_*` kinds, `RUN_DIR_LINK`
+    also for a link on the way there, and None for nothing there."""
+    *parents, leaf = _run_dir_parts(name)
+    try:
+        with _run_dir_fd(run_dir, parents) as at:
+            return _kind(os.stat(leaf, dir_fd=at, follow_symlinks=False).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return RUN_DIR_LINK
+        raise
+
+
+def stat_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
+    """The size and times of the regular file `run_dir/name`, without opening it.
+    A caller that also reads it takes them from the file `open_in_run_dir` gave."""
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
+        found = os.stat(leaf, dir_fd=at, follow_symlinks=False)
+    if stat.S_ISLNK(found.st_mode):
+        raise _link_refused(name)
+    if not stat.S_ISREG(found.st_mode):
+        raise _not_regular(name)
+    return found
+
+
 def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = None) -> None:
     """Replace `run_dir/name` with `data`, following no symlink below `run_dir` (H.4).
 
@@ -728,15 +862,8 @@ def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = 
     the target: a link planted as the target is replaced, never followed. `mode`
     sets the file's permissions exactly; without it the umask decides, as for
     any new file."""
-    *parents, leaf = str(name).split("/")
-    if any(part in ("", ".", "..") for part in (*parents, leaf)):
-        raise ValueError(f"not a path below the run directory: {name!r}")
-    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parents:
-            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
-            os.close(at)
-            at = below
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
         tmp = f".{leaf}.{secrets.token_hex(16)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=at)
         try:
@@ -755,8 +882,6 @@ def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = 
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=at)
             raise
-    finally:
-        os.close(at)
 
 
 def atomic_write_json(path: Path, obj: Any, *, any_depth: bool = False) -> None:
@@ -1759,7 +1884,9 @@ def record_operator_termination(run_root: Path, action: str,
         doc["evidence"] = evidence
     if not run_root.is_dir():
         return doc
-    atomic_write_json(run_root / OPERATOR_TERMINATION_FILE, doc)
+    # the host calls this for a run directory the job can write (B.2)
+    write_in_run_dir(run_root, OPERATOR_TERMINATION_FILE,
+                     json.dumps(doc, indent=2) + "\n")
     return doc
 
 

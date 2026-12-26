@@ -184,6 +184,9 @@ from ..engine.state import (
     write_run_namespace,
     atomic_write_json,
     write_in_run_dir,
+    RUN_DIR_FILE,
+    open_in_run_dir,
+    run_dir_kind,
     iteration_detail,
     iteration_detail_text,
     parse_utc,
@@ -10103,6 +10106,20 @@ def cmd_rm(args):
                **({"keptContainers": kept} if kept else {})}, text)
 
 
+_EVENTS_FILE = "events.jsonl"
+
+
+def _refuse_event_log(rdir: Path, why: str) -> None:
+    die(2, f"{rdir / _EVENTS_FILE} {why}, so the repair cannot be recorded there")
+
+
+def _require_event_log(rdir: Path) -> None:
+    """PRD B.2: `repair` ends here, before it changes anything, when its audit
+    entry would have no regular or new file to go to."""
+    if run_dir_kind(rdir, _EVENTS_FILE) not in (None, RUN_DIR_FILE):
+        _refuse_event_log(rdir, "is not a regular file")
+
+
 def _append_run_event(rdir: Path, type_: str, **data) -> dict:
     """CLI-side sibling of RunDir.emit() (src/ralphd/engine/state.py) for
     tooling that must append to a run's events.jsonl without a live engine
@@ -10110,19 +10127,23 @@ def _append_run_event(rdir: Path, type_: str, **data) -> dict:
     E) being the first user. Deliberately never passed a secret value by
     any caller (repair only ever records file/field/key *names*, task ids,
     and issue descriptions -- never credential contents), so unlike
-    RunDir.emit() this does not need scrub_text().
+    RunDir.emit() this does not need scrub_text(). The file is opened through
+    no link and only a regular or new one is appended to (B.2).
     """
-    events_path = rdir / "events.jsonl"
-    last = 0
-    if events_path.is_file():
-        for line in events_path.read_text().splitlines():
+    try:
+        opened = open_in_run_dir(rdir, _EVENTS_FILE, append=True)
+    except OSError as exc:
+        _refuse_event_log(rdir, f"cannot be appended to ({exc.strerror})")
+    with opened:
+        opened.seek(0)
+        last = 0
+        for line in opened.read().decode(errors="replace").splitlines():
             try:
                 last = max(last, json.loads(line).get("id", 0))
             except json.JSONDecodeError:
                 continue
-    event = {"id": last + 1, "ts": utcnow(), "type": type_, **data}
-    with open(events_path, "a") as f:
-        f.write(json.dumps(event) + "\n")
+        event = {"id": last + 1, "ts": utcnow(), "type": type_, **data}
+        opened.write((json.dumps(event) + "\n").encode())
     return event
 
 
@@ -10403,6 +10424,10 @@ def cmd_repair(args):
         if job.running:
             die(5, f"container {job.name} is running -- repair refuses to touch "
                    "a live run; `abort` or `stop` it first")
+
+    # every mode below ends with an audit entry: none starts without a place
+    # for it (B.2)
+    _require_event_log(rdir)
 
     # the zombie condition, computed once for both the --set-state reason
     # and diagnosis (doctor's check, one implementation).
