@@ -1,5 +1,5 @@
-"""The witnesses of ``audit_with_write``, ``request_bound_once`` and ``upgrade_needs_drain``: the real
-admin interface and the real start, with only its serving replaced."""
+"""The witnesses of the guards of a client's write and of the start: the real admin interface and the
+real start, with only its serving replaced."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import start
+from ralphd.dist.controller import policy, start
+from ralphd.dist.controller.controller import NodeLink
+from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import line as wire
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
@@ -65,4 +68,76 @@ def test_guard_upgrade_needs_drain(state, short):
         code = start.main([str(config)], serve=serve)
     assert (code, served) == (start.EXIT_REFUSED, []), (
         "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain"
+    )
+
+
+def _config(short, path) -> str:
+    config = short / "controller.json"
+    config.write_bytes(codec.canonical_dumps({
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path),
+        "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "auth": "none", "node_auth": "none",
+    }))
+    return str(config)
+
+
+@pytest.mark.parametrize("planted", ["a_verb_without_an_action"])
+def test_guard_unlisted_route_refused(planted, short, monkeypatch):
+    start.init_catalogue(str(short / "catalogue.db"))
+    monkeypatch.setitem(wire.VERB_ARGS, "purge", ({}, {}))
+    served: list[str] = []
+
+    async def serve(controller, config, ledger) -> None:
+        served.append("controller")
+
+    with nominated.transition():
+        code = start.main([_config(short, short / "catalogue.db")], serve=serve)
+    assert (code, served) == (start.EXIT_REFUSED, []), (
+        "refusal: a start with a verb that names no action was not refused unlisted_route"
+    )
+
+
+@pytest.mark.parametrize("plant", ["a_verb_of_another_action"])
+def test_guard_authorized_is_performed(plant, served, monkeypatch):
+    served.register()
+    assignment = served.assign()
+    served.write((
+        "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation)"
+        " VALUES ('run-1', 1, ?, 'failed', '{}', 0, 1)",
+        (assignment,),
+    ))
+    served.controller.links["node-a"] = NodeLink(1, True, attempt=1)
+    # the policy now judges a `resume` line as a `submit`
+    monkeypatch.setitem(policy.VERB_ACTIONS, "resume", "submit")
+    with nominated.transition():
+        served.ask("resume", run="run-1", payload={})
+    assert served.rows("SELECT epoch FROM assignments") == [(1,)], (
+        "audit: a write performed another action than the one it was authorized for and is audited as"
+    )
+
+
+@pytest.mark.parametrize("change", ["a_stop_before_the_write"])
+def test_guard_judged_in_one_step(change, served, monkeypatch):
+    transition = served.ledger.transition
+    at_the_stop: list[list[tuple]] = []
+
+    def stop(view):
+        return Decision([Write(
+            "INSERT INTO stop (id, cause, evidence, generation) VALUES (1, 'unknown_binding', '{}', ?)",
+            (view.next_generation,),
+        )])
+
+    def then_stop(decide):
+        """A stop commits as soon as the write's first transition has returned."""
+        monkeypatch.setattr(served.ledger, "transition", transition)
+        done = transition(decide)
+        at_the_stop.append(served.rows("SELECT run_id FROM jobs"))
+        transition(stop)
+        return done
+
+    monkeypatch.setattr(served.ledger, "transition", then_stop)
+    with nominated.transition():
+        served.ask("submit", run="run-1", payload={})
+    assert [served.rows("SELECT run_id FROM jobs")] == at_the_stop, (
+        "J7: a job was submitted under a stop that committed before its write"
     )

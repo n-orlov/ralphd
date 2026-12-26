@@ -17,7 +17,8 @@ unfinished records ``indeterminate`` (`backups_unfinished`).
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from ralphd.dist.controller.ledger import View, Write
@@ -44,7 +45,8 @@ LOCAL = Principal("local", "local", "admin")
 class Request:
     """What a write asks: by whom, over what, which action on which target.
 
-    `arguments` are the canonical bytes, of which only the digest and length are recorded.
+    `arguments` are the canonical bytes, of which only the digest and length are recorded, and `given`
+    the values they are the bytes of, which the write's effect takes.
     `principal` is ``None`` for a caller who was not authenticated.
     """
 
@@ -55,6 +57,7 @@ class Request:
     arguments: bytes = b"{}"
     request_id: str | None = None
     peer: str | None = None
+    given: Mapping[str, Any] = field(default_factory=dict, compare=False)
 
 
 def digest(arguments: bytes) -> str:

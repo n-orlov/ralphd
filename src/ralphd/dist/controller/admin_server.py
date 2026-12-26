@@ -1,8 +1,11 @@
 """The controller's side of the admin interface (PRD Decision 9; the wire is ``ralphd.dist.admin``).
 
-`Admin.handle` answers one request line, by the principal `local`. What mutates goes through one
-ledger transition, which commits the write's effect, its request binding and its audit row
-(``ralphd.dist.controller.writes``), and `backup` through two; what reads
+`Admin.handle` answers one request line, by the principal `local`. It judges the line in the order of
+B.2: the credential, the policy on the line's action (``ralphd.dist.controller.policy``), the shape.
+A write then is one request (principal, action, target, canonical arguments, request id), which the
+ledger's transition takes whole, so what is performed is what was authorized
+[``authorized_is_performed``]. The transition commits the write's effect, its request binding and its
+audit row (``ralphd.dist.controller.writes``), and `backup` goes through two; what reads
 runs under the ledger lock, so an answer never shows half a transition. The stop refuses every verb
 that mutates [``stop_admission``] and answers the rest; a run's hold refuses what would act on that
 run [``hold_admission``]. No verb clears a stop or a hold.
@@ -20,14 +23,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, commands, writes
+from ralphd.dist.controller import assignments, audit, commands, policy, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
 from ralphd.dist.protocol import codec, engine_records, names, seam
 from ralphd.dist.protocol import line as wire
-from ralphd.dist.protocol.command_records import A1_KINDS
-from ralphd.dist.store import backup, listing
+from ralphd.dist.store import backup, listing, schema2
 from ralphd.dist.store.catalogue import CatalogueUnsupported
 
 # what SQLite can store in one row (10^9 bytes), less room for the row's other columns: a payload
@@ -48,19 +50,26 @@ class Admin:
         self.controller = controller
         self.ledger = ledger
         self.catalogue = catalogue
-        # each takes the line and types its own arguments
+        # each takes the line; a write's makes the one request of it
         self._verbs: dict[str, Callable[[wire.Line], Awaitable[Arguments]]] = {
-            "register": self._register,
-            "submit": self._submit,
-            "resume": self._resume,
-            "command": self._command,
-            "abort": self._abort,
+            "register": self._write,
+            "submit": self._write,
+            "resume": self._write,
+            "command": self._write,
+            "abort": self._write,
             "runs": functools.partial(self._list, "runs"),
             "jobs": functools.partial(self._list, "jobs"),
             "assignments": functools.partial(self._list, "assignments"),
             "events": functools.partial(self._list, "events"),
             "nodes": self._nodes,
             "catalogue": self._catalogue,
+            "backup": self._write,
+        }
+        # what performs each action that writes and is not of the command family
+        self._effects: dict[str, Callable[[audit.Request], Awaitable[Arguments]]] = {
+            "register": self._register,
+            "submit": self._submit,
+            "resume": self._resume,
             "backup": self._backup,
         }
 
@@ -89,14 +98,38 @@ class Admin:
                 writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
             raise
 
-    def _written(self, asked: wire.Line) -> tuple[audit.Request, Arguments]:
-        """A write's request and typed arguments, its shape judged; a refusal of it has its row."""
+    def _authorize(self, asked: wire.Line) -> None:
+        """The policy on the line's action (B.2 step 2), before its shape is judged."""
+        run = asked.args.get("run")
+        action = policy.action_of(asked)
+        if action is not None and not policy.allowed(audit.LOCAL, action, run if isinstance(run, str) else None):
+            raise admin.Refused("not_allowed")
+
+    def _asked(self, asked: wire.Line) -> Arguments:
+        """A read's typed arguments, the policy judged first."""
+        self._authorize(asked)
+        return wire.decode_args(asked, policy.KINDS)
+
+    def _written(self, asked: wire.Line) -> audit.Request:
+        """A write's request, the policy and then its shape judged; a refusal of either has its row."""
         try:
-            arguments = wire.decode_args(asked, A1_KINDS)
-            return _request(asked, arguments), arguments
+            self._authorize(asked)
+            return _request(asked, wire.decode_args(asked, policy.KINDS))
         except (wire.LineRefused, admin.Refused) as refused:
             writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
             raise
+
+    async def _write(self, asked: wire.Line) -> Arguments:
+        """Perform the request of a write."""
+        request = self._written(asked)
+        action = request.action
+        assert action is not None
+        # what is done is what was authorized; disabled, it is what the verb is named for
+        if not seam.enabled("authorized_is_performed") and asked.verb != "command":
+            action = asked.verb
+        if action in schema2.COMMAND_ACTIONS:
+            return await self._bound(request)
+        return await self._effects[action](request)
 
     def _commit(self, request: audit.Request, *, effect: Callable[[View, str], tuple[list[Write], Any]]) -> writes.Done:
         """The transition of a write that ends in its commit: `effect(view, at)` returns its writes
@@ -113,9 +146,8 @@ class Admin:
 
         return writes.commit(self.controller, self.ledger, request, judge=decide)
 
-    async def _register(self, asked: wire.Line) -> Arguments:
-        request, arguments = self._written(asked)
-        node, identity = arguments["node"], arguments["identity"]
+    async def _register(self, request: audit.Request) -> Arguments:
+        node, identity = request.target, request.given["identity"]
 
         def register(view: View, at: str) -> tuple[list[Write], Arguments]:
             _refuse_under_stop(view)
@@ -132,10 +164,9 @@ class Admin:
 
         return self._commit(request, effect=register).answer
 
-    async def _submit(self, asked: wire.Line) -> Arguments:
-        request, arguments = self._written(asked)
-        run, node = arguments["run"], arguments.get("node")
-        data = codec.canonical_dumps(arguments["payload"])
+    async def _submit(self, request: audit.Request) -> Arguments:
+        run, node = request.target, request.given.get("node")
+        data = codec.canonical_dumps(request.given["payload"])
         job = uuid.uuid4().hex
 
         def submit(view: View, at: str) -> tuple[list[Write], Arguments]:
@@ -164,10 +195,10 @@ class Admin:
             assignments.dispatch(self.controller, self.ledger)
         return made.answer
 
-    async def _resume(self, asked: wire.Line) -> Arguments:
-        request, arguments = self._written(asked)
-        run = arguments["run"]
-        data = codec.canonical_dumps(arguments["payload"]) if "payload" in arguments else None
+    async def _resume(self, request: audit.Request) -> Arguments:
+        run = request.target
+        assert run is not None
+        data = codec.canonical_dumps(request.given["payload"]) if "payload" in request.given else None
         eligible = frozenset(name for name, link in self.controller.links.items() if link.eligible)
         given: list[str] = []  # the node of the assignment made
 
@@ -184,26 +215,16 @@ class Admin:
             )
         return made.answer
 
-    async def _command(self, asked: wire.Line) -> Arguments:
-        request, arguments = self._written(asked)
-        data = codec.canonical_arguments(arguments["arguments"])
-        return await self._bound(request, arguments["run"], arguments["kind"], data)
-
-    async def _abort(self, asked: wire.Line) -> Arguments:
-        request, arguments = self._written(asked)
-        return await self._bound(request, arguments["run"], commands.ABORT, codec.canonical_arguments({}))
-
-    async def _bound(self, request: audit.Request, run: str, kind: str, data: bytes) -> Arguments:
-        """Bind the id, or find it bound, send it, and answer with what it gets in time."""
+    async def _bound(self, request: audit.Request) -> Arguments:
+        """A command or an abort: bind the id, or find it bound, send it, and answer with what it gets
+        in time."""
         command = request.request_id
         assert command is not None
-        commands.request(
-            self.controller, self.ledger, command, run, kind, data.decode(), principal=request.principal
-        )
+        commands.bind(self.controller, self.ledger, request)
         return commands.reply(command, await commands.answered(self.controller, self.ledger, command))
 
     async def _list(self, kind: str, asked: wire.Line) -> Arguments:
-        arguments = wire.decode_args(asked, A1_KINDS)
+        arguments = self._asked(asked)
         page = self.ledger.read(
             lambda view: listing.list_page(
                 view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run_id=arguments.get("run")
@@ -212,7 +233,7 @@ class Admin:
         return {"items": list(page.items), "cursor": page.next_cursor}
 
     async def _nodes(self, asked: wire.Line) -> Arguments:
-        wire.decode_args(asked, A1_KINDS)
+        self._asked(asked)
         def look(view: View) -> list[dict[str, Any]]:
             registered = dict(view.rows("SELECT name, installation FROM nodes"))
             # an unregistered name is known only by its disconnect history
@@ -236,7 +257,7 @@ class Admin:
         return {"items": self.ledger.read(look)}
 
     async def _catalogue(self, asked: wire.Line) -> Arguments:
-        wire.decode_args(asked, A1_KINDS)
+        self._asked(asked)
         def look(view: View) -> Arguments:
             stop = view.one("SELECT cause, evidence, generation FROM stop WHERE id = 1")
             return {
@@ -270,10 +291,9 @@ class Admin:
 
         return self.ledger.read(look)
 
-    async def _backup(self, asked: wire.Line) -> Arguments:
+    async def _backup(self, request: audit.Request) -> Arguments:
         """The journalled write: ``started`` commits before the file is made, and its outcome after."""
-        request, arguments = self._written(asked)
-        command, path = request.request_id, arguments["path"]
+        command, path = request.request_id, request.given["path"]
         assert command is not None
 
         def begin(view: View, at: str) -> Decision:
@@ -324,7 +344,7 @@ def _refused_request(asked: wire.Line) -> audit.Request:
     action: str | None = asked.verb or None
     if asked.verb == "command":
         kind = asked.args.get("kind")
-        action = kind if isinstance(kind, str) and kind in A1_KINDS else None
+        action = kind if isinstance(kind, str) and kind in policy.KINDS else None
     named = asked.args.get("node" if asked.verb == "register" else "run")
     target = named if isinstance(named, str) and asked.verb != "backup" else None
     return audit.Request(audit.LOCAL, "socket", action, target, request_id=asked.request_id)
@@ -333,20 +353,22 @@ def _refused_request(asked: wire.Line) -> audit.Request:
 def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:
     """The request of a write whose arguments are typed, or the refusal of their shape."""
     verb = asked.verb
+    action = policy.action_of(asked)
+    assert action is not None  # a command's kind is a string once its arguments are typed
     if verb == "register":
         node, identity = arguments["node"], arguments["identity"]
         if not node or not identity:
             raise admin.Refused("bad_request", "node and identity are non-empty")
         if names.too_long(node) or names.too_long(identity):
             raise admin.Refused("bad_request", f"node and identity are each {names.BOUND}")
-        action, target, given = verb, node, {"identity": identity}
+        target, given = node, {"identity": identity}
     elif verb == "backup":
-        action, target, given = verb, None, {"path": arguments["path"]}
+        target, given = None, {"path": arguments["path"]}
     else:
         run = arguments["run"]
         if not engine_records.is_run_id(run):
             raise admin.Refused("bad_run")
-        action, target, given = verb, run, {}
+        target, given = run, {}
         if verb == "submit":
             payload, node = arguments["payload"], arguments.get("node")
             if not isinstance(payload, dict) or node == "":
@@ -359,18 +381,16 @@ def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:
                 raise admin.Refused("bad_request", "payload is an object")
             given = {"payload": arguments["payload"]}
         elif verb == "command":
-            action = arguments["kind"]
             if not isinstance(arguments["arguments"], dict):
                 raise admin.Refused("bad_request", "arguments is an object")
             given = arguments["arguments"]
-        elif verb == "abort":
-            action = commands.ABORT
-    data = codec.canonical_arguments(given) if verb in ("command", "abort") else codec.canonical_dumps(given)
-    if verb in ("command", "abort"):
+    command = verb in ("command", "abort")
+    data = codec.canonical_arguments(given) if command else codec.canonical_dumps(given)
+    if command:
         length = len(data) + len((asked.request_id or "").encode()) + len(action.encode())
         if length > commands.MAX_COMMAND_BYTES:
             raise admin.Refused("bad_request", "id, kind and arguments are too long for a frame")
-    return audit.Request(audit.LOCAL, "socket", action, target, data, asked.request_id)
+    return audit.Request(audit.LOCAL, "socket", action, target, data, asked.request_id, given=given)
 
 
 async def _connection(served: Admin, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

@@ -84,7 +84,7 @@ REFUSALS = {
     "disconnected": (Aborts.disconnect, True, "run-1", refused("abort_unavailable_offline", 503)),
     "not-welcomed": (not_eligible, True, "run-1", refused("abort_unavailable_offline", 503)),
     "not-accepted": (not_accepted, True, "run-1", refused("abort_not_accepted", 409)),
-    "no-assignment": (never_linked, True, "run-new", refused("abort_not_accepted", 409)),
+    "no-assignment": (never_linked, True, "run-new", refused("run_not_found", 404)),
     "finished": (Aborts.settle, True, "run-1", refused("already_finished", 409)),
     "finished-offline": (Aborts.settle, False, "run-1", refused("already_finished", 409)),
     "held": (Aborts.hold, True, "run-1", refused("held", 409)),

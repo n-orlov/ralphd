@@ -10,7 +10,8 @@ id to one `Witness` per deterministic scenario:
   equality functions compare.
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
-drain contract, ``audit`` for a write without its audit row, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+drain contract, ``audit`` for a write without its audit row or under one that names another
+action, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
@@ -25,7 +26,7 @@ from typing import NamedTuple
 
 REFUSAL = "refusal"
 DRAIN = "drain"
-AUDIT = "audit"  # a write took effect without its audit row (PRD B.7)
+AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT)
 
 
@@ -243,4 +244,11 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "upgrade_needs_drain": (
         _row("writes", "upgrade_needs_drain", "queued_run", REFUSAL)._replace(codes=("upgrade_needs_drain",)),
     ),
+    "authorized_is_performed": (_row("writes", "authorized_is_performed", "a_verb_of_another_action", AUDIT),),
+    "unlisted_route_refused": (
+        _row("writes", "unlisted_route_refused", "a_verb_without_an_action", REFUSAL)._replace(
+            codes=("unlisted_route",)
+        ),
+    ),
+    "judged_in_one_step": (_row("writes", "judged_in_one_step", "a_stop_before_the_write", "J7"),),
 }

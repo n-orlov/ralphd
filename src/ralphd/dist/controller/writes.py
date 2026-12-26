@@ -1,8 +1,9 @@
 """A client's write: the judgement of its request id and the one transition that commits it (PRD D.3,
 B.7).
 
-`commit` runs a write's decision as one ledger transition, which holds its effect, its request binding
-and its audit row (``ralphd.dist.controller.audit``). A refusal the decision raises is what the transition decides:
+`commit` runs a write's decision as one ledger transition, which holds its judgement (B.2 steps 4 to
+8), its effect, its request binding and its audit row (``ralphd.dist.controller.audit``)
+[``judged_in_one_step``]. A refusal the decision raises is what the transition decides:
 the refusal's own row and nothing else, raised again once that row is committed. A write refused before
 its transition, for its shape, has its row from `refused`.
 
@@ -64,7 +65,12 @@ def commit(controller: Controller, ledger: Ledger, request: audit.Request, *, ju
         except admin.Refused as refusal:
             return Decision(audit.refusal_rows(request, at=at, reason=refusal.reason), [refusal])
 
-    [made] = ledger.transition(decide).effects
+    if seam.enabled("judged_in_one_step"):
+        [made] = ledger.transition(decide).effects
+    else:  # judged in a step of its own, and written by a transition that asks nothing more
+        judged: list[Decision] = []
+        ledger.transition(lambda view: judged.append(decide(view)) or Decision())
+        [made] = ledger.transition(lambda view: judged[0]).effects
     if isinstance(made, admin.Refused):
         raise made
     return made

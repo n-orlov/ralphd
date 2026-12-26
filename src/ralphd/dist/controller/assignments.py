@@ -135,9 +135,17 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
 # ---- resume -------------------------------------------------------------------------------------
 
 
+def require_run(view: View, run: str) -> None:
+    """Refuse ``run_not_found`` what names a run that no row of `jobs` or of `runs` names (B.2)."""
+    named = view.one("SELECT 1 FROM jobs WHERE run_id = ? UNION ALL SELECT 1 FROM runs WHERE run_id = ?", (run, run))
+    if named is None:
+        raise admin.Refused("run_not_found")
+
+
 def resume_decision(view: View, eligible: frozenset[str], run: str, payload: bytes | None) -> Decision:
     """The next epoch's assignment of `run`, or the refusal of it. Its effect is the node, the
     assignment id and the epoch. Without a `payload` the current epoch's is given again."""
+    require_run(view, run)
     if stop_causes(view) and seam.enabled("stop_admission"):
         raise admin.Refused("stopped")
     if held_causes(view, run) and seam.enabled("hold_admission"):

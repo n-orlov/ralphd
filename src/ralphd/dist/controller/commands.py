@@ -81,12 +81,12 @@ def _abort_refusal(view: View, assignment: str, delivered: str, offline: bool) -
     return "abort_unavailable_offline" if offline else None
 
 
-def _bind(
-    view: View, controller: Controller, request: audit.Request, command: str, run: str, kind: str, arguments: str,
-    at: str,
-) -> Decision:
+def _bind(view: View, controller: Controller, request: audit.Request, at: str) -> Decision:
     """The binding of a new id, with its request binding and audit row; a retry of a bound one has the
     row of a replay alone."""
+    command, run, kind = request.request_id, request.target, request.action
+    arguments = request.arguments.decode("utf-8")
+    assert command is not None and run is not None and kind is not None
     writes.earlier(view, request)
     bound = binding(view, command)
     if bound is not None:
@@ -95,6 +95,7 @@ def _bind(
             return Decision(audit.replay_rows(request, at=at, state=state), [writes.Done(replayed=True)])
         if seam.enabled("id_bound_once"):
             raise admin.Refused("command_id_reused")
+    assignments.require_run(view, run)
     if stop_causes(view) and seam.enabled("stop_admission"):
         raise admin.Refused("stopped")
     if held_causes(view, run) and seam.enabled("hold_admission"):
@@ -136,10 +137,16 @@ def request(
     *, principal: audit.Principal, interface: str = "socket",
 ) -> None:
     """Bind `command` for `principal`, if it is new, and send it. `arguments` are canonical JSON."""
-    asked = audit.Request(principal, interface, kind, run, arguments.encode("utf-8"), command)
+    bind(controller, ledger, audit.Request(principal, interface, kind, run, arguments.encode("utf-8"), command))
+
+
+def bind(controller: Controller, ledger: Ledger, asked: audit.Request) -> None:
+    """Bind the id of `asked`, if it is new, to its run, kind and canonical arguments, and send it."""
+    command = asked.request_id
+    assert command is not None
 
     def decide(view: View, at: str) -> Decision:
-        return _bind(view, controller, asked, command, run, kind, arguments, at)
+        return _bind(view, controller, asked, at)
 
     made = writes.commit(controller, ledger, asked, judge=decide)
     if not made.replayed:

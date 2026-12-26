@@ -332,7 +332,7 @@ async def test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding(c
     [
         (Commanding.hold, {}, refused("held", 409)),
         (Commanding.stop, {}, refused("stopped", 503)),
-        (None, {"run": "run-9"}, refused("not_assigned", 409)),
+        (None, {"run": "run-9"}, refused("run_not_found", 404)),
         (None, {"run": "../x"}, refused("bad_run", 400)),
         (None, {"kind": "abort"}, refused("bad_request", 400)),
         (None, {"kind": ""}, refused("bad_request", 400)),

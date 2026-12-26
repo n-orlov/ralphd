@@ -189,6 +189,12 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a bound id used for another request was not refused command_id_reused",
     ("upgrade_needs_drain", "queued_run"):
         "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain",
+    ("authorized_is_performed", "a_verb_of_another_action"):
+        "audit: a write performed another action than the one it was authorized for and is audited as",
+    ("unlisted_route_refused", "a_verb_without_an_action"):
+        "refusal: a start with a verb that names no action was not refused unlisted_route",
+    ("judged_in_one_step", "a_stop_before_the_write"):
+        "J7: a job was submitted under a stop that committed before its write",
 }
 
 

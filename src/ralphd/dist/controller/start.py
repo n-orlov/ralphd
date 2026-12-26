@@ -15,6 +15,9 @@ for its life. ``--init`` then creates the catalogue, and is the only path that e
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
 runs the migrations, whose result passes the consistency check before it commits, gives that
 connection to the ledger and opens its listener and admin socket.
+
+A verb or command kind that names no action of the policy stops an ordinary start before anything else
+[``unlisted_route_refused``].
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ralphd.dist.controller import admin_server, audit, links, writes
+from ralphd.dist.controller import admin_server, audit, links, policy, writes
 from ralphd.dist.controller.config import (
     PROXY_KEY,
     BadConfig,
@@ -41,6 +44,7 @@ from ralphd.dist.controller.config import (
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.lock import RunLock, try_lock_file
+from ralphd.dist.protocol import line as wire
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
@@ -57,9 +61,10 @@ LOCK_SUFFIX = ".lock"
 CONTROLLER_LOCKED = "controller_locked"
 ALREADY_INITIALISED = "already_initialised"
 WORKER_LISTENER_NEEDS_KEYS = "worker_listener_needs_keys"
+UNLISTED_ROUTE = "unlisted_route"
 # the refusals of this module; the classifier's and the consistency check's are their own
 REFUSAL_REASONS: tuple[str, ...] = (
-    CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, private.NOT_PRIVATE,
+    CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, UNLISTED_ROUTE, private.NOT_PRIVATE,
 )
 
 Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
@@ -75,6 +80,13 @@ class StartRefused(Exception):
         super().__init__(f"{reason}: {detail}")
         self.reason = reason
         self.detail = detail
+
+
+def check_actions() -> None:
+    """Refuse to serve a verb or command kind that the policy has no action for."""
+    found = policy.unlisted(wire.VERB_ARGS, policy.KINDS)
+    if found and seam.enabled("unlisted_route_refused"):
+        raise StartRefused(UNLISTED_ROUTE, f"no action of the policy: {', '.join(found)}")
 
 
 def check_worker_listener(config: dict[str, Any]) -> None:
@@ -221,6 +233,7 @@ def recover_backups(controller: Controller, ledger: Ledger) -> None:
 
 
 def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
+    check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
     check_modes_available(config)

@@ -537,7 +537,8 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
-    "controller.start._start": "check_worker_listener check_directories open_catalogue .serve",
+    "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve",
+    "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.check_directories": "protocol.private.problem",
     "protocol.private.problem": "!private_directories",
@@ -650,44 +651,47 @@ CALLS: dict[str, str] = {
     "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
+    "controller.admin_server.Admin._authorize": "controller.policy.action_of controller.policy.allowed",
     "controller.admin_server.Admin._read": "controller.writes.refused",
-    "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort Admin._backup",
-    "controller.admin_server.Admin._register": "&Admin._register.register Admin._written Admin._commit",
+    "controller.admin_server.Admin._verbs": "Admin._write",
+    "controller.admin_server.Admin._write": "Admin._written Admin._effects Admin._bound !authorized_is_performed",
+    "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
+    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit",
     "controller.admin_server.Admin._register.register": "_refuse_under_stop",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._written": "_request controller.writes.refused",
+    "controller.admin_server.Admin._written": "Admin._authorize _request controller.writes.refused",
     "controller.admin_server._request": "protocol.names.too_long*3",
     "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
     "controller.writes.refused.row": "controller.audit.refusal_rows",
     "controller.admin_server.Admin._commit": "&Admin._commit.decide controller.writes.commit",
     "controller.admin_server.Admin._commit.decide": "controller.writes.earlier .effect controller.audit.replay_rows"
     " controller.audit.acceptance_rows",
-    "controller.writes.commit": "&commit.decide controller.ledger.Ledger.transition",
+    "controller.writes.commit": "&commit.decide commit.decide"
+    " controller.ledger.Ledger.transition*3 !judged_in_one_step",
     "controller.writes.commit.decide": ".judge controller.audit.refusal_rows",
     "controller.writes.earlier": "!request_bound_once",
     "controller.audit.acceptance_rows": "_row",
     "controller.audit.replay_rows": "_row",
     "controller.audit.refusal_rows": "_row",
     "controller.audit.backup_started": "_row",
-    "controller.admin_server.Admin._backup": "&Admin._backup.begin Admin._written controller.writes.commit",
+    "controller.admin_server.Admin._backup": "&Admin._backup.begin controller.writes.commit",
     "controller.admin_server.Admin._backup.begin": "controller.writes.earlier controller.audit.replay_rows"
     " controller.audit.backup_started",
     "controller.audit._row": "audit_row !audit_with_write",
-    "controller.admin_server.Admin._submit": "&Admin._submit.submit Admin._written Admin._commit"
+    "controller.admin_server.Admin._submit": "&Admin._submit.submit Admin._commit"
     " controller.assignments.dispatch",
     "controller.admin_server.Admin._submit.submit": "_refuse_under_stop !hold_admission !owner_check",
-    "controller.admin_server.Admin._resume": "&Admin._resume.resume Admin._written Admin._commit"
+    "controller.admin_server.Admin._resume": "&Admin._resume.resume Admin._commit"
     " controller.assignments.hand_out",
     "controller.admin_server.Admin._resume.resume": "controller.assignments.resume_decision",
     "controller.assignments.resume_decision":
-        "!stop_admission !hold_admission !owner_check !resume_needs_verdict",
-    "controller.admin_server.Admin._command": "Admin._written Admin._bound",
-    "controller.admin_server.Admin._abort": "Admin._written Admin._bound",
-    "controller.admin_server.Admin._bound": "controller.commands.request",
-    "controller.commands.request": "&request.decide controller.writes.commit hand_out",
-    "controller.commands.request.decide": "_bind",
+        "require_run !stop_admission !hold_admission !owner_check !resume_needs_verdict",
+    "controller.admin_server.Admin._bound": "controller.commands.bind",
+    "controller.commands.bind": "&bind.decide controller.writes.commit hand_out",
+    "controller.commands.bind.decide": "_bind",
     "controller.commands._bind": "controller.writes.earlier protocol.equality.same_binding !id_bound_once"
-    " !stop_admission !hold_admission !abort_needs_live_link !command_refused_offline"
+    " controller.assignments.require_run !stop_admission !hold_admission !abort_needs_live_link"
+    " !command_refused_offline"
     " controller.audit.replay_rows controller.audit.acceptance_rows",
     # -- the controller's start over a version 1 catalogue --
     "controller.start.open_catalogue": "store.upgrading.inspect_upgrade &store.upgrading.check_migrated"
@@ -813,18 +817,21 @@ CALLS: dict[str, str] = {
 ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link audit_with_write causes_before_apply codec_before_compare command_refused_offline "
+        "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed causes_before_apply "
+        "codec_before_compare command_refused_offline "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
-        "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused ledger_atomic "
+        "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
+        "judged_in_one_step ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality request_bound_once resend_only_if_assignable resume_needs_verdict send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
-        "tuple_validated unlisted_pair_holds upgrade_needs_drain welcome_names_own_only withdraw_on_failed_scan",
+        "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
+        "withdraw_on_failed_scan",
     # a worker's connection
     "controller.links.serve_link":
         "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames "
@@ -840,7 +847,8 @@ ENTRIES: dict[str, str] = {
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
     "controller.admin_server.Admin.handle":
-        "abort_bars_launch abort_needs_live_link audit_with_write command_refused_offline command_state_at_send "
+        "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed command_refused_offline "
+        "command_state_at_send judged_in_one_step "
         "end_link_on_dead_frame "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
         "request_bound_once resend_only_if_assignable "
@@ -930,7 +938,7 @@ CALLERS: dict[str, str] = {
     "controller.events.commit_writes": "controller.assignments.receive_frame.ordinary",
     "controller.assignments._finished_writes": "receive_frame.ordinary",
     "controller.assignments._result_writes": "receive_frame.ordinary",
-    "controller.commands._bind": "controller.commands.request.decide",
+    "controller.commands._bind": "controller.commands.bind.decide",
     "controller.assignments.resume_decision": "controller.admin_server.Admin._resume.resume",
     # the audit log's rows, backup's journal and a command's answer
     "controller.audit.audit_row": "_row",
@@ -956,7 +964,7 @@ CALLBACKS: dict[str, tuple[str, str, str]] = {
         for function, name, receiver, parameter in (
             ("admin_server.Admin._commit", "decide", "writes.commit", "judge"),
             ("admin_server.Admin._backup", "begin", "writes.commit", "judge"),
-            ("commands.request", "decide", "writes.commit", "judge"),
+            ("commands.bind", "decide", "writes.commit", "judge"),
             ("admin_server.Admin._register", "register", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._submit", "submit", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._resume", "resume", "admin_server.Admin._commit", "effect"),
@@ -1340,7 +1348,10 @@ def test_a_call_removed_in_one_place_is_reported(
 def test_only_a_table_entry_is_called_elsewhere(package: Package) -> None:
     cut = {param.values[:2] for param in calls_to_cut()}
     entries = {param.values[0] for param in required_calls() if param.values not in cut}
-    assert entries == {"controller.admin_server.Admin._verbs", "controller.assignments._REPORTS[1]"}
+    assert entries == {
+        "controller.admin_server.Admin._verbs", "controller.admin_server.Admin._effects",
+        "controller.assignments._REPORTS[1]",
+    }
 
 
 def test_what_a_callback_is_handed_to_is_declared(package: Package) -> None:

@@ -36,6 +36,8 @@ STATUS: dict[str, int] = {
     "request_id_required": 400,
     "unknown_command_kind": 400,
     "bad_credential_shape": 400,
+    "not_allowed": 403,
+    "run_not_found": 404,
     "bad_run": 400,
     BAD_CURSOR: 400,
     BAD_LIMIT: 400,

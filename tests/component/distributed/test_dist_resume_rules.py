@@ -135,7 +135,7 @@ async def test_resume_not_settled(wire) -> None:
 
     await refused(wire, "not_settled")
     assert seam.hits()["resume_needs_verdict"] > 0
-    await refused(wire, "not_settled", run="run-unknown")
+    await refused(wire, "run_not_found", 404, run="run-unknown")
 
 
 async def test_resume_succeeded(wire) -> None:

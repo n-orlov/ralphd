@@ -174,6 +174,9 @@ node_names_are_bounded bad_request closed a_byte_too_long
 audit_with_write audit writes a_row_that_cannot_be_written
 request_bound_once command_id_reused writes another_run
 upgrade_needs_drain upgrade_needs_drain writes queued_run
+authorized_is_performed audit writes a_verb_of_another_action
+unlisted_route_refused unlisted_route writes a_verb_without_an_action
+judged_in_one_step J7 writes a_stop_before_the_write
 """
 
 

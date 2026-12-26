@@ -131,7 +131,9 @@ whoever can open the socket is the principal `local`, role admin. A request is o
 object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
 the object `args` of the verb's arguments are always there, `id` is the request id, which every write
 needs, and `token` is the line's one credential. With `auth: none` no credential is accepted: a line with a
-`token` is refused `bad_credential_shape`. A line with any other member, a flat line among them, is
+`token` is refused `bad_credential_shape`. A line is then judged in [the order of
+judgement](controller-api.md#the-order-of-judgement): the policy on its action, its shape, its id, its
+target, the stop and the run's hold, and the verb's own rules; the first refusal wins. A line with any other member, a flat line among them, is
 `bad_request`. Each line gets one line back, in order, and a connection takes any number of
 them. A line with no end is no request. A line longer than SQLite can store in one row (10^9 bytes, less
 1 MiB for the row's other columns) is refused `bad_request` and ends the connection.
@@ -212,7 +214,7 @@ file: while the backup runs it answers `pending`. A start that finds one unfinis
 `indeterminate`, and a retry answers so.
 
 `command` sends a command to a run's engine under the request's id ("Commands" below). The kinds are
-`note` and `release`; any other is `unknown_command_kind`, before the id is looked up. An empty
+`note` and `release`; any other is `unknown_command_kind`, before the shape is judged or the id looked up. An empty
 `id` or `kind`, the kind `abort`, arguments that are not an object, or an id, kind and canonical
 arguments of over 256 KiB together are `bad_request`. A write with no `id` is `request_id_required`. A new id of a run with no assignment is
 `not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
@@ -224,12 +226,23 @@ anything else `command_id_reused`. The reply waits for the answer up to the cont
 assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
 assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
 
+Every verb and command kind names one action of the policy, and an ordinary start with one that names none
+is refused `unlisted_route` (`unlisted_route_refused`).
+
+A run exists if a job or a run row of the catalogue names it: a submitted run has only its job until it is
+assigned, and a run known only from a hold has only its row. A `resume`, `command` or `abort` with a new id
+of any other run is refused `run_not_found`, before the stop is asked; a listing filtered by such a run is
+an empty page. `not_allowed` is the refusal of a principal whose role lacks the line's action, which
+`local`, an admin, never meets.
+
 While the stop stands a `register`, `submit`, `resume`, `command` or `abort` with a new id is refused
 `stopped` (`stop_admission`); a retry and every other verb are answered. No verb clears a stop or a hold.
 
 | Status | Reasons |
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
+| 403 | `not_allowed` |
+| 404 | `run_not_found` |
 | 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
@@ -522,7 +535,11 @@ effects they cause. The ledger runs it and its writes in one SQLite transaction 
 controller-wide lock (`ledger_atomic`), so no other transition or read through the ledger falls between
 a precondition and its commit. It raises the generation by one for each commit and hands the effects
 back only after that commit has returned. A transition with nothing to write commits nothing and keeps
-the generation, and one that refuses leaves the catalogue as it was.
+the generation, and one that refuses leaves the catalogue as it was. A client's write is judged
+and committed by one such transition: its request id, its target, the stop, the hold, the verb's own rules,
+then its effect, its request binding and its audit row (`judged_in_one_step`). The transition takes the one
+request the admin socket made of the line (principal, action, target, canonical arguments, request id), so
+what is performed is what was authorized (`authorized_is_performed`).
 
 The ledger owns the catalogue's one writing connection. Outside a transition's writes SQLite refuses
 every statement on it but a read.
@@ -1580,7 +1597,8 @@ transition it checks, in this order, and refuses with the first that fails: no s
 of the run (`held`); the run's current assignment is its owner job's and no second job names the run
 (`run_owned`, `owner_check`); the current epoch has a committed verdict (`not_settled`) that is `failed`
 or `aborted` (`succeeded`), both by `resume_needs_verdict`; and the run's pinned node has a welcomed link
-and is registered with the pinned installation (`node_absent`). A run never assigned is `not_settled`.
+and is registered with the pinned installation (`node_absent`). A run that has a job or a run row and was
+never assigned is `not_settled`; before all of these, one that has neither is `run_not_found`.
 A lost link, however long it has been lost, is no verdict, so it never authorizes a new epoch. The
 assignment (the next epoch, delivery `sent`) is sent once the transition is committed, and is resent
 under the rules of "Resends" below.
@@ -1655,13 +1673,13 @@ before the upgrade.
 
 A request is judged in this order:
 
-1. its shape and its kind: `bad_request` or `unknown_command_kind`, whether or not the id is bound;
+1. its kind and its shape: `unknown_command_kind` or `bad_request`, whether or not the id is bound;
 2. its id, when that is bound. The id of a command bound before the upgrade is refused
    `command_id_reused` even for the same run, kind and arguments, and so is an id that another principal,
    or a write other than a `command` or an `abort`, has bound. With the same run, kind and arguments the
    request is a retry of the binding, whatever has happened since to the run or its node; with anything
    else it is refused `command_id_reused`;
-3. for a new id, whether it may be bound now.
+3. for a new id, whether its run exists (`run_not_found`) and whether it may be bound now.
 
 No refusal contacts a worker. A new id is refused under
 the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
@@ -1670,7 +1688,7 @@ and welcomed (`command_refused_offline`): nothing is bound.
 An abort is a command of kind `abort` with no arguments, bound only to a current assignment that has no
 verdict, that its worker has accepted and whose node has a welcomed link (`abort_needs_live_link`): else
 `already_finished`, `abort_not_accepted` or `abort_unavailable_offline`, the first that applies, and a
-run with no assignment `abort_not_accepted`. Once it is bound it is delivered and answered like any
+run that exists with no assignment `abort_not_accepted`. Once it is bound it is delivered and answered like any
 command, and that assignment's launch authority is never sent again, whatever is restarted
 (`abort_bars_launch`).
 
@@ -1858,12 +1876,14 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`node_names_are_bounded`] | `bad_request` |
 | [`request_bound_once`] | `command_id_reused` |
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
+| [`unlisted_route_refused`] | `unlisted_route` |
 
 A guard whose kill is none of those has a category named for what breaks:
 
 | Category of the kill | Guards of the authenticated controller |
 |---|---|
-| audit: a write took effect without its audit row | [`audit_with_write`] |
+| audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
+| (J7) stop and holds | [`judged_in_one_step`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
@@ -1879,7 +1899,7 @@ A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] 
 `test_dist_guard_inventory.py` holds a map written apart from the registry. It fails when the two
 differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
 the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
-guard. Of the start refusals, only the worker listener's is switchable.
+guard. Of the start refusals, only the worker listener's and the unlisted action's are switchable.
 
 `test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 76 again, both of row 72's,
 with only the row's guard, or its two guards, switched off. A row is killed only when the scenario
@@ -1927,6 +1947,7 @@ version and rows are as they were.
 | 10 | the controller lock is held | `controller_locked` |
 | none | a version 1 catalogue that is not drained ([format marks](#format-marks-and-the-refusal-of-an-undrained-a1-directory)) | `upgrade_needs_drain` |
 | none | the directory of the catalogue or of the admin socket is open to group or others, or another user's | `directory_not_private` |
+| none | a verb or command kind names no action of the policy (judged before the worker listener) | `unlisted_route` |
 
 The worker listener's refusal is judged before all of these, and creates not even the lock file:
 
@@ -2069,6 +2090,7 @@ A refused `resume` creates nothing.
 | Row | Situation | Refusal |
 |---|---|---|
 | 35 | no verdict, after a long outage and a controller restart; the run goes on when its worker returns | `not_settled` |
+| none | no job and no run row names the run | `run_not_found` |
 | none | a `succeeded` verdict | `succeeded` |
 | none | the pinned node has no welcomed link | `node_absent` |
 | none | the run is held | `held` |
