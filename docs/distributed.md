@@ -221,8 +221,8 @@ anything else `command_id_reused`. The reply waits for the answer up to the cont
 assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
 assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
 
-While the stop stands the verbs that mutate, `register`, `submit`, `resume`, and a `command` or `abort`
-with a new id, are refused `stopped` (`stop_admission`) and every other verb answers. No verb clears a stop or a hold.
+While the stop stands a `register`, `submit`, `resume`, `command` or `abort` with a new id is refused
+`stopped` (`stop_admission`); a retry and every other verb are answered. No verb clears a stop or a hold.
 
 | Status | Reasons |
 |---|---|
@@ -276,7 +276,8 @@ Migrations are numbered 1 to N and forward only. `--init` creates `catalogue_met
 every migration; an ordinary start runs the ones above the file's version, before the ledger exists. Each
 migration runs in its own `BEGIN IMMEDIATE` transaction together with its version bump: one that fails
 part-way is rolled back whole, the catalogue stays at the previous version with none of its changes, and
-the earlier migrations stay applied. A file at a version newer than the build knows is
+the earlier migrations stay applied. On an ordinary start the last one commits only when its result passes
+[the consistency check](#the-consistency-check). A file at a version newer than the build knows is
 `catalogue_unsupported` and untouched.
 
 ### The controller's configuration
@@ -376,8 +377,8 @@ prints the id. A creation cut short leaves what it wrote: no start repairs it (t
 it) and a further `--init` is `already_initialised`.
 
 An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
-runs the consistency check on it; only a file that passes both is then opened and migrated, and only after
-that does the controller open its worker listener and its admin socket (above), and print the address it
+runs the consistency check on it; only a file that passes both is then opened and migrated. What a
+migration made passes the check of its new version before it commits, and only after that does the controller open its worker listener and its admin socket (above), and print the address it
 listens on. Nothing is sent to a worker before its `hello`.
 
 ### The worker listener
@@ -453,7 +454,9 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `held_run_frozen` | no assignment of a held run is issued, no command bound to it and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
 | `stopped_catalogue_frozen` | no job, run, node registration, assignment, command binding or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
 
-A file is checked by the schema version it stores, before it is migrated. A version 2 catalogue is checked
+A file is checked by the schema version it stores, before it is migrated, and a migrated one again as
+version 2, inside the migration's transaction and before the ledger exists. A result that fails is
+`catalogue_inconsistent` and rolled back. A version 2 catalogue is checked
 against its tables and types, the relations above and these:
 
 | Relation | Holds when |
@@ -943,7 +946,7 @@ The controller refuses the same way (`upgrade_needs_drain`) to migrate a version
 drained: one with the stop, a hold, a queued run, an assignment without its verdict, an unanswered command,
 or a node name or identity over the bound. It names every cause and leaves the catalogue's files as they
 were. A version 1 catalogue whose id is not 32 hexadecimal characters is `catalogue_unsupported`. A drained
-one is migrated on the start path and keeps every row.
+one is migrated on the start path and keeps every row, and the result is checked before the migration commits.
 
 The upgrade of this protocol version needs that drain. A later upgrade that keeps the version needs none.
 
@@ -1645,9 +1648,19 @@ transition, to the run, the epoch and id of the run's current assignment, the ki
 arguments (`id_bound_once`) and the principal that asked. The `command` and `lookup` frames, the worker's
 log, the manifest's command entries, refusal evidence and the engine's inbox carry that principal as
 `{"id", "name"}`, taken from the binding and never from a caller's body, or `null` for a binding made
-before the upgrade. A request with a bound id is checked before anything else: with the same run,
-kind and arguments it is a retry of that binding, whatever has happened since to the run or its node, and
-with anything else it is refused `command_id_reused`, no worker being contacted. A new id is refused under
+before the upgrade.
+
+A request is judged in this order:
+
+1. its shape and its kind: `bad_request` or `unknown_command_kind`, whether or not the id is bound;
+2. its id, when that is bound. The id of a command bound before the upgrade is refused
+   `command_id_reused` even for the same run, kind and arguments, and so is an id that another principal,
+   or a write other than a `command` or an `abort`, has bound. With the same run, kind and arguments the
+   request is a retry of the binding, whatever has happened since to the run or its node; with anything
+   else it is refused `command_id_reused`;
+3. for a new id, whether it may be bound now.
+
+No refusal contacts a worker. A new id is refused under
 the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
 and welcomed (`command_refused_offline`): nothing is bound.
 
@@ -1893,7 +1906,9 @@ it.
 ### Start refusals
 
 Each leaves the catalogue, its `-wal` and its `-shm` byte for byte as they were, creates nothing but the
-controller's lock file, and opens no listener or socket.
+controller's lock file, and opens no listener or socket. The one exception is a migration whose result fails
+the consistency check: the file has been opened by then, so its `-wal` may have been checkpointed, but its
+version and rows are as they were.
 
 | Row | Situation | Refusal |
 |---|---|---|
@@ -1902,7 +1917,7 @@ controller's lock file, and opens no listener or socket.
 | 3 | zero length, or SQLite without the schema or id | `catalogue_empty` |
 | 4 | not SQLite, truncated, failing `integrity_check`, or invalid metadata | `catalogue_corrupt` |
 | 5 | an I/O error on the file or its `-wal` | `catalogue_unreadable` |
-| 6 | a relation of the consistency check fails | `catalogue_inconsistent` |
+| 6 | a relation of the consistency check fails, in the file or in what a migration makes of it | `catalogue_inconsistent` |
 | 7 | a schema newer than this build | `catalogue_too_new` |
 | 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
 | 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |

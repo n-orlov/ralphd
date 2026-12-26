@@ -7,6 +7,8 @@ and a1's consistency check, so a refusal leaves the catalogue's files as they we
 A drained catalogue has no stop, no hold, no run in the queue, no assignment without its verdict (the
 row a1 leaves of a completion beside its verdict is no reason), no unanswered command, and no node
 name or installation identity longer than A.3 allows.
+
+`check_migrated` checks what the migration made of it, before that commits.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from ralphd.dist.protocol import seam, upgrade
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency
+from ralphd.dist.store.catalogue import CatalogueInconsistent
 
 _CATALOGUE_ID = re.compile(r"[0-9a-fA-F]{32}\Z")
 _SHOWN = 64  # characters of a name or a command id a refusal quotes
@@ -103,3 +106,9 @@ def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classifica
 def inspect_upgrade(path: str | os.PathLike[str], **kwargs: Any) -> cls.Classification:
     """`consistency.classify_with_consistency`, with the refusals to migrate a version 1 catalogue."""
     return consistency.inspect(path, then=judge, **kwargs)[0]
+
+
+def check_migrated(conn: sqlite3.Connection) -> None:
+    """Refuse a migration's result that fails the consistency check of the version it now stores."""
+    if findings := consistency.check_consistency(conn):
+        raise CatalogueInconsistent(consistency.summarise(findings))

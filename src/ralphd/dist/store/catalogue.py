@@ -66,6 +66,10 @@ class MigrationFailed(Exception):
         self.__cause__ = cause
 
 
+class CatalogueInconsistent(Exception):
+    """What the migrations made fails the consistency check."""
+
+
 @dataclass(frozen=True)
 class Migration:
     """One numbered forward step: its statements run in one transaction with the version bump."""
@@ -75,6 +79,7 @@ class Migration:
 
 
 Connect = Callable[..., sqlite3.Connection]
+Check = Callable[[sqlite3.Connection], None]
 
 
 def open_connection(path: str | Path, *, create: bool = False, connect: Connect = sqlite3.connect) -> sqlite3.Connection:
@@ -366,12 +371,15 @@ def create_catalogue(
     return conn
 
 
-def migrate(conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS) -> int:
+def migrate(
+    conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS, *, check: Check | None = None
+) -> int:
     """Apply every migration above the file's version, one per transaction; return the new version.
 
     A file newer than the newest known migration is ``catalogue_unsupported`` and untouched. A
     migration whose statements fail is rolled back whole: the version stays where it was and
-    :class:`MigrationFailed` is raised.
+    :class:`MigrationFailed` is raised. `check` judges the result before the last migration commits; a
+    :class:`CatalogueInconsistent` it raises rolls that one back too.
     """
     _check_numbering(migrations)
     version = schema_version(conn)
@@ -386,8 +394,10 @@ def migrate(conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIO
             for statement in migration.statements:
                 conn.execute(statement)
             conn.execute("UPDATE catalogue_meta SET schema_version = ? WHERE id = 1", (migration.version,))
+            if check is not None and migration is migrations[-1]:
+                check(conn)
             conn.execute("COMMIT")
-        except CatalogueUnsupported:
+        except (CatalogueUnsupported, CatalogueInconsistent):
             conn.execute("ROLLBACK")
             raise
         except BaseException as exc:

@@ -13,7 +13,8 @@ service's user's alone (``ralphd.dist.protocol.private``).
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
-runs the migrations, gives that connection to the ledger and opens its listener and admin socket.
+runs the migrations, whose result passes the consistency check before it commits, gives that
+connection to the ledger and opens its listener and admin socket.
 """
 
 from __future__ import annotations
@@ -45,7 +46,8 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store.upgrading import inspect_upgrade
+from ralphd.dist.store.consistency import INCONSISTENT
+from ralphd.dist.store.upgrading import check_migrated, inspect_upgrade
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
@@ -164,7 +166,9 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
     """An ordinary start's step under the lock: classify a private copy, then open and migrate.
 
     `seams` are the classifier's (`connect`, `copier`). A refusal leaves the catalogue, its ``-wal``
-    and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed.
+    and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed. A
+    migrated catalogue that fails the consistency check is refused before the migration commits, and the
+    file stays at its version.
     """
     verdict = inspect_upgrade(catalogue, **seams)
     if verdict.reason is not None:
@@ -172,12 +176,14 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
     try:
         conn = store.open_connection(catalogue, connect=seams.get("connect", _connect))
         try:
-            store.migrate(conn)
+            store.migrate(conn, check=check_migrated)
         except BaseException:
             conn.close()
             raise
     except (store.CatalogueUnsupported, store.MigrationFailed) as exc:
         raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+    except store.CatalogueInconsistent as exc:
+        raise StartRefused(INCONSISTENT, f"the migrated catalogue: {exc}") from None
     return conn
 
 

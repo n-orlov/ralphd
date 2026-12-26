@@ -689,7 +689,9 @@ CALLS: dict[str, str] = {
     " !stop_admission !hold_admission !abort_needs_live_link !command_refused_offline"
     " controller.audit.replay_rows controller.audit.acceptance_rows",
     # -- the controller's start over a version 1 catalogue --
-    "controller.start.open_catalogue": "store.upgrading.inspect_upgrade",
+    "controller.start.open_catalogue": "store.upgrading.inspect_upgrade &store.upgrading.check_migrated"
+    " store.catalogue.migrate",
+    "store.upgrading.check_migrated": "store.consistency.check_consistency",
     "store.upgrading.inspect_upgrade": "&judge store.consistency.inspect",
     "store.upgrading.judge": "!upgrade_needs_drain",
     # -- the protocol's own decisions --

@@ -3,9 +3,11 @@
 A client id is bound once, in one transition, to the run, the epoch and id of its current assignment,
 the kind and the canonical arguments [``id_bound_once``], and the principal that asked, which the
 frames carry to the worker; the request binding and the audit row are the same transition's
-(``ralphd.dist.controller.writes``). A request with a bound id is judged as a
-retry first: with the same run, kind and arguments it reads that binding, whatever has happened to the
-run since, and with anything else it is refused ``command_id_reused``. A new id is refused under the
+(``ralphd.dist.controller.writes``). A request reaches this judgement with its shape and kind accepted.
+Its id is looked up before the run's state: one a legacy command, another principal or a request of another
+sort has is refused ``command_id_reused``; with the same run, kind and arguments the request is a retry and
+reads that binding, whatever has happened to the run since, and with anything else it is refused
+``command_id_reused`` too. A new id is refused under the
 stop (``stopped``), under its run's hold (``held``), for a run with no assignment (``not_assigned``)
 and while its node has no welcomed link (``node_unreachable``) [``command_refused_offline``]: nothing is
 bound and no worker is contacted. An abort is bound only to a run's current assignment that has no

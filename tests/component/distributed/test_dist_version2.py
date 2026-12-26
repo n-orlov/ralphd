@@ -4,6 +4,7 @@ write by `local` commits, and the principal and history of what follows from it.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import sqlite3
@@ -20,6 +21,7 @@ from ralphd.dist.controller import admin_server, start
 from ralphd.dist.protocol import codec, command_records, engine_records, equality, frames
 from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import consistency
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import manifests
@@ -78,6 +80,57 @@ def test_a_drained_a1_catalogue_is_migrated_by_the_start_with_every_row_kept(sho
         ("c-1", None, None, 1)
     ]
     assert SETTLED  # the fixture: one settled run with an answered command
+
+
+def test_the_migrated_result_is_checked_before_the_ledger_exists(short, monkeypatch):
+    path = _catalogue(short)
+    order: list[object] = []
+    check, ledger = consistency.check_consistency, start.Ledger
+
+    def checked(conn):
+        order.append(conn.execute("SELECT schema_version FROM catalogue_meta").fetchone()[0])
+        return check(conn)
+
+    def made(conn):
+        order.append("ledger")
+        return ledger(conn)
+
+    async def serve(controller, config, ledger) -> None:
+        order.append("serve")
+
+    monkeypatch.setattr(consistency, "check_consistency", checked)
+    monkeypatch.setattr(start, "Ledger", made)
+    for _ in range(2):  # the second start migrates nothing
+        assert start.main([_config(short, path)], serve=serve) == 0
+    assert order == [1, 2, "ledger", "serve", 2, "ledger", "serve"]
+
+
+def test_a_migration_whose_result_is_inconsistent_is_refused_and_leaves_version_1(short, monkeypatch, capsys):
+    path = _catalogue(short)
+    state = "SELECT type, name, sql FROM sqlite_master ORDER BY name"
+    tables = [state, *(f"SELECT * FROM {table}" for table in store.V1_TABLES)]
+    before = [_rows(path, sql) for sql in tables]
+    served: list[str] = []
+
+    async def serve(controller, config, ledger) -> None:
+        served.append("controller")
+
+    first, second = store.MIGRATIONS
+    # the schema takes the row; only the check of version 2 sees that the numbers do not start at 1
+    gap = (
+        "INSERT INTO audit_log (number, at, interface, outcome, count)"
+        " VALUES (2, '2026-01-01T00:00:00+00:00', 'socket', 'refused', 1)"
+    )
+    broken = store.Migration(second.version, (*second.statements, gap))
+    with monkeypatch.context() as planted:
+        planted.setattr(start.store, "migrate", functools.partial(store.migrate, migrations=(first, broken)))
+        assert start.main([_config(short, path)], serve=serve) == start.EXIT_REFUSED
+    assert "catalogue_inconsistent: the migrated catalogue: audit_numbers" in capsys.readouterr().err
+    assert served == [] and not (short / "admin.sock").exists()
+    assert [_rows(path, sql) for sql in tables] == before
+
+    assert start.main([_config(short, path)], serve=serve) == 0
+    assert served == ["controller"]
 
 
 # ---- what a write commits ---------------------------------------------------------------------------
