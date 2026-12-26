@@ -77,7 +77,7 @@ def test_a_value_of_another_type_is_refused_naming_its_key(command, capsys, key)
     # and one of them as the command runs, with nothing opened
     command.config.write_text(json.dumps(good | {key: WRONG[key][0]}))
     command.log.unlink(missing_ok=True)
-    command.refused("controller: bad config: ", start.EXIT_BAD_CONFIG)
+    command.refused(f"controller: bad config: {key} ", start.EXIT_BAD_CONFIG)
 
 
 async def _never(controller, config, ledger) -> None:
