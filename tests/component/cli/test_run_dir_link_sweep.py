@@ -6,9 +6,11 @@ texts hold `MARKER`, and every command that shows what a run directory holds is
 run against it. The sweep fails when the marker is in an answer, and also when
 the code under test opens, lists or sizes something in the copy.
 
-The run has a namespace record and no endpoint record, so every command answers
-from the run directory. The commands come from `build_parser`: each one is run
-here or stands in `NOT_FOR_DISPLAY`.
+The commands run twice. First the run has no endpoint record, so they answer from
+the run directory. Then an engine answers at its endpoint, for the reads that a
+command does beside the engine's answer: `watch` looks in the run's event log when
+the stream names a final state. The commands come from `build_parser`: each one is
+run here or stands in `NOT_FOR_DISPLAY`.
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ from ralphd.engine import state
 from ralphd.engine.state import DEFAULT_LABEL_PREFIX, RUN_DOCUMENTS, write_run_namespace
 from tests.conftest import call_ralphctl_in_process
 from tests.docker_boundary import fake_docker_installed
+from tests.endpoint_seed import seed_endpoint
+from tests.engine_listener import listening
 
 # a module that a command imports on demand is imported before the helpers are
 # wrapped, so that no module keeps a wrapper after its test
@@ -48,6 +52,17 @@ RUN = "sweep1"
 TS = "2026-01-01T00:00:00Z"
 ITERATION = "iterations/0001"
 INDEXES = (f"{ITERATION}/render_index.json", f"{ITERATION}/collapse_index.json")
+
+
+#: what the engine streams: the run's final state, and an event after it
+STREAM = ({"id": 10, "ts": TS, "type": "state", "state": "succeeded"},
+          {"id": 11, "ts": TS, "type": "log", "message": "after the final state"})
+ENGINE = {
+    "/events": ("text/event-stream",
+                "".join(f"data: {json.dumps(event)}\n\n" for event in STREAM).encode()),
+    "/status": ("application/json",
+                json.dumps({"runId": RUN, "state": "succeeded"}).encode()),
+}
 
 
 # -- the run directory ----------------------------------------------------------
@@ -183,11 +198,25 @@ SWEPT = [
     *(("artifacts", RUN, "show", name)
       for name in ("report.md", "screens/shot.txt", "bundle.bin", "suggestions")),
     ("artifacts", RUN, "pull", "{dest}"),
-    *_both("router", RUN, "ls"), *_both("router", RUN, "show", "0"),
+    *_both("router", RUN, "ls"), *_both("router", RUN, "show", "1"),
     *_both("suggestions", RUN, "show", "--target", "{tree}"),
     ("suggestions", RUN, "apply", "--target", "{tree}"),
     *_both("doctor"),
 ]
+
+#: the ones whose answer holds no text of a file -> a name that they read or size
+SHOWS_NO_TEXT = {
+    **dict.fromkeys(_both("tasks", RUN, "--all"), "approaches/01/tasks.json"),
+    ("watch", RUN): "events.jsonl",
+    **dict.fromkeys([*_both("docs", RUN), ("docs", RUN, "job")], "notes.md"),
+    **dict.fromkeys([*_both("on-event"), *_both("on-event", RUN),
+                     ("on-event", RUN, "--exec", "true again")], "events.jsonl"),
+    **dict.fromkeys([*_both("repair", RUN), ("doctor",)], "status.json"),
+    **dict.fromkeys([*_both("artifacts", RUN, "ls"), ("artifacts", RUN, "show", "bundle.bin"),
+                     ("artifacts", RUN, "pull", "{dest}")], "artifacts/bundle.bin"),
+    ("--json", "suggestions", RUN, "show", "--target", "{tree}"):
+        "artifacts/reflection/suggestions.diff",
+}
 
 #: the commands that do not read a run directory for display
 NOT_FOR_DISPLAY = (
@@ -389,8 +418,8 @@ class _Entry:
 # -- the sweep ------------------------------------------------------------------
 
 class Run:
-    def __init__(self, tmp: Path, capsys):
-        self.tmp, self.capsys = tmp, capsys
+    def __init__(self, tmp: Path, capsys, engine):
+        self.tmp, self.capsys, self.engine = tmp, capsys, engine
         self.registry = tmp / "registry"
         self.dir = self.registry / "runs" / RUN
         self.outside = tmp / "outside"
@@ -427,6 +456,10 @@ class Run:
             env={**os.environ, "RALPHD_REGISTRY": str(self.registry),
                  ENV_DIR: str(self.tmp / "callbacks"), "HOME": str(self.tmp / "home")})
 
+    def start_engine(self) -> None:
+        """Record the engine's address, so that the commands ask it from now on."""
+        seed_endpoint(self.registry, RUN, self.engine.port)
+
     def link(self, name: str) -> None:
         """Replace `name`, a file or a directory of the run, by a link to a copy
         outside it that holds `MARKER`."""
@@ -457,8 +490,8 @@ class Run:
 @pytest.fixture
 def run(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(callbacks_process, "start_process", lambda store: None)
-    with fake_docker_installed(monkeypatch, tmp_path):
-        run = Run(tmp_path, capsys)
+    with fake_docker_installed(monkeypatch, tmp_path), listening(RUN, ENGINE) as engine:
+        run = Run(tmp_path, capsys, engine)
         registered = run.ctl("on-event", RUN, "--exec", "true")
         assert registered.returncode == 0, registered.stderr
         yield run
@@ -487,7 +520,9 @@ def sweep(run: Run, monkeypatch, commands=SWEPT) -> list[tuple]:
 def test_no_reading_command_follows_the_link(run, monkeypatch, name):
     run.link(name)
 
-    assert sweep(run, monkeypatch) == []
+    assert sweep(run, monkeypatch) == [], "without an engine"
+    run.start_engine()
+    assert sweep(run, monkeypatch) == [], "with an engine"
 
 
 def test_the_commands_do_read_the_run_directory(run, monkeypatch):
@@ -495,11 +530,51 @@ def test_the_commands_do_read_the_run_directory(run, monkeypatch):
     a silent sweep is not one over commands that read nothing."""
     Run.write(run.dir, MARKER)
 
-    showing = {next(w for w in argv if w != "--json")
-               for kind, argv, *_ in sweep(run, monkeypatch) if kind == "marker"}
+    showing = {argv for kind, argv, *_ in sweep(run, monkeypatch) if kind == "marker"}
 
-    assert showing >= {"runs", "status", "tasks", "logs", "iteration", "fault", "cost", "doctor",
-                       "docs", "steer", "amend", "artifacts", "router", "suggestions"}
+    assert set(SWEPT) - showing == set(SHOWS_NO_TEXT)
+
+
+def test_a_command_that_shows_no_text_reads_the_run_directory(run, monkeypatch):
+    run.start_engine()
+    watch = Watch(run.dir)
+    reads = {}
+    with monkeypatch.context() as patched:
+        watch.install(patched)
+        for argv in SHOWS_NO_TEXT:
+            watch.seen.clear()
+            run.ctl(*argv)
+            reads[argv] = {path for _what, path in watch.seen}
+
+    assert {argv for argv, name in SHOWS_NO_TEXT.items() if name not in reads[argv]} == set()
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "link"])
+def test_watch_looks_for_a_later_state_in_the_runs_own_log(run, linked):
+    """A later state in the log means that the stream goes on. `watch` finds it in
+    the run's own file. In the same log behind a link it does not, and ends."""
+    later = _doc({"id": STREAM[0]["id"] + 1, "ts": TS, "type": "state", "state": "running"})
+    run.start_engine()
+    if linked:
+        run.link("events.jsonl")
+    (run.dir / "events.jsonl").write_text(later)
+
+    answer = run.ctl("watch", RUN)
+
+    assert answer.returncode == 0, answer.stderr
+    assert '"state": "succeeded"' in answer.stdout
+    assert ("after the final state" not in answer.stdout) == linked
+
+
+def test_the_sweep_covers_the_log_read_of_watch(run, monkeypatch):
+    """With a reader that follows links in its place the sweep reports `watch`."""
+    monkeypatch.setattr(cli_main, "open_in_run_dir",
+                        lambda run_dir, name: (run_dir / name).open("rb"))
+    run.link("events.jsonl")
+    run.start_engine()
+
+    assert ("access", ("watch", RUN), "open", "events.jsonl") in sweep(
+        run, monkeypatch, [("watch", RUN)])
 
 
 # -- the two checks fire --------------------------------------------------------
