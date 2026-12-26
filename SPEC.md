@@ -2755,6 +2755,24 @@ its settlement, once. An answer that is missing or unusable leaves the first
 verdict as it was, and that one settles: no contract violation, no re-ask and
 no hold.
 
+**A clause is enough (PRD v0.45 E.2).** A petition about a worker's own
+criteria opens its obligation with `task <id>:`, then the clause
+(`prompts/worker.md`). `petitions.criteria_amendment_candidates` applies a
+CONFIRMED entry's `replacement_criteria` to the task in `task_id` only when
+that task exists, an open filed petition has the entry's obligation, that
+petition has one of the two types, and it is about that task's criteria: the
+obligation opens by naming that task (punctuation around the id is no part of
+it), or names no task and its text is the criteria, a part of them or more
+than them. An obligation that names another task is refused, whatever its text
+contains. "Names a task" means an id of the plan, or a name with a digit in it.
+One entry changes one task. No replacement is dropped in silence: each
+CONFIRMED entry with replacement text that is not applied writes
+`task.criteria_amendment_refused` with `target` (the entry's `task_id`),
+`obligation`, `adjudication` and the first `reason` that holds: ``no
+`task_id` ``, `no such task`, `no such petition`, `another petition type`,
+`another task than the petition's`, or `a petition that names no task and does
+not match`.
+
 `COMPLETE` is matched in `engine/runner.py` (`IterationResult.saw_complete`) as
 before, but see the diagnostic-only demotion just above: the retired `VERIFIED`
 sentinel is still matched too (`saw_verified`), for the same "mentioned but

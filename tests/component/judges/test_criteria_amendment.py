@@ -45,11 +45,19 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import petitions
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.component.judges.test_replacement_criteria_reask import (
+    KINDS,
+    _answer,
+    _Judge,
+    _review,
+)
 
 OLD_CRITERIA = (
     "This task's own successCriteria can only be verified using a state "
@@ -347,3 +355,155 @@ def test_a_petition_about_a_prd_obligation_is_never_amended(tmp_path):
     confirmed, tampered = petitions.confirmed_obligations(sup.run)
     assert not tampered
     assert any(prd_obligation.lower() in c for c in confirmed)
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.45 E.2: a clause is enough, and no replacement is dropped in silence.
+# ---------------------------------------------------------------------------
+
+CLAUSE = "the report must quote its own not-yet-written commit id"
+CRITERIA = f"The report is written, and {CLAUSE}."
+OTHER_CRITERIA = "The second task lists every module that it changed."
+
+
+def _plan() -> list[dict]:
+    return [
+        {"id": "1", "title": "write the report",
+         "status": "awaiting-validation", "successCriteria": CRITERIA,
+         "validationAttempts": 2, "dependsOn": [], "tier": "normal"},
+        {"id": "2", "title": "list the modules", "status": "pending",
+         "successCriteria": OTHER_CRITERIA, "validationAttempts": 0,
+         "dependsOn": [], "tier": "normal"},
+    ]
+
+
+def _candidates(obligation: str, task_id: str = "1") -> list[str]:
+    """The ids `criteria_amendment_candidates` amends for one CONFIRMED entry
+    whose filed petition carries the same obligation."""
+    out = petitions.criteria_amendment_candidates(
+        [{"obligation": obligation, "adjudication": "CONFIRMED",
+          "task_id": task_id, "replacement_criteria": NEW_CRITERIA}],
+        [{"obligation": obligation, "type": "self-referential"}], _plan())
+    return [c["task"]["id"] for c in out]
+
+
+@pytest.mark.parametrize("obligation", [
+    "task 1: the commit it quotes does not exist yet",
+    "Task 1: write the report",
+    "task 1, the second clause",
+    "task 1's second clause",
+    "task `1`: the second clause",
+])
+def test_an_obligation_that_names_the_task_is_about_it(obligation):
+    assert _candidates(obligation) == ["1"]
+
+
+@pytest.mark.parametrize("obligation", [
+    f"task 2: {CLAUSE}",
+    f"task 2: {CRITERIA}",
+    f"task 9: {CRITERIA}",
+    f"task 2, {CRITERIA}",
+])
+def test_an_obligation_that_names_another_task_is_refused(obligation):
+    assert _candidates(obligation) == []
+
+
+@pytest.mark.parametrize("obligation, expected", [
+    (CRITERIA, ["1"]),
+    (CLAUSE, ["1"]),
+    (f"The clause that {CRITERIA}", ["1"]),
+    (OTHER_CRITERIA, []),
+    ("the report must be written in another language", []),
+])
+def test_an_obligation_that_names_no_task_is_matched_by_its_text(
+        obligation, expected):
+    assert _candidates(obligation) == expected
+
+
+@pytest.mark.parametrize("when", ["first-ruling", "answer-to-the-question"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_workers_clause_petition_changes_the_tasks_criteria(
+        tmp_path, kind, when):
+    sup, run, _workspace = _worker_supervisor(
+        tmp_path, _task_record(successCriteria=CRITERIA))
+    obligation = f"task 1: {CLAUSE}"
+    assert sup._apply_worker_petition_declaration({"petition": {
+        "obligation": obligation, "type": "self-referential",
+        "evidence": "no commit exists before the report is committed"}}) == []
+    entry = {"obligation": obligation, "adjudication": "CONFIRMED"}
+    if when == "first-ruling":
+        entry.update(task_id="1", replacement_criteria=NEW_CRITERIA)
+    judge = _Judge([entry], answer=_answer(
+        {"task_id": "1", "replacement_criteria": NEW_CRITERIA}))
+    sup.runner = judge  # type: ignore[assignment]
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == (0 if when == "first-ruling" else 1)
+    assert run.read_tasks()["tasks"][0]["successCriteria"] == NEW_CRITERIA
+    amended = [e for e in _events(run)
+               if e.get("type") == "task.criteria_amended"]
+    assert [(e["taskId"], e["newCriteria"]) for e in amended] == [
+        ("1", NEW_CRITERIA)]
+
+
+def _assert_refused(tmp_path: Path, reason: str, *, filed: str,
+                    ptype: str = "self-referential",
+                    obligation: str | None = None,
+                    task_id: str | None = "1") -> None:
+    """A judge CONFIRMS `obligation` (the filed one unless given) with a
+    replacement for `task_id`: nothing changes, and one event says why."""
+    sup, run, workspace = _worker_supervisor(tmp_path, _task_record())
+    atomic_write_json(run.tasks_file, {"version": 1, "tasks": _plan()})
+    _make_petitions_file(workspace, filed, ptype)
+    entry = {"obligation": obligation or filed, "adjudication": "CONFIRMED",
+             "replacement_criteria": NEW_CRITERIA}
+    if task_id is not None:
+        entry["task_id"] = task_id
+    sup.runner = _Judge([entry])  # type: ignore[assignment]
+
+    _review(sup, "midrun")
+
+    events = _events(run)
+    refused = [e for e in events
+               if e.get("type") == "task.criteria_amendment_refused"]
+    assert [(e["reason"], e["target"], e["obligation"]) for e in refused] == [
+        (reason, task_id, entry["obligation"])]
+    assert refused[0]["adjudication"]["replacement_criteria"] == NEW_CRITERIA
+    assert not any(e.get("type") == "task.criteria_amended" for e in events)
+    assert [t["successCriteria"] for t in run.read_tasks()["tasks"]] == [
+        CRITERIA, OTHER_CRITERIA]
+
+
+def test_a_replacement_without_a_task_id_is_reported(tmp_path):
+    _assert_refused(tmp_path, "no `task_id`",
+                    filed=f"task 1: {CLAUSE}", task_id=None)
+
+
+def test_a_replacement_for_no_such_task_is_reported(tmp_path):
+    _assert_refused(tmp_path, "no such task",
+                    filed=f"task 1: {CLAUSE}", task_id="9")
+
+
+def test_a_replacement_for_another_task_than_the_petitions_is_reported(
+        tmp_path):
+    _assert_refused(tmp_path, "another task than the petition's",
+                    filed=f"task 2: {CLAUSE}")
+
+
+def test_a_replacement_for_another_petition_type_is_reported(tmp_path):
+    _assert_refused(tmp_path, "another petition type",
+                    filed=f"task 1: {CLAUSE}", ptype="environmental")
+
+
+def test_a_replacement_with_no_such_petition_is_reported(tmp_path):
+    _assert_refused(tmp_path, "no such petition",
+                    filed=f"task 1: {CLAUSE}",
+                    obligation="task 1: a clause that nobody petitioned")
+
+
+def test_a_replacement_for_an_unmatched_unnamed_petition_is_reported(
+        tmp_path):
+    _assert_refused(tmp_path,
+                    "a petition that names no task and does not match",
+                    filed=OTHER_CRITERIA)

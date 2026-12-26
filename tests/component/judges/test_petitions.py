@@ -2700,3 +2700,35 @@ def test_prose_longer_than_the_bound_is_still_counted_by_clause():
     assert len(errors) == 1 and "6 checkable clauses" in errors[0]
     assert petitions.refuted_remedy_cure_findings(
         [entry], _filed(), [_remedy_task()]) == []
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.45 E.2: the worker's prompt says how a petition about a clause of its
+# own task's criteria opens its obligation.
+# ---------------------------------------------------------------------------
+
+def test_the_worker_prompt_opens_an_own_criteria_petition_with_the_task(
+        tmp_path):
+    sup, run, _workspace = _worker_supervisor(tmp_path)
+    atomic_write_json(run.tasks_file, {"version": 1, "tasks": [
+        {"id": "1", "title": "write the report", "status": "pending",
+         "successCriteria": "The report is written."}]})
+    prompts: list[str] = []
+
+    def _worker(s, prompt):
+        prompts.append(prompt)
+        return _ok(json.dumps({"verdict": "no_verdict"}))
+
+    agent = _ScriptedAgent({"worker": [_worker]})
+    agent.sup = sup  # type: ignore[attr-defined]
+    sup.runner = agent  # type: ignore[assignment]
+
+    async def _bounded():
+        await asyncio.wait_for(sup._step_worker(), scaled(10.0))
+
+    asyncio.run(_bounded())
+
+    prompt = " ".join(prompts[0].split())
+    assert ("A petition about your own task's criteria opens its "
+            "`obligation` with `task <id>:` (your task's id), then the "
+            "clause: `task <id>: <the clause>`.") in prompt

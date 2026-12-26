@@ -723,10 +723,14 @@ which breaks the contract, so the object below is written bare, never
 inside a code fence:
 
 {"verdict": "no_verdict",
- "petition": {"obligation": "<the requirement letter, DoD item, or your
-               own task's criterion clause this obligation names>",
+ "petition": {"obligation": "<the requirement letter, DoD item, or
+               `task <id>:` and then your own task's criterion clause>",
               "type": "<one of the five petition types below>",
               "evidence": "<concrete, checkable support for the claim>"}}
+
+A petition about your own task's criteria opens its `obligation` with
+`task <id>:` (your task's id), then the clause: `task <id>: <the clause>`. That
+is how review's ruling stays with your task.
 
 The five petition types, and exactly what each claims:
 

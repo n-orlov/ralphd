@@ -33,10 +33,10 @@ Four boundaries, pinned separately:
    taken is a rejection, never `verified`.
 2. A judge amendment whose `task_id` names a DIFFERENT real task (not the
    one whose own `successCriteria` text the petition's obligation is
-   actually about) is silently refused: `criteria_amendment_candidates`'s
-   own fuzzy-match gate (item 5 of its docstring) never applies a
-   replacement to a task whose current criteria don't match the
-   obligation, however real that task's id is.
+   actually about) is refused: `criteria_amendment_candidates`'s own
+   matching gate (item 5 of its docstring) never applies a replacement to
+   a task whose current criteria don't match the obligation, however real
+   that task's id is, and `task.criteria_amendment_refused` reports it.
 3. A judge amendment whose `task_id` names something that is NOT a real
    task at all in the CURRENT plan -- the shape an attempted amendment of
    the PRD text, a Definition-of-done item, or any path under `/config`
@@ -255,7 +255,8 @@ def test_worker_authored_edit_forces_a_blocking_finding_and_is_refused(tmp_path)
 #    case.
 # ---------------------------------------------------------------------------
 
-def test_judge_amendment_naming_another_tasks_id_is_refused(tmp_path):
+def test_judge_amendment_naming_another_tasks_id_is_refused_and_reported(
+        tmp_path):
     root = tmp_path / "run"
     root.mkdir(parents=True)
     sup = _supervisor(root, "task008-wrong-task-id")
@@ -303,13 +304,12 @@ def test_judge_amendment_naming_another_tasks_id_is_refused(tmp_path):
     assert on_disk["1"]["successCriteria"] == subject_text
     assert on_disk["2"]["successCriteria"] == other_text
     assert not any(e.get("type") == "task.criteria_amended" for e in _events(sup.run))
-    # task 2's id IS a real task, so this is not the "offending target
-    # named" refusal (that is boundary 3, below) -- it is the silent,
-    # fuzzy-match-gated drop `criteria_amendment_candidates` already
-    # applies, which boundary 3's new `criteria_amendment_refusals`
-    # deliberately leaves alone.
-    assert not any(e.get("type") == "task.criteria_amendment_refused"
-                   for e in _events(sup.run))
+    # PRD v0.45 E.2: task 2's id IS a real task, and the replacement that is
+    # not applied to it is still reported, with its reason.
+    refused = [e for e in _events(sup.run)
+               if e.get("type") == "task.criteria_amendment_refused"]
+    assert [(e["target"], e["reason"]) for e in refused] == [
+        ("2", "a petition that names no task and does not match")]
 
 
 # ---------------------------------------------------------------------------

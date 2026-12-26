@@ -1291,9 +1291,13 @@ _TASK_NAMED_RE = re.compile(r"^task\s+([^\s:]+)(?::|\s|$)")
 def _task_named_by(norm: str) -> "str | None":
     """The task id a normalised obligation opens with -- `task <id>: <title>`,
     the shape `task_petition_obligation` files under -- or `None` for one that
-    names no task (a requirement or a clause)."""
+    names no task (a requirement or a clause). Punctuation around the id
+    (`task 1, ...`, `task 1's ...`) is no part of it."""
     match = _TASK_NAMED_RE.match(norm)
-    return match.group(1) if match else None
+    if match is None:
+        return None
+    name = re.sub(r"['\u2019]s$", "", match.group(1).rstrip(".,;)]"))
+    return name.strip("`*\"'()[]") or None
 
 
 def _name_different_tasks(a: "str | None", b: "str | None") -> bool:
@@ -3086,6 +3090,17 @@ REPLACEMENT_CRITERIA_RULE = (
     "that entry.")
 
 
+def _plan_task_named_by(norm: str, task_ids: set[str]) -> "str | None":
+    """`_task_named_by`, when what it finds reads as a task id: one of the
+    plan's (`task_ids`, lower-cased) or a name with a digit in it. A clause
+    that happens to open with the word ("Task runner ...") names none."""
+    named = _task_named_by(norm)
+    if named is not None and (named in task_ids
+                              or any(c.isdigit() for c in named)):
+        return named
+    return None
+
+
 def _obligation_is_about(obligation: str, task: dict,
                          task_ids: set[str]) -> bool:
     """Whether `obligation` is about `task`'s own `successCriteria`. One
@@ -3098,9 +3113,8 @@ def _obligation_is_about(obligation: str, task: dict,
     if not isinstance(current, str) or not current.strip():
         return False
     norm_obligation = _normalize_obligation(obligation)
-    named = _task_named_by(norm_obligation)
-    if named is not None and (named in task_ids
-                              or any(c.isdigit() for c in named)):
+    named = _plan_task_named_by(norm_obligation, task_ids)
+    if named is not None:
         return named == str(task.get("id")).lower()
     norm_current = _normalize_obligation(current)
     return (norm_current in norm_obligation
@@ -3304,6 +3318,60 @@ def replacement_answers(text: str, questions: list[dict]) -> dict[int, dict]:
     return out
 
 
+# PRD v0.45 E.2: why a replacement was not applied, as
+# `task.criteria_amendment_refused` says it. The first that holds, in this order.
+NO_TASK_ID = "no `task_id`"
+NO_SUCH_TASK = "no such task"
+NO_SUCH_PETITION = "no such petition"
+OTHER_PETITION_TYPE = "another petition type"
+OTHER_TASK = "another task than the petition's"
+NO_TEXT_MATCH = "a petition that names no task and does not match"
+
+
+def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
+    """`(item, task, reason)` for every CONFIRMED entry of `adjudications`
+    that carries replacement text, in order: `reason` is `None` when the
+    replacement applies to `task`, and otherwise says why it does not. The one
+    decision behind `criteria_amendment_candidates` and
+    `criteria_amendment_refusals`."""
+    if not adjudications:
+        return
+    filed: dict[str, dict] = {}
+    for p in open_petitions or []:
+        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
+            filed.setdefault(_normalize_obligation(p["obligation"]), p)
+    tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
+    task_ids = {str(i).lower() for i in tasks_by_id}
+    for item in adjudications:
+        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
+            continue
+        replacement = item.get("replacement_criteria")
+        if not isinstance(replacement, str) or not replacement.strip():
+            continue
+        task_id = item.get("task_id")
+        obligation = item.get("obligation")
+        norm = (_normalize_obligation(obligation)
+                if isinstance(obligation, str) else "")
+        petition = filed.get(norm) if norm else None
+        task = None
+        if not isinstance(task_id, str) or not task_id.strip():
+            reason = NO_TASK_ID
+        elif (task := tasks_by_id.get(task_id)) is None:
+            reason = NO_SUCH_TASK
+        elif petition is None:
+            reason = NO_SUCH_PETITION
+        elif petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
+            reason = OTHER_PETITION_TYPE
+        elif _obligation_is_about(obligation, task, task_ids):
+            reason = None
+        else:
+            named = _plan_task_named_by(norm, task_ids)
+            reason = (NO_TEXT_MATCH
+                      if named is None or named == task_id.lower()
+                      else OTHER_TASK)
+        yield item, task, reason
+
+
 def criteria_amendment_candidates(adjudications, open_petitions,
                                    tasks: list[dict]) -> list[dict]:
     """Every entry in `adjudications` (a review/mid-run-adjudication
@@ -3333,8 +3401,8 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        all, per B.3 -- 'no text is rewritten anywhere' for that case).
     3. `item['task_id']` names a task actually present in `tasks` -- the
        judge's own claim of WHICH task; an amendment naming a task id
-       that does not exist in the CURRENT plan is silently dropped (never
-       applied to some other task by guesswork).
+       that does not exist in the CURRENT plan is never applied to some
+       other task by guesswork.
     4. `item['obligation']` matches (by normalised obligation text) an
        entry in `open_petitions` whose own `type` field is one of
        `CRITERIA_AMENDMENT_TYPES` -- the type comes from the FILED
@@ -3350,6 +3418,9 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        PRD requirement letter, another task's criteria) is never eligible
        here, however its `task_id`/`replacement_criteria` fields read.
 
+    A CONFIRMED entry with replacement text that fails one of these is
+    reported by `criteria_amendment_refusals`, from the same decision.
+
     Returns one dict per valid amendment, in `adjudications` order:
     `{"task": <the matching dict from `tasks`, the SAME object -- a
     caller mutating it mutates `tasks` too>, "old_criteria": str,
@@ -3359,95 +3430,39 @@ def criteria_amendment_candidates(adjudications, open_petitions,
     overwhelming common case (most CONFIRMED petitions are about PRD
     obligations, per B.3, never a task's own criteria).
     """
-    if not adjudications:
-        return []
-    petitions_by_obligation: dict[str, dict] = {}
-    for p in open_petitions or []:
-        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
-            key = _normalize_obligation(p["obligation"])
-            petitions_by_obligation.setdefault(key, p)
-    tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
-    task_ids = {str(i).lower() for i in tasks_by_id}
     out: list[dict] = []
-    for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
-            continue
-        replacement = item.get("replacement_criteria")
-        if not isinstance(replacement, str) or not replacement.strip():
-            continue
-        task_id = item.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            continue
-        task = tasks_by_id.get(task_id)
-        if task is None:
-            continue
-        obligation = item.get("obligation")
-        if not isinstance(obligation, str) or not obligation.strip():
-            continue
-        petition = petitions_by_obligation.get(_normalize_obligation(obligation))
-        if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
-            continue
-        if not _obligation_is_about(obligation, task, task_ids):
+    for item, task, reason in _amendment_decisions(
+            adjudications, open_petitions, tasks):
+        if reason is not None:
             continue
         out.append({
             "task": task,
             "old_criteria": task["successCriteria"],
-            "new_criteria": replacement.strip(),
-            "obligation": obligation,
+            "new_criteria": item["replacement_criteria"].strip(),
+            "obligation": item["obligation"],
             "adjudication": dict(item),
         })
     return out
 
 
-def criteria_amendment_refusals(adjudications, tasks: list[dict]) -> list[dict]:
-    """Task 008 (requirement B.2, #114): the authority-boundary sibling of
-    `criteria_amendment_candidates` -- every CONFIRMED entry in
-    `adjudications` that carries a non-empty `replacement_criteria` (a
-    genuine attempted amendment, not an ordinary PRD-obligation
-    adjudication with no rewrite intent at all) whose `task_id` names
-    something that is NOT an id present in the CURRENT plan's `tasks`.
+def criteria_amendment_refusals(adjudications, open_petitions,
+                                tasks: list[dict]) -> list[dict]:
+    """PRD v0.45 E.2: no replacement is dropped in silence. Every CONFIRMED
+    entry of `adjudications` that carries replacement text and is not a
+    `criteria_amendment_candidates` amendment, with the reason why.
 
-    This is exactly the shape a judge amendment would take if it tried to
-    rewrite the PRD text, a Definition-of-done item, or any path under
-    `/config` -- none of those is ever a key in `tasks_by_id`, because
-    `tasks` is the plan's own task table and nothing else. Rather than the
-    silent drop `criteria_amendment_candidates` gives an ordinary
-    'task exists but is not the obligation's own subject' mismatch (that
-    case -- a judge naming a DIFFERENT real task's id -- stays silently
-    refused, per B.2's own text; only 'not a task at all' gets a named
-    refusal here), this function surfaces the OFFENDING TARGET verbatim
-    (`item['task_id']`, whatever string it is -- 'PRD', 'DoD item 6',
-    '/config/policy.md', or a bogus id) so the caller can record a
-    refusal that NAMES what was attempted, instead of the attempt simply
-    vanishing.
-
-    Returns one dict per refused attempt, in `adjudications` order:
-    `{"target": item['task_id'], "obligation": item.get('obligation'),
-    "adjudication": dict(item)}`. Empty when every CONFIRMED
-    replacement-bearing entry names a real task id (the common case) or
-    there is nothing to refuse at all.
-    """
-    if not adjudications:
-        return []
-    task_ids = {t.get("id") for t in tasks or [] if isinstance(t, dict)}
-    out: list[dict] = []
-    for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
-            continue
-        replacement = item.get("replacement_criteria")
-        if not isinstance(replacement, str) or not replacement.strip():
-            continue
-        task_id = item.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            continue
-        if task_id in task_ids:
-            continue
-        out.append({
-            "target": task_id,
-            "obligation": item.get("obligation"),
-            "adjudication": dict(item),
-        })
-    return out
+    Returns one dict per such entry, in `adjudications` order: `{"target":
+    item.get('task_id'), "reason": str,
+    "obligation": item.get('obligation'), "adjudication": dict(item)}`.
+    `target` is the judge's own word verbatim, so that an attempt to rewrite
+    the PRD, a Definition-of-done item or a path under `/config` (none of
+    them a task of the plan) is named (requirement B.2, #114)."""
+    return [
+        {"target": item.get("task_id"), "reason": reason,
+         "obligation": item.get("obligation"), "adjudication": dict(item)}
+        for item, _task, reason in _amendment_decisions(
+            adjudications, open_petitions, tasks)
+        if reason is not None]
 
 
 def downgrade_confirmed_findings(findings_list: list[dict],

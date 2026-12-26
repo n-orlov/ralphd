@@ -25196,33 +25196,27 @@ class LoopSupervisor:
         touches neither the file nor the event log, exactly like its
         REFUTED sibling.
 
-        Task 008 (requirement B.2, #114): before anything is applied,
-        every CONFIRMED entry whose `task_id` names something that is
-        NOT a real task in the CURRENT plan (`petitions.
-        criteria_amendment_refusals`) -- the shape an attempted amendment
-        of the PRD text, a Definition-of-done item, or any path under
-        `/config` would take, since none of those is ever a key in the
-        plan's own task table -- gets its own `task.criteria_amendment_
-        refused` event, naming the offending `target` verbatim. This
-        fires even when `candidates` ends up empty, so a run that
-        attempts nothing BUT an out-of-table amendment still leaves a
-        record of the refusal, not silence.
+        PRD v0.45 E.2: before anything is applied, every CONFIRMED entry
+        with replacement text that will not be (`petitions.
+        criteria_amendment_refusals`) gets its own
+        `task.criteria_amendment_refused` event, naming the `target` and the
+        `reason`. This fires even when `candidates` ends up empty.
         """
         if not adjudications:
             return []
         tasks_doc = self.run.read_tasks()
         all_tasks = tasks_doc.get("tasks") or []
+        open_filed = petitions.open_petitions_in_workspace(
+            self.workspace, contract_text=self._contract_text(),
+            tasks=all_tasks, run=self.run)
         candidates = petitions.criteria_amendment_candidates(
-            adjudications,
-            petitions.open_petitions_in_workspace(
-                self.workspace, contract_text=self._contract_text(),
-                tasks=all_tasks, run=self.run),
-            all_tasks)
-        refusals = petitions.criteria_amendment_refusals(adjudications, all_tasks)
-        for r in refusals:
+            adjudications, open_filed, all_tasks)
+        for r in petitions.criteria_amendment_refusals(
+                adjudications, open_filed, all_tasks):
             self.run.emit(
                 "task.criteria_amendment_refused", target=r["target"],
-                obligation=r.get("obligation"), adjudication=r["adjudication"])
+                reason=r["reason"], obligation=r.get("obligation"),
+                adjudication=r["adjudication"])
         if not candidates:
             return []
         changed = []

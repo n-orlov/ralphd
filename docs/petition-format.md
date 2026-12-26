@@ -76,7 +76,8 @@ text to attach it to.
 Every petition section states, at minimum:
 
 1. **Obligation** — the requirement letter or DoD item it claims is
-   unachievable, quoted or cited precisely.
+   unachievable, quoted or cited precisely. A petition about a task's own
+   criteria opens it with `task <id>:`, then the clause.
 2. **Type** — exactly one of the five values below.
 3. **Evidence** — concrete, checkable support for the claim (a command's
    output, a missing capability in this sandbox, a contradiction between two
@@ -211,6 +212,22 @@ included, it writes `task_id` (that task's id) and `replacement_criteria` (the
 full new text of the task's `successCriteria`) on that entry. The engine
 rewrites the task's criteria, resets its validation attempts and records
 `task.criteria_amended`.
+
+A clause is enough: an obligation that opens by naming the task in `task_id`
+(`task <id>:` and the clause) is about that task. One that names another task
+is refused, whatever its text contains, and one that names none is matched by
+its text: the criteria, a part of them, or more than them. The type comes from
+the filed petition. A CONFIRMED entry with replacement text that is not applied
+records `task.criteria_amendment_refused` with its reason:
+
+| reason | the entry |
+|---|---|
+| ``no `task_id` `` | names no task in `task_id` |
+| `no such task` | has a `task_id` that the plan does not hold |
+| `no such petition` | has an obligation that no open filed petition has |
+| `another petition type` | is about a petition of another type than the two |
+| `another task than the petition's` | names one task, its petition another |
+| `a petition that names no task and does not match` | has a petition whose text is not about that task's criteria |
 
 If such an entry comes without the replacement and the task can still be worked
 on (its status is not terminal), the engine asks the judge **once** more before
