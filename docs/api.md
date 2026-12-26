@@ -1039,12 +1039,14 @@ routes, whether or not the run is live. Each resolves the name through
 or a NUL is refused with `404`. A backslash is a character of a name like any
 other. No link below the run directory is followed, in any component of the
 path. A link is listed as an entry of kind `link` with `size` and `mtime` `null`,
-`sizeDisplay` `(link)` and no target. The file routes answer for a link, or for
-a path behind one, as for a file that does not exist, and say that it is a
+`sizeDisplay` `(link)` and no target; when `artifacts/` itself is a link, the
+listing is that one entry, named `artifacts`. The file routes answer for a link,
+or for a path behind one, as for a file that does not exist, and say that it is a
 symbolic link: the text view with `kind: link`, `exists: false` and `bytes:
 null`, the raw route with that sentence as its text, and the download route with
 it in the `404`. The summary counts regular files only and names an alias only
-when its file is one.
+when its file is one; its `notice` is `(no artifacts)` only when the listing is
+empty too.
 
 - `GET /api/runs/<id>/artifacts-summary` returns `{runId, count, capped,
   aliases, notice}`: the number of files under `artifacts/` (a walk that stops

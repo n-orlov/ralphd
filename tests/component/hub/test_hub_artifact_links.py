@@ -29,7 +29,7 @@ PLACES = {
     "file": ("artifacts/reflection/report.md",
              {"reflection/report.md": True, "reflection/shot.png": False, "top.txt": False}),
     "subdirectory": ("artifacts/reflection", {"reflection": True, "top.txt": False}),
-    "artifacts": ("artifacts", {}),
+    "artifacts": ("artifacts", {"artifacts": True}),
 }
 
 
@@ -93,9 +93,12 @@ def test_listing_names_a_link_without_size_or_target(tmp_path, seeded, hub_ui, p
             assert entry["size"] is None and entry["mtime"] is None
             assert entry["sizeDisplay"] == "(link)"
             assert str(tmp_path / "outside") not in json.dumps(entry)
+    assert page["total"] == len(listed) and page["notice"] == ""
     one_level = fetch_json(server, "/artifacts?top=1")["entries"]
-    assert [e["kind"] for e in one_level if e["path"] == "reflection"] == {
-        "file": ["dir"], "subdirectory": ["link"], "artifacts": []}[place]
+    assert {e["path"]: e["kind"] for e in one_level} == {
+        "file": {"reflection": "dir", "top.txt": "text"},
+        "subdirectory": {"reflection": "link", "top.txt": "text"},
+        "artifacts": {"artifacts": "link"}}[place]
     assert fetch_json(server, "/artifacts?dir=reflection")["total"] == (2 if place == "file" else 0)
 
 
@@ -129,6 +132,35 @@ def test_summary_counts_and_links_only_what_is_inside(tmp_path, seeded, hub_ui, 
 
     assert summary["count"] == {"file": 2, "subdirectory": 1, "artifacts": 0}[place]
     assert summary["aliases"] == []
+
+
+def test_a_linked_artifacts_directory_is_searched_paged_and_opened_as_one_link(tmp_path, seeded, hub_ui):
+    registry, run_dir = seeded
+    link_outside(tmp_path, run_dir, "artifacts")
+    server = hub_ui(registry)
+
+    found = {query: fetch_json(server, f"/artifacts?{query}") for query in ("q=ARTI", "q=report", "offset=1")}
+    view = fetch_json(server, "/artifacts/artifacts")
+
+    assert {query: (page["total"], len(page["entries"])) for query, page in found.items()} == {
+        "q=ARTI": (1, 1), "q=report": (0, 0), "offset=1": (1, 0)}
+    assert view["kind"] == "link" and state.ARTIFACT_LINK in view["text"]
+
+
+@pytest.mark.parametrize("left", ["nothing", "a link", "a linked directory"])
+def test_the_run_page_says_no_artifacts_only_when_the_listing_is_empty(tmp_path, seeded, hub_ui, left):
+    registry, run_dir = seeded
+    link_outside(tmp_path, run_dir, "artifacts")
+    if left != "a linked directory":
+        (run_dir / "artifacts").unlink()
+        (run_dir / "artifacts").mkdir()
+    if left == "a link":
+        (run_dir / "artifacts" / "one").symlink_to(tmp_path / "outside")
+
+    summary = fetch_json(hub_ui(registry), "/artifacts-summary")
+
+    assert summary["count"] == 0
+    assert summary["notice"] == (state.NO_ARTIFACTS if left == "nothing" else "")
 
 
 def test_a_name_with_backslashes_is_listed_shown_and_downloaded_under_that_name(seeded, hub_ui):

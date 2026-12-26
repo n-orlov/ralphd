@@ -27,7 +27,7 @@ REPORT = "# Reflection\n\nall of it inside the run\n"
 PLACES = {
     "file": ("artifacts/reflection/report.md", {"reflection/report.md": True, "top.txt": False}),
     "subdirectory": ("artifacts/reflection", {"reflection": True, "top.txt": False}),
-    "artifacts": ("artifacts", {}),
+    "artifacts": ("artifacts", {"artifacts": True}),
 }
 
 
@@ -86,9 +86,18 @@ def test_ls_names_a_link_without_size_or_target(tmp_path, ctl, place):
             assert entry["bytes"] is None and entry["exists"] is False
             assert str(tmp_path / "outside") not in json.dumps(entry)
             line = next(row for row in plain.stdout.splitlines() if row.endswith(path))
-            assert line.split()[0] == "(link)"
-    if not listed:
-        assert state.NO_ARTIFACTS in plain.stdout
+            assert line.split()[0] == "(link)" and line.split()[-1] == path
+            assert entry["file"] == str(ctl.run_dir / name)
+    assert state.NO_ARTIFACTS not in plain.stdout
+
+
+def test_every_listed_name_of_a_link_can_be_asked_for(tmp_path, ctl):
+    link_outside(tmp_path, ctl.run_dir, "artifacts")
+
+    shown = ctl("show", "artifacts")
+
+    assert shown.returncode == 1, shown.stdout + shown.stderr
+    assert state.ARTIFACT_LINK in shown.stderr and MARKER not in shown.stdout + shown.stderr
 
 
 @pytest.mark.parametrize("place", sorted(PLACES))

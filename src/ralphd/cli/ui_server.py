@@ -1204,15 +1204,17 @@ def artifact_summary_view(reg: Path, run_id: str) -> dict:
     """What the run page's artifacts section needs and nothing more (#294):
     `state.artifact_summary` -- the bounded file count and the aliased artifacts
     that exist -- with `sizeDisplay` added to each alias and
-    `state.NO_ARTIFACTS` as `notice` when the run left nothing. It lists no
-    page, opens no file and never walks past `ARTIFACT_SUMMARY_COUNT_CAP`, so
+    `state.NO_ARTIFACTS` as `notice` when the run left nothing, not even a link.
+    It opens no file and never walks past `ARTIFACT_SUMMARY_COUNT_CAP` files, so
     the run-detail poll can call it every refresh. Purely on-disk, like
     `artifact_list`."""
     summary = artifact_summary(reg / "runs" / run_id)
+    empty = summary["count"] == 0 and not artifact_listing(
+        reg / "runs" / run_id, limit=1)["total"]
     aliases = [{**a, "sizeDisplay": format_artifact_size(
         {"exists": True, "bytes": a["size"]})} for a in summary["aliases"]]
     return {"runId": run_id, **summary, "aliases": aliases,
-            "notice": NO_ARTIFACTS if summary["count"] == 0 else ""}
+            "notice": NO_ARTIFACTS if empty else ""}
 
 
 def router_calls_view(reg: Path, run_id: str) -> dict:

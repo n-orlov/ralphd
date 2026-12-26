@@ -3651,9 +3651,10 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
   on a path behind one, exits `1` as for a file that is not there and says it is
   a symbolic link. `pull` copies the regular files and directories, names each
   link it skips on stderr and exits `0`. When `artifacts/` itself is a link,
-  `ls` lists nothing and `pull` names `artifacts` as skipped. A FIFO or device
-  is left out. `pull` exits `1` when a file cannot be copied, for example when
-  the destination is the run's own `artifacts/`.
+  `ls` shows that one link, named `artifacts`, `show` answers for every name as
+  for a path behind a link, and `pull` names `artifacts` as skipped. A FIFO or
+  device is left out. `pull` exits `1` when a file cannot be copied, for example
+  when the destination is the run's own `artifacts/`.
 - **A name is used as it is**: a backslash is a character of a file name like
   any other.
 - **A binary artifact is described, never printed**: `show` on a screenshot
@@ -5702,7 +5703,8 @@ JSON endpoints served under `/api/`:
   matches no known document.
 - `GET /api/runs/<id>/artifacts-summary` — the run page's **Artifacts**
   section: `{runId, count, capped, aliases, notice}`, the bounded file count
-  (a walk that stops at 5000 files) and the well-known artifacts that exist.
+  (a walk that stops at 5000 files; links are not counted) and the well-known
+  artifacts that exist. `notice` is `(no artifacts)` when the listing is empty.
   It opens no file, and it is the only artifact call the run-detail poll makes;
   the section's "Browse artifacts" button opens a modal over the listing below
   (directory navigation, a name search backed by `q`, paging, a preview pane
@@ -5735,8 +5737,9 @@ JSON endpoints served under `/api/`:
   sniffs a body. `notice` is `(no artifacts)` —
   `state.NO_ARTIFACTS`, the line `ralphctl artifacts <run> ls` prints — for a
   run that produced nothing, else `""`. A link is an entry of kind `link` with
-  `size` and `mtime` `null`, `sizeDisplay` `(link)` and no target. `GET .../artifacts/<path>` is the text
-  view: it reads at most `state.ARTIFACT_PREVIEW_MAX_BYTES` (1 MiB) and adds
+  `size` and `mtime` `null`, `sizeDisplay` `(link)` and no target; when
+  `artifacts/` itself is a link, the listing is that one entry, named
+  `artifacts`. `GET .../artifacts/<path>` is the text view: it reads at most `state.ARTIFACT_PREVIEW_MAX_BYTES` (1 MiB) and adds
   `content` (the text), `truncated` (`true` when the file is larger; `bytes` is
   always the full size), `summaryLines` and `text` — the dialog body, what
   `ralphctl artifacts <run> show <name>` prints. A file no preview handles

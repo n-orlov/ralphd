@@ -10119,8 +10119,9 @@ target; a linked directory is one such entry and is not entered. `show` and the
 hub's file routes answer for a link, or for a path behind one, as for a file
 that does not exist, and say that it is a symbolic link. `pull` copies the
 regular files, names each skipped link on stderr and exits 0. Where `artifacts/`
-itself is a link there is nothing to list, and `pull` names it as skipped. A
-FIFO or device is treated as absent.
+itself is a link, both listings show that one link, named `artifacts`, and `pull`
+names it as skipped. The summary counts regular files only. A FIFO or device is
+treated as absent.
 
 **Markdown previews (v0.43 requirement D.1).** The hub renders a `.md` preview
 (`kind: markdown`) as DOM instead of a `<pre>` text node. The renderer is

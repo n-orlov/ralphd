@@ -10784,20 +10784,32 @@ def artifact_entry(run_root: Path, rel_path: str, *,
     return entry
 
 
+def _artifacts_dir_is_link(run_root: Path) -> bool:
+    """Whether `artifacts/` itself is a link: a listing then shows that one link,
+    under the name `ARTIFACTS_DIR_NAME`, and nothing of where it leads."""
+    try:
+        return run_dir_kind(run_root, ARTIFACTS_DIR_NAME) == RUN_DIR_LINK
+    except OSError:
+        return False
+
+
 def artifact_entries(run_root: Path, *, bodies: bool = False) -> list[dict]:
     """Every file under a run's `artifacts/`, in path order, as `artifact_entry`
     dicts. Bodies are off by default: a listing of a run's artifacts must not
     ship the artifacts themselves (the hub polls it).
 
     Regular files and links, the latter of kind `ARTIFACT_KIND_LINK`: the
-    directories are structure, not answers, and an empty `artifacts/` (none at
-    all, or a link in its place) is simply an empty list, which the caller
-    pairs with `NO_ARTIFACTS`.
+    directories are structure, not answers, and an empty `artifacts/` (or none
+    at all) is simply an empty list, which the caller pairs with `NO_ARTIFACTS`.
+    A link in the place of `artifacts/` is the one entry `artifacts`.
 
     A plain function over paths, like `run_documents`/`steering_entries`: a
     read-only viewer must never construct a `RunDir` (whose `__post_init__`
     creates directories in somebody else's run dir).
     """
+    if _artifacts_dir_is_link(run_root):
+        return [{**artifact_entry(run_root, ARTIFACTS_DIR_NAME, bodies=False),
+                 "file": str(Path(run_root) / ARTIFACTS_DIR_NAME)}]
     found = [rel for rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME)
              if kind in (RUN_DIR_FILE, RUN_DIR_LINK)]
     return [artifact_entry(run_root, rel, bodies=bodies)
@@ -10841,7 +10853,8 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
     kind}`: `path` is relative to `artifacts/` (what the view/download routes
     take back), `kind` comes from the extension alone, and the page's files
     are `stat`ed, never read. A link has kind `ARTIFACT_KIND_LINK` and neither
-    `size` nor `mtime` (both None).
+    `size` nor `mtime` (both None). When `artifacts/` itself is a link, the
+    listing of its root, flat or `top`, is that one link, named `artifacts`.
 
     Without `dir` the listing is every file under the tree, flat, in path
     order. With `dir` it is that directory's direct children only: its
@@ -10865,7 +10878,9 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
         rel_dir = resolved
     needle = str(q or "").lower()
     found: list[tuple[int, str, str]] = []  # (sort group, rel path, kind)
-    if rel_dir or top:
+    if not rel_dir and _artifacts_dir_is_link(run_root):
+        found = [(1, ARTIFACTS_DIR_NAME, RUN_DIR_LINK)]
+    elif rel_dir or top:
         try:
             children = list_run_dir(run_root, f"{ARTIFACTS_DIR_NAME}/{rel_dir}"
                                     if rel_dir else ARTIFACTS_DIR_NAME)
