@@ -785,7 +785,8 @@ async def test_a_link_lost_after_its_welcome_gives_no_other_key_a_turn() -> None
 async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(
     node, tmp_path, monkeypatch, capsys  # noqa: F811
 ) -> None:
-    """The real worker: its current key is not the node's, its candidate is."""
+    """The real worker: its current key is not the node's, its candidate is. The refusal deletes
+    neither; the welcome that the candidate's proof opened makes it the current one."""
     monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
     monkeypatch.setattr(commands, "deliveries", lambda view, installation: [])
     old, new = keys.generate(), keys.generate()
@@ -804,14 +805,18 @@ async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(
     with contextlib.closing(controller.conn):
         async with node.launching(), controller.listening() as url, node.running(url):
             assert await node.backoff() == 1
+            assert {name: (node.state / name).read_bytes() for name in stored} == stored
             node.clock.advance(1)
             await controller.welcomed()
+            await wait_for_event_async(
+                lambda: not (node.state / keys.CANDIDATE_FILE).exists() or None, what="the candidate to be promoted"
+            )
 
     assert [(name, reason) for name, _, reason in controller.connects] == [
         ("node-a", "node_key_not_current"), ("node-a", None)
     ]
     assert "worker: link refused: node_key_not_current" in capsys.readouterr().err
-    assert {name: (node.state / name).read_bytes() for name in stored} == stored
+    assert (node.state / keys.CURRENT_FILE).read_bytes() == stored[keys.CANDIDATE_FILE]
 
 
 # ---- a worker bound to another catalogue (C.2) --------------------------------------------------------

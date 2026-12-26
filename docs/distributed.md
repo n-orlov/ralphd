@@ -174,6 +174,13 @@ A worker dials with its current key, or with its candidate if it has no current 
 ends before its `welcome`, refused or lost, the next takes the other key if it has two, and so on in
 turn at its backoff. It deletes no key for a refusal.
 
+**The worker's keys.** Its state directory holds at most one current key (`node_key.json`) and one
+candidate (`node_key_candidate.json`), each a `0600` file replaced whole, and the private key never
+leaves it. Every key is made as a candidate. **It becomes the current key only when the controller has
+shown that it accepts it** [`promote_only_proven`]: by the `welcome` of a link that this key's `proof`
+opened, or by `enrolled` for it. A `welcome` of a link without a proof, which a keyless node gets under
+`node_auth` `none`, promotes nothing. The promotion is one rename over the current key.
+
 An upgrade that carries an `Origin` header is answered `403` and counted as `browser_request_refused`:
 a browser is no worker. One deadline of `heartbeat_deadline` seconds covers the whole opening at each
 end (under "Heartbeats and the handshake timeout"). No more than `max_unwelcomed_connections`
@@ -1175,7 +1182,7 @@ skips only its quota check.
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
 `installation.json` in its state directory and in the run-root marker, `<run root>/.installation`.
-`python -m ralphd.dist.worker [--init] <config>` reads one JSON object: `node` (the node name),
+`python -m ralphd.dist.worker [--init | identity] <config>` reads one JSON object: `node` (the node name),
 `controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
 `heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
 `retransmit_interval` (whole seconds) and, optionally, `ca_file` (a PEM file of certificates, for a
@@ -1203,6 +1210,14 @@ as the worker's start below says.
 One worker runs per state directory (`worker_locked`): before it reads anything a start takes an
 exclusive `flock` on the state directory itself and holds it for the life of the process, so the kernel
 frees it when the process dies. A second start is refused `worker_locked`.
+
+**`identity`.** `python -m ralphd.dist.worker identity <config>` prints one JSON object with what the
+`register` verb of [the admin interface](#the-admin-interface) takes: `node`, `identity` and `public_key`, the current
+[node key](#node-keys)'s, or else the candidate's, which it makes and stores if there is none. It dials
+nothing. It passes the checks of an ordinary start under the same lock, so beside a running worker it
+is `worker_locked`; an a1 state directory is marked by it if drained and else refused
+`upgrade_needs_drain` with nothing changed. A key file it cannot read is `installation_inconsistent`,
+and no key is made in its place.
 
 **First binding.** An installation is bound by its first welcome. Until then its `hello` names no
 catalogue and is admitted only from a registered name and identity with an empty manifest. The binding is
@@ -2216,6 +2231,7 @@ A guard whose kill is none of those has a category named for what breaks:
 |---|---|
 | audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
 | mint: a start made a credential that it must not | [`no_token_per_restart`] |
+| key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point

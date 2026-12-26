@@ -164,6 +164,7 @@ OUTSIDE_GUARDS = 31
 WAVE = """
 key_current_at_admission node_key_not_current opening a_key_changed_after_proceed
 mismatch_reaches_the_stop J7 opening another_catalogue
+promote_only_proven key opening a_welcome_without_a_key
 one_open_token enrolment_token_revoked enrolment a_second_token
 key_change_closes_tokens enrolment_token_revoked enrolment a_first_key_by_register
 key_change_closes_tokens enrolment_token_revoked enrolment a_revocation

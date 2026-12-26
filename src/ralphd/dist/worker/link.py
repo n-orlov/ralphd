@@ -95,6 +95,7 @@ class SocketLink:
         self.watch = transport.Deadline(clock, deadline, self._missed)
         self.number: int | None = None  # the link id, of the welcome
         self.welcomed = False
+        self.proven: NodeKey | None = None  # the key this link's `proof` was made with, if any
         self.cause: str | None = None  # why this end aborted it for silence
         self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
         self._dialling: asyncio.Future[Any] | None = None
@@ -165,6 +166,7 @@ class SocketLink:
             )
             await self.send(frames.encode_frame("proof", signature=signature).decode())
             await self._opening("proceed")
+            self.proven = key
         except transport.LINK_ERRORS:
             if self.watch.passed:
                 raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None
@@ -296,6 +298,7 @@ async def stay_linked(
     renewal: Renewal | None = None,
     keys: Callable[[], Sequence[NodeKey]] = tuple,
     bound: Callable[[], str | None] = lambda: None,
+    promote: Callable[[NodeKey | None], bool] = lambda proven: False,
 ) -> None:
     """Dial the configured controller, pass the opening as `scanner`'s node and identity, say hello
     and serve the link until cancelled. `jitter` draws
@@ -304,7 +307,9 @@ async def stay_linked(
 
     `keys` gives the node's keys, the current one first, read at each dial. A dial proves the first of
     them; after each that ends before its welcome the next one takes a turn. None is ever deleted.
-    `bound` gives the catalogue the worker is bound to, read at each dial too."""
+    `bound` gives the catalogue the worker is bound to, read at each dial too.
+    `promote` is told, at each `welcome`, the key the link proved, and says whether that key has
+    now become the current one (``ralphd.dist.worker.keys.promote``)."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
@@ -339,6 +344,11 @@ async def stay_linked(
                 try:
                     welcome = await link.welcome()
                     failures = 0
+                    try:
+                        if promote(link.proven):
+                            print("worker: the candidate key is now the current one", file=sys.stderr, flush=True)
+                    except (OSError, UnreadableRecord) as exc:
+                        raise Unacceptable(f"the candidate key cannot be made current: {exc}") from None
                     await link.serve(linked.handle, welcome)
                 finally:
                     linked.close()

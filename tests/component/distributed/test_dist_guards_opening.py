@@ -1,5 +1,5 @@
-"""The witnesses of the opening's guards: ``opening_always_fits``, ``key_current_at_admission`` and
-``mismatch_reaches_the_stop``."""
+"""The witnesses of the opening's guards: ``opening_always_fits``, ``key_current_at_admission``,
+``mismatch_reaches_the_stop`` and ``promote_only_proven``."""
 
 from __future__ import annotations
 
@@ -29,8 +29,12 @@ from tests.component.distributed.test_dist_opening import (
     said,
     stage1,
 )
-from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401 - fixture
-from tests.event_wait import wait_bound
+from tests.component.distributed.test_dist_worker_start import (  # noqa: F401 - fixtures
+    Admitting,
+    controller,
+    node,
+)
+from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -141,23 +145,43 @@ async def test_guard_key_current_at_admission(variant: str, tmp_path) -> None:
 async def test_guard_mismatch_reaches_the_stop(variant: str, node, tmp_path, monkeypatch, capsys) -> None:  # noqa: F811
     """The real worker, bound to another catalogue than the one that challenges it."""
     (tmp_path / "admitting").mkdir()
-    controller = Admitting(tmp_path / "admitting", monkeypatch)
-    controller.controller = Controller(clock=FakeClock())
+    admitting = Admitting(tmp_path / "admitting", monkeypatch)
+    admitting.controller = Controller(clock=FakeClock())
     key = keys.generate()
     keys.write(node.state / keys.CURRENT_FILE, key)
-    controller.ledger.transition(lambda view: Decision([Write(
+    admitting.ledger.transition(lambda view: Decision([Write(
         "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, 'node-a', ?, 1, 5)",
         (key.key_id, key.public_key),
     )]))
     await node.records.bind(ANOTHER_CATALOGUE, 5)
 
-    with contextlib.closing(controller.conn):
-        async with node.launching(), controller.listening() as url:
+    with contextlib.closing(admitting.conn):
+        async with node.launching(), admitting.listening() as url:
             with nominated.transition():
                 async with node.running(url):
                     await asyncio.wait_for(node.backoff(), wait_bound())
-        stop = controller.ledger.read(lambda view: view.rows("SELECT cause FROM stop"))
+        stop = admitting.ledger.read(lambda view: view.rows("SELECT cause FROM stop"))
 
     assert stop == [("catalogue_mismatch",)], "J7: a worker of another catalogue that proved its key did not reach the stop"
     logged = f"has catalogue '{manifests.CATALOGUE}', this worker is bound to catalogue '{ANOTHER_CATALOGUE}'"
     assert logged in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("variant", ["a_welcome_without_a_key"])
+async def test_guard_promote_only_proven(variant: str, node, controller) -> None:  # noqa: F811
+    """A keyless node under ``node_auth: none``: its `connect` names the candidate, the controller
+    asks no proof of it, and welcomes."""
+    candidate = keys.generate()
+    keys.write(node.state / keys.CANDIDATE_FILE, candidate)
+
+    async with node.launching(), controller.listening() as url:
+        with nominated.transition():
+            async with node.running(url):
+                # the welcome binds only after what it promotes is done
+                await wait_for_event_async(lambda: node.records.binding()["catalogue"], what="the welcome")
+
+    assert [found[2] for found in controller.connects] == [None]  # welcomed without a proof
+    assert not (node.state / keys.CURRENT_FILE).exists(), (
+        "key: a welcome of a link the candidate did not open made it the current key"
+    )
+    assert keys.read(node.state / keys.CANDIDATE_FILE).key_id == candidate.key_id

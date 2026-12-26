@@ -1,6 +1,6 @@
 """How a worker is provisioned and how it starts (PRD Decision 2, P.4, P.14, D.3 row 39).
 
-``python -m ralphd.dist.worker [--init] <config>``.
+``python -m ralphd.dist.worker [--init] <config>`` and ``python -m ralphd.dist.worker identity <config>``.
 
 The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
 ``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
@@ -21,6 +21,9 @@ The state directory and the run root each hold a format mark (``ralphd.dist.prot
 start over a state directory without one, which is a1's, refuses ``upgrade_needs_drain`` while a
 record is neither ``finished`` nor ``never_started``, and else marks it, before anything is
 reconciled.
+
+``identity`` passes an ordinary start's checks, holding the same lock, and prints what ``register``
+takes: the node name, the identity and a public key (``ralphd.dist.worker.keys.registrable``).
 
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
@@ -303,6 +306,12 @@ def sole_worker(state_dir: str) -> Iterator[None]:
             lock.release()
 
 
+async def require_format(store: WorkerRecords) -> None:
+    """``upgrade_needs_drain`` when the state directory is a1's and not drained, with nothing changed."""
+    if causes := await store.require_format():
+        raise StartRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
+
+
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled (P.14).
 
@@ -314,8 +323,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         context = transport.tls_context(config["controller_url"], config["ca_file"])
     except OSError as exc:  # an ssl.SSLError is one
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
-    if causes := await worker.store.require_format():
-        raise StartRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
+    await require_format(worker.store)
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
         marked = await worker.store.unfinish_begun()
@@ -426,6 +434,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
                     scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal,
                     keys=functools.partial(keys.held, config["state_dir"]),
                     bound=lambda: worker.store.binding()["catalogue"],
+                    promote=functools.partial(keys.promote, config["state_dir"]),
                 )
             )
     finally:
@@ -433,12 +442,27 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         await launcher.close()
 
 
+def identify(config: dict[str, Any]) -> dict[str, str]:
+    """``identity``: what ``register`` takes of this installation, a candidate key stored if it has
+    none. The worker's lock is held, and every check of its start is made before anything is written."""
+    state_dir = config["state_dir"]
+    with sole_worker(state_dir):
+        installation = check_installation(state_dir, config["run_root"])
+        asyncio.run(require_format(WorkerRecords(state_dir)))
+        try:
+            key = keys.registrable(state_dir)
+        except UnreadableRecord as exc:
+            raise StartRefused(INCONSISTENT, f"the node key cannot be read: {exc}") from None
+    return {"node": config["node"], "identity": installation.identity, "public_key": key.public_key}
+
+
 def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     """Run one form of the command; `serve` is a test's to replace."""
     init = argv[:1] == ["--init"]
-    rest = argv[1:] if init else argv
+    identity = argv[:1] == ["identity"] and len(argv) > 1
+    rest = argv[1:] if init or identity else argv
     if len(rest) != 1:
-        print("usage: python -m ralphd.dist.worker [--init] <config>", file=sys.stderr)
+        print("usage: python -m ralphd.dist.worker [--init | identity] <config>", file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
         config = load_config(rest[0])
@@ -449,6 +473,8 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
         check_directories(config)  # before anything is opened or created
         if init:
             print(init_installation(config["state_dir"], config["run_root"]), flush=True)
+        elif identity:
+            print(codec.canonical_dumps(identify(config)).decode(), flush=True)
         else:
             with sole_worker(config["state_dir"]):
                 installation = check_installation(config["state_dir"], config["run_root"])
@@ -460,7 +486,7 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     except StartRefused as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    except OSError as exc:  # --init could not create what it had to
+    except OSError as exc:  # --init or identity could not write what it had to
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     return 0

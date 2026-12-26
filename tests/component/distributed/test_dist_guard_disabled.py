@@ -176,6 +176,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a hello whose connection's opening no longer holds was not refused node_key_not_current",
     ("mismatch_reaches_the_stop", "another_catalogue"):
         "J7: a worker of another catalogue that proved its key did not reach the stop",
+    ("promote_only_proven", "a_welcome_without_a_key"):
+        "key: a welcome of a link the candidate did not open made it the current key",
     ("one_open_token", "a_second_token"):
         "refusal: a token that a newer one replaced was not refused enrolment_token_revoked",
     ("key_change_closes_tokens", "a_first_key_by_register"):

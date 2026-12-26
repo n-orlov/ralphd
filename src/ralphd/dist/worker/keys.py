@@ -5,6 +5,10 @@ The file is one record, ``{"private_key": <64 hex>}``, replaced whole as every r
 never open to group or others. The private key leaves this module only into that file: a `NodeKey`
 shows its id alone, it signs rather than hands the key out, and an unreadable file is reported by its
 path and a reason code, never by anything read from it.
+
+A state directory holds at most two keys, each in a file of its own: the current one and a candidate.
+A key is made as a candidate (`registrable`), and becomes current only when the controller has shown
+that it accepts it (`promote`).
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ import re
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from ralphd.dist.protocol import codec, signing
+from ralphd.dist.protocol import codec, seam, signing
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -87,3 +91,33 @@ def held(state_dir: str, fs: Filesystem = REAL) -> list[NodeKey]:
     """The node's keys in `state_dir`: the current one, then the candidate, as many as there are."""
     found = (read(os.path.join(state_dir, name), fs) for name in (CURRENT_FILE, CANDIDATE_FILE))
     return [key for key in found if key is not None]
+
+
+def registrable(state_dir: str, fs: Filesystem = REAL) -> NodeKey:
+    """The key an admin can register for this node: the current one, else the candidate, which is
+    made and stored if there is none. It is durable when this returns: one that was found may be one
+    whose writer died before the directory was synced."""
+    current = os.path.join(state_dir, CURRENT_FILE)
+    candidate = os.path.join(state_dir, CANDIDATE_FILE)
+    found = read(current, fs) or read(candidate, fs)
+    if found is None:
+        found = generate()
+        write(candidate, found, fs)
+    else:
+        fs.fsync_dir(state_dir)
+    return found
+
+
+def promote(state_dir: str, proven: NodeKey | None, fs: Filesystem = REAL) -> bool:
+    """The controller accepted a link or an enrolment of `proven`, ``None`` for a link without a
+    key: the candidate becomes the current key, in one rename, only if it is that very key
+    [``promote_only_proven``]. Whether it did."""
+    candidate = os.path.join(state_dir, CANDIDATE_FILE)
+    found = read(candidate, fs)
+    if found is None:
+        return False
+    if (proven is None or proven.key_id != found.key_id) and seam.enabled("promote_only_proven"):
+        return False
+    fs.rename(candidate, os.path.join(state_dir, CURRENT_FILE))
+    fs.fsync_dir(state_dir)
+    return True

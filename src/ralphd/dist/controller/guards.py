@@ -11,7 +11,8 @@ id to one `Witness` per deterministic scenario:
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
-action, ``mint`` for a start that makes a credential it must not, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+action, ``mint`` for a start that makes a credential it must not, ``key`` for a worker that takes a
+key no controller has accepted, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
 the node's).
 
@@ -29,7 +30,8 @@ REFUSAL = "refusal"
 DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 MINT = "mint"  # a start made a credential that it must not (PRD B.6)
-CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT)
+KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
+CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY)
 
 
 class Witness(NamedTuple):
@@ -230,6 +232,7 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "mismatch_reaches_the_stop": (_row("opening", "mismatch_reaches_the_stop", "another_catalogue", "J7"),),
+    "promote_only_proven": (_row("opening", "promote_only_proven", "a_welcome_without_a_key", KEY),),
     "one_open_token": (
         _row("enrolment", "one_open_token", "a_second_token", REFUSAL)._replace(codes=("enrolment_token_revoked",)),
     ),

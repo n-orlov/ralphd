@@ -739,7 +739,8 @@ CALLS: dict[str, str] = {
     "protocol.ordering.Inbound.offer": "!link_order",
     "protocol.ordering.Inbound.next": "!link_order",
     # -- the worker: start, link and scan --
-    "worker.start.main": "load_config check_directories sole_worker check_installation serve_forever",
+    "worker.start.main": "load_config check_directories sole_worker check_installation serve_forever identify",
+    "worker.start.identify": "sole_worker check_installation require_format worker.keys.registrable",
     "worker.start.load_config": "protocol.names.too_long",
     "worker.start.check_directories": "protocol.private.problem",
     "worker.start.check_installation": "_identity*2",
@@ -748,7 +749,8 @@ CALLS: dict[str, str] = {
     "worker.start.serve_forever": "&serve_forever.session worker.link.stay_linked"
     " worker.records.WorkerRecords.unfinish_begun"
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
-    " worker.launch.Launches.run",
+    " worker.launch.Launches.run &worker.keys.promote",
+    "worker.keys.promote": "!promote_only_proven",
     "worker.start.serve_forever.session": "worker.session.Session",
     "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
     "worker.link.stay_linked.dial": "SocketLink.open SocketLink.authenticate",
@@ -948,7 +950,7 @@ ENTRIES: dict[str, str] = {
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
         "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
         "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
-        "orphan_command_entries payload_digest_check private_directories "
+        "orphan_command_entries payload_digest_check private_directories promote_only_proven "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
