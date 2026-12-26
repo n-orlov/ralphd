@@ -3,9 +3,10 @@
 A link gets its id from the controller. A `hello` that passes admission
 (``ralphd.dist.controller.manifest_transition``) supersedes the node's live link, whose transport is
 ended; a refused or dropped one supersedes nothing. A link that ends is written to the node's
-disconnect history (``ralphd.dist.controller.delivery``), and so is the refusal of an unregistered
-name. A connection refused before it is a link is counted (``ralphd.dist.controller.refusals``). After
-the welcome, `receive` takes the worker's frames in link order (P.11).
+disconnect history (``ralphd.dist.controller.delivery``), and so, bounded, is the refusal of an
+unregistered name. A connection refused before it is a link is counted
+(``ralphd.dist.controller.refusals``). After the welcome, `receive` takes the worker's frames in link
+order (P.11).
 
 A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
@@ -46,9 +47,8 @@ def accept_hello(
     commands.wake(controller, ledger)  # a manifest may have brought answers
     # a name no row may hold leaves none
     if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
-        record_disconnect(
-            controller, ledger, admission.manifest["name"], next(controller.link_ids), "closed"
-        )
+        name = admission.manifest["name"]
+        record_disconnect(controller, ledger, name, next(controller.link_ids), "closed", refused_dial=True)
     if not admission.supersedes:
         return admission, None
     node = admission.manifest["name"]

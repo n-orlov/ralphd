@@ -7,7 +7,8 @@ lock: a frame that would now be chosen otherwise, or fail that check, is not sen
 event acks, nacks) are queued once and never acknowledged.
 
 A link that ends is written to the node's disconnect history with its cause and the controller
-clock's time.
+clock's time. So is the refusal of an unregistered name, so that `nodes` shows it, but bounded, since
+whoever dials chooses the name (B.7) [``refused_dials_are_bounded``].
 """
 
 from __future__ import annotations
@@ -21,16 +22,46 @@ from ralphd.dist.controller.controller import Controller, NodeLink, Sent
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.protocol import frames, seam, transport
 
+MAX_UNREGISTERED_NAMES = 100  # past which a refused dial brings no new name into the history
 
-def record_disconnect(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
+# the distinct names of the history that are not registered, stepping the index from name to name
+_UNREGISTERED_NAMES = (
+    "WITH RECURSIVE named(node) AS (SELECT MIN(node) FROM node_disconnects UNION ALL"
+    " SELECT (SELECT MIN(node) FROM node_disconnects WHERE node > named.node) FROM named WHERE node IS NOT NULL)"
+    " SELECT COUNT(node) FROM named WHERE node NOT IN (SELECT name FROM nodes)"
+)
+
+
+def record_disconnect(
+    controller: Controller, ledger: Ledger, node: str, link: int, cause: str, *, refused_dial: bool = False
+) -> None:
+    """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due."""
     at = datetime.fromtimestamp(controller.clock.time(), UTC).isoformat()
 
     def decide(view: View) -> Decision:
+        if refused_dial and seam.enabled("refused_dials_are_bounded") and not _dial_is_due(view, node, at):
+            return Decision()
         return Decision([
             Write("INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)", (node, link, cause, at))
         ])
 
     ledger.transition(decide)
+
+
+def _dial_is_due(view: View, node: str, at: str) -> bool:
+    """Whether the refusal of the unregistered name `node` at `at` leaves a row: not when the name has
+    one from the same UTC minute, and a name with none at all only while the history holds fewer than
+    `MAX_UNREGISTERED_NAMES` unregistered names. Both are read from the catalogue."""
+    # every time of the history is one UTC form, so its minute's are those between these two bounds
+    minute = at[: len("YYYY-MM-DDTHH:MM")]
+    if view.one(
+        "SELECT 1 FROM node_disconnects WHERE node = ? AND at >= ? AND at < ?", (node, f"{minute}:", f"{minute};")
+    ):
+        return False
+    if view.one("SELECT 1 FROM node_disconnects WHERE node = ?", (node,)):
+        return True
+    [[names]] = view.rows(_UNREGISTERED_NAMES)
+    return names < MAX_UNREGISTERED_NAMES
 
 
 def forget(link: NodeLink) -> None:

@@ -549,7 +549,7 @@ CALLS: dict[str, str] = {
     "protocol.transport.listen": "&.handler",
     "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link _count_opening*3",
     "controller.links._count_opening": "controller.refusals.Refusals.tally",
-    "controller.links.accept_hello": "controller.manifest_transition.apply_hello",
+    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.manifest_transition.apply_hello",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
     "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
@@ -638,6 +638,8 @@ CALLS: dict[str, str] = {
     "controller.assignments.sendable": "_may_resend superseded",
     "controller.delivery.send_numbered": "arm",
     "controller.delivery.arm": "&_interval protocol.clock.SystemClock.call_later",
+    "controller.delivery.record_disconnect": "&record_disconnect.decide controller.ledger.Ledger.transition",
+    "controller.delivery.record_disconnect.decide": "_dial_is_due !refused_dials_are_bounded",
     "protocol.clock.SystemClock.call_later": "&.callback",
     "controller.delivery._interval": "retransmit",
     "controller.delivery.retransmit": "&retransmit.look controller.ledger.Ledger.read",
@@ -838,7 +840,7 @@ ENTRIES: dict[str, str] = {
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
-        "readopt_pending_live record_equality request_bound_once resend_only_if_assignable resume_needs_verdict send_revalidates "
+        "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
         "withdraw_on_failed_scan",
@@ -851,7 +853,7 @@ ENTRIES: dict[str, str] = {
         "holds_never_lift impostor_refused ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
         "lock_read_by_holder manifest_digest_check manifest_self_consistent missing_check_own_only "
         "missing_record_after_tuple missing_record_holds nothing_above_final observation_beside_any_record "
-        "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality "
+        "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality refused_dials_are_bounded "
         "resend_only_if_assignable send_revalidates seq_gap_is_contradiction settled_orphan_record_missing "
         "stop_admission stop_records_every_cause stop_terminal tuple_validated unlisted_pair_holds "
         "welcome_names_own_only withdraw_on_failed_scan",

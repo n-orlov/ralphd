@@ -6,6 +6,7 @@ Command bindings gain ``principal``, ``principal_name`` and ``legacy``, which th
 every row it finds; a row has a principal exactly when it is not legacy. A node gains
 ``revoked_generation`` and the catalogue's one row ``first_admin_generation`` (B.6's mark). An audit
 row is never updated or deleted: triggers abort both, and a ``REPLACE`` of a number that is there.
+The disconnect history is indexed by name.
 """
 
 from __future__ import annotations
@@ -161,6 +162,8 @@ STATEMENTS: tuple[str, ...] = (
     """CREATE TRIGGER audit_log_no_replace BEFORE INSERT ON audit_log
     WHEN EXISTS (SELECT 1 FROM audit_log WHERE number = NEW.number)
     BEGIN SELECT RAISE(ABORT, 'audit rows are never replaced'); END""",
+    # a refused dial reads a name's rows and counts the names (B.7)
+    "CREATE INDEX node_disconnects_by_node ON node_disconnects (node, at)",
 )
 
 # for the consistency check: column -> (python type, nullable, minimum for an integer)

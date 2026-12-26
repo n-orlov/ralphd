@@ -406,8 +406,8 @@ def test_refused_openings_are_counted_and_nothing_planted_in_them_is_kept(served
         (None, "node_unknown", 2),
         (None, "unreadable", 2),
     ]
-    # the disconnect history names no name that is shaped like a token
-    assert served.rows("SELECT node FROM node_disconnects") == [("node-z",), ("node-z",)]
+    # the disconnect history names no name that is shaped like a token, and one name once a minute
+    assert served.rows("SELECT node FROM node_disconnects") == [("node-z",)]
     assert any(record.name == "ralphd.dist.listener" for record in caplog.records)
     logged = [record.getMessage() + str(record.exc_info) for record in caplog.records
               if record.name != "websockets.client"]  # the test's own end says what it sends

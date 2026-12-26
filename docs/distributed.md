@@ -239,6 +239,8 @@ an empty page. `not_allowed` is the refusal of a principal whose role lacks the 
 
 While the stop stands a `register`, `submit`, `resume`, `command` or `abort` with a new id is refused
 `stopped` (`stop_admission`); a retry and every other verb are answered. No verb clears a stop or a hold.
+The stop governs runs, not security: audit rows, counted ones included, and the rows of a `backup` commit
+under it, and nothing that the stop bars becomes possible through them.
 
 | Status | Reasons |
 |---|---|
@@ -272,6 +274,20 @@ listener, the node name the `hello` said, if that is at most 255 bytes and not s
 tokens (`rdc_t_...`, `rdc_n_...`). It holds nothing else the caller claimed. No log holds a request's
 query string or headers. Counted rows commit in a transition of their own, under the stop too, and that
 transition, the one a caller without a principal reaches, writes nothing but audit rows of refusals.
+
+### The disconnect history of refused dials
+
+`nodes` shows a name that was refused `node_unknown` by a row of the disconnect history. It is the one
+refused opening that leaves such a row: a message that cannot be read, a `hello` of a version this build
+cannot drive and every other refusal are only counted. Whoever dials chooses the name, so the row is
+bounded (`refused_dials_are_bounded`). It is written only if the name has no row from the same minute of
+the controller's clock (UTC), and a name with no row at all gets one only while the history holds fewer
+than 100 unregistered names. The names counted are the distinct ones of the history that are not
+registered: registering a name takes it out of the count and keeps its rows. Both limits are read from
+the catalogue in the transition that inserts the row, so a restart changes nothing. Rows written before
+an upgrade are all kept, however many names they have, and count towards the 100. A name that is over 255
+bytes or shaped like one of our tokens gets no row. The end of a link that was admitted, superseded and
+withdrawn ones and one whose `hello` proves a stop included, is always written ("Links").
 
 ## The catalogue schema and migrations
 
@@ -308,7 +324,8 @@ Migration 2 adds `api_tokens`, `enrolment_tokens`, `node_keys`, `request_binding
 its principal, action, target, argument digest, state and recorded outcome) and `audit_log` (numbered
 rows, which triggers keep from being updated, deleted or replaced). It gives `command_bindings` the
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
-finds, and a row has a principal exactly when it is not legacy. An audit row holds its time, principal,
+finds, and a row has a principal exactly when it is not legacy. It indexes `node_disconnects` by node
+and time. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
 kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
 text. A refused command has them too, whatever it is refused for: of the bytes as they were given when the
@@ -1454,7 +1471,7 @@ catalogue as it stood before it, in these steps.
    - A protocol version this build cannot drive, or a reserved or unknown type, is refused with the
      frame's reason.
    - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a row of the
-     disconnect history too, unless the name is over 255 bytes or shaped like one of our tokens.
+     disconnect history too, within the bounds of "The disconnect history of refused dials".
    - A registered name with another identity is refused `identity_mismatch`, whatever its attempt
      (`impostor_refused`).
    - A hello with no bound catalogue and any entry is refused `unbound_manifest`
@@ -1904,6 +1921,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
 | [`private_directories`] | `directory_not_private` |
 | [`node_names_are_bounded`] | `bad_request` |
+| [`refused_dials_are_bounded`] | `node_unknown` |
 | [`request_bound_once`] | `command_id_reused` |
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
 | [`unlisted_route_refused`] | `unlisted_route` |
@@ -2040,7 +2058,7 @@ Nothing is applied or superseded, the live link is kept, and the refusal is coun
 | Row | Situation | Refusal |
 |---|---|---|
 | 33 | a registered name with another identity, also at a low attempt | `identity_mismatch` |
-| 33 | an unregistered name | `node_unknown`, in the disconnect history too |
+| 33 | an unregistered name | `node_unknown`, in the disconnect history too, which is bounded |
 | 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
 
 ### Stop causes a hello raises

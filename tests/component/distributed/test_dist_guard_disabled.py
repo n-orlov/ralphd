@@ -195,6 +195,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a start with a verb that names no action was not refused unlisted_route",
     ("judged_in_one_step", "a_stop_before_the_write"):
         "J7: a job was submitted under a stop that committed before its write",
+    ("refused_dials_are_bounded", "a_name_again_and_one_name_too_many"):
+        "refusal: a node_unknown dial wrote a disconnect row past the bounds of the history",
 }
 
 

@@ -13,12 +13,13 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import admin_server, policy, start
+from ralphd.dist.controller import admin_server, delivery, links, policy, start
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
-from ralphd.testing.distfake import nominated
+from ralphd.testing.distfake import manifests, nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
+from tests.component.distributed.test_dist_manifest_admission import Connection
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
 
 pytestmark = pytest.mark.component
@@ -155,4 +156,21 @@ def test_guard_judged_in_one_step(change, served, monkeypatch):
         served.ask("submit", run="run-1", payload={})
     assert [served.rows("SELECT run_id FROM jobs")] == at_the_stop, (
         "J7: a job was submitted under a stop that committed before its write"
+    )
+
+
+@pytest.mark.parametrize("dials", ["a_name_again_and_one_name_too_many"])
+def test_guard_refused_dials_are_bounded(dials, served):
+    def dial(name: str) -> None:
+        hello = manifests.hello(name=name, identity="inst-z", catalogue=None, generation=None)
+        links.accept_hello(served.controller, served.ledger, hello, Connection())
+
+    names = [f"name-{number}" for number in range(delivery.MAX_UNREGISTERED_NAMES)]
+    for name in names:
+        dial(name)
+    with nominated.transition():
+        dial("name-0")
+        dial("one-more")
+    assert [name for (name,) in served.rows("SELECT node FROM node_disconnects ORDER BY id")] == names, (
+        "refusal: a node_unknown dial wrote a disconnect row past the bounds of the history"
     )
