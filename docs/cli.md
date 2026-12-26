@@ -5356,7 +5356,10 @@ back to a browser at the operator's own origin, and this is the barrier
 that stops one of those files turning into script that acts against that
 origin.
 
-JSON endpoints served under `/api/`:
+JSON endpoints served under `/api/`. Under `/api/runs/<id>`, a run id that is
+`.`, `..` or holds a separator, as written or percent-encoded, is an unknown
+run (`404`). The hub follows no link below a run directory: a linked file, or a
+linked iteration directory, answers as an absent one does.
 
 - `GET /api/version` — the hub's OWN package version (task 033, requirement
   G.1): `{"version": "<ralphd.__version__>"}`. Read straight from the

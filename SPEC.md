@@ -569,8 +569,12 @@ docker run -d --name ralphd-<run-id> --init \
   unreadable file from an absent one, a link reads as unreadable: `status` and
   `rm` on `status.json`, `repair`'s diagnosis, `amend --status`, and `doctor`'s
   `registry_schema`. `repair --set-state` reads nothing through a link and writes
-  a new `status.json` in its place. Not every read that the hub and
-  the callbacks make in a run directory goes through these helpers.
+  a new `status.json` in its place. So do the hub's own reads: `status.json`
+  and each call that lists, tests or sizes a path in a run directory, those
+  behind its caches and `ETag`s included. A run id in a hub request that is
+  `.`, `..` or holds a separator, as written or percent-encoded, is an unknown
+  run (`404`), refused before a path is opened. Not every read that the
+  callbacks make in a run directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

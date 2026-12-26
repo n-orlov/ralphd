@@ -134,8 +134,11 @@ from ..engine.state import (
     parse_utc,
     prd_path,
     read_iteration_prompt,
+    read_run_json,
     read_run_text,
     read_tasks_doc,
+    stat_dir_in_run_dir,
+    stat_in_run_dir,
     settled_petitioned_task_ids_on_disk,
     router_call_entries,
     run_document,
@@ -161,6 +164,7 @@ from ..log_merge import (
     iteration_numbers,
     iteration_output_path,
     merged_lines,
+    stat_run_path,
 )
 from . import llm_profiles
 from .endpoint import ENDPOINT_FILE, no_endpoint_message, open_engine, run_endpoint
@@ -289,8 +293,9 @@ DELETE_TERMINATION_REASON = "stopped by operator (hub delete)"
 
 
 def _read_json(path: Path, default=None):
-    """Read one small JSON document off disk, defaulting when it is absent or
-    mid-write.
+    """Read one small JSON document of a run directory (`path` is the run
+    directory plus the file's name), defaulting when it is absent, a link,
+    unreadable or mid-write.
 
     Deliberately NOT for `tasks.json` (task 004, #15): collapsing a
     `JSONDecodeError` into `{"tasks": []}` is exactly how "the plan vanished
@@ -306,9 +311,16 @@ def _read_json(path: Path, default=None):
             "read tasks.json through engine.state.read_tasks_doc(persist=False), "
             "not _read_json: an unparseable plan must not become an empty one")
     try:
-        return json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return read_run_json(path.parent, path.name, default)
+    except OSError:
         return default
+
+
+def _is_run_name(run_id: str) -> bool:
+    """Whether the run id of a request can name a directory below `runs/`: `.`,
+    `..` and a name with a separator are no run, however they are encoded."""
+    name = unquote(run_id)
+    return name not in ("", ".", "..") and "/" not in name and "\\" not in name
 
 
 # Task 003 (requirement A, #201): the same host-only, never-mounted-into-
@@ -2077,7 +2089,7 @@ def _absent_index_cache_get(run_root: Path, run_id: str, number: int) -> dict | 
     already-finished iteration's cache. Returns `None` on a miss; never
     raises."""
     try:
-        st = iteration_output_path(run_root, number).stat()
+        st = stat_run_path(iteration_output_path(run_root, number))
     except OSError:
         return None
     run_cache = _ABSENT_INDEX_CACHE.get(run_id)
@@ -2112,7 +2124,9 @@ def _absent_index_cache_put(run_root: Path, run_id: str, number: int) -> dict | 
     so a failed build costs nothing beyond the scan the caller already
     has to fall back to)."""
     out_path = iteration_output_path(run_root, number)
-    if not out_path.exists():
+    try:
+        stat_run_path(out_path)
+    except OSError:
         return None
     index = render_index.compute_render_index(out_path)
     inode = index.get("transcriptInode")
@@ -2185,8 +2199,11 @@ def _absent_index_cache_lookup_or_rebuild_refused(run_root: Path, run_id: str):
         cached = _absent_index_cache_get(run_root, run_id, number)
         if cached is not None:
             return cached
-        itdir = iteration_dir(run_root, number)
-        if (itdir / render_index.INDEX_FILENAME).exists():
+        try:
+            stat_run_path(iteration_dir(run_root, number) / render_index.INDEX_FILENAME)
+        except OSError:
+            pass
+        else:
             return _absent_index_cache_put(run_root, run_id, number)
         run_cache = _ABSENT_INDEX_CACHE.get(run_id) or {}
         has_other_valid = any(
@@ -2259,11 +2276,11 @@ def _cached_iteration_row(run_dir: Path, run_id: str, number: int) -> dict | Non
     run with hundreds of iterations must not pay again on every poll.
     """
     try:
-        meta_mtime = (iteration_dir(run_dir, number) / "meta.json").stat().st_mtime
+        meta_mtime = stat_run_path(iteration_dir(run_dir, number) / "meta.json").st_mtime
     except OSError:
         meta_mtime = None
     try:
-        transcript_size = iteration_output_path(run_dir, number).stat().st_size
+        transcript_size = stat_run_path(iteration_output_path(run_dir, number)).st_size
     except OSError:
         transcript_size = 0
     key = (meta_mtime, transcript_size)
@@ -2285,12 +2302,13 @@ def _settled_inputs_key(run_dir: Path, run_id: str) -> tuple:
     events.jsonl and status.json are left out on purpose: both move on
     every poll of a live run, the adjudication record moves together with
     its witness event, and an approach change rewrites tasks.json."""
-    paths = (run_dir / "waivers", run_dir.parent.parent / "configs" / run_id
-             / "amendments", run_dir / "petition-adjudications.json")
+    amendments = run_dir.parent.parent / "configs" / run_id / "amendments"
+    stats = (lambda: stat_dir_in_run_dir(run_dir, "waivers"), amendments.stat,
+             lambda: stat_in_run_dir(run_dir, "petition-adjudications.json"))
     out = []
-    for p in paths:
+    for stat in stats:
         try:
-            st = p.stat()
+            st = stat()
             out.append((st.st_mtime_ns, st.st_size))
         except OSError:
             out.append(None)
@@ -2309,9 +2327,8 @@ def _cached_disk_tasks_block(run_dir: Path, run_id: str) -> dict:
     no live `/tasks` answer -- a live payload is somebody else's process
     answering right now and is shaped fresh every time, never cached here.
     """
-    path = run_dir / "tasks.json"
     try:
-        mtime = path.stat().st_mtime
+        mtime = stat_in_run_dir(run_dir, "tasks.json").st_mtime
     except OSError:
         mtime = 0.0
     mtime = (mtime, *_settled_inputs_key(run_dir, run_id))
@@ -2347,7 +2364,7 @@ def _log_tail_cache_key(reg: Path, run_dir: Path, run_id: str, tail: int | None)
     numbers = iteration_numbers(run_dir)
     newest = max(numbers) if numbers else None
     try:
-        size = (iteration_output_path(run_dir, newest).stat().st_size
+        size = (stat_run_path(iteration_output_path(run_dir, newest)).st_size
                 if newest is not None else 0)
     except OSError:
         size = 0
@@ -2399,7 +2416,7 @@ def _cached_disk_status_block(reg: Path, run_dir: Path, run_id: str,
     or a miss.
     """
     try:
-        mtime = (run_dir / "status.json").stat().st_mtime
+        mtime = stat_in_run_dir(run_dir, "status.json").st_mtime
     except OSError:
         mtime = 0.0
     cached = _STATUS_BLOCK_CACHE.get(run_id)
@@ -2586,15 +2603,15 @@ def run_detail_etag(reg: Path, run_id: str) -> str:
     `endpointReason`, without any run file changing.
     """
     run_dir = reg / "runs" / run_id
-    candidates = [run_dir / "status.json", run_dir / "tasks.json",
-                  run_dir / "events.jsonl"]
+    candidates = ["status.json", "tasks.json", "events.jsonl"]
     numbers = iteration_numbers(run_dir)
     if numbers:
-        candidates.append(iteration_dir(run_dir, max(numbers)) / "meta.json")
+        meta = iteration_dir(run_dir, max(numbers)) / "meta.json"
+        candidates.append(meta.relative_to(run_dir).as_posix())
     mtime = 0.0
-    for path in candidates:
+    for name in candidates:
         try:
-            mtime = max(mtime, path.stat().st_mtime)
+            mtime = max(mtime, stat_in_run_dir(run_dir, name).st_mtime)
         except OSError:
             continue
     records = _endpoint_records_tag(reg, run_id)
@@ -2627,7 +2644,7 @@ def log_tail_etag(reg: Path, run_id: str) -> str:
     size = 0
     if numbers:
         try:
-            size = iteration_output_path(run_dir, max(numbers)).stat().st_size
+            size = stat_run_path(iteration_output_path(run_dir, max(numbers))).st_size
         except OSError:
             size = 0
     # `base` is `run_detail_etag`'s quoted tag -- splice the size in before the
@@ -3045,6 +3062,9 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parts.query)
         reg = self.registry
         try:
+            if segs[:2] == ["api", "runs"] and len(segs) > 2 and not _is_run_name(segs[2]):
+                self._send_json({"error": f"run {segs[2]} not found"}, 404)
+                return
             if segs == ["api", "version"]:
                 # Task 033 (G.1): the hub's OWN package version, served
                 # from `ralphd.__version__` rather than hard-coded into
@@ -3354,6 +3374,9 @@ class Handler(BaseHTTPRequestHandler):
         segs = [s for s in parts.path.split("/") if s]
         reg = self.registry
         try:
+            if segs[:2] == ["api", "runs"] and len(segs) > 2 and not _is_run_name(segs[2]):
+                self._send_json({"error": f"run {segs[2]} not found"}, 404)
+                return
             if len(segs) == 4 and segs[:2] == ["api", "runs"] and segs[3] == "steer":
                 run_id = segs[2]
                 if not (reg / "runs" / run_id).is_dir():
