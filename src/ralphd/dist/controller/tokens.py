@@ -29,7 +29,7 @@ from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.protocol import codec, seam, token_shape
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
 from ralphd.dist.protocol.token_shape import ID_BYTES, SECRET_BYTES
-from ralphd.dist.store import schema2
+from ralphd.dist.store import listing, schema2
 
 PREFIX = schema2.TOKEN_PREFIXES[0]
 _DAY = 24 * 60 * 60
@@ -143,6 +143,26 @@ def shape(arguments: Mapping[str, Any]) -> dict[str, Any]:
 
 def _iso(seconds: int) -> str:
     return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+def page(view: View, *, limit: int | None, cursor: str | None) -> dict[str, Any]:
+    """One page of the tokens, oldest first, with a1's cursors (``ralphd.dist.store.listing``): every
+    token ever made, and of each neither a secret nor a digest."""
+    found = listing.list_page(view, "tokens", limit=limit, cursor=cursor)
+    items = [
+        {
+            "id": row["token_id"],
+            "name": row["name"],
+            "role": row["role"],
+            "actions": None if row["actions"] is None else codec.decode(row["actions"]),
+            "creator": row["creator"],
+            "created_at": _iso(row["created_at"]),
+            "expires_at": _iso(row["expires_at"]),
+            "revoked_at": None if row["revoked_at"] is None else _iso(row["revoked_at"]),
+        }
+        for row in found.items
+    ]
+    return {"items": items, "cursor": found.next_cursor}
 
 
 def create(controller: Controller, ledger: Ledger, request: audit.Request) -> dict[str, Any]:

@@ -4,8 +4,9 @@
 (``ralphd.dist.controller.policy``); the start refuses one without an action. A request is judged in the
 order of B.2, as a line of the admin socket is: a browser's is refused, then the credential
 (``ralphd.dist.controller.credentials``), the policy, the shape (the body's size, its content type, what
-it holds) and, for a read, the credential again in the catalogue snapshot it is answered from
-(``ralphd.dist.controller.authority``). A refused read, and a failure to authenticate, are counted
+it holds and a write's request id, the ``Idempotency-Key`` header) and, for a read, the credential again
+in the catalogue snapshot it is answered from (``ralphd.dist.controller.authority``). A write is judged
+on from there inside its own transition (``ralphd.dist.controller.writes``). A refused read, and a failure to authenticate, are counted
 (``ralphd.dist.controller.refusals``); an authenticated principal's refused write has its own audit row.
 
 The application sets no cookie and enables no CORS. The framework's generated documentation routes are
@@ -17,15 +18,17 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
+from urllib.parse import parse_qsl
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, authority, credentials, policy, writes
+from ralphd.dist.controller import audit, authority, credentials, policy, tokens, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.loopback import NAME, is_loopback
+from ralphd.dist.store import listing
 
 API_VERSION = 1
 INTERFACE = "api"
@@ -38,21 +41,26 @@ JSON = "application/json"
 class Call:
     """One request that passed its judgement, as its route's `answer` takes it."""
 
-    asked: audit.Request  # the principal, the action, the peer and a write's request id
+    asked: audit.Request  # the principal, the action, the target, the peer and a write's request id
     auth: str
     view: View | None = None  # a read's snapshot
+    query: Mapping[str, str] = field(default_factory=dict)  # a read's query parameters
     arguments: Mapping[str, Any] = field(default_factory=dict)  # what a write's body holds
+    gate: Gate | None = None  # a write's: the controller and the ledger its transition runs on
 
 
 @dataclass(frozen=True)
 class Route:
     """One route of the API: a read's `answer` is called in its snapshot, a write's is awaited and makes
-    its own transition."""
+    its own transition. A read takes the query parameters `query` and no other. A write's `shape` types
+    what its body holds into the request its transition takes, or refuses it."""
 
     method: str
     path: str
     action: str | None
     answer: Callable[[Call], Any]
+    query: frozenset[str] = frozenset()
+    shape: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
 
 
 def _healthz(call: Call) -> dict[str, Any]:
@@ -70,10 +78,50 @@ def _whoami(call: Call) -> dict[str, Any]:
     return {"id": who.id, "name": who.name, "role": who.role}
 
 
+def _limit(value: str | None) -> Any:
+    """A page's limit as a listing takes it: the number, or the text, which it refuses."""
+    if value is not None and value.isascii() and value.isdigit() and len(value) < 10:
+        return int(value)
+    return value
+
+
+PAGED = frozenset({"limit", "cursor"})
+
+
+def _list_tokens(call: Call) -> dict[str, Any]:
+    assert call.view is not None
+    return tokens.page(call.view, limit=_limit(call.query.get("limit")), cursor=call.query.get("cursor"))
+
+
+def _token_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    given = tokens.shape(arguments)
+    return replace(asked, target=given["name"], arguments=codec.canonical_dumps(given), given=given)
+
+
+async def _create_token(call: Call) -> dict[str, Any]:
+    assert call.gate is not None
+    return tokens.create(call.gate.controller, call.gate.ledger, call.asked)
+
+
+def _nothing_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    """The request of a write whose path says all: its body is empty or an empty object."""
+    if arguments:
+        raise admin.Refused("bad_request", "the request takes no arguments")
+    return asked
+
+
+async def _revoke_token(call: Call) -> dict[str, Any]:
+    assert call.gate is not None
+    return tokens.revoke(call.gate.controller, call.gate.ledger, call.asked)
+
+
 ROUTES: tuple[Route, ...] = (
     Route(READ, "/healthz", "healthz", _healthz),
     Route(READ, "/api/v1/meta", "meta", _meta),
     Route(READ, "/api/v1/whoami", "whoami", _whoami),
+    Route(READ, "/api/v1/tokens", "token_list", _list_tokens, query=PAGED),
+    Route("POST", "/api/v1/tokens", "token_create", _create_token, shape=_token_asked),
+    Route("DELETE", "/api/v1/tokens/{id}", "token_revoke", _revoke_token, shape=_nothing_asked),
 )
 
 
@@ -107,6 +155,32 @@ def host_of(value: str) -> str | None:
 def _values(request: Any, name: bytes) -> list[str]:
     """The values of each header `name` of the request."""
     return [value.decode("latin-1") for key, value in request.scope["headers"] if key == name]
+
+
+def _request_id(values: Sequence[str]) -> str | None:
+    """The request id of the one ``Idempotency-Key`` header, whose bytes are UTF-8 as a line of the
+    admin socket is, so that one id is the same on both; ``None`` for what is none."""
+    if len(values) != 1 or not values[0]:
+        return None
+    try:
+        return values[0].encode("latin-1").decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _query(raw: bytes, taken: Collection[str]) -> dict[str, str]:
+    """The query parameters of a request: each one that the route takes, given once; else
+    ``bad_request``."""
+    if not raw:
+        return {}
+    try:
+        pairs = parse_qsl(raw.decode("ascii"), keep_blank_values=True, strict_parsing=True, errors="strict")
+    except ValueError:
+        raise admin.Refused("bad_request") from None
+    found = dict(pairs)
+    if len(found) != len(pairs) or not set(found) <= set(taken):
+        raise admin.Refused("bad_request")
+    return found
 
 
 class Gate:
@@ -146,11 +220,17 @@ class Gate:
 
         writing = route.method != READ
         ids = _values(request, b"idempotency-key") if writing else []
-        asked = audit.Request(principal, INTERFACE, route.action, peer=peer, request_id=ids[0] if ids else None)
+        target = request.path_params.get("id")
+        asked = audit.Request(principal, INTERFACE, route.action, target, peer=peer, request_id=_request_id(ids))
         try:
             if principal is not None and not policy.allowed(principal, str(route.action)):
                 raise admin.Refused("not_allowed")
-            arguments = await self._shape(writing, request)
+            query, arguments = await self._shape(route, writing, request)
+            if writing:
+                if route.shape is not None:
+                    asked = route.shape(asked, arguments)
+                if asked.request_id is None:
+                    raise admin.Refused("bad_request" if ids else "request_id_required")
         except admin.Refused as refused:
             if writing and principal is not None:
                 writes.refused(self.controller, self.ledger, asked, refused.reason)
@@ -161,14 +241,14 @@ class Gate:
         auth = self.controller.auth
         try:
             if writing:  # its transition judges the credential again and writes its rows, a refusal's too
-                return 200, await route.answer(Call(asked, auth, arguments=arguments))
+                return 200, await route.answer(Call(asked, auth, arguments=arguments, gate=self))
 
             def look(view: View) -> Any:
                 authority.still_holds(view, principal, now=self.controller.clock.time())
-                return route.answer(Call(asked, auth, view=view))
+                return route.answer(Call(asked, auth, view=view, query=query))
 
             return 200, self.ledger.read(look)
-        except admin.Refused as refused:
+        except (admin.Refused, listing.ListingRefused) as refused:
             if not writing:
                 self._tally(asked, refused.reason)
             return _refusal(refused.reason)
@@ -188,18 +268,19 @@ class Gate:
 
         return self.ledger.read(judged)
 
-    async def _shape(self, writing: bool, request: Any) -> Mapping[str, Any]:
-        """The arguments of a request whose size, content type and content are in order. A read has
-        none: it takes no query and no body."""
+    async def _shape(
+        self, route: Route, writing: bool, request: Any
+    ) -> tuple[Mapping[str, str], Mapping[str, Any]]:
+        """The query parameters and the arguments of a request whose size, content type and content are
+        in order. A read has no arguments, and takes no body."""
         body = await self._body(request)
         if writing:
             kinds = [value.partition(";")[0].strip().lower() for value in _values(request, b"content-type")]
             if kinds != [JSON]:
                 raise admin.Refused("content_type_not_json")
-        if request.scope["query_string"]:
-            raise admin.Refused("bad_request")
+        query = _query(request.scope["query_string"], route.query)
         if not body:
-            return {}
+            return query, {}
         if not writing:
             raise admin.Refused("bad_request")
         try:
@@ -208,7 +289,7 @@ class Gate:
             raise admin.Refused("bad_request") from None
         if not isinstance(document, dict):
             raise admin.Refused("bad_request")
-        return document
+        return query, document
 
     async def _body(self, request: Any) -> bytes:
         """The request's body, of which no more than the cap is read."""

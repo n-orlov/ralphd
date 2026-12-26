@@ -726,6 +726,8 @@ CALLS: dict[str, str] = {
     " !command_refused_offline"
     " controller.audit.replay_rows controller.audit.acceptance_rows",
     # -- the controller: the token writes --
+    "controller.api._create_token": "controller.tokens.create",
+    "controller.api._revoke_token": "controller.tokens.revoke",
     "controller.tokens.create": "&create.judge controller.writes.commit",
     "controller.tokens.create.judge": "controller.writes.earlier controller.audit.replay_rows"
     " controller.policy.grants*3 !no_wider_delegation mint row_of controller.audit.acceptance_rows",
@@ -943,10 +945,10 @@ ENTRIES: dict[str, str] = {
     "controller.admin_server.Admin._read":
         "audit_with_write ledger_atomic",
     # the token writes, which the API alone offers
-    "controller.tokens.create":
+    "controller.api._create_token":
         "audit_with_write authority_at_commit judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
         " retry_same_principal",
-    "controller.tokens.revoke":
+    "controller.api._revoke_token":
         "audit_with_write authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
     # the issue of an enrolment token, which the API alone offers, and its shape
     "controller.enrolment.issue":

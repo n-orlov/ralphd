@@ -5,7 +5,7 @@ specified in [distributed.md](distributed.md)): routes, credentials, roles, refu
 command line. It is written in the present tense and describes what the code does.
 
 A configuration that names an API address gives the controller an HTTP listener for the API, which serves
-[three reads](#routes). [The admin socket](distributed.md#the-admin-interface) is the other client interface, and the
+[its routes](#routes). [The admin socket](distributed.md#the-admin-interface) is the other client interface, and the
 only one without an API address.
 
 ## The listener
@@ -35,8 +35,8 @@ The configuration refuses, besides, the combinations that
 
 ## Credentials
 
-No interface issues a token: an admin token is made by the first start or by the offline recovery
-([below](#api-tokens)). With `auth` `token` the admin socket is closed: each of its lines carries a token in
+The first admin token is made by the first start or by the offline recovery, and every other token by an
+admin over the API ([below](#api-tokens)). With `auth` `token` the admin socket is closed: each of its lines carries a token in
 its member `token`, and the file's mode `0600` is no authority (`socket_needs_principal`). With `auth`
 `none`, whose TCP listeners are all on loopback, no credential is accepted, and whoever can open the admin
 socket is the principal `local`, whose role is `admin`, and can ask it anything the socket offers. `none`
@@ -86,8 +86,8 @@ upgrade that carries an `Origin` for the same reason.
 
 ### API tokens
 
-The controller's ledger creates and revokes API tokens (`ralphd.dist.controller.tokens`); no route or verb
-reaches those writes.
+The controller's ledger creates and revokes API tokens (`ralphd.dist.controller.tokens`). An admin asks
+both writes and lists the tokens over the API ([routes](#routes)); the admin socket has no verb for them.
 
 - **The first one.** A controller with `auth: token` writes one admin token, named `first-admin`, to a
   file on its first start ([the first admin's token](distributed.md#the-first-admins-token)).
@@ -167,8 +167,9 @@ table, and a narrowed token those of them it names.
 The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`, `assignments`, `events`,
 `nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
 The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The API
-offers `healthz`, `meta` and `whoami`. The other actions of the table have no interface yet. A verb, kind or
-route that names no action stops the controller at its start (`unlisted_route_refused`).
+offers `healthz`, `meta`, `whoami`, `token_list`, `token_create` and `token_revoke`. The other actions of
+the table have no interface yet. A verb, kind or route that names no action stops the controller at its
+start (`unlisted_route_refused`).
 
 ### The order of judgement
 
@@ -205,13 +206,32 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /healthz` | none needed | `{}`: the process is alive |
 | `GET /api/v1/meta` | none needed | `controller_id` (the catalogue's id), `api_version` (`1`) and `auth` (`token` or `none`) |
 | `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
+| `GET /api/v1/tokens` | `admin` | a [page](#pages) of the tokens, oldest first: each one's `id`, `name`, `role`, `actions` (`null` when not narrowed), `creator`, `created_at`, `expires_at` and `revoked_at` (`null` while it is not revoked); never a secret or a digest |
+| `POST /api/v1/tokens` | `admin` | [a creation](#api-tokens): `id`, `name`, `expires_at` and, the first time only, `token`. The body is `name`, `role` and, optionally, `actions` and `expires_days` |
+| `DELETE /api/v1/tokens/{id}` | `admin` | [a revocation](#api-tokens): `id` and `revoked_at`. The body is empty or `{}` |
 
 An answer is `200` with one JSON object. A route that needs no role needs no credential; one that is
 presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
 Every other path, and every other method of these, is answered `404` or `405`, to a browser `403`.
 
-A read takes no query string and no body: either is `400` `bad_request`, and a body over
-`max_body_bytes` (524288) `413` `body_too_large`.
+A read takes no body and no query parameter but those of its pages: another one, one given twice or a body
+is `400` `bad_request`, and a body over `max_body_bytes` (524288) `413` `body_too_large`.
+
+### Pages
+
+A listing answers `{"items": [...], "cursor": ...}` and takes the query parameters `limit`, 1 to 100 rows
+(100 when left out, else `bad_limit`), and `cursor`, the value that the page before answered; `null` is the
+last page. The cursors are [a1's](distributed.md#the-admin-interface): a row added after one never moves a
+row already listed or skips one.
+
+### Writes
+
+Every write is `Content-Type: application/json`, a `DELETE` with no body too, takes no query string, and
+has a request id of the client's choosing in the header `Idempotency-Key`: without it the write is `400`
+`request_id_required`, and two of them or an empty one `bad_request`. Its bytes are read as UTF-8, so one id
+is the same on the API and on a line of the socket. A retry under the same id by the same principal, with
+the same content, answers the recorded outcome and does nothing more; any other use of the id is `409`
+`command_id_reused`.
 
 ## Refusals
 
@@ -222,11 +242,16 @@ wins, in [the order of judgement](#the-order-of-judgement).
 | Status | Reason | When |
 |---|---|---|
 | 400 | `bad_credential_shape` | two `Authorization` headers, another scheme or no token; any credential under `auth` `none` |
-| 400 | `bad_request` | a query string or a body on a read; a write's body that is not one JSON object the codec takes |
+| 400 | `bad_request` | a query parameter the route does not take, or one given twice; a body on a read; a write's body that is not one JSON object the codec takes, or not the arguments its route takes; an empty or repeated `Idempotency-Key`, or one that is not UTF-8 |
+| 400 | `request_id_required` | a write without `Idempotency-Key` |
+| 400 | `bad_cursor`, `bad_limit` | [a page](#pages) that names none |
 | 401 | `credential_required` | no credential under `auth` `token`, on a route that needs a role |
 | 401 | `invalid`, `expired`, `revoked`, `wrong_controller` | a token that does not hold ([the judgement of a credential](#the-judgement-of-a-credential)), at the request or in the read's snapshot |
 | 403 | `browser_request_refused` | [a browser's request](#browsers) |
-| 403 | `not_allowed` | the principal's role or token lacks the route's action |
+| 403 | `not_allowed` | the principal's role or token lacks the route's action, or a creation grants an action its creator lacks |
+| 404 | `token_not_found` | a revocation of an id no token has |
+| 409 | `command_id_reused` | the request id is bound to another request or to another principal's |
+| 409 | `token_name_taken` | a creation under the name of an unrevoked token |
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
 

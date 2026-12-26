@@ -1,8 +1,8 @@
 """The API's judgement of a request (PRD B.1-B.3), over the real listener in this process.
 
 `listening` serves the application at a loopback port over one catalogue and its ledger, and `ask`
-sends a request as bytes, so that its headers are exactly what a case says. No route writes yet: the
-cases of a write plant one, behind the same judgement.
+sends a request as bytes, so that its headers are exactly what a case says. The cases of a write's
+judgement plant a route, behind the same judgement.
 """
 
 from __future__ import annotations
@@ -56,9 +56,9 @@ def revoke(world, presented: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def listening(world, *, host: str = "127.0.0.1", names: tuple[str, ...] = (), routes=None):
+async def listening(world, *, host: str = "127.0.0.1", names: tuple[str, ...] = (), routes=None, max_body=CAP):
     """The port of a listener that judges as one at `host` does; it is bound on loopback."""
-    gate = api.Gate(world.controller, world.ledger, host=host, names=names, max_body=CAP)
+    gate = api.Gate(world.controller, world.ledger, host=host, names=names, max_body=max_body)
     listener = await api_listener.open_listener(api.create_app(gate, routes), "127.0.0.1", 0, ssl=None)
     try:
         yield int(listener.url.rsplit(":", 1)[1])
@@ -267,7 +267,8 @@ async def test_a_write_is_application_json_and_within_the_cap_or_has_its_refusal
     operator, viewer = token(world, "operator"), token(world, "viewer")
     async with listening(world, routes=WRITES) as port:
         async def post(bearer=operator, headers=JSON, body=b"{}", method="POST", path=PLANTED):
-            return await ask(port, path, method=method, bearer=bearer, headers=headers, body=body)
+            keyed = (*headers, f"Idempotency-Key: planted-{next(_serial)}")
+            return await ask(port, path, method=method, bearer=bearer, headers=keyed, body=body)
 
         for headers in ((), ("Content-Type: text/plain",), ("Content-Type: application/x-www-form-urlencoded",),
                         ("Content-Type: application/jsonx",), (*JSON, *JSON)):
@@ -384,6 +385,8 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
     assert served == [(route.path, [route.method]) for route in api.ROUTES]
     assert {(route.method, route.path, route.action) for route in api.ROUTES} == {
         ("GET", HEALTHZ, "healthz"), ("GET", META, "meta"), ("GET", WHOAMI, "whoami"),
+        ("GET", "/api/v1/tokens", "token_list"), ("POST", "/api/v1/tokens", "token_create"),
+        ("DELETE", "/api/v1/tokens/{id}", "token_revoke"),
     }
 
 

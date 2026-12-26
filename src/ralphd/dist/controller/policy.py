@@ -39,7 +39,7 @@ ACTIONS: Mapping[str, str | None] = {
 RESERVED: frozenset[str] = frozenset({"delete"})
 UNOFFERED: frozenset[str] = frozenset({
     "commands", "history", "logs", *FURTHER_KINDS,
-    "token_create", "token_list", "token_revoke", "enrolment_token", "node_revoke", "audit",
+    "enrolment_token", "node_revoke", "audit",
 })
 
 # the command kinds a client may send
