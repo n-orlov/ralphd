@@ -194,6 +194,7 @@ from ..engine.state import (
     parse_utc,
     read_iteration_prompt,
     read_operator_termination,
+    read_archived_tasks,
     read_tasks_doc,
     settled_petitioned_task_ids_on_disk,
     record_operator_termination,
@@ -7254,11 +7255,11 @@ def _cmd_tasks_approach(args, approach: int) -> None:
     live plan, which may be several approaches further on by the time this
     is read."""
     _require_run(args.run_id)
-    adir = _archived_approach_dir(args.run_id, approach)
-    if not (adir / "tasks.json").exists():
+    res = read_archived_tasks(run_root(args.run_id), approach)
+    if res is None:
+        adir = _archived_approach_dir(args.run_id, approach)
         die(1, f"approach {approach} was never archived for run "
                f"{args.run_id} (no {adir / 'tasks.json'})")
-    res = read_tasks_doc(adir, persist=False)
     payload = {**res.payload, "approach": approach}
     if args.json:
         print(json.dumps(payload, indent=2))

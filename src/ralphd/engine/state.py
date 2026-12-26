@@ -7,7 +7,9 @@ import contextlib
 import contextvars
 import errno
 import fcntl
+import fnmatch
 import hashlib
+import io
 import json
 import logging
 import math
@@ -26,13 +28,11 @@ from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, TextIO
 from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
     ITERATION_ATTEMPTS_DIR,
+    ITERATIONS_DIR,
     OUTPUT_FILENAME,
     PROMPT_FILENAME,
-    iteration_attempt_dirs,
-    iteration_dir,
     iteration_numbers,
     iteration_output_path,
-    iteration_prompt_path,
 )
 from . import contract_enforcement
 from . import plan_ingestion
@@ -334,7 +334,7 @@ def first_event_ts(run_root: Path) -> str | None:
     the whole file (a long run's events file is megabytes). None when the
     file is missing/empty/unparseable or the line carries no `ts`."""
     try:
-        with open(Path(run_root) / "events.jsonl", "rb") as fh:
+        with open_in_run_dir(run_root, "events.jsonl") as fh:
             line = fh.readline()
         ts = json.loads(line.decode("utf-8")).get("ts") if line.strip() else None
     except (OSError, ValueError, AttributeError):
@@ -1042,6 +1042,45 @@ def read_json(path: Path, default: Any = None) -> Any:
         return json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return default
+
+
+# What the helpers above answer where a reader finds nothing of its kind to
+# read: nothing there, a link, or something else than the file or directory
+# asked for. Any other error is the caller's, as from a plain read.
+_NOTHING_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP,
+                            errno.EINVAL, errno.ENXIO})
+
+
+def read_run_text(run_root: Path, name: str, *, errors: str = "strict") -> str:
+    """`Path.read_text` of the regular file `run_root/name`, through
+    `open_in_run_dir`."""
+    with io.TextIOWrapper(open_in_run_dir(run_root, name), errors=errors) as text:
+        return text.read()
+
+
+def read_run_json(run_root: Path, name: str, default: Any = None) -> Any:
+    """`read_json` of the regular file `run_root/name`; `default` also for a
+    link and for anything else that is not a regular file."""
+    try:
+        return json.loads(read_run_text(run_root, name))
+    except OSError as exc:
+        if exc.errno not in _NOTHING_THERE:
+            raise
+    except ValueError:
+        pass
+    return default
+
+
+def _run_dir_names(run_root: Path, name: str, kind: str) -> list[str]:
+    """The names of the entries of one `kind` in the directory `run_root/name`,
+    sorted; none when that is no directory reached without a link."""
+    try:
+        entries = list_run_dir(run_root, name)
+    except OSError as exc:
+        if exc.errno not in _NOTHING_THERE:
+            raise
+        return []
+    return [entry.name for entry in entries if entry.kind == kind]
 
 
 # Task 024 (#8): THE set of recorded `state` values that mean "a live engine
@@ -1766,7 +1805,7 @@ def parked_question(run_root: Path, status: dict) -> dict | None:
         if bucket:
             cost_text = format_cost(bucket)
             tokens = bucket.get("totalTokens")
-    raw_findings = read_json(Path(run_root) / FINDINGS_JSON_FILE, [])
+    raw_findings = read_run_json(run_root, FINDINGS_JSON_FILE, [])
     residual = []
     if isinstance(raw_findings, list):
         residual = [f for f in raw_findings
@@ -1984,7 +2023,7 @@ def archive_operator_termination(run_root: Path, index: int) -> Path | None:
 def read_operator_termination(run_root: Path) -> dict | None:
     """The recorded operator-initiated termination for a run dir, or None.
     Malformed/absent -> None (never raises: every caller is diagnostic)."""
-    doc = read_json(run_root / OPERATOR_TERMINATION_FILE, None)
+    doc = read_run_json(run_root, OPERATOR_TERMINATION_FILE)
     if not isinstance(doc, dict) or not doc.get("action"):
         return None
     return doc
@@ -2296,7 +2335,7 @@ def image_record_from(host_doc) -> dict:
 def image_record(run_root: Path) -> dict:
     """`image_record_from` over a run dir's host.json (absent/unreadable ->
     all-None record, never an exception)."""
-    return image_record_from(read_json(Path(run_root) / HOST_FILE, None))
+    return image_record_from(read_run_json(run_root, HOST_FILE))
 
 
 # Issue #297: whether a run's job container gets the host docker socket is a
@@ -2992,19 +3031,17 @@ def prd_path(run_root: Path, original: bool = False) -> Path | None:
     live-first/on-disk shape as the log merge in tasks 038/039), so the two
     readers can never disagree about which file a reader is shown. Returns
     None when the requested PRD is not there at all (caller -> 404 / the
-    "no PRD" message).
+    "no PRD" message). A link in the file's place is not there.
 
     Deliberately a plain function over a path, not a `RunDir` method: the
     host side must be able to read a registry run dir WITHOUT constructing a
     `RunDir` (whose `__post_init__` creates directories -- a read-only
     viewer must never write into a run dir).
     """
-    root = Path(run_root)
-    composite = root / COMPOSITE_PRD_FILE
-    if not original and composite.exists():
-        return composite
-    plain = root / PRD_FILE
-    return plain if plain.exists() else None
+    for name in ((PRD_FILE,) if original else (COMPOSITE_PRD_FILE, PRD_FILE)):
+        if run_dir_kind(run_root, name) == RUN_DIR_FILE:
+            return Path(run_root) / name
+    return None
 
 
 # Task 016 (#17): the shape of a run's steering directory, in ONE place.
@@ -3044,7 +3081,7 @@ STEERING_OUTSTANDING = "outstanding"
 
 def steering_consumed_names(run_root: Path) -> set[str]:
     """The set of steering file names an iteration has already consumed."""
-    names = read_json(Path(run_root) / "steering" / STEERING_CONSUMED_FILE, [])
+    names = read_run_json(run_root, f"steering/{STEERING_CONSUMED_FILE}", [])
     return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
 
 
@@ -3087,26 +3124,29 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
     else's run dir). Returns `[]` when there is no `steering/` dir at all --
     an operator who never steered, which is not an error.
     """
-    sdir = Path(run_root) / "steering"
     try:
-        files = sorted(sdir.glob(STEERING_GLOB))
+        files = [name for name in _run_dir_names(run_root, "steering", RUN_DIR_FILE)
+                 if fnmatch.fnmatchcase(name, STEERING_GLOB)]
     except OSError:
         return []
     consumed = steering_consumed_names(run_root)
     ledger_records = steering_ledger_records(run_root)
     out = []
-    for p in files:
+    for filename in files:
         try:
-            st = p.stat()
-            text = p.read_text(errors="replace")
+            with io.TextIOWrapper(
+                    open_in_run_dir(run_root, f"steering/{filename}"),
+                    errors="replace") as message:
+                st = os.fstat(message.fileno())
+                text = message.read()
         except OSError:
             continue
-        stem = p.name.removesuffix(".md")
+        stem = filename.removesuffix(".md")
         m = re.match(r"^(\d{3})-(.*)$", stem)
         seq = int(m.group(1)) if m else None
         name = (m.group(2) if m else stem) or stem
-        applied = p.name in consumed
-        record = ledger_records.get(p.name) or {}
+        applied = filename in consumed
+        record = ledger_records.get(filename) or {}
         if applied:
             entry_state = STEERING_APPLIED
         else:
@@ -3115,7 +3155,7 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
             else:
                 entry_state = STEERING_PENDING
         entry = {
-            "file": p.name,
+            "file": filename,
             "seq": seq,
             "name": name,
             "ts": utc_from_epoch(st.st_mtime),
@@ -3184,7 +3224,7 @@ def steering_ledger_records(run_root: Path) -> dict:
     the steering files themselves (`steering_ledger` below), so losing this
     record degrades the join to "nothing applied yet", never to a crash.
     """
-    raw = read_json(steering_ledger_path(run_root), {})
+    raw = read_run_json(run_root, f"steering/{STEERING_LEDGER_FILE}", {})
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items()
@@ -4386,14 +4426,17 @@ def waiver_entries(run_root: Path) -> list[dict]:
     file that is unreadable, is not a JSON object or lacks a clause or
     finding is skipped rather than raised over, so one damaged file never
     hides the others from a judge."""
-    wdir = waivers_dir(Path(run_root))
-    if not wdir.is_dir():
+    try:
+        names = _run_dir_names(run_root, WAIVER_DIRNAME, RUN_DIR_FILE)
+    except OSError:
         return []
     out: list[dict] = []
-    for p in sorted(wdir.glob(WAIVER_GLOB)):
+    for name in names:
+        if not fnmatch.fnmatchcase(name, WAIVER_GLOB):
+            continue
         try:
-            seq = int(p.name[:3])
-            rec = json.loads(p.read_text())
+            seq = int(name[:3])
+            rec = json.loads(read_run_text(run_root, f"{WAIVER_DIRNAME}/{name}"))
         except (OSError, ValueError):
             continue
         if not isinstance(rec, dict):
@@ -4401,7 +4444,7 @@ def waiver_entries(run_root: Path) -> list[dict]:
         if not str(rec.get("clause") or "").strip() \
                 or not str(rec.get("finding") or "").strip():
             continue
-        out.append({"seq": seq, "file": p.name,
+        out.append({"seq": seq, "file": name,
                     "clause": str(rec["clause"]),
                     "finding": str(rec["finding"]),
                     "judge": str(rec.get("judge") or ""),
@@ -5567,8 +5610,7 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
                          nobody knows renders `unavailable`, never `$0.0000`,
       `costStatus`       `cost_status`' verdict (None/derived/partial/unknown),
       `hasTranscript`/`transcriptBytes`  whether this iteration wrote any
-                         transcript at all (via `log_merge.
-                         iteration_output_path`, which owns the file name; the
+                         transcript at all (`log_merge` owns the file name; the
                          log itself is rendered by the caller through
                          `log_merge`/`cli.log_render`, where transcript
                          rendering lives),
@@ -5605,10 +5647,10 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     that only wants the header (a hub timeline row, `--no-log`) must not pay
     for reading a 20 MB transcript.
     """
-    d = iteration_dir(Path(run_root), number)
-    if not d.is_dir():
+    below = f"{ITERATIONS_DIR}/{number:04d}"
+    if run_dir_kind(run_root, below) != RUN_DIR_DIR:
         return None
-    raw = read_json(d / "meta.json")
+    raw = read_run_json(run_root, f"{below}/meta.json")
     has_meta = isinstance(raw, dict)
     meta = raw if has_meta else {}
     detail = {k: v for k, v in meta.items() if k not in ITERATION_DERIVED_KEYS}
@@ -5643,7 +5685,7 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     detail["costDisplay"] = format_cost(usage, decimals=4) or USAGE_NONE
     detail["costStatus"] = cost_status(usage)
     try:
-        size = iteration_output_path(run_root, number).stat().st_size
+        size = stat_in_run_dir(run_root, f"{below}/{OUTPUT_FILENAME}").st_size
     except OSError:
         size = 0
     detail["transcriptBytes"] = size
@@ -5652,12 +5694,14 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     # `hasTranscript`/`transcriptBytes` just above) -- a stat, never a read, so
     # a caller that only wants the timeline row does not pay for it.
     try:
-        psize = iteration_prompt_path(run_root, number).stat().st_size
+        psize = stat_in_run_dir(run_root, f"{below}/{PROMPT_FILENAME}").st_size
     except OSError:
         psize = 0
     detail["promptBytes"] = psize
     detail["hasPrompt"] = psize > 0
-    detail["archivedAttempts"] = len(iteration_attempt_dirs(run_root, number))
+    attempts = f"{below}/{ITERATION_ATTEMPTS_DIR}"
+    detail["archivedAttempts"] = sum(
+        name.isdigit() for name in _run_dir_names(run_root, attempts, RUN_DIR_DIR))
     # v0.13 task 012 (#92): the contract violation(s) this iteration itself
     # recorded, if any -- joined from events.jsonl, never a new persisted
     # field (see `contract_fault_for_iteration`'s own module note).
@@ -5712,17 +5756,17 @@ def read_iteration_prompt(run_root: Path, number: int) -> str:
     ENGINE writes once at the start of the iteration
     (`engine.loop._run_iteration_once`), not a JSONL stream, so none of
     `log_merge`/`log_render`'s shaping applies -- this is the ONE place that
-    reads it back, the `iteration_prompt_path` name-owning discipline applied
-    to the read side too.
+    reads it back, under the name `log_merge.PROMPT_FILENAME` owns.
 
     An iteration dir with no `prompt.md` (or a blank one) answers with
     `ITERATION_NO_PROMPT_NOTICE` -- the `NO_TRANSCRIPT`/`RUN_DOCUMENT_ABSENT`
     discipline applied a third time, so the region says *why* it is empty
     instead of looking broken.
     """
-    path = iteration_prompt_path(Path(run_root), number)
     try:
-        text = path.read_text(errors="replace")
+        text = read_run_text(
+            run_root, f"{ITERATIONS_DIR}/{number:04d}/{PROMPT_FILENAME}",
+            errors="replace")
     except OSError:
         return ITERATION_NO_PROMPT_NOTICE
     return text if text.strip() else ITERATION_NO_PROMPT_NOTICE
@@ -6044,12 +6088,15 @@ def read_tasks_doc(
     attempts: int = TASKS_READ_ATTEMPTS,
     delay: float = TASKS_READ_DELAY,
     persist: bool = True,
+    below: str = "",
 ) -> TasksRead:
     """Read `<run_root>/tasks.json` without ever inventing an empty plan.
 
     See the block comment above for the semantics. `persist=False` makes the
     read strictly side-effect free (no `.tasks-last-good.json` write) -- what a
-    read-only viewer of somebody else's run dir passes.
+    read-only viewer of somebody else's run dir passes. `below` names the
+    directory of the run dir to read in, for an archived approach's plan. A
+    link in the file's place, or on the way there, reads as an unreadable file.
 
     Deliberately a plain function over a path, like `prd_path()`: the
     host-side CLI and hub server must be able to read a registry run dir
@@ -6057,12 +6104,13 @@ def read_tasks_doc(
     directories).
     """
     root = Path(run_root)
-    path = root / "tasks.json"
-    key = os.path.abspath(path)
+    prefix = f"{below}/" if below else ""
+    name = f"{prefix}tasks.json"
+    key = os.path.abspath(root / name)
     last_error: str | None = None
     for attempt in range(max(1, attempts)):
         try:
-            raw = path.read_bytes()
+            raw = read_in_run_dir(root, name)
         except FileNotFoundError:
             return TasksRead(doc={}, source="absent", stale=False)
         except OSError as exc:  # unreadable for some other reason
@@ -6085,8 +6133,9 @@ def read_tasks_doc(
         if attempt + 1 < max(1, attempts):
             time.sleep(delay)
     good = _remembered_tasks(key)
+    cache = prefix + TASKS_LAST_GOOD_NAME
     if good is None:
-        good = read_json(root / TASKS_LAST_GOOD_NAME, None)
+        good = read_run_json(root, cache)
         if isinstance(good, dict):
             _remember_tasks(key, good)
         else:
@@ -6097,9 +6146,8 @@ def read_tasks_doc(
         # Only ever written on the sad path, so the cache can never become a
         # second source of truth the happy path also maintains.
         try:
-            cache = root / TASKS_LAST_GOOD_NAME
-            if read_json(cache, None) != good:
-                atomic_write_json(cache, good)
+            if read_run_json(root, cache) != good:
+                write_in_run_dir(root, cache, json.dumps(good, indent=2) + "\n")
         except OSError:
             pass  # read-only/vanished run dir: the in-memory fallback still works
     return TasksRead(doc=good, source="last-good", stale=True, error=last_error)
@@ -6632,7 +6680,7 @@ def settled_petitioned_task_ids_on_disk(run_root: Path, tasks, *,
     if not petitioned:
         return frozenset()
     root = Path(run_root)
-    status = read_json(root / "status.json", {})
+    status = read_run_json(root, "status.json", {})
     try:
         approach = int((status if isinstance(status, dict) else {})
                        .get("approach") or 1)
@@ -9794,8 +9842,28 @@ def _document_body(path: Path, redact_config_dir: Path | None) -> tuple[str, boo
     return redact_job_yaml(text, config_dir=redact_config_dir), True
 
 
+def _read_run_document(run_root: Path, name: str, entry: dict, *,
+                       bodies: bool) -> None:
+    """Fill a `run_documents` entry from `run_root/name`: its size, and with
+    `bodies` its text, both of the one file opened."""
+    try:
+        entry["bytes"] = stat_in_run_dir(run_root, name).st_size
+    except OSError:
+        return
+    entry["exists"] = True
+    if not bodies:
+        return
+    try:
+        with io.TextIOWrapper(open_in_run_dir(run_root, name),
+                              errors="replace") as document:
+            entry["bytes"] = os.fstat(document.fileno()).st_size
+            entry["body"] = document.read()
+    except OSError:
+        entry["body"] = RUN_DOCUMENT_UNREADABLE
+
+
 def run_documents(run_root: Path, config_dir: Path | None = None, *,
-                  bodies: bool = True) -> list[dict]:
+                  bodies: bool = True, below: str = "") -> list[dict]:
     """Every known state document of a run, in `RUN_DOCUMENTS` order.
 
     One entry per document, present or not -- *which* documents exist is
@@ -9822,39 +9890,50 @@ def run_documents(run_root: Path, config_dir: Path | None = None, *,
     host-side, `/config` inside the container). Optional, so a caller holding
     only a run dir still gets the three run-dir documents.
 
+    A document in the run dir is read through the run directory helpers: one
+    that is a link, or behind one, does not exist. `below` names the directory
+    of the run dir that holds them, for an archived approach's copies.
+
     A plain function over paths, like `prd_path`/`steering_entries`: a
     read-only viewer must never construct a `RunDir` (whose `__post_init__`
     creates directories in somebody else's run dir).
     """
-    root = Path(run_root)
+    root = Path(run_root) / below
     cdir = Path(config_dir) if config_dir is not None else None
     out = []
     for key, filename, where, title in RUN_DOCUMENTS:
+        # `name` is set for a document below the run dir, which the job writes
+        name = None
         if where == DOC_IN_RUN:
-            base = root
+            base, name = root, filename
         elif where == DOC_IN_ARTIFACTS:
             base = root / ARTIFACTS_DIR_NAME
+            name = f"{ARTIFACTS_DIR_NAME}/{filename}"
         else:
             base = cdir
+        if name is not None and below:
+            name = f"{below}/{name}"
         entry = {"key": key, "name": filename, "where": where, "title": title,
                  "available": base is not None, "exists": False, "bytes": 0,
                  "redacted": False}
         path = (base / filename) if base is not None else None
         if path is not None:
             entry["path"] = str(path)
+        if name is not None:
+            _read_run_document(Path(run_root), name, entry, bodies=bodies)
+        elif path is not None:
             try:
                 entry["exists"] = path.is_file()
                 entry["bytes"] = path.stat().st_size if entry["exists"] else 0
             except OSError:
                 entry["exists"] = False
-        if entry["exists"] and bodies and path is not None:
+        if name is None and entry["exists"] and bodies and path is not None:
             # The config dir is BOTH where `job.yaml` lives and where this
             # run's own secret values are staged, so it is exactly what the
             # redactor needs. A run-dir document is prose the agent wrote and
             # is served verbatim (transcript bytes were already scrubbed at
             # write time -- see docs/architecture.md's redaction section).
-            body, redacted = _document_body(
-                path, cdir if where == DOC_IN_CONFIG else None)
+            body, redacted = _document_body(path, cdir)
             entry["body"] = body
             entry["redacted"] = redacted
         out.append(entry)
@@ -10125,19 +10204,23 @@ def archived_approach_dir(run_root: Path, approach: int) -> Path:
 def archived_approach_numbers(run_root: Path) -> list[int]:
     """Every archived approach for a run, sorted numerically -- a directory
     name that is not a plain integer (nothing `_archive_approach` ever
-    writes) is skipped rather than raising."""
-    adir = archived_approaches_dir(run_root)
-    if not adir.is_dir():
-        return []
+    writes) is skipped rather than raising. So is a link."""
     numbers = []
-    for p in adir.iterdir():
-        if not p.is_dir():
-            continue
+    for name in _run_dir_names(run_root, APPROACHES_DIR_NAME, RUN_DIR_DIR):
         try:
-            numbers.append(int(p.name))
+            numbers.append(int(name))
         except ValueError:
             continue
     return sorted(numbers)
+
+
+def read_archived_tasks(run_root: Path, approach: int) -> "TasksRead | None":
+    """The archived `tasks.json` of `approach`, or None when this approach was
+    never archived: a link at its directory or at the file is none."""
+    below = f"{APPROACHES_DIR_NAME}/{approach:02d}"
+    if run_dir_kind(run_root, f"{below}/tasks.json") != RUN_DIR_FILE:
+        return None
+    return read_tasks_doc(run_root, persist=False, below=below)
 
 
 def archived_approach_summary(run_root: Path, approach: int) -> dict | None:
@@ -10145,10 +10228,9 @@ def archived_approach_summary(run_root: Path, approach: int) -> dict | None:
     `tasks.json` -- never recomputed from the live plan. None when this
     approach was never archived (caller -> a clean error/404, not a
     fabricated zero-count row)."""
-    adir = archived_approach_dir(run_root, approach)
-    if not (adir / "tasks.json").is_file():
+    res = read_archived_tasks(run_root, approach)
+    if res is None:
         return None
-    res = read_tasks_doc(adir, persist=False)
     counts = res.counts
     return {"approach": approach, "counts": counts,
             "summary": format_task_counts(counts), **res.contract}
@@ -10477,11 +10559,11 @@ def archived_approach_view(run_root: Path, approach: int) -> dict | None:
     always-absent entry with no `config_dir` to blame; a caller that wants
     those still has the live document endpoints.
     """
-    adir = archived_approach_dir(run_root, approach)
-    if not (adir / "tasks.json").is_file():
+    res = read_archived_tasks(run_root, approach)
+    if res is None:
         return None
-    res = read_tasks_doc(adir, persist=False)
-    docs = {d["key"]: d for d in run_documents(adir, None, bodies=True)
+    below = f"{APPROACHES_DIR_NAME}/{approach:02d}"
+    docs = {d["key"]: d for d in run_documents(run_root, None, below=below)
             if d["key"] in ("notes", "findings")}
     return {"approach": approach, "tasks": res.payload,
             "notice": res.notice or "",
@@ -11295,9 +11377,9 @@ def router_call_entries(run_root: Path) -> list[dict]:
     decisions.jsonl line number, which is the same thing for a file without
     blank lines).
     """
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / "router" / ROUTER_DECISIONS_FILENAME
+    name = f"{ARTIFACTS_DIR_NAME}/router/{ROUTER_DECISIONS_FILENAME}"
     try:
-        lines = path.read_text().splitlines()
+        lines = read_run_text(run_root, name).splitlines()
     except OSError:
         lines = []
     shaped: list[tuple[str, dict]] = []
@@ -11605,7 +11687,7 @@ def read_events(run_root: Path, types=None, limit: int | None = None) -> list[di
     wanted = set(types) if types else None
     out: list[dict] = []
     try:
-        with open(Path(run_root) / "events.jsonl") as f:
+        with io.TextIOWrapper(open_in_run_dir(run_root, "events.jsonl")) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -11648,7 +11730,9 @@ def _last_fault_iteration(run_root: Path) -> dict | None:
     fault" is the one an operator is asking about, and a finished run's
     earlier faults are still readable through `ralphctl iteration`.
     """
-    for number in reversed(iteration_numbers(Path(run_root))):
+    numbers = [int(name) for name in _run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR)
+               if name.isdecimal()]
+    for number in sorted(numbers, reverse=True):
         detail = iteration_detail(Path(run_root), number)
         if not isinstance(detail, dict):
             continue
@@ -11794,7 +11878,7 @@ def fault_explanation(run_root: Path) -> dict:
     recorded `abortReason` verbatim rather than attributing it to anyone.
     """
     root = Path(run_root)
-    status = read_json(root / "status.json", {}) or {}
+    status = read_run_json(root, "status.json", {}) or {}
     if not isinstance(status, dict):
         status = {}
     events = read_events(root, FAULT_EVENT_TYPES)
@@ -12830,7 +12914,7 @@ def cost_breakdown(run_root: Path, spend_caps: list | None = None) -> dict:
     `ralphctl status` and the hub's usage card show -- so a breakdown can never
     disagree with the number next to it.
     """
-    status = read_json(run_root / "status.json", {})
+    status = read_run_json(run_root, "status.json", {})
     if not isinstance(status, dict):
         status = {}
     usage = status.get("usage")
@@ -13138,13 +13222,10 @@ def rebuild_spend(run_root: Path, *, exclude: int | None = None) -> dict:
     nothing. `exclude` leaves one iteration number out: the iteration
     `record_spend` is about to add, whose record is already on disk."""
     doc: dict = {"overall": {}, "byApproach": {}}
-    itdir = Path(run_root) / "iterations"
-    if not itdir.is_dir():
-        return doc
-    for d in sorted(itdir.iterdir()):
-        if not (d.is_dir() and d.name.isdigit()) or int(d.name) == exclude:
+    for name in _run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR):
+        if not name.isdigit() or int(name) == exclude:
             continue
-        meta = read_json(d / "meta.json", {})
+        meta = read_run_json(run_root, f"{ITERATIONS_DIR}/{name}/meta.json", {})
         if not isinstance(meta, dict) or not meta.get("endedAt"):
             continue
         doc = add_spend(doc, meta.get("approach"), meta.get("phase"),

@@ -134,6 +134,7 @@ from ..engine.state import (
     parse_utc,
     prd_path,
     read_iteration_prompt,
+    read_run_text,
     read_tasks_doc,
     settled_petitioned_task_ids_on_disk,
     router_call_entries,
@@ -1357,7 +1358,8 @@ def prd_text(reg: Path, run_id: str) -> tuple[bool, str]:
     if not ok:
         f = prd_path(reg / "runs" / run_id)
         try:
-            text = f.read_text(errors="replace") if f is not None else ""
+            text = read_run_text(reg / "runs" / run_id, f.name,
+                                 errors="replace") if f is not None else ""
         except OSError:
             text = ""
     return ok, text if text.strip() else NO_PRD

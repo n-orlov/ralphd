@@ -47,10 +47,9 @@ PROMPT_FILENAME = "prompt.md"
 
 
 # The run dir's per-iteration layout, spelled in ONE place: `<run>/iterations/
-# NNNN/` holding `prompt.md`, `output.jsonl` and `meta.json`. Every reader of a
-# single iteration (this module's `iteration_lines`, `engine.state.
-# iteration_detail` for the CLI/hub iteration-detail views, task 019) goes
-# through the two helpers below rather than re-spelling the zero padding.
+# NNNN/` holding `prompt.md`, `output.jsonl` and `meta.json`. A reader of a
+# single iteration goes through the helpers below, or, like `engine.state.
+# iteration_detail`, takes the names from here.
 ITERATIONS_DIR = "iterations"
 
 # A slot can be attempted twice: an engine killed mid-iteration leaves a
@@ -59,7 +58,7 @@ ITERATIONS_DIR = "iterations"
 # crashed attempt's files are moved into `iterations/NNNN/attempts/NN/` first --
 # same 2-digit, oldest-first shape as `approaches/NN/` -- so nothing the dead
 # process recorded is overwritten (task 019, #44). Spelled here with the rest of
-# the layout; `engine.state` archives and counts through the helper below.
+# the layout; `engine.state` archives and counts under this name.
 ITERATION_ATTEMPTS_DIR = "attempts"
 
 
@@ -90,19 +89,9 @@ def iteration_dir(run_root: Path, number: int) -> Path:
 def iteration_output_path(run_root: Path, number: int) -> Path:
     """Where iteration `number`'s raw transcript lives. Which file *is* the
     transcript is this module's business (see the grep guard in
-    tests/test_log_merge.py), so readers that only need its size or existence
-    -- `engine.state.iteration_detail`'s `hasTranscript`/`transcriptBytes` --
-    ask here instead of spelling the name a second time."""
+    tests/test_log_merge.py), so a reader asks here, or takes
+    `OUTPUT_FILENAME`, instead of spelling the name a second time."""
     return iteration_dir(run_root, number) / OUTPUT_FILENAME
-
-
-def iteration_prompt_path(run_root: Path, number: int) -> Path:
-    """Where iteration `number`'s prompt lives -- the `iteration_output_path`
-    role for the "input" region of task 020's iteration detail (#81):
-    `engine.state.iteration_detail`'s `hasPrompt`/`promptBytes` and
-    `read_iteration_prompt` ask here instead of spelling the name a second
-    time. Written once by `engine.loop._run_iteration_once`, never rewritten."""
-    return iteration_dir(run_root, number) / PROMPT_FILENAME
 
 
 def iteration_numbers(run_root: Path) -> list[int]:

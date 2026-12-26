@@ -552,9 +552,15 @@ docker run -d --name ralphd-<run-id> --init \
   file are those of the same file. A name that is absolute or has a `..`
   component is refused. `list_run_dir` and `run_dir_kind` name a link as a
   link. `walk_run_dir` lists a whole tree that way and `stat_dir_in_run_dir`
-  gives the times of a directory. The artifact readers (§12.1) use them. Not
-  every read that the CLI, the hub and the callbacks make in a run directory
-  goes through these helpers.
+  gives the times of a directory. The artifact readers (§12.1) use them, and
+  so do the readers of `engine/state.py` that the CLI and the hub call: the
+  state documents, the plan and the archived approaches, an iteration's record
+  and prompt, the steering messages, the event log, `status.json`, `host.json`,
+  the waivers and the router decisions. To these a link is not there: a
+  document reads as not written, and a linked iteration directory or archived
+  approach does not exist. `tasks.json` behind a link reads as `unreadable`
+  (§5.3). Not every read that the CLI, the hub and the callbacks make in a run
+  directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -5382,6 +5388,9 @@ into one:
 | `file` | parsed straight off disk, empty plan included | `false` |
 | `last-good` | it would not parse; this is the last payload that did | `true` |
 | `unreadable` | it would not parse and nothing ever did — ignorance, not an empty plan | `true` |
+
+A `tasks.json` that is a link, or anything else that is not a regular file, is
+not followed or opened; it counts as one that would not parse.
 
 A parse failure is re-read a bounded number of times first
 (`TASKS_READ_ATTEMPTS` attempts `TASKS_READ_DELAY` apart, ~30ms worst case),

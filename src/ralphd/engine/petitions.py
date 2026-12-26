@@ -2197,11 +2197,11 @@ def confirmed_obligations_on_disk(run_root) -> set[str]:
     announced writing (`ADJUDICATIONS_RECORDED_EVENT`). This feeds the
     blocked-by DISPLAY only; the engine's own decisions (scheduler,
     holds, plan completion) go through `confirmed_obligations`, keyed."""
-    from ralphd.engine.state import read_events, read_json
+    from ralphd.engine.state import read_events, read_run_json
     root = Path(run_root)
     if read_events(root, (ADJUDICATIONS_TAMPERED_EVENT,)):
         return set()
-    doc = read_json(root / "petition-adjudications.json", default=None)
+    doc = read_run_json(root, "petition-adjudications.json")
     if not isinstance(doc, dict):
         return set()
     entries = doc.get("entries")
