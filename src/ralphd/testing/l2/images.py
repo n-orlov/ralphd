@@ -678,10 +678,12 @@ class ImageSet:
         item = self.planned[role]
         deps = deps_build_args(item.ctx)
         # a provenance attestation records the build arguments: a published image built through a site's
-        # cache carries none, so it never names the cache
+        # cache carries none, so it never names the cache. A registry may serve OCI media types alone and
+        # refuse Docker's ("manifest invalid"), which a single-platform push without provenance sends
+        # unless it asks for OCI
         base = ["buildx", "build", "-q", "--platform", ",".join(platforms),
                 "--build-arg", f"BASE={item.base}", *deps, *(["--provenance=false"] if deps else []),
-                "-t", target, "--push"]
+                "-t", target, "--push", "--output", "type=image,oci-mediatypes=true"]
         if self.placement.registry and not os.environ.get(NO_CACHE_ENV):
             caches = [self._cache_ref(role, p) for p in platforms]
             cached = base + [a for c in caches[:1] for a in ("--cache-from", f"type=registry,ref={c}")]
