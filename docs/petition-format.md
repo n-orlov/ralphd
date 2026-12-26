@@ -217,10 +217,12 @@ rewrites the task's criteria, resets its validation attempts and records
 
 A clause is enough: an obligation that opens by naming the task in `task_id`
 (`task <id>:` and the clause) is about that task. One that names another task
-is refused, whatever its text contains, and one that names none is matched by
-its text: it applies exactly when its normalised obligation contains the task's
-whole criteria or is contained in them. A reference to the PRD in either text
-changes nothing. The type comes from the filed petition, which counts whether or
+is refused, whatever its text contains and whether or not the plan still holds
+that task. Any single word between `task` and a colon is read as an id: a clause
+that itself opens that way goes after the `task <id>:` of its own task. One that
+names none is matched by its text: it applies exactly when its normalised
+obligation contains the task's whole criteria or is contained in them. A
+reference to the PRD in either text changes nothing. The type comes from the filed petition, which counts whether or
 not review was shown it. A CONFIRMED entry with replacement text that is not
 applied records `task.criteria_amendment_refused` with its reason:
 

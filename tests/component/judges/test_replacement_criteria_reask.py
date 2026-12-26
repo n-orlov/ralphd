@@ -360,6 +360,94 @@ def test_a_replacement_for_a_petition_about_something_else_is_refused(
 SHOWN = "requirement A.1: the report must be printed on paper"
 
 
+def _file_a_shown_petition(sup: LoopSupervisor) -> None:
+    """A second petition, one that a review is shown: it starts the review in
+    the middle of a run."""
+    reports = sup.run.root / "artifacts" / "reports" / "v0.16-petitions.md"
+    reports.write_text(
+        reports.read_text() + "\n## Petition: two\n\n"
+        f"**Obligation**: {SHOWN}\n**Type**: external\n"
+        "**Evidence**: there is no printer\n")
+
+
+def _plan_ids(sup: LoopSupervisor, *ids: str) -> None:
+    """One task per id, all with the criteria of the first."""
+    plan = sup.run.read_tasks()
+    plan["tasks"] = [dict(plan["tasks"][0], id=task_id) for task_id in ids]
+    atomic_write_json(sup.run.tasks_file, plan)
+
+
+@pytest.mark.parametrize("obligation, ids", [
+    (f"task retired: {CRITERIA}", ["1"]),
+    (f"Task Retired: {CLAUSE}", ["1"]),
+    (f"task `old-report`: {CRITERIA}", ["1"]),
+    (f"task retired : {CRITERIA}", ["1"]),
+    (f"**task retired:** {CRITERIA}", ["1"]),
+    (f"`task 2`: {CRITERIA}", ["1", "2"]),
+    (f"task retired: {CRITERIA}", ["1", "retired"]),
+    (f"task retired: {CRITERIA}", ["1", "retired2"]),
+    (f"task old report: {CRITERIA}", ["1", "old report"]),
+], ids=["not-in-the-plan", "not-in-the-plan-with-a-clause", "with-a-hyphen",
+        "space-before-the-colon", "bold", "in-backticks", "in-the-plan",
+        "a-longer-id-in-the-plan", "an-id-with-a-space"])
+@pytest.mark.parametrize("ruled", ["with-a-replacement", "without"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_petition_that_names_another_task_changes_no_criteria(
+        tmp_path, kind, ruled, obligation, ids):
+    """`task <id>:` names that task whatever the id looks like, also when the
+    plan does not hold it."""
+    fields = ({"task_id": "1", "replacement_criteria": NEW_CRITERIA}
+              if ruled == "with-a-replacement" else {})
+    judge = _Judge([_confirmed(obligation, **fields)])
+    sup = _setup(tmp_path, judge, obligation=obligation)
+    _plan_ids(sup, *ids)
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert judge.prompts
+    criteria = {t["id"]: t["successCriteria"]
+                for t in sup.run.read_tasks()["tasks"]}
+    assert criteria["1"] == CRITERIA
+    refused = _events(sup, "task.criteria_amendment_refused")
+    if fields:
+        assert set(criteria.values()) == {CRITERIA}
+        assert judge.questions == []
+        assert _events(sup, "task.criteria_amended") == []
+    assert [(e["target"], e["reason"]) for e in refused] == (
+        [("1", petitions.OTHER_TASK)] if fields else [])
+
+
+@pytest.mark.parametrize("obligation, task_id, criteria", [
+    (f"task report: {CLAUSE}", "report", CRITERIA),
+    ("task Report: requirement A.1", "Report", CRITERIA),
+    (f"**Task report:** {CLAUSE}", "report", CRITERIA),
+    ("task old report: the second clause", "old report", CRITERIA),
+    ("task report:a: the second clause", "report:a", CRITERIA),
+    ("Task runner output is kept beside the report", "1",
+     "Task runner output is kept beside the report, and it is signed."),
+    ("task 1: Task runner: its output is kept", "1",
+     "Task runner: its output is kept."),
+], ids=["a-word", "a-capital", "bold", "a-space", "a-colon",
+        "prose-that-opens-with-the-word", "a-clause-that-opens-like-an-id"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_petition_that_names_its_own_task_by_any_id_is_applied(
+        tmp_path, kind, obligation, task_id, criteria):
+    judge = _Judge([_confirmed(obligation, task_id=task_id,
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria)
+    _plan_ids(sup, task_id, "2")
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert judge.questions == []
+    assert [t["successCriteria"] for t in sup.run.read_tasks()["tasks"]] == [
+        NEW_CRITERIA, criteria]
+    assert len(_events(sup, "task.criteria_amended")) == 1
+    assert _events(sup, "task.criteria_amendment_refused") == []
+
+
 @pytest.mark.parametrize("obligation, ptype, reason", [
     (f"{CRITERIA} The id is not known then.", "self-referential", None),
     (f"{CRITERIA} See requirement A.1.", "self-referential", None),
@@ -380,13 +468,7 @@ def test_a_filed_petition_counts_without_a_reference_in_its_text(
     judge = _Judge([_confirmed(obligation, task_id="1",
                                replacement_criteria=NEW_CRITERIA)])
     sup = _setup(tmp_path, judge, obligation=obligation, ptype=ptype)
-    # A second petition, one that is shown, starts the review in the middle
-    # of a run.
-    reports = sup.run.root / "artifacts" / "reports" / "v0.16-petitions.md"
-    reports.write_text(
-        reports.read_text() + "\n## Petition: two\n\n"
-        f"**Obligation**: {SHOWN}\n**Type**: external\n"
-        "**Evidence**: there is no printer\n")
+    _file_a_shown_petition(sup)
 
     _review(sup, kind)
 

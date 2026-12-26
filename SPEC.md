@@ -2791,8 +2791,10 @@ the further question alone. The filed petition counts whether or not a review
 was shown it: a review is not shown one whose text refers to no task, no
 requirement and no clause of the run, but a ruling on it is held against the
 petition on file all the same. An obligation that names another task is refused,
-whatever its text contains. "Names a task" means an id of the plan, or a name
-with a digit in it.
+whatever its text contains, also when the plan no longer holds that task. The
+form `task <id>:` names a task whatever the id looks like; without the
+colon only an id of the plan, or a name with a digit in it, does, so a clause
+that opens with "Task runner output ..." names none.
 One entry changes one task. No replacement is dropped in silence: each
 CONFIRMED entry with replacement text that is not applied writes
 `task.criteria_amendment_refused` with `target` (the entry's `task_id`),

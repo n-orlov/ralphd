@@ -3161,13 +3161,27 @@ REPLACEMENT_CRITERIA_RULE = (
     "that entry.")
 
 
+# Quotes, brackets and Markdown around a task id, or before the word `task`.
+_ID_MARKS = "`*_#\"'()[]<>\u201c\u201d\u2018\u2019"
+
+
 def _plan_task_named_by(norm: str, task_ids: set[str]) -> "str | None":
-    """`_task_named_by`, when what it finds reads as a task id: one of the
-    plan's (`task_ids`, lower-cased) or a name with a digit in it. A clause
-    that happens to open with the word ("Task runner ...") names none."""
-    named = _task_named_by(norm)
+    """The task a normalised obligation names at its opening, or `None`. The
+    form `task <id>:` names one whatever the id looks like, also when the plan
+    (`task_ids`, lower-cased) no longer holds it. Without the colon
+    (`_task_named_by`: `task 1, ...`) only an id of the plan or a name with a
+    digit in it does: a clause that opens with the word ("Task runner output
+    ...") names none."""
+    opening = norm.lstrip(_ID_MARKS + " ")
+    marks = f"[{re.escape(_ID_MARKS)}]*"
+    # The longest first: an id may itself hold a space or a colon.
+    for task_id in sorted(task_ids, key=len, reverse=True):
+        if re.match(rf"task\s+{marks}{re.escape(task_id)}{marks}\s*:", opening):
+            return task_id
+    named = _task_named_by(opening)
     if named is not None and (named in task_ids
-                              or any(c.isdigit() for c in named)):
+                              or any(c.isdigit() for c in named)
+                              or re.match(r"task\s+[^\s:]+\s*:", opening)):
         return named
     return None
 
@@ -3175,9 +3189,9 @@ def _plan_task_named_by(norm: str, task_ids: set[str]) -> "str | None":
 def _obligation_is_about(obligation: str, task: dict,
                          task_ids: set[str]) -> bool:
     """Whether `obligation` is about `task`'s own `successCriteria`. One
-    that opens by naming a task (`_task_named_by`; `task_ids` are the plan's,
-    lower-cased, and a name with a digit in it counts as an id too) is about
-    that task and no other, whatever its text contains. One that names none
+    that opens by naming a task (`_plan_task_named_by`; `task_ids` are the
+    plan's, lower-cased) is about that task and no other, whatever its text
+    contains and whether or not the plan holds that task. One that names none
     is matched by its text: the criteria or a part of them, or more than
     them, under `_normalize_obligation`."""
     current = task.get("successCriteria")
@@ -3294,7 +3308,7 @@ def replacement_criteria_questions(adjudications, open_petitions,
         about = [
             t for t in tasks
             if _obligation_is_about(obligation, t, task_ids)
-            and (_task_named_by(norm) in task_ids
+            and (_plan_task_named_by(norm, task_ids) in task_ids
                  or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
                       or _normalize_obligation(t["successCriteria"]) in norm)
                      and not _is_about_the_prd(
@@ -3484,10 +3498,11 @@ def criteria_amendment_candidates(adjudications, open_petitions,
     5. The petition's `obligation` is about the named task's OWN, CURRENT
        `successCriteria` (`_obligation_is_about`, the 'subject is the task's
        own successCriteria' gate the PRD's B.1 draws). One that opens with
-       `task <id>:` is eligible for that task only. One that names no task is
-       eligible exactly when its normalised text contains the task's whole
-       criteria or is contained in them; a reference to the PRD in either
-       text changes nothing. The caller therefore passes every open
+       `task <id>:` is eligible for that task only, and for none when the
+       plan does not hold that id. One that names no task is eligible
+       exactly when its normalised text contains the task's whole criteria
+       or is contained in them; a reference to the PRD in either text
+       changes nothing. The caller therefore passes every open
        filing, also one that `_obligation_is_history` keeps from the
        review's prompt. (`_is_about_the_prd` belongs to the further
        question, `replacement_criteria_questions`, alone.)
