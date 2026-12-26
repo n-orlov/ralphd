@@ -609,7 +609,7 @@ assignment id, epoch, run-root marker and payload.
 | `identity.json` | the identity record: pid, `/proc` start time, argv, assignment id, epoch, run-root marker and `exit`, `null` until the engine exits and then its exit record (assignment id, outcome `succeeded`, `failed` or `aborted`, final mark) |
 | `events/<epoch>.jsonl` | the source: one canonical JSON value per line; an event's seq is its line number |
 | `events/<epoch>.mark` | the mark: the source's device and inode (decimal strings), byte length, event count and chained SHA-256 |
-| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind and arguments; `<name>` is the SHA-256 of the command id |
+| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind, arguments and `principal` (an entry a1 wrote has none); `<name>` is the SHA-256 of the command id |
 | `replies/<epoch>/<name>.json` | the engine's reply to the command of that name: its id, the engine's assignment id and epoch, answer (`ok` or `refused`) and result |
 
 The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to
@@ -1373,7 +1373,7 @@ refused ("Dispatch and launch resends").
 A lock is a `reading` (`free`, `own`, `other` for another identified engine of the run, `other_root`,
 `unidentified`) and a `holder`, the assignment id and epoch for the three identified readings and `null`
 otherwise. A command entry is its id, state (`begin`, `done`, `unfinished`, `unreadable`), binding (run,
-epoch, assignment, kind, canonical arguments; `null` only when unreadable) and reply (answer, result and
+epoch, assignment, kind, canonical arguments, principal; `null` only when unreadable) and reply (answer, result and
 evidence source; of `done` alone).
 
 An assignment entry's `sha256` is that of the payload bytes the record holds when the manifest is built,
