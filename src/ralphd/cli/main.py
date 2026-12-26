@@ -765,16 +765,24 @@ class _NoEndpointExit(SystemExit):
     to the run's files shows the line that says why."""
 
 
+def _endpoint(run_id: str) -> Endpoint:
+    """The run's endpoint, read from the host's record; `_NoEndpoint` without one."""
+    endpoint, reason = run_endpoint(registry(), run_id)
+    if endpoint is None:
+        raise _NoEndpoint(run_id, reason)
+    return endpoint
+
+
 def _open_engine(run_id: str, path: str, *, timeout: float, method: str = "GET",
-                 data: bytes | None = None, content_type: str | None = None):
+                 data: bytes | None = None, content_type: str | None = None,
+                 endpoint: Endpoint | None = None):
     """Send one request to the run's engine and return the response. Every
     request this module sends an engine goes through here: the address is the
     one of the host's endpoint record (`SPEC.md` §3.2), no redirect is
     followed, and a run without a record raises `_NoEndpoint` before any token
-    is read."""
-    endpoint, reason = run_endpoint(registry(), run_id)
+    is read. A caller that has read the record already passes its `endpoint`."""
     if endpoint is None:
-        raise _NoEndpoint(run_id, reason)
+        endpoint = _endpoint(run_id)
     req = urllib.request.Request(endpoint.url + path, method=method, data=data)
     ui_server.add_correlation_header(req)
     token_file = control_creds_dir(run_id) / ".api-token"
@@ -825,7 +833,11 @@ def _check_principal_env() -> None:
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
-        read=None, say_no_endpoint: bool = True):
+        read=None, say_no_endpoint: bool = True,
+        accepted: Callable[[Endpoint], None] | None = None):
+    """Send one request to the run's engine and return its answer; exit 1, 4 or
+    5 without one. `accepted` is called with the endpoint that was asked as soon
+    as the engine has answered with success, before the answer's body is read."""
     if data is not None:
         content_type = content_type or "application/octet-stream"
     elif body is not None:
@@ -833,8 +845,11 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
     else:
         content_type = None
     try:
-        with _open_engine(run_id, path, method=method, data=data,
-                          content_type=content_type, timeout=timeout) as resp:
+        endpoint = _endpoint(run_id)
+        with _open_engine(run_id, path, method=method, data=data, content_type=content_type,
+                          timeout=timeout, endpoint=endpoint) as resp:
+            if accepted is not None:
+                accepted(endpoint)
             resp_data = read(resp) if read else resp.read()
             if binary:
                 return resp_data
@@ -9756,14 +9771,17 @@ def cmd_budget(args):
 
 
 def cmd_abort(args):
-    endpoint, _ = run_endpoint(registry(), args.run_id)
-    result = api(args.run_id, "POST", "/abort", {"reason": args.reason or ""})
+    reason = args.reason or ""
+
     # Task 029 (#8): the engine records the same marker itself (loop.abort);
     # doing it host-side too covers the case where the container dies before
     # it gets that far. Either way `doctor --fix` must never auto-resume a
-    # run the operator deliberately terminated.
-    _record_operator_stop(args.run_id, "abort", args.reason or "",
-                          endpoint.container if endpoint else None)
+    # run the operator deliberately terminated. The record names the container
+    # that was asked: the endpoint record can change while the command runs.
+    def accepted(endpoint: Endpoint) -> None:
+        _record_operator_stop(args.run_id, "abort", reason, endpoint.container)
+
+    result = api(args.run_id, "POST", "/abort", {"reason": reason}, accepted=accepted)
     out(args, result, "aborting")
 
 

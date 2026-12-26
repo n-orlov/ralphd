@@ -5,6 +5,7 @@ the marker in the run directory and removed with the run. The hub's delete is in
 
 from __future__ import annotations
 
+import http.client
 import json
 import shutil
 import types
@@ -128,6 +129,55 @@ def test_an_abort_no_engine_answers_records_nothing(ctl, endpoint):
 
     assert res.returncode == 4, res.stderr
     assert not _record_path(ctl).exists()
+
+
+@pytest.mark.parametrize("recorded_first", [True, False], ids=["replaced", "appeared"])
+def test_an_abort_records_the_container_it_asked(ctl, monkeypatch, recorded_first):
+    """The run's records come to name another container as soon as they have been read once."""
+    _seed(ctl, at_work=True)
+    first, second = "a" * 64, "b" * 64
+    with listening(RUN) as engine, listening(RUN) as other:
+        if recorded_first:
+            seed_endpoint(ctl.registry, RUN, engine.port, container=first)
+        read = cli.run_endpoint
+
+        def reading(*args):
+            found = read(*args)
+            seed_endpoint(ctl.registry, RUN, other.port, container=second)
+            return found
+
+        monkeypatch.setattr(cli, "run_endpoint", reading)
+        res = ctl.run("abort", RUN)
+        asked = [cid for cid, listener in ((first, engine), (second, other)) if listener.heard]
+
+    assert asked == ([first] if recorded_first else [])
+    if asked:
+        assert res.returncode == 0, res.stderr
+        _expect(_record(ctl), "abort", first)
+    else:
+        assert res.returncode == 4, res.stderr
+        assert not _record_path(ctl).exists()
+
+
+def test_an_accepted_abort_whose_answer_breaks_off_is_recorded(ctl, monkeypatch):
+    _seed(ctl, at_work=True)
+    ask = cli.open_engine
+
+    def broken_off(size=None):
+        raise http.client.IncompleteRead(b"")
+
+    def asking(request, timeout):
+        answer = ask(request, timeout)
+        answer.read = broken_off
+        return answer
+
+    monkeypatch.setattr(cli, "open_engine", asking)
+    with listening(RUN) as engine:
+        seed_endpoint(ctl.registry, RUN, engine.port, container=CONTAINER_ID)
+        res = ctl.run("abort", RUN)
+
+    assert res.returncode == 4, res.stderr
+    _expect(_record(ctl), "abort", CONTAINER_ID)
 
 
 # ---------------------------------------------------------------- stop and rm --force

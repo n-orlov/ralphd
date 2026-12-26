@@ -423,9 +423,10 @@ docker run -d --name ralphd-<run-id> --init \
   "container", "action", "reason", "at"}`. It is in the run's control directory,
   which only the host writes and no container mounts. `container` is the full id
   of the job container that the command acted on, and `action` and `reason` are
-  those of the marker below. `ralphctl abort` writes it, with the endpoint
-  record's container and `action` `abort`, once the engine has accepted the
-  request; a refused or unanswered abort writes none. `stop`, `rm --force` and
+  those of the marker below. `ralphctl abort` writes it, with `action` `abort`
+  and the container of the endpoint it sent the request to, once the engine has
+  accepted the request, also when the records of the run change meanwhile; a
+  refused or unanswered abort writes none. `stop`, `rm --force` and
   the hub's delete write it with `action` `stop` and the inspected container's
   id, or `null` when there was none, where their teardown records the stop. A
   later stop replaces it. The host writes it before its own marker
