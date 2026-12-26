@@ -1051,8 +1051,9 @@ the wake bell, its bound and its `deferred_wait` record are unchanged. While the
 loop waits for a running condition poll instead, `_poll_deferral_conditions`
 wakes for that moment, and `_poll_one_condition` looks once more before the
 poll's result can release the task. `_say_long_wait` asks the scheduler first
-(`_selectable_before`): a task that another check, its own time or the operator
-has released meanwhile keeps the event silent. The
+(`_selectable_by`): a task that another check, its own time or the operator
+releases by the 6 hours keeps the event silent, also at that very moment when
+another task is deferred beside it. The
 start of that idle time is kept in `status.json` and only an iteration ends it.
 `operatorNeeded` in `status.json` is an object: `waits` is a list with an entry
 for each task and condition, and `idle`, when present, holds the start of the

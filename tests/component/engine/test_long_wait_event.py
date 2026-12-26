@@ -387,6 +387,78 @@ def test_a_task_that_the_loop_holds_back_is_not_selectable(tmp_path, held):
     assert _raised(sup) == ([(M, "long_wait", _at(0))] if held else [])
 
 
+@pytest.mark.parametrize("first, second", [
+    pytest.param(_at(6 * H), _at(6 * H), id="both-at-six-hours"),
+    pytest.param(_at(6 * H), _at(9 * H), id="the-first-at-six-hours"),
+    pytest.param(_at(9 * H), _at(6 * H), id="the-second-at-six-hours"),
+    pytest.param({**_check_cmd("50m"), "max": "6h"}, _at(9 * H),
+                 id="the-bound-of-a-check"),
+    pytest.param({**_check_cmd("50m"), "max": "6h"},
+                 {**_check_cmd("50m"), "max": "6h"}, id="two-bounds"),
+])
+def test_a_task_due_at_six_hours_is_selectable_beside_another(
+        tmp_path, run, first, second):
+    sup = _waiting(tmp_path / "run", [
+        _defer(first), _defer(second), _complete, _complete,
+    ], ids=(M, OTHER))
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert _raised(sup) == []
+
+
+def test_a_task_due_just_after_six_hours_is_not_selectable(tmp_path, run):
+    sup = _waiting(tmp_path / "run", [
+        _defer(_at(6 * H + 1)), _defer(_at(6 * H + 1)), _complete, _complete,
+    ], ids=(M, OTHER))
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
+def _decided_at_six_hours(root, first: dict, second: dict,
+                          late: float = 0.0) -> LoopSupervisor:
+    """Two deferred tasks on record, the run idle since `late` after `NOW`,
+    and the clock at the six hours."""
+    sup = _waiting(root, [], ids=(M, OTHER))
+    tasks = sup.run.read_tasks()
+    for task, fields in zip(tasks["tasks"], (first, second)):
+        task.update(fields)
+    sup.run.write_tasks(tasks)
+    sup.run.update_status(operatorNeeded={
+        "waits": [], "idle": {"since": sup._bound_iso(NOW + late)}})
+    sup._clock.now += 6 * H + late
+    return sup
+
+
+def test_a_release_accepted_at_six_hours_is_selectable(tmp_path):
+    later = {"deferredUntil": _at(9 * H)}
+    sup = _decided_at_six_hours(tmp_path / "run", later, later)
+    sup.request_undefer(OTHER)
+    sup._raise_long_wait()
+    assert _raised(sup) == []
+
+
+def test_the_boundary_holds_to_the_fraction_of_a_second(tmp_path):
+    due = {"deferredUntil": LoopSupervisor._bound_iso(NOW + 6 * H + 0.25)}
+    sup = _decided_at_six_hours(tmp_path / "run", due, due, late=0.25)
+    sup._raise_long_wait()
+    assert _raised(sup) == []
+
+
+@pytest.mark.parametrize("running, raised", [
+    pytest.param(True, [(OTHER, "long_wait", _at(0))], id="check-running"),
+    pytest.param(False, [], id="no-check-running"),
+])
+def test_a_bound_at_six_hours_waits_for_the_tasks_own_check(
+        tmp_path, running, raised):
+    checked = {"deferredUntil": _at(6 * H), "deferredCondition": {
+        **_check_cmd(), "deadlineAt": _at(6 * H)}}
+    sup = _decided_at_six_hours(
+        tmp_path / "run", {"deferredUntil": _at(9 * H)}, checked)
+    if running:
+        sup._poll_futures[OTHER] = None
+    sup._raise_long_wait()
+    assert _raised(sup) == raised
+
+
 @pytest.mark.parametrize("first", [
     pytest.param(_at(9 * H), id="times"),
     pytest.param(_check_cmd("1h"), id="the-other-is-checked-first"),

@@ -3649,9 +3649,11 @@ the same way and any other path under `/config` do not count. Nothing is emitted
 while anything is selectable, when a deferral's time has already passed, or for
 another wait. For `long_wait` this is looked at again at the moment it is raised:
 the loop may be waiting for one task's condition check when another task is
-already released, or when another deferral has ended before the 6 hours were over
-(its time passed, the operator undeferred it) and is written down only after that
-check. That task is selectable, so the event is not raised. A task whose own
+already released, and a deferral that ends by the 6 hours (its time or bound
+passes, the operator undefers it) may not be written down yet. A task that is
+selectable by then keeps the event silent, one released at the 6 hours to the
+moment included. The only deferred task has waited the whole 6 hours when its
+own release falls on that moment, so there the event is raised. A task whose own
 check is running still waits, also past its bound, until the check returns.
 
 The event is a wake-up of the run's callbacks (`input_needed`, with the event's

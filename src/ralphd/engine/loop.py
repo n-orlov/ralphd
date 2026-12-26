@@ -9842,20 +9842,24 @@ class LoopSupervisor:
         else:
             running.run_in_executor(None, self._notify_input_event, text)
 
-    def _selectable_before(self, tasks_doc: dict, moment: float) -> bool:
+    def _selectable_by(self, tasks_doc: dict, moment: float) -> bool:
         """D.1: whether the scheduler has a task to hand out once every
-        deferral that ended before `moment` counts as released. The loop
-        writes such a release down only after the condition checks it waits
-        for, so the plan on disk may still show the task as deferred. A task
-        whose own check is running is released by that check's return, never
-        earlier (E.2), so it counts as waiting."""
+        deferral that ended by `moment` counts as released. The loop writes
+        such a release down only after `long_wait` is decided or the
+        condition checks it waits for are in, so the plan on disk may still
+        show the task as deferred. A release due at `moment` itself counts
+        when another task is deferred beside it; the only deferred task has
+        waited until then, and its own release there does not silence
+        `long_wait`. A task whose own check is running is released by that
+        check's return, never earlier (E.2), so it counts as waiting."""
         status_by_id = {str(t.get("id")): t.get("status", "pending")
                         for t in tasks_doc.get("tasks", [])
                         if isinstance(t, dict)}
         settled = self._settled_petitioned_ids(tasks_doc)
         now = self._now_epoch()
         view = copy.deepcopy(tasks_doc)
-        for task in self._waiting_deferred_tasks(view):
+        waiting = self._waiting_deferred_tasks(view)
+        for task in waiting:
             tid = str(task.get("id"))
             if tid in self._poll_futures:
                 continue
@@ -9867,7 +9871,8 @@ class LoopSupervisor:
                 accepted=self._queued_undefer_epoch(tid))
             if first is not None:
                 ended.append(first[1])
-            if any(not self._at_or_before(moment, at) for at in ended):
+            if any(self._at_or_before(at, moment) if len(waiting) > 1
+                   else not self._at_or_before(moment, at) for at in ended):
                 self._clear_deferral_record(task, drop_behind_edges=True)
         return scheduler.select_next_task(
             self._scheduler_tasks(view), phases=view.get("phases"),
@@ -9883,7 +9888,7 @@ class LoopSupervisor:
         deferred = self._waiting_deferred_tasks(tasks_doc)
         timed = [t for t in deferred if t.get("deferredUntil")]
         if (not timed or any(self._operator_wait_reason(t) for t in deferred)
-                or self._selectable_before(
+                or self._selectable_by(
                     tasks_doc, self._parse_iso_epoch(idle["since"])
                     + self.LONG_WAIT_S)):
             return idle
