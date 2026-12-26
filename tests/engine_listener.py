@@ -30,8 +30,9 @@ class Listener:
 
 
 @contextmanager
-def listening(run_id: str):
-    """Serve a stand-in for run `run_id`'s engine on a free loopback port."""
+def listening(run_id: str, bodies: dict[str, tuple[str, bytes]] | None = None):
+    """Serve a stand-in for run `run_id`'s engine on a free loopback port. `bodies` answers a
+    path with `(content type, body)` of the test's own."""
     answers = {
         "/status": ("application/json", json.dumps({"state": "running", "runId": run_id})),
         "/events": ("text/event-stream", f"data: {json.dumps(EVENT)}\n\n"),
@@ -45,7 +46,7 @@ def listening(run_id: str):
                                    self.headers.get("X-Ralphd-Control-Token")))
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             kind, body = answers.get(path, ("application/json", "{}"))
-            data = body.encode()
+            kind, data = (bodies or {}).get(path, (kind, body.encode()))
             if listener.redirect is None:
                 self.send_response(200)
             else:

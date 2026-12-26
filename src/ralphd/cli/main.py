@@ -78,6 +78,7 @@ from ..engine.redact import (MIN_SECRET_LEN, is_secret_name, job_yaml_secrets,
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
+from ..engine.skills import InvalidSkillTar, check_skill_members
 from ..engine.transitions import (
     OPERATOR_RULEABLE_TASK_STATUSES,
     TASK_STATUSES,
@@ -8197,9 +8198,13 @@ def cmd_skills(args):
     elif args.action == "get":
         body = api(args.run_id, "GET", f"/config/skills/{args.name}", binary=True)
         dest = Path(args.dest)
-        dest.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
-            tf.extractall(dest)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
+                check_skill_members(tf, dest)
+                dest.mkdir(parents=True, exist_ok=True)
+                tf.extractall(dest, filter="data")
+        except (InvalidSkillTar, tarfile.TarError) as exc:
+            die(1, f"skills get: the archive of skill {args.name!r} is refused: {exc}")
         out(args, {"name": args.name, "dest": str(dest)},
             f"skill '{args.name}' written to {dest}")
     elif args.action == "add":

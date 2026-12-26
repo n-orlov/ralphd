@@ -23,6 +23,7 @@ import logging
 import os
 import shutil
 import tarfile
+import tempfile
 from pathlib import Path
 
 from . import privsep
@@ -32,7 +33,8 @@ log = logging.getLogger("ralphd.skills")
 
 
 class InvalidSkillTar(ValueError):
-    """Raised when a PUT tar body doesn't contain SKILL.md."""
+    """Raised when a skill archive is refused: no tar, no SKILL.md in a PUT
+    body, or a member that would not stay inside the target."""
 
 
 # Task 003 (finding 3, PRD B.3): the live `telegram-notify` skill pi actually
@@ -100,6 +102,31 @@ def tar_dir(src: Path) -> bytes:
     return buf.getvalue()
 
 
+def check_skill_members(tf: tarfile.TarFile, target: Path) -> None:
+    """The check `extract_skill_tar` and `ralphctl skills get` share: raise
+    `InvalidSkillTar`, naming the member, unless every member of `tf` and what a
+    link member leads to stay inside `target`. Call it before writing anything
+    there, then extract with `filter="data"`.
+
+    Each member is checked against `target` as it stands, links included, and is
+    unpacked into a scratch directory, where the archive's own earlier links
+    exist too."""
+    root = target.resolve()
+    with tempfile.TemporaryDirectory() as scratch:
+        for member in tf.getmembers():
+            try:
+                inside = (root / member.name).resolve().is_relative_to(root)
+                if inside:
+                    tarfile.data_filter(member, str(root))
+                    tf.extract(member, scratch, filter="data")
+            except (tarfile.TarError, OSError, RuntimeError, ValueError) as exc:
+                raise InvalidSkillTar(
+                    f"tar member {member.name!r} cannot be unpacked inside the target "
+                    f"({type(exc).__name__})") from exc
+            if not inside:
+                raise InvalidSkillTar(f"unsafe tar member path: {member.name!r}")
+
+
 def extract_skill_tar(body: bytes, dest: Path) -> None:
     """Extract a PUT body (application/x-tar) into `dest`, requiring a
     top-level SKILL.md. Raises InvalidSkillTar otherwise; `dest` is left
@@ -112,13 +139,8 @@ def extract_skill_tar(body: bytes, dest: Path) -> None:
             staging = dest.with_name(dest.name + ".staging")
             if staging.exists():
                 shutil.rmtree(staging)
+            check_skill_members(tf, staging)
             staging.mkdir(parents=True)
-            for member in tf.getmembers():
-                if member.isdir():
-                    continue
-                target = (staging / member.name).resolve()
-                if not target.is_relative_to(staging.resolve()):
-                    raise InvalidSkillTar(f"unsafe tar member path: {member.name}")
             tf.extractall(staging, filter="data")
     except tarfile.TarError as exc:
         raise InvalidSkillTar(f"not a valid tar archive: {exc}") from exc
