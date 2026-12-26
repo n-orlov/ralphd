@@ -143,6 +143,23 @@ def refused_write(data: bytes | str) -> Line | None:
     )
 
 
+def refused_arguments(data: bytes | str) -> bytes:
+    """The bytes of the ``arguments`` of a command whose line `decode_envelope` refused, for the digest and
+    the length in the refusal's audit row: canonical, or as they were given when the codec does not take
+    them, and empty unless the line gives them once."""
+    # each byte that is no UTF-8 comes out as it went in, and so does each half of a pair in a text
+    errors = "surrogatepass" if isinstance(data, str) else "surrogateescape"
+    text = data if isinstance(data, str) else data.decode("utf-8", errors)
+    args = _named(text, ("args",)).get("args", [])
+    given = _named(args[0], ("arguments",)).get("arguments", []) if len(args) == 1 else []
+    if len(given) != 1:
+        return b""
+    try:
+        return codec.canonical_dumps(codec.decode(given[0]))
+    except codec.CodecError:
+        return given[0].strip(" \t\n\r").encode("utf-8", errors)
+
+
 def check_kind(kind: str, offered: tuple[str, ...]) -> None:
     """A `command`'s kind against the closed list `offered`: empty, or `abort` sent as a kind, is
     ``bad_request``; any other that is not listed is ``unknown_command_kind``."""

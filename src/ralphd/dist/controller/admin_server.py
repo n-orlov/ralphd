@@ -106,7 +106,8 @@ class Admin:
         except wire.LineRefused as refused:
             asked = wire.refused_write(line)
             if asked is not None:
-                writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
+                request = _refused_request(asked, wire.refused_arguments(line))
+                writes.refused(self.controller, self.ledger, request, refused.reason)
             elif wire.carries_token(line):
                 self._tally(audit.Request(None, "socket"), refused.reason)
             elif (verb := wire.refused_read(line)) is not None:
@@ -131,7 +132,8 @@ class Admin:
             self._authorize(asked)
             return _request(asked, wire.decode_args(asked, policy.KINDS))
         except (wire.LineRefused, admin.Refused) as refused:
-            writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
+            given = codec.canonical_dumps(asked.args["arguments"]) if "arguments" in asked.args else b""
+            writes.refused(self.controller, self.ledger, _refused_request(asked, given), refused.reason)
             raise
 
     async def _write(self, asked: wire.Line) -> Arguments:
@@ -379,15 +381,17 @@ def _refused_read(asked: wire.Line) -> audit.Request:
     return audit.Request(audit.LOCAL, "socket", policy.VERB_ACTIONS[asked.verb], target)
 
 
-def _refused_request(asked: wire.Line) -> audit.Request:
-    """What the row of a write refused for its shape says of it: nothing of its arguments."""
+def _refused_request(asked: wire.Line, given: bytes) -> audit.Request:
+    """What the row of a write refused before its transition says of it. `given` is what a `command` has as
+    its ``arguments``, whatever they are, and empty when it has none; an `abort` never has any."""
     action: str | None = asked.verb or None
     if asked.verb == "command":
         kind = asked.args.get("kind")
         action = kind if isinstance(kind, str) and kind in policy.KINDS else None
     named = asked.args.get("node" if asked.verb == "register" else "run")
     target = named if isinstance(named, str) and asked.verb != "backup" else None
-    return audit.Request(audit.LOCAL, "socket", action, target, request_id=asked.request_id)
+    arguments = given if asked.verb == "command" else codec.canonical_arguments({})
+    return audit.Request(audit.LOCAL, "socket", action, target, arguments, asked.request_id)
 
 
 def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:

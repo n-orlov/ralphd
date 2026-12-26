@@ -47,7 +47,8 @@ class Request:
     """What a write asks: by whom, over what, which action on which target.
 
     `arguments` are the canonical bytes, of which only the digest and length are recorded, and `given`
-    the values they are the bytes of, which the write's effect takes.
+    the values they are the bytes of, which the write's effect takes. A refused command that gave none has
+    empty `arguments`, and its row no digest and no length.
     `principal` is ``None`` for a caller who was not authenticated.
     """
 
@@ -76,6 +77,7 @@ def audit_row(
     """One audit row of `request`."""
     who = request.principal
     command = who is not None and request.action in schema2.COMMAND_ACTIONS
+    arguments = request.arguments if command else b""
     target = request.target
     # of such a caller's claims only a node name is kept, which the worker listener alone takes
     if who is None and not (request.interface == "worker" and is_node_name(target)):
@@ -100,8 +102,8 @@ def audit_row(
             reason,
             None if who is None else state,
             request.action if command else None,
-            digest(request.arguments) if command else None,
-            len(request.arguments) if command else None,
+            digest(arguments) if arguments else None,
+            len(arguments) if arguments else None,
             count,
         ),
     )

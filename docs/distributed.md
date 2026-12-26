@@ -156,7 +156,8 @@ answered so under the stop too. An id used for any other request is refused `com
 (`request_bound_once`), as is every id of a command bound before the upgrade. Between two requests of a
 `command` or an `abort` the command's binding alone decides ("Commands" below). A refused write binds
 nothing and commits one audit row, one whose line is refused `bad_request` as a whole too: its row holds
-the action, the target and the id as far as the line gives each once and readably. A refused line that
+the action, the target and the id as far as the line gives each once and readably, and a command's
+argument digest as far as it gives the arguments once. A refused line that
 names a read, and one with a `token`, whose sender is not `local`, are counted ("Counted refusals"
 below). One that names no verb of the interface and has no `token` asks neither a read nor a write and is
 not recorded, nor is one over the length above, which is not read.
@@ -309,7 +310,9 @@ rows, which triggers keep from being updated, deleted or replaced). It gives `co
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
 finds, and a row has a principal exactly when it is not legacy. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
-kind and the digest and length of its arguments; it never holds a credential or an argument's text. An id
+kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
+text. A refused command has them too, whatever it is refused for: of the bytes as they were given when the
+codec does not take the arguments, and none when it gave no arguments. An id
 or a target over 255 bytes, or shaped like one of our tokens, is held as its SHA-256.
 
 ### Migrations

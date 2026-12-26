@@ -150,6 +150,28 @@ def test_a_refused_line_says_which_write_it_asks(data, found):
     assert line.refused_write(data) == line.Line(None, *found)
 
 
+@pytest.mark.parametrize(("args", "found"), [
+    (b'{"arguments":{"b" : 1, "a":"\\u00e9"}}', '{"a":"\u00e9","b":1}'.encode()),
+    (b'{"arguments":[1, 2] , "run":"r"}', b"[1,2]"),
+    (b'{"arguments": {"a" : 1.5} }', b'{"a" : 1.5}'),  # what the codec does not take, as it was given
+    (b'{"arguments":{"a":1, "a":2}}', b'{"a":1, "a":2}'),
+    (b'{"arguments":"\xff"}', b'"\xff"'),
+    (b'{"arguments":{},"arguments":{}}', b""),
+    (b'{"run":"r"}', b""),
+    (b"[]", b""),
+    (b'{"arguments":{}},"args":{"arguments":{}}', b""),
+])
+def test_a_refused_line_gives_the_bytes_of_its_commands_arguments(args, found):
+    data = b'{"verb":"command","more":1,"args":' + args + b"}"
+    with pytest.raises(line.LineRefused):
+        line.decode_envelope(data)
+    assert line.refused_arguments(data) == found
+
+
+def test_a_refused_text_with_half_a_pair_gives_its_arguments_bytes():
+    assert line.refused_arguments('{"args":{"arguments":"\ud800"}}') == b'"\xed\xa0\x80"'
+
+
 @pytest.mark.parametrize("data", [
     b"", b"not json", b'["verb","submit"]', b'{"args":{"verb":"submit"}}', b'{"verb":"nodes","args":[]}',
     b'{"verb":["submit"],"args":{}}', b'{"verb":"submi', b'{"verb":"none","args":[]}',

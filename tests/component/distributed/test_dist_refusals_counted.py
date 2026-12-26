@@ -24,7 +24,7 @@ needs.require_websockets()
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import audit, links, refusals, start
+from ralphd.dist.controller import audit, commands, links, policy, refusals, start
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.protocol import codec, transport
 from ralphd.testing.distfake import manifests
@@ -277,6 +277,62 @@ def test_every_row_has_the_typed_capped_fields_and_numbers_without_gaps(served):
     assert rows[3]["request_id"].startswith("sha256:") and rows[3]["reason"] == "bad_run"
     assert [row["kind"] for row in rows if row is not command] == [None] * (len(rows) - 1)
     assert served.consistent() == []
+
+
+NOTE = {"text": FREE, "a": [1, {"b": None}]}
+LONG = {"text": "x" * commands.MAX_COMMAND_BYTES}
+
+
+@pytest.mark.parametrize(("line", "reason", "arguments"), [
+    ({"args": {"run": "run-1", "kind": "note", "arguments": NOTE}}, "request_id_required", NOTE),
+    ({"id": "", "args": {"run": "run-1", "kind": "note", "arguments": NOTE}}, "bad_request", NOTE),
+    ({"id": "c-1", "args": {"run": "../x", "kind": "note", "arguments": NOTE}}, "bad_run", NOTE),
+    ({"id": "c-1", "args": {"run": 1, "kind": "note", "arguments": NOTE}}, "bad_request", NOTE),
+    ({"id": "c-1", "args": {"run": "run-1", "kind": "note", "arguments": NOTE, "more": 1}}, "bad_request", NOTE),
+    ({"id": "c-1", "args": {"run": "run-1", "kind": "note", "arguments": LONG}}, "bad_request", LONG),
+    ({"id": "c-1", "args": {"run": "run-1", "kind": "note", "arguments": [FREE]}}, "bad_request", [FREE]),
+    ({"id": "c-1", "args": {"run": "run-1", "kind": "note", "arguments": NOTE}, "more": 1}, "bad_request", NOTE),
+    ({"id": "c-1", "args": {"run": "run-2", "kind": "note", "arguments": NOTE}}, "run_not_found", NOTE),
+])
+def test_a_refused_command_has_the_digest_and_length_of_what_it_gave(served, line, reason, arguments):
+    status = 404 if reason == "run_not_found" else 400
+    assert served.raw(codec.canonical_dumps({"verb": "command", **line})) == refused(reason, status)
+    data = codec.canonical_dumps(arguments)
+    assert served.rows("SELECT outcome, reason, kind, arguments_sha256, arguments_length FROM audit_log") == [
+        ("refused", reason, "note", hashlib.sha256(data).hexdigest(), len(data))
+    ]
+    assert "PLANTED" not in _everything(served)
+    assert served.consistent() == []
+
+
+def test_a_command_refused_by_the_policy_has_the_digest_of_what_it_gave(served, monkeypatch):
+    monkeypatch.setattr(policy, "allowed", lambda *asked: False)
+    assert served.ask("command", id="c-1", run="run-1", kind="note", arguments=NOTE) == refused("not_allowed", 403)
+    data = codec.canonical_arguments(NOTE)
+    assert served.rows("SELECT reason, kind, arguments_sha256, arguments_length FROM audit_log") == [
+        ("not_allowed", "note", hashlib.sha256(data).hexdigest(), len(data))
+    ]
+
+
+@pytest.mark.parametrize(("line", "held"), [
+    # arguments the codec does not take are held by the bytes they were given in
+    (b'{"verb":"command","id":"c-1","args":{"run":"run-1","kind":"note","arguments": {"n" : 1.5} }}', b'{"n" : 1.5}'),
+    (b'{"verb":"command","id":"c-1","args":{"run":"run-1","kind":"note"}}', None),  # it gave none
+    (b'{"verb":"command","args":{"run":"run-1","kind":"note"},"more":1}', None),
+])
+def test_a_refused_command_whose_arguments_are_not_canonical_json(served, line, held):
+    assert served.raw(line) == refused("bad_request", 400)
+    assert served.rows("SELECT kind, arguments_sha256, arguments_length FROM audit_log") == [
+        ("note", None, None) if held is None else ("note", hashlib.sha256(held).hexdigest(), len(held))
+    ]
+    assert served.consistent() == []
+
+
+def test_a_refused_abort_has_the_digest_of_the_empty_arguments_it_always_has(served):
+    assert served.ask("abort", run="../x", id="a-1") == refused("bad_run", 400)
+    assert served.rows("SELECT kind, arguments_sha256, arguments_length FROM audit_log") == [
+        ("abort", hashlib.sha256(b"{}").hexdigest(), 2)
+    ]
 
 
 # --- the worker listener ------------------------------------------------------------------------------
