@@ -301,6 +301,8 @@ DEPENDENCY_EVIDENCE = {
     "hypothesis": _Import("hypothesis", ("tests",)),
     # v1.0: the distributed-run transport (the `dist` extra); `dev` pins the same library for the tests.
     "websockets": _Import("websockets", ("src",)),
+    # v1.0: node keys (the `dist` extra), under dist/controller/ and dist/worker/; `dev` pins the heavy L2 bases' version.
+    "cryptography": _Import("cryptography", ("src",)),
 }
 
 
@@ -358,6 +360,20 @@ def test_the_dist_package_imports_websockets():
         if re.search(r"^\s*(?:import websockets\b|from websockets[. ])", path.read_text(), re.MULTILINE)
     ]
     assert importers, "nothing under src/ralphd/dist/ imports websockets"
+
+
+def test_dist_extra_pins_one_version_for_dev_and_the_l2_images():
+    """`dev` pins the version of `cryptography` that the heavy L2 bases install."""
+    project = tomllib.loads(PYPROJECT.read_text())["project"]
+    images = REPO_ROOT / "src" / "ralphd" / "testing" / "l2" / "images" / "requirements-proto.txt"
+    pins = {
+        "dev": [r for r in project["optional-dependencies"]["dev"] if r.startswith("cryptography")],
+        "l2": [line for line in images.read_text().splitlines() if line.startswith("cryptography")],
+    }
+    assert pins["dev"] == pins["l2"] and len(pins["dev"]) == 1, pins
+    version = pins["dev"][0].removeprefix("cryptography==")
+    major = int(version.split(".")[0])
+    assert f"cryptography>={version},<{major + 1}" in project["optional-dependencies"]["dist"], pins
 
 
 def test_dev_sdk_pin_equals_image_pin():

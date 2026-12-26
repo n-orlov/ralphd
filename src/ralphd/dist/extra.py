@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 
 # the third-party modules that the `dist` extra brings
-MODULES: tuple[str, ...] = ("websockets",)
+MODULES: tuple[str, ...] = ("websockets", "cryptography")
 
 EXIT_REFUSED = 1
 

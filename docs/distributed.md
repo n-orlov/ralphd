@@ -4,7 +4,10 @@ This page is the specification of the `ralphd.dist` package (`src/ralphd/dist/`)
 distributed-run foundation: a controller that owns a durable SQLite catalogue, workers that connect
 outward to it, and a launcher that starts and watches one engine per run on a worker's node. Test
 support lives in `src/ralphd/testing/distfake/`. Nothing in 0.x imports the package and nothing in it
-imports the 0.x engine, CLI or harness; `websockets` is its only third-party dependency.
+imports the 0.x engine, CLI or harness. Its third-party dependencies are `websockets` and `cryptography`,
+the second imported under `controller/` and `worker/` alone. The `dist` extra brings both
+(`pip install 'ralphd[dist]'`) and the core install carries neither; a controller or worker process that
+cannot import one of them exits 1, naming the missing module and the `dist` extra.
 
 The page is written in the present tense and describes what the code defines. A docs test
 (`tests/component/docs/test_dist_docs.py`) reads the code's registries and fails when a name the code
@@ -105,9 +108,7 @@ After the welcome two things are called a refusal, and only the first ends the l
 ### The transport
 
 The adapter `ralphd.dist.protocol.transport` is the only module that names the `websockets` library for
-the wire; the library comes with the `dist` extra (`pip install 'ralphd[dist]'`), and the core install
-does not carry it. A controller or worker process that cannot import it exits 1, naming the missing module
-and the `dist` extra. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
+the wire. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
 `bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
 never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
 application heartbeat, and a transport that must end is aborted without a close handshake. Environment
@@ -1005,6 +1006,33 @@ another one is refused `identity_mismatch` whatever its attempt, its manifest is
 and the node's live link stays (`impostor_refused`). So a replacement provisioned by `--init` under an
 old name is refused both at `register` (`node_registered`) and at its hello, and takes over none of the
 old installation's assignments, positions, bindings or evidence.
+
+### Node keys
+
+A node's key is an Ed25519 key. **The private key stays on the worker**: in a 0600 file of its state
+directory, `{"private_key": <64 hex>}`, `node_key.json` for the current key and
+`node_key_candidate.json` for a candidate, each replaced whole as every record is
+(`ralphd.dist.worker.keys`). It is never sent, logged or put in an error: a key file that cannot be read
+is reported by its path and a reason code, and nothing from it.
+
+The controller takes and keeps public keys alone (`ralphd.dist.controller.node_keys`): 64 lowercase
+hexadecimal characters that encode a point of the curve (RFC 8032, 5.1.3) which is not of small order,
+since against such a key a signature can be made without a private key. **A key's id is the SHA-256 of
+its public key**, of the 32 bytes, in hexadecimal.
+
+A signature, 128 hexadecimal characters, covers one canonical JSON object
+(`ralphd.dist.protocol.signing`):
+
+| Member | Holds |
+|---|---|
+| `domain` | the label: `ralphd.dist/proof` for `proof`, `ralphd.dist/enrol` for `enrol` |
+| `version` | the protocol version |
+| `catalogue` | the catalogue id the challenge gave |
+| `random` | the challenge's random bytes, as the frame carries them |
+| `stage1_sha256` | the SHA-256 of the exact text of the stage 1 frame, as sent |
+| `public_key` | for `enrol` alone, the public key being enrolled |
+
+So a signature made for one frame, catalogue, challenge or opening verifies for no other.
 
 ### Format marks and the refusal of an undrained a1 directory
 

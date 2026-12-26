@@ -31,7 +31,14 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ralphd.dist.controller import admin_server, audit, links, policy, writes
+from ralphd.dist.controller import (
+    admin_server,
+    audit,
+    links,
+    node_keys,  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
+    policy,
+    writes,
+)
 from ralphd.dist.controller.config import (
     PROXY_KEY,
     BadConfig,
