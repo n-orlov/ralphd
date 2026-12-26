@@ -1050,7 +1050,9 @@ wait's own timer stops at that moment and then sleeps the rest, so the race with
 the wake bell, its bound and its `deferred_wait` record are unchanged. While the
 loop waits for a running condition poll instead, `_poll_deferral_conditions`
 wakes for that moment, and `_poll_one_condition` looks once more before the
-poll's result can release the task. The
+poll's result can release the task. `_say_long_wait` asks the scheduler first
+(`_selectable_before`): a task that another check, its own time or the operator
+has released meanwhile keeps the event silent. The
 start of that idle time is kept in the same key and only an iteration ends it.
 The memory that keeps the first two reasons to once per task and condition is `status.json`'s `operatorNeeded`
 key, a list with an entry for each task and condition, so neither another

@@ -3496,7 +3496,12 @@ after white space, a quote, `=` or one of `;|&(`, and followed by the end, a `/`
 white space, a quote or one of `;|&)`. A relative name, a longer path that ends
 the same way and any other path under `/config` do not count. Nothing is emitted
 while anything is selectable, when a deferral's time has already passed, or for
-another wait.
+another wait. For `long_wait` this is looked at again at the moment it is raised:
+the loop may be waiting for one task's condition check when another task is
+already released, or when another deferral has ended before the 6 hours were over
+(its time passed, the operator undeferred it) and is written down only after that
+check. That task is selectable, so the event is not raised. A task whose own
+check is running still waits, also past its bound, until the check returns.
 
 `long_wait` means idle for 6 hours, not that an operator is needed: nobody
 declared one, and a build that takes so long raises it too. The idle time runs

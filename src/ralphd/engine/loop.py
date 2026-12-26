@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import hashlib
 import itertools
@@ -9793,11 +9794,50 @@ class LoopSupervisor:
             return False
         return True
 
-    def _say_long_wait(self, deferred: list[dict], idle: dict) -> dict:
-        """D.1, row `long_wait`: raise it for the task whose wait ends first.
-        Returns `idle`, naming that task once the event is written."""
+    def _selectable_before(self, tasks_doc: dict, moment: float) -> bool:
+        """D.1: whether the scheduler has a task to hand out once every
+        deferral that ended before `moment` counts as released. The loop
+        writes such a release down only after the condition checks it waits
+        for, so the plan on disk may still show the task as deferred. A task
+        whose own check is running is released by that check's return, never
+        earlier (E.2), so it counts as waiting."""
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in tasks_doc.get("tasks", [])
+                        if isinstance(t, dict)}
+        settled = self._settled_petitioned_ids(tasks_doc)
+        now = self._now_epoch()
+        view = copy.deepcopy(tasks_doc)
+        for task in self._waiting_deferred_tasks(view):
+            tid = str(task.get("id"))
+            if tid in self._poll_futures:
+                continue
+            ended = []
+            if task.get("deferredUntil"):
+                ended.append(self._parse_iso_epoch(task["deferredUntil"]))
+            first = self._first_release_trigger(
+                task, status_by_id=status_by_id, settled=settled, now=now,
+                accepted=self._queued_undefer_epoch(tid))
+            if first is not None:
+                ended.append(first[1])
+            if any(not self._at_or_before(moment, at) for at in ended):
+                self._clear_deferral_record(task, drop_behind_edges=True)
+        return scheduler.select_next_task(
+            self._scheduler_tasks(view), phases=view.get("phases"),
+            settled=settled) is not None
+
+    def _say_long_wait(self, idle: dict) -> dict:
+        """D.1, row `long_wait`: raise it for the task whose wait ends first,
+        unless a deferred task has another reason or a task is selectable.
+        Reads the plan as it is now: a condition check may have released a
+        task since the wait began. Returns `idle`, naming the task once the
+        event is written."""
+        tasks_doc = self.run.read_tasks()
+        deferred = self._waiting_deferred_tasks(tasks_doc)
         timed = [t for t in deferred if t.get("deferredUntil")]
-        if not timed:
+        if (not timed or any(self._operator_wait_reason(t) for t in deferred)
+                or self._selectable_before(
+                    tasks_doc, self._parse_iso_epoch(idle["since"])
+                    + self.LONG_WAIT_S)):
             return idle
         first = min(timed, key=lambda t: self._parse_iso_epoch(
             t["deferredUntil"]))
@@ -9825,10 +9865,7 @@ class LoopSupervisor:
             waits, idle = self._operator_record()
             if idle is None or "taskId" in idle:
                 return
-            deferred = self._waiting_deferred_tasks(self.run.read_tasks())
-            if any(self._operator_wait_reason(t) for t in deferred):
-                return
-            said = self._say_long_wait(deferred, idle)
+            said = self._say_long_wait(idle)
             if said != idle:
                 self._write_operator_record(waits, said)
         except Exception as exc:  # noqa: BLE001 -- the wait goes on
@@ -9878,7 +9915,7 @@ class LoopSupervisor:
             if not needs_operator and "taskId" not in idle:
                 due = self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
                 if self._at_or_before(due, now):
-                    idle = self._say_long_wait(deferred, idle)
+                    idle = self._say_long_wait(idle)
                     due = None
             if waits != before or idle != idle_before:
                 self._write_operator_record(waits, idle)
@@ -14314,13 +14351,7 @@ class LoopSupervisor:
             # every sweep out of selection until the episode ends. The
             # scheduler sees a held task under a status no step selects and
             # no dependency accepts, so the rest of the plan reads as before.
-            gate_held = self._pre_review_gate_held(
-                tasks_before.get("tasks", []))
-            sched_tasks = [
-                ({**t, "status": "held-by-pre-review-gate"}
-                 if isinstance(t, dict) and str(t.get("id")) in gate_held
-                 else t)
-                for t in tasks_before.get("tasks", [])]
+            sched_tasks = self._scheduler_tasks(tasks_before)
             selected = scheduler.select_next_task(
                 sched_tasks,
                 phases=tasks_before.get("phases"),
@@ -24423,6 +24454,16 @@ class LoopSupervisor:
         return pre_review_gate.held_task_ids(
             tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
             approach=self._current_approach())
+
+    def _scheduler_tasks(self, tasks_doc: dict) -> list:
+        """The tasks of `tasks_doc` as the scheduler is given them: one held
+        by an open gate record has a status that no step selects and no
+        dependency accepts."""
+        tasks = tasks_doc.get("tasks", [])
+        held = self._pre_review_gate_held(tasks)
+        return [({**t, "status": "held-by-pre-review-gate"}
+                 if isinstance(t, dict) and str(t.get("id")) in held else t)
+                for t in tasks]
 
     def _set_pre_review_gate(self, pass_id: str, *, drop=(),
                              **fields) -> dict:

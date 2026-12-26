@@ -290,6 +290,103 @@ def test_another_reason_silences_it_during_a_check(tmp_path, run):
     assert {r[:2] for r in _raised(sup)} == {(OTHER, "declared")}
 
 
+# -- D.1: silent while something else is selectable -----------------------------
+
+
+class LastCheck(Checks):
+    """Both tasks are checked at 21,595 s, the 7th time. The check of `M` is
+    over at once (its 8th succeeds); the one of `OTHER` ends at 21,635 s. With
+    `ticking` the loop sees the clock pass the six hours in between, else it
+    does not."""
+
+    def __init__(self, clock, ticking, m_exit, other_starts=lambda: None):
+        super().__init__(clock, (1,))
+        self.ticking, self.m_exit = ticking, m_exit
+        self.other_starts = other_starts
+
+    async def __call__(self, cmd, **kwargs):
+        await super().__call__(cmd, **kwargs)
+        if self.clock.now - NOW < 7 * 3085:
+            return PollResult(1, False, "")
+        if cmd == BUILD:
+            seventh = self.clock.now == NOW + 7 * 3085
+            return PollResult(self.m_exit if seventh else 0, False, "")
+        self.other_starts()
+        for _ in range(200):  # turns of the loop, no time
+            await _real_asyncio_sleep(0)
+            if not self.ticking or self.clock.now >= NOW + 6 * H:
+                break
+        self.clock.now = NOW + 7 * 3085 + 40
+        return PollResult(0, False, "")
+
+
+ELSEWHERE = _check_cmd("3085s", "test -f elsewhere/done.marker")
+TICKING = pytest.mark.parametrize("ticking", [
+    pytest.param(True, id="six-hours-pass-while-it-runs"),
+    pytest.param(False, id="seen-when-it-ends")])
+
+
+@TICKING
+@pytest.mark.parametrize("m_exit, raised", [
+    pytest.param(0, [], id="released"),
+    pytest.param(1, [(M, "long_wait", _at(0))], id="still-waiting"),
+])
+def test_a_task_released_by_its_check_is_selectable(tmp_path, run, ticking,
+                                                    m_exit, raised):
+    """The other task's check is still running when the six hours are over."""
+    sup = _waiting(tmp_path / "run",
+                   [_defer(BEFORE), _defer(ELSEWHERE), _complete, _complete,
+                    _complete], ids=(M, OTHER))
+    sup._poll_runner = LastCheck(sup._clock, ticking, m_exit)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert _raised(sup) == raised
+
+
+@TICKING
+@pytest.mark.parametrize("until, undefer", [
+    pytest.param(_at(7 * 3085 + 3), False, id="its-time-passed"),
+    pytest.param(_at(9 * H), True, id="undeferred"),
+])
+def test_a_deferral_that_ended_during_anothers_check_is_selectable(
+        tmp_path, run, ticking, until, undefer):
+    """Written down only after that check, but over before the six hours."""
+    sup = _waiting(tmp_path / "run",
+                   [_defer(until), _defer(ELSEWHERE), _complete, _complete],
+                   ids=(M, OTHER))
+    sup._poll_runner = LastCheck(
+        sup._clock, ticking, 1,
+        (lambda: sup.request_undefer(M)) if undefer else lambda: None)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert sup._clock.now == NOW + 7 * 3085 + 40
+    assert _raised(sup) == []
+
+
+@TICKING
+def test_a_bound_that_passes_during_the_tasks_own_check(tmp_path, run,
+                                                        ticking):
+    """The check's return releases the task, so nothing is selectable yet."""
+    sup = _waiting(tmp_path / "run",
+                   [_defer({**ELSEWHERE, "max": "21598s"}), _complete])
+    sup._poll_runner = LastCheck(sup._clock, ticking, 1)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_task_that_the_loop_holds_back_is_not_selectable(tmp_path, held):
+    sup = _waiting(tmp_path / "run", [], ids=(M, OTHER))
+    tasks = sup.run.read_tasks()
+    tasks["tasks"][0]["deferredUntil"] = _at(9 * H)
+    sup.run.write_tasks(tasks)
+    sup.run.update_status(operatorNeeded={"waits": [],
+                                          "idle": {"since": _at(0)}})
+    sup._pre_review_gate_held = lambda tasks: frozenset(
+        {OTHER} if held else ())
+    sup._clock.now += 6 * H
+    sup._raise_long_wait()
+    assert _raised(sup) == ([(M, "long_wait", _at(0))] if held else [])
+
+
 @pytest.mark.parametrize("first", [
     pytest.param(_at(9 * H), id="times"),
     pytest.param(_check_cmd("1h"), id="the-other-is-checked-first"),
