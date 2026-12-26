@@ -254,8 +254,9 @@ cost: a filing that was silently dropped, four re-rejections on the ground it
 named, and a 48-hour run that ended `unverified` because the adjudication it
 needed could never arrive. This wave's E.1-E.5 fixed the actual defect (the
 silent drop on the anchor test and on the parser), and having fixed that, this
-second, optional question resolves to leaving `LoopSupervisor._verify_task`
-and `task-verify.md` untouched.
+second, optional question resolves to telling neither
+`LoopSupervisor._verify_task` nor `task-verify.md` anything about an open
+filing.
 
 The reason is that the harm E.7 names is already structurally foreclosed by a
 different, pre-existing seam (v0.24 requirement A.2, #114, before this wave):
@@ -282,16 +283,28 @@ REFUTED with a `substance` remedy already routes the task straight to
 `failed`, bypassing verify entirely, and REFUTED with a `form` remedy (PRD
 v0.43 A.7) already hands the task to exactly one engine-run verify against its
 own `successCriteria`, with the remedy shown as context and not as a criterion
-(see the refuted-petition paragraph above); CONFIRMED already persists the
-obligation as a settled residual that review, not verify, accounts for -- or
-it would let an open, still-
-unsettled filing change verify's OWN judgment of whether the criteria are
+(see the refuted-petition paragraph above); a settled petition reaches the
+verifier's prompt from the run's own record (below) -- or it would let an open,
+still-unsettled filing change verify's OWN judgment of whether the criteria are
 met. The second of those is exactly what `task-verify.md`'s "trusting nothing
 the worker wrote about its own work" doctrine and the PRD's standing
 prohibition against a weakened guard both forbid: an open petition is itself
 a claim the worker made about its own obligation, and softening or holding a
 rejection on the strength of that unsettled claim -- before an adjudicator has
 ever ruled on it -- is the guard-weakening both documents already rule out.
+
+## What the verifier is told of a settled petition
+
+The settled record keeps, beside the obligation, the decision and a REFUTED
+entry's remedy, the task that filed the petition and what the judge wrote on a
+CONFIRMED entry (its `remedy`, else its `reason`), when there is either. The
+engine states the filing task on its own filing, as a `**Filed by task**:`
+line above the fields, so the ruling stays with its task after the criteria
+have changed. The verify prompt of a task lists, under `## Settled for this
+task`, the CONFIRMED and REFUTED petitions that task filed or that open with
+`task <id>:` naming it, and the operator amendments that bind it. A record
+without a filing task belongs to the task its obligation names; one that names
+none is not listed. An open petition is never listed.
 
 ## Where duplicate detection lives, and what pins it
 

@@ -2773,6 +2773,31 @@ CONFIRMED entry with replacement text that is not applied writes
 `another task than the petition's`, or `a petition that names no task and does
 not match`.
 
+**What the verifier receives (PRD v0.45 E.3).** An entry of the settled record
+(`petition-adjudications.json`) holds `obligation`, `adjudication` and, when
+REFUTED, `remedy`. Under the same MAC it may also hold `task`, the task that
+filed the petition (the engine writes it on the filing, in
+`run.petitions_file`, as `**Filed by task**:`, when a worker declares it or a
+task's validation attempts run out), and `judgeText`, what the judge wrote on a
+CONFIRMED entry in `remedy` or else `reason`. A later ruling on the same
+obligation keeps both unless it brings its own. A record without them loads
+unchanged. The task verifier's prompt then carries, under `## Settled for this
+task` (`LoopSupervisor._verify_settled_context`):
+
+- the CONFIRMED and REFUTED entries that belong to the task under test, the
+  ones it filed and the ones whose obligation names it (`task <id>:`), each
+  with its obligation, decision and the judge's text or remedy
+  (`petitions.settled_petitions_for_task`). An entry without `task` belongs to
+  the task its obligation names, and to none when it names none. A tampered
+  record adds nothing;
+- the operator amendments that bind the task, wave-wide ones included, by the
+  one decision the review's rulings section is built from
+  (`LoopSupervisor._sort_operator_amendments`): a superseded ruling, one of an
+  earlier approach and an orphaned one are left out. The verifier's prompt
+  reports no orphan and sends no notification.
+
+With neither, the prompt has no such section.
+
 `COMPLETE` is matched in `engine/runner.py` (`IterationResult.saw_complete`) as
 before, but see the diagnostic-only demotion just above: the retired `VERIFIED`
 sentinel is still matched too (`saw_verified`), for the same "mentioned but
@@ -4037,9 +4062,10 @@ approach/plan-membership scoping to compute. `LoopSupervisor.
 _operator_ruling_review_context` renders all of them as an authoritative
 clause of the contract, and reaches BOTH a subsequently-built `review`
 prompt (via `_review_extra_context`) and a subsequently-built `verify`
-prompt -- verify needs it explicitly, since it reads `tasks.json` and
-honours no amendment today, so a ruling that only reached review would
-come back as a verify failure. No hub-level auth and no new secret: `POST
+prompt -- verify needs it explicitly, since this channel is not the
+amendment channel its settled section is built from, so a ruling that only
+reached review would come back as a verify failure. No hub-level auth and no
+new secret: `POST
 /rule` is a POST, and the control-token gate is method-based middleware
 (§13.4), so it is authenticated the moment it exists, and the hub's proxy
 already forwards `X-Ralphd-Control-Token` for every mutating method.
@@ -11420,7 +11446,9 @@ operator configured this, the run didn't." The job container carries no
 there after the container starts is something every phase (planning, worker,
 review, verify, reflect) can read but provably cannot write. `engine.loop`'s
 `_operator_amendment_review_context()` reads `CONFIG_DIR/amendments/`
-directly at every review-phase prompt build — deliberately never through the
+directly at every review-phase prompt build (and `_verify_settled_context()`
+the same way at every per-task verify, for the rulings that bind that task)
+— deliberately never through the
 writable config overlay (§6.4), which lives inside the container's own
 filesystem and is reachable by the worker's shell with no API needed, which
 would reopen exactly the forgeability this channel exists to close — and

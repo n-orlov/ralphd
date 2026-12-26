@@ -121,6 +121,11 @@ _FIELD_RE = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?\*\*(Obligation|Type|Evidence|Adjudication)\*\*"
     r"[ \t]*:?[ \t]*(.*)$",
     re.IGNORECASE | re.MULTILINE)
+# PRD v0.45 E.3: the task that filed a petition, as the engine's own writer
+# states it. It counts only above the section's first field, where no field's
+# own text stands.
+_FILED_BY_RE = re.compile(r"^\*\*Filed by task\*\*:[ \t]*(\S+)[ \t]*$",
+                          re.MULTILINE)
 
 
 def _sections(text: str) -> list[str]:
@@ -264,6 +269,11 @@ def parse_petitions(text: str, *, run=None, source: str | None = None) -> list[d
             "adjudication": adjudication,
             "remedy": remedy,
         })
+        first_field = _FIELD_RE.search(section)
+        filed_by = _FILED_BY_RE.search(
+            section, 0, first_field.start() if first_field else len(section))
+        if filed_by:
+            petitions[-1]["task"] = filed_by.group(1)
     if not petitions and not type_refused and _looks_like_a_petition(text):
         first_section = _first_unparsed_section_heading(text)
         where = f"{source}" if source else "<text given with no source>"
@@ -769,17 +779,22 @@ def open_petitions_in_workspace(
     return found
 
 
-def format_petition_section(obligation: str, ptype: str, evidence: str) -> str:
+def format_petition_section(obligation: str, ptype: str, evidence: str,
+                            task_id: str | None = None) -> str:
     """Render one petition section in `docs/petition-format.md`'s exact
     field shape -- a heading naming the obligation, then bolded
     `**Obligation**`/`**Type**`/`**Evidence**` fields, one per line, the
     same syntax `_FIELD_RE`/`parse_petitions` above already read back.
     This is the engine's own WRITER for a format this module has, until
     task 004 (requirement A.1, #114), only ever parsed.
+
+    `task_id`, when given, is the task that filed it (PRD v0.45 E.3).
     """
     heading = " ".join(obligation.split()).strip() or "Untitled obligation"
+    filed_by = f"**Filed by task**: {task_id}\n" if task_id else ""
     return (
         f"\n## Petition: {heading}\n\n"
+        f"{filed_by}"
         f"**Obligation**: {obligation.strip()}\n"
         f"**Type**: {ptype.strip()}\n"
         f"**Evidence**: {evidence.strip()}\n"
@@ -836,7 +851,8 @@ def duplicate_petition_error(existing: dict) -> str:
 
 
 def file_worker_petition(workspace: Path, obligation: str, ptype: str,
-                          evidence: str, *, run=None) -> list[str]:
+                          evidence: str, *, run=None,
+                          task_id: str | None = None) -> list[str]:
     """The ENGINE's own write path for a worker's structured impossibility
     declaration (task 004, requirement A.1, #114) -- never the worker
     itself: a worker's final-line payload only ever carries the three
@@ -871,6 +887,8 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     its own run handle (task 065), so this is a no-op for them; it only
     changes the return value for a caller that has none.
 
+    `task_id` is the task that files it, when a task does.
+
     Returns a list of error strings; empty means the petition was written.
     A non-empty return means nothing was written to disk -- the caller (an
     `extra_validate` hook, the same shape every other worker semantic
@@ -898,7 +916,7 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
         existing = write_target.read_text()
     except OSError:
         existing = ""
-    section = format_petition_section(obligation, ptype, evidence)
+    section = format_petition_section(obligation, ptype, evidence, task_id)
     if existing and not existing.endswith("\n"):
         section = "\n" + section
     with write_target.open("a", encoding="utf-8") as f:
@@ -996,7 +1014,7 @@ def file_exhaustion_petition(workspace: Path, task: dict,
         ]
     return file_worker_petition(
         workspace, obligation, PETITION_TYPE_EXHAUSTION_DEFAULT,
-        evidence, run=run)
+        evidence, run=run, task_id=task.get("id"))
 
 
 def _adjudication_line(adjudication: str, remedy: str = "") -> str:
@@ -1928,6 +1946,34 @@ def _flag_tampered(run, reason: str) -> bool:
     return True
 
 
+def _judge_text(item: dict) -> str:
+    """What the judge wrote on a CONFIRMED entry about its ruling, `''` when
+    nothing: the entry's `remedy`, else its `reason`."""
+    for name in ("remedy", "reason"):
+        text = item.get(name)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    return ""
+
+
+def settled_petitions_for_task(run, task_id) -> list[dict]:
+    """PRD v0.45 E.3: the adjudicated entries that belong to the task
+    `task_id`: the ones it filed, and the ones whose obligation names it
+    (`_task_named_by`), which is all a record without a filing task can say.
+    A tampered record has none."""
+    entries, tampered = read_adjudications(run)
+    wanted = str(task_id or "").lower()
+    if tampered or not wanted:
+        return []
+    return [
+        e for e in entries
+        if isinstance(e, dict) and isinstance(e.get("obligation"), str)
+        and e.get("adjudication") in ("CONFIRMED", "REFUTED")
+        and wanted in (
+            str(e.get("task") or "").lower(),
+            _task_named_by(_normalize_obligation(e["obligation"])))]
+
+
 def record_confirmed_adjudications(run, adjudications) -> None:
     """Persist every ADJUDICATED entry in `adjudications` (review's own
     `petition_adjudications` verdict field -- a list of
@@ -1935,7 +1981,10 @@ def record_confirmed_adjudications(run, adjudications) -> None:
     dicts, already schema-checked by `contracts.validate_payload`) into
     `run.petition_adjudications_file` -- CONFIRMED and REFUTED alike, the
     REFUTED ones carrying review's `remedy` text, all under the ONE keyed
-    MAC this module has always written. Anything not shaped like a valid
+    MAC this module has always written. Under the same MAC, an entry says
+    which task filed the petition (`task`) and, when CONFIRMED, what the
+    judge wrote about it (`judgeText`); both are optional (PRD v0.45 E.3).
+    Anything not shaped like a valid
     entry (no `obligation` string, an `adjudication` that is neither
     value) is silently skipped: this function is not a second schema
     validator -- fact 16/#65 -- it is a filter over an already-validated
@@ -2007,6 +2056,9 @@ def record_confirmed_adjudications(run, adjudications) -> None:
         existing = []
     by_key = {_normalize_obligation(e["obligation"]): e for e in existing
               if isinstance(e, dict) and isinstance(e.get("obligation"), str)}
+    filed_by = {_normalize_obligation(p["obligation"]): p["task"]
+                for p in parse_petitions(_read_run_petitions_text(run))
+                if p.get("task")}
     changed = False
     for item in adjudications:
         if not isinstance(item, dict):
@@ -2020,15 +2072,23 @@ def record_confirmed_adjudications(run, adjudications) -> None:
         key = _normalize_obligation(obligation)
         entry = {"obligation": obligation.strip(),
                  "adjudication": adjudication}
+        prior = by_key.get(key) or {}
+        task = filed_by.get(key) or prior.get("task")
+        if task:
+            entry["task"] = task
         if adjudication == "REFUTED":
             remedy = item.get("remedy")
             entry["remedy"] = remedy.strip() if isinstance(remedy, str) else ""
-            prior = by_key.get(key)
-            if isinstance(prior, dict) and \
-                    prior.get("adjudication") == "CONFIRMED":
+            if prior.get("adjudication") == "CONFIRMED":
                 # A CONFIRMED exemption is never downgraded by a later or
                 # duplicate REFUTED entry for the same obligation.
                 continue
+        else:
+            text = _judge_text(item) or (
+                prior.get("judgeText")
+                if prior.get("adjudication") == "CONFIRMED" else None)
+            if text:
+                entry["judgeText"] = text
         if by_key.get(key) != entry:
             by_key[key] = entry
             changed = True

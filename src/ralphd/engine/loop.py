@@ -10176,7 +10176,8 @@ class LoopSupervisor:
                       "(task 022, requirement C.1, #156)"))
         return True
 
-    def _apply_worker_petition_declaration(self, payload: dict) -> list[str]:
+    def _apply_worker_petition_declaration(
+            self, payload: dict, task_id: str | None = None) -> list[str]:
         """Task 005 PART 1 (#114, closes task 004's residual gap -- see
         004's `validationNotes`, operator steer 001): the production write
         path for a worker's OPTIONAL structured impossibility declaration
@@ -10224,7 +10225,7 @@ class LoopSupervisor:
             return []
         return petitions.file_worker_petition(
             self.workspace, petition["obligation"], petition["type"],
-            petition["evidence"], run=self.run)
+            petition["evidence"], run=self.run, task_id=task_id)
 
     def _apply_worker_progress_report(
             self, payload: dict, assigned_task_id: str | None = None,
@@ -15247,7 +15248,8 @@ class LoopSupervisor:
                     "worker", respond,
                     max_retries=self.cfg.contract_retry_max,
                     state=self.run,
-                    extra_validate=lambda p: self._apply_worker_petition_declaration(p),
+                    extra_validate=lambda p: self._apply_worker_petition_declaration(
+                        p, assigned_id),
                 )
                 if petition_enforcement.ok:
                     stagnant = 0
@@ -26058,6 +26060,99 @@ class LoopSupervisor:
             lines.append(f"\n### Ruling {e['seq']} ({scope})\n{e['text']}\n")
         return "".join(lines)
 
+    def _sort_operator_amendments(
+            self) -> "tuple[list[dict], list[dict], list[tuple[dict, str]]]":
+        """The recorded criteria rulings, sorted into `(binding, orphaned,
+        superseded)`, each superseded one with why it is there. The one
+        decision behind the judges' rulings section
+        (`_operator_amendment_review_context`, whose docstring states the
+        rules) and the verifier's (`_verify_settled_context`). It reports
+        nothing."""
+        # Task 005 (requirement E, #99): a `mode: status` ruling is NOT a
+        # criteria ruling and must never be rendered as one -- it carries
+        # the operator's reason for a status move, not replacement criteria
+        # text, and telling review "the text below REPLACES that task's
+        # successCriteria" for it is precisely the "a ruling must not be
+        # able to look like a claim the criteria were met" failure this
+        # requirement forbids. Those entries are applied to tasks.json by
+        # `_apply_operator_status_rulings` and bind review not at all --
+        # which, since GH #209 defect 6, that method does at this very
+        # boundary (a few lines earlier in `_step_review`), so the filter
+        # below costs a live status ruling nothing.
+        entries = [e for e in state.amendment_entries(CONFIG_DIR)
+                   if e.get("mode") != state.AMENDMENT_MODE_STATUS]
+        # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
+        # engine APPLIED it (its text is then the task's criteria of
+        # record). A refused one (the task was not failed/petitioned) changed
+        # nothing, and one not decided yet may still be refused: neither is
+        # rendered, and neither withdraws an earlier ruling on the task.
+        if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
+            applied = state.reopen_applied_files(self.run.root)
+            entries = [e for e in entries
+                       if e.get("mode") != state.AMENDMENT_MODE_REOPEN
+                       or str(e.get("file")) in applied]
+        if not entries:
+            return [], [], []
+        tasks_read = self.run.read_tasks_result()
+        plan_exists = tasks_read.present
+        plan_ids = {str(t.get("id")) for t in tasks_read.tasks}
+        current_approach = self._approach
+        binding: list[dict] = []
+        # `superseded` holds the whole not-binding-here bucket rendered
+        # under today's "Historical rulings" heading; each element pairs
+        # the entry with WHY it is there, because the two reasons get
+        # different per-entry wording (D.9/D.10, see the docstring):
+        # "replaced" -> the operator recorded a later ruling on the same
+        # target (withdrawn by that later ruling, keeps today's "NOT
+        # authoritative" wording); "replanned" -> an approach mismatch
+        # only (D.13's demotion, never called non-authoritative).
+        superseded: list[tuple[dict, str]] = []
+        orphaned: list[dict] = []
+        # Task 019 (D.9, #196): the LAST entry recorded against a target is
+        # the operator's current word on it; every earlier entry on that
+        # same target was superseded by it. `amendment_entries` returns
+        # oldest first (its own contract), so the last index wins.
+        def target_key(e: dict) -> tuple[str, str]:
+            if e.get("scope") == "wave":
+                return ("wave", "")
+            return ("task", str(e.get("taskId")))
+
+        latest_on_target: dict[tuple[str, str], int] = {}
+        for i, e in enumerate(entries):
+            latest_on_target[target_key(e)] = i
+        for i, e in enumerate(entries):
+            if latest_on_target[target_key(e)] != i:
+                superseded.append((e, "replaced"))
+                continue
+            # Task 018 (D.8, #196): a wave-scoped entry has no task id a
+            # replan could orphan and no approach it was ever pinned to --
+            # it binds whatever the approach and plan say, skipping the
+            # plan-membership and approach checks below entirely (only the
+            # supersession check above, an operator's own later wave-scoped
+            # ruling, can move one out of the binding block -- D.9).
+            if e.get("scope") == "wave":
+                binding.append(e)
+                continue
+            task_id = str(e.get("taskId"))
+            in_plan = (not plan_exists) or (task_id in plan_ids)
+            if not in_plan:
+                # Task 019 (D.9/D.10, #196): the target vanished under a
+                # replan -- the operator withdrew nothing, so this stays
+                # binding on its own terms, in its own bucket, never the
+                # "not authoritative" historical one.
+                orphaned.append(e)
+                continue
+            approach = e.get("approach")
+            if approach is None:
+                is_binding = True
+            else:
+                is_binding = approach == current_approach
+            if is_binding:
+                binding.append(e)
+            else:
+                superseded.append((e, "replanned"))
+        return binding, orphaned, superseded
+
     def _operator_amendment_review_context(self, audience: str = "review") -> str:
         """Task 028 (#26): render every operator ruling recorded under
         `CONFIG_DIR/amendments/` (written HOST-SIDE by `ralphctl amend`,
@@ -26165,91 +26260,11 @@ class LoopSupervisor:
         """
         decision = ("review" if audience == "review"
                     else "verdict-gate decision")
-        # Task 005 (requirement E, #99): a `mode: status` ruling is NOT a
-        # criteria ruling and must never be rendered as one -- it carries
-        # the operator's reason for a status move, not replacement criteria
-        # text, and telling review "the text below REPLACES that task's
-        # successCriteria" for it is precisely the "a ruling must not be
-        # able to look like a claim the criteria were met" failure this
-        # requirement forbids. Those entries are applied to tasks.json by
-        # `_apply_operator_status_rulings` and bind review not at all --
-        # which, since GH #209 defect 6, that method does at this very
-        # boundary (a few lines earlier in `_step_review`), so the filter
-        # below costs a live status ruling nothing.
-        entries = [e for e in state.amendment_entries(CONFIG_DIR)
-                   if e.get("mode") != state.AMENDMENT_MODE_STATUS]
-        # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
-        # engine APPLIED it (its text is then the task's criteria of
-        # record). A refused one (the task was not failed/petitioned) changed
-        # nothing, and one not decided yet may still be refused: neither is
-        # rendered, and neither withdraws an earlier ruling on the task.
-        if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
-            applied = state.reopen_applied_files(self.run.root)
-            entries = [e for e in entries
-                       if e.get("mode") != state.AMENDMENT_MODE_REOPEN
-                       or str(e.get("file")) in applied]
-        if not entries:
+        binding, orphaned, superseded = self._sort_operator_amendments()
+        if not (binding or orphaned or superseded):
             return ""
-        tasks_read = self.run.read_tasks_result()
-        plan_exists = tasks_read.present
-        plan_ids = {str(t.get("id")) for t in tasks_read.tasks}
         current_approach = self._approach
-        orphan_ids: list[str] = []
-        binding: list[dict] = []
-        # `superseded` holds the whole not-binding-here bucket rendered
-        # under today's "Historical rulings" heading; each element pairs
-        # the entry with WHY it is there, because the two reasons get
-        # different per-entry wording (D.9/D.10, see the docstring):
-        # "replaced" -> the operator recorded a later ruling on the same
-        # target (withdrawn by that later ruling, keeps today's "NOT
-        # authoritative" wording); "replanned" -> an approach mismatch
-        # only (D.13's demotion, never called non-authoritative).
-        superseded: list[tuple[dict, str]] = []
-        orphaned: list[dict] = []
-        # Task 019 (D.9, #196): the LAST entry recorded against a target is
-        # the operator's current word on it; every earlier entry on that
-        # same target was superseded by it. `amendment_entries` returns
-        # oldest first (its own contract), so the last index wins.
-        def target_key(e: dict) -> tuple[str, str]:
-            if e.get("scope") == "wave":
-                return ("wave", "")
-            return ("task", str(e.get("taskId")))
-
-        latest_on_target: dict[tuple[str, str], int] = {}
-        for i, e in enumerate(entries):
-            latest_on_target[target_key(e)] = i
-        for i, e in enumerate(entries):
-            if latest_on_target[target_key(e)] != i:
-                superseded.append((e, "replaced"))
-                continue
-            # Task 018 (D.8, #196): a wave-scoped entry has no task id a
-            # replan could orphan and no approach it was ever pinned to --
-            # it binds whatever the approach and plan say, skipping the
-            # plan-membership and approach checks below entirely (only the
-            # supersession check above, an operator's own later wave-scoped
-            # ruling, can move one out of the binding block -- D.9).
-            if e.get("scope") == "wave":
-                binding.append(e)
-                continue
-            task_id = str(e.get("taskId"))
-            in_plan = (not plan_exists) or (task_id in plan_ids)
-            if not in_plan:
-                # Task 019 (D.9/D.10, #196): the target vanished under a
-                # replan -- the operator withdrew nothing, so this stays
-                # binding on its own terms, in its own bucket, never the
-                # "not authoritative" historical one.
-                orphan_ids.append(task_id)
-                orphaned.append(e)
-                continue
-            approach = e.get("approach")
-            if approach is None:
-                is_binding = True
-            else:
-                is_binding = approach == current_approach
-            if is_binding:
-                binding.append(e)
-            else:
-                superseded.append((e, "replanned"))
+        orphan_ids = [str(e.get("taskId")) for e in orphaned]
         if orphan_ids:
             self.run.emit("amendment_target_not_in_plan", taskIds=orphan_ids)
             # Task 020 (D.11, #196): escalate to the operator through the
@@ -27534,6 +27549,42 @@ class LoopSupervisor:
         self._emit_task_changes()
         return False
 
+    def _verify_settled_context(self, tid: str) -> str:
+        """PRD v0.45 E.3: what is already settled about the task under test
+        -- the rulings on its petitions
+        (`petitions.settled_petitions_for_task`) and the operator amendments
+        that bind it, wave-wide ones included. `''` when there is neither."""
+        rulings = petitions.settled_petitions_for_task(self.run, tid)
+        binding, _orphaned, _superseded = self._sort_operator_amendments()
+        amendments = [e for e in binding
+                      if e.get("scope") == "wave" or str(e.get("taskId")) == tid]
+        if not (rulings or amendments):
+            return ""
+        text = "\n## Settled for this task\n"
+        if rulings:
+            text += ("\n### Settled petitions\n\nThe judge's rulings on the "
+                     "impossibility petitions of this task.\n")
+        for entry in rulings:
+            confirmed = entry["adjudication"] == "CONFIRMED"
+            text += (f"\n- **obligation**: {entry['obligation']}\n"
+                     f"  - **decision**: {entry['adjudication']}\n")
+            said = entry.get("judgeText" if confirmed else "remedy")
+            if said:
+                label = "judge's text" if confirmed else "remedy"
+                text += f"  - **{label}**: {said}\n"
+        if amendments:
+            text += ("\n### Operator amendments\n\nWritten by the operator "
+                     "on the host, where nothing this run executes can write. "
+                     "Each one binds this task: `WAIVE` waives what it names, "
+                     "`REPLACE` replaces the criteria with its text.\n")
+        for e in amendments:
+            kind = "WAIVE" if e.get("waive") else "REPLACE"
+            subject = ("wave-wide" if e.get("scope") == "wave"
+                       else f"task {e.get('taskId')}")
+            text += (f"\n- **{subject}** ({kind}, recorded {e.get('ts')}): "
+                     f"{e.get('text')}\n")
+        return text
+
     def _verify_task_extra(self, task: dict,
                            form_remedy: dict | None = None) -> str:
         """Build the `extra` text `_verify_task` folds into the per-task
@@ -27567,6 +27618,7 @@ class LoopSupervisor:
             f"- **successCriteria**: {criteria}\n"
             f"- **validationAttempts**: {attempts} of {VALIDATION_ATTEMPT_LIMIT}\n"
         ))
+        extra += self._verify_settled_context(str(tid))
         # PRD v0.42 A.4: what the worker said last, carried as text only.
         extra += self._worker_final_message_context(tid)
         # PRD v0.43 A.7: the one form re-verification of a REFUTED petition.
@@ -27700,7 +27752,7 @@ class LoopSupervisor:
         `_apply_reported_task_status` already uses for review/reflect.
 
         Task 014 (requirement E.7, #212): this method deliberately carries
-        no petition awareness of its own -- a decision, not an omission; the
+        no awareness of an open petition -- a decision, not an omission; the
         reasoning and citations live in `docs/petition-format.md`'s "Verify's
         own awareness of an open filing" section. In short: this method's
         sole call site (the `pending_verify` loop in `_step_worker`) never
@@ -27716,8 +27768,9 @@ class LoopSupervisor:
         seam would either duplicate what it already decides (REFUTED with a
         `substance` remedy -> `failed`, bypassing verify; REFUTED with a
         `form` remedy -> one engine-run call here with `form_remedy=`, PRD
-        v0.43 A.7; CONFIRMED -> a residual review, not
-        verify, accounts for) or let an unsettled worker claim soften
+        v0.43 A.7; a settled ruling reaches the prompt from the run's own
+        record, `_verify_settled_context`) or let an unsettled worker claim
+        soften
         verify's own judgment -- exactly what this method's "trusting
         nothing the worker wrote about its own work" doctrine forbids.
 

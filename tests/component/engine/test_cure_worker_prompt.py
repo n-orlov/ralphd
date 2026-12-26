@@ -445,12 +445,20 @@ def test_prompts_for_a_waived_root_cure_present_the_original_and_no_rule(
     name = _ruling(config_dir, "not an obligation after all", waive=True)
     sup = _cure_run(tmp_path)
 
-    for prompt in _built(sup, _root(sup)):
+    worker, verify = _built(sup, _root(sup))
+    for prompt in (worker, verify):
         assert HISTORICAL in prompt and name in prompt
         assert ROOT_CURED_WHEN in prompt
         rule = prompt.index("the rule now")
         assert "none -- the operator waived" in prompt[rule:rule + 120]
-        assert "not an obligation after all" not in prompt
+    assert "not an obligation after all" not in worker
+    # The verifier gets the amendment itself in its settled section
+    # (PRD v0.45 E.3), and nowhere else: not as the rule of the cure.
+    before, settled = verify.split("\n## Settled for this task\n")
+    settled, after = settled.split("\n## ", 1)
+    assert "(WAIVE, recorded " in settled
+    assert "not an obligation after all" in settled
+    assert "not an obligation after all" not in before + after
 
 
 def test_prompts_for_a_replacement_of_an_amended_cure_present_the_ruling_as_the_rule(
