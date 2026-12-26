@@ -308,10 +308,13 @@ def test_a_token_file_that_holds_none_sends_nothing(sent, short, capsys, content
 
 
 def test_an_environment_value_that_is_no_token_is_not_repeated(sent, monkeypatch, capsys) -> None:
-    monkeypatch.setenv(admin.TOKEN_ENV, "two words")
-    assert admin.main(["sock", "runs"]) == admin.EXIT_NO_ANSWER
-    out, err = capsys.readouterr()
-    assert (sent, out) == ([], "") and "two words" not in err
+    # blank and empty ones too: a variable that is set is a credential, and never the lack of one
+    for value in ("two words", "", " ", " \t\n", "x" * 5000, "t\u00f6ken"):
+        monkeypatch.setenv(admin.TOKEN_ENV, value)
+        for verb in ("runs", "register"):
+            assert admin.main(["sock", verb]) == admin.EXIT_NO_ANSWER, (value, verb)
+            out, err = capsys.readouterr()
+            assert (sent, out, err) == ([], "", f"admin: no token: {admin.TOKEN_ENV} holds no token\n"), value
 
 
 # -- (2) two principals over a real controller's socket -----------------------------------------------------

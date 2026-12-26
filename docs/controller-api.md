@@ -181,4 +181,5 @@ Nothing is streamed.
 ## The command line
 
 There is no client of the API. `python -m ralphd.dist.admin` speaks to the admin socket. It takes the
-token from the file of `--token-file`, else from `RALPHD_TOKEN`, and has no argument for the token itself.
+token from the file of `--token-file`, else from `RALPHD_TOKEN`, and has no argument for the token itself. A
+file or a set variable that holds no token, a blank one too, is exit 2 with nothing sent.

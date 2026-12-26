@@ -7,10 +7,11 @@ answer, or ``{"ok": false, "status": <code>, "reason": "<word>"}``.
 
 ``python -m ralphd.dist.admin [--token-file <file>] <socket> <verb> [json]`` sends one request, `json`
 being the object of the verb's arguments, and prints the reply line. The line's ``token`` is what the
-file of ``--token-file`` holds, else ``RALPHD_TOKEN``, else there is none; no argument takes a token
-itself. A member ``id`` of `json` is the request id; a write
-without one is given a new id, which is printed to stderr so that it can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it
-could not ask (usage, or no reply).
+file of ``--token-file`` holds, else ``RALPHD_TOKEN`` if it is set, else there is none; no argument takes
+a token itself, and a file or a set variable that holds none, a blank one too, is exit 2 with nothing
+sent. A member ``id`` of `json` is the request id; a write without one is given a new id, which is printed
+to stderr so that it can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it could not
+ask (usage, no token where one is given, or no reply).
 """
 
 from __future__ import annotations
@@ -108,12 +109,14 @@ def _ask(path: str, line: bytes) -> bytes:
 
 
 def _token(token_file: str | None) -> str | None:
-    """The token the line carries: the file's, else the environment's, else none. What is no token is
-    a `ValueError`, which says where it was found and nothing of what was there."""
+    """The token the line carries: the file's, else the environment's, else none. Only a variable that
+    is not set is no credential: one that is set, blank included, holds a token or is refused as a file
+    is. What is no token is a `ValueError`, which says where it was found and nothing of what was there."""
     if token_file is None:
-        source, text = TOKEN_ENV, os.environ.get(TOKEN_ENV, "").strip()
-        if not text:
+        value = os.environ.get(TOKEN_ENV)
+        if value is None:
             return None
+        source, text = TOKEN_ENV, value.strip()
     else:
         source = token_file
         with open(token_file, "rb") as found:

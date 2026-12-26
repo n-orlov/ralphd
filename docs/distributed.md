@@ -329,10 +329,11 @@ them. A line with no end is no request. A line longer than SQLite can store in o
 
 `python -m ralphd.dist.admin [--token-file <file>] <socket> <verb> [json]` sends one request, `json`
 being the object of the verb's arguments, and prints the reply line. The line's `token` is what the file of
-`--token-file` holds, else what `RALPHD_TOKEN` holds, else none; no argument takes the token itself, and a
-file or a value that holds no token is exit 2 with nothing sent. a member `id` of it is the request id, and a write without
-one is given a new id, printed to stderr so that the request can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it could
-not ask (bad usage, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
+`--token-file` holds, else what `RALPHD_TOKEN` holds if it is set, else none; no argument takes the token
+itself, and a file or a set variable that holds no token, a blank or empty one too, is exit 2 with nothing
+sent. A member `id` of `json` is the request id, and a write without one is given a new id, printed to
+stderr so that the request can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it could
+not ask (bad usage, no token where one is given, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
 longer request is written to the socket.
 
 An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
