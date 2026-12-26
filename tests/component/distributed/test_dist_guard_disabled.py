@@ -187,6 +187,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "audit: a write whose audit row could not be written took effect",
     ("request_bound_once", "another_run"):
         "refusal: a bound id used for another request was not refused command_id_reused",
+    ("retry_same_principal", "another_principal"):
+        "refusal: another principal's reuse of a bound id was not refused command_id_reused",
     ("upgrade_needs_drain", "queued_run"):
         "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain",
     ("authorized_is_performed", "a_verb_of_another_action"):

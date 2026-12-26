@@ -681,7 +681,7 @@ CALLS: dict[str, str] = {
     "controller.writes.commit": "&commit.decide commit.decide"
     " controller.ledger.Ledger.transition*3 !judged_in_one_step",
     "controller.writes.commit.decide": ".judge controller.audit.refusal_rows",
-    "controller.writes.earlier": "!request_bound_once",
+    "controller.writes.earlier": "!request_bound_once !retry_same_principal",
     "controller.audit.acceptance_rows": "_row",
     "controller.audit.replay_rows": "_row",
     "controller.audit.refusal_rows": "_row",
@@ -840,7 +840,7 @@ ENTRIES: dict[str, str] = {
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
-        "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict send_revalidates "
+        "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
         "withdraw_on_failed_scan",
@@ -863,7 +863,7 @@ ENTRIES: dict[str, str] = {
         "command_state_at_send judged_in_one_step "
         "end_link_on_dead_frame "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
-        "request_bound_once resend_only_if_assignable "
+        "request_bound_once resend_only_if_assignable retry_same_principal "
         "resume_needs_verdict send_revalidates stop_admission",
     # an operator's line that is refused before it is a request; `handle` declares what a request comes to
     "controller.admin_server.Admin._read":

@@ -153,8 +153,12 @@ The writes are `register`, `submit`, `resume`, `command`, `abort` and `backup`. 
 id to the principal, the action, the target and the digest of its canonical arguments. A retry with the
 same id and content answers the recorded outcome, has no effect but an audit row marked `replayed`, and is
 answered so under the stop too. An id used for any other request is refused `command_id_reused`
-(`request_bound_once`), as is every id of a command bound before the upgrade. Between two requests of a
-`command` or an `abort` the command's binding alone decides ("Commands" below). A refused write binds
+(`request_bound_once`), as is every id of a command bound before the upgrade. A retry by another principal
+is such a reuse, whatever that principal may do itself: it is refused before the request's other fields are
+compared, and the refusal says nothing about the original (`retry_same_principal`). Between two requests of
+a `command` or an `abort` by one principal the command's binding alone decides ("Commands" below). A retry
+is judged in the order of any other request, so a principal that has lost the right to the action gets that
+refusal and not the outcome, and what it had bound is still delivered. A refused write binds
 nothing and commits one audit row, one whose line is refused `bad_request` as a whole too: its row holds
 the action, the target and the id as far as the line gives each once and readably, and a command's
 argument digest as far as it gives the arguments once. A refused line that
@@ -1923,6 +1927,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`node_names_are_bounded`] | `bad_request` |
 | [`refused_dials_are_bounded`] | `node_unknown` |
 | [`request_bound_once`] | `command_id_reused` |
+| [`retry_same_principal`] | `command_id_reused` |
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
 | [`unlisted_route_refused`] | `unlisted_route` |
 

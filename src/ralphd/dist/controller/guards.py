@@ -241,6 +241,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "request_bound_once": (
         _row("writes", "request_bound_once", "another_run", REFUSAL)._replace(codes=("command_id_reused",)),
     ),
+    "retry_same_principal": (
+        _row("writes", "retry_same_principal", "another_principal", REFUSAL)._replace(codes=("command_id_reused",)),
+    ),
     "upgrade_needs_drain": (
         _row("writes", "upgrade_needs_drain", "queued_run", REFUSAL)._replace(codes=("upgrade_needs_drain",)),
     ),

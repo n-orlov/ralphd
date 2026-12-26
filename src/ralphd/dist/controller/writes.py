@@ -9,8 +9,9 @@ its transition, for its shape, has its row from `refused`.
 
 `earlier` judges the request id (B.2 step 5): new, or bound, and then the request is a retry that
 collects the recorded outcome or a reuse, refused ``command_id_reused`` [``request_bound_once``]. A
-retry between two requests of the command family is compared by the command's binding alone
-(``ralphd.dist.controller.commands``).
+request by another principal than the binding's is such a reuse, whatever else it holds, and no other
+field of it is compared first [``retry_same_principal``]. A retry between two requests of the command
+family is compared by the command's binding alone (``ralphd.dist.controller.commands``).
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ def earlier(view: View, request: audit.Request) -> Earlier | None:
         return None
     principal, action, target, digest, state, outcome = row
     assert request.principal is not None
-    if principal != request.principal.id:
+    if principal != request.principal.id and seam.enabled("retry_same_principal"):
         raise admin.Refused(REUSED, "the id is another principal's")
     family = action in schema2.COMMAND_ACTIONS and request.action in schema2.COMMAND_ACTIONS
     if not family and (action, target, digest) != (request.action, request.target, audit.digest(request.arguments)):

@@ -58,6 +58,10 @@ request binding and the audit row are one ledger transition, a replay included.
 | 7 | the stop, then the run's hold | `503` `stopped`, `409` `held` |
 | 8 | the verb's own rules | [the admin interface](distributed.md#the-admin-interface) |
 
+A retry of a write, under its own request id, is judged in this order too: a principal that has lost the
+right to the action is refused at step 2 and not told the outcome, and what it had bound is still carried
+out. At step 5 a bound id of another principal is refused before anything else of the request is compared.
+
 A run exists if a job or a run row of the catalogue names it. A listing filtered by a run that does not
 exist is an empty page, and reads answer under the stop and a hold. `backup` commits under the stop.
 

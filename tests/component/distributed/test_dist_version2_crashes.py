@@ -84,6 +84,10 @@ def _rows(one: Loopback, sql: str) -> list[tuple]:
         return conn.execute(sql).fetchall()
 
 
+def _replays(sent: int, barrier: str) -> int:
+    return sent if barrier == AFTER_COMMIT else sent - 1
+
+
 def _bound_as(one: Loopback, ident: str) -> list[tuple]:
     return _rows(one, f"SELECT principal, action, state FROM request_bindings WHERE request_id = '{ident}'")
 
@@ -122,26 +126,33 @@ async def _recover(one: Loopback) -> None:
         await one.linked()
 
 
-async def _retried(one: Loopback, ident: str, line: dict[str, Any]) -> dict:
-    """The reply to the same line sent again, once it has its outcome, which a second retry repeats."""
+async def _retried(one: Loopback, ident: str, line: dict[str, Any]) -> tuple[dict, int]:
+    """The reply to the same line sent again, once it has its outcome, which a second retry repeats,
+    and how often it was sent."""
     arguments = {name: value for name, value in line.items() if name != "verb"}
+    sent = 0
+
+    async def ask() -> dict:
+        nonlocal sent
+        sent += 1
+        return await one.ask(line["verb"], id=ident, **arguments)
 
     async def settled() -> dict:
         while True:
-            reply = await one.ask(line["verb"], id=ident, **arguments)
+            reply = await ask()
             if (reply["ok"], reply.get("state")) != (True, "pending"):
                 return reply
 
     first = await asyncio.wait_for(settled(), wait_bound())
-    assert await one.ask(line["verb"], id=ident, **arguments) == first
-    return first
+    assert await ask() == first
+    return first, sent
 
 
-async def _the_one_binding(one: Loopback, ident: str, action: str, *, accepted: str = "accepted") -> None:
-    """One binding and one acceptance row, whatever was retried, in a catalogue a start accepts."""
+async def _the_one_binding(one: Loopback, ident: str, action: str, *, replays: int) -> None:
+    """One binding, one acceptance row and a row for each of the `replays` retries that found it, in a
+    catalogue a start accepts. The attempt that was killed has a row only if its commit was made."""
     assert _bound_as(one, ident) == [("local", action, "final")]
-    found = _outcomes(one, ident)
-    assert found.count(accepted) == 1 and found.count("replayed") >= 1, found
+    assert _outcomes(one, ident) == ["accepted", *["replayed"] * replays]
     one.kill("controller")
     await one.start_controller()
 
@@ -175,9 +186,10 @@ async def test_a_register_across_a_controller_kill_registers_once(barrier: str) 
         assert len(_rows(one, "SELECT name FROM nodes")) == (barrier == AFTER_COMMIT)
         await _recover(one)
 
-        assert await _retried(one, "r-1", line) == {"ok": True, "node": NODE}
+        reply, sent = await _retried(one, "r-1", line)
+        assert reply == {"ok": True, "node": NODE}
         assert _rows(one, "SELECT name, installation FROM nodes") == [(NODE, identity.strip())]
-        await _the_one_binding(one, "r-1", "register")
+        await _the_one_binding(one, "r-1", "register", replays=_replays(sent, barrier))
 
 
 @pytest.mark.parametrize("barrier", BARRIERS)
@@ -193,13 +205,13 @@ async def test_a_submit_across_a_controller_kill_makes_one_job_that_runs_once(ba
         assert _rows(one, "SELECT assignment_id FROM assignments") == []  # dispatch is after the commit
         await _recover(one)
 
-        reply = await _retried(one, "s-1", line)
+        reply, sent = await _retried(one, "s-1", line)
         [(job,)] = _rows(one, "SELECT job_id FROM jobs")
         assert reply == {"ok": True, "job": job, "run": RUN}
         assert kept in ([], [(job,)])
         await one.completed(final=EVENTS)
         assert one.starts() == [("start", 1), ("lock", 1)]
-        await _the_one_binding(one, "s-1", "submit")
+        await _the_one_binding(one, "s-1", "submit", replays=_replays(sent, barrier))
 
 
 @pytest.mark.parametrize("barrier", BARRIERS)
@@ -212,14 +224,13 @@ async def test_a_command_across_a_controller_kill_is_applied_once(barrier: str) 
         assert read_counter(one.run_dir) == 0  # the frame goes out after the commit
         await _recover(one)
 
-        assert await _retried(one, "c-1", line) == {
-            "ok": True, "id": "c-1", "state": "answered", "answer": "ok", "result": 1
-        }
+        reply, sent = await _retried(one, "c-1", line)
+        assert reply == {"ok": True, "id": "c-1", "state": "answered", "answer": "ok", "result": 1}
         assert read_counter(one.run_dir) == 1
         await one.command("release", "release")
         await one.completed(final=EVENTS)
         assert read_counter(one.run_dir) == 1
-        await _the_one_binding(one, "c-1", "note")
+        await _the_one_binding(one, "c-1", "note", replays=_replays(sent, barrier))
 
 
 @pytest.mark.parametrize("barrier", BARRIERS)
@@ -232,12 +243,12 @@ async def test_an_abort_across_a_controller_kill_stops_the_run_once(barrier: str
         assert one.identity()["exit"] is None
         await _recover(one)
 
-        reply = await _retried(one, "a-1", line)
+        reply, sent = await _retried(one, "a-1", line)
         assert (reply["ok"], reply["state"], reply["answer"]) == (True, "answered", "stopped")
         await _verdicts(one, 1)
         assert _rows(one, "SELECT epoch, outcome FROM verdicts") == [(1, "aborted")]
         assert _rows(one, "SELECT command_id FROM command_bindings") == [("a-1",)]
-        await _the_one_binding(one, "a-1", "abort")
+        await _the_one_binding(one, "a-1", "abort", replays=_replays(sent, barrier))
 
 
 @pytest.mark.parametrize("barrier", BARRIERS)
@@ -254,7 +265,7 @@ async def test_a_resume_across_a_controller_kill_issues_one_epoch(barrier: str) 
         assert len(kept) == (barrier == AFTER_COMMIT) and bool(_bound_as(one, "m-1")) is bool(kept)
         await _recover(one)
 
-        reply = await _retried(one, "m-1", line)
+        reply, sent = await _retried(one, "m-1", line)
         [assignment] = _rows(one, issued)[1:]
         assert reply == {"ok": True, "run": RUN, "assignment": assignment[0], "epoch": 2}
         assert _rows(one, issued) == [*first, assignment] and kept in ([], [assignment])
@@ -268,7 +279,7 @@ async def test_a_resume_across_a_controller_kill_issues_one_epoch(barrier: str) 
         await _verdicts(one, 2)
         assert _rows(one, "SELECT epoch, outcome FROM verdicts ORDER BY epoch") == [(1, "aborted"), (2, "succeeded")]
         assert one.starts() == [("start", 1), ("lock", 1), ("start", 2), ("lock", 2)]
-        await _the_one_binding(one, "m-1", "resume")
+        await _the_one_binding(one, "m-1", "resume", replays=_replays(sent, barrier))
 
 
 def _made(path: Path) -> dict:
@@ -307,10 +318,15 @@ async def test_a_backup_across_a_controller_kill_has_one_outcome(
         await _recover(one)
 
         expected = _made(target) if outcome == "succeeded" else INDETERMINATE
-        assert await _retried(one, "b-1", line) == expected
+        reply, sent = await _retried(one, "b-1", line)
+        assert reply == expected
         assert target.exists() is file
-        assert [found for found in _outcomes(one, "b-1") if found != "replayed"] == ["started", outcome]
-        await _the_one_binding(one, "b-1", "backup", accepted="started")
+        # before anything was bound, the first retry is the backup itself and has its two rows
+        replays = sent - 1 if (point, barrier) == (BOUND, BEFORE_COMMIT) else sent
+        assert _bound_as(one, "b-1") == [("local", "backup", "final")]
+        assert _outcomes(one, "b-1") == ["started", outcome, *["replayed"] * replays]
+        one.kill("controller")
+        await one.start_controller()
 
 
 if __name__ == "__main__":

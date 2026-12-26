@@ -3,6 +3,7 @@ real start, with only its serving replaced."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sqlite3
 from contextlib import closing
@@ -13,7 +14,8 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import admin_server, delivery, links, policy, start
+from ralphd.dist import admin
+from ralphd.dist.controller import admin_server, audit, delivery, links, policy, start
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
@@ -47,6 +49,26 @@ def test_guard_request_bound_once(reuse, served):
         reply = served.ask("submit", id="r-1", run="run-2", payload={})
     assert reply == refused("command_id_reused", 409), (
         "refusal: a bound id used for another request was not refused command_id_reused"
+    )
+
+
+@pytest.mark.parametrize("reuse", ["another_principal"])
+def test_guard_retry_same_principal(reuse, served):
+    assert served.ask("submit", id="r-1", run="run-1", payload={})["ok"]
+    given = {"node": None, "payload": {}}
+    # the same request, by another principal than the one that made it: the socket knows `local` alone
+    request = audit.Request(
+        audit.Principal("bootstrap", "bootstrap", "admin"), "socket", "submit", "run-1",
+        codec.canonical_dumps(given), "r-1", given=given,
+    )
+    reason = None
+    with nominated.transition():
+        try:
+            asyncio.run(served.admin._effects["submit"](request))
+        except admin.Refused as refusal:
+            reason = refusal.reason
+    assert reason == "command_id_reused", (
+        "refusal: another principal's reuse of a bound id was not refused command_id_reused"
     )
 
 
