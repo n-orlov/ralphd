@@ -2779,7 +2779,10 @@ REFUTED, `remedy`. Under the same MAC it may also hold `task`, the task that
 filed the petition (the engine writes it on the filing, in
 `run.petitions_file`, as `**Filed by task**:`, when a worker declares it or a
 task's validation attempts run out), and `judgeText`, what the judge wrote on a
-CONFIRMED entry in `remedy` or else `reason`. A later ruling on the same
+CONFIRMED entry in `reason`, or else in `remedy`. Every prompt that asks for a
+ruling asks for that `reason` (`petitions.CONFIRMED_REASON_RULE`,
+`prompts/review.md`); an entry without it settles all the same, with no re-ask.
+A later ruling on the same
 obligation keeps both unless it brings its own. A record without them loads
 unchanged. The task verifier's prompt then carries, under `## Settled for this
 task` (`LoopSupervisor._verify_settled_context`):

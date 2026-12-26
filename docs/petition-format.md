@@ -297,7 +297,10 @@ ever ruled on it -- is the guard-weakening both documents already rule out.
 
 The settled record keeps, beside the obligation, the decision and a REFUTED
 entry's remedy, the task that filed the petition and what the judge wrote on a
-CONFIRMED entry (its `remedy`, else its `reason`), when there is either. The
+CONFIRMED entry (its `reason`, else its `remedy`), when there is either. The
+judge is asked for that `reason` on every CONFIRMED entry: one or two sentences
+that say why the obligation cannot be met as written and what the ruling
+settles. An entry without one settles all the same. The
 engine states the filing task on its own filing, as a `**Filed by task**:`
 line above the fields, so the ruling stays with its task after the criteria
 have changed. The verify prompt of a task lists, under `## Settled for this

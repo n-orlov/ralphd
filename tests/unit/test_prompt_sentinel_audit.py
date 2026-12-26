@@ -464,7 +464,7 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "B.4: loop.py:5052)", ALL),
     AbsenceAssertion(
         "test_verify_settled_petitions.py",
-        (223, 249, 250, 265, 266, 295, 307, 308, 324),
+        (286, 312, 313, 328, 329, 358, 370, 371, 387),
         ("## Settled for this task",
          "the report cannot be rendered without a display", "anything goes",
          "part 9 is waived"),

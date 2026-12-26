@@ -229,7 +229,10 @@ either `CONFIRMED` (the obligation genuinely cannot be satisfied as written;
 it becomes a disclosed residual for the rest of the run, and every later
 approach inherits your adjudication rather than re-litigating it) or
 `REFUTED` (state CONCRETELY what would satisfy the obligation -- a vague or
-missing remedy is not a valid REFUTED adjudication). On a REFUTED entry,
+missing remedy is not a valid REFUTED adjudication). On every `CONFIRMED`
+entry, write `reason`: one or two sentences that say why the obligation cannot
+be met as written and exactly what your ruling settles. The verifier of the
+petition's task is shown that text. On a REFUTED entry,
 also classify the remedy: `remedy_type: "form"` when it changes NO
 deliverable, only how one is produced (rerun a command differently, adjust
 a process, restate something already true), or `remedy_type: "substance"`
@@ -271,7 +274,8 @@ task's dependents waiting on the last. A marked line with no text is refused.
 Carry your
 adjudications in your verdict payload's `petition_adjudications` field (see
 Verdict below), one entry per petition, naming the obligation and your
-CONFIRMED/REFUTED call (and, for REFUTED, the remedy and its `remedy_type`).
+CONFIRMED/REFUTED call (and, for CONFIRMED, the `reason`; for REFUTED, the
+remedy and its `remedy_type`).
 A duplicate filing
 against an obligation that already has one, or a petition re-filed after an
 earlier REFUTED against the same obligation, is itself a BLOCKING finding,
@@ -568,7 +572,9 @@ exactly one JSON object:
   anything yourself; your value is independence.
 - If this prompt includes an "Open impossibility petitions" section, add
   `"petition_adjudications": [{"obligation": "<as named there>", "adjudication":
-  "CONFIRMED"|"REFUTED", "remedy": "<required when REFUTED, otherwise omit>",
+  "CONFIRMED"|"REFUTED", "reason": "<CONFIRMED only: one or two sentences, why
+  the obligation cannot be met as written and what your ruling settles>",
+  "remedy": "<required when REFUTED, otherwise omit>",
   "remedy_type": "form"|"substance" (<REFUTED only, default substance>),
   "task_id": "<CONFIRMED petition about a task's own criteria, see below>",
   "replacement_criteria": "<alongside task_id above>",

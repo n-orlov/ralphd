@@ -24218,7 +24218,8 @@ class LoopSupervisor:
              "ruling yet. Rule on EACH one in "
              "your verdict's `petition_adjudications` field -- one entry per "
              "task naming its obligation exactly as written here, with "
-             "`CONFIRMED` or `REFUTED`. " + petitions.REMEDY_SHAPE_RULE
+             "`CONFIRMED` or `REFUTED`. " + petitions.CONFIRMED_REASON_RULE
+             + " " + petitions.REMEDY_SHAPE_RULE
              + " A `verified` verdict that leaves any of them without a "
              "CONFIRMED or REFUTED entry is refused and you are asked "
              "again -- and so is a `rejected` one whose findings hold "
@@ -26552,7 +26553,8 @@ class LoopSupervisor:
             "petition, in your verdict payload's `petition_adjudications` "
             "field: `CONFIRMED` (the obligation genuinely cannot be "
             "satisfied as written) or `REFUTED` (state CONCRETELY, in "
-            "that entry's `remedy`, what would satisfy the obligation).\n"
+            "that entry's `remedy`, what would satisfy the obligation). "
+            + petitions.CONFIRMED_REASON_RULE + "\n"
             "\nTask 008 (requirement A.4, #155): on a `REFUTED` entry, "
             "also add `\"remedy_type\": \"form\"` or `\"substance\"` -- "
             "`form` when the remedy changes NO deliverable, only how it "

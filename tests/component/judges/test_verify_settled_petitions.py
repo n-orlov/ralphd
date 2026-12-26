@@ -154,6 +154,69 @@ def test_a_workers_petition_keeps_its_filing_task_from_filing_to_the_verifier(
     assert f"**{label}**: {said}\n" in section
 
 
+class _AskedJudge:
+    """A judge that says why it confirms only when its prompt asks it to."""
+
+    def __init__(self):
+        self.prompt = ""
+
+    def interrupt(self) -> bool:
+        return False
+
+    async def run(self, prompt, transcript, **kw) -> IterationResult:
+        self.prompt = " ".join(prompt.split())
+        entry = {"obligation": CONFIRMED, "adjudication": "CONFIRMED"}
+        if petitions.CONFIRMED_REASON_RULE in self.prompt:
+            entry["reason"] = SAID
+        return _ok(json.dumps({"verdict": "rejected", "reason": "not met",
+                               "petition_adjudications": [entry]}))
+
+
+@pytest.mark.parametrize("step", [
+    "_step_review", "_maybe_run_midrun_adjudication_episode"])
+def test_the_judge_is_asked_for_the_text_the_verifier_is_shown(
+        tmp_path, config, step):
+    sup = _sup(tmp_path, config)
+    judge = sup.runner = _AskedJudge()  # type: ignore[assignment]
+    _file(sup, CONFIRMED, "1")
+
+    async def _bounded():
+        await asyncio.wait_for(getattr(sup, step)(), scaled(10.0))
+
+    asyncio.run(_bounded())
+
+    # The template's own section, its description of the entry, and what the
+    # engine adds to the prompt all ask for it.
+    template, added = judge.prompt.split("## Structured findings", 1)
+    assert petitions.CONFIRMED_REASON_RULE in template
+    assert '"reason": "<CONFIRMED only: ' in added
+    assert petitions.CONFIRMED_REASON_RULE in added
+    assert f"**judge's text**: {SAID}\n" in _section(sup)
+
+
+def test_the_judge_is_asked_the_same_about_a_petitioned_task(tmp_path, config):
+    sup = _sup(tmp_path, config)
+    doc = sup.run.read_tasks()
+    doc["tasks"][0]["status"] = "petitioned"
+    doc["tasks"][1]["status"] = "validated"
+    state.atomic_write_json(sup.run.tasks_file, doc)
+
+    asked = sup._leftover_petitions_review_context()
+
+    assert petitions.CONFIRMED_REASON_RULE in asked
+
+
+def test_a_ruling_without_a_text_is_listed_all_the_same(tmp_path, config):
+    sup = _sup(tmp_path, config)
+    _file(sup, CONFIRMED, "1")
+    _rule(sup, CONFIRMED, "CONFIRMED", reason="  ")
+
+    section = _section(sup)
+
+    assert f"**obligation**: {CONFIRMED}\n  - **decision**: CONFIRMED\n" in section
+    assert "judge's text" not in section
+
+
 def test_both_kinds_of_ruling_of_the_task_are_listed(tmp_path, config):
     sup = _sup(tmp_path, config)
     _file(sup, CONFIRMED, "1")

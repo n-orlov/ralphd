@@ -1449,6 +1449,14 @@ REMEDY_SHAPE_RULE = (
     "starts after the one before, and hands the failed task's dependents "
     "to the last of them. A marker with nothing after it is refused.")
 
+# PRD v0.45 E.3: what a judge is asked to say on a CONFIRMED entry, in the
+# words of `prompts/review.md`; every prompt built for a petition adjudication
+# states it. It is advice: an entry without the text settles all the same.
+CONFIRMED_REASON_RULE = (
+    "On every `CONFIRMED` entry, write `reason`: one or two sentences that "
+    "say why the obligation cannot be met as written and exactly what your "
+    "ruling settles. The verifier of the petition's task is shown that text.")
+
 # The delimiters of a shipped template's adjudication-only block. Text
 # between them reaches a rendered prompt only when that prompt is built for
 # a petition adjudication (its extra block carries `REMEDY_SHAPE_RULE`);
@@ -1524,11 +1532,13 @@ def petitions_review_context(workspace: Path, run=None, *,
          "for the rest of the run, and every later approach inherits the "
          "adjudication) or `REFUTED` (state CONCRETELY what would satisfy "
          "the obligation -- a vague or missing remedy is not a valid "
-         "REFUTED adjudication). " + REMEDY_SHAPE_RULE + " Carry "
+         "REFUTED adjudication). " + CONFIRMED_REASON_RULE + " "
+         + REMEDY_SHAPE_RULE + " Carry "
          "your adjudications in your verdict "
          "payload's `petition_adjudications` field, one entry per "
          "petition, each naming the obligation and your CONFIRMED/REFUTED "
-         "call (and, for REFUTED, the remedy). A duplicate filing against "
+         "call (and, for CONFIRMED, the reason; for REFUTED, the remedy). "
+         "A duplicate filing against "
          "an obligation that already has one, or a re-filed petition whose "
          "earlier filing was REFUTED, is itself a BLOCKING finding, not a "
          "second hearing.\n"),
@@ -1948,8 +1958,9 @@ def _flag_tampered(run, reason: str) -> bool:
 
 def _judge_text(item: dict) -> str:
     """What the judge wrote on a CONFIRMED entry about its ruling, `''` when
-    nothing: the entry's `remedy`, else its `reason`."""
-    for name in ("remedy", "reason"):
+    nothing: the entry's `reason` (`CONFIRMED_REASON_RULE`), else its
+    `remedy`."""
+    for name in ("reason", "remedy"):
         text = item.get(name)
         if isinstance(text, str) and text.strip():
             return text.strip()
