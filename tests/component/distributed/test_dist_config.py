@@ -47,7 +47,7 @@ WRONG: dict[str, list[Any]] = {
     "api_tls_key_file": [{}, "relative.key"],
     "plaintext_behind_tls_proxy": ["yes", 1],
     "api_plaintext_behind_tls_proxy": ["true", 0],
-    "auth": ["key", "Token", True, None],
+    "auth": ["key", "Token", True, None, [1.5], {"mode": -1}, "\ud800"],
     "node_auth": ["token", "", 0],
     "first_admin_file": [1, "relative", None],
     "call_limit": ["10", 0],

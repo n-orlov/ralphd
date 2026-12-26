@@ -112,17 +112,20 @@ def is_loopback(literal: str) -> bool:
     return address in _LOOPBACK_V4 if address.version == 4 else address == _LOOPBACK_V6
 
 
-def _key_of_a_bad_number(data: bytes) -> str:
-    """The key whose number the codec refuses (a float, a negative, one too large), else ``""``.
+def _key_of_a_refused_value(data: bytes) -> str:
+    """``"<key>: "`` of the first member whose value the codec refuses at any depth, else ``""``.
 
-    The codec refuses those while it reads, before there is a key to name.
+    The codec refuses such a value (a float, a negative number, a lone surrogate) while it reads, before
+    there is a key to name.
     """
     try:
         document = json.loads(data)
     except (ValueError, RecursionError):
         return ""
     for name, value in document.items() if isinstance(document, dict) else ():
-        if isinstance(value, float) or (type(value) is int and not 0 <= value < codec.INT_LIMIT):
+        try:
+            codec.decode(json.dumps({name: value}))
+        except (codec.CodecError, RecursionError):
             return f"{name}: "
     return ""
 
@@ -156,7 +159,7 @@ def load_config(path: str) -> dict[str, Any]:
     except OSError as exc:
         raise BadConfig(str(exc)) from None
     except codec.CodecError as exc:
-        raise BadConfig(f"{_key_of_a_bad_number(data)}{exc}") from None
+        raise BadConfig(f"{_key_of_a_refused_value(data)}{exc}") from None
     if not isinstance(document, dict):
         raise BadConfig("the configuration is one JSON object")
     config = _typed(document)
