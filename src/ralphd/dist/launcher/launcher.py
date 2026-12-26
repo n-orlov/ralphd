@@ -381,7 +381,7 @@ class Launcher:
                 record = self._observe(record)
             if verb == "start" and record is None:
                 about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
-                record = self._start(about, request["payload"])
+                record = self._start(about, request["payload"], history=request.get("history", False))
             elif ends:
                 about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
                 record, effect, acting = self._end(about, record, request["command"])
@@ -867,7 +867,7 @@ class Launcher:
             raise LauncherRefused("marker_missing", path)
         return marker["identity"]
 
-    def _start(self, about: dict[str, Any], payload: str) -> dict[str, Any]:
+    def _start(self, about: dict[str, Any], payload: str, *, history: bool) -> dict[str, Any]:
         marker = self._marker()
         run_dir = self._run_dir(about["run"])
         lock = self.fs.lock(run_dir)
@@ -880,6 +880,7 @@ class Launcher:
                 epoch=about["epoch"],
                 marker=marker,
                 payload=payload,
+                history=history,
             )
             if not _is_payload(payload) or len(argument.encode("utf-8")) >= MAX_ARGUMENT_BYTES:
                 return self._decide_never_started(lock, about, "refused", "invalid_payload")

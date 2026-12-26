@@ -35,7 +35,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import commands as controller_commands
+from ralphd.dist.controller import audit, commands as controller_commands
 from ralphd.dist.launcher.launcher import RECORD_FIELDS, effect_path, state_path
 from ralphd.dist.protocol import codec, engine_records, frames
 from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord, read_record, write_record
@@ -251,7 +251,7 @@ class Launching(Journaled):
     async def abort(self, command: str) -> None:
         """The client's abort of run-1, bound and delivered to the worker."""
         controller_commands.request(
-            self.controller, self.ledger, command, "run-1", controller_commands.ABORT, "{}"
+            self.controller, self.ledger, command, "run-1", controller_commands.ABORT, "{}", principal=audit.LOCAL
         )
         await self.pump()
         await turns()
@@ -926,6 +926,9 @@ runpy.run_module("ralphd.dist.controller", run_name="__main__", alter_sys=True)
 def test_an_inconsistent_catalogue_is_refused_before_any_socket_is_opened(tmp_path, broken: bool) -> None:
     relation, _, relaxed, statements = next(one for one in related.FIXTURES if one[0] == "event_cursors")
     path = related._catalogue(tmp_path, relaxed=relaxed)
+    # of this build's version: a1's, with its stop and holds, would be refused for not being drained
+    with contextlib.closing(store.open_connection(path)) as conn:
+        store.migrate(conn)
     if broken:
         with contextlib.ExitStack() as opened:
             related._break(path, statements, opened, keep_wal=False)

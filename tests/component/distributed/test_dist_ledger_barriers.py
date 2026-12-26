@@ -40,6 +40,7 @@ from typing import Any
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -215,7 +216,7 @@ class Node(Cluster):
         """Send one admin request; the reply is for the caller to read, if one comes."""
         reader, writer = await asyncio.open_unix_connection(str(self.directory / "admin.sock"))
         self.writers.append(writer)
-        writer.write(codec.canonical_dumps({"verb": verb, **arguments}) + b"\n")
+        writer.write(socket_line.line({"verb": verb, **arguments}) + b"\n")
         await writer.drain()
         return reader
 

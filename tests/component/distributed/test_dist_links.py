@@ -16,11 +16,12 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import commands, delivery, links
+from ralphd.dist.controller import audit, commands, delivery, links
 from ralphd.dist.protocol import codec, engine_records, frames, seam
 from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.protocol.manifest import ACK_REFUSAL_KIND, HISTORY_KIND
@@ -469,9 +470,8 @@ def settle(wire: Wire) -> None:
 def abort_bound(wire: Wire) -> None:
     """An abort bound to run-1's assignment, after which its launch authority is never sent again."""
     [assignment] = wire.rows("SELECT assignment_id FROM assignments")[0]
-    wire.controlling.write(
-        "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', 9, NULL)", (assignment,)
-    )
+    for statement in manifests.bound("c-1", run="run-1", assignment=assignment, generation=9, kind="abort"):
+        wire.controlling.write(*statement)
 
 
 DEATHS = {
@@ -528,7 +528,7 @@ class Answering(Wire):
 
     def bind_command(self, command: str, run: str = "run-1") -> None:
         """The client's command, bound and queued for the worker."""
-        commands.request(self.controller, self.ledger, command, run, "note", "{}")
+        commands.request(self.controller, self.ledger, command, run, "note", "{}", principal=audit.LOCAL)
 
     async def told(self, *bindings: tuple[str, str]) -> list[str]:
         """The runs of `bindings` assigned and accepted, and each (id, run) bound: the command frames,

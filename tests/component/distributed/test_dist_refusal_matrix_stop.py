@@ -403,7 +403,8 @@ async def working(wire: Wire) -> None:
 
 async def stands(wire: Answering, other: Wire, cause: str, backup: Path) -> None:
     """Both nodes' hellos refused, every mutating verb refused and every reading one answered, with
-    nothing of the catalogue changed."""
+    nothing of the catalogue changed but the audit log, the request binding of the backup the stop lets
+    through and the generation."""
 
     def everything() -> tuple:
         return wire.ledger.read(lambda view: view.generation), catalogue(wire), wire.rows("SELECT * FROM queue")
@@ -425,7 +426,11 @@ async def stands(wire: Answering, other: Wire, cause: str, backup: Path) -> None
         assert reply["ok"], (request["verb"], reply)
         if request["verb"] == "catalogue":
             assert reply["stop"]["causes"] == [cause]
-    assert everything() == before and backup.exists()
+    # a row and a generation for each refused write, and two for the backup
+    generation, tables, queue = before
+    assert everything() == (generation + len(MUTATING) + 2, tables, queue) and backup.exists()
+    written = wire.rows("SELECT outcome, reason FROM audit_log ORDER BY number")[-len(MUTATING) - 2 :]
+    assert written == [("refused", "stopped")] * len(MUTATING) + [("started", None), ("succeeded", None)]
 
 
 def test_every_stop_cause_and_admin_verb_is_covered() -> None:

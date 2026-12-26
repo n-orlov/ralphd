@@ -652,7 +652,9 @@ def _refused_registration(tmp_path, capsys, reason: str, node_name: str, same_id
         before = (served.generation(), served.rows("SELECT * FROM nodes"))
         identity = identities[0 if same_identity else 1]
         assert served.ask("register", node=node_name, identity=identity) == admin_cases.refused(reason, 409)
-        assert (served.generation(), served.rows("SELECT * FROM nodes")) == before
+        # the refusal's own audit row is all it commits
+        assert (served.generation(), served.rows("SELECT * FROM nodes")) == (before[0] + 1, before[1])
+        assert served.audited()[1:] == [("register", "refused", reason)]
     finally:
         served.conn.close()
 

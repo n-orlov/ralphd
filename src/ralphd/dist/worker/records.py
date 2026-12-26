@@ -34,7 +34,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ralphd.dist.protocol import codec, equality, frames, manifest, seam, upgrade
+from ralphd.dist.protocol import codec, command_records, equality, frames, manifest, seam, upgrade
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -73,6 +73,12 @@ BINDING_FIELDS: dict[str, codec.Field] = {
     "generation": codec.nullable(codec.UINT),
 }
 ATTEMPT_FIELDS: dict[str, codec.Field] = {"attempt": codec.POS}
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_allowed_value", type(value).__name__)
+    return value
+
+
 # what a record takes from its `assignment` frame, and never changes
 ASSIGNED_FIELDS: dict[str, codec.Field] = {
     "run": codec.STR,
@@ -91,28 +97,19 @@ ASSIGNMENT_FIELDS: dict[str, codec.Field] = {
     "state": one_of(manifest.RECORD_STATES),
     "completion": codec.nullable(object_of(frames.TUPLE_FIELDS)),
     "reason": codec.nullable(codec.STR),  # of `never_started`: why the launcher never started it
+    # whether its engine records history (PRD C.8). A record without the member is a1's
+    "history": codec.Field("bool", _bool),
 }
-BOUND_FIELDS: dict[str, codec.Field] = {
-    "run": codec.STR,
-    "epoch": codec.POS,
-    "assignment": codec.STR,
-    "kind": codec.STR,
-    "arguments": frames.ARGUMENTS,
-}
+BOUND_FIELDS: dict[str, codec.Field] = command_records.BINDING_FIELDS
 REPLY_FIELDS: dict[str, codec.Field] = {"answer": codec.STR, "result": codec.STR, "source": codec.STR}
 KEY_FIELDS: dict[str, codec.Field] = {"command": codec.STR, "run": codec.STR, "assignment": codec.STR}
 COMMAND_FIELDS: dict[str, codec.Field] = {
     "command": codec.STR,
     "state": one_of(("begin", "done", "unfinished")),
-    "binding": object_of(BOUND_FIELDS),
+    # a log written by a1 has no principal, and reads as legacy
+    "binding": codec.Field("binding", command_records.read_binding),
     "reply": codec.nullable(object_of(REPLY_FIELDS)),  # its `result` is canonical JSON text
 }
-
-
-def _bool(value: Any) -> bool:
-    if not isinstance(value, bool):
-        raise codec.CodecError("not_allowed_value", type(value).__name__)
-    return value
 
 
 EVIDENCE_FIELDS: dict[str, codec.Field] = {
@@ -379,9 +376,13 @@ class WorkerRecords:
         return self._assignment_at(self._assignment_path(assignment))
 
     def _assignment_at(self, path: str) -> dict[str, Any] | None:
-        record = read_record(path, ASSIGNMENT_FIELDS, self.fs)
+        record = read_record(path, None, self.fs)
         if record is None:
             return None
+        try:
+            record = codec.decode_object({"history": False, **record}, ASSIGNMENT_FIELDS)
+        except codec.CodecError as exc:
+            raise UnreadableRecord(path, exc.reason, exc.detail) from None
         if path != self._assignment_path(record["assignment"]):
             raise UnreadableRecord(path, "misnamed")
         if (record["completion"] is not None) != (record["state"] in manifest.COMPLETE_STATES):
@@ -405,7 +406,7 @@ class WorkerRecords:
         path = self._assignment_path(assigned["assignment"])
         held = self._assignment_at(path)
         if held is None:
-            held = {**assigned, "state": "pending", "completion": None, "reason": None}
+            held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
             self._replace(path, held)
             return held
         if not equality.same_assignment(_compared(held), _compared(assigned)):
@@ -693,6 +694,11 @@ class WorkerRecords:
                     body = codec.decode_canonical(record["body"].encode("utf-8"))
                 except codec.CodecError as exc:
                     raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
+                if record["kind"] == manifest.BINDING_REFUSAL_KIND:  # a1's names no principal
+                    try:
+                        body = command_records.read_refusal(body)
+                    except codec.CodecError as exc:
+                        raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
                 found.append({"id": identity, "kind": record["kind"], "body": body})
         return found
 

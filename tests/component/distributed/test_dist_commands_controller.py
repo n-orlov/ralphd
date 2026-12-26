@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -120,7 +121,7 @@ class Commanding:
         })
 
     async def _asked(self, request: dict):
-        task = asyncio.create_task(self.admin.handle(codec.canonical_dumps(request)))
+        task = asyncio.create_task(self.admin.handle(socket_line.line(request)))
         await asyncio.sleep(0)
         return task
 
@@ -137,6 +138,10 @@ class Commanding:
 
     def rows(self, sql: str = BINDINGS) -> list:
         return self.ledger.read(lambda view: view.rows(sql))
+
+    def audited(self) -> list[tuple]:
+        """The action, outcome and reason of every audit row, in their order."""
+        return self.ledger.read(lambda view: view.rows("SELECT action, outcome, reason FROM audit_log ORDER BY number"))
 
     def generation(self) -> int:
         return self.ledger.read(lambda view: view.generation)
@@ -222,7 +227,9 @@ async def test_a_retry_of_an_answered_id_gets_the_answer_and_nothing_is_sent(com
 
     assert await commanding.ask() == answer(answered="engine_gone", result=None)
 
-    assert (commanding.generation(), commanding.sent()) == (before, [])
+    # the replay's audit row is all it commits
+    assert (commanding.generation(), commanding.sent()) == (before + 1, [])
+    assert commanding.audited()[-1] == ("note", "replayed", None)
 
 
 async def test_a_retry_of_an_unanswered_id_waits_the_request_timeout_then_is_pending(commanding) -> None:
@@ -276,7 +283,8 @@ async def test_a_bound_id_is_refused_for_anything_else_and_no_worker_hears_of_it
     reply = await commanding.ask(**{"arguments": {"n": 1}, **other})
 
     assert reply == refused("command_id_reused", 409)
-    assert (commanding.rows(), commanding.generation()) == (bound, before)
+    assert (commanding.rows(), commanding.generation()) == (bound, before + 1)
+    assert commanding.audited()[-1][1:] == ("refused", "command_id_reused")
     assert commanding.sent() == [] and commanding.sent("node-b") == []
     assert seam.hits()["id_bound_once"] > 0
 
@@ -313,7 +321,8 @@ async def test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding(c
 
     assert await commanding.ask() == refused("node_unreachable", 503)
 
-    assert (commanding.rows(), commanding.generation()) == ([], before)
+    assert (commanding.rows(), commanding.generation()) == ([], before + 1)
+    assert commanding.audited() == [("note", "refused", "node_unreachable")]
     assert seam.hits()["command_refused_offline"] > 0
     assert await commanding.connect() == []  # nothing was kept to deliver
 
@@ -341,7 +350,8 @@ async def test_what_is_refused_binds_and_sends_nothing(commanding, set_up, reque
 
     assert await commanding.ask(**request_) == reply
 
-    assert (commanding.rows(), commanding.generation(), commanding.sent()) == ([], before, [])
+    assert (commanding.rows(), commanding.generation(), commanding.sent()) == ([], before + 1, [])
+    assert [row[1:] for row in commanding.audited()] == [("refused", reply["reason"])]
 
 
 # ---- what is sent ---------------------------------------------------------------------------------

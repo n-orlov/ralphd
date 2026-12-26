@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.controller import compat, completion
+from ralphd.dist.controller import audit, compat, completion
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
@@ -379,12 +379,7 @@ class _Entries:
                 continue
             row = self.view.one("SELECT run_id FROM command_bindings WHERE command_id = ?", (command["command"],))
             if row is not None and row[0] == known.run:
-                self.applied.append(
-                    Write(
-                        "UPDATE command_bindings SET answer = ? WHERE command_id = ? AND answer IS NULL",
-                        (equality.answer_record(command["reply"]), command["command"]),
-                    )
-                )
+                self.applied += audit.answer_writes(command["command"], equality.answer_record(command["reply"]))
 
 
 def judge_entries(view: View, manifest: Mapping[str, Any], conflicts: list[HoldCause]) -> list[Write]:

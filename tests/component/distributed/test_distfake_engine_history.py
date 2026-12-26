@@ -112,7 +112,7 @@ def _applied(run_dir):
 @pytest.mark.parametrize("kind", command_records.FURTHER_KINDS)
 def test_a_further_kind_is_applied_once_with_its_id_arguments_and_author(tmp_path, kind):
     _send(tmp_path, "c-1", kind)
-    engine = _engine(tmp_path, principals=True)
+    engine = _engine(tmp_path)
     assert engine.start()
     assert engine.step()
     assert _reply(tmp_path, "c-1") == ("ok", "null")
@@ -129,7 +129,7 @@ def test_a_further_kind_is_applied_once_with_its_id_arguments_and_author(tmp_pat
 
 def test_the_effect_is_recorded_before_the_reply(tmp_path, monkeypatch):
     _send(tmp_path, "c-1", "steer")
-    engine = _engine(tmp_path, principals=True)
+    engine = _engine(tmp_path)
     assert engine.start()
     seen = []
     monkeypatch.setattr(engine, "_reply", lambda *args: seen.append([r["command"] for r in _applied(tmp_path)]))
@@ -141,7 +141,7 @@ def test_the_effect_is_recorded_before_the_reply(tmp_path, monkeypatch):
 @pytest.mark.parametrize("kind", command_records.FURTHER_KINDS)
 def test_an_a1_entry_of_a_further_kind_stays_unknown(tmp_path, kind):
     engine_records.send_command(tmp_path, inbox=1, command="c-1", assignment="a-1", epoch=1, kind=kind)
-    engine = _engine(tmp_path, principals=True)
+    engine = _engine(tmp_path)
     assert engine.start()
     assert engine.step()
     assert _reply(tmp_path, "c-1") == ("refused", '"unknown_kind"')
@@ -162,28 +162,24 @@ def _run_in_process(run_dir):
 
 
 @pytest.mark.parametrize("run", [_run_child, _run_in_process], ids=["as-launched", "in-process"])
-def test_an_engine_not_told_to_take_version_2s_form_ignores_every_such_entry(tmp_path, run):
-    for kind in command_records.COMMAND_KINDS:
-        _send(tmp_path, f"c-{kind}", kind)
+def test_an_engine_takes_version_2s_form_beside_a1s_and_writes_no_history_unasked(tmp_path, run):
+    _send(tmp_path, "c-steer", "steer")
     engine_records.send_command(tmp_path, inbox=1, command="c-a1", assignment="a-1", epoch=1, kind="note")
     run(tmp_path)
-    assert [(r["command"], r["count"]) for r in _applied(tmp_path)] == [("c-a1", 1)]
-    replies = os.listdir(engine_records.replies_dir(tmp_path, 1))
-    assert replies == [engine_records.command_name("c-a1")]
+    assert sorted((r["command"], r["kind"]) for r in _applied(tmp_path)) == [("c-a1", "note"), ("c-steer", "steer")]
     assert not [name for name in os.listdir(tmp_path) if name in _HISTORY]
 
 
 def test_a_note_in_version_2s_form_counts_and_names_its_author(tmp_path):
     _send(tmp_path, "c-1", "note", arguments="{}", principal=None)
-    _run(_engine(tmp_path, principals=True))
+    _run(_engine(tmp_path))
     assert _reply(tmp_path, "c-1") == ("ok", "1")
     assert [(r["count"], r["arguments"], r["principal"]) for r in _applied(tmp_path)] == [(1, "{}", None)]
 
 
-@pytest.mark.parametrize("principals", [False, True])
-def test_an_a1_note_records_what_it_did_in_a1(tmp_path, principals):
+def test_an_a1_note_records_what_it_did_in_a1(tmp_path):
     engine_records.send_command(tmp_path, inbox=1, command="c-1", assignment="a-1", epoch=1, kind="note")
-    _run(_engine(tmp_path, principals=principals))
+    _run(_engine(tmp_path))
     assert [set(r) for r in _applied(tmp_path)] == [{"record", "assignment", "epoch", "at", "command", "kind", "count"}]
 
 

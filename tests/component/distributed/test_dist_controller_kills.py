@@ -24,6 +24,7 @@ import sys
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -96,7 +97,7 @@ def test_a_submission_commit_survives_a_controller_kill(barrier, short, children
 
         def submit(_: Child) -> None:
             client.connect(str(short / "admin.sock"))
-            client.sendall(b'{"verb":"submit","run":"run-1","node":"node-a","payload":{}}\n')
+            client.sendall(socket_line.line({"verb": "submit", "run": "run-1", "node": "node-a", "payload": {}}) + b"\n")
 
         killed_at(barrier, "submit", short, children, submit)
         assert client.recv(1) == b""  # no reply: the operator cannot know what became of it

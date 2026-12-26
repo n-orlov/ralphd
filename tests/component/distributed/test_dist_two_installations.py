@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -383,7 +384,7 @@ class Cluster:
     async def admin(self, verb: str, **arguments: Any) -> None:
         reader, writer = await asyncio.open_unix_connection(str(self.directory / "admin.sock"))
         try:
-            writer.write(codec.canonical_dumps({"verb": verb, **arguments}) + b"\n")
+            writer.write(socket_line.line({"verb": verb, **arguments}) + b"\n")
             reply = codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))
             assert reply["ok"], reply
         finally:

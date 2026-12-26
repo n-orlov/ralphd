@@ -1,8 +1,8 @@
 """Command records that carry the principal of their binding (PRD D.6), and the readers of a1's.
 
 A command is recorded in the catalogue's binding, in the `command` and `lookup` frames, in the worker's
-log, in a manifest's command entry, in refusal evidence and in the engine's inbox. Here each of these
-holds ``principal``: ``{"id", "name"}`` of who bound the command, taken from the binding and never from
+log, in a manifest's command entry, in refusal evidence and in the engine's inbox. Each of these holds
+``principal``: ``{"id", "name"}`` of who bound the command, taken from the binding and never from
 a caller's body, or ``null`` for a binding made before the upgrade, whose author is not known.
 
 The encoders and the ``decode_*`` functions are strict: the member is there. The ``read_*`` functions
@@ -30,8 +30,8 @@ A1_KINDS: tuple[str, ...] = ("note", "release")
 FURTHER_KINDS: tuple[str, ...] = ("steer", "budget", "answer", "rule", "amend")
 COMMAND_KINDS: tuple[str, ...] = (*A1_KINDS, *FURTHER_KINDS)
 
-PRINCIPAL_FIELDS: dict[str, codec.Field] = {"id": codec.STR, "name": codec.STR}
-PRINCIPAL = codec.nullable(frames.object_of(PRINCIPAL_FIELDS))
+PRINCIPAL_FIELDS = frames.PRINCIPAL_FIELDS
+PRINCIPAL = frames.PRINCIPAL
 
 BINDING_FIELDS: dict[str, codec.Field] = {
     "run": codec.STR,
@@ -40,13 +40,6 @@ BINDING_FIELDS: dict[str, codec.Field] = {
     "kind": codec.STR,
     "arguments": frames.ARGUMENTS,
     "principal": PRINCIPAL,
-}
-# what a `command` and a `lookup` frame carry beside their envelope
-FRAME_FIELDS: dict[str, codec.Field] = {"command": codec.STR, **BINDING_FIELDS, "generation": codec.POS}
-FRAME_TYPES: tuple[str, ...] = ("command", "lookup")
-_FRAME_SCHEMA: dict[str, codec.Field] = {
-    "type": frames.one_of(FRAME_TYPES), "link": codec.POS, "attempt": codec.POS, "number": codec.POS,
-    **FRAME_FIELDS,
 }
 # the body of the evidence of a `command` frame refused for its logged binding
 REFUSAL_FIELDS: dict[str, codec.Field] = {
@@ -77,20 +70,6 @@ def read_binding(value: Any) -> dict[str, Any]:
 def encode_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
     """The binding as it is written into a log or an entry: typed, with its principal."""
     return decode_binding(dict(binding))
-
-
-def encode_frame(frame_type: str, *, link: int, attempt: int, number: int, **fields: Any) -> bytes:
-    """The canonical bytes of a `command` or `lookup` frame, its `FRAME_FIELDS` given by name."""
-    data = codec.canonical_dumps(
-        {"type": frame_type, "link": link, "attempt": attempt, "number": number, **fields}
-    )
-    decode_frame(data)
-    return data
-
-
-def decode_frame(data: bytes | str) -> dict[str, Any]:
-    """The fields of a `command` or `lookup` frame, its envelope's among them."""
-    return codec.decode_object(data, _FRAME_SCHEMA)
 
 
 def decode_refusal(body: Any) -> dict[str, Any]:

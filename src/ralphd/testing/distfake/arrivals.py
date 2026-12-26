@@ -55,7 +55,11 @@ def identity(fields: dict[str, Any]) -> tuple:
     if fields.get("type") == "hello":
         return hello_id(fields.get("name"), fields.get("attempt"))
     if "verb" in fields:
-        return (fields["verb"], fields.get("id", fields.get("run")))
+        # a command and an abort are named by their id, every other request by its run
+        verb, args = fields["verb"], fields.get("args", fields)
+        if verb in ("command", "abort"):
+            return (verb, fields.get("id", args.get("run")))
+        return (verb, args.get("run"))
     return (fields.get("type"), fields.get("link"), fields.get("attempt"))
 
 

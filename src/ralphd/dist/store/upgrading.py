@@ -1,4 +1,4 @@
-"""Whether a version 1 catalogue may be migrated (PRD C.8, C.2): no start asks yet.
+"""Whether a version 1 catalogue may be migrated (PRD C.8, C.2), which every ordinary start asks.
 
 A version 1 catalogue is migrated only when it is drained, and only when its id has the form every
 later frame and token is sized for. `inspect_upgrade` judges a private copy, after the classification
@@ -17,7 +17,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import upgrade
+from ralphd.dist.protocol import seam, upgrade
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency
@@ -93,7 +93,7 @@ def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classifica
     if not _CATALOGUE_ID.match(first.catalogue_id or ""):
         reason = cls.UNSUPPORTED
         detail = f"the catalogue id {_short(first.catalogue_id or '')} is not 32 hexadecimal characters"
-    elif causes := undrained(conn):
+    elif (causes := undrained(conn)) and seam.enabled("upgrade_needs_drain"):
         reason, detail = upgrade.UNDRAINED, refusal(causes)
     else:
         return first

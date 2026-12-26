@@ -28,7 +28,7 @@ def _catalogue(directory: Path) -> Path:
     path.touch()
     store.create_catalogue(path, "0" * 32).close()
     conn = store.open_connection(path)
-    store.migrate(conn, schema2.MIGRATIONS)
+    store.migrate(conn, store.MIGRATIONS)
     conn.execute(
         "INSERT INTO api_tokens VALUES (?, 'ops', 'operator', NULL, ?, 'local', 1, 2, NULL, 1)", (TOKEN.id, "0" * 64)
     )
@@ -50,7 +50,7 @@ class _Catalogue:
         return self.ledger.read(lambda view: view.rows(f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid"))
 
     def findings(self) -> list[str]:
-        result, findings = consistency.inspect(self.path, migrations=schema2.MIGRATIONS)
+        result, findings = consistency.inspect(self.path, migrations=store.MIGRATIONS)
         assert result.ok == (not findings), result
         return [str(f) for f in findings]
 

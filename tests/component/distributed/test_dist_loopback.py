@@ -27,12 +27,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ralphd.dist.protocol import line as wire
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -167,6 +170,8 @@ class Loopback:
 
     async def ask(self, verb: str, **arguments: Any) -> dict:
         """One verb through ``python -m ralphd.dist.admin``; the answer, a refusal included."""
+        if verb in wire.WRITE_VERBS:  # without an id the client says on stderr which one it made
+            arguments = {"id": uuid.uuid4().hex, **arguments}
         status, output = await self.run(
             sys.executable, "-m", "ralphd.dist.admin", self.admin, verb, codec.canonical_dumps(arguments).decode()
         )
@@ -180,7 +185,7 @@ class Loopback:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(wait_bound())
             client.connect(self.admin)
-            client.sendall(codec.canonical_dumps({**arguments, "verb": verb}) + b"\n")
+            client.sendall(socket_line.line({**arguments, "verb": verb}) + b"\n")
             with client.makefile("rb") as replies:
                 reply = json.loads(replies.readline())
         assert reply.pop("ok"), reply

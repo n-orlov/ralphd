@@ -38,7 +38,7 @@ pytestmark = pytest.mark.component
 
 FREE = {"reading": "free", "holder": None}
 OWN = {"reading": "own", "holder": {"assignment": "a-1", "epoch": 1}}
-UNKNOWN_BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+UNKNOWN_BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 
 
 class Connection:
@@ -171,7 +171,7 @@ REFUSALS = {
         for case, entries in COMMAND_REPEATS.items()
     },
     "version": (
-        lambda world: hello(attempt=6).replace('"version":1', '"version":9'),
+        lambda world: hello(attempt=6).replace('"version":2', '"version":9'),
         "refused",
         "unsupported_version",
     ),
@@ -686,7 +686,7 @@ async def closed_with(connection) -> str:
     [
         (hello(identity="inst-z"), "identity_mismatch"),
         (hello(name="node-z"), "node_unknown"),
-        (hello().replace('"version":1', '"version":9'), "unsupported_version"),
+        (hello().replace('"version":2', '"version":9'), "unsupported_version"),
         (hello(digest="0" * 64), ""),
         ("{", ""),
     ],

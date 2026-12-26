@@ -171,6 +171,9 @@ private_directories directory_not_private closed worker_launcher_socket
 private_directories directory_not_private closed launcher_socket
 private_directories directory_not_private closed launcher_run_root
 node_names_are_bounded bad_request closed a_byte_too_long
+audit_with_write audit writes a_row_that_cannot_be_written
+request_bound_once command_id_reused writes another_run
+upgrade_needs_drain upgrade_needs_drain writes queued_run
 """
 
 

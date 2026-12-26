@@ -54,7 +54,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
-| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, the binding commit's `generation` |
+| `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, `principal`, the binding commit's `generation` |
 | `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
 | `accepted` | worker | yes | run, epoch, assignment |
 | `live` | worker | yes | run, epoch, assignment |
@@ -85,7 +85,7 @@ which are `null` together or not at all.
 
 ### Versioning and reserved types
 
-`hello` carries the protocol version (1 today). A controller that cannot drive it refuses the hello with
+`hello` carries the protocol version, 2; a controller speaks no other. One that cannot drive it refuses the hello with
 the reason `unsupported_version`, before judging any other field, and the worker retries at its backoff.
 The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
 `reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
@@ -126,35 +126,49 @@ front of it (see [The worker listener](#the-worker-listener)).
 ## The admin interface
 
 The controller serves a Unix socket, `admin_socket` in its configuration (put it beside the catalogue),
-mode `0600`, set before it listens. There is no TCP listener and no authentication: whoever can open the
-socket is the operator. A request is one line holding one JSON object, its `verb` beside the verb's
-arguments, decoded by the codec; each gets one line back, in order, and a connection takes any number of
+mode `0600`, set before it listens. There is no TCP listener and, with `auth: none`, no authentication:
+whoever can open the socket is the principal `local`, role admin. A request is one line holding one JSON
+object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
+the object `args` of the verb's arguments are always there, `id` is the request id, which every write
+needs, and `token` is the line's one credential. With `auth: none` no credential is accepted: a line with a
+`token` is refused `bad_credential_shape`. A line with any other member, a flat line among them, is
+`bad_request`. Each line gets one line back, in order, and a connection takes any number of
 them. A line with no end is no request. A line longer than SQLite can store in one row (10^9 bytes, less
 1 MiB for the row's other columns) is refused `bad_request` and ends the connection.
 
 `python -m ralphd.dist.admin <socket> <verb> [json]` sends one request, `json` being the object of the
-verb's arguments, and prints the reply line. It exits 0 on an answer, 1 on a refusal and 2 when it could
+verb's arguments, and prints the reply line; a member `id` of it is the request id, and a write without
+one is given a new id, printed to stderr so that the request can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it could
 not ask (bad usage, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
 longer request is written to the socket.
 
 An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
-and changes nothing. A verb that mutates runs as one ledger transition and answers after its commit, so a
-lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to see which.
+and has no effect but the audit row of a refused write. A verb that mutates runs as one ledger transition,
+which commits its effect, its request binding and its audit row together (`audit_with_write`), and answers
+after its commit, so a lost reply leaves it done or not done, never part done: ask again with the same id.
+
+The writes are `register`, `submit`, `resume`, `command`, `abort` and `backup`. An accepted one binds its
+id to the principal, the action, the target and the digest of its canonical arguments. A retry with the
+same id and content answers the recorded outcome, has no effect but an audit row marked `replayed`, and is
+answered so under the stop too. An id used for any other request is refused `command_id_reused`
+(`request_bound_once`), as is every id of a command bound before the upgrade. Between two requests of a
+`command` or an `abort` the command's binding alone decides ("Commands" below). A refused write binds
+nothing and commits one audit row; a line that names no write has none.
 
 | Verb | Arguments (`?` optional) | Answer |
 |---|---|---|
 | `register` | `node`, `identity` | `node` |
 | `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
 | `resume` | `run`, `payload?` (an object) | `run`, `assignment` (the new one's id), `epoch` |
-| `command` | `id`, `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
-| `abort` | `id`, `run` | as `command` |
+| `command` | `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
+| `abort` | `run` | as `command` |
 | `runs` | `limit?`, `cursor?` | `items`, `cursor` |
 | `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `events` | `run`, `limit?`, `cursor?` | `items`, `cursor` |
 | `nodes` | none | `items` |
 | `catalogue` | none | `id`, `generation`, `stop`, `holds`, `assignments`, `completion_pending` |
-| `backup` | `path` | `path` |
+| `backup` | `path` | `path`, or for a retry `state` (`pending` or `indeterminate`) |
 
 `register` commits a node name's installation identity. A name that has one is refused
 `node_registered`, and an identity another name holds is `identity_registered`: one name per identity,
@@ -187,11 +201,17 @@ a disconnect history is listed with a `null` identity.
 too.
 
 `backup` takes the online backup below to the new absolute path, while the controller goes on committing.
-A bad target is `backup_target`; a copy that fails is `backup_failed`.
+It is journalled: its binding and an audit row `started` commit first, then the file is made, then its
+outcome and a second row. A target that the path alone rules out is `backup_target` and binds nothing;
+every later failure, a file already there included, is the bound outcome (`backup_target` or
+`backup_failed`), which a retry of the id is answered with, and only a new id tries again. A retry makes no
+file: while the backup runs it answers `pending`. A start that finds one unfinished records it
+`indeterminate`, and a retry answers so.
 
-`command` sends a command to a run's engine under an id the client chooses ("Commands" below). An empty
+`command` sends a command to a run's engine under the request's id ("Commands" below). The kinds are
+`note` and `release`; any other is `unknown_command_kind`, before the id is looked up. An empty
 `id` or `kind`, the kind `abort`, arguments that are not an object, or an id, kind and canonical
-arguments of over 256 KiB together are `bad_request`. A new id of a run with no assignment is
+arguments of over 256 KiB together are `bad_request`. A write with no `id` is `request_id_required`. A new id of a run with no assignment is
 `not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
 anything else `command_id_reused`. The reply waits for the answer up to the controller's request timeout,
 30 seconds; other connections are served meanwhile.
@@ -206,7 +226,7 @@ with a new id, are refused `stopped` (`stop_admission`) and every other verb ans
 
 | Status | Reasons |
 |---|---|
-| 400 | `bad_request`, `unknown_verb`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
+| 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
 | 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
@@ -241,6 +261,14 @@ One SQLite table per P.1 record: `catalogue_meta` (the one row holding the catal
 `advertised_seqs` (the highest buffered seq a manifest listed per (run, epoch)), `completion_pending`,
 `verdicts`, `holds`, `stop`, `connection_attempts` (the highest accepted attempt per
 installation), `run_summaries` and `node_disconnects` (the per-node disconnect history).
+
+Migration 2 adds `api_tokens`, `enrolment_tokens`, `node_keys`, `request_bindings` (each request id with
+its principal, action, target, argument digest, state and recorded outcome) and `audit_log` (numbered
+rows, which triggers keep from being updated, deleted or replaced). It gives `command_bindings` the
+columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
+finds, and a row has a principal exactly when it is not legacy. An audit row holds its time, principal,
+name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
+kind and the digest and length of its arguments; it never holds a credential or an argument's text.
 
 ### Migrations
 
@@ -393,7 +421,8 @@ separate step.
 ### The consistency check
 
 `ralphd.dist.store.consistency` runs after the classification, on the same private copy, and only ever
-reads it (`classify_with_consistency` is the one call a start makes; `inspect` also returns every
+reads it (a start asks `ralphd.dist.store.upgrading.inspect_upgrade`, which adds the refusal to migrate an
+undrained version 1 catalogue; `inspect` also returns every
 finding). A catalogue that passes every earlier row but fails a relation below is refused
 `catalogue_inconsistent`, and the catalogue, its `-wal` and its `-shm` stay byte for byte as they were.
 The refusal's detail names the failing relations; the check finds every violation up to a bound, not
@@ -423,6 +452,20 @@ only the first. A file that failed an earlier row keeps that row's reason.
 | `hold_cause` | every hold has evidence and a hold cause |
 | `held_run_frozen` | no assignment of a held run is issued, no command bound to it and no verdict of it committed, at or after the generation of any of its holds (a hold blocks its run for good) |
 | `stopped_catalogue_frozen` | no job, run, node registration, assignment, command binding or verdict carries a generation at or above the stop's (from the stop on, the ledger records evidence only; holds may still be raised, and a hold of an unknown run commits an ownerless, unpinned run row in its own generation; any other run row is refused) |
+
+A file is checked by the schema version it stores, before it is migrated. A version 2 catalogue is checked
+against its tables and types, the relations above and these:
+
+| Relation | Holds when |
+|---|---|
+| `node_keys` | a key belongs to a registered node, at most one per node is current, and a revoked node has none |
+| `enrolment_tokens` | at most one token per node name is open; a used one, and no other, names a key, of its own node |
+| `command_requests` | command bindings that are not legacy and request bindings of commands and aborts match one to one, with the same id, principal, run, kind and digest of the canonical arguments |
+| `request_states` | a request binding is pending exactly while its command is unanswered or its backup unfinished; a command's answer is stored once, and a finished backup's journal holds one outcome, the binding's |
+| `legacy_ids` | a command binding has a principal exactly when it is not legacy, and no request id is a legacy command id |
+| `acceptances` | request bindings and acceptance rows of the audit log match one to one, with the same id, principal, action and target; the writes that have no request id are excepted by name |
+| `principals` | every principal is a known token or a fixed name, and a row for a caller who was not authenticated has none |
+| `audit_numbers` | audit numbers are exactly 1 to n |
 
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
@@ -896,6 +939,14 @@ catalogue and the sockets, the state directories and the run roots to others
 ([closed directories](#closed-directories-and-bounded-names)); upgrade all; start. An a1 `--init` made the
 state directory `0700` but the run root with whatever the umask gave.
 
+The controller refuses the same way (`upgrade_needs_drain`) to migrate a version 1 catalogue that is not
+drained: one with the stop, a hold, a queued run, an assignment without its verdict, an unanswered command,
+or a node name or identity over the bound. It names every cause and leaves the catalogue's files as they
+were. A version 1 catalogue whose id is not 32 hexadecimal characters is `catalogue_unsupported`. A drained
+one is migrated on the start path and keeps every row.
+
+The upgrade of this protocol version needs that drain. A later upgrade that keeps the version needs none.
+
 A directory that passes the check is marked at once. From then on every start over it, over live engines
 too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with
 nothing recorded passes.
@@ -912,11 +963,17 @@ before it says so. A restarted worker syncs what it finds before it relies on it
 | `binding.json` | the bound catalogue id and the highest generation seen; a binding never changes to another catalogue, and the generation a frame carries is kept with the write the frame causes |
 | `attempt.json` | the connection attempt number, incremented durably before each dial |
 | `assignments/<h>.json` | one assignment record (`<h>`: SHA-256 of the assignment id): the frame's tuple and payload, the state, its completion tuple and the reason of a never-started one |
-| `commands/<h>.key`, `commands/<h>.json` | (`<h>`: SHA-256 of the command id) the id with its run and assignment, written first; then its log, `begin`, `done` or `unfinished`, with the full binding and, for `done`, the answer, result and evidence source |
+| `commands/<h>.key`, `commands/<h>.json` | (`<h>`: SHA-256 of the command id) the id with its run and assignment, written first; then its log, `begin`, `done` or `unfinished`, with the full binding, its principal included, and, for `done`, the answer, result and evidence source |
 | `evidence/<id>.json` | one observation, ids from 1 and never reused, marked acknowledged by its `evidence_ack` |
 | `events/<r>.<epoch>.jsonl` | (`<r>`: SHA-256 of the run id) the event buffer: one line per event with its seq, source device and inode, start and end offsets, line hash and verified chain |
 | `watermarks/<r>.<epoch>.json` | the position the controller committed for that run and epoch |
 | `sources/<r>.<epoch>.json` | the device and inode of that run and epoch's event source as first read; it never changes |
+
+An assignment record says in `history` whether its engine records the run's history: every assignment
+first recorded by this version does, and a record without the member is a1's and keeps saying so when it is
+rewritten. The worker's `start` to the launcher and the engine's launch argument carry `history: true` for
+such an assignment, and the fake engine then writes its history. A command log or evidence entry without a
+principal is a1's and is read as `null`.
 
 An assignment record moves `pending` → `live` → `finished`, `pending` → `finished` (an exit seen before
 `live`) or `pending` → `never_started`, and never back: `finished` and `never_started` hold their tuple
@@ -1328,7 +1385,8 @@ envelope failure.
 
 `ralphd.dist.protocol.equality` holds the one comparison of each record kind (`record_equality`), made on
 canonical bytes: an assignment on its id, run, job, epoch, node, installation, catalogue id, issue
-generation and payload digest; a command binding on run, epoch, assignment, kind and canonical arguments;
+generation and payload digest; a command binding on run, epoch, assignment, kind, canonical arguments and
+principal;
 an event on its canonical content; a completion tuple on every field. A command's committed answer is the canonical JSON of its answer and
 result, so where a worker read them does not make two answers differ.
 
@@ -1583,8 +1641,11 @@ check was being made counts as one it already has.
 ### Commands
 
 `ralphd.dist.controller.commands` holds the controller's side. A client's id is bound once, in one
-transition, to the run, the epoch and id of the run's current assignment, the kind and the canonical
-arguments (`id_bound_once`). A request with a bound id is checked before anything else: with the same run,
+transition, to the run, the epoch and id of the run's current assignment, the kind, the canonical
+arguments (`id_bound_once`) and the principal that asked. The `command` and `lookup` frames, the worker's
+log, the manifest's command entries, refusal evidence and the engine's inbox carry that principal as
+`{"id", "name"}`, taken from the binding and never from a caller's body, or `null` for a binding made
+before the upgrade. A request with a bound id is checked before anything else: with the same run,
 kind and arguments it is a retry of that binding, whatever has happened since to the run or its node, and
 with anything else it is refused `command_id_reused`, no worker being contacted. A new id is refused under
 the stop, under the run's hold and, for a command that is no abort, while the run's node is not connected
@@ -1779,6 +1840,14 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
 | [`private_directories`] | `directory_not_private` |
 | [`node_names_are_bounded`] | `bad_request` |
+| [`request_bound_once`] | `command_id_reused` |
+| [`upgrade_needs_drain`] | `upgrade_needs_drain` |
+
+A guard whose kill is none of those has a category named for what breaks:
+
+| Category of the kill | Guards of the authenticated controller |
+|---|---|
+| audit: a write took effect without its audit row | [`audit_with_write`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
@@ -1838,6 +1907,7 @@ controller's lock file, and opens no listener or socket.
 | 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
 | 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
 | 10 | the controller lock is held | `controller_locked` |
+| none | a version 1 catalogue that is not drained ([format marks](#format-marks-and-the-refusal-of-an-undrained-a1-directory)) | `upgrade_needs_drain` |
 | none | the directory of the catalogue or of the admin socket is open to group or others, or another user's | `directory_not_private` |
 
 The worker listener's refusal is judged before all of these, and creates not even the lock file:

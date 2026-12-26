@@ -45,7 +45,7 @@ from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
-BOUND = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BOUND = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 ANSWER = {"answer": "ok", "result": None, "source": "engine"}
 
 

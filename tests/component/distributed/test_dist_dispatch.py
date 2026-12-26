@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -74,7 +75,7 @@ def world(tmp_path, monkeypatch):
 
 
 async def ask(admin, verb: str, **arguments) -> dict:
-    reply = await admin.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+    reply = await admin.handle(socket_line.line({"verb": verb, **arguments}))
     assert reply["ok"], reply
     return reply
 
@@ -152,7 +153,7 @@ class Controlling:
         self.controller = Controller(clock=FakeClock())
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(database))
         for name, identity in manifests.NODES.items():
-            self.write("INSERT INTO nodes VALUES (?, ?, 1)", (name, identity))
+            self.write("INSERT INTO nodes VALUES (?, ?, 1, NULL)", (name, identity))
         self.write("UPDATE catalogue_meta SET generation = 1")
 
     def write(self, sql: str, params=()) -> None:
@@ -280,7 +281,6 @@ async def test_a_welcome_reissues_what_may_be_lost(controlling) -> None:
 
 
 ENDED = "INSERT INTO verdicts VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)"
-ABORT = "INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, ?, 'abort', '{}', 9, NULL)"
 
 
 @pytest.mark.parametrize(
@@ -303,8 +303,12 @@ async def test_authority_is_reissued_only_for_an_assignable_assignment(controlli
     elif barred == "stopped":
         controlling.stop()
     else:
-        sql = ENDED if barred == "verdicted" else ABORT
-        controlling.write(sql, (controlling.assignment("run-1"),))
+        assignment = controlling.assignment("run-1")
+        if barred == "verdicted":
+            controlling.write(ENDED, (assignment,))
+        else:
+            for statement in manifests.bound("c-1", run="run-1", assignment=assignment, generation=9, kind="abort"):
+                controlling.write(*statement)
 
     assert resends(controlling, manifest) == ([] if barred == "stopped" else ["run-2"])
     assert seam.hits()[guard] > 0

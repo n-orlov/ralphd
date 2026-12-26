@@ -1,12 +1,13 @@
 """The admin interface (PRD Decision 9): its verbs, its wire and ``python -m ralphd.dist.admin``.
 
 The controller serves it on a Unix socket beside the catalogue, mode ``0600``
-(``ralphd.dist.controller.admin_server``). One request is one line holding one JSON object, its
-``verb`` beside the verb's arguments, and gets one line back: ``{"ok": true, ...}`` with the verb's
+(``ralphd.dist.controller.admin_server``). One request is one line holding one JSON object,
+``{"token", "id", "verb", "args"}`` (``ralphd.dist.protocol.line``), and gets one line back: ``{"ok": true, ...}`` with the verb's
 answer, or ``{"ok": false, "status": <code>, "reason": "<word>"}``.
 
 ``python -m ralphd.dist.admin <socket> <verb> [json]`` sends one request, `json` being the object of
-the verb's arguments, and prints the reply line. It exits 0 on an answer, 1 on a refusal and 2 when it
+the verb's arguments, and prints the reply line. A member ``id`` of `json` is the request id; a write
+without one is given a new id, which is printed to stderr so that it can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it
 could not ask (usage, or no reply).
 """
 
@@ -14,9 +15,11 @@ from __future__ import annotations
 
 import socket as sockets
 import sys
+import uuid
 from typing import Any
 
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import line as wire
 from ralphd.dist.store.backup import BACKUP_TARGET
 from ralphd.dist.store.listing import BAD_CURSOR, BAD_LIMIT, RUN_REQUIRED
 
@@ -24,28 +27,15 @@ EXIT_ANSWERED = 0
 EXIT_REFUSED = 1
 EXIT_NO_ANSWER = 2
 
-# each verb's arguments: (required, optional). ANY is judged by the verb itself
-VERB_FIELDS: dict[str, tuple[dict[str, codec.Field], dict[str, codec.Field]]] = {
-    "register": ({"node": codec.STR, "identity": codec.STR}, {}),
-    "submit": ({"run": codec.STR, "payload": codec.ANY}, {"node": codec.nullable(codec.STR)}),
-    "resume": ({"run": codec.STR}, {"payload": codec.ANY}),
-    "command": ({"id": codec.STR, "run": codec.STR, "kind": codec.STR, "arguments": codec.ANY}, {}),
-    "abort": ({"id": codec.STR, "run": codec.STR}, {}),
-    "runs": ({}, {"limit": codec.ANY, "cursor": codec.ANY}),
-    "jobs": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
-    "assignments": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
-    "events": ({}, {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}),
-    "nodes": ({}, {}),
-    "catalogue": ({}, {}),
-    "backup": ({"path": codec.STR}, {}),
-}
-
-ADMIN_VERBS: tuple[str, ...] = tuple(VERB_FIELDS)
+ADMIN_VERBS: tuple[str, ...] = tuple(wire.VERB_ARGS)
 
 # every reason a verb refuses with, and its status. The listing's and the backup's are their modules'
 STATUS: dict[str, int] = {
     "bad_request": 400,
     "unknown_verb": 400,
+    "request_id_required": 400,
+    "unknown_command_kind": 400,
+    "bad_credential_shape": 400,
     "bad_run": 400,
     BAD_CURSOR: 400,
     BAD_LIMIT: 400,
@@ -83,25 +73,6 @@ def refusal(reason: str) -> dict[str, Any]:
     return {"ok": False, "status": STATUS[reason], "reason": reason}
 
 
-def decode_request(line: bytes | str) -> tuple[str, dict[str, Any]]:
-    """The verb and arguments of one request line, or :class:`Refused`."""
-    try:
-        value = codec.decode(line)
-    except codec.CodecError as exc:
-        raise Refused("bad_request", str(exc)) from None
-    if not isinstance(value, dict) or not isinstance(value.get("verb"), str):
-        raise Refused("bad_request", "a request is an object with a verb")
-    verb = value.pop("verb")
-    if verb not in VERB_FIELDS:
-        raise Refused("unknown_verb")
-    required, optional = VERB_FIELDS[verb]
-    fields = {**required, **{name: field for name, field in optional.items() if name in value}}
-    try:
-        return verb, codec.decode_object(value, fields)
-    except codec.CodecError as exc:
-        raise Refused("bad_request", str(exc)) from None
-
-
 def _ask(path: str, line: bytes) -> bytes:
     """Send one request line and read the one reply line."""
     with sockets.socket(sockets.AF_UNIX, sockets.SOCK_STREAM) as client:
@@ -123,7 +94,11 @@ def main(argv: list[str]) -> int:
         arguments = codec.decode(argv[2]) if len(argv) == 3 else {}
         if not isinstance(arguments, dict) or "verb" in arguments:
             raise codec.CodecError("not_object", "the arguments are an object without a verb")
-        line = codec.canonical_dumps({**arguments, "verb": verb})
+        request_id = arguments.pop("id", None)
+        if request_id is None and verb in wire.WRITE_VERBS:
+            request_id = uuid.uuid4().hex
+            print(f"admin: request id {request_id}", file=sys.stderr, flush=True)
+        line = wire.encode_line(verb, arguments, request_id=request_id)
     except codec.CodecError as exc:
         print(f"admin: bad arguments: {exc}", file=sys.stderr)
         return EXIT_NO_ANSWER

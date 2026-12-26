@@ -25,7 +25,7 @@ ASSIGNMENT_FIELDS: tuple[str, ...] = (
     "generation",
     "sha256",
 )
-BINDING_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment", "kind", "arguments")
+BINDING_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment", "kind", "arguments", "principal")
 # the part of a binding a `result` names: what the command was bound to
 TARGET_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment")
 
@@ -45,11 +45,6 @@ def same_assignment(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
 def same_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     """Two bindings of one command id."""
     return _same(one, other, BINDING_FIELDS, ())
-
-
-def same_principal_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
-    """`same_binding` of records that hold their principal (``protocol.command_records``)."""
-    return _same(one, other, (*BINDING_FIELDS, "principal"), ())
 
 
 def same_target(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:

@@ -15,11 +15,12 @@ from typing import NamedTuple
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import admin_server, commands
+from ralphd.dist.controller import admin_server, audit, commands
 from ralphd.dist.protocol import codec, engine_records, seam
 from ralphd.dist.protocol.durable import read_record
 from ralphd.dist.worker.commands import Commands
@@ -95,7 +96,7 @@ async def resumed_history(wire: Resumable, kind: str = "note") -> History:
     await wire.ingest()
     events = [message for message in wire.up if decoded(message)["type"] == "events"]
     await wire.pump()
-    commands.request(wire.controller, wire.ledger, "c-1", "run-1", kind, "{}")
+    commands.request(wire.controller, wire.ledger, "c-1", "run-1", kind, "{}", principal=audit.LOCAL)
     [command] = wire.take_down()
     wire.end("run-1")
     await wire.ingest()
@@ -339,7 +340,7 @@ async def test_a_retry_after_a_restart_is_never_forwarded_to_the_new_engine(wire
     restart_controller(wire)
     catalogue_path = str(wire.run_root.parent / "catalogue.db")
     admin = admin_server.Admin(wire.controller, wire.ledger, catalogue=catalogue_path)
-    retry = codec.canonical_dumps({"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}})
+    retry = socket_line.line({"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}})
     await wire.connect()
     asked = asyncio.ensure_future(admin.handle(retry))
     await asyncio.sleep(0)

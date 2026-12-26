@@ -41,8 +41,8 @@ from typing import Any
 from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
 
-PROTOCOL_VERSION = 1
-SUPPORTED_VERSIONS: tuple[int, ...] = (1,)
+PROTOCOL_VERSION = 2
+SUPPORTED_VERSIONS: tuple[int, ...] = (PROTOCOL_VERSION,)
 
 # the frame types the protocol defines, in the order the docs list them
 FRAME_TYPES: tuple[str, ...] = (
@@ -190,6 +190,9 @@ _ASSIGNMENT_FIELDS: dict[str, Field] = {
     "payload": STR,
     "sha256": STR,
 }
+# who bound a command (PRD D.6): ``null`` for a binding made before the upgrade
+PRINCIPAL_FIELDS: dict[str, Field] = {"id": STR, "name": STR}
+PRINCIPAL = nullable(object_of(PRINCIPAL_FIELDS))
 _COMMAND_FIELDS: dict[str, Field] = {
     "command": STR,
     "run": STR,
@@ -197,6 +200,7 @@ _COMMAND_FIELDS: dict[str, Field] = {
     "assignment": STR,
     "kind": STR,
     "arguments": ARGUMENTS,  # the binding's canonical argument bytes, as text
+    "principal": PRINCIPAL,  # of who bound it, ``null`` for a legacy binding (PRD D.6)
     "generation": POS,  # the binding commit's
 }
 _RUN_EPOCH_ASSIGNMENT: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR}

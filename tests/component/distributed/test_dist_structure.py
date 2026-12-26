@@ -537,7 +537,7 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
-    "controller.start._start": "check_worker_listener check_directories .serve",
+    "controller.start._start": "check_worker_listener check_directories open_catalogue .serve",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.check_directories": "protocol.private.problem",
     "protocol.private.problem": "!private_directories",
@@ -650,23 +650,48 @@ CALLS: dict[str, str] = {
     "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
-    "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort",
-    "controller.admin_server.Admin._register": "&Admin._register.decide controller.ledger.Ledger.transition"
-    " protocol.names.too_long*2",
-    "controller.admin_server.Admin._register.decide": "_refuse_under_stop",
+    "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort Admin._backup",
+    "controller.admin_server.Admin._register": "&Admin._register.register Admin._written Admin._commit",
+    "controller.admin_server.Admin._register.register": "_refuse_under_stop",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._submit": "&Admin._submit.decide controller.ledger.Ledger.transition"
-    " controller.assignments.dispatch protocol.names.too_long",
-    "controller.admin_server.Admin._submit.decide": "_refuse_under_stop !hold_admission !owner_check",
-    "controller.admin_server.Admin._resume": "controller.assignments.resume",
-    "controller.assignments.resume": "_resume hand_out controller.ledger.Ledger.transition",
-    "controller.assignments._resume": "!stop_admission !hold_admission !owner_check !resume_needs_verdict",
-    "controller.admin_server.Admin._command": "Admin._bound",
-    "controller.admin_server.Admin._abort": "Admin._bound",
+    "controller.admin_server.Admin._written": "_request controller.writes.refused",
+    "controller.admin_server._request": "protocol.names.too_long*3",
+    "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
+    "controller.writes.refused.row": "controller.audit.refusal_rows",
+    "controller.admin_server.Admin._commit": "&Admin._commit.decide controller.writes.commit",
+    "controller.admin_server.Admin._commit.decide": "controller.writes.earlier .effect controller.audit.replay_rows"
+    " controller.audit.acceptance_rows",
+    "controller.writes.commit": "&commit.decide controller.ledger.Ledger.transition",
+    "controller.writes.commit.decide": ".judge controller.audit.refusal_rows",
+    "controller.writes.earlier": "!request_bound_once",
+    "controller.audit.acceptance_rows": "_row",
+    "controller.audit.replay_rows": "_row",
+    "controller.audit.refusal_rows": "_row",
+    "controller.audit.backup_started": "_row",
+    "controller.admin_server.Admin._backup": "&Admin._backup.begin Admin._written controller.writes.commit",
+    "controller.admin_server.Admin._backup.begin": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.audit.backup_started",
+    "controller.audit._row": "audit_row !audit_with_write",
+    "controller.admin_server.Admin._submit": "&Admin._submit.submit Admin._written Admin._commit"
+    " controller.assignments.dispatch",
+    "controller.admin_server.Admin._submit.submit": "_refuse_under_stop !hold_admission !owner_check",
+    "controller.admin_server.Admin._resume": "&Admin._resume.resume Admin._written Admin._commit"
+    " controller.assignments.hand_out",
+    "controller.admin_server.Admin._resume.resume": "controller.assignments.resume_decision",
+    "controller.assignments.resume_decision":
+        "!stop_admission !hold_admission !owner_check !resume_needs_verdict",
+    "controller.admin_server.Admin._command": "Admin._written Admin._bound",
+    "controller.admin_server.Admin._abort": "Admin._written Admin._bound",
     "controller.admin_server.Admin._bound": "controller.commands.request",
-    "controller.commands.request": "_bind hand_out controller.ledger.Ledger.transition",
-    "controller.commands._bind": "protocol.equality.same_binding !id_bound_once !stop_admission !hold_admission"
-    " !abort_needs_live_link !command_refused_offline",
+    "controller.commands.request": "&request.decide controller.writes.commit hand_out",
+    "controller.commands.request.decide": "_bind",
+    "controller.commands._bind": "controller.writes.earlier protocol.equality.same_binding !id_bound_once"
+    " !stop_admission !hold_admission !abort_needs_live_link !command_refused_offline"
+    " controller.audit.replay_rows controller.audit.acceptance_rows",
+    # -- the controller's start over a version 1 catalogue --
+    "controller.start.open_catalogue": "store.upgrading.inspect_upgrade",
+    "store.upgrading.inspect_upgrade": "&judge store.consistency.inspect",
+    "store.upgrading.judge": "!upgrade_needs_drain",
     # -- the protocol's own decisions --
     "protocol.equality.same_assignment": "_same",
     "protocol.equality.same_binding": "_same",
@@ -785,7 +810,7 @@ CALLS: dict[str, str] = {
 ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link causes_before_apply codec_before_compare command_refused_offline "
+        "abort_bars_launch abort_needs_live_link audit_with_write causes_before_apply codec_before_compare command_refused_offline "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
@@ -794,9 +819,9 @@ ENTRIES: dict[str, str] = {
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
-        "readopt_pending_live record_equality resend_only_if_assignable resume_needs_verdict send_revalidates "
+        "readopt_pending_live record_equality request_bound_once resend_only_if_assignable resume_needs_verdict send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
-        "tuple_validated unlisted_pair_holds welcome_names_own_only withdraw_on_failed_scan",
+        "tuple_validated unlisted_pair_holds upgrade_needs_drain welcome_names_own_only withdraw_on_failed_scan",
     # a worker's connection
     "controller.links.serve_link":
         "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames "
@@ -812,9 +837,10 @@ ENTRIES: dict[str, str] = {
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
     "controller.admin_server.Admin.handle":
-        "abort_bars_launch abort_needs_live_link command_refused_offline command_state_at_send end_link_on_dead_frame "
+        "abort_bars_launch abort_needs_live_link audit_with_write command_refused_offline command_state_at_send "
+        "end_link_on_dead_frame "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
-        "resend_only_if_assignable "
+        "request_bound_once resend_only_if_assignable "
         "resume_needs_verdict send_revalidates stop_admission",
     # the retransmission timer
     "controller.delivery._interval":
@@ -871,14 +897,14 @@ ENTRIES: dict[str, str] = {
 
 # handed to `.transition(` by the one function that calls it
 HANDED: dict[str, str] = {
-    "controller.admin_server.Admin._register.decide": "controller.admin_server.Admin._register",
-    "controller.admin_server.Admin._submit.decide": "controller.admin_server.Admin._submit",
+    "controller.admin_server.Admin._copy.finish": "controller.admin_server.Admin._copy",
     "controller.assignments._assign": "controller.assignments.dispatch",
-    "controller.assignments._resume": "controller.assignments.resume",
     "controller.classification.receive.decide": "controller.classification.receive",
-    "controller.commands._bind": "controller.commands.request",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
+    "controller.start.recover_backups.record": "controller.start.recover_backups",
+    "controller.writes.commit.decide": "controller.writes.commit",
+    "controller.writes.refused.row": "controller.writes.refused",
 }
 # called only by the writers named
 CALLERS: dict[str, str] = {
@@ -898,21 +924,38 @@ CALLERS: dict[str, str] = {
     "controller.events.commit_writes": "controller.assignments.receive_frame.ordinary",
     "controller.assignments._finished_writes": "receive_frame.ordinary",
     "controller.assignments._result_writes": "receive_frame.ordinary",
-    # the audit log's rows and backup's journal: what nothing calls yet has no callers
-    "controller.audit.audit_row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
+    "controller.commands._bind": "controller.commands.request.decide",
+    "controller.assignments.resume_decision": "controller.admin_server.Admin._resume.resume",
+    # the audit log's rows, backup's journal and a command's answer
+    "controller.audit.audit_row": "_row",
+    "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
     "controller.audit.binding_row": "acceptance_rows backup_started",
-    "controller.audit.acceptance_rows": "",
-    "controller.audit.replay_rows": "",
-    "controller.audit.refusal_rows": "",
-    "controller.audit.backup_started": "",
-    "controller.audit.backup_finished": "backups_unfinished",
-    "controller.audit.backups_unfinished": "",
+    "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind",
+    "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
+    " controller.admin_server.Admin._backup.begin controller.commands._bind",
+    "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row",
+    "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
+    "controller.audit.backup_finished": "backups_unfinished controller.admin_server.Admin._copy.finish",
+    "controller.audit.backups_unfinished": "controller.start.recover_backups.record",
+    "controller.audit.answer_writes": "controller.assignments._result_writes"
+    " controller.manifest_entries._Entries.apply",
 }
 # handed by the first function to the second as that keyword, which only writers there call
 CALLBACKS: dict[str, tuple[str, str, str]] = {
     "controller.assignments.receive_frame.ordinary": (
         "controller.assignments.receive_frame", "controller.classification.receive", "ordinary",
     ),
+    **{
+        f"controller.{function}.{name}": (f"controller.{function}", f"controller.{receiver}", parameter)
+        for function, name, receiver, parameter in (
+            ("admin_server.Admin._commit", "decide", "writes.commit", "judge"),
+            ("admin_server.Admin._backup", "begin", "writes.commit", "judge"),
+            ("commands.request", "decide", "writes.commit", "judge"),
+            ("admin_server.Admin._register", "register", "admin_server.Admin._commit", "effect"),
+            ("admin_server.Admin._submit", "submit", "admin_server.Admin._commit", "effect"),
+            ("admin_server.Admin._resume", "resume", "admin_server.Admin._commit", "effect"),
+        )
+    },
 }
 # an attribute of this class is one of any class that has its methods
 INTERFACES = {"protocol.clock.Clock"}

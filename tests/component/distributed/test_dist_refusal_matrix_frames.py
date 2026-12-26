@@ -17,13 +17,14 @@ import os
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import admin_server, assignments, commands, delivery, links
+from ralphd.dist.controller import admin_server, assignments, audit, commands, delivery, links
 from ralphd.dist.controller.classification import CLASSES
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_writes
@@ -266,7 +267,7 @@ async def history_of_a_settled_epoch(wire: Resumable, *, resumed: bool) -> tuple
     await wire.ingest()
     events = [message for message in wire.up if decoded(message)["type"] == "events"]
     await wire.pump()
-    commands.request(wire.controller, wire.ledger, "c-1", "run-1", "note", "{}")
+    commands.request(wire.controller, wire.ledger, "c-1", "run-1", "note", "{}", principal=audit.LOCAL)
     [command] = wire.take_down()
     wire.end("run-1")
     await wire.ingest()
@@ -465,7 +466,7 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
 
         # until an accepted hello the node takes no work
         job = {"verb": "submit", "run": "run-9", "payload": {"events": 1}, "node": "node-a"}
-        request = codec.canonical_dumps(job)
+        request = socket_line.line(job)
         reply = await admin.handle(request)
         assert_delivered(request)
         assert reply["ok"], reply
@@ -573,7 +574,7 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
     )
     before = run_state(wire)
 
-    request = codec.canonical_dumps({"verb": "resume", "run": "run-1"})
+    request = socket_line.line({"verb": "resume", "run": "run-1"})
     reply = await admin.handle(request)
 
     assert_delivered(request)

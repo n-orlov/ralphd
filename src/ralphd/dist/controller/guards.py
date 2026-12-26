@@ -10,7 +10,7 @@ id to one `Witness` per deterministic scenario:
   equality functions compare.
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
-drain contract, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+drain contract, ``audit`` for a write without its audit row, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
@@ -25,7 +25,8 @@ from typing import NamedTuple
 
 REFUSAL = "refusal"
 DRAIN = "drain"
-CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL)
+AUDIT = "audit"  # a write took effect without its audit row (PRD B.7)
+CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT)
 
 
 class Witness(NamedTuple):
@@ -234,5 +235,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "node_names_are_bounded": (
         _row("closed", "node_names_are_bounded", "a_byte_too_long", REFUSAL)._replace(codes=("bad_request",)),
+    ),
+    "audit_with_write": (_row("writes", "audit_with_write", "a_row_that_cannot_be_written", AUDIT),),
+    "request_bound_once": (
+        _row("writes", "request_bound_once", "another_run", REFUSAL)._replace(codes=("command_id_reused",)),
+    ),
+    "upgrade_needs_drain": (
+        _row("writes", "upgrade_needs_drain", "queued_run", REFUSAL)._replace(codes=("upgrade_needs_drain",)),
     ),
 }

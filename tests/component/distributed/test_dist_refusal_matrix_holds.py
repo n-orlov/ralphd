@@ -58,6 +58,7 @@ from typing import NamedTuple
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import manifests, needs
 
 needs.require_websockets()
@@ -712,7 +713,7 @@ async def test_hold_command_unproven(answering, damage: Callable[[Path], None]) 
     assert answering.rows(HOLDS) == [("run-1", "command_unproven")]
     assert [decoded(message)["type"] for message in sent] == ["welcome"]
     assert answering.rows(ANSWERS) == [("c-1", None)] and answering.rows("SELECT * FROM stop") == []
-    line = codec.canonical_dumps({"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}})
+    line = socket_line.line({"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}})
     asked = asyncio.create_task(answering.controlling.admin.handle(line))
     await asyncio.sleep(0)
     answering.controller.clock.advance(answering.controller.request_timeout)
@@ -878,7 +879,7 @@ async def test_hold_unknown_run(wire, locks) -> None:
     assert [one["run"] for one in delivered["entries"]] == ["run-9"]
     assert wire.rows(HOLDS) == [("run-9", "unknown_run")] and wire.rows(STOP) == []
     jobs = wire.rows("SELECT * FROM jobs")
-    line = codec.canonical_dumps({"verb": "submit", "run": "run-9", "payload": {}, "node": None})
+    line = socket_line.line({"verb": "submit", "run": "run-9", "payload": {}, "node": None})
     answer = await wire.controlling.admin.handle(line)
     assert_delivered(line)
     assert answer == {"ok": False, "status": 409, "reason": "held"}
@@ -1540,7 +1541,7 @@ async def resumed(rig: Launching) -> tuple[str, str]:
     await wire.ingest()
     await wire.pump()
     assert wire.rows(VERDICTS) == [("run-1", "failed", 0)]
-    reply_ = await wire.controlling.admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+    reply_ = await wire.controlling.admin.handle(socket_line.line({"verb": "resume", "run": "run-1"}))
     assert reply_["epoch"] == 2
     [frame] = wire.take_down()
     return reply_["assignment"], frame
@@ -1604,7 +1605,7 @@ async def test_hold_stale_epoch_live(wire, launching, locks, name: str) -> None:
     await wire.ingest()
     await wire.pump()
     assert wire.rows(VERDICTS) == [("run-1", "failed", 0)] and wire.rows(HOLDS) == []
-    resumed_ = await wire.controlling.admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+    resumed_ = await wire.controlling.admin.handle(socket_line.line({"verb": "resume", "run": "run-1"}))
     second, [frame] = resumed_["assignment"], wire.take_down()
 
     if name == "record_reading_live":  # the worker's side is not asked: its next `hello` says it
@@ -1674,7 +1675,8 @@ def settled_and_resumed(world: Commanding) -> None:
 
 
 def bound_note(world: Commanding) -> None:
-    world.write("INSERT INTO command_bindings VALUES ('c-1', 'run-1', 1, 'a-1', 'note', '{}', 3, NULL)")
+    for statement in manifests.bound("c-1", run="run-1", assignment="a-1", generation=3):
+        world.write(*statement)
 
 
 def noted(result: int) -> dict:
@@ -1773,7 +1775,7 @@ async def test_hold_persists(commanding, cause: str) -> None:
     # the later manifests judged the run again, and took nothing away. No healthy report names a run
     # the catalogue never gave out
     assert (seam.hits().get("holds_never_lift", 0) > 0) == (one.run != "run-9")
-    request = codec.canonical_dumps({"verb": "catalogue"})
+    request = socket_line.line({"verb": "catalogue"})
     shown = await commanding.admin.handle(request)
     assert_delivered(request)
     assert [(hold["run"], hold["cause"]) for hold in shown["holds"]] == [(one.run, cause)]
@@ -1808,7 +1810,7 @@ async def hold_run_1(wire: Wire) -> None:
 
 async def admin_says(wire: Wire, **request) -> dict:
     """The reply to `request`, which reached the controller, asked before or not."""
-    line = codec.canonical_dumps(request)
+    line = socket_line.line(request)
     before = times_arrived(line)
     said = await wire.controlling.admin.handle(line)
     assert_delivered(line, times=before + 1)

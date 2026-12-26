@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -53,7 +54,7 @@ def wire(tmp_path):
 
 
 async def resume(wire: Wire, run: str = "run-1", **arguments) -> dict:
-    request = codec.canonical_dumps({"verb": "resume", "run": run, **arguments})
+    request = socket_line.line({"verb": "resume", "run": run, **arguments})
     return await wire.controlling.admin.handle(request)
 
 
@@ -82,10 +83,17 @@ def committed(wire: Wire) -> tuple:
     return wire.ledger.read(lambda view: (view.generation, view.rows(ASSIGNMENTS)))
 
 
+def once_audited(before: tuple) -> tuple:
+    """`committed` after one refused resume: its audit row is all the refusal commits."""
+    generation, assignments = before
+    return generation + 1, assignments
+
+
 async def refused(wire: Wire, reason: str, status: int = 409, **arguments) -> None:
     before = committed(wire)
     assert await resume(wire, **arguments) == {"ok": False, "status": status, "reason": reason}
-    assert committed(wire) == before
+    assert committed(wire) == once_audited(before)
+    assert wire.rows("SELECT action, outcome, reason FROM audit_log")[-1] == ("resume", "refused", reason)
     assert wire.take_down() == []
 
 
@@ -148,7 +156,7 @@ async def test_resume_node_absent(wire, link: str) -> None:
 
     before = committed(wire)
     assert await resume(wire) == {"ok": False, "status": 503, "reason": "node_absent"}
-    assert committed(wire) == before
+    assert committed(wire) == once_audited(before)
 
     await wire.connect()  # the node's return is all that was missing
     await wire.pump()

@@ -1,6 +1,6 @@
 """The audit log, the request bindings written beside it and `backup`'s journal (PRD B.7, D.3).
 
-Nothing calls these yet: the catalogue has their tables only from migration 2 on. Each returns the
+Each returns the
 `Write`s of rows for the transition that commits them, so a write's effect, its binding and its audit
 row are one commit.
 
@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from typing import Any
 
 from ralphd.dist.controller.ledger import View, Write
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
 from ralphd.dist.store import schema2
 
@@ -64,17 +65,6 @@ def _is_node_name(name: str | None) -> bool:
     return bool(name) and len(name.encode("utf-8")) <= MAX_NAME_BYTES
 
 
-_AUDIT_COLUMNS = (
-    "at", "principal", "name", "role", "interface", "peer", "action", "target", "request_id", "outcome",
-    "reason", "state", "kind", "arguments_sha256", "arguments_length", "count",
-)
-# the number is taken as the row is written, so the rows of one transition follow one another
-_AUDIT_ROW = (
-    f"INSERT INTO audit_log (number, {', '.join(_AUDIT_COLUMNS)})"
-    f" VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM audit_log), {', '.join('?' for _ in _AUDIT_COLUMNS)})"
-)
-
-
 def audit_row(
     request: Request, *, at: str, outcome: str, reason: str | None = None, state: str | None = None, count: int = 1
 ) -> Write:
@@ -85,24 +75,37 @@ def audit_row(
     # of such a caller's claims only a node name is kept, which the worker listener alone takes
     if who is None and not (request.interface == "worker" and _is_node_name(target)):
         target = None
-    return Write(_AUDIT_ROW, (
-        at,
-        None if who is None else who.id,
-        None if who is None else schema2.capped(who.name),
-        None if who is None else who.role,
-        request.interface,
-        request.peer,
-        request.action,
-        schema2.capped(target),
-        None if who is None else schema2.capped(request.request_id),
-        outcome,
-        reason,
-        None if who is None else state,
-        request.action if command else None,
-        digest(request.arguments) if command else None,
-        len(request.arguments) if command else None,
-        count,
-    ))
+    # the number is taken as the row is written, so the rows of one transition follow one another
+    return Write(
+        "INSERT INTO audit_log (number, at, principal, name, role, interface, peer, action, target, request_id,"
+        " outcome, reason, state, kind, arguments_sha256, arguments_length, count)"
+        " VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM audit_log),"
+        " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            at,
+            None if who is None else who.id,
+            None if who is None else schema2.capped(who.name),
+            None if who is None else who.role,
+            request.interface,
+            request.peer,
+            request.action,
+            schema2.capped(target),
+            None if who is None else schema2.capped(request.request_id),
+            outcome,
+            reason,
+            None if who is None else state,
+            request.action if command else None,
+            digest(request.arguments) if command else None,
+            len(request.arguments) if command else None,
+            count,
+        ),
+    )
+
+
+def _row(request: Request, **fields: Any) -> list[Write]:
+    """`audit_row`, as what a transition writes with everything else of its write
+    [``audit_with_write``]: disabled, the write takes effect without it."""
+    return [audit_row(request, **fields)] if seam.enabled("audit_with_write") else []
 
 
 def binding_row(request: Request, *, state: str, outcome: object, generation: int) -> Write:
@@ -110,8 +113,9 @@ def binding_row(request: Request, *, state: str, outcome: object, generation: in
     while pending and for a command, whose answer its command binding holds."""
     if request.principal is None or request.request_id is None or request.action is None:
         raise ValueError("a request binding needs a principal, an id and an action")
+    # a bound id is written again only with a guard of its reuse off, which then binds it anew
     return Write(
-        "INSERT INTO request_bindings"
+        "INSERT OR REPLACE INTO request_bindings"
         " (request_id, principal, action, target, digest, state, outcome, bound_generation)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (
@@ -137,7 +141,7 @@ def acceptance_rows(view: View, request: Request, *, at: str, outcome: object = 
         raise ValueError("backup is journalled")
     command = request.action in schema2.COMMAND_ACTIONS
     state = "pending" if command else "final"
-    writes = [audit_row(request, at=at, outcome="accepted", state=state)]
+    writes = _row(request, at=at, outcome="accepted", state=state)
     if request.action not in schema2.NO_REQUEST_ID_ACTIONS:
         if command != (outcome is None):
             raise ValueError("a command's binding holds no outcome, and every other write's does")
@@ -147,12 +151,21 @@ def acceptance_rows(view: View, request: Request, *, at: str, outcome: object = 
 
 def replay_rows(request: Request, *, at: str, state: str) -> list[Write]:
     """The row of a retry that collects the recorded outcome, with the state it found (D.3, D.4)."""
-    return [audit_row(request, at=at, outcome="replayed", state=state)]
+    return _row(request, at=at, outcome="replayed", state=state)
 
 
 def refusal_rows(request: Request, *, at: str, reason: str, count: int = 1) -> list[Write]:
     """The row of a refused write, which binds nothing; `count` of them for counted refusals."""
-    return [audit_row(request, at=at, outcome="refused", reason=reason, count=count)]
+    return _row(request, at=at, outcome="refused", reason=reason, count=count)
+
+
+def answer_writes(command: str, record: str) -> list[Write]:
+    """The answer of a binding that has none, stored once, and its request binding's state, final from
+    that commit (PRD D.3). A legacy binding has no request binding."""
+    return [
+        Write("UPDATE command_bindings SET answer = ? WHERE command_id = ? AND answer IS NULL", (record, command)),
+        Write("UPDATE request_bindings SET state = 'final' WHERE request_id = ? AND state = 'pending'", (command,)),
+    ]
 
 
 # ---- backup's journal ---------------------------------------------------------------------------
@@ -163,7 +176,7 @@ def backup_started(view: View, request: Request, *, at: str) -> list[Write]:
     if request.action != schema2.BACKUP_ACTION or request.target is not None:
         raise ValueError("a backup's path is the caller's text: it is in its arguments, and has no target")
     return [
-        audit_row(request, at=at, outcome="started", state="pending"),
+        *_row(request, at=at, outcome="started", state="pending"),
         binding_row(request, state="pending", outcome=None, generation=view.next_generation),
     ]
 
@@ -201,7 +214,7 @@ def backup_finished(view: View, request_id: str, *, at: str, outcome: str, reaso
     )
     record = codec.canonical_dumps({"outcome": outcome, "reason": reason}).decode("utf-8")
     return [
-        audit_row(request, at=at, outcome=outcome, reason=reason, state="final"),
+        *_row(request, at=at, outcome=outcome, reason=reason, state="final"),
         Write(
             "UPDATE request_bindings SET state = 'final', outcome = ? WHERE request_id = ? AND state = 'pending'",
             (record, request_id),

@@ -15,6 +15,7 @@ import os
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -162,7 +163,7 @@ async def test_a_failed_run_is_resumed_with_a_corrected_payload(world) -> None:
         one_engine_at_epoch_2(node, controller, assignment)
         assert node.records.assignment(assignment)["payload"].encode() == codec.canonical_dumps(HELD)
         # the engine runs, so there is nothing to resume yet
-        again = await admin.handle(codec.canonical_dumps({"verb": "resume", "run": "run-1"}))
+        again = await admin.handle(socket_line.line({"verb": "resume", "run": "run-1"}))
         assert again == {"ok": False, "status": 409, "reason": "not_settled"}
         await finished_at_epoch_2(node, controller, admin)
 

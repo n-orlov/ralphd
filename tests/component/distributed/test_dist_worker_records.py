@@ -55,7 +55,7 @@ FRAME = {
     "payload": PAYLOAD,
     "sha256": hashlib.sha256(PAYLOAD.encode()).hexdigest(),
 }
-BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 REPLY = {"answer": "ok", "result": 1, "source": "engine"}
 EXITED = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 3}
 CANCELLED = {"assignment": "a-1", "epoch": 1, "outcome": "aborted", "evidence": "cancelled", "final": 0}

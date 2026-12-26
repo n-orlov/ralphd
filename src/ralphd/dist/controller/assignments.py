@@ -43,7 +43,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import classification, compat, completion, delivery, events
+from ralphd.dist.controller import audit, classification, compat, completion, delivery, events
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds, predecessor_holds
@@ -135,7 +135,7 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
 # ---- resume -------------------------------------------------------------------------------------
 
 
-def _resume(view: View, eligible: frozenset[str], run: str, payload: bytes | None) -> Decision:
+def resume_decision(view: View, eligible: frozenset[str], run: str, payload: bytes | None) -> Decision:
     """The next epoch's assignment of `run`, or the refusal of it. Its effect is the node, the
     assignment id and the epoch. Without a `payload` the current epoch's is given again."""
     if stop_causes(view) and seam.enabled("stop_admission"):
@@ -176,15 +176,6 @@ def _resume(view: View, eligible: frozenset[str], run: str, payload: bytes | Non
         ],
         [(node, made, epoch + 1)],
     )
-
-
-def resume(controller: Controller, ledger: Ledger, run: str, payload: bytes | None) -> tuple[str, int]:
-    """Assign `run`'s next epoch and send it: the assignment id and the epoch. `payload` is the
-    corrected one, canonical JSON, if there is one. `admin.Refused` when the run cannot be resumed."""
-    eligible = frozenset(name for name, link in controller.links.items() if link.eligible)
-    [(node, assignment, epoch)] = ledger.transition(lambda view: _resume(view, eligible, run, payload)).effects
-    hand_out(controller, ledger, node, assignment, ASSIGNMENT)
-    return assignment, epoch
 
 
 # ---- launch authority ---------------------------------------------------------------------------
@@ -422,12 +413,7 @@ def _result_writes(view: View, frame: frames.Frame) -> list[Write]:
     bound = _result_binding(view, frame)
     if bound is None or bound["answer"] is not None:
         return []
-    return [
-        Write(
-            "UPDATE command_bindings SET answer = ? WHERE command_id = ?",
-            (equality.answer_record(frame.fields), frame["command"]),
-        )
-    ]
+    return audit.answer_writes(frame["command"], equality.answer_record(frame.fields))
 
 
 def receive_frame(

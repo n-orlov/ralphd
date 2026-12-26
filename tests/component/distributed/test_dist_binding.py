@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -90,7 +91,7 @@ def node(tmp_path):
 
 async def admin(controller: Admitting, path: Path, verb: str, **arguments) -> dict:
     served = Admin(controller.controller, controller.ledger, catalogue=str(path / "catalogue.db"))
-    return await served.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+    return await served.handle(socket_line.line({"verb": verb, **arguments}))
 
 
 @pytest.fixture
@@ -400,6 +401,13 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
 
                     reply = await admin(seeded, tmp_path, "register", node="node-a", identity=new.identity)
                     assert (reply["ok"], reply["reason"]) == (False, "node_registered")
+                    # the refused register has its audit row, and nothing else changes from here on
+                    registered = everything(tmp_path)
+                    added = [line for line in registered if line not in before]
+                    assert sum('INSERT INTO "audit_log"' in line for line in added) == 1
+                    assert [line for line in added if "audit_log" not in line and "catalogue_meta" not in line] == []
+                    assert len(registered) == len(before) + 1
+                    before = registered
 
                     async with new.running(url):
                         await wait_for_event_async(lambda: refusals() == 1 or None, what="the refusal")

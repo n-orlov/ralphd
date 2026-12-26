@@ -136,7 +136,8 @@ def _position(catalogue: Catalogue, run: str, epoch: int) -> int:
 def _bound_as(catalogue: Catalogue, command: str, binding: Mapping[str, Any]) -> bool:
     bound = catalogue.bindings.get(command)
     return bound is not None and all(
-        _same(bound[name], binding[name]) for name in ("run", "epoch", "assignment", "kind", "arguments")
+        _same(bound[name], binding[name])
+        for name in ("run", "epoch", "assignment", "kind", "arguments", "principal")
     )
 
 

@@ -236,7 +236,7 @@ def test_j5_judges_a_held_back_frame_when_its_link_reaches_it(judged) -> None:
 
 def test_j5_predicts_every_stop_cause_of_one_entry(judged) -> None:
     """An assignment never issued, and in its record a command never bound."""
-    binding = {"run": "run-1", "epoch": 1, "assignment": "a-9", "kind": "note", "arguments": "{}"}
+    binding = {"run": "run-1", "epoch": 1, "assignment": "a-9", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
     unbound = manifests.command_entry("c-9", binding=binding)
     assert judged.hello(hello([assignment_entry(1, assignment="a-9", commands=[unbound])])) == []
     assert judged.committed() == (["unknown_assignment", "unknown_binding"], [])

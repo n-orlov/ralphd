@@ -43,6 +43,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from ralphd.dist.lock import LockState, RunLock, read_lock
 from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import injections
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import schedule as scheduling
@@ -633,7 +634,7 @@ class Driver:
 
     async def _ask(self, verb: str, **arguments: Any) -> dict[str, Any] | None:
         """One admin request; its reply, or ``None`` while it waits or when it was lost."""
-        line = codec.canonical_dumps({"verb": verb, **arguments})
+        line = socket_line.line({"verb": verb, **arguments})
         task = asyncio.ensure_future(self.control.admin.handle(line))
         self.asked.append(task)
         await self._quiet()
@@ -1099,7 +1100,7 @@ class Driver:
         module = self.parts.assignments
         dispatch, module.dispatch = module.dispatch, lambda controller, ledger: None
         try:  # a submission awaits nothing, so nothing else runs meanwhile
-            reply = await self.control.admin.handle(codec.canonical_dumps({"verb": "submit", **arguments}))
+            reply = await self.control.admin.handle(socket_line.line({"verb": "submit", **arguments}))
         except ProcessDied:
             return False
         finally:
@@ -1151,7 +1152,7 @@ class Driver:
             return False
         chosen = self.chance.sample(self.requests, 2) if len(self.requests) > 1 else self.requests * 2
         self.retried.append(tuple(one["id"] for one in chosen))
-        lines = [codec.canonical_dumps(one) for one in chosen]
+        lines = [socket_line.line(one) for one in chosen]
         self.asked += [asyncio.ensure_future(self.control.admin.handle(line)) for line in lines]
         return True
 

@@ -234,10 +234,16 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
 def _bound_as(view: View, command: str, binding: Mapping[str, Any]) -> bool:
     """Whether the catalogue binds the id `command`, and binds it as `binding` says."""
     row = view.one(
-        "SELECT run_id, epoch, assignment_id, kind, arguments FROM command_bindings WHERE command_id = ?",
+        "SELECT run_id, epoch, assignment_id, kind, arguments, principal, principal_name FROM command_bindings"
+        " WHERE command_id = ?",
         (command,),
     )
-    return row is not None and equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True)))
+    if row is None:
+        return False
+    *values, principal, name = row
+    bound = dict(zip(("run", "epoch", "assignment", "kind", "arguments"), values, strict=True))
+    bound["principal"] = None if principal is None else {"id": principal, "name": name}
+    return equality.same_binding(binding, bound)
 
 
 def _assignment(view: View, assignment: str) -> dict[str, Any] | None:

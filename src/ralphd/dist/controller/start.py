@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ralphd.dist.controller import admin_server, links
+from ralphd.dist.controller import admin_server, audit, links, writes
 from ralphd.dist.controller.config import (
     PROXY_KEY,
     BadConfig,
@@ -38,14 +38,14 @@ from ralphd.dist.controller.config import (
     load_config,
 )
 from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Ledger
+from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.lock import RunLock, try_lock_file
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store.consistency import classify_with_consistency
+from ralphd.dist.store.upgrading import inspect_upgrade
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
@@ -166,7 +166,7 @@ def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
     `seams` are the classifier's (`connect`, `copier`). A refusal leaves the catalogue, its ``-wal``
     and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed.
     """
-    verdict = classify_with_consistency(catalogue, **seams)
+    verdict = inspect_upgrade(catalogue, **seams)
     if verdict.reason is not None:
         raise StartRefused(verdict.reason, verdict.detail)
     try:
@@ -198,6 +198,22 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
             await admin.serve_forever()
 
 
+def recover_backups(controller: Controller, ledger: Ledger) -> None:
+    """Record ``indeterminate`` for every backup an earlier process started and did not finish (PRD
+    B.7), before anything is served."""
+    pending = ledger.read(
+        lambda view: view.one("SELECT 1 FROM request_bindings WHERE action = 'backup' AND state = 'pending'")
+    )
+    if pending is None:  # most starts commit nothing here
+        return
+    at = writes.now(controller)
+
+    def record(view: View) -> Decision:
+        return Decision(audit.backups_unfinished(view, at=at))
+
+    ledger.transition(record)
+
+
 def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
@@ -217,7 +233,9 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 retransmit_interval=config["heartbeat_interval"],
                 request_timeout=config["request_timeout"],
             )
-            asyncio.run(serve(controller, config, Ledger(conn)))
+            ledger = Ledger(conn)
+            recover_backups(controller, ledger)
+            asyncio.run(serve(controller, config, ledger))
         finally:
             conn.close()
 

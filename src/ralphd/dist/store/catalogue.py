@@ -18,11 +18,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ralphd.dist.store import schema2
+
 UNSUPPORTED = "catalogue_unsupported"
 SYNCHRONOUS_FULL = 2  # what ``PRAGMA synchronous`` reads back for FULL
 
-# The P.1 catalogue tables, one SQLite table each (the docs check names every one).
-CATALOGUE_TABLES: tuple[str, ...] = (
+# The P.1 catalogue tables, which migration 1 makes, one SQLite table each
+V1_TABLES: tuple[str, ...] = (
     "catalogue_meta",
     "runs",
     "jobs",
@@ -41,6 +43,8 @@ CATALOGUE_TABLES: tuple[str, ...] = (
     "run_summaries",
     "node_disconnects",
 )
+# every table of the catalogue this build keeps (the docs check names every one)
+CATALOGUE_TABLES: tuple[str, ...] = (*V1_TABLES, *schema2.TABLES)
 
 
 class CatalogueUnsupported(Exception):
@@ -282,7 +286,7 @@ _SCHEMA_V1: tuple[str, ...] = (
     ) STRICT""",
 )
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1),)
+MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1), Migration(2, schema2.STATEMENTS))
 
 
 def _check_numbering(migrations: Sequence[Migration]) -> None:

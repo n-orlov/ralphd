@@ -60,6 +60,7 @@ _BINDING: dict[str, Field] = {
     "assignment": STR,
     "kind": STR,
     "arguments": frames.ARGUMENTS,
+    "principal": frames.PRINCIPAL,
 }
 _REPLY: dict[str, Field] = {"answer": STR, "result": ANY, "source": STR}
 _COMMAND: dict[str, Field] = {

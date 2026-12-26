@@ -8,7 +8,8 @@ its run root has no marker. The worker sends nothing further unless the reply is
 
 Every other request names a `verb`, the run and the assignment id:
 
-* ``start`` (with the assignment's epoch and payload) starts the assignment's engine;
+* ``start`` (with the assignment's epoch and payload, and ``history`` ``true`` when its record says
+  its engine records history) starts the assignment's engine;
 * ``cancel`` and ``stop`` (with the epoch and the command id) end it;
 * ``query`` reads its state.
 
@@ -39,7 +40,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.frames import EXIT_OUTCOMES, JUDGED, object_of, one_of
 
 # the states a launcher records for an assignment
@@ -140,4 +141,7 @@ def decode_request(data: Any) -> dict[str, Any]:
     verb = value.get("verb")
     if not isinstance(verb, str) or verb not in REQUEST_FIELDS:
         raise codec.CodecError("not_allowed_value", "verb")
-    return codec.decode_object(value, REQUEST_FIELDS[verb])
+    fields = REQUEST_FIELDS[verb]
+    if verb == "start" and "history" in value:
+        fields = {**fields, **engine_records.HISTORY_FIELDS}
+    return codec.decode_object(value, fields)

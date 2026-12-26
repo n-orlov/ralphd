@@ -108,6 +108,7 @@ class World:
     def answered(self, command: str, result: int) -> None:
         record = codec.canonical_dumps({"answer": "ok", "result": result}).decode()
         self.write("UPDATE command_bindings SET answer = ? WHERE command_id = ?", (record, command))
+        self.write("UPDATE request_bindings SET state = 'final' WHERE request_id = ?", (command,))
 
     def events(self, n: int, count: int) -> None:
         def decide(view):
@@ -129,14 +130,14 @@ def world(tmp_path):
     conn = sqlite3.connect(path, isolation_level=None)
     manifests.seed_catalogue(conn, bindings=("c-1",), delivery="sent")
     for n in (2, 3):
-        conn.execute("INSERT INTO command_bindings VALUES (?, ?, 1, ?, 'note', '{}', 3, NULL)", (f"c-{n}", f"run-{n}", f"a-{n}"))
+        manifests.bind(conn, f"c-{n}", run=f"run-{n}", assignment=f"a-{n}", generation=3)
     conn.execute("INSERT INTO jobs VALUES ('job-4', ?, ?, 'node-b', 'run-4', 1)", (manifests.PAYLOAD, manifests.SHA))
     conn.execute("INSERT INTO runs VALUES ('run-4', 'job-4', 'node-b', 'inst-b', 1)")
     conn.execute(
         "INSERT INTO assignments VALUES ('a-4', 'run-4', 'job-4', 1, 'node-b', 'inst-b', ?, 2, ?, ?, 'sent')",
         (manifests.CATALOGUE, manifests.PAYLOAD, manifests.SHA),
     )
-    conn.execute("INSERT INTO command_bindings VALUES ('c-4', 'run-4', 1, 'a-4', 'note', '{}', 3, NULL)")
+    manifests.bind(conn, "c-4", run="run-4", assignment="a-4", generation=3)
     conn.close()
     one = World(path)
     yield one
@@ -148,7 +149,7 @@ def world(tmp_path):
 
 
 def done(n: int, result: int = 1) -> dict:
-    binding = {"run": f"run-{n}", "epoch": 1, "assignment": f"a-{n}", "kind": "note", "arguments": "{}"}
+    binding = {"run": f"run-{n}", "epoch": 1, "assignment": f"a-{n}", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
     return command_entry(f"c-{n}", result=result, binding=binding)
 
 

@@ -139,7 +139,7 @@ def controller(tmp_path):
     path.touch()
     store.create_catalogue(path, "cat-0001").close()
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("INSERT INTO nodes VALUES ('node-a', 'inst-a', 1)")
+    conn.execute("INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-a', 'inst-a', 1)")
     for n in (1, 2):
         conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", PAYLOAD, SHA, f"run-{n}"))
         conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))

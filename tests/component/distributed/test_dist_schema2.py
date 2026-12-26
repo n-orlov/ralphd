@@ -22,6 +22,8 @@ from tests.event_wait import scaled
 
 pytestmark = pytest.mark.component
 
+V1 = store.MIGRATIONS[:1]  # a fixture of version 1 is made by migration 1 alone
+
 TOKEN = "a" * 32
 EMPTY_DIGEST = hashlib.sha256(b"{}").hexdigest()
 AT = "2027-01-01T00:00:00+00:00"
@@ -91,14 +93,14 @@ ROWS: tuple[str, ...] = (
 def _version_1(directory: Path) -> Path:
     path = directory / "catalogue.db"
     path.touch()
-    store.create_catalogue(path, manifests.CATALOGUE).close()
+    store.create_catalogue(path, manifests.CATALOGUE, V1).close()
     conn = sqlite3.connect(path, isolation_level=None)
     manifests.seed_catalogue(conn, bindings=("c-legacy",))
     conn.close()
     return path
 
 
-def _migrate(path: Path, migrations=schema2.MIGRATIONS) -> None:
+def _migrate(path: Path, migrations=store.MIGRATIONS) -> None:
     conn = store.open_connection(path)
     try:
         store.migrate(conn, migrations)
@@ -113,10 +115,10 @@ def _relaxed() -> tuple[store.Migration, ...]:
         for column in ("principal", "principal_name"):
             statement = statement.replace(f",\n        CHECK (({column} IS NULL) = (legacy = 1))", "")
         statements.append(statement)
-    return (*store.MIGRATIONS, store.Migration(2, tuple(statements)))
+    return (*V1, store.Migration(2, tuple(statements)))
 
 
-def _version_2(directory: Path, *breaks: str, migrations=schema2.MIGRATIONS) -> Path:
+def _version_2(directory: Path, *breaks: str, migrations=store.MIGRATIONS) -> Path:
     path = _version_1(directory)
     _migrate(path, migrations)
     conn = sqlite3.connect(path, isolation_level=None)
@@ -131,7 +133,7 @@ def _version_2(directory: Path, *breaks: str, migrations=schema2.MIGRATIONS) -> 
     return path
 
 
-def _inspect(path: Path, migrations=schema2.MIGRATIONS):
+def _inspect(path: Path, migrations=store.MIGRATIONS):
     return cons.inspect(path, migrations=migrations)
 
 
@@ -146,7 +148,7 @@ def test_the_migration_keeps_every_row_and_marks_bindings_legacy(tmp_path):
     conn = sqlite3.connect(path)
     conn.execute("INSERT INTO command_bindings VALUES ('b-second', 'run-1', 1, 'a-1', 'note', '{}', 4, '{}')")
     conn.commit()
-    tables = {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in store.CATALOGUE_TABLES}
+    tables = {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in store.V1_TABLES}
     order = conn.execute("SELECT rowid, command_id FROM command_bindings ORDER BY rowid").fetchall()
     conn.close()
     assert cons.classify_with_consistency(path).ok
@@ -351,7 +353,7 @@ def trace(sql):
             os._exit(9)
         left[0] -= 1
 conn.set_trace_callback(trace)
-catalogue.migrate(conn, schema2.MIGRATIONS)
+catalogue.migrate(conn, catalogue.MIGRATIONS)
 """
 # after BEGIN: the version read, each statement, the version bump and the commit
 _POINTS = 1 + len(schema2.STATEMENTS) + 2
@@ -374,9 +376,9 @@ def test_a_migration_that_fails_at_its_last_statement_leaves_version_1(tmp_path)
     before = _state(path)
     broken = store.Migration(2, (*schema2.STATEMENTS, "INSERT INTO no_such_table VALUES (1)"))
     with pytest.raises(store.MigrationFailed):
-        _migrate(path, (*store.MIGRATIONS, broken))
+        _migrate(path, (*V1, broken))
     assert _state(path) == before
 
 
-def test_no_start_applies_migration_2_yet():
-    assert [m.version for m in store.MIGRATIONS] == [1]
+def test_every_start_applies_migration_2():
+    assert [m.version for m in store.MIGRATIONS] == [1, 2]

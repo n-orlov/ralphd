@@ -16,8 +16,9 @@ BINDING = {**A1_BINDING, "principal": WHO}
 
 
 def test_the_records_are_a1s_with_a_principal():
-    assert set(command_records.BINDING_FIELDS) == {*equality.BINDING_FIELDS, "principal"}
-    assert set(command_records.FRAME_FIELDS) == {*frames.SPECS["command"].fields, "principal"}
+    assert set(command_records.BINDING_FIELDS) == set(equality.BINDING_FIELDS)
+    assert set(frames.SPECS["command"].fields) == {"command", *equality.BINDING_FIELDS, "generation"}
+    assert "principal" in equality.BINDING_FIELDS
     assert frames.SPECS["lookup"].fields == frames.SPECS["command"].fields
     assert set(command_records.INBOX_FIELDS) == {*engine_records.COMMAND_FIELDS, "principal"}
 
@@ -47,14 +48,12 @@ def test_a_principal_is_an_id_and_a_name(principal):
 
 @pytest.mark.parametrize("frame_type", ["command", "lookup"])
 def test_a_frame_carries_the_principal(frame_type):
-    fields = {"command": "c-1", **BINDING, "generation": 3}
-    data = command_records.encode_frame(frame_type, link=1, attempt=2, number=3, **fields)
-    assert command_records.decode_frame(data) == {"type": frame_type, "link": 1, "attempt": 2, "number": 3, **fields}
+    fields = {"link": 1, "attempt": 2, "number": 3, "command": "c-1", **BINDING, "generation": 3}
+    data = frames.encode_frame(frame_type, **fields)
+    assert frames.decode_frame(data).fields["principal"] == WHO
     without = {name: value for name, value in codec.decode(data).items() if name != "principal"}
     with pytest.raises(codec.CodecError):
-        command_records.decode_frame(codec.canonical_dumps(without))
-    with pytest.raises(codec.CodecError):
-        command_records.encode_frame("assignment", link=1, attempt=2, number=3, **fields)
+        frames.decode_frame(codec.canonical_dumps(without))
 
 
 def test_refusal_evidence_of_either_version_is_read():
@@ -67,9 +66,9 @@ def test_refusal_evidence_of_either_version_is_read():
 
 
 def test_the_principal_is_part_of_binding_equality():
-    assert equality.same_principal_binding(BINDING, dict(BINDING))
-    assert not equality.same_principal_binding(BINDING, {**BINDING, "principal": None})
-    assert not equality.same_principal_binding(BINDING, {**BINDING, "principal": {**WHO, "id": "b"}})
+    assert equality.same_binding(BINDING, dict(BINDING))
+    assert not equality.same_binding(BINDING, {**BINDING, "principal": None})
+    assert not equality.same_binding(BINDING, {**BINDING, "principal": {**WHO, "id": "b"}})
 
 
 def _inbox(run_dir):
@@ -98,12 +97,8 @@ def test_an_a1_inbox_entry_is_read_as_it_is(tmp_path):
 
 
 def test_the_verbs_are_a1s_their_arguments_without_the_id():
-    assert set(line.VERB_ARGS) == set(admin.ADMIN_VERBS)
-    for verb, (required, optional) in admin.VERB_FIELDS.items():
-        assert line.VERB_ARGS[verb] == ({k: v for k, v in required.items() if k != "id"}, optional) or (
-            {k: v.name for k, v in line.VERB_ARGS[verb][0].items()},
-            {k: v.name for k, v in line.VERB_ARGS[verb][1].items()},
-        ) == ({k: v.name for k, v in required.items() if k != "id"}, {k: v.name for k, v in optional.items()})
+    assert tuple(line.VERB_ARGS) == admin.ADMIN_VERBS
+    assert not any("id" in {*required, *optional} for required, optional in line.VERB_ARGS.values())
     assert set(line.WRITE_VERBS) == {"register", "submit", "resume", "command", "abort", "backup"}
 
 

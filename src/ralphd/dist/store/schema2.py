@@ -1,7 +1,6 @@
 """Migration 2 (PRD A.4): API tokens, enrolment tokens, node keys, request bindings and the audit log.
 
-:data:`MIGRATION` is not in ``catalogue.MIGRATIONS``: no start applies it yet, and only tests pass
-:data:`MIGRATIONS` to the migration mechanism.
+:data:`STATEMENTS` are migration 2 of ``catalogue.MIGRATIONS``, which every start and ``--init`` apply.
 
 Command bindings gain ``principal``, ``principal_name`` and ``legacy``, which the migration sets on
 every row it finds; a row has a principal exactly when it is not legacy. A node gains
@@ -16,8 +15,6 @@ from collections.abc import Mapping
 
 from ralphd.dist.protocol.command_records import COMMAND_KINDS
 from ralphd.dist.protocol.frames import ABORT_KIND
-from ralphd.dist.store.catalogue import MIGRATIONS as V1_MIGRATIONS
-from ralphd.dist.store.catalogue import Migration
 
 TABLES: tuple[str, ...] = ("api_tokens", "enrolment_tokens", "node_keys", "request_bindings", "audit_log")
 
@@ -157,9 +154,6 @@ STATEMENTS: tuple[str, ...] = (
     WHEN EXISTS (SELECT 1 FROM audit_log WHERE number = NEW.number)
     BEGIN SELECT RAISE(ABORT, 'audit rows are never replaced'); END""",
 )
-
-MIGRATION = Migration(2, STATEMENTS)
-MIGRATIONS: tuple[Migration, ...] = (*V1_MIGRATIONS, MIGRATION)
 
 # for the consistency check: column -> (python type, nullable, minimum for an integer)
 _S, _I = str, int

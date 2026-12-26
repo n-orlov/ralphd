@@ -64,6 +64,7 @@ pytestmark = pytest.mark.component
 
 MODULE = [sys.executable, "-m", "tests.component.distributed.test_dist_commands"]
 BOUND = "SELECT command_id, run_id, assignment_id, kind, arguments, answer FROM command_bindings ORDER BY rowid"
+AUDITED = "SELECT action, request_id, outcome, reason FROM audit_log ORDER BY number"
 
 
 def answered(command: str = "c-1", answer: str = "ok", result: object = 1) -> dict:
@@ -92,7 +93,7 @@ def generation(rig: Rig) -> int:
 
 def binding_of(rig: Rig, run: str = "run-1") -> dict:
     return {
-        "run": run, "epoch": 1, "assignment": rig.controlling.assignment(run), "kind": "note", "arguments": "{}",
+        "run": run, "epoch": 1, "assignment": rig.controlling.assignment(run), "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"},
     }
 
 
@@ -238,7 +239,9 @@ async def test_offline_refusal_then_retry_applies_once(rig) -> None:
     refusal = await rig.ask("c-1")
 
     assert await refusal == refused("node_unreachable", 503)
-    assert (rig.rows(BOUND), generation(rig), len(rig.sent)) == (bound, before, sent)
+    # the refusal's own audit row is all it commits
+    assert (rig.rows(BOUND), generation(rig), len(rig.sent)) == (bound, before + 1, sent)
+    assert rig.rows(AUDITED)[-1] == ("note", "c-1", "refused", "node_unreachable")
     assert rig.records.command("c-1") is None and rig.counted() == [("c-0", 1)]
     assert seam.hits()["command_refused_offline"] > 0
 
@@ -449,11 +452,14 @@ async def test_a_bound_id_is_refused_for_any_other_run_node_or_request(rig) -> N
     for state in ("unanswered", "answered"):
         rig.collect()
         bound, sent, before = rig.rows(BOUND), len(rig.sent), generation(rig)
-        for other in ({"run": "run-2"}, {"run": "run-3"}, {"run": "run-9"}, {"kind": "shout"}, {"arguments": {"n": 1}}):
+        others = ({"run": "run-2"}, {"run": "run-3"}, {"run": "run-9"}, {"kind": "release"}, {"arguments": {"n": 1}})
+        for other in others:
             refusal = await rig.ask(**other)
             assert await refusal == refused("command_id_reused", 409), (state, other)
         rig.collect()
-        assert (rig.rows(BOUND), len(rig.sent), generation(rig)) == (bound, sent, before)
+        # an audit row for each, and nothing else
+        assert (rig.rows(BOUND), len(rig.sent), generation(rig)) == (bound, sent, before + len(others))
+        assert [row[2:] for row in rig.rows(AUDITED)[-len(others):]] == [("refused", "command_id_reused")] * len(others)
         assert rig.controlling.sent("node-b") == []
         await rig.serve()
 
@@ -462,15 +468,19 @@ async def test_a_bound_id_is_refused_for_any_other_run_node_or_request(rig) -> N
 
 
 async def test_an_unknown_command_type_is_refused_by_the_engine(rig) -> None:
+    """A kind outside the closed list no longer comes as far as the engine (PRD B.1, C.6): the engine's
+    own refusal of one keeps its direct tests."""
     await commandable(rig)
+    bound, before = rig.rows(BOUND), generation(rig)
 
     request = await rig.ask(kind="shout")
     await rig.serve()
 
-    assert await request == answered(answer="refused", result="unknown_kind")
+    assert await request == refused("unknown_command_kind", 400)
     retry = await rig.ask(kind="shout")
-    assert await retry == answered(answer="refused", result="unknown_kind")
-    assert len(given(rig)) == 1 and rig.counted() == []
+    assert await retry == refused("unknown_command_kind", 400)
+    assert given(rig) == [] and rig.counted() == []
+    assert (rig.rows(BOUND), generation(rig)) == (bound, before + 2)
 
 
 @pytest.mark.parametrize("lost", ["killed-before-taking-it", "killed-after-counting-it", "launcher-ambiguous"])

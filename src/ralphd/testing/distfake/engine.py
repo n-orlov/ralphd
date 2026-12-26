@@ -27,15 +27,13 @@ An applied command is one line of the oracle file, durable before anything else 
 ``note``'s line holds its id and the count it made, and the counter is read from those lines: there is
 no other record of it, so a kill at any point leaves a note counted with its id or not applied at all.
 
-With ``principals=True`` it also takes inbox entries in version 2's form, which hold the binding's
-principal (`ralphd.dist.protocol.command_records`). It applies ``steer``, ``budget``, ``answer``,
-``rule`` and ``amend`` from such entries, each once; the oracle line of any command from one holds its
-arguments and principal. An a1 entry is taken as before, those kinds unknown. Without it an entry in
-version 2's form is no command, as in a1: it has no effect and gets no reply.
+It takes inbox entries in version 2's form, which hold the binding's principal
+(`ralphd.dist.protocol.command_records`). It applies ``steer``, ``budget``, ``answer``, ``rule`` and
+``amend`` from such entries, each once; the oracle line of any command from one holds its arguments and
+principal. An a1 entry is taken as before, those kinds unknown.
 
-With ``history=True`` it writes its run's history as well (`ralphd.testing.distfake.history`).
-
-Both are off by default, and an engine run as a child process has neither.
+With ``history=True`` it writes its run's history as well (`ralphd.testing.distfake.history`), which a
+launch argument says for every assignment the worker first recorded in this version.
 
 The response barrier stands between a ``note``'s effect and its reply. The command's line is durable
 first, then the reached marker (`barrier_reached`), and until the scenario calls
@@ -236,7 +234,6 @@ class FakeEngine:
         pid: int | None = None,
         start_time: int | None = None,
         argv: list[str] | None = None,
-        principals: bool = False,
         history: bool = False,
     ) -> None:
         self.script = parse_script(payload)
@@ -246,7 +243,6 @@ class FakeEngine:
         self.marker = marker
         self.clock = clock
         self.fs = fs
-        self.principals = principals
         self.history = (
             History(self.run_dir, assignment=assignment, epoch=epoch, clock=clock, fs=fs) if history else None
         )
@@ -450,9 +446,7 @@ class FakeEngine:
         return False
 
     def _read_command(self, path: str) -> dict[str, Any] | None:
-        if self.principals:
-            return command_records.read_inbox(path, self.fs)
-        return read_record(path, engine_records.COMMAND_FIELDS, self.fs)
+        return command_records.read_inbox(path, self.fs)
 
     def _apply(self, command: dict[str, Any]) -> tuple[str, Any]:
         """The answer to a command and its result, once it is applied and recorded with its id."""

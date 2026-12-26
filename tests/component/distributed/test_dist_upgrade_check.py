@@ -81,7 +81,7 @@ PERMANENT = ("stop", "hold", "long_name", "long_identity")
 def _catalogue(directory: Path, *statements: str, cid: str = CATALOGUE_ID) -> Path:
     path = directory / "catalogue.db"
     path.touch()
-    store.create_catalogue(path, cid).close()
+    store.create_catalogue(path, cid, store.MIGRATIONS[:1]).close()
     conn = sqlite3.connect(path, isolation_level=None)
     for statement in (*SETTLED, *statements):
         conn.execute(statement.replace("{cid}", cid))
@@ -145,8 +145,8 @@ def test_an_inconsistent_catalogue_keeps_its_own_refusal(tmp_path):
 def test_a_version_2_catalogue_is_not_judged_again(tmp_path):
     path = _catalogue(tmp_path, *STATES["queued_run"][0])
     conn = store.open_connection(path)
-    store.migrate(conn, schema2.MIGRATIONS)
+    store.migrate(conn, store.MIGRATIONS)
     conn.close()
-    result = upgrading.inspect_upgrade(path, migrations=schema2.MIGRATIONS)
+    result = upgrading.inspect_upgrade(path, migrations=store.MIGRATIONS)
     assert result.ok, result.detail
     assert result.schema_version == 2

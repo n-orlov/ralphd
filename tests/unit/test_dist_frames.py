@@ -52,11 +52,12 @@ COMMAND = {
     "assignment": "asg-1",
     "kind": "note",
     "arguments": '{"text":"hi"}',
+    "principal": {"id": "local", "name": "local"},
     "generation": 5,
 }
 HELLO = {
     "type": "hello",
-    "version": 1,
+    "version": 2,
     "attempt": 1,
     "name": "node-a",
     "identity": "inst-a",
@@ -71,7 +72,7 @@ HELLO = {
 
 BODIES = {
     "hello": HELLO,
-    "welcome": {"version": 1, "catalogue": "cat-1", "generation": 4, "positions": []},
+    "welcome": {"version": 2, "catalogue": "cat-1", "generation": 4, "positions": []},
     "assignment": ASSIGNMENT,
     "resend": ASSIGNMENT,
     "command": COMMAND,
@@ -454,7 +455,8 @@ def test_hello_carries_the_protocol_version() -> None:
     frames.check_hello_version(hello)
 
 
-@pytest.mark.parametrize("version", [2, 3, 9999])
+# version 2 is this build's, so the case that was it takes another under the same id
+@pytest.mark.parametrize("version", [pytest.param(1, id="2"), 3, 9999])
 def test_an_unsupported_version_is_refused_with_a_reason(version: int) -> None:
     assert version not in frames.SUPPORTED_VERSIONS
     with pytest.raises(FrameRefusal) as info:
@@ -467,11 +469,11 @@ def test_an_unsupported_version_is_refused_with_a_reason(version: int) -> None:
 
 
 def test_a_hello_of_another_version_is_refused_by_version_even_with_other_fields() -> None:
-    future = codec.canonical_dumps({"type": "hello", "version": 2, "novelty": [1]})
+    future = codec.canonical_dumps({"type": "hello", "version": 3, "novelty": [1]})
     with pytest.raises(FrameRefusal) as info:
         frames.decode_frame(future)
     assert info.value.reason == "unsupported_version"
-    assert frames.PROTOCOL_VERSION == 1
+    assert frames.PROTOCOL_VERSION == 2
 
 
 def test_a_missing_or_malformed_version_is_a_codec_failure() -> None:
@@ -490,7 +492,7 @@ def test_the_version_check_names_a_non_hello() -> None:
 
 
 def test_the_welcome_echoes_a_version_too() -> None:
-    assert frames.decode_frame(frame_bytes("welcome"))["version"] == 1
+    assert frames.decode_frame(frame_bytes("welcome"))["version"] == 2
 
 
 # --- (3) the reserved types ---------------------------------------------------------------------

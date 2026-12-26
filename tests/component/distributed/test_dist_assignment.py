@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -230,10 +231,9 @@ def naming(kind: str, assignment: str, epoch: int, run: str = "run-1") -> str:
 
 def bind(controlling: Controlling, assignment: str, epoch: int) -> None:
     """The binding of the id a `result` of this assignment and epoch names."""
-    controlling.write(
-        "INSERT INTO command_bindings VALUES (?, 'run-1', ?, ?, 'note', '{}', 3, NULL)",
-        (f"c-{epoch}", epoch, assignment),
-    )
+    made = manifests.bound(f"c-{epoch}", run="run-1", assignment=assignment, generation=3, epoch=epoch)
+    for statement in made:
+        controlling.write(*statement)
 
 
 def future_causes(kind: str) -> str:
@@ -513,7 +513,7 @@ async def test_overlapping_dispatches_leave_one_assignment(controlling, tmp_path
 async def test_a_second_submission_for_a_run_is_refused(controlling) -> None:
     await controlling.submit("run-1")
 
-    reply = await controlling.admin.handle(codec.canonical_dumps({"verb": "submit", "run": "run-1", "payload": {}}))
+    reply = await controlling.admin.handle(socket_line.line({"verb": "submit", "run": "run-1", "payload": {}}))
 
     assert (reply["ok"], reply["reason"]) == (False, "run_owned")
     assert len(rows(controlling.ledger, "SELECT * FROM jobs")) == 1
@@ -564,7 +564,7 @@ async def test_assignment_identity_is_immutable(controlling, working) -> None:
     assert (run, node, installation) == ("run-1", "node-a", "inst-a") and job
 
     async def refused(verb: str, **arguments) -> str:
-        reply = await controlling.admin.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+        reply = await controlling.admin.handle(socket_line.line({"verb": verb, **arguments}))
         assert not reply["ok"]
         return reply["reason"]
 

@@ -89,7 +89,7 @@ from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
 from ralphd.dist.protocol.frames import TUPLE_FIELDS, tuple_form_cause
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import relations2, schema2
-from ralphd.dist.store.catalogue import CATALOGUE_TABLES, MIGRATIONS, Migration
+from ralphd.dist.store.catalogue import MIGRATIONS, V1_TABLES, Migration
 
 INCONSISTENT = "catalogue_inconsistent"
 
@@ -224,7 +224,7 @@ _TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
         "at": (_S, False, 0),
     },
 }
-assert set(_TYPES) == set(CATALOGUE_TABLES)
+assert set(_TYPES) == set(V1_TABLES)
 _TYPES_2: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     **{table: {**columns, **schema2.ADDED_TYPES.get(table, {})} for table, columns in _TYPES.items()},
     **schema2.TYPES,
@@ -380,9 +380,9 @@ def _stored_version(conn: sqlite3.Connection) -> int:
 def _check(conn: sqlite3.Connection) -> list[Finding]:
     out = _Findings()
     version = _stored_version(conn)
-    tables, types = CATALOGUE_TABLES, _TYPES
+    tables, types = V1_TABLES, _TYPES
     if version == 2:
-        tables, types = (*CATALOGUE_TABLES, *schema2.TABLES), _TYPES_2
+        tables, types = (*V1_TABLES, *schema2.TABLES), _TYPES_2
     existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     missing = [t for t in tables if t not in existing]
     if missing:

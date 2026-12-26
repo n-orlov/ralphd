@@ -254,7 +254,7 @@ def _newer_only_in_wal(work, opened):
 def _newer_in_main(work, opened):
     path = _catalogue(work)
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("UPDATE catalogue_meta SET schema_version = 2")
+    conn.execute("UPDATE catalogue_meta SET schema_version = 3")
     conn.close()
     return path
 

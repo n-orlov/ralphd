@@ -43,7 +43,16 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, engine_records, equality, frames, launcher_wire, manifest, seam
+from ralphd.dist.protocol import (
+    codec,
+    command_records,
+    engine_records,
+    equality,
+    frames,
+    launcher_wire,
+    manifest,
+    seam,
+)
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
 from ralphd.dist.worker.launcher_client import LauncherMismatch
@@ -380,7 +389,7 @@ class Commands:
     def _forward(self, run_dir: str, command: str, binding: Mapping[str, Any]) -> None:
         """Put the command in the inbox of its binding's engine. Written again, it is the same file,
         which an engine takes once."""
-        engine_records.send_command(
+        command_records.send_command(
             run_dir,
             inbox=binding["epoch"],
             command=command,
@@ -388,6 +397,7 @@ class Commands:
             epoch=binding["epoch"],
             kind=binding["kind"],
             arguments=binding["arguments"],
+            principal=binding["principal"],
             fs=self.fs,
         )
 

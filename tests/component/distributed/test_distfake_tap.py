@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -271,7 +272,7 @@ async def run_live(cluster: Cluster, script=SCRIPT) -> str:
 async def run_to_its_verdict(cluster: Cluster) -> str:
     assignment = await run_live(cluster)
     engine = cluster.engines[assignment]
-    request = asyncio.create_task(cluster.controlling.admin.handle(codec.canonical_dumps(
+    request = asyncio.create_task(cluster.controlling.admin.handle(socket_line.line(
         {"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}}
     )))
     await turns()
@@ -446,7 +447,7 @@ async def test_the_answer_of_a_real_abort_is_judged_by_what_became_of_its_engine
 
     cluster.launcher.handle = losing
     with seam.disabled(*disabled):
-        request = asyncio.create_task(cluster.controlling.admin.handle(codec.canonical_dumps(
+        request = asyncio.create_task(cluster.controlling.admin.handle(socket_line.line(
             {"verb": "abort", "id": "c-1", "run": "run-1"}
         )))
         await turns()
@@ -467,7 +468,7 @@ async def test_the_answer_of_a_real_abort_is_judged_by_what_became_of_its_engine
 
 
 async def test_an_answer_with_no_begin_is_written_as_refused_admission(cluster) -> None:
-    binding = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+    binding = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
     reply = {"answer": "superseded", "result": None, "source": "log"}
     await cluster.records.answer_command("c-9", binding, reply)
     await cluster.records.answer_command("c-9", binding, reply)  # the same answer, written again
@@ -485,7 +486,7 @@ async def test_a_refused_admission_whose_write_failed_answered_nothing(tmp_path)
     )
     tap = Tap(clock=FakeClock(), snapshot=dict)
     tap.store(WORKER, store)
-    binding = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+    binding = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
     with pytest.raises(OSError):
         await store.answer_command("c-9", binding, {"answer": "superseded", "result": None, "source": "log"})
     assert tap.records == ()

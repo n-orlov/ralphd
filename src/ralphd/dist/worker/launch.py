@@ -94,6 +94,8 @@ class Launches:
                 "verb": "start",
                 **{name: record[name] for name in ("run", "assignment", "epoch", "payload")},
             }
+            if record["history"]:
+                message["history"] = True
             try:
                 reply = await self.request(message)
             except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:

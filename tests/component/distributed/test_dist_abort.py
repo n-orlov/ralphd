@@ -15,7 +15,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import commands
+from ralphd.dist.controller import audit, commands
 from ralphd.dist.protocol import codec, seam
 from ralphd.testing.distfake import manifests
 from tests.component.distributed.test_dist_commands_controller import Commanding, answer, pending, refused
@@ -103,7 +103,9 @@ async def test_a_refused_abort_binds_and_sends_nothing(aborts, case: str) -> Non
 
     assert await aborts.abort(run=run) == reply
 
-    assert aborts.rows() == [] and aborts.generation() == before
+    # the refusal's own audit row is all it commits
+    assert aborts.rows() == [] and aborts.generation() == before + 1
+    assert aborts.audited()[-1] == ("abort", "refused", reply["reason"])
     if "node-a" in aborts.controller.links:
         assert aborts.sent() == []
 
@@ -179,7 +181,7 @@ async def test_abort_negative_admission_is_superseded(ending, admission: str) ->
         _, finished = await refused_start(ending)  # the run's end is on its way as the abort is bound
     else:
         await assigned(ending, "run-1")
-    commands.request(ending.controller, ending.ledger, "c-1", "run-1", commands.ABORT, "{}")
+    commands.request(ending.controller, ending.ledger, "c-1", "run-1", commands.ABORT, "{}", principal=audit.LOCAL)
     [frame] = ending.take_down()
     assert decoded(frame)["type"] == "command"
 

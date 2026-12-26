@@ -168,12 +168,16 @@ class Observer:
                 )
             }
             bindings = {
-                row[0]: dict(zip(
-                    ("run", "epoch", "assignment", "kind", "arguments", "answer", "generation"), row[1:], strict=True
-                ))
+                row[0]: {
+                    **dict(zip(
+                        ("run", "epoch", "assignment", "kind", "arguments", "answer", "generation"), row[1:8],
+                        strict=True,
+                    )),
+                    "principal": None if row[8] is None else {"id": row[8], "name": row[9]},
+                }
                 for row in self._rows(
-                    "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer, bound_generation"
-                    " FROM command_bindings"
+                    "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer, bound_generation,"
+                    " principal, principal_name FROM command_bindings"
                 )
             }
             events: defaultdict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)

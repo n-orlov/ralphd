@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -631,7 +632,7 @@ async def delivers_both_events(node, controller, monkeypatch, catalogue: str) ->
         {"verb": "register", "node": "node-a", "identity": node.identity},
         {"verb": "submit", "run": "run-1", "payload": script},
     ):
-        assert (await served.handle(codec.canonical_dumps(request)))["ok"]
+        assert (await served.handle(socket_line.line(request)))["ok"]
     run_dir = node.run_root / "run-1"
 
     def both() -> bool | None:

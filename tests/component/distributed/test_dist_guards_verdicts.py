@@ -12,6 +12,7 @@ import signal
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -92,7 +93,7 @@ async def test_guard_pidfd_signal(cluster, monkeypatch, variant: str) -> None:
     monkeypatch.setattr(os, "kill", lambda pid, number: sent.append(number))
 
     with nominated.transition():
-        abort = asyncio.create_task(cluster.controlling.admin.handle(codec.canonical_dumps(
+        abort = asyncio.create_task(cluster.controlling.admin.handle(socket_line.line(
             {"verb": "abort", "id": "c-1", "run": "run-1"}
         )))
         await turns()

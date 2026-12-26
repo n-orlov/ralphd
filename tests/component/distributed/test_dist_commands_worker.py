@@ -22,7 +22,7 @@ needs.require_websockets()
 
 from ralphd.dist.launcher.launcher import effect_path
 from ralphd.dist.lock import try_lock
-from ralphd.dist.protocol import codec, engine_records, frames, manifest, seam
+from ralphd.dist.protocol import codec, command_records, engine_records, frames, manifest, seam
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import commands as worker_commands
 from ralphd.dist.worker.commands import REPLY_PAUSE, Commands
@@ -37,7 +37,7 @@ from tests.component.distributed.test_dist_launcher_evidence import Node, write_
 
 pytestmark = pytest.mark.component
 
-BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 # an engine that holds, taking commands, until it is told otherwise
 HOLDING = '{"events":0,"hold_at":0}'
 
@@ -210,13 +210,13 @@ async def worker(tmp_path):
 @pytest.fixture
 def sends(monkeypatch, worker):
     """The command's log as each forward to an engine was made."""
-    real, seen = engine_records.send_command, []
+    real, seen = command_records.send_command, []
 
     def send_command(run_dir, **command) -> None:
         seen.append(worker.log(command["command"]))
         real(run_dir, **command)
 
-    monkeypatch.setattr(worker_commands.engine_records, "send_command", send_command)
+    monkeypatch.setattr(worker_commands.command_records, "send_command", send_command)
     return seen
 
 
