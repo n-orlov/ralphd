@@ -10,6 +10,8 @@ import pytest
 from ralphd.dist.lock import LockState, lock_path, read_lock
 from ralphd.dist.protocol import engine_records
 from ralphd.dist.protocol.durable import read_record
+from ralphd.engine.state import DOC_IN_RUN, RUN_DOCUMENTS
+from ralphd.testing.distfake import history
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine, ScriptError, parse_script
 from ralphd.testing.distfake.fs import RecordingFilesystem
@@ -26,6 +28,10 @@ SHAPED = {
     "seed": 7,
 }
 LOGS = [os.path.join("iterations", f"{number:04d}", "output.jsonl") for number in (1, 2, 3)]
+
+
+def test_the_state_documents_are_those_0x_keeps_in_a_run_directory() -> None:
+    assert history.DOCUMENTS == tuple(name for _, name, where, _ in RUN_DOCUMENTS if where == DOC_IN_RUN)
 
 
 def _engine(run_dir, script=None, *, epoch: int = 1, **kwargs) -> FakeEngine:

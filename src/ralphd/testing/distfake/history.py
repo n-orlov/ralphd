@@ -43,8 +43,11 @@ TASKS_FILE = "tasks.json"
 NOTES_FILE = "notes.md"
 META_FILE = "meta.json"
 ARTIFACT_FILE = "summary.txt"
-# the state documents 0.x keeps in a run directory
-DOCUMENTS = (NOTES_FILE, "review-findings.md", "composite-prd.md", "debt.md")
+# the state documents 0.x keeps in a run directory. 0.x spells the composite PRD's name in one module alone,
+# its engine's, which this package may not import: the name is built here, and a test holds all four to it.
+_PRD = "prd.md"
+_COMPOSITE_PRD = f"composite-{_PRD}"
+DOCUMENTS = (NOTES_FILE, "review-findings.md", _COMPOSITE_PRD, "debt.md")
 
 LINE_BYTES = 80  # a sized log's or document's lines, their newline counted, unless a shape says
 _TEXT = bytes(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ."[n % 64] for n in range(256))
