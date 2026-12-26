@@ -416,7 +416,8 @@ outcome and a second row. A target that the path alone rules out is `backup_targ
 every later failure, a file already there included, is the bound outcome (`backup_target` or
 `backup_failed`), which a retry of the id is answered with, and only a new id tries again. A retry makes no
 file: while the backup runs it answers `pending`. A start that finds one unfinished records it
-`indeterminate`, and a retry answers so.
+`indeterminate`, and a retry answers so. The outcome is recorded even if the stop committed or the asking
+token was revoked meanwhile; a retry with that token is then `401` `revoked`.
 
 `command` sends a command to a run's engine under the request's id ("Commands" below). The kinds are
 `note` and `release`; any other is `unknown_command_kind`, before the shape is judged or the id looked up. An empty
